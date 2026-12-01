@@ -109,7 +109,18 @@ class IslandBlockPublicationWiringTest {
     }
 
     @Test
-    void islandTailOrdersBlockEntitiesThenPublicationThenListenerAck() throws Exception {
+    void islandPublishesBlockUpdatesAtVanillasChunkSlotBeforeItsBlockEvents() throws Exception {
+        // Vanilla: ServerLevel.tick runs chunkSource.tick (ending in broadcastChangedChunks)
+        // before runBlockEvents, so a piston's block changes reach clients one tick after
+        // its block-event packet. Clients simulate the piston from that packet; publishing
+        // at the unit tail sent the final block before their second push.
+        MethodNode vanillaTick = method(readClass("net/minecraft/server/level/ServerLevel"), "tick");
+        int vanillaChunks = callIndex(vanillaTick, CACHE, "tick", null);
+        int vanillaEvents = callIndex(vanillaTick,
+                "net/minecraft/server/level/ServerLevel", "runBlockEvents", null);
+        assertTrue(vanillaChunks >= 0 && vanillaEvents > vanillaChunks,
+                "vanilla broadcasts changed chunks before the tick's block events");
+
         ClassNode tickUnit = readClass(
                 "com/axalotl/fabrolia/common/regions/IslandTickUnit");
         List<MethodNode> matching = tickUnit.methods.stream()
@@ -124,19 +135,29 @@ class IslandBlockPublicationWiringTest {
                         "runLate", null) >= 0)
                 .toList();
         assertEquals(1, matching.size(),
-                "all three phases must remain in one claimed island-unit body");
+                "the chunk slot, the block events and the tail must remain in one claimed "
+                        + "island-unit body");
         MethodNode body = matching.getFirst();
-        int blockEntities = callIndex(body,
-                "com/axalotl/fabrolia/common/regions/IslandBlockEntityTicks",
-                "tickIslandCells", null);
+        int chunkPass = callIndex(body,
+                "com/axalotl/fabrolia/common/regions/IslandChunkPassAccess",
+                "fabrolia$tickIslandChunks", null);
         int flush = callIndex(body,
                 "com/axalotl/fabrolia/common/regions/IslandBlockUpdateAccess",
                 "fabrolia$flushIslandBlockUpdates", null);
+        int events = callIndex(body,
+                "com/axalotl/fabrolia/common/regions/IslandBlockEvents",
+                "runIslandEvents", null);
+        int blockEntities = callIndex(body,
+                "com/axalotl/fabrolia/common/regions/IslandBlockEntityTicks",
+                "tickIslandCells", null);
         int late = callIndex(body,
                 "com/axalotl/fabrolia/common/regions/AsyncIslandPlayerTicks",
                 "runLate", null);
-        assertTrue(blockEntities < flush && flush < late,
-                "authoritative block packets must precede listener prediction ACKs");
+        assertTrue(chunkPass >= 0 && chunkPass < flush && flush < events,
+                "block updates are published after the chunk pass and before this unit's "
+                        + "block events");
+        assertTrue(events < blockEntities && blockEntities < late,
+                "a unit's event and block-entity changes wait for the next unit's slot");
 
         long flushCalls = tickUnit.methods.stream()
                 .flatMap(method -> calls(method).stream())
@@ -145,6 +166,29 @@ class IslandBlockPublicationWiringTest {
                         && "fabrolia$flushIslandBlockUpdates".equals(call.name))
                 .count();
         assertEquals(1, flushCalls, "one publication slot per island unit");
+
+        // The prediction ACK no longer has a holder broadcast in front of it: the actor's
+        // direct correction is what keeps update-before-ACK.
+        MethodNode lateBody = tickUnitLateBody();
+        int corrections = callIndex(lateBody,
+                "com/axalotl/fabrolia/common/regions/AsyncIslandPlayerTicks",
+                "sendPredictedBlockCorrections", null);
+        int listenerTick = callIndex(lateBody,
+                "net/minecraft/server/network/ServerGamePacketListenerImpl", "tick", "()V");
+        assertTrue(corrections >= 0 && listenerTick > corrections,
+                "the actor's corrections precede the listener tick that sends its ACK");
+    }
+
+    private static MethodNode tickUnitLateBody() throws Exception {
+        ClassNode players = readClass(
+                "com/axalotl/fabrolia/common/regions/AsyncIslandPlayerTicks");
+        List<MethodNode> bodies = players.methods.stream()
+                .filter(method -> callIndex(method,
+                        "com/axalotl/fabrolia/common/regions/AsyncIslandPlayerTicks",
+                        "sendPredictedBlockCorrections", null) >= 0)
+                .toList();
+        assertEquals(1, bodies.size(), "one late body sends the actor's corrections");
+        return bodies.getFirst();
     }
 
     @Test

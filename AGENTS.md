@@ -208,12 +208,12 @@ Body (L = `logicalTick + 1` is written into `d.unitGameTime`):
 4. Scheduled ticks: `IslandScheduledTicks.runIslandScheduled` (false → HOLD).
 5. Raids: `RaidIslandDispatch.service`.
 6. Chunk pass: `ServerChunkCacheMixin.fabrolia$tickIslandChunks` (spawning, thunder, random ticks).
-7. Block events: `IslandBlockEvents.runIslandEvents`, then `endUnitCapture`.
-8. Membership cut: `epoch++` under `ThreadedRegionizer.lockDomainCreationCut`.
-9. Entity phase. Mode: `FabroliaConfig.islandEntityParallel` (default false; `/fabrolia regions islandentities vanilla|parallel`), read once per unit; a unit whose members hold primed TNT or any `AbstractMinecart` (`RegionizedServer.holdsOrderSensitiveEntity`) always takes the serial pass. Cart collisions update both carts' momentum immediately, so their order matters just like TNT blast-before-motion order. Parallel: `dispatchEntityPhase(d, members, true)` runs each member's `tickOwned` under the ColorGate (the 0.2.38 path), the coordinator helps in `awaitEntityBarrier`, and there is no serial pass. Serial (default): `RegionizedServer.dispatchEntityPhase(d, members, false)` joins member queues only. The coordinator waits in `IslandTickUnit.awaitEntityBarrier` (`EntityBarrierWatchdog`), then `tickIslandEntitiesInVanillaOrder` visits a finite snapshot of the actual `EntityTickList` in insertion order, filtered to its domain (one region lookup per grid key). `IslandEntityPhaseScope` authenticates the exact successful join and unit claim; block effects inside that island and its halo run inline. Ordinary TNT remains in this pass; a final TNT tick whose blast or movement leaves its owned footprint uses an all-island Main fence. Independent islands remain parallel.
-10. `RegionizedServer.drainDeferredOps` (deferred cross-region replay)
-11. Block entities: `IslandBlockEntityTicks.tickIslandCells`
-12. Block-update flush: `ServerChunkCacheMixin.fabrolia$flushIslandBlockUpdates`
+7. Block-update flush: `ServerChunkCacheMixin.fabrolia$flushIslandBlockUpdates`. This is vanilla's `broadcastChangedChunks` slot (end of the chunk-source tick, before block events). It sends the previous unit's event, entity and block-entity changes together with this unit's head, scheduled-tick, raid and chunk-pass changes, so a piston's blocks reach clients one island tick after its block-event packet. Do not move it to the unit tail: clients simulate pistons from the event packet, and the final block arriving in the same tick cuts their push short.
+8. Block events: `IslandBlockEvents.runIslandEvents`, then `endUnitCapture`.
+9. Membership cut: `epoch++` under `ThreadedRegionizer.lockDomainCreationCut`.
+10. Entity phase. Mode: `FabroliaConfig.islandEntityParallel` (default false; `/fabrolia regions islandentities vanilla|parallel`), read once per unit; a unit whose members hold primed TNT or any `AbstractMinecart` (`RegionizedServer.holdsOrderSensitiveEntity`) always takes the serial pass. Cart collisions update both carts' momentum immediately, so their order matters just like TNT blast-before-motion order. Parallel: `dispatchEntityPhase(d, members, true)` runs each member's `tickOwned` under the ColorGate (the 0.2.38 path), the coordinator helps in `awaitEntityBarrier`, and there is no serial pass. Serial (default): `RegionizedServer.dispatchEntityPhase(d, members, false)` joins member queues only. The coordinator waits in `IslandTickUnit.awaitEntityBarrier` (`EntityBarrierWatchdog`), then `tickIslandEntitiesInVanillaOrder` visits a finite snapshot of the actual `EntityTickList` in insertion order, filtered to its domain (one region lookup per grid key). `IslandEntityPhaseScope` authenticates the exact successful join and unit claim; block effects inside that island and its halo run inline. Ordinary TNT remains in this pass; a final TNT tick whose blast or movement leaves its owned footprint uses an all-island Main fence. Independent islands remain parallel.
+11. `RegionizedServer.drainDeferredOps` (deferred cross-region replay)
+12. Block entities: `IslandBlockEntityTicks.tickIslandCells`
 13. Tracking flush: `IslandEntityTracking.flush`
 14. Player late turn: `AsyncIslandPlayerTicks.runLate` (also `sendPredictedBlockCorrections`)
 15. `ChunkDelivery.sealPending`
@@ -240,7 +240,7 @@ Tail:
 | Scheduled ticks / tick domains | `IslandScheduledTicks.java`, `TickDomains.java`, `FabroliaTickDomain.java`, `CausalScheduledTickIndex.java`, `ScheduledTickIslandAdmission.java`, `C/mixin/world/LevelTicksMixin.java`, `LevelChunkTicksMixin.java` | `preflightIslandScheduled`, `runIslandScheduled`, `slotPartitionedAsync`; `TickDomains.rebaseTo`, `resolveNow` | Every trigger time in a container is in the clock domain its tag names. Lock order: block lane first, then fluid. | `ScheduledTickIslandAdmissionTest`, `ScheduledTickClockDomainTest`, `ScheduledTickSliceRegistryTest`, `TickDomainsProductionPathTest`, `TickSaveRaceTest`, `IslandScheduledHoldStreakTest`, `TickInspectorProductionPathTest` |
 | Block entities | `IslandBlockEntityTicks.java`, `BlockEntityTickerList.java`, `BlockEntityTickerPositionIndex.java`, `BlockEntitySleepDomains.java`, `BlockEntityIndexRetention.java`, `HopperClockHeal.java`, `C/mixin/world/LevelMixin.java` | `tickIslandCells` (unit), `tickPartitioned` (Main), `registerTicker`, `preUnitMaintenance` | Cell membership is fixed at registration time. Never hold the `BlockEntityTickerAccess` monitor while running ticker bodies. | `IslandBlockEntityFailStopTest`, `BlockEntityTickerListTest`, `BlockEntityTickerPositionIndexTest`, `BlockEntityIndexRetentionTest`, `BlockEntityRegistrationRaceTest`, `T/mixin/lithium/HopperSleepClockDomainTest` |
 | Block events | `IslandBlockEvents.java`, `BlockEventQueueAccess.java` | `runIslandEvents`, `runPartitioned`, `captureLocal` (`ServerLevelMixin.overwriteQueueAdd`) | Island events run before its entity phase. A canonical pending-identity set spans shared, active and captured queues. Dequeue removes one identity immediately before its callback; cancellation reaches all stores. | `BlockEventPendingParityTest` |
-| Block updates / broadcast | `GlobalBlockUpdateDrain.java`, `IslandBlockUpdateAccess.java`, `ServerChunkCacheMixin.java`, `C/mixin/world/ChunkHolderMixin.java` | `fabrolia$queueIslandBlockUpdate`, `fabrolia$flushIslandBlockUpdates`, `GlobalBlockUpdateDrain.drainLevel`; `AsyncIslandPlayerTicks.sendPredictedBlockCorrections` | Main may publish an island's holder only while it holds that island's claim. Otherwise the island publishes it at its tail. | `GlobalBlockUpdateDrainTest`, `IslandBlockPublicationWiringTest`, `IslandBlockPublicationRaceModelTest`, `PredictedBlockCorrectionModelTest`, `PredictedBlockCorrectionWiringTest` |
+| Block updates / broadcast | `GlobalBlockUpdateDrain.java`, `IslandBlockUpdateAccess.java`, `MainPacketBlockCorrections.java`, `ServerChunkCacheMixin.java`, `C/mixin/world/ChunkHolderMixin.java` | `fabrolia$queueIslandBlockUpdate`, `fabrolia$flushIslandBlockUpdates`, `GlobalBlockUpdateDrain.drainLevel`; `AsyncIslandPlayerTicks.sendPredictedBlockCorrections` | An island publishes its holders at its own chunk slot (before its block events), one island tick after the changes of its event, entity and block-entity phases. Main may publish an island's holder only while it holds that island's claim, and takes a claim for that only when the island is not publishing (frozen server, or `PIsland.blockUpdateSlotNanos` older than two island periods: no unit yet, HOLD, fence); otherwise it hands the holder over. Deliberate deviation: a block changed by a player's packet reaches other watchers at most one island tick later than in vanilla; the actor gets `sendPredictedBlockCorrections` (island replay) or `MainPacketBlockCorrections.send` (a body Main runs under the island's claim) before its ACK. | `GlobalBlockUpdateDrainTest`, `MainPacketBlockCorrectionsTest`, `IslandBlockPublicationWiringTest`, `IslandBlockPublicationRaceModelTest`, `PredictedBlockCorrectionModelTest`, `PredictedBlockCorrectionWiringTest` |
 | Nether portals & cross-dim | `NetherPortalTransfers.java`, `NetherSourceCohorts.java`, `NetherPortalPreparation.java`, `NetherPortalPlayerAccess.java`, `CrossDimArrivals.java`, `CrossDimLinks.java`, `EndPlatformHandoff.java`, `C/mixin/utils/EntityHandlePortalMixin.java`, `C/mixin/world/CrossDimTeleportMixin.java`, `C/parallelised/utils/PlayerDimensionTransition.java` | `EntityHandlePortalMixin.fabrolia$handlePortal` → `NetherPortalTransfers.submit`, `serviceOne`, `serviceMain`; `CrossDimTeleportMixin.fabrolia$stageArrival` → `CrossDimArrivals.stage` / `publishIsland` / `publishGlobal` | A Nether request leaves its source tick as data, never as a Main teleport. Arrivals are published whole at the destination unit head. Lock order: claims → reservation monitor → guard. `NetherPortalPreparation.serviceMain` pauses the pool only for a request with new Main work or a completed awaited load (`Request.wantsMainTurn`); an unchanged demand whose load runs is `awaitLoad`, not `requestMain`. | `Nether*Test` (12), `CrossDimArrival*Test`, `CrossDimLinksTest`, `CrossDimProjectionTest`, `EndPlatformHandoffTest`, `T/parallelised/utils/PortalDestructiveEntryTest`, `PlayerDimensionTransitionTest`, `Pearl*Test` |
 | Datapack functions | `FunctionAnalyzer.java`, `FunctionPlanner.java`, `FunctionPlan.java`, `FunctionIR.java`, `FunctionPartition.java`, `FunctionPassMark.java`, `IslandFunctionHead.java`, `IslandFunctionScope.java`, `EnchantmentFunctionRouting.java`, `C/mixin/commands/ServerFunctionManagerMixin.java`, `TimerQueueMixin.java`, `ServerFunctionLibraryMixin.java`, `RunFunctionMixin.java`, `Island*GuardMixin.java` | `FunctionAnalyzer.beginReload` / `replaceAndActivate`, `FunctionPlanner.build`, `IslandFunctionHead.runIslandHead` / `runMainPartition` / `dispatchLoopCallback`; `ServerFunctionManagerMixin.fabrolia$fenceFunction` | Classification is an allow-list. Each entity runs at most once per pass (`FunctionPassMark`: OWED → passId). Owner-local bodies run inside `IslandFunctionScope` guards, and any violation fail-stops. An enchantment `run_function` body that is not owner-local runs exactly once on fenced Main while its island coordinator parks at that point of the entity tick (`EnchantmentFunctionRouting`); a worker that is not its island's exclusive coordinator fail-stops. | `FunctionPlanVerdictTest`, `EnchantmentFunctionRoutingTest`, `FunctionPartitionedExecutionTest`, `FunctionReloadTransactionTest`, `FunctionReloadTransactionWiringTest`, `ScheduledFunctionFenceScopeTest` |
 | Commands / fences | `C/mixin/commands/CommandsMixin.java`, `IslandCommands.java`, `CommandShards.java`, `ConsoleCommandFenceScope.java`, `RconCommandFenceScope.java`, `PlayerCommandFenceScope.java`, `DedicatedServerConsoleCommandMixin.java`, `RconClientCommandFenceMixin.java`, `BaseCommandBlockMixin.java`, `TimeCommandMixin.java` | `CommandsMixin.fabrolia$fenceMainCommands` / `fabrolia$fenceParsedMainCommands`; `IslandCommands.routeCommandBlock`, `drainRoutedBatch` | A clean-root receipt (console, RCON or player) allows an unbounded fence. Otherwise the fence attempt is bounded to 50 ms. If ownership can't be taken, Main fail-stops; it never replays later. Every routed island body runs under the all-island fence (no fenceless lane) with the routing island's L bound for the command-block tick guard. A coordinator parked for its routed body lends its claim to that batch's own fence only: any other fence that meets it gives its frame back, drains the routed batch and acquires again, so no foreign Main body runs in the middle of an island tick. | `ConsoleCommandFenceScopeTest`, `RconCommandFenceScopeTest`, `PlayerCommandFenceScopeTest`, `CommandsDirectExecutionFenceTest`, `DedicatedConsoleCommandFenceWiringTest`, `CommandRaidDrainAtomicAdmissionTest`, `RoutedCommandBlockWiringTest`, `IslandClockRoutedOwnerTimeTest` |
@@ -337,7 +337,7 @@ Cleanup failures are attached to the selected primary with `FailStops.mergeFailu
 - **Source-text "wiring" tests** read `src/main/java/...` with `Files.readString` and assert exact strings or call order. Each test has its own private `source()` / `section()` helper. A refactor that renames, reorders or moves a pinned call fails these tests, so update them deliberately and keep the asserted invariant. Main ones:
   - `ResidualFailStopWiringTest`, `VanillaFailurePropagationWiringTest`, `SuccessTailFailStopWiringTest`, `WorldTailFailStopWiringTest`, `MainExecutorFailStopWiringTest`, `CommandMainPublicationFailStopWiringTest` (fail-stop shape)
   - `RegionizedSuccessReceiptWiringTest`, `IslandBarrierWatchdogTest` (RegionizedServer, RegionWorkerPool)
-  - `ChunkDeliverySuccessLinearizationWiringTest`, `IslandBlockPublicationWiringTest` (unit tail order)
+  - `ChunkDeliverySuccessLinearizationWiringTest`, `IslandBlockPublicationWiringTest` (unit tail order, block-update slot)
   - `CommandEntityCatchEdgeWiringTest`, `FunctionReloadTransactionWiringTest`, `ScheduledFunctionFenceScopeTest`
   - `TickContainerWriteShapedApiTest`, `CausalScheduledTickIndexWiringTest`
   - `T/parallelised/utils/PearlLifecycleWiringTest`, `PlayerTickExperimentRemovalTest` (config sources)
@@ -490,6 +490,59 @@ All 160 files are listed here, grouped by topic. Each name is `C/regions/<Name>.
 - `Long2ObjectConcurrentHashMap.get` is a top worker self-time frame (about half of it
   Lithium's per-block-entity `areEntitiesLoaded`). The cost is memory latency per lookup;
   a primitive map alone measured only 5–25 % faster with a warm cache.
+- **Player on a piston/slime lift is sometimes not launched (open, partly fixed).**
+  Reported on a DULF v4 leaf farm (TMC catalogue, 8 tree types): the player stands on the
+  lift, the piston fires, and under Fabrolia he stays in the shaft or is pushed sideways;
+  in vanilla he is launched. After the fix below the owner reports "works now, but not
+  always". Status of the investigation:
+  - *Mechanism.* `PistonBaseBlock.moveBlocks` places `moving_piston` without
+    `UPDATE_CLIENTS`, so a client gets the block event at server tick N and the final block
+    state at N+3 (about 150 ms) from the chunk broadcast. The client simulates the piston
+    itself from the event (two 0.5-block pushes on its first two ticks) and keeps the moving
+    block entity for a few ticks until the server's final state arrives. If the final state
+    arrives before the client's second tick, the push is cut short and the player ends
+    inside the slime or is shoved sideways.
+  - *Cause in 3.2.6.* An island published its block updates at its unit tail, so the final
+    state followed the event after 2 server ticks (about 100 ms). Measured with a client
+    packet tap on a real client at the lift (no artificial latency): median event→final gap
+    99 ms against 148 ms in vanilla; 524 of 6961 pushes cut short (7.5 %, vanilla 0 of
+    6928); 3 of 100 lifts pushed out.
+  - *Fix on this branch.* `IslandTickUnit` flushes island block updates at vanilla's chunk
+    slot (step 7 of the unit walkthrough, before block events), `GlobalBlockUpdateDrain`
+    lets an island publish at its own slot, and `MainPacketBlockCorrections` gives the actor
+    of a Main-run packet the same predicted corrections before its ACK. Same measurement:
+    148 ms median gap, 0 of 11055 pushes cut short, 0 of 134 lifts pushed out; server-side
+    the event→final distance is 3 game ticks in every cycle, as in vanilla.
+  - *Under simulated ping* (50 ms per direction plus up to 65 ms jitter, 2 % of 100 ms slots
+    +100 ms, 5 min runs) vanilla and the fix behave alike: about 2.7 % of pushes cut short
+    in both, lifts pushed sideways 4 of 203 against 1 of 214. Vanilla itself fails a few
+    percent of lifts there, and its server rejects the late client position (teleport back
+    onto the slime) on almost every lift from 50 ms on. So part of "sometimes" may be plain
+    vanilla ping behaviour; this is plausible, not proven.
+  - *Not verified:* a recording from the real server (which jar ran there is unknown; the
+    jitter above is an assumption; every cell is a single run); hand-held use/attack with
+    real interaction packets; NeoForge at runtime; `tools/stand`.
+  - *Open side finding, not fixed (predates the block-update fix).* A player whose packets
+    are handled on Main (fallback path; forced in tests by Carpet `use`/`attack` actions on
+    a real player) is rejected and teleported by `handleMovePlayer` far more often than in
+    vanilla: about 70 % of lifts against about 9 % in vanilla (3.2.6: about 42 %), via
+    `AsyncIslandPlayerTicks.drainMainIngress`. Nobody was pushed out in 100 lifts, but the
+    bounce is weaker. `/fabrolia regions debug fallbacks` shows whether players tick on Main
+    on a given server.
+  - *Open:* `IslandEntityTracking.flush` still runs at the unit tail, so entity packets
+    lead the block updates of the same changes by one island tick. Other watchers see a
+    block placed by a player's packet up to one island tick later than in vanilla
+    (deliberate, see the block-update row in §7).
+  - *Ruled out as Fabrolia behaviour:* the log line "Player ... standing on air -
+    force-sending blocks below" is vanilla's `forceSendPlayerSupportBlocks`. A farm saved
+    while running comes back with a stuck mechanism in vanilla too (pending block events are
+    lost); switch it off before leaving the world.
+  - *Next step:* record a client-side trace on the real server with the diagnostic
+    `lifttrace` Fabric mod (client inbound packet tap and per-tick client state; kept
+    outside this repository in the local notes folder `block-update-slot-notes/` next to
+    this checkout, together with the raw traces and scripts). An event→final gap centred
+    near 150 ms means the fix runs and the rest is latency; near 100 ms means an old jar.
+    The mod has only run in singleplayer so far.
 
 ### Performance options not taken
 
