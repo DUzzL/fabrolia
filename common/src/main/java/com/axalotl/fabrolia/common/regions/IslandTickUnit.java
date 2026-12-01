@@ -1070,6 +1070,25 @@ public final class IslandTickUnit {
                     ((IslandChunkPassAccess) rs.level.getChunkSource())
                             .fabrolia$tickIslandChunks(rs, island, d.unitGameTime);
                     RegionScheduler.throwWorkerFailureIfAny();
+                    // BLOCK-UPDATE BROADCAST — vanilla's exact slot: the end of
+                    // chunkSource.tick (ServerChunkCache.broadcastChangedChunks),
+                    // after the chunk pass and before runBlockEvents. It carries
+                    // the previous unit's event/entity/block-entity changes and
+                    // this unit's head, scheduled-tick, raid and chunk-pass
+                    // changes. Clients simulate pistons themselves from the
+                    // block-event packet and need that full tick: the final
+                    // block of a moving piston must not reach them before their
+                    // own second push (a tail broadcast in the SAME unit removed
+                    // the client's moving block halfway and left the player
+                    // inside the pushed block — 2026-11-30 leaf-farm lift).
+                    // Deliberate deviation: a block changed by a player's packet
+                    // (replayed in the entity phase) reaches OTHER watchers at
+                    // most one island tick later than in vanilla; the actor is
+                    // corrected directly in runLate before its ACK.
+                    ((IslandBlockUpdateAccess) rs.level.getChunkSource())
+                            .fabrolia$flushIslandBlockUpdates(rs, island);
+                    island.blockUpdateSlotNanos = System.nanoTime();
+                    RegionScheduler.throwWorkerFailureIfAny();
                     // Block events routed to this island by the main slot's
                     // partition — BEFORE the entity phase.
                     IslandBlockEvents.runIslandEvents(rs, island, d);
@@ -1281,16 +1300,12 @@ public final class IslandTickUnit {
                     // BE phase on the island's timeline.
                     IslandBlockEntityTicks.tickIslandCells(rs.level, rs, island);
                     RegionScheduler.throwWorkerFailureIfAny();
-                    // Successful block changes are accumulated by ChunkHolder.
-                    // Attempt this island's holder broadcasts before the real-
-                    // player listener tail. A holder demoted after blockChanged
-                    // is legitimately unavailable here; runLate's exact direct
-                    // actor correction remains the hard authority before its
-                    // ClientboundBlockChangedAckPacket while observers follow
-                    // holder/full-chunk lifecycle delivery.
-                    ((IslandBlockUpdateAccess) rs.level.getChunkSource())
-                            .fabrolia$flushIslandBlockUpdates(rs, island);
-                    RegionScheduler.throwWorkerFailureIfAny();
+                    // No holder broadcast here: block changes of this unit's
+                    // event, entity and block-entity phases are published at the
+                    // NEXT unit's chunk slot (see above), one island tick after
+                    // their block-event packets, as in vanilla. runLate's exact
+                    // direct actor correction is the authority before its
+                    // ClientboundBlockChangedAckPacket.
                     // Pairing/membership remains globally coordinated, but
                     // movement, metadata and velocity packets advance at the
                     // same clock as the entities that produced them. This

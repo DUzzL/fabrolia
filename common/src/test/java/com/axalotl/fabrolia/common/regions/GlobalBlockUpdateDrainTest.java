@@ -21,6 +21,7 @@ class GlobalBlockUpdateDrainTest {
         final Map<String, String> writers;
         final Set<String> busy = new HashSet<>();
         final Set<String> mainHeld = new HashSet<>();
+        final Set<String> ticking = new HashSet<>();
         final Set<String> claimed = new HashSet<>();
         final List<String> log = new ArrayList<>();
         String failOn;
@@ -31,6 +32,7 @@ class GlobalBlockUpdateDrainTest {
 
         @Override public String writer(String holder) { return writers.get(holder); }
         @Override public boolean mainHolds(String island) { return mainHeld.contains(island); }
+        @Override public boolean publishesAtOwnSlot(String island) { return ticking.contains(island); }
 
         @Override
         public boolean tryClaim(String island) {
@@ -66,6 +68,31 @@ class GlobalBlockUpdateDrainTest {
         GlobalBlockUpdateDrain.drain(List.of("g1", "b1", "b2"), lane);
 
         assertEquals(List.of("publish g1", "handOff B b1", "handOff B b2"), lane.log);
+    }
+
+    @Test
+    void aTickingIslandsHoldersWaitForItsOwnSlotEvenWhileItsClaimIsFree() {
+        // Between two units the claim is free, but Main's phase is not the island's clock:
+        // publishing here sends a piston's final block up to a tick early.
+        Recorder lane = new Recorder(Map.of("t1", "T", "t2", "T"));
+        lane.ticking.add("T");
+
+        GlobalBlockUpdateDrain.drain(List.of("t1", "g1", "t2"), lane);
+
+        assertEquals(List.of("publish g1", "handOff T t1", "handOff T t2"), lane.log);
+        assertTrue(lane.claimed.isEmpty());
+    }
+
+    @Test
+    void aTickingIslandMainAlreadyHoldsIsPublishedByMain() {
+        // A fence holds every island; no unit can run its slot meanwhile.
+        Recorder lane = new Recorder(Map.of("t1", "T"));
+        lane.ticking.add("T");
+        lane.mainHeld.add("T");
+
+        GlobalBlockUpdateDrain.drain(List.of("t1"), lane);
+
+        assertEquals(List.of("publish t1"), lane.log);
     }
 
     @Test
