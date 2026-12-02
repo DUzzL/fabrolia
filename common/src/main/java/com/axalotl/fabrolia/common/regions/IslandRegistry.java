@@ -534,6 +534,13 @@ public final class IslandRegistry {
         public final java.util.Set<net.minecraft.server.level.ChunkHolder>
                 pendingBlockUpdates = java.util.concurrent.ConcurrentHashMap.newKeySet();
 
+        /**
+         * {@code System.nanoTime()} of this island's last own publication slot (a unit's chunk
+         * slot), 0 before the first. While it is recent the island is publishing on its own
+         * clock and Main's global drain only hands holders over.
+         */
+        public volatile long blockUpdateSlotNanos;
+
         /** Persistent entity trackers whose sendChanges clock is this island's L. */
         public final java.util.Set<IslandTrackedEntityAccess> pendingEntityUpdates =
                 new com.axalotl.fabrolia.common.parallelised.utils.ConcurrentIdentitySet<>();
