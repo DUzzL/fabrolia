@@ -95,15 +95,20 @@ public final class IslandBlockEvents {
         // posts (seam machines) go through main's partition to the true
         // owner — routing by posting-thread context sent a caravan's
         // seam events to the wrong island's queue (train stall).
-        if (rs == null || ownerIsland(rs, ev) != ctx) {
-            return false;
+        IslandRegistry.PIsland target = rs == null ? null : ownerIsland(rs, ev);
+        if (target == ctx) {
+            if (CAPTURING.get()) {
+                ctx.captureUnitBlockEvent(ev);
+            } else {
+                ctx.stashNextUnitEvent(ev);
+            }
+            return true;
         }
-        if (CAPTURING.get()) {
-            ctx.captureUnitBlockEvent(ev);
-        } else {
-            ctx.stashNextUnitEvent(ev);
+        if (target != null && CopperIslandClaims.ownsExtra(target, ctx)) {
+            target.stashNextUnitEvent(ev);
+            return true;
         }
-        return true;
+        return false;
     }
 
     public static void beginUnitCapture(IslandRegistry.PIsland island) {

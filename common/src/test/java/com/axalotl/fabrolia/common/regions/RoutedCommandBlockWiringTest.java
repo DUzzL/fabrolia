@@ -41,10 +41,16 @@ class RoutedCommandBlockWiringTest {
         String commands = source("common/regions/IslandCommands.java");
         String park = section(commands, "private static boolean routeAndPark",
                 "private static boolean parkCommandWaiterForGlobalFence");
-        assertTrue(park.contains("sv.schedule(new net.minecraft.server.TickTask(sv.getTickCount(), () -> {")
-                        && park.contains("if (!fut.isDone()) drainRoutedBatch();"),
-                "the routed drain nudge is a tick task skipped once its receipt is done");
+        assertTrue(park.contains("scheduleRoutedDrain(sv, fut)"),
+                "routeAndPark must schedule the routed drain via scheduleRoutedDrain");
         assertFalse(park.contains("sv.execute("), "never execute the routed drain inline");
+
+        String helper = section(commands, "private static void scheduleRoutedDrain(",
+                "private static void fabrolia$drainRoutedBatchEntered()");
+        assertTrue(helper.contains("server.schedule(new TickTask(server.getTickCount(), () -> {")
+                        && helper.contains("if (!receipt.isDone()) drainRoutedBatch();"),
+                "the routed drain nudge is a tick task skipped once its receipt is done");
+        assertFalse(helper.contains("server.execute("), "never execute the routed drain inline");
     }
 
     @Test
