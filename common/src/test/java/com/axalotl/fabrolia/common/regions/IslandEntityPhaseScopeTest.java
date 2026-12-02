@@ -154,6 +154,31 @@ class IslandEntityPhaseScopeTest {
     }
 
     @Test
+    void nestedScopeCloseRestoresOuterSelectedRegion() throws Exception {
+        try (Fixture fixture = new Fixture()) {
+            onWorker(() -> {
+                RegionWorkerThread worker = (RegionWorkerThread) Thread.currentThread();
+                fixture.claimUnit(worker);
+                try {
+                    try (var outer = IslandEntityPhaseScope.enter(fixture.runtime, fixture.own)) {
+                        outer.selectRegion(fixture.source);
+                        assertSame(fixture.source, worker.currentRegion);
+                        try (var inner = IslandEntityPhaseScope.enter(fixture.runtime, fixture.own)) {
+                            inner.selectRegion(fixture.target);
+                            assertSame(fixture.target, worker.currentRegion);
+                        }
+                        assertSame(fixture.source, worker.currentRegion,
+                                "closing a nested scope must restore the outer scope's selectedRegion");
+                    }
+                    assertNull(worker.currentRegion);
+                } finally {
+                    fixture.releaseUnit(worker);
+                }
+            });
+        }
+    }
+
+    @Test
     void completedQueueSealOnlyReopensForItsAuthenticatedEntityCoordinator() throws Exception {
         try (Fixture fixture = new Fixture()) {
             onWorker(() -> {

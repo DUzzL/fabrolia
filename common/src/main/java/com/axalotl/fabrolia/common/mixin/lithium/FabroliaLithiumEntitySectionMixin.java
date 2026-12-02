@@ -54,7 +54,7 @@ public abstract class FabroliaLithiumEntitySectionMixin<T extends EntityAccess>
     @Override
     public void lithium$addListener(SectionedEntityMovementTracker<?> listener) {
         this.fabrolia$visibilityListeners.add(listener);
-        if (this.chunkStatus.isAccessible()) {
+        if (this.chunkStatus != null && this.chunkStatus.isAccessible()) {
             listener.onSectionEnteredRange(this);
         }
     }
@@ -62,7 +62,7 @@ public abstract class FabroliaLithiumEntitySectionMixin<T extends EntityAccess>
     @Override
     public void lithium$removeListener(EntitySectionStorage<?> sectionedEntityCache, SectionedEntityMovementTracker<?> listener) {
         boolean removed = this.fabrolia$visibilityListeners.remove(listener);
-        if (this.chunkStatus.isAccessible() && removed) {
+        if (removed && this.chunkStatus != null && this.chunkStatus.isAccessible()) {
             listener.onSectionLeftRange(this);
         }
         if (this.isEmpty()) {
@@ -103,8 +103,10 @@ public abstract class FabroliaLithiumEntitySectionMixin<T extends EntityAccess>
 
     @Inject(method = "updateChunkStatus(Lnet/minecraft/world/level/entity/Visibility;)Lnet/minecraft/world/level/entity/Visibility;", at = @At("HEAD"))
     public void fabrolia$notifyVisibilityListeners(Visibility newStatus, CallbackInfoReturnable<Visibility> cir) {
-        if (this.chunkStatus.isAccessible() == newStatus.isAccessible()) return;
-        if (newStatus.isAccessible()) {
+        boolean wasAccessible = this.chunkStatus != null && this.chunkStatus.isAccessible();
+        boolean nowAccessible = newStatus != null && newStatus.isAccessible();
+        if (wasAccessible == nowAccessible) return;
+        if (nowAccessible) {
             for (SectionedEntityMovementTracker<?> listener : this.fabrolia$visibilityListeners) {
                 listener.onSectionEnteredRange(this);
             }

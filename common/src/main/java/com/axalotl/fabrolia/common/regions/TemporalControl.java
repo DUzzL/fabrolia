@@ -500,7 +500,7 @@ public final class TemporalControl {
                 return PreparedArm.NONE;
             }
             var server = RegionScheduler.getServer();
-            if (server != null && server.tickRateManager().isSprinting()) {
+            if (manuallyDriven(server) || server != null && !server.tickRateManager().runsNormally()) {
                 return prepareArm(rs, island, deadlineNanos,
                         System.nanoTime() + CONTROL_RETRY_NANOS, true);
             }
@@ -1305,9 +1305,8 @@ public final class TemporalControl {
                 if (rem > 1) chain = true;
             }
         }
-        // Global sprint lockstep owns tick production — never self-chain then.
-        if (chain && RegionScheduler.getServer() != null
-                && RegionScheduler.getServer().tickRateManager().isSprinting()) {
+        // Global sprint / manual step lockstep owns tick production — never self-chain then.
+        if (chain && manuallyDriven(RegionScheduler.getServer())) {
             chain = false;
         }
         Session[] decrementArray = decrements == null

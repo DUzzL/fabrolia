@@ -36,6 +36,9 @@ public final class NaturalSpawnChunks {
 
     /** Union of the radius-8 squares around {@code playerChunkKeys}. */
     public static LongOpenHashSet candidates(LongIterator playerChunkKeys) {
+        if (!playerChunkKeys.hasNext()) {
+            return new LongOpenHashSet(0);
+        }
         LongOpenHashSet out = new LongOpenHashSet(CHUNKS_PER_PLAYER);
         while (playerChunkKeys.hasNext()) {
             long key = playerChunkKeys.nextLong();

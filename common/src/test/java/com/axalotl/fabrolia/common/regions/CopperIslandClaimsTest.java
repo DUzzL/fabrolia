@@ -51,4 +51,22 @@ class CopperIslandClaimsTest {
         assertEquals(17, chest.logicalTick);
         assertEquals(100, source.logicalTick);
     }
+
+    @Test void addIsIdempotentAndSingleRemoveClearsCell() throws Exception {
+        var claims = new CopperIslandClaims();
+        var field = sun.misc.Unsafe.class.getDeclaredField("theUnsafe");
+        field.setAccessible(true);
+        var unsafe = (sun.misc.Unsafe) field.get(null);
+        var golem = (net.minecraft.world.entity.animal.golem.CopperGolem) unsafe.allocateInstance(
+                net.minecraft.world.entity.animal.golem.CopperGolem.class);
+        long key = 42L;
+        claims.add(key, golem);
+        claims.add(key, golem);
+        var openers = claims.openers(key);
+        assertNotNull(openers);
+        assertEquals(1, openers.length);
+        assertSame(golem, openers[0]);
+        claims.remove(key, golem);
+        assertNull(claims.openers(key));
+    }
 }

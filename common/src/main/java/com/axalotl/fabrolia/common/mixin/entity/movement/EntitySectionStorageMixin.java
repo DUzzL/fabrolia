@@ -79,6 +79,7 @@ public abstract class EntitySectionStorageMixin<T extends EntityAccess> implemen
     @WrapMethod(method = "getOrCreateSection")
     private EntitySection<T> fabrolia$guardGetOrCreate(long key, Operation<EntitySection<T>> original) {
         synchronized (fabrolia$sectionGuard) {
+            fabrolia$sectionGuard.invalidateChecksLocked(key);
             return original.call(key);
         }
     }

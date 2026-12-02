@@ -78,6 +78,9 @@ public final class CopperIslandClaims {
             index.put(key, new CopperGolem[] { golem });
             occupiedCells = keys;
         } else {
+            for (CopperGolem existing : old) {
+                if (existing == golem) return;
+            }
             var next = Arrays.copyOf(old, old.length + 1);
             next[old.length] = golem;
             index.put(key, next);
@@ -139,8 +142,15 @@ public final class CopperIslandClaims {
             }
             return window;
         } catch (Throwable failure) {
-            if (window != null) window.close();
-            throw failure;
+            if (window != null) {
+                try {
+                    window.close();
+                } catch (Throwable cleanup) {
+                    failure = FailStops.publishMergedFailure(failure, cleanup);
+                }
+            }
+            FailStops.<RuntimeException>rethrow(failure);
+            return null; // unreachable
         }
     }
 
@@ -186,13 +196,34 @@ public final class CopperIslandClaims {
         }
 
         @Override public void close() {
+            Throwable failure = null;
             for (int i = owners.size() - 1; i >= 0; i--) {
                 var owner = owners.get(i);
-                owner.containerClaimSource = null;
-                owner.clearClaim();
-                owner.unitClaim.set(false);
+                try {
+                    owner.containerClaimSource = null;
+                } catch (Throwable thrown) {
+                    failure = FailStops.publishMergedFailure(failure, thrown);
+                }
+                try {
+                    owner.clearClaim();
+                } catch (Throwable thrown) {
+                    failure = FailStops.publishMergedFailure(failure, thrown);
+                }
+                try {
+                    owner.unitClaim.set(false);
+                } catch (Throwable thrown) {
+                    failure = FailStops.publishMergedFailure(failure, thrown);
+                }
+                if (failure == null && owner.mainServiceWanted()) {
+                    try {
+                        RegionScheduler.requestMainSyncService();
+                    } catch (Throwable wakeFailure) {
+                        failure = FailStops.publishMergedFailure(failure, wakeFailure);
+                    }
+                }
             }
             owners.clear();
+            if (failure != null) FailStops.<RuntimeException>rethrow(failure);
         }
     }
 
@@ -239,6 +270,9 @@ public final class CopperIslandClaims {
         requireJoinedGlobalWork(level);
         var cover = new MainCover();
         var acquired = new ArrayList<IslandRegistry.PIsland>(2);
+        boolean escalateFence = false;
+        String fenceReason = null;
+        Throwable failure = null;
         try {
             for (;;) {
                 var owner = runtime.islandOwnerOfChunk(golem.chunkPosition().pack());
@@ -249,10 +283,10 @@ public final class CopperIslandClaims {
                 }
                 var missing = cover.missing;
                 if (missing == null || missing.retired) {
-                    // An opener moved out of its published cell. The ordinary joined
-                    // ownerless case does not require this all-island fence.
-                    AsyncIslandPlayerTicks.runFencedMainMutation("unstable copper opener",
-                            () -> runUnderMainFence(level, golem, runtime, nativeCall));
+                    // An opener moved out of its published cell, or ownership retired.
+                    // Release any individually held claims before taking the level fence.
+                    escalateFence = true;
+                    fenceReason = "unstable copper opener";
                     return;
                 }
                 acquired.ensureCapacity(acquired.size() + 1);
@@ -261,8 +295,22 @@ public final class CopperIslandClaims {
                 requireJoinedGlobalWork(level);
                 // Start again with the live position and owner, not the interrupted traversal.
             }
+        } catch (Throwable thrown) {
+            failure = RegionScheduler.publishFatalAndSelectWinner(thrown);
         } finally {
-            for (int i = acquired.size() - 1; i >= 0; i--) IslandCommands.mainRelease(acquired.get(i));
+            for (int i = acquired.size() - 1; i >= 0; i--) {
+                try {
+                    IslandCommands.mainRelease(acquired.get(i));
+                } catch (Throwable releaseFailure) {
+                    failure = FailStops.publishMergedFailure(failure, releaseFailure);
+                }
+            }
+            acquired.clear();
+        }
+        if (failure != null) FailStops.<RuntimeException>rethrow(failure);
+        if (escalateFence) {
+            AsyncIslandPlayerTicks.runFencedMainMutation(fenceReason,
+                    () -> runUnderMainFence(level, golem, runtime, nativeCall));
         }
     }
 

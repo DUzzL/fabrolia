@@ -316,7 +316,8 @@ class FullModpackMixinExportVerifierTest {
                 export.type(SERVER_ENTITY), export.type(CHUNK_MAP_TRACKED_ENTITY),
                 export.type(VMP_NEARBY_ENTITY_TRACKING),
                 readArtifactType(export.artifact(), ISLAND_ENTITY_TRACKING),
-                readArtifactType(export.artifact(), REGIONIZED_SERVER));
+                readArtifactType(export.artifact(), REGIONIZED_SERVER),
+                readArtifactType(export.artifact(), A5_PLAYER_TICKS + "$PendingLate"));
         verifyBlockPublicationComposition(
                 export.type(SERVER_CHUNK_CACHE), export.type(CHUNK_MAP),
                 export.type(PLAYER_MAP),
@@ -2305,7 +2306,7 @@ class FullModpackMixinExportVerifierTest {
     /** Final merged proof for VMP membership staging and the dual publication clock. */
     private static void verifyEntityTrackingComposition(
             ClassNode serverEntity, ClassNode tracker, ClassNode nearby,
-            ClassNode tracking, ClassNode regionizedServer) {
+            ClassNode tracking, ClassNode regionizedServer, ClassNode pendingLate) {
         MethodNode send = method(serverEntity, "sendChanges", "()V");
         MethodNode route = generatedMethod(serverEntity,
                 "$fabrolia$routeAutonomousEntityPublication");
@@ -2982,6 +2983,21 @@ class FullModpackMixinExportVerifierTest {
                         "com/axalotl/fabrolia/common/regions/IslandPlayerTurnSession",
                         "isRunningRealLate"),
                 "HANDOFF must retain the exact active late-token proof");
+        assertEquals(1, callCountByName(invariant,
+                        A5_PLAYER_TICKS + "$PendingLate",
+                        "matchesSourceOwnerLocked"),
+                "immutable late authority must verify PendingLate source ownership");
+        MethodNode matchesSourceOwner = method(pendingLate, "matchesSourceOwnerLocked",
+                "(Lcom/axalotl/fabrolia/common/regions/IslandRegistry$PIsland;)Z");
+        String ownerStamp = "com/axalotl/fabrolia/common/regions/"
+                + "IslandPlayerTurnSession$OwnerStamp";
+        for (String ownerField : List.of("playerIdentity", "listenerIdentity",
+                "islandIdentity", "islandId", "islandGeneration", "domainIdentity", "kind")) {
+            assertEquals(1, callCountByName(matchesSourceOwner, ownerStamp, ownerField),
+                    "immutable late authority must pin OwnerStamp." + ownerField);
+        }
+        assertEquals(1, callCountByName(matchesSourceOwner, ownerStamp, "matchesExactly"));
+        assertEquals(0, callCountByName(matchesSourceOwner, ownerStamp, "lifecycleEpoch"));
         assertEquals(1, callCountByName(invariant, A5_LISTENER_STATE_ACCESS,
                 "fabrolia$asyncIslandPlayerState"));
         assertEquals(0, callCountByName(invariant,

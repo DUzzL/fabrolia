@@ -853,7 +853,6 @@ public final class ParallelProcessor {
     public static void stopServerRuntime() {
         Throwable failure = null;
         isShuttingDown = true;
-        FlatOwnerTasks.closeAdmission();
         // SERVER_STOPPING runs before vanilla disconnect/save.  Close any flat
         // advancement tail even when region threading was never enabled; a live
         // RegionScheduler performs further fixed-point passes while it drains.
@@ -916,6 +915,7 @@ public final class ParallelProcessor {
             if (interrupted) Thread.currentThread().interrupt();
         }
         try {
+            FlatOwnerTasks.closeAdmission();
             failure = FlatOwnerTasks.finish(failure);
         } catch (Throwable cleanup) {
             failure = FailStops.mergeFailure(failure, cleanup);
