@@ -1,5 +1,7 @@
 package com.axalotl.fabrolia.common.mixin.utils;
 
+import com.axalotl.fabrolia.common.utils.ProximityRosterTransform;
+
 import java.util.List;
 
 public class MixinCanceller implements com.bawnorton.mixinsquared.api.MixinCanceller {
@@ -33,6 +35,14 @@ public class MixinCanceller implements com.bawnorton.mixinsquared.api.MixinCance
 
     @Override
     public boolean shouldCancel(List<String> targetClassNames, String mixinClassName) {
+        boolean cancel = shouldCancelInternal(targetClassNames, mixinClassName);
+        if (!cancel) {
+            ProximityRosterTransform.observeTargets(targetClassNames, mixinClassName);
+        }
+        return cancel;
+    }
+
+    private boolean shouldCancelInternal(List<String> targetClassNames, String mixinClassName) {
         if (mixinClassName.contains("lithium") && !mixinClassName.contains("fabrolia")) {
             LITHIUM = true;
         }
