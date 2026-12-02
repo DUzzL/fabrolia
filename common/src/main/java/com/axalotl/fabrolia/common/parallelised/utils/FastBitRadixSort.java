@@ -149,7 +149,7 @@ public final class FastBitRadixSort {
                 double dx = ex[i] - tx;
                 double dy = ey[i] - ty;
                 double dz = ez[i] - tz;
-                bits[i] = Double.doubleToRawLongBits(dx * dx + dy * dy + dz * dz);
+                bits[i] = Double.doubleToLongBits(dx * dx + dy * dy + dz * dz);
             }
         }
 

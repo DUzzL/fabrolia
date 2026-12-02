@@ -22,6 +22,7 @@ public final class IslandEntityPhaseScope implements AutoCloseable {
     private final EpochDomain domain;
     private final long epoch;
     private final IslandEntityPhaseScope previous;
+    private final Region previousRegion;
     private boolean closed;
     private Region selectedRegion;
 
@@ -34,6 +35,7 @@ public final class IslandEntityPhaseScope implements AutoCloseable {
         this.domain = island.domain;
         this.epoch = domain.epoch;
         this.previous = previous;
+        this.previousRegion = worker.currentRegion;
         this.selectedRegion = previous == null ? null : previous.selectedRegion;
     }
 
@@ -114,6 +116,7 @@ public final class IslandEntityPhaseScope implements AutoCloseable {
         if (closed || Thread.currentThread() != worker || worker.exclusiveEntityPhase != this) {
             throw new IllegalStateException("exclusive island entity scopes must close once in stack order on their worker");
         }
+        worker.currentRegion = previous == null ? previousRegion : previous.selectedRegion;
         worker.exclusiveEntityPhase = previous;
         closed = true;
     }

@@ -14,6 +14,8 @@ import org.spongepowered.asm.mixin.transformer.ClassInfo;
 import org.spongepowered.asm.mixin.transformer.ext.IExtension;
 import org.spongepowered.asm.mixin.transformer.ext.ITargetClassContext;
 import org.spongepowered.asm.mixin.transformer.ext.extensions.ExtensionCheckClass;
+import org.spongepowered.asm.mixin.transformer.ext.extensions.ExtensionCheckInterfaces;
+import org.spongepowered.asm.mixin.transformer.ext.extensions.ExtensionClassExporter;
 
 import java.util.Arrays;
 import java.util.List;
@@ -21,21 +23,30 @@ import java.util.List;
 /** Fuse just getAllPlayers().iterator(); never substitute a shared Set into mod code. */
 public final class ProximityRosterTransform implements IExtension {
     private static final String MAP = "net.minecraft.server.level.PlayerMap";
+    private static final String CHUNK_MAP = "net/minecraft/server/level/ChunkMap";
     private static final String OWNER = "net/minecraft/server/level/PlayerMap";
     private static final String ROSTER = "com/axalotl/fabrolia/common/utils/ProximityPlayerRoster";
     private static final String BOOLEAN_MAP = "it/unimi/dsi/fastutil/objects/Object2BooleanMap";
     private static final String OPEN_MAP = "it/unimi/dsi/fastutil/objects/Object2BooleanOpenHashMap";
     private static final String ITERATOR = "java/util/Iterator";
+    private static final ProximityRosterTransform INSTANCE = new ProximityRosterTransform();
+    private static volatile boolean registered;
     private static volatile boolean sawNativeMixin, sawForeignMixin;
 
-    private final ClassNode target;
+    private ProximityRosterTransform() {}
 
-    private ProximityRosterTransform(ClassNode target) { this.target = target; }
-
-    /** Plugin postApply is too early: MixinExtras still holds references to injection points.
-     * Its registration utility appends to a copy of the active list, ahead of the class verifier. */
-    public static void afterInjections(ClassNode chunkMap) {
-        MixinInternals.registerExtension(new ProximityRosterTransform(chunkMap));
+    /** Register once during Mixin bootstrap instead of mutating Mixin's non-thread-safe
+     * extension list during live classloading. Plugin postApply is too early: MixinExtras
+     * still holds references to injection points until its extension completes. */
+    public static synchronized void registerExtensionOnce() {
+        if (registered) return;
+        try {
+            if (MixinEnvironment.getDefaultEnvironment().getActiveTransformer() == null) return;
+            MixinInternals.registerExtension(INSTANCE);
+            registered = true;
+        } catch (LinkageError | RuntimeException ignored) {
+            // Standalone unit tests invoke plugin hooks without a bootstrapped Mixin service.
+        }
     }
 
     @Override public boolean checkActive(MixinEnvironment env) { return true; }
@@ -43,18 +54,22 @@ public final class ProximityRosterTransform implements IExtension {
     @Override public void export(MixinEnvironment env, String name, boolean force, ClassNode node) {}
 
     @Override public void postApply(ITargetClassContext ctx) {
-        if (ctx.getClassNode() != target) return;
-        try {
-            var active = MixinInternals.getExtensions().getActiveExtensions();
-            int i = active.indexOf(this);
-            if (i < 0) return;
-            for (i++; i < active.size(); i++) {
-                if (active.get(i).getClass() != ExtensionCheckClass.class) return;
-            }
-            fuseRead(target);
-        } finally {
-            MixinInternals.unregisterExtension(this);
+        ClassNode target = ctx.getClassNode();
+        if (!CHUNK_MAP.equals(target.name)) return;
+        var active = MixinInternals.getExtensions().getActiveExtensions();
+        int i = active.indexOf(this);
+        if (i < 0) return;
+        for (i++; i < active.size(); i++) {
+            if (!isReadOnlyMixinExtension(active.get(i))) return;
         }
+        fuseRead(target);
+    }
+
+    private static boolean isReadOnlyMixinExtension(IExtension extension) {
+        Class<?> type = extension.getClass();
+        return type == ExtensionCheckClass.class
+                || type == ExtensionCheckInterfaces.class
+                || type == ExtensionClassExporter.class;
     }
 
     /** MixinSquared visits the actual target list before preApply, including late plugin-supplied mixins. */

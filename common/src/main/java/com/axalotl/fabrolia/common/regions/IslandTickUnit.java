@@ -1462,7 +1462,13 @@ public final class IslandTickUnit {
             // The local marker is assigned by the exact successful CAS before
             // noteClaim or any other fallible work. It therefore remains the
             // release authority even if ledger publication itself fails.
-            if (claimAcquired && containerClaims != null) containerClaims.close();
+            if (claimAcquired && containerClaims != null) {
+                try {
+                    containerClaims.close();
+                } catch (Throwable releaseFailure) {
+                    failure = FailStops.publishMergedFailure(failure, releaseFailure);
+                }
+            }
             if (claimAcquired) {
                 try {
                     island.clearClaim();

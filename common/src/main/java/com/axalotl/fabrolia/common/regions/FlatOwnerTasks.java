@@ -160,7 +160,8 @@ public final class FlatOwnerTasks {
         FlatOwnerTasks generation = live;
         if (generation == null || generation.server != server) return;
         synchronized (generation.pending) {
-            if (generation.closed || generation.firstShared == null) return;
+            if (generation.closed || com.axalotl.fabrolia.common.ParallelProcessor.serverStopping(server)
+                    || generation.firstShared == null) return;
         }
         RegionScheduler.runSharedClockTurn(generation::deliverSharedCut);
     }
@@ -181,7 +182,8 @@ public final class FlatOwnerTasks {
         Delivery next;
         synchronized (pending) {
             callbackCutWaiting = false;
-            if (closed && failure == null) return null; // whole-server stop settles after both joins
+            if ((closed || com.axalotl.fabrolia.common.ParallelProcessor.serverStopping(server))
+                    && failure == null) return null; // whole-server stop settles after both joins
             next = firstShared;
             firstShared = lastShared = null;
         }

@@ -63,15 +63,17 @@ public final class CopperContainerFootprint {
         // half and query halo. Path validation constructs a source-centered navigation region
         // of max(copper's required path length 48, FOLLOW_RANGE) + 8 when it needs a path.
         int distance = golem.isPassenger() ? 1 : 32;
-        int pathRadius = (int) (Math.max(48f, (float) golem.getAttributeValue(Attributes.FOLLOW_RANGE)) + 8f);
+        int pathRadius = (int) Math.min(Integer.MAX_VALUE, Math.max(48.0, golem.getAttributeValue(Attributes.FOLLOW_RANGE)) + 8.0);
         return square(rs, source, visitor, golem.blockPosition(), Math.max(distance + TARGET_HALO, pathRadius), includeClaims);
     }
 
     private static boolean square(RegionizedServer rs, IslandRegistry.PIsland source,
                                   Predicate<IslandRegistry.PIsland> visitor, BlockPos center, int radius, boolean includeClaims) {
         int shift = rs.regionizer().grid.shift + 4;
-        int minX = (center.getX() - radius) >> shift, maxX = (center.getX() + radius) >> shift;
-        int minZ = (center.getZ() - radius) >> shift, maxZ = (center.getZ() + radius) >> shift;
+        int minX = (int) (Math.max(Integer.MIN_VALUE, (long) center.getX() - radius) >> shift);
+        int maxX = (int) (Math.min(Integer.MAX_VALUE, (long) center.getX() + radius) >> shift);
+        int minZ = (int) (Math.max(Integer.MIN_VALUE, (long) center.getZ() - radius) >> shift);
+        int maxZ = (int) (Math.min(Integer.MAX_VALUE, (long) center.getZ() + radius) >> shift);
         for (int x = minX; x <= maxX; x++) {
             for (int z = minZ; z <= maxZ; z++) {
                 // Includes committed adjacent halo cells even without materialized Regions.

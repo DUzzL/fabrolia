@@ -117,6 +117,11 @@ public final class DiskSectionAttachments {
         pin.key = key;
         pin.next = pins;
         pins = pin;
+        invalidateChecksLocked(key);
+    }
+
+    /** Caller holds this monitor. Invalidates any concurrent emptiness observation for {@code key}. */
+    public void invalidateChecksLocked(long key) {
         for (Check c = checks; c != null; c = c.next) {
             if (c.key == key) c.invalidated = true;
         }
@@ -125,10 +130,17 @@ public final class DiskSectionAttachments {
     private void release(Pin pin) {
         EntitySection<?> deferred;
         synchronized (this) {
+            if (pin.guard != this) return;
             Pin previous = null;
-            for (Pin p = pins; p != pin; p = p.next) previous = p;
-            if (previous == null) pins = pin.next;
-            else previous.next = pin.next;
+            Pin p = pins;
+            while (p != null && p != pin) {
+                previous = p;
+                p = p.next;
+            }
+            if (p == pin) {
+                if (previous == null) pins = pin.next;
+                else previous.next = pin.next;
+            }
             pin.guard = null;
             deferred = pin.deferredRemoval;
             pin.next = null;
@@ -196,9 +208,15 @@ public final class DiskSectionAttachments {
 
     private void finishCheck(Check check) {
         Check previous = null;
-        for (Check c = checks; c != check; c = c.next) previous = c;
-        if (previous == null) checks = check.next;
-        else previous.next = check.next;
+        Check c = checks;
+        while (c != null && c != check) {
+            previous = c;
+            c = c.next;
+        }
+        if (c == check) {
+            if (previous == null) checks = check.next;
+            else previous.next = check.next;
+        }
         check.next = null;
         spare = check;
     }

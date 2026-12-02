@@ -81,6 +81,7 @@ public class EntityTickListMixin implements EntityTickListSnapshotAccess, FlatEn
             fabrolia$ensureMutableActive();
             this.active.put(entity.getId(), entity);
             this.fabrolia$membershipVersion++;
+            this.fabrolia$snapshot = null;
         }
         // Region-owned entity index mirrors EntityTickList membership (no-op when the
         // region scheduler is dormant).
@@ -93,6 +94,7 @@ public class EntityTickListMixin implements EntityTickListSnapshotAccess, FlatEn
             fabrolia$ensureMutableActive();
             this.active.remove(entity.getId());
             this.fabrolia$membershipVersion++;
+            this.fabrolia$snapshot = null;
         }
         RegionScheduler.onEntityRemove(entity);
     }

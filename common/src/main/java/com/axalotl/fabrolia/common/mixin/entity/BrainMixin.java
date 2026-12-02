@@ -96,7 +96,8 @@ public class BrainMixin<E extends LivingEntity> implements CopperContainerFootpr
         for (int i = 1; i < flat.length; i += 2) {
             for (Object behavior : (Object[]) flat[i]) {
                 if (behavior instanceof CopperContainerFootprint.RetainedTarget transport) {
-                    return transport.fabrolia$retainedCopperContainerPos();
+                    BlockPos pos = transport.fabrolia$retainedCopperContainerPos();
+                    if (pos != null) return pos;
                 }
             }
         }
