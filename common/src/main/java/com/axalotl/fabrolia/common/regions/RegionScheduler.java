@@ -1565,19 +1565,63 @@ public final class RegionScheduler {
                 ParallelProcessor.tickPassengerVanillaGuarded(level, vehicle, entity, false);
                 return;
             }
-            // Per-tick datapack roots for an entity no function pass took since
-            // its last tick (Main-owned players; Main ticks lagging their island).
-            IslandFunctionHead.runMainSyncEntityPass(entity, mainClaimOwnerOf(entity), level.getServer());
-            entity.checkDespawn();
-            if (!entity.isRemoved()) {
-                if (vanillaGuarded) ParallelProcessor.tickEntityVanillaGuarded(level, entity, false);
-                else ParallelProcessor.tickEntity(level, entity, false);
-            }
+            tickMainSyncRoot(level, entity, vanillaGuarded);
+        }
+    }
+
+    private static void tickMainSyncRoot(ServerLevel level, Entity entity, boolean vanillaGuarded) {
+        // Per-tick datapack roots for an entity no function pass took since
+        // its last tick (Main-owned players; Main ticks lagging their island).
+        IslandFunctionHead.runMainSyncEntityPass(entity, mainClaimOwnerOf(entity), level.getServer());
+        entity.checkDespawn();
+        if (!entity.isRemoved()) {
+            if (vanillaGuarded) ParallelProcessor.tickEntityVanillaGuarded(level, entity, false);
+            else ParallelProcessor.tickEntity(level, entity, false);
         }
     }
 
     static void queueMainSyncTick(Entity e) {
         queueMainSyncTick(e, null, () -> true, null, false, false);
+    }
+
+    /**
+     * A ridden cart must keep its spot before the island's moving-piston tick,
+     * but its rider still belongs to Main. Park the serial pass at the cart's
+     * visit and run the vanilla tree on fenced Main. Keep that fence cost scoped
+     * to plain minecarts with a direct vanilla player rider.
+     */
+    static boolean tryTickPlayerMinecartInOrder(RegionizedServer runtime, Region region, Entity cart) {
+        if (!runtime.asyncActive
+                || cart.getClass() != net.minecraft.world.entity.vehicle.minecart.Minecart.class
+                || !IslandEntityPhaseScope.owns(region)) return false;
+        var riders = cart.getPassengers();
+        if (riders.size() != 1 || riders.getFirst().getClass() != net.minecraft.server.level.ServerPlayer.class) {
+            return false;
+        }
+        IslandRegistry.PIsland owner = region.domain.owner;
+        return IslandCommands.routeEntityOrdinal(runtime, owner, () -> {
+            // The all-island fence doesn't join global chunk callbacks. Decline
+            // before entering any tick body rather than wait on work Main may
+            // itself be pumping. This visit then retains the old MAIN_SYNC path.
+            for (RegionizedServer levelRuntime : publishedLevels()) {
+                if (levelRuntime.globalPreEntityWorkPending) return false;
+            }
+            // Another body in the same fenced batch may have invalidated this visit.
+            if (cart.isRemoved() || cart.level() != runtime.level || cart.getVehicle() != null
+                    || ((ParallelProcessor.TickGuard) cart).fabrolia$tickLease().isArrivalPending()) {
+                return true;
+            }
+            if (mainClaimOwnerOf(cart) != owner || !cart.getPassengers().equals(riders)) return false;
+            MainFallbackStats.FENCES.increment("ordered player minecart");
+            ServerLevel previous = mainCurrentLevel;
+            mainCurrentLevel = runtime.level;
+            try {
+                tickMainSyncRoot(runtime.level, cart, false);
+            } finally {
+                mainCurrentLevel = previous;
+            }
+            return true;
+        });
     }
 
     /**

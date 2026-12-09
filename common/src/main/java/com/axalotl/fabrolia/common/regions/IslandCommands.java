@@ -384,6 +384,16 @@ public final class IslandCommands {
         return routeAndPark(rs, owner, inv, body, "routed function line");
     }
 
+    /** Run a Main-owned entity turn without advancing its island's entity pass. */
+    static boolean routeEntityOrdinal(RegionizedServer rs, IslandRegistry.PIsland owner,
+                                      BooleanSupplier body) {
+        if (owner == null || exclusiveCoordinatorIsland(rs.level) != owner) {
+            throw new IllegalStateException("routed entity tick requires its exclusive island coordinator");
+        }
+        Invocation inv = new Invocation("entity_tick", null, owner.id, owner.logicalTick, "player minecart");
+        return routeAndPark(rs, owner, inv, body, "routed entity tick");
+    }
+
     private static boolean routeAndPark(RegionizedServer rs, IslandRegistry.PIsland owner,
                                         Invocation inv, BooleanSupplier body, String lane) {
         RoutedResult fut = new RoutedResult();

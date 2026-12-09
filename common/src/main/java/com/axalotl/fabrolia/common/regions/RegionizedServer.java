@@ -4608,6 +4608,9 @@ public final class RegionizedServer {
             RegionScheduler.queueMainSyncFencedTick(e, () -> fabrolia$admitFencedTick(e, lvl), null);
             return;
         }
+        if (containsPlayerTick && RegionScheduler.tryTickPlayerMinecartInOrder(this, region, e)) {
+            return;
+        }
         if (containsPlayerTick || ParallelProcessor.requiresMainThread(e)) {
             RegionScheduler.queueMainSyncTick(e);
             return;
