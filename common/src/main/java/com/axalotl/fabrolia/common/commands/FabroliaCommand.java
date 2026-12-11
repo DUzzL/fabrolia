@@ -25,11 +25,11 @@ public class FabroliaCommand {
                 .requires(com.axalotl.fabrolia.common.platform.PlatformPermission.require("command.regions.toggle", 3))
                 .then(literal("rate").then(literal("island").then(literal("here")
                         .then(net.minecraft.commands.Commands.argument("tps",
-                                com.mojang.brigadier.arguments.FloatArgumentType.floatArg(0.1f, 10000f))
+                                net.minecraft.commands.arguments.FloatArgument.floatArg(0.1f, 10000f))
                                 .executes(RegionCommand::tickRateIslandHere)))))
                 .then(literal("sprint").then(literal("island").then(literal("here")
                         .then(net.minecraft.commands.Commands.argument("ticks",
-                                com.mojang.brigadier.arguments.LongArgumentType.longArg(1, 1000000))
+                                net.minecraft.commands.arguments.LongArgument.longArg(1, 1000000))
                                 .executes(RegionCommand::tickSprintIslandHere))))));
     }
 }

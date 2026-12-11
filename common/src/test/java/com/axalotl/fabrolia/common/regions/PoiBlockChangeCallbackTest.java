@@ -69,9 +69,9 @@ class PoiBlockChangeCallbackTest {
         assertEquals(List.of(callback), executed);
     }
 
-    private static void publish(net.minecraft.resources.ResourceKey<PoiType> type, Runnable callback,
+    // 26.4: PoiTypes constants are holders (26.3: resource keys looked up here).
+    private static void publish(Holder<PoiType> holder, Runnable callback,
                                 Consumer<Runnable> vanillaExecute) throws Exception {
-        Holder<PoiType> holder = BuiltInRegistries.POINT_OF_INTEREST_TYPE.getOrThrow(type);
         Method hook = ServerLevelPortalPreparationMixin.class.getDeclaredMethod(
                 "fabrolia$trackPortalPublication",
                 MinecraftServer.class, Runnable.class, Operation.class, net.minecraft.core.BlockPos.class, Holder.class);

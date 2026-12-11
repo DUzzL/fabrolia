@@ -716,7 +716,10 @@ public final class NetherPortalPreparation {
                 for (int x = minX; x <= maxX; x++) {
                     ChunkPos chunk = new ChunkPos(x, z);
                     if (main) {
-                        CompletableFuture<?> prefetched = destination.getPoiManager().prefetch(chunk);
+                        CompletableFuture<?> prefetched = destination.getPoiManager().prefetch(x, z);
+                        // 26.4 returns null for a column that is already loaded; vanilla's
+                        // ChunkMap caller maps that to a completed future, and so do we.
+                        if (prefetched == null) prefetched = CompletableFuture.completedFuture(null);
                         if (QUIESCENT.get()) destination.getServer().managedBlock(prefetched::isDone);
                         if (!prefetched.isDone()) { awaitLoad(prefetched); ready = false; continue; }
                         prefetched.join();

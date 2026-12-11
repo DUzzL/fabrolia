@@ -31,6 +31,19 @@ public class PlatformUtils {
         return minecraftPlatform.hasPermission(source, node, level);
     }
 
+    /**
+     * The loader's node requirement ({@link MinecraftPlatform#commandRequirement}). Commands are built
+     * with it at registration, so {@link #initialize} must have run before.
+     */
+    public static java.util.function.Predicate<CommandSourceStack> commandRequirement(String node, int level) {
+        MinecraftPlatform platform = minecraftPlatform;
+        if (platform == null) {
+            throw new IllegalStateException("command requirement for " + node
+                    + " built before PlatformUtils.initialize()");
+        }
+        return platform.commandRequirement(node, level);
+    }
+
     public static PearlLanding onEnderPearlLand(net.minecraft.server.level.ServerPlayer player,
                                                 net.minecraft.world.entity.projectile.throwableitemprojectile.ThrownEnderpearl pearl,
                                                 net.minecraft.world.phys.Vec3 hitPosition,

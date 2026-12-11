@@ -119,7 +119,13 @@ public abstract class SimulationChunkTrackerMixin implements RegionTickingTracke
             this.fabrolia$mirrorSkew = authoritative - live.size();
         }
         CompletedChunkLevels previous = this.fabrolia$completedView;
-        this.fabrolia$completedView = live.publish();
+        // FIX11 26.4 (owner question 11): stamp each chunk that enters block ticking with the first tick whose
+        // block-entity phase sees it, before the new view is visible to the island workers.
+        com.axalotl.fabrolia.common.regions.NewlyTickingChunks stamps = this.fabrolia$chunkMap == null ? null
+                : ((com.axalotl.fabrolia.common.regions.NewlyTickingChunks.Access) this.fabrolia$chunkMap)
+                        .fabrolia$newlyTickingChunks();
+        this.fabrolia$completedView = stamps == null ? live.publish()
+                : live.publish(net.minecraft.server.level.ChunkLevel::isBlockTicking, stamps::entered);
         fabrolia$traceCompletedEntityTickingLoss(previous);
     }
 

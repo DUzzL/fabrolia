@@ -6,6 +6,7 @@ import org.objectweb.asm.Opcodes;
 import org.objectweb.asm.tree.AbstractInsnNode;
 import org.objectweb.asm.tree.ClassNode;
 import org.objectweb.asm.tree.FieldInsnNode;
+import org.objectweb.asm.tree.JumpInsnNode;
 import org.objectweb.asm.tree.MethodInsnNode;
 import org.objectweb.asm.tree.MethodNode;
 import org.objectweb.asm.tree.TableSwitchInsnNode;
@@ -101,8 +102,8 @@ class RealPlayerStabWiringTest {
 
         TableSwitchInsnNode actionSwitch = firstTableSwitch(handler);
         assertEquals(1, actionSwitch.min);
-        // 26.3 added CHANGE_DESTROY_DIRECTION (ninth action).
-        assertEquals(9, actionSwitch.max);
+        // 26.3 added CHANGE_DESTROY_DIRECTION (ninth action), 26.4 CANCEL_USE_ITEM (tenth).
+        assertEquals(10, actionSwitch.max);
         int stabCase = handler.instructions.indexOf(actionSwitch.labels.getFirst());
         int nextCase = handler.instructions.indexOf(actionSwitch.labels.get(1));
         int cooldown = callIndexAfter(handler,
@@ -115,7 +116,14 @@ class RealPlayerStabWiringTest {
         int attack = callIndexAfter(handler, PIERCING, "attack",
                 "(Lnet/minecraft/world/entity/LivingEntity;"
                         + "Lnet/minecraft/world/entity/EquipmentSlot;)V", componentRead);
-        int stabReturn = opcodeIndexAfter(handler, Opcodes.RETURN, attack);
+        // 26.4 compiles the switch with one shared return after it: the STAB case
+        // ends in a goto to that return (26.3: its own return).
+        int stabReturn = opcodeIndexAfter(handler, Opcodes.GOTO, attack);
+        AbstractInsnNode stabExit = instructionAt(handler, stabReturn);
+        assertTrue(stabExit instanceof JumpInsnNode jump
+                        && nextReal(jump.label) != null
+                        && nextReal(jump.label).getOpcode() == Opcodes.RETURN,
+                "the STAB case must leave the handler without running another case");
         assertTrue(ensure >= 0 && loaded > ensure && dummyRead > loaded
                         && activity > dummyRead && actionRead > activity
                         && stabCase > actionRead && cooldown > stabCase

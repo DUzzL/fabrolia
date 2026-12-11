@@ -1243,11 +1243,11 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
                                                                ServerLevel level, long pos,
                                                                ChunkStatus status) {
         String error = result == null ? "unknown fabrolia chunk result" : result.getError();
-        return (IllegalStateException) Util.pauseInIde(
-                new IllegalStateException("Chunk not there when requested: " + error
-                        + " (" + level.dimension().identifier() + " [" + ChunkPos.getX(pos)
-                        + ", " + ChunkPos.getZ(pos) + "] " + status + ", off-Main bridge, thread "
-                        + Thread.currentThread().getName() + ")"));
+        // 26.4 removed Util.pauseInIde (outside an IDE it only returned its argument).
+        return new IllegalStateException("Chunk not there when requested: " + error
+                + " (" + level.dimension().identifier() + " [" + ChunkPos.getX(pos)
+                + ", " + ChunkPos.getZ(pos) + "] " + status + ", off-Main bridge, thread "
+                + Thread.currentThread().getName() + ")");
     }
 
     @Unique
@@ -2037,7 +2037,8 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
     public void fabrolia$tickIslandChunks(RegionizedServer rs, IslandRegistry.PIsland island,
                                           long islandTime) {
         ServerLevel lvl = this.level;
-        if (FabroliaConfig.disabled || lvl.isDebug() || !lvl.tickRateManager().runsNormally()) {
+        // 26.4 removed debug worlds and the isDebug() early return of tickChunks.
+        if (FabroliaConfig.disabled || !lvl.tickRateManager().runsNormally()) {
             return;
         }
         long time = islandTime;

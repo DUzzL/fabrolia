@@ -278,7 +278,7 @@ class BlockEntityRegistrationRaceTest {
         /** Pass snapshot answer; null = every chunk block-ticking. */
         java.util.function.LongPredicate blockTicking;
         private TestLevel() {
-            super(null, null, null, null, null, null, false, 0L, null, false);
+            super(null, null, null, null, null, null, null, false);
             throw new AssertionError("constructor bypassed");
         }
         @Override public Object fabrolia$blockEntityTickerLock() { return lock; }

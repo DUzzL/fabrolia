@@ -271,6 +271,7 @@ public final class RegionizedServer {
 
     public void onLevelTickStart() {
         RegionScheduler.mainCurrentLevel = level;
+        if (ClockTrace.ENABLED) ClockTrace.levelHead(level);
         if (!failClosedMarkerChecked) {
             failClosedMarkerChecked = true;
             // Crash/trip state is SESSION-ONLY (2026-07-18 policy): a marker
@@ -430,6 +431,11 @@ public final class RegionizedServer {
     public static final int ISLAND_BFS_RADIUS = 2;
 
     private volatile boolean islandsDirty = true;
+
+    /** Design 11: a coupling group changed shape; any thread. The next level-tick head rebuilds. */
+    void requestCouplingRebuild() {
+        islandsDirty = true;
+    }
 
     /** A topology rebuild is due at the next level head. */
     boolean topologyRebuildPending() {
@@ -644,6 +650,13 @@ public final class RegionizedServer {
     /** A1 async-islands stage 1: persistent island identities + shadow clocks
      *  (see IslandRegistry / docs/ASYNC-ISLANDS.md). Main-thread only. */
     public final IslandRegistry islandRegistry = new IslandRegistry();
+    /**
+     * FIX11 26.4 (owner question 8): NeoForge's fresh block entities of global-lane chunks (and of
+     * every chunk while islands tick inside Main's phases), loaded by Main at the head of the
+     * level's {@code tickBlockEntities} ({@link FreshBlockEntities}).
+     */
+    final java.util.concurrent.ConcurrentLinkedQueue<net.minecraft.world.level.block.entity.BlockEntity>
+            freshBlockEntities = FreshBlockEntities.newQueue();
     /** Final-L snapshots for islands no longer in the registry (recorded at
      *  every rebuild + retirement) — tag resolution for late saves of chunks
      *  whose containers still name a retired island. Guarded by its own
@@ -1094,7 +1107,8 @@ public final class RegionizedServer {
                                                 + IslandCommands.claimForensics(p));
                             }
                         }
-                        if (p.waitingOnRoutedCommand) {
+                        if (p.waitingOnRoutedCommand
+                                || (p.playerOrderParked && IslandCommands.hasRoutedPending())) {
                             Throwable retryFailure =
                                     clearAllIslandClaimIntents(intentIslands, null);
                             intentIslands = null;
@@ -1105,6 +1119,24 @@ public final class RegionizedServer {
                                                 retryFailure));
                             }
                             IslandCommands.drainRoutedBatch();
+                            continue retry;
+                        }
+                        if (p.playerOrderParked) {
+                            // FIX11 c4: parked for the player order, the unit waits for observers
+                            // that have not routed their commands yet; this quiesce's intents
+                            // keep them from starting, so only the park's bound would end the
+                            // wait (players before those commands). Withdraw the intents and
+                            // claims, run the observers' bodies until the park ended, retry.
+                            Throwable retryFailure =
+                                    clearAllIslandClaimIntents(intentIslands, null);
+                            intentIslands = null;
+                            retryFailure = releaseAllIslands(retryFailure);
+                            if (retryFailure != null) {
+                                FailStops.<RuntimeException>rethrow(
+                                        RegionScheduler.publishFatalAndSelectWinner(
+                                                retryFailure));
+                            }
+                            PlayerTickOrder.awaitParkForMain(p, true);
                             continue retry;
                         }
                         IslandCommands.drainMainChunkServices();
@@ -1499,6 +1531,11 @@ public final class RegionizedServer {
         }
     }
 
+    /** FIX11 c3 (A): registrations stashed for the next fold (diagnostics). */
+    int pendingBeAddCount() {
+        return pendingBeAdds.size();
+    }
+
     /** Main, partition start: fold stashed registrations into the cell index.
      *  Long.MIN_VALUE (posless custom tickers) lands in the isolated lane's cell. */
     void drainPendingBeAdds() {
@@ -1822,6 +1859,14 @@ public final class RegionizedServer {
             }
             result.add(new Island(id, members, load));
         }
+        // Design 11: islands of one coupling group become one island before ids are published.
+        if (CouplingGroups.ENABLED) {
+            ArrayList<Island> coupled = CouplingGroups.union(this, level, result);
+            if (coupled != result) {
+                result.clear();
+                result.addAll(coupled);
+            }
+        }
 
         // Refresh the gridKey → islandId table (see field docs). Own cells first,
         // then the 8-neighbour closure — putIfAbsent so a populated cell's own id
@@ -1958,7 +2003,9 @@ public final class RegionizedServer {
         // A1: keep persistent island identities + shadow clocks in step with the
         // fresh BFS result only after every affected Region transaction retired.
         islands = result;
-        islandRegistry.applyRebuild(result, level.getGameTime());
+        long birthLead = BirthClock.leadTicks(level);
+        islandRegistry.applyRebuild(result, level.getGameTime(), birthLead,
+                BirthClock.firstDeadline(level, birthLead));
 
         // A2: (re)point every region at its timeline. Merges move absorbed
         // members onto the survivor's domain, splits move fragments onto fresh
@@ -2133,6 +2180,12 @@ public final class RegionizedServer {
                     }
                 }
             }
+        }
+        // FIX11 26.4 (owner question 8): NeoForge onLoad entries go to the owner the fresh topology
+        // gives their chunk, so that owner's unit of this tick loads them, not the one after Main's
+        // block-entity phase (FreshBlockEntities.carryAtRebuild; a no-op on Fabric).
+        if (asyncActive) {
+            FreshBlockEntities.carryAtRebuild(this);
         }
         // Task #43 — cross-dimension link detection + deadline-anchor cadence
         // coupling. Deliberately INSIDE the rebuild quiesce window (review
@@ -3293,8 +3346,9 @@ public final class RegionizedServer {
             // A8: routed commands from last tick's units execute HERE — main,
             // no claims held, one fence for the whole batch, waiter futures
             // completed after release. ≤1 tick latency for cross-island
-            // command-block commands.
-            IslandCommands.drainRoutedBatch();
+            // command-block commands. Design 12 p3: a plain boundary (no claim
+            // held), so a one-island batch may keep the frame as its lease.
+            IslandCommands.drainRoutedBatch(true);
             rebuildIslandsIfDirty();
             if (net.minecraft.world.level.Level.OVERWORLD.equals(level.dimension())) {
                 RegionScheduler.runSuccessBodyIfHealthy(TemporalControl::tickAcks);

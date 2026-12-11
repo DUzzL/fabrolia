@@ -116,7 +116,7 @@ class RaidVillageParityTest {
         Set<SectionPos> villages;
         Set<SectionPos> sectionsRead;
         Raids raids;
-        private TestLevel() { super(null, null, null, null, null, null, false, 0, null, false); }
+        private TestLevel() { super(null, null, null, null, null, null, null, false); }
         static TestLevel create() throws Exception {
             Field field = sun.misc.Unsafe.class.getDeclaredField("theUnsafe");
             field.setAccessible(true);

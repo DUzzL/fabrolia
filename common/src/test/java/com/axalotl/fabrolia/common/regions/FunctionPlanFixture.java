@@ -1,5 +1,15 @@
 package com.axalotl.fabrolia.common.regions;
 
+import com.mojang.serialization.Lifecycle;
+import net.minecraft.advancements.Advancement;
+import net.minecraft.advancements.AdvancementRequirements;
+import net.minecraft.advancements.AdvancementRewards;
+import net.minecraft.core.MappedRegistry;
+import net.minecraft.core.Registry;
+import net.minecraft.core.registries.Registries;
+import net.minecraft.resources.ResourceKey;
+import net.minecraft.world.level.storage.loot.LootTable;
+import java.util.Optional;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonParser;
 import com.mojang.serialization.JsonOps;
@@ -9,6 +19,8 @@ import net.minecraft.commands.CommandSource;
 import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.commands.Commands;
 import net.minecraft.commands.functions.CommandFunction;
+import net.minecraft.commands.functions.CommandParser;
+import net.minecraft.server.ServerFunctionLibrary;
 import net.minecraft.core.HolderLookup;
 import net.minecraft.data.registries.VanillaRegistries;
 import net.minecraft.network.chat.CommonComponents;
@@ -49,8 +61,10 @@ final class FunctionPlanFixture implements FunctionPlanner.Sources {
         SharedConstants.tryDetectVersion();
         Bootstrap.bootStrap();
         lookup = VanillaRegistries.createWorldLookup();
-        commands = new Commands(Commands.CommandSelection.DEDICATED,
-                CommandBuildContext.simple(lookup, FeatureFlags.VANILLA_SET));
+        // 26.4: ReloadableServerResources builds the commands without registries and
+        // hands their ParseBox to the function library.
+        commands = Commands.createVanilla(Commands.CommandSelection.DEDICATED,
+                CommandBuildContext.simple(FeatureFlags.VANILLA_SET));
     }
 
     static CommandSourceStack compileSource() {
@@ -65,18 +79,85 @@ final class FunctionPlanFixture implements FunctionPlanner.Sources {
     private final ArrayList<Identifier> rewards = new ArrayList<>();
     private final LinkedHashMap<Identifier, List<String>> enchantmentFunctions = new LinkedHashMap<>();
 
+    /**
+     * 26.4 resolves advancement and loot table arguments while it compiles a
+     * function, against the reloaded registries the library gets
+     * ({@code ReloadableServerRegistries.LoadResult.lookupWithUpdatedTags}). The
+     * fixture stands in for the datapack: the world lookup plus the advancements,
+     * loot tables and predicates a test declares ({@link #advancement},
+     * {@link #lootTable}, {@link #predicate}). Like a reload, the functions compile
+     * after those registries are complete (frozen), on first use of the fixture.
+     */
+    private final MappedRegistry<Advancement> advancements =
+            new MappedRegistry<>(Registries.ADVANCEMENT, Lifecycle.stable());
+    private final MappedRegistry<LootTable> lootTables =
+            new MappedRegistry<>(Registries.LOOT_TABLE, Lifecycle.stable());
+    private final MappedRegistry<LootItemCondition> predicateRegistry =
+            new MappedRegistry<>(Registries.PREDICATE, Lifecycle.stable());
+    private final LinkedHashMap<Identifier, List<String>> sources = new LinkedHashMap<>();
+    private boolean compiled;
+    private final CommandParser.Provider<CommandSourceStack> parsers;
+
     FunctionPlanFixture() {
         bootstrap();
+        java.util.Set<ResourceKey<? extends Registry<?>>> datapack =
+                java.util.Set.of(Registries.ADVANCEMENT, Registries.LOOT_TABLE, Registries.PREDICATE);
+        HolderLookup.Provider reloaded = HolderLookup.Provider.create(java.util.stream.Stream.concat(
+                lookup.listRegistries().filter(r -> !datapack.contains(r.key())),
+                java.util.stream.Stream.of(advancements, lootTables, predicateRegistry)));
+        // Vanilla's own CommandParser.Provider (ServerFunctionLibrary.parserProvider).
+        ServerFunctionLibrary library = new ServerFunctionLibrary(LevelBasedPermissionSet.GAMEMASTER,
+                reloaded, FeatureFlags.VANILLA_SET, commands.parseBox());
+        try {
+            java.lang.reflect.Field field = ServerFunctionLibrary.class.getDeclaredField("parserProvider");
+            field.setAccessible(true);
+            @SuppressWarnings("unchecked")
+            CommandParser.Provider<CommandSourceStack> provider =
+                    (CommandParser.Provider<CommandSourceStack>) field.get(library);
+            parsers = provider;
+        } catch (ReflectiveOperationException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    /** A datapack advancement that functions name (its body is irrelevant to plans). */
+    FunctionPlanFixture advancement(String id) {
+        Registry.register(advancements, ResourceKey.create(Registries.ADVANCEMENT, Identifier.parse(id)),
+                new Advancement(Optional.empty(), Optional.empty(), AdvancementRewards.EMPTY,
+                        Map.of(), AdvancementRequirements.EMPTY, false));
+        return this;
+    }
+
+    /** A datapack loot table that functions name (empty: plans never read it). */
+    FunctionPlanFixture lootTable(String id) {
+        Registry.register(lootTables, ResourceKey.create(Registries.LOOT_TABLE, Identifier.parse(id)),
+                LootTable.EMPTY);
+        return this;
     }
 
     FunctionPlanFixture function(String id, String... lines) {
         Identifier key = Identifier.parse(id);
-        List<String> source = Arrays.asList(lines);
-        CommandFunction<CommandSourceStack> fn =
-                CommandFunction.fromLines(key, commands.getDispatcher(), compileSource(), source);
+        sources.put(key, Arrays.asList(lines));
+        if (compiled) compile(key, sources.get(key));
+        return this;
+    }
+
+    /** Completes the datapack registries once and compiles every declared function. */
+    private FunctionPlanFixture compiled() {
+        if (compiled) return this;
+        compiled = true;
+        for (MappedRegistry<?> registry : List.of(advancements, lootTables, predicateRegistry)) {
+            registry.bindAllTagsToEmpty();
+            registry.freeze();
+        }
+        sources.forEach(this::compile);
+        return this;
+    }
+
+    private void compile(Identifier key, List<String> source) {
+        CommandFunction<CommandSourceStack> fn = CommandFunction.fromLines(key, parsers, source);
         functions.put(key, fn);
         irs.put(key, FunctionIR.of(key, fn, source));
-        return this;
     }
 
     FunctionPlanFixture tag(String id, String... members) {
@@ -92,6 +173,8 @@ final class FunctionPlanFixture implements FunctionPlanner.Sources {
         LootItemCondition condition = LootItemCondition.DIRECT_CODEC
                 .parse(ops, JsonParser.parseString(packJson)).getOrThrow();
         predicates.put(id, LootItemCondition.DIRECT_CODEC.encodeStart(ops, condition).getOrThrow());
+        Registry.register(predicateRegistry, ResourceKey.create(Registries.PREDICATE, Identifier.parse(id)),
+                condition);
         return this;
     }
 
@@ -106,26 +189,26 @@ final class FunctionPlanFixture implements FunctionPlanner.Sources {
     }
 
     FunctionPlan plan() {
-        return FunctionPlanner.build(this);
+        return FunctionPlanner.build(compiled());
     }
 
     CommandFunction<CommandSourceStack> fn(String id) {
-        return functions.get(Identifier.parse(id));
+        return compiled().functions.get(Identifier.parse(id));
     }
 
     @Override
     public FunctionIR.Function ir(Identifier id) {
-        return irs.get(id);
+        return compiled().irs.get(id);
     }
 
     @Override
     public CommandFunction<CommandSourceStack> function(Identifier id) {
-        return functions.get(id);
+        return compiled().functions.get(id);
     }
 
     @Override
     public Iterable<Identifier> functionIds() {
-        return functions.keySet();
+        return compiled().functions.keySet();
     }
 
     @Override

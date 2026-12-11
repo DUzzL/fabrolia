@@ -76,7 +76,9 @@ class ChunkBatchAckOwnershipTest {
         assertEquals(1, fieldCount(ack, Opcodes.PUTFIELD, SENDER,
                 "maxUnacknowledgedBatches"));
         assertEquals(1, callCount(ack, "java/lang/Double", "isNaN"));
-        assertEquals(1, callCount(ack, "net/minecraft/util/Mth", "clamp"));
+        // 26.4 clamps with Math.clamp (26.3: Mth.clamp); its bounds are the constants
+        // 0.01f and 64.0f, so it cannot throw.
+        assertEquals(1, callCount(ack, "java/lang/Math", "clamp"));
         assertEquals(0, opcodeCount(ack, Opcodes.ATHROW),
                 "the exact vanilla replay body is bounded non-throwing scalar math");
         assertEquals(1, integerConstantCount(ack, 10),

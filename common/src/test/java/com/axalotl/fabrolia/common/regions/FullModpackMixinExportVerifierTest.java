@@ -865,6 +865,10 @@ class FullModpackMixinExportVerifierTest {
                 "net/minecraft/world/level/entity/PersistentEntitySectionManager",
                 "tick", "()V", 1);
         assertServerLevelStageComposition(level, tickBody,
+                "$fabrolia$admitEntityTrackingSend",
+                "net/minecraft/server/level/ChunkMap",
+                "sendEntityChanges", "()V", 1);
+        assertServerLevelStageComposition(level, tickBody,
                 "$fabrolia$admitNeighborDebugListener",
                 "net/minecraft/world/level/redstone/CollectingNeighborUpdater",
                 "setDebugListener", "(Ljava/util/function/Consumer;)V", 2);

@@ -2,6 +2,7 @@ package com.axalotl.fabrolia.common.mixin.server;
 
 import com.axalotl.fabrolia.common.regions.IslandCommands;
 import com.axalotl.fabrolia.common.regions.RconCommandFenceScope;
+import com.axalotl.fabrolia.common.regions.PlayerTickOrder;
 import com.axalotl.fabrolia.common.regions.RegionScheduler;
 import com.axalotl.fabrolia.common.regions.RegionalPlayerEntityTicksV2;
 import com.axalotl.fabrolia.common.regions.FailStops;
@@ -112,6 +113,22 @@ public class MinecraftServerMixin {
         // the empty-server pause branch is covered even though it skips
         // tickChildren and runs tickConnection directly.
         RegionScheduler.drainDeferredLifecycleTransitionsAtPostTickBoundary(server);
+    }
+
+    /**
+     * FIX11 26.4 (item 5): between ticks Main parks in {@code waitForTasks} until the next tick
+     * unless a task arrives. A routed body deferred for the player order must not wait past its
+     * bound for that: the park ends at the earliest deferral bound, which then queues the drain.
+     */
+    @WrapOperation(
+            method = "waitForTasks()V",
+            at = @At(value = "INVOKE",
+                    target = "Ljava/util/concurrent/locks/LockSupport;parkNanos(Ljava/lang/Object;J)V"),
+            require = 1,
+            allow = 1)
+    private void fabrolia$wakeAtDeferralBound(Object blocker, long nanos, Operation<Void> original) {
+        original.call(blocker, PlayerTickOrder.clampTaskWait(nanos));
+        PlayerTickOrder.afterTaskWait((MinecraftServer) (Object) this);
     }
 
     @Inject(method = "pollTask()Z", at = @At("HEAD"), require = 1)

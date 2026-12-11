@@ -1076,6 +1076,10 @@ public final class IslandTickUnit {
                     RegionScheduler.throwWorkerFailureIfAny();
                     IslandBlockEvents.endUnitCapture(rs.level);
                     RegionScheduler.throwWorkerFailureIfAny();
+                    // FIX11 c3 (C): this island's command phases of L ran; an observer island with
+                    // players waits here for the other observers' (PlayerTickOrder).
+                    PlayerTickOrder.beforeEntityPhase(rs, island);
+                    RegionScheduler.throwWorkerFailureIfAny();
 
                     d.handlingTickPhase = false; // vanilla flips before entities
                     d.epoch++;
@@ -1307,6 +1311,8 @@ public final class IslandTickUnit {
                     // enter this queue.
                     AsyncIslandPlayerTicks.runLate(island);
                     RegionScheduler.throwWorkerFailureIfAny();
+                    // FIX11 c4 (C): the players' doTick of this tick ran (PlayerTickOrder).
+                    PlayerTickOrder.afterPlayersLate(island);
                     // Chunk-packet snapshots LAST: the tick's final coherent
                     // state, still under the unit claim (sender redesign
                     // 2026-07-14 — no per-packet claims anywhere).
@@ -1324,6 +1330,13 @@ public final class IslandTickUnit {
                 // claim/domain/capture resource is released below.
                 unitFailure = RegionScheduler.publishFatalAndSelectWinner(thrown);
             } finally {
+                // Design 12 p3: end this island's routed-command fence lease first, so that
+                // the completion below reads the fence state after Main released the frame.
+                try {
+                    IslandCommands.endLeaseAtUnitEnd(rs, island);
+                } catch (Throwable leaseFailure) {
+                    unitFailure = FailStops.publishMergedFailure(unitFailure, leaseFailure);
+                }
                 // Tail checks and state cleanup never convert a failed phase
                 // into success. Secondary cleanup failures are diagnostics on
                 // the exact primary; the island claim is released regardless.
@@ -1747,17 +1760,25 @@ public final class IslandTickUnit {
             }
         }
         long next = island.nextDeadlineNanos;
+        long traceDeadline = next;
         long nextMissedDeadlines = island.missedDeadlines;
         long nextLagNanos = island.lagNanos;
         next = (next == 0 ? startNanos : next) + tickNanos;
-        if (end - next >= tickNanos) {
-            // ≥1 FULL tick behind: genuine overload — count it and re-run
+        if (end - next >= tickNanos && catchUp(end - next, tickNanos)) {
+            // FIX11 c2 (A): ≥1 full tick behind, within vanilla's catch-up bound. The island keeps
+            // its grid and runs the late units back to back, as vanilla's Main runs late ticks
+            // (MinecraftServer.runServer): a held island (an all-island fence, a Main claim) or a
+            // late one returns to L = W together with Main instead of losing the ticks for good.
+            CATCH_UP_UNITS.increment();
+        } else if (end - next >= tickNanos) {
+            // ≥1 FULL tick behind beyond the catch-up bound (or catch-up off): count it and re-run
             // ASAP (deadline = completion time, still due at the next drive;
             // only this island slips). Sub-tick drift deliberately keeps the
             // rolled phase: a healthy unit completes ε after the 20Hz drive
             // point, and re-anchoring on that ε made the deadline oscillate
             // around the drive grid — the quiet-island starvation of the
             // 2026-07-12 a2lag run (offset=345, miss=262 on an EMPTY island).
+            if (CATCH_UP) CATCH_UP_SKIPS.increment();
             nextMissedDeadlines++;
             nextLagNanos += end - next;
             next = end;
@@ -1805,9 +1826,47 @@ public final class IslandTickUnit {
         boolean chain = rsT != null && !fenceWaiting
                 && temporal != null && temporal.chain();
         if (chain) next = end;
+        if (ClockTrace.ENABLED) {
+            ClockTrace.unit(island, startNanos, end, nextLogicalTick, traceDeadline, next,
+                    nextMissedDeadlines != island.missedDeadlines);
+        }
         return new CompletionPlan(island, rsT, temporal, chain, nextLogicalTick,
                 cost, nextEma, nextMax, nextUnitsCompleted,
                 nextMissedDeadlines, nextLagNanos, next, observedPacingGen);
+    }
+
+    /**
+     * FIX11 c2 (A): islands catch up late units like vanilla's Main
+     * ({@code -Dfabrolia.islandCatchUp=false}: the c1 rule, a unit a full tick late re-anchors the
+     * island's grid at its completion and the missed ticks are lost).
+     */
+    static final boolean CATCH_UP = Boolean.parseBoolean(System.getProperty("fabrolia.islandCatchUp", "true"));
+    /** Units run while at least one full tick behind (kept grid), and backlogs given up. */
+    static final java.util.concurrent.atomic.LongAdder CATCH_UP_UNITS = new java.util.concurrent.atomic.LongAdder();
+    static final java.util.concurrent.atomic.LongAdder CATCH_UP_SKIPS = new java.util.concurrent.atomic.LongAdder();
+
+    /**
+     * True when an island {@code behindNanos} behind its grid keeps it. Vanilla's Main skips its
+     * backlog once it is more than one second plus 20 ticks behind
+     * ({@code OVERLOADED_THRESHOLD_NANOS + 20 * tick}); below that it runs the late ticks back to back.
+     * The island uses the same bound (without vanilla's 15 s warning interval, which only delays
+     * the skip of a backlog that keeps growing).
+     */
+    static boolean catchUp(long behindNanos, long tickNanos) {
+        // FIX11 c3 (A): with the Main clock a unit late on the wall clock is not a missed tick; the
+        // deadline that follows comes from Main's tick grid (OrderIds.completionDeadline).
+        if (OrderIds.islandsOnMainClock()) return true;
+        return wallCatchUp(behindNanos, tickNanos);
+    }
+
+    /** The c2 rule on the wall-clock grid (Main clock off, or before Main published a tick). */
+    static boolean wallCatchUp(long behindNanos, long tickNanos) {
+        return CATCH_UP && behindNanos <= 1_000_000_000L + 20L * tickNanos;
+    }
+
+    static String catchUpDiagnostics() {
+        return " islandCatchUp=" + CATCH_UP + " catchUpUnits=" + CATCH_UP_UNITS.sum()
+                + " catchUpSkips=" + CATCH_UP_SKIPS.sum();
     }
 
     /** Kept as the stable reflection/test facade for a standalone completion. */

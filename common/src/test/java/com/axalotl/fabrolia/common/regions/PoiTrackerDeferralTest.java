@@ -105,7 +105,7 @@ class PoiTrackerDeferralTest {
     /** Only the resident storage probe is supplied; a pure query must never load. */
     private static final class UnloadedPoiManager extends net.minecraft.world.entity.ai.village.poi.PoiManager {
         int loadRequests;
-        private UnloadedPoiManager() { super(null, null, null, false, null, null, null); }
+        private UnloadedPoiManager() { super(null, null, null, false, null, null); }
         @Override protected java.util.Optional<net.minecraft.world.entity.ai.village.poi.PoiSection> get(long section) {
             return null;
         }

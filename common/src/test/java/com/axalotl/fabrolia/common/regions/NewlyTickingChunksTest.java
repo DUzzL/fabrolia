@@ -1,0 +1,161 @@
+package com.axalotl.fabrolia.common.regions;
+
+import it.unimi.dsi.fastutil.longs.LongArrayList;
+import org.junit.jupiter.api.Test;
+
+import java.nio.file.Files;
+import java.nio.file.Path;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+/**
+ * FIX11 26.4, owner question 11: a block entity of a chunk that has just started ticking ticks first in the tick
+ * whose block-entity phase sees the chunk ticking in vanilla. The tick numbers follow the NeoForge probe 1.3.0
+ * run c (report 4.2): the chunk attached between ticks 705 and 706, its entities became loaded in the entity
+ * management of tick 706 (after the level's block-entity phase), and vanilla ticks its block entities from 707.
+ */
+final class NewlyTickingChunksTest {
+    private static final long CHUNK = NewlyTickingChunks.key(16, 0);
+    private static final long OTHER = NewlyTickingChunks.key(17, 1);
+
+    @Test
+    void aChangeAfterTheLevelsBlockEntitySlotIsSeenFromTheNextTick() {
+        NewlyTickingChunks chunks = new NewlyTickingChunks(null);
+        chunks.mainSlot(706, Long.MAX_VALUE);
+        chunks.entered(CHUNK, 706);                 // entity management of 706, or between ticks 706 and 707
+        long held = NewlyTickingChunks.HELD.sum();
+        assertFalse(chunks.ticksAt(CHUNK, 706), "the island's pass of 706, run after Main's tail of 706, waits");
+        assertEquals(held + 1, NewlyTickingChunks.HELD.sum());
+        assertTrue(chunks.ticksAt(CHUNK, 707), "vanilla's block-entity phase of 707 sees the chunk ticking");
+        assertTrue(chunks.ticksAt(CHUNK, 900));
+    }
+
+    @Test
+    void aChangeBeforeTheLevelsBlockEntitySlotIsSeenInThatTick() {
+        NewlyTickingChunks chunks = new NewlyTickingChunks(null);
+        chunks.mainSlot(705, Long.MAX_VALUE);
+        chunks.entered(CHUNK, 706);                 // chunk source tick of 706, before the slot of 706
+        assertTrue(chunks.ticksAt(CHUNK, 706));
+        assertFalse(chunks.ticksAt(CHUNK, 705), "an island that is behind does not tick it before 706 either");
+    }
+
+    @Test
+    void chunksWithoutAStampTickAsBefore() {
+        NewlyTickingChunks chunks = new NewlyTickingChunks(null);
+        assertTrue(chunks.ticksAt(CHUNK, 1), "no stamps at all");
+        chunks.mainSlot(706, Long.MAX_VALUE);
+        chunks.entered(CHUNK, 706);
+        assertTrue(chunks.ticksAt(OTHER, 706), "another chunk is not held back");
+    }
+
+    @Test
+    void theNewestStampOfAChunkCounts() {
+        NewlyTickingChunks chunks = new NewlyTickingChunks(null);
+        chunks.mainSlot(705, Long.MAX_VALUE);
+        chunks.entered(CHUNK, 706);                 // simulation level enters block ticking: 706
+        chunks.mainSlot(706, Long.MAX_VALUE);
+        chunks.entered(CHUNK, 706);                 // entities loaded after the slot: 707
+        assertFalse(chunks.ticksAt(CHUNK, 706));
+        assertTrue(chunks.ticksAt(CHUNK, 707));
+    }
+
+    @Test
+    void aStampIsDroppedOnceEveryIslandOfTheLevelIsPastIt() {
+        NewlyTickingChunks chunks = new NewlyTickingChunks(null);
+        chunks.mainSlot(706, Long.MAX_VALUE);
+        chunks.entered(CHUNK, 706);                 // 707
+        chunks.mainSlot(709, 706);                  // an island still has to run its unit of 706
+        chunks.entered(OTHER, 709);                 // 710
+        long pruned = NewlyTickingChunks.PRUNED.sum();
+        chunks.mainSlot(710, 706);                  // an island still has to run its unit of 706
+        assertEquals(2, chunks.size(), "an island behind the stamp still needs it");
+        chunks.mainSlot(711, 707);
+        assertEquals(1, chunks.size());
+        assertEquals(pruned + 1, NewlyTickingChunks.PRUNED.sum());
+        assertTrue(chunks.ticksAt(CHUNK, 707));
+        chunks.mainSlot(712, Long.MAX_VALUE);       // no island: Main's own tick bounds it
+        assertEquals(0, chunks.size());
+    }
+
+    @Test
+    void pastTheCapOnlyOldStampsAreDroppedAndCounted() {
+        NewlyTickingChunks chunks = new NewlyTickingChunks(null);
+        chunks.mainSlot(100, Long.MAX_VALUE);
+        for (int i = 0; i <= NewlyTickingChunks.CAP; i++) chunks.entered(NewlyTickingChunks.key(i, 1_000), 100);
+        chunks.entered(CHUNK, 5_000);               // a fresh stamp (5000: before the slot of 5000)
+        long dropped = NewlyTickingChunks.DROPPED.sum();
+        chunks.mainSlot(5_001, 0);                  // an island far behind keeps every stamp...
+        assertEquals(1, chunks.size(), "...but the cap drops the stamps older than CAP_KEEP_TICKS");
+        assertEquals(dropped + NewlyTickingChunks.CAP + 1, NewlyTickingChunks.DROPPED.sum());
+        assertFalse(chunks.ticksAt(CHUNK, 4_999));
+        assertTrue(chunks.ticksAt(CHUNK, 5_000));
+    }
+
+    @Test
+    void thePublishedViewReportsOnlyChunksThatEnterTheLevelSet() {
+        CompletedChunkLevels.Builder builder = new CompletedChunkLevels.Builder((byte) 33);
+        java.util.function.IntPredicate blockTicking = level -> level <= 32;
+        long a = CompletedChunkLevels.pack(16, 0);
+        long b = CompletedChunkLevels.pack(17, 1);
+        long far = CompletedChunkLevels.pack(-400, 900);
+        LongArrayList entered = new LongArrayList();
+
+        builder.set(a, (byte) 31);
+        builder.publish(blockTicking, entered::add);
+        assertEquals(LongArrayList.of(a), entered, "an absent page counts as the default level");
+
+        entered.clear();
+        builder.set(a, (byte) 30);                  // stays inside
+        builder.set(b, (byte) 33);                  // stays outside (default)
+        builder.set(far, (byte) 34);                // outside
+        builder.publish(blockTicking, entered::add);
+        assertTrue(entered.isEmpty(), "no chunk entered");
+
+        entered.clear();
+        builder.set(a, (byte) 33);                  // leaves: never reported
+        builder.set(far, (byte) 32);                // enters
+        CompletedChunkLevels view = builder.publish(blockTicking, entered::add);
+        assertEquals(LongArrayList.of(far), entered);
+        assertEquals(32, view.get(far));
+        assertEquals(33, view.get(a));
+    }
+
+    @Test
+    void theHooksStampBeforeTheChangeIsVisibleAndTheGateReadsAfterVanilla() throws Exception {
+        String tracker = source("mixin/server/SimulationChunkTrackerMixin.java");
+        assertTrue(tracker.contains("this.fabrolia$completedView = stamps == null ? live.publish()\n"
+                        + "                : live.publish(net.minecraft.server.level.ChunkLevel::isBlockTicking, stamps::entered);"),
+                "the simulation view is published after its entering chunks are stamped");
+
+        String manager = source("mixin/server/PersistentEntitySectionManagerMixin.java");
+        int wrap = manager.indexOf("@com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation(method = \"processPendingLoads\"");
+        int stamp = manager.indexOf("if (stamps != null && map.get(chunkKey) != status) stamps.entered(chunkKey);", wrap);
+        int put = manager.indexOf("return original.call(map, chunkKey, status);", stamp);
+        assertTrue(wrap > 0 && stamp > wrap && put > stamp, "entities loaded: stamped before the status is put");
+
+        String level = source("mixin/world/ServerLevelMixin.java");
+        assertTrue(level.contains(".fabrolia$setNewlyTickingChunks(com.axalotl.fabrolia.common.regions.NewlyTickingChunks.of(this.getLevel()));"),
+                "the level hands its stamps to its entity manager");
+
+        String chunkMap = source("mixin/server/ChunkMapMixin.java");
+        int create = chunkMap.indexOf("fabrolia$newlyTicking = new com.axalotl.fabrolia.common.regions.NewlyTickingChunks(this.level);");
+        int bind = chunkMap.indexOf(".fabrolia$setChunkMap((ChunkMap) (Object) this);", create);
+        assertTrue(create > 0 && bind > create, "the stamps exist before the tracker can publish to them");
+
+        String chunk = source("mixin/world/LevelChunkMixin.java");
+        int gate = chunk.indexOf("@com.llamalad7.mixinextras.injector.ModifyReturnValue(method = \"isTicking(Lnet/minecraft/core/BlockPos;)Z\"");
+        int read = chunk.indexOf("return com.axalotl.fabrolia.common.regions.NewlyTickingChunks.ticksAt(serverLevel, ChunkPos.pack(pos));", gate);
+        assertTrue(gate > 0 && read > gate, "the stamp is read after vanilla's own inputs, and only when they say ticking");
+
+        String slot = source("mixin/world/LevelMixin.java");
+        int mark = slot.indexOf("com.axalotl.fabrolia.common.regions.NewlyTickingChunks.atMainSlot(serverLevel);");
+        int tick = slot.indexOf(".tickPartitioned((Level) (Object) this)", mark);
+        assertTrue(mark > 0 && tick > mark, "Main marks its block-entity slot before it ticks");
+    }
+
+    private static String source(String path) throws Exception {
+        return Files.readString(Path.of("src/main/java/com/axalotl/fabrolia/common/" + path));
+    }
+}

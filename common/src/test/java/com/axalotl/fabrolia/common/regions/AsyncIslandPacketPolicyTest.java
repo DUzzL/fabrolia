@@ -110,10 +110,12 @@ class AsyncIslandPacketPolicyTest {
     void exactMinecraft263SurfaceAndEveryPolicyRowArePinnedBothWays() throws Exception {
         byte[] gameBytes = classBytes(ServerGamePacketListenerImpl.class);
         byte[] commonBytes = classBytes(ServerCommonPacketListenerImpl.class);
-        assertEquals("b963daf1a78106f08397f54c3fdefeda512a65b8f058031394c99b0e84a4ca8c",
-                sha256(gameBytes), "ServerGamePacketListenerImpl is not the audited 26.3 class");
-        assertEquals("e5f7229b060a9f50b5754e4c1a9d371af835377f5cb230f30167362e44ae30f4",
-                sha256(commonBytes), "ServerCommonPacketListenerImpl is not the audited 26.3 class");
+        assertEquals("77904e59bac5ec870a6bad205ce6caf9b75d04f991e141ed5d450dbad5c0f848",
+                sha256(gameBytes), "ServerGamePacketListenerImpl is not the audited 26.4 class");
+        // 26.4 common listener: ClientDebugInfo (brand, mod list), handleCustomPayload
+        // ensures the server thread, disconnect no longer joins Main, disconnectForShutdown.
+        assertEquals("ef8794c3a8b88c71ba7990f6a94d99b87eef9123ebc6af197bbe18caa15fa1c5",
+                sha256(commonBytes), "ServerCommonPacketListenerImpl is not the audited 26.4 class");
 
         Set<Class<?>> actualSurface = effectivePacketParameterTypes(
                 read(gameBytes), read(commonBytes));

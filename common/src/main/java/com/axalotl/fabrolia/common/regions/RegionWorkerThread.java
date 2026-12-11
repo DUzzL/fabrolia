@@ -29,6 +29,13 @@ public final class RegionWorkerThread extends Thread {
     /** Ownership partition of the owner-local function body this thread is
      *  executing ({@link IslandFunctionScope}); thread-confined, null outside. */
     FunctionPartition functionScope;
+    /** Design 12: a command-state command runs inline on this worker (CommandState). */
+    public boolean commandStateInline;
+    /** FIX11 c2 (B1): depth of the island command-block run on this worker ({@link CommandState#islandRun}). */
+    int commandStateRunDepth;
+    /** The run holds the command-state write side (taken at its first inline command), since when. */
+    boolean commandStateRunHeld;
+    long commandStateRunHeldSince;
 
     /** Thread-confined FULL-chunk lookup cache ({@link WorkerChunkCache});
      *  cleared after every worker step. */

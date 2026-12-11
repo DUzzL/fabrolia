@@ -1,6 +1,5 @@
 package com.axalotl.fabrolia.common.regions;
 
-import com.mojang.brigadier.CommandDispatcher;
 import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.commands.FunctionInstantiationException;
 import net.minecraft.commands.functions.CommandFunction;
@@ -163,9 +162,7 @@ final class FunctionReloadTransactionTest {
             }
 
             @Override
-            public InstantiatedFunction<CommandSourceStack> instantiate(
-                    CompoundTag arguments,
-                    CommandDispatcher<CommandSourceStack> dispatcher)
+            public InstantiatedFunction<CommandSourceStack> instantiate(CompoundTag arguments)
                     throws FunctionInstantiationException {
                 return null;
             }

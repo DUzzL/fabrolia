@@ -27,11 +27,12 @@ public abstract class RunFunctionMixin {
                             + "Lnet/minecraft/commands/CommandSourceStack;)V"),
             require = 1,
             allow = 1)
-    private void fabrolia$runOnOwnerOrFencedMain(ServerFunctionManager manager,
-                                                 CommandFunction<CommandSourceStack> function,
+    private void fabrolia$runOnOwnerOrFencedMain(CommandFunction<CommandSourceStack> function,
                                                  CommandSourceStack source,
                                                  Operation<Void> original) {
+        // 26.4: execute is static; the server's manager is the one apply() resolved the function from.
+        ServerFunctionManager manager = source.getServer().getFunctions();
         EnchantmentFunctionRouting.execute(source.getLevel(), manager, function, source,
-                () -> original.call(manager, function, source));
+                () -> original.call(function, source));
     }
 }

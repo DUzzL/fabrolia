@@ -5,6 +5,7 @@ import com.axalotl.fabrolia.common.regions.FunctionAnalyzer;
 import com.axalotl.fabrolia.common.regions.FunctionFenceDiag;
 import com.axalotl.fabrolia.common.regions.FunctionLibraryAnalysisAccess;
 import com.axalotl.fabrolia.common.regions.FunctionPartition;
+import com.axalotl.fabrolia.common.regions.FunctionTickTagAccess;
 import com.axalotl.fabrolia.common.regions.IslandFunctionHead;
 import com.axalotl.fabrolia.common.regions.IslandFunctionScope;
 import com.axalotl.fabrolia.common.regions.RegionScheduler;
@@ -50,7 +51,7 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
  * partition's ownership guards; anything else is a fail-stop.
  */
 @Mixin(ServerFunctionManager.class)
-public abstract class ServerFunctionManagerMixin {
+public abstract class ServerFunctionManagerMixin implements FunctionTickTagAccess {
 
     // Seconds, not 50 ms (audit D-01): a unit running past the budget fail-stopped
     // the server for an ordinary command (OP sign click, mod server.execute, a
@@ -63,6 +64,11 @@ public abstract class ServerFunctionManagerMixin {
 
     @org.spongepowered.asm.mixin.Unique
     private boolean fabrolia$inTickTag;
+
+    @Override
+    public boolean fabrolia$inTickTag() {
+        return fabrolia$inTickTag;
+    }
 
     /** True while the {@code #minecraft:tick} tag itself (not {@code #load}) executes. */
     @org.spongepowered.asm.mixin.Unique
@@ -153,6 +159,9 @@ public abstract class ServerFunctionManagerMixin {
      *  functions then share instead of each quiescing every island again. */
     @WrapMethod(method = "tick")
     private void fabrolia$markTickTag(Operation<Void> original) {
+        if (com.axalotl.fabrolia.common.regions.ClockTrace.ENABLED) {
+            com.axalotl.fabrolia.common.regions.ClockTrace.mainEdge("head");
+        }
         boolean[] window = new boolean[1];
         Throwable failure = null;
         try {
@@ -169,6 +178,17 @@ public abstract class ServerFunctionManagerMixin {
             com.axalotl.fabrolia.common.regions.FunctionPlan plan = FunctionAnalyzer.plan();
             boolean functionsQueued = runs
                     && (this.postReload || fabrolia$mainResidentTicking(plan, islands));
+            boolean mainRoots = runs && islands && fabrolia$anyMainResidentRoot(plan);
+            // FIX11 c4 (C): vanilla runs the #tick roots after every player's doTick of the last
+            // tick. When a Main-resident root can observe a player, wait (bounded) for the player
+            // islands. Not inside a success body: its causal token would make the wait's drains
+            // skip; a failure lands in the catch below like the window's.
+            com.axalotl.fabrolia.common.regions.PlayerTickOrder.beforeMainHead(this.server,
+                    mainRoots && fabrolia$mainRootObservesPlayers(plan));
+            // FIX11 c2 (B): the Main-resident roots (and a reload's #load) run before every block
+            // tick of this tick in vanilla: their fence or window lands as a head write.
+            com.axalotl.fabrolia.common.regions.OrderIds.functionTickBegins(
+                    runs && islands && (this.postReload || mainRoots));
             RegionScheduler.runSuccessBodyIfHealthy(() -> window[0] =
                     com.axalotl.fabrolia.common.parallelised.advancement
                             .AdvancementBuffer.beginTickHeadWindow(functionsQueued));
@@ -196,6 +216,7 @@ public abstract class ServerFunctionManagerMixin {
             failure = com.axalotl.fabrolia.common.parallelised.advancement
                     .AdvancementBuffer.endTickHeadWindow(failure);
         }
+        com.axalotl.fabrolia.common.regions.OrderIds.functionTickEnds();
         if (failure == null) {
             try {
                 // Marker restoration is mandatory cleanup outside the body's
@@ -210,14 +231,48 @@ public abstract class ServerFunctionManagerMixin {
         }
     }
 
+    /** FIX11 c2 (B): whether a #tick root of this tick runs on Main (not an island head root). */
+    @org.spongepowered.asm.mixin.Unique
+    private boolean fabrolia$anyMainResidentRoot(com.axalotl.fabrolia.common.regions.FunctionPlan plan) {
+        for (CommandFunction<CommandSourceStack> f : this.ticking) {
+            if (plan.partitionedTickRoot(f) == null) return true;
+        }
+        return false;
+    }
+
+    /** FIX11 c4 (C): whether a Main-resident #tick root of this tick can observe a player. */
+    @org.spongepowered.asm.mixin.Unique
+    private boolean fabrolia$mainRootObservesPlayers(com.axalotl.fabrolia.common.regions.FunctionPlan plan) {
+        for (CommandFunction<CommandSourceStack> f : this.ticking) {
+            if (plan.partitionedTickRoot(f) == null
+                    && com.axalotl.fabrolia.common.regions.PlayerTickOrder.rootObservesPlayers(plan, f)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /** Whether any #tick function of this tick still runs as a whole on Main. */
     @org.spongepowered.asm.mixin.Unique
     private boolean fabrolia$mainResidentTicking(
             com.axalotl.fabrolia.common.regions.FunctionPlan plan, boolean islands) {
+        int resident = 0;
+        boolean allCommandState = true;
         for (CommandFunction<CommandSourceStack> f : this.ticking) {
-            if (!islands || plan.partitionedTickRoot(f) == null) return true;
+            if (!islands) return true;
+            if (plan.partitionedTickRoot(f) != null) continue;
+            resident++;
+            if (!plan.commandStateOk(f)) allCommandState = false;
         }
-        return false;
+        // FIX11: a single Main-resident root that is command state runs in its own command-state
+        // window instead of under the tick head's sticky fence. Two or more keep the sticky fence:
+        // vanilla runs the whole tag before any command block of the tick, and separate windows
+        // would let a command island run a unit between two roots.
+        if (resident == 1 && allCommandState
+                && com.axalotl.fabrolia.common.regions.CommandState.FUNCTIONS_ENABLED) {
+            return false;
+        }
+        return resident > 0;
     }
 
     @WrapMethod(method = "executeTagFunctions", require = 1, allow = 1)
@@ -237,6 +292,7 @@ public abstract class ServerFunctionManagerMixin {
      * The tick tag's own dispatch of each root. A partitioned root is island
      * head work: Main runs only its remainder partition, unfenced, at this
      * exact vanilla position between the Main-resident roots.
+     * 26.4: {@code execute} is static, so the invoke carries no receiver.
      */
     @com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation(
             method = "executeTagFunctions",
@@ -246,8 +302,7 @@ public abstract class ServerFunctionManagerMixin {
                             + "Lnet/minecraft/commands/CommandSourceStack;)V"),
             require = 1,
             allow = 1)
-    private void fabrolia$partitionTickRoot(ServerFunctionManager self,
-                                            CommandFunction<CommandSourceStack> function,
+    private void fabrolia$partitionTickRoot(CommandFunction<CommandSourceStack> function,
                                             CommandSourceStack sender, Operation<Void> original) {
         if (fabrolia$inTickFunctionsTag && IslandCommands.requiresMainFence()) {
             com.axalotl.fabrolia.common.regions.FunctionPlan.RootPlan root =
@@ -257,22 +312,28 @@ public abstract class ServerFunctionManagerMixin {
                 return;
             }
         }
-        original.call(self, function, sender);
+        original.call(function, sender);
     }
 
+    /**
+     * 26.4 made {@code execute} static (it never read manager state in 26.3
+     * either). The server's single manager stands in for the former receiver:
+     * the exact-object proof and the tick-tag marker read it, as before.
+     */
     @WrapMethod(method = "execute")
-    private void fabrolia$fenceFunction(CommandFunction<CommandSourceStack> function,
-                                        CommandSourceStack source, Operation<Void> original) {
+    private static void fabrolia$fenceFunction(CommandFunction<CommandSourceStack> function,
+                                               CommandSourceStack source, Operation<Void> original) {
+        MinecraftServer server = source.getServer();
         if (Thread.currentThread() instanceof RegionWorkerThread) {
             // C3 (also for C2 owner-local rewards): a worker runs only a body the
             // exact active plan proves owner-local, under the live-generation
             // lease and inside its partition's ownership guards. Anything else
             // would run unfenced next to live islands: fail-stop.
             boolean ran = FunctionAnalyzer.withExactOwnerLocalProof(
-                    (ServerFunctionManager) (Object) this, function, proven -> {
+                    server.getFunctions(), function, proven -> {
                         if (!proven) return false;
                         FunctionPartition partition =
-                                IslandFunctionScope.partitionOfCurrentWorker(this.server);
+                                IslandFunctionScope.partitionOfCurrentWorker(server);
                         RegionScheduler.commitSuccessIfHealthy(
                                 FunctionFenceDiag.WORKER_OWNER_LOCAL::increment);
                         IslandFunctionScope.run(partition, () -> RegionScheduler
@@ -328,13 +389,35 @@ public abstract class ServerFunctionManagerMixin {
                     () -> original.call(function, source));
             return;
         }
+        // FIX11: a dispatch nested in a command-state window (it holds the write side and the
+        // command islands' claims) runs in place only when the active plan proves the function
+        // command state. Anything else would need the fence, which must not be taken while
+        // island readers can block on the write side.
+        if (com.axalotl.fabrolia.common.regions.CommandState.mainWindowHeld()) {
+            if (!FunctionAnalyzer.plan().commandStateOk(function)) {
+                IslandCommands.publishAndPropagate(new IllegalStateException("function "
+                        + function.id() + " dispatched inside a command-state window is not command state"));
+                return;
+            }
+            RegionScheduler.runSuccessBodyIfHealthy(
+                    () -> original.call(function, source));
+            return;
+        }
         // Prepare every fallible receipt before acquiring the global fence.
         // Once quiesce succeeds, the cleanup envelope starts immediately.
         boolean sticky = com.axalotl.fabrolia.common.parallelised.advancement
                 .AdvancementBatchScope.rewardFunctionActive();
+        // FIX11 (D12 plan step 3): a function whose whole call closure is command state runs in
+        // the command-state window (landing, command-island claims, write side; each step
+        // bounded) instead of the all-island fence. False: nothing ran, the fence follows.
+        if (!sticky && com.axalotl.fabrolia.common.regions.CommandState.tryMainFunction(
+                FunctionAnalyzer.plan().commandState(function),
+                () -> original.call(function, source))) {
+            return;
+        }
         boolean[] stickyArmed = new boolean[1];
         Throwable failure = null;
-        boolean cleanMainRoot = fabrolia$inTickTag
+        boolean cleanMainRoot = ((FunctionTickTagAccess) server.getFunctions()).fabrolia$inTickTag()
                 || IslandCommands.inMainScheduledFunctionCallback()
                 || sticky;
         boolean took = cleanMainRoot

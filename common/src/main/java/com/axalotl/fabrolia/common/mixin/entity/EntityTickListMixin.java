@@ -77,12 +77,18 @@ public class EntityTickListMixin implements EntityTickListSnapshotAccess {
     private void add(Entity entity, Operation<Void> original) {
         synchronized (this) {
             fabrolia$ensureMutableActive();
-            this.active.put(entity.getId(), entity);
-            this.fabrolia$membershipVersion++;
+            fabrolia$putActive(entity);
         }
         // Region-owned entity index mirrors EntityTickList membership (no-op when the
         // region scheduler is dormant).
         RegionScheduler.onEntityAdd(entity);
+    }
+
+    @Unique
+    private Entity fabrolia$putActive(Entity entity) {
+        Entity previous = this.active.put(entity.getId(), entity);
+        this.fabrolia$membershipVersion++;
+        return previous;
     }
 
     @WrapMethod(method = "remove")

@@ -576,6 +576,9 @@ public abstract class ServerPlayerMixin extends Player implements
     @WrapMethod(method = "tick()V")
     private void fabrolia$accountPlayerTick(Operation<Void> original) {
         ServerPlayer self = (ServerPlayer) (Object) this;
+        if (com.axalotl.fabrolia.common.regions.ClockTrace.ENABLED) {
+            com.axalotl.fabrolia.common.regions.ClockTrace.playerBody('E', self);
+        }
         com.axalotl.fabrolia.common.regions.AsyncIslandPlayerTicks
                 .markServerPlayerTickEntered(self);
         Throwable failure = null;
@@ -586,6 +589,15 @@ public abstract class ServerPlayerMixin extends Player implements
                     .publishFatalAndSelectWinner(bodyFailure);
         }
         if (failure != null) FailStops.<RuntimeException>rethrow(failure);
+    }
+
+    /** Diagnostic only ({@code -Dfabrolia.debug.clockTrace}): where and when a player's doTick runs. */
+    @org.spongepowered.asm.mixin.injection.Inject(method = "doTick()V",
+            at = @org.spongepowered.asm.mixin.injection.At("HEAD"))
+    private void fabrolia$traceDoTick(org.spongepowered.asm.mixin.injection.callback.CallbackInfo ci) {
+        if (com.axalotl.fabrolia.common.regions.ClockTrace.ENABLED) {
+            com.axalotl.fabrolia.common.regions.ClockTrace.playerBody('D', (ServerPlayer) (Object) this);
+        }
     }
 
     @WrapMethod(method = "startRiding(Lnet/minecraft/world/entity/Entity;ZZ)Z")

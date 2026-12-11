@@ -158,6 +158,27 @@ class AutonomousPacerTicketStateTest {
         assertTrue(state.begin(future));
     }
 
+    /** FIX10 write landing, P: a landing pulls a queued ticket below its boundary to now. */
+    @Test
+    void aLandingPullsOnlyAQueuedTicketBelowItsBoundaryAndKeepsItsDeadline() {
+        TemporalControl.Pacer.TicketState state = new TemporalControl.Pacer.TicketState();
+        var queued = state.arm(51, 5_000, 5_000, false);
+        assertNull(state.prepareLandingPull(52, 1_000, 6_000), "another pacing generation");
+        assertNull(state.prepareLandingPull(51, 1_000, 5_000), "a deadline at the boundary waits for it");
+        assertNull(state.prepareLandingPull(51, 5_000, 6_000), "a ticket already due fires anyway");
+        var pulled = state.prepareLandingPull(51, 1_000, 6_000);
+        assertNotNull(pulled);
+        assertEquals(1_000, pulled.fireAtNanos(), "it fires now");
+        assertEquals(5_000, pulled.deadlineNanos(), "and keeps its deadline");
+        assertTrue(pulled.id() > queued.id(), "the pull supersedes the queued ticket once accepted");
+        assertTrue(state.begin(queued), "preparing a pull changes nothing until it is accepted");
+        assertNull(state.prepareLandingPull(51, 1_000, 6_000), "an in-flight attempt is not queued");
+        assertTrue(state.finish(queued.id()));
+        var unpaced = state.arm(51, 0, 2_000, false);
+        assertNotNull(unpaced);
+        assertNull(state.prepareLandingPull(51, 1_000, 6_000), "a ticket without a deadline is not pulled");
+    }
+
     @Test
     void normalStopRetiresTheExactDaemonAndAllowsAFreshOwner() throws Exception {
         TemporalControl.Pacer pacer = new TemporalControl.Pacer();

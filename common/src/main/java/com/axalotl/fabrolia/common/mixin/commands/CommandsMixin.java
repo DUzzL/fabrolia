@@ -12,9 +12,9 @@ import com.axalotl.fabrolia.common.regions.RegionalPlayerEntityTicksV2;
 import com.axalotl.fabrolia.common.regions.FailStops;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
-import com.mojang.brigadier.ParseResults;
 import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.commands.Commands;
+import net.minecraft.commands.ParseBox;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.TickTask;
 import org.spongepowered.asm.mixin.Mixin;
@@ -99,6 +99,25 @@ public abstract class CommandsMixin {
                     () -> original.call(source, command));
             return;
         }
+        if (com.axalotl.fabrolia.common.regions.CommandState.mainWindowHeld()) {
+            // Inside a command-state window this thread holds the write lock
+            // and the command islands' claims: only a command-state command
+            // may run here; anything else would need the fence (fail-stop).
+            if (!com.axalotl.fabrolia.common.regions.CommandState.nestedAllowed(command)) {
+                IslandCommands.publishAndPropagate(new IllegalStateException(
+                        "command dispatched inside a command-state window is not command state: " + command));
+                return;
+            }
+            RegionScheduler.runSuccessBodyIfHealthy(
+                    () -> original.call(source, command));
+            return;
+        }
+        // Design 12: a command-state-only command runs under the command-state
+        // write lock instead of the all-island fence (bounded wait, else fence).
+        if (com.axalotl.fabrolia.common.regions.CommandState.tryMainInline(
+                command, () -> original.call(source, command))) {
+            return;
+        }
         boolean took = cleanMainRoot
                 ? IslandCommands.quiesceAllExcept(null)
                 : IslandCommands.quiesceAllExcept(null, FENCE_TRY_NANOS);
@@ -127,33 +146,52 @@ public abstract class CommandsMixin {
      * performPrefixedCommand therefore left every player command outside A8's
      * global ownership window.  Keep this exact descriptor independently pinned;
      * the prefixed path re-enters here with fenceWindowHeld and does not reacquire.
+     *
+     * <p>26.4: the overload is static, {@code (CommandSourceStack, ParseBox.Result,
+     * String)}; the source is an explicit argument instead of the parse context's
+     * source, and the play listener's capability edge is keyed by that source.
      */
     @WrapMethod(
-            method = "performCommand(Lcom/mojang/brigadier/ParseResults;"
+            method = "performCommand(Lnet/minecraft/commands/CommandSourceStack;"
+                    + "Lnet/minecraft/commands/ParseBox$Result;"
                     + "Ljava/lang/String;)V",
             require = 1,
             allow = 1)
-    private void fabrolia$fenceParsedMainCommands(
-            ParseResults<CommandSourceStack> parsed, String command,
+    private static void fabrolia$fenceParsedMainCommands(
+            CommandSourceStack source, ParseBox.Result parsed, String command,
             Operation<Void> original) {
-        MinecraftServer server = parsed.getContext().getSource().getServer();
+        MinecraftServer server = source.getServer();
         if (fabrolia$isForeignCommand(server)) {
             fabrolia$runForeignCommand(server,
-                    () -> ((Commands) (Object) this).performCommand(parsed, command));
+                    () -> Commands.performCommand(source, parsed, command));
             return;
         }
         boolean cleanPlayerRoot = PlayerCommandFenceScope.claimParsedCommand(
-                (Commands) (Object) this, parsed, command);
+                source, parsed, command);
         if (Thread.currentThread() instanceof RegionWorkerThread
                 || IslandCommands.inRoutedBatch()
                 || !IslandCommands.requiresMainFence()) {
             RegionScheduler.runSuccessBodyIfHealthy(
-                    () -> original.call(parsed, command));
+                    () -> original.call(source, parsed, command));
             return;
         }
         if (IslandCommands.fenceWindowHeld()) {
             RegionScheduler.runSuccessBodyIfHealthy(
-                    () -> original.call(parsed, command));
+                    () -> original.call(source, parsed, command));
+            return;
+        }
+        if (com.axalotl.fabrolia.common.regions.CommandState.mainWindowHeld()) {
+            if (!com.axalotl.fabrolia.common.regions.CommandState.nestedAllowed(command)) {
+                IslandCommands.publishAndPropagate(new IllegalStateException(
+                        "command dispatched inside a command-state window is not command state: " + command));
+                return;
+            }
+            RegionScheduler.runSuccessBodyIfHealthy(
+                    () -> original.call(source, parsed, command));
+            return;
+        }
+        if (com.axalotl.fabrolia.common.regions.CommandState.tryMainInline(
+                command, () -> original.call(source, parsed, command))) {
             return;
         }
         boolean took = cleanPlayerRoot
@@ -169,7 +207,7 @@ public abstract class CommandsMixin {
             RegionScheduler.commitSuccessIfHealthy(
                     IslandCommands.MAIN_FENCED::increment);
             RegionScheduler.runSuccessBodyIfHealthy(
-                    () -> original.call(parsed, command));
+                    () -> original.call(source, parsed, command));
         } catch (Throwable thrown) {
             // The parsed vanilla command body has entered. Cleanup may only
             // add context behind the generation's authoritative first failure.

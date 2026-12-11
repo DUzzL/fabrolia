@@ -10,6 +10,7 @@
     "world.BlockDropCaptureMixin",
     "world.CommonHooksBlockSnapshotCaptureMixin",
     "world.CommonHooksPoiUnloadMixin",
+    "world.LevelFreshBlockEntitiesMixin",
     "world.LevelBlockSnapshotCaptureMixin",
     "world.LevelChunkBlockSnapshotCaptureMixin"
   ],

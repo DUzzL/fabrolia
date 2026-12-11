@@ -408,7 +408,7 @@ class IslandEntityPhaseScopeTest {
         RandomSource random;
         GameRules rules;
         int ids;
-        private TestLevel() { super(null, null, null, null, null, null, false, 0, null, false); }
+        private TestLevel() { super(null, null, null, null, null, null, null, false); }
 
         static TestLevel create() {
             try {

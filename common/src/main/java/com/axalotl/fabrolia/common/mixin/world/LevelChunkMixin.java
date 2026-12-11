@@ -134,4 +134,16 @@ public abstract class LevelChunkMixin implements ChunkRegionKeyed {
         }
         return fabrolia$regionKey;
     }
+
+    /**
+     * FIX11 26.4 (owner question 11): vanilla's block-entity tick gate, read after its own inputs. On an island, a
+     * chunk that just started ticking ticks its block entities from the tick whose block-entity phase would see
+     * it in vanilla ({@code NewlyTickingChunks}), not from the island's first pass after Main changed the inputs.
+     */
+    @com.llamalad7.mixinextras.injector.ModifyReturnValue(method = "isTicking(Lnet/minecraft/core/BlockPos;)Z",
+            at = @At("RETURN"))
+    private boolean fabrolia$tickFromVanillaPhase(boolean ticking, net.minecraft.core.BlockPos pos) {
+        if (!ticking || !(this.level instanceof ServerLevel serverLevel)) return ticking;
+        return com.axalotl.fabrolia.common.regions.NewlyTickingChunks.ticksAt(serverLevel, ChunkPos.pack(pos));
+    }
 }

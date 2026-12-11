@@ -99,7 +99,7 @@ class CarpetTpsLinesTest {
     private static List<Integer> columnOffsets(Component line) {
         List<Integer> out = new ArrayList<>();
         int[] x = {0};
-        line.visit((FormattedText.StyledContentConsumer<Void>) (style, text) -> {
+        line.visitUnbounded((FormattedText.StyledContentConsumer<Void>) (style, text) -> {
             if (text.startsWith("│") || text.equals("TPS:") || text.equals("  MSPT:")) out.add(x[0]);
             for (char ch : text.toCharArray()) {
                 Integer advance = ADVANCE.get(ch);

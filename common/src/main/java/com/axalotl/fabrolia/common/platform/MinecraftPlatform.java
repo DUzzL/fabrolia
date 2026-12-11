@@ -1,13 +1,30 @@
 package com.axalotl.fabrolia.common.platform;
 
 import net.minecraft.commands.CommandSourceStack;
+import net.minecraft.commands.Commands;
 import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.server.permissions.Permission;
+import net.minecraft.server.permissions.PermissionCheck;
+import net.minecraft.server.permissions.PermissionLevel;
 import net.minecraft.world.entity.projectile.throwableitemprojectile.ThrownEnderpearl;
 import net.minecraft.world.phys.HitResult;
 import net.minecraft.world.phys.Vec3;
 
+import java.util.function.Predicate;
+
 public interface MinecraftPlatform {
     boolean hasPermission(CommandSourceStack source, String node, int level);
+
+    /**
+     * The requirement of a command node that needs {@code node} or {@code level}. Since 26.4
+     * vanilla accepts only a {@code PermissionProviderCheck} as a node requirement (checked when
+     * {@code Commands} converts its tree), or a check type its loader's mixins accept. The default
+     * is the vanilla level; a loader with a permission API in its command tree overrides it.
+     */
+    default Predicate<CommandSourceStack> commandRequirement(String node, int level) {
+        return Commands.hasPermission(new PermissionCheck.Require(
+                new Permission.HasCommandLevel(PermissionLevel.byId(level))));
+    }
 
     /**
      * The loader's landing decision for a pearl whose owner teleport Fabrolia

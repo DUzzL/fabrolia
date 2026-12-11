@@ -173,6 +173,15 @@ public final class CompletedChunkLevels {
 
         /** Publishes the mirror's current state; unchanged pages keep their identity. */
         public CompletedChunkLevels publish() {
+            return publish(null, null);
+        }
+
+        /**
+         * As {@link #publish()}, and reports to {@code entered} every chunk whose level matches {@code entering}
+         * in the new snapshot but not in the previous one, before the new snapshot is returned (FIX11 26.4,
+         * owner question 11: {@link NewlyTickingChunks} stamps a chunk before workers can see it ticking).
+         */
+        public CompletedChunkLevels publish(IntPredicate entering, LongConsumer entered) {
             if (dirty.isEmpty()) return published;
             // clone() copies the table as-is: no rehash, and no fastutil
             // primary-clustering blowup from re-inserting in table order.
@@ -180,12 +189,28 @@ public final class CompletedChunkLevels {
             for (LongIterator it = dirty.iterator(); it.hasNext(); ) {
                 long key = it.nextLong();
                 Page page = live.get(key);
+                if (entering != null) {
+                    reportEntering(key, published.pages.get(key), page == null ? null : page.levels, defaultLevel,
+                            entering, entered);
+                }
                 if (page == null) next.remove(key);
                 else next.put(key, page.levels.clone());
             }
             dirty.clear();
             published = new CompletedChunkLevels(next, defaultLevel);
             return published;
+        }
+    }
+
+    /** A missing page holds the default level everywhere. */
+    private static void reportEntering(long pageKey, byte[] before, byte[] after, byte defaultLevel,
+                                       IntPredicate entering, LongConsumer entered) {
+        int baseX = ((int) pageKey) << PAGE_SHIFT;
+        int baseZ = ((int) (pageKey >>> 32)) << PAGE_SHIFT;
+        for (int i = 0; i < PAGE_AREA; i++) {
+            boolean was = entering.test(before == null ? defaultLevel : before[i]);
+            boolean is = entering.test(after == null ? defaultLevel : after[i]);
+            if (is && !was) entered.accept(pack(baseX + (i & PAGE_MASK), baseZ + (i >>> PAGE_SHIFT)));
         }
     }
 

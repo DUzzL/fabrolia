@@ -210,7 +210,7 @@ class EntitySafetyPolicyTest {
 
     private static final class TestLevel extends ServerLevel {
         LevelData data;
-        private TestLevel() { super(null, null, null, null, null, null, false, 0, null, false); }
+        private TestLevel() { super(null, null, null, null, null, null, null, false); }
         @Override public LevelData getLevelData() { return data; }
         @Override public long getGameTime() {
             long local = IslandClock.contextTime();

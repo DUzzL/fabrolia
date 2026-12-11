@@ -161,8 +161,19 @@ public final class FunctionPlanner {
             notes.add(callbackNote("advancement reward", reward, List.of(), ownerLocalIds,
                     "on the player's owner", "routed to fenced Main (advancement FIFO)"));
         }
+        // FIX11: command-state verdicts (whole call closure), per id and per exact object. With the
+        // switch off nothing reads them: no analysis (every function then has no verdict).
+        Map<Identifier, CommandStateFunctions.Verdict> stateIds = CommandState.FUNCTIONS_ENABLED
+                ? CommandStateFunctions.compute(sources.functionIds(), sources::ir)
+                : Map.of();
+        IdentityHashMap<CommandFunction<?>, CommandStateFunctions.Verdict> stateFunctions = new IdentityHashMap<>();
+        for (Map.Entry<Identifier, CommandStateFunctions.Verdict> e : stateIds.entrySet()) {
+            CommandFunction<CommandSourceStack> fn = sources.function(e.getKey());
+            if (fn != null) stateFunctions.put(fn, e.getValue());
+        }
         return new FunctionPlan(List.copyOf(tickRoots), Collections.unmodifiableMap(loops),
-                ownerLocal, Set.copyOf(ownerLocalIds), List.copyOf(notes));
+                ownerLocal, Set.copyOf(ownerLocalIds), List.copyOf(notes),
+                stateFunctions, Collections.unmodifiableMap(stateIds));
     }
 
     private String callbackNote(String kind, Identifier id, List<String> sites, Set<Identifier> ownerLocalIds,

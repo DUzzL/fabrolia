@@ -9,6 +9,7 @@ import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import com.mojang.datafixers.DataFixer;
 import it.unimi.dsi.fastutil.ints.Int2ObjectMap;
 import it.unimi.dsi.fastutil.longs.Long2ObjectLinkedOpenHashMap;
+import com.axalotl.fabrolia.common.utils.VisibleChunkReadSnapshot;
 import it.unimi.dsi.fastutil.longs.LongSet;
 import net.minecraft.server.level.ChunkGenerationTask;
 import net.minecraft.server.level.ChunkHolder;
@@ -18,6 +19,7 @@ import net.minecraft.core.SectionPos;
 import net.minecraft.util.datafix.DataFixTypes;
 import net.minecraft.world.level.chunk.storage.RegionStorageInfo;
 import net.minecraft.world.level.chunk.storage.SimpleRegionStorage;
+import org.objectweb.asm.Opcodes;
 import org.spongepowered.asm.mixin.*;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
@@ -37,7 +39,17 @@ import com.axalotl.fabrolia.common.regions.FailStops;
 @Mixin(value = ChunkMap.class, priority = 1500)
 public abstract class ChunkMapMixin extends SimpleRegionStorage implements ChunkHolder.PlayerProvider,
         com.axalotl.fabrolia.common.regions.RegionTickingAccess,
-        com.axalotl.fabrolia.common.regions.LevelAccess {
+        com.axalotl.fabrolia.common.regions.LevelAccess,
+        com.axalotl.fabrolia.common.regions.NewlyTickingChunks.Access {
+
+    /** FIX11 26.4 (owner question 11): this level's stamps for chunks that start ticking. Set in the constructor. */
+    @Unique
+    private com.axalotl.fabrolia.common.regions.NewlyTickingChunks fabrolia$newlyTicking;
+
+    @Override
+    public com.axalotl.fabrolia.common.regions.NewlyTickingChunks fabrolia$newlyTickingChunks() {
+        return this.fabrolia$newlyTicking;
+    }
 
     @Override
     public net.minecraft.server.level.ServerLevel fabrolia$level() {
@@ -494,6 +506,14 @@ public abstract class ChunkMapMixin extends SimpleRegionStorage implements Chunk
     @Shadow
     private volatile Long2ObjectLinkedOpenHashMap<ChunkHolder> visibleChunkMap;
 
+    /**
+     * Monitor-free read copy of {@code visibleChunkMap}, paired with the exact map it copies and
+     * published with one volatile write after each {@code <init>} and {@code promoteChunkMap()}
+     * publication. Always on: it does not depend on order IDs.
+     */
+    @Unique
+    private volatile VisibleChunkReadSnapshot<ChunkHolder> fabrolia$visibleRead;
+
     @Shadow
     @Final
     private Long2ObjectLinkedOpenHashMap<ChunkHolder> pendingUnloads;
@@ -513,9 +533,11 @@ public abstract class ChunkMapMixin extends SimpleRegionStorage implements Chunk
 
     @Inject(method = "<init>", at = @At("TAIL"))
     private void replaceConVars(CallbackInfo ci) {
+        fabrolia$newlyTicking = new com.axalotl.fabrolia.common.regions.NewlyTickingChunks(this.level);
         entityMap = new Int2ObjectConcurrentHashMap<>();
         pendingGenerationTasks = new ConcurrentList<>();
         fabrolia$deferredOwnerUnloads = new ConcurrentLinkedQueue<>();
+        fabrolia$visibleRead = VisibleChunkReadSnapshot.of(this.visibleChunkMap);
         // Island workers add (LevelChunk#markUnsaved) while Main iterates in
         // saveChunksEagerly: the iterator itself must be race-free.
         chunksToEagerlySave = new com.axalotl.fabrolia.common.utils.EagerSaveChunkSet();
@@ -529,6 +551,43 @@ public abstract class ChunkMapMixin extends SimpleRegionStorage implements Chunk
             ((com.axalotl.fabrolia.common.regions.RegionTickingTrackerBind) tracker)
                     .fabrolia$setChunkMap((ChunkMap) (Object) this);
         }
+    }
+
+    /**
+     * Copy every {@code promoteChunkMap} publication. The copy is made from the fresh clone before
+     * vanilla publishes it; vanilla never mutates a published visible map in place.
+     */
+    @WrapOperation(
+            method = "promoteChunkMap",
+            at = @At(
+                    value = "FIELD",
+                    target = "Lnet/minecraft/server/level/ChunkMap;visibleChunkMap:Lit/unimi/dsi/fastutil/longs/Long2ObjectLinkedOpenHashMap;",
+                    opcode = Opcodes.PUTFIELD
+            ),
+            require = 1,
+            allow = 1
+    )
+    private void fabrolia$publishVisibleRead(
+            ChunkMap instance,
+            Long2ObjectLinkedOpenHashMap<ChunkHolder> nextVisible,
+            Operation<Void> original) {
+        VisibleChunkReadSnapshot<ChunkHolder> read = VisibleChunkReadSnapshot.of(nextVisible);
+        original.call(instance, nextVisible);
+        this.fabrolia$visibleRead = read;
+    }
+
+    /**
+     * Monitor-free lookup of a visible chunk holder. The copy answers only while the field still
+     * holds the map it copies; between a promotion's field write and its copy's publication (or
+     * after any foreign write of the field) the read is vanilla's.
+     */
+    @WrapMethod(method = "getVisibleChunkIfPresent")
+    private ChunkHolder fabrolia$lockFreeVisibleChunk(long pos, Operation<ChunkHolder> original) {
+        VisibleChunkReadSnapshot<ChunkHolder> read = this.fabrolia$visibleRead;
+        if (read != null && read.covers(this.visibleChunkMap)) {
+            return read.get(pos);
+        }
+        return original.call(pos);
     }
 
     // addEntity / removeEntity wraps removed 2026-06-09. The deadlock previously

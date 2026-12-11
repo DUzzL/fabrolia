@@ -276,7 +276,7 @@ class BlockEventPendingParityTest {
         Consumer<BlockEventData> callback;
         boolean tickable;
         boolean nativeQueue;
-        private TestLevel() { super(null, null, null, null, null, null, false, 0, null, false); }
+        private TestLevel() { super(null, null, null, null, null, null, null, false); }
         @Override public Object fabrolia$blockEventLock() { return queueLock; }
         @Override public ObjectLinkedOpenHashSet<BlockEventData> fabrolia$blockEvents() { return events; }
         @Override public ObjectLinkedOpenHashSet<BlockEventData> fabrolia$pendingBlockEventIdentities() { return pending; }

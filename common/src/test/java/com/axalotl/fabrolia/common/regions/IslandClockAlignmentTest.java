@@ -1,0 +1,92 @@
+package com.axalotl.fabrolia.common.regions;
+
+import org.junit.jupiter.api.Test;
+
+import java.nio.file.Files;
+import java.nio.file.Path;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+/**
+ * FIX11 c2 (A): an island that is not overloaded runs at L = W. Two causes were found with the clock
+ * trace of f11_dims_fresh (FIX11-IMPL.md): the birth label of every level after the overworld was one
+ * tick ahead, and an island held for several ticks (an all-island fence) re-anchored its grid and lost
+ * the ticks Main then caught up.
+ */
+class IslandClockAlignmentTest {
+    private static final long MS = 1_000_000L;
+    private static final long P = 50 * MS;
+
+    /** Label of an island born at a level head that reads {@code headGameTime}. */
+    private static long label(long headGameTime, boolean overworld, long behind) {
+        return headGameTime + BirthClock.lead(behind, P, overworld ? 0L : -1L);
+    }
+
+    @Test
+    void theNetherIslandOfTheTraceIsLabelledOnW() {
+        // Trace: nether head of Main tick 25 reads 25, Main 304.969 ms behind; Main then ran 26..32
+        // back to back and 33 on schedule. The island's first unit (L0 + 1) runs now and its next one
+        // in tick 33's slot, so L0 = 31 (c1: 32, the island stayed at L = W + 1).
+        assertEquals(31L, label(25L, false, 304_969_000L));
+    }
+
+    @Test
+    void theOverworldIslandOfTheTraceKeepsItsLabel() {
+        // Trace: overworld head of Main tick 24 reads 23, Main 7.685 ms behind (tick 25 already due).
+        assertEquals(24L, label(23L, true, 7_685_000L));
+    }
+
+    @Test
+    void onScheduleTheFirstUnitRunsInTheCurrentTicksSlot() {
+        // Main tick T = 100: the overworld head reads 99, later levels read 100. Label T - 1 = 99 in both.
+        assertEquals(99L, label(99L, true, -40 * MS));
+        assertEquals(99L, label(100L, false, -40 * MS));
+    }
+
+    @Test
+    void aBacklogBeyondTheCapGetsTheOnScheduleLabel() {
+        long behind = (BirthClock.MAX_LEAD + 5) * P;
+        assertEquals(99L, label(99L, true, behind));
+        assertEquals(99L, label(100L, false, behind));
+    }
+
+    @Test
+    void aNewbornIslandsFirstUnitIsDueInMainsSlotOfItsTick() {
+        long next = 10_000 * MS; // due time of Main tick T + 1
+        // Overworld head of tick T = 24 reads 23, on schedule: L0 = 23, unit 24 due at due(24) = next - P.
+        assertEquals(next - P, BirthClock.firstDeadline(next, P, 0L, false));
+        // Nether head of tick T = 25 reads 25, 305 ms behind: lead 6, L0 = 31, unit 32 due at due(32) = next + 6P.
+        assertEquals(next + 6 * P, BirthClock.firstDeadline(next, P, 6L, true));
+        // Nether on schedule: lead -1, L0 = T - 1, unit T due at due(T) = next - P.
+        assertEquals(next - P, BirthClock.firstDeadline(next, P, -1L, true));
+    }
+
+    @Test
+    void aHeldIslandKeepsItsGridWithinVanillasCatchUpBound() {
+        // Trace: site A held 342 ms by an all-island fence while Main caught up 7 ticks.
+        assertTrue(IslandTickUnit.catchUp(342 * MS, P));
+        // Vanilla's Main skips a backlog of more than 1 s + 20 ticks.
+        assertTrue(IslandTickUnit.catchUp(2_000 * MS, P));
+        assertFalse(IslandTickUnit.catchUp(2_000 * MS + 1, P));
+    }
+
+    @Test
+    void theDeadlineRollUsesTheCatchUpRule() throws Exception {
+        String src = Files.readString(Path.of(
+                "src/main/java/com/axalotl/fabrolia/common/regions/IslandTickUnit.java"));
+        int keep = src.indexOf("if (end - next >= tickNanos && catchUp(end - next, tickNanos)) {");
+        int reanchor = src.indexOf("} else if (end - next >= tickNanos) {", keep);
+        assertTrue(keep > 0 && reanchor > keep, "kept grid first, re-anchor only beyond the bound");
+        assertTrue(src.substring(keep, reanchor).indexOf("next = end") < 0, "a kept grid is not re-anchored");
+        String rs = Files.readString(Path.of(
+                "src/main/java/com/axalotl/fabrolia/common/regions/RegionizedServer.java"));
+        assertTrue(rs.contains("long birthLead = BirthClock.leadTicks(level);"), "the label knows the level");
+        assertTrue(rs.contains("BirthClock.firstDeadline(level, birthLead)"), "the first deadline is on Main's grid");
+        String reg = Files.readString(Path.of(
+                "src/main/java/com/axalotl/fabrolia/common/regions/IslandRegistry.java"));
+        assertTrue(reg.contains("born.nextDeadlineNanos = birthDeadline;"));
+        assertTrue(reg.contains("p.nextDeadlineNanos = src.nextDeadlineNanos;"), "a split fragment keeps the grid");
+    }
+}

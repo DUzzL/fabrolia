@@ -8,7 +8,9 @@ package com.axalotl.fabrolia.common.regions;
  * command packet in a proven depth-one, monitor-free task drain. The listener
  * method entry and the final invoke are framed separately, so a recursive/mod
  * command cannot borrow the outer command's unbounded fence. Server, listener,
- * packet, and parsed-command identities are compared by reference.</p>
+ * packet, and parsed-command identities are compared by reference. Since 26.4
+ * ({@code Commands.performCommand} is static) the edge is keyed by the
+ * command source argument instead of the {@code Commands} receiver.</p>
  *
  * <p>Failure handling below only retires ThreadLocal provenance and rethrows the
  * exact primary. It never acknowledges, retries, skips, or replays a command
@@ -85,7 +87,7 @@ public final class PlayerCommandFenceScope {
 
     /** Exact private-method callsite immediately around parsed command dispatch. */
     public static void runParsedCommandEdge(
-            Object listener, Object commands, Object parsed, Object command,
+            Object listener, Object source, Object parsed, Object command,
             Runnable body) {
         if (body == null) throw new NullPointerException("body");
         Frame frame = LOCAL.get();
@@ -96,7 +98,7 @@ public final class PlayerCommandFenceScope {
 
         frame.edgeActive = true;
         frame.edgeClaimed = false;
-        frame.edgeCommands = commands;
+        frame.edgeSource = source;
         frame.edgeParsed = parsed;
         frame.edgeCommand = command;
 
@@ -108,7 +110,7 @@ public final class PlayerCommandFenceScope {
         }
         Throwable cleanup = null;
         if (!frame.edgeActive
-                || frame.edgeCommands != commands
+                || frame.edgeSource != source
                 || frame.edgeParsed != parsed
                 || frame.edgeCommand != command) {
             cleanup = new IllegalStateException(
@@ -123,10 +125,10 @@ public final class PlayerCommandFenceScope {
 
     /** First operation of the parsed CommandsMixin wrapper. */
     public static boolean claimParsedCommand(
-            Object commands, Object parsed, Object command) {
+            Object source, Object parsed, Object command) {
         Frame frame = LOCAL.get();
         if (!frame.edgeActive || frame.edgeClaimed
-                || frame.edgeCommands != commands
+                || frame.edgeSource != source
                 || frame.edgeParsed != parsed
                 || frame.edgeCommand != command) {
             return false;
@@ -177,7 +179,7 @@ public final class PlayerCommandFenceScope {
     private static void clearEdge(Frame frame) {
         frame.edgeActive = false;
         frame.edgeClaimed = false;
-        frame.edgeCommands = null;
+        frame.edgeSource = null;
         frame.edgeParsed = null;
         frame.edgeCommand = null;
     }
@@ -213,7 +215,7 @@ public final class PlayerCommandFenceScope {
 
         boolean edgeActive;
         boolean edgeClaimed;
-        Object edgeCommands;
+        Object edgeSource;
         Object edgeParsed;
         Object edgeCommand;
     }

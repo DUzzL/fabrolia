@@ -7,7 +7,6 @@ import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import net.minecraft.advancements.AdvancementRewards;
 import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.commands.functions.CommandFunction;
-import net.minecraft.server.ServerFunctionManager;
 import net.minecraft.server.level.ServerPlayer;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
@@ -27,20 +26,19 @@ public abstract class AdvancementRewardsMixin {
         }
     }
 
+    // 26.4: execute is static and the reward lambda no longer captures the server.
     @WrapOperation(
-            method = "lambda$grant$1(Lnet/minecraft/server/MinecraftServer;"
-                    + "Lnet/minecraft/server/level/ServerPlayer;"
+            method = "lambda$grant$1(Lnet/minecraft/server/level/ServerPlayer;"
                     + "Lnet/minecraft/commands/functions/CommandFunction;)V",
             at = @At(value = "INVOKE",
                     target = "Lnet/minecraft/server/ServerFunctionManager;execute("
                             + "Lnet/minecraft/commands/functions/CommandFunction;"
                             + "Lnet/minecraft/commands/CommandSourceStack;)V"),
             require = 1, allow = 1)
-    private static void fabrolia$routeRewardFunction(ServerFunctionManager manager,
-                                                     CommandFunction<CommandSourceStack> function,
+    private static void fabrolia$routeRewardFunction(CommandFunction<CommandSourceStack> function,
                                                      CommandSourceStack source,
                                                      Operation<Void> original) {
         AdvancementRewardRouting.dispatchRewardFunction(function, source,
-                () -> original.call(manager, function, source));
+                () -> original.call(function, source));
     }
 }

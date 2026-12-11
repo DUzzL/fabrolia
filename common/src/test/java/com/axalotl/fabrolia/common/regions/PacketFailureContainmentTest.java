@@ -1,6 +1,7 @@
 package com.axalotl.fabrolia.common.regions;
 
 import net.minecraft.network.PacketListener;
+import net.minecraft.network.PacketProcessor;
 import net.minecraft.network.protocol.Packet;
 import org.junit.jupiter.api.Test;
 
@@ -44,8 +45,10 @@ final class PacketFailureContainmentTest {
     @SuppressWarnings({"rawtypes", "unchecked"})
     private static Recorder deliver(RuntimeException thrownByBody) {
         Recorder recorder = new Recorder();
+        // 26.4: vanilla queues only listeners that are also PacketProcessor.Handler.
         PacketListener listener = (PacketListener) Proxy.newProxyInstance(
-                PacketListener.class.getClassLoader(), new Class<?>[] {PacketListener.class},
+                PacketListener.class.getClassLoader(),
+                new Class<?>[] {PacketListener.class, PacketProcessor.Handler.class},
                 (proxy, method, args) -> {
                     if (method.getName().equals("onPacketError")) {
                         recorder.reported.add((Exception) args[1]);
@@ -105,7 +108,8 @@ final class PacketFailureContainmentTest {
                             throw overflow;
                         }),
                 (PacketListener) Proxy.newProxyInstance(PacketListener.class.getClassLoader(),
-                        new Class<?>[] {PacketListener.class}, (proxy, method, args) -> {
+                        new Class<?>[] {PacketListener.class, PacketProcessor.Handler.class},
+                        (proxy, method, args) -> {
                             // A connected listener: vanilla's queued-packet gate admits it.
                             if (method.getName().equals("shouldHandleMessage")) return true;
                             recorder.reported.add(new IllegalStateException(method.getName()));

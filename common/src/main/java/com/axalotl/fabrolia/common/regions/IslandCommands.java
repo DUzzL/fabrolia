@@ -69,6 +69,12 @@ public final class IslandCommands {
         public volatile byte state;
         public volatile int result;
         public volatile Throwable failure;
+        /** FIX11 c4 (C), Main only: nanoTime of this body's first deferral (0 = never deferred). */
+        long deferSince;
+        /** FIX11 c4 (C): 0 unknown, 1 the command can observe a player, 2 it cannot. */
+        volatile byte observesPlayers;
+        /** FIX11 c4 (C): 0 unknown, 1 the command can move or kill a player, 2 it cannot. */
+        volatile byte movesPlayers;
 
         Invocation(String sourceKind, BlockPos sourcePos, long islandId, long logicalTick, String command) {
             this.sourceKind = sourceKind;
@@ -89,6 +95,8 @@ public final class IslandCommands {
     public static final LongAdder SCHEDULED_WINDOWS = new LongAdder();
     static final LongAdder ROUTE_WAIT_NANOS = new LongAdder();
     static final LongAdder QUIESCE_NANOS = new LongAdder();
+    /** Routed bodies executed by a batch (any caller); the landing gate counts its own share. */
+    static final LongAdder BATCH_EXECUTED = new LongAdder();
     public static final LongAdder LOCAL_FN_INLINE = new LongAdder();
     public static final LongAdder TICK_FN_ISLAND_DISPATCH = new LongAdder();
     /** Exactly-once proof counter: a second execution attempt for the same
@@ -224,7 +232,7 @@ public final class IslandCommands {
         return tok[1].indexOf('#') < 0 ? tok[1] : null; // tags route (multi-fn)
     }
 
-    private static boolean tripleLocal(String[] tok, int i, BlockPos src,
+    static boolean tripleLocal(String[] tok, int i, BlockPos src,
                                        RegionizedServer rs, EpochDomain d) {
         double x = coord(tok[i], src.getX());
         double y = coord(tok[i + 1], src.getY());
@@ -306,6 +314,13 @@ public final class IslandCommands {
                 return original.getAsBoolean();
             });
         }
+        // Design 12: a command whose whole footprint is command state (fake-player scores,
+        // command storage, named random sequences) plus blocks of this island runs inline under
+        // the command-state write lock instead of the routed park and all-island fence.
+        if (CommandState.ENABLED) {
+            Boolean stateResult = CommandState.tryIslandInline(command, sourcePos, rs, d, original);
+            if (stateResult != null) return stateResult;
+        }
         // Phase 3 (metadata-gated): a /function whose registered scope PROVES
         // island-locality (and needs no runtime validation) executes inline on
         // the owner — the whole compiled/interpreted body at island cadence on
@@ -363,6 +378,20 @@ public final class IslandCommands {
 
     private static boolean routeAndPark(RegionizedServer rs, IslandRegistry.PIsland owner,
                                         Invocation inv, BooleanSupplier body, String lane) {
+        // FIX11 c2 (B1): a command-block run's write hold ends before this island parks for Main.
+        CommandState.beforeIslandPark();
+        // Design 12 p3: inside this island's own fence lease Main runs the body at once,
+        // without a new all-island fence. A closed or absent lease falls through to the
+        // queued path below.
+        // FIX11 c4 (C): a routed body that can observe a player makes this island an observer
+        // (also outside a command-block run); it takes no lease while players are behind.
+        PlayerTickOrder.noteRouted(owner, inv);
+        Lease lease = LEASE;
+        if (lease != null && lease.owner == owner
+                && !PlayerTickOrder.mustWaitForPlayers(inv, IslandClock.contextTime())) {
+            Boolean leased = submitToLease(lease, owner, inv, body, lane);
+            if (leased != null) return leased;
+        }
         RoutedResult fut = new RoutedResult();
         // The island tick this body belongs to: exactly what an inline body of
         // this coordinator reads from getGameTime (unitGameTime = L+1). Main
@@ -373,7 +402,9 @@ public final class IslandCommands {
         // the same block within one W tick (sprint, rate, Main jitter).
         long ownerTime = IslandClock.contextTime();
         RegionScheduler.runSuccessBodyIfHealthy(() -> {
-            ROUTED.add(new RoutedCmd(inv, body, fut, null, ownerTime));
+            ROUTED.add(new RoutedCmd(inv, body, fut, null, ownerTime,
+                    owner, Thread.currentThread()));
+            if (ClockTrace.ENABLED) ClockTrace.routedQueued(ownerTime, inv.sourceIslandId, inv.command);
             // Self-nudge: main drains its task queue while idling between slots,
             // so the batch runs within ~ms instead of at the next drive head.
             var sv = RegionScheduler.getServer();
@@ -383,7 +414,7 @@ public final class IslandCommands {
                 // ROUTED.add must cancel the queued receipt, not enqueue new work.
                 RegionScheduler.runSuccessBodyIfHealthy(
                         () -> sv.schedule(new net.minecraft.server.TickTask(sv.getTickCount(), () -> {
-                            if (!fut.isDone()) drainRoutedBatch();
+                            if (!fut.isDone()) drainRoutedBatch(true);
                         })));
             }
         });
@@ -397,7 +428,7 @@ public final class IslandCommands {
         try {
             while (!fut.isDone() && RegionScheduler.poolRunning()) {
                 RegionScheduler.throwWorkerFailureIfAny();
-                if (!parkCommandWaiterForGlobalFence(rs, owner)) {
+                if (!parkCommandWaiterForGlobalFence(rs, owner, fut)) {
                     if (!fut.isDone()) {
                         LockSupport.parkNanos(50_000L);
                     }
@@ -421,7 +452,7 @@ public final class IslandCommands {
      * coordinator's already-held unit claim.
      */
     private static boolean parkCommandWaiterForGlobalFence(
-            RegionizedServer rs, IslandRegistry.PIsland owner) {
+            RegionizedServer rs, IslandRegistry.PIsland owner, RoutedResult fut) {
         Object receipt = rs.globalFenceIntentReceipt();
         if (receipt == null) return false;
         Object previous = GLOBAL_FENCE_PARK_ACKS.putIfAbsent(owner, receipt);
@@ -432,7 +463,11 @@ public final class IslandCommands {
 
         Throwable failure = null;
         try {
-            while (rs.globalFenceIntentMatches(receipt)) {
+            // Second exit (Design 12 p3): Main completes a waiter's future inside the frame only
+            // when it grants this island a fence lease. The island then resumes inside the held
+            // frame while every other island stays at its boundary; it removes this exact
+            // acknowledgement below before it runs any body.
+            while (rs.globalFenceIntentMatches(receipt) && !fut.isDone()) {
                 RegionScheduler.throwWorkerFailureIfAny();
                 LockSupport.parkNanos(50_000L);
             }
@@ -452,6 +487,151 @@ public final class IslandCommands {
             FailStops.<RuntimeException>rethrow(failure);
         }
         return true;
+    }
+
+    /** Outcome of {@link #parkUnitUntil}. */
+    enum UnitPark { DONE, TIMEOUT, MAIN_CLAIM }
+
+    /**
+     * FIX11 c3 (C): parks the unit coordinator of {@code owner} (inside its unit, holding its claim,
+     * between two phases) until {@code done} holds, {@code deadline} (nanoTime) passes, or Main
+     * wants this island's claim outside a global fence (a single-island claim: returns at once).
+     * While parked it acknowledges every global-fence frame exactly like a command waiter
+     * ({@link #parkCommandWaiterForGlobalFence}): Main may then run fenced bodies (the routed
+     * commands of other islands) while this unit is paused, and the unit never leaves a frame it
+     * acknowledged before Main cleared that frame's intent, also past {@code deadline}.
+     * {@code frames} counts the acknowledged frames.
+     */
+    static UnitPark parkUnitUntil(RegionizedServer rs, IslandRegistry.PIsland owner,
+                                  java.util.function.BooleanSupplier done, long deadline,
+                                  java.util.concurrent.atomic.LongAdder frames) {
+        return parkUnitUntil(rs, owner, done, deadline, frames, null, true, null, null);
+    }
+
+    /**
+     * FIX11 26.4 (item 2): owner question 9's rule applied to the player park. A gap between two
+     * clock reads of the park outside a frame that is longer than {@link #threshold} is a stall of
+     * the parked coordinator (a GC or safepoint pause stops every thread, Main and the observers
+     * included; or the OS did not run the thread): the gap beyond the 20 us park moves the deadline
+     * and is counted. A hard cap ({@link #capDeadline}, moved by frames like the deadline, since a
+     * frame holds the island under Main's fence in any case) ends the park with stalls included.
+     * Single-threaded: owned by one park.
+     */
+    static final class ParkStalls {
+        /** The park between two clock reads outside a frame. */
+        static final long PARK_NANOS = 20_000L;
+        final long threshold;
+        long capDeadline;
+        private long last;
+        int stalls;
+        long excludedNanos;
+        long maxNanos;
+        boolean capped;
+
+        ParkStalls(long start, long wallCapNanos, long thresholdNanos) {
+            this.threshold = thresholdNanos;
+            this.capDeadline = start + wallCapNanos;
+            this.last = start;
+        }
+
+        /** A clock read outside a frame: returns {@code due}, moved by the stall since the last read. */
+        long read(long now, long due) {
+            long gap = now - last;
+            last = now;
+            if (gap <= threshold) return due;
+            long excluded = gap - PARK_NANOS;
+            stalls++;
+            excludedNanos += excluded;
+            if (excluded > maxNanos) maxNanos = excluded;
+            return due + excluded;
+        }
+
+        /** True (and recorded) once {@code now} passed the hard cap. */
+        boolean capPassed(long now) {
+            if (now - capDeadline <= 0) return false;
+            capped = true;
+            return true;
+        }
+
+        /** A frame ended at {@code now} after {@code frameNanos}: it moves the cap, and is no stall. */
+        void frame(long frameNanos, long now) {
+            capDeadline += frameNanos;
+            last = now;
+        }
+    }
+
+    /**
+     * As above; {@code frameNanos[0]} (when given) receives the time spent inside acknowledged
+     * frames, and each frame moves the deadline by its length: the bound is then the park's own
+     * time outside frames (a frame holds the island under Main's fence in any case). The deadline
+     * is checked in this loop every 20 us outside a frame.
+     * With {@code yieldToMainClaim} false the park does not end when Main wants this island's
+     * claim (FIX11 c4): Main's claim spin runs the routed batch the park waits for, and the park
+     * stays bounded by {@code deadline}; {@code mainClaimSeen[0]} is set when Main wanted it.
+     * With {@code stalls} (FIX11 26.4, item 2) a stall of the parked thread outside a frame moves
+     * the deadline too, up to the hard cap ({@link ParkStalls}).
+     */
+    static UnitPark parkUnitUntil(RegionizedServer rs, IslandRegistry.PIsland owner,
+                                  java.util.function.BooleanSupplier done, long deadline,
+                                  java.util.concurrent.atomic.LongAdder frames, long[] frameNanos,
+                                  boolean yieldToMainClaim, boolean[] mainClaimSeen, ParkStalls stalls) {
+        long due = deadline;
+        while (true) {
+            RegionScheduler.throwWorkerFailureIfAny();
+            if (done.getAsBoolean()) return UnitPark.DONE;
+            Object receipt = rs == null ? null : rs.globalFenceIntentReceipt();
+            if (receipt == null) {
+                if (owner.mainInterest()) {
+                    if (yieldToMainClaim) return UnitPark.MAIN_CLAIM;
+                    if (mainClaimSeen != null) mainClaimSeen[0] = true;
+                }
+                long now = System.nanoTime();
+                if (stalls != null) {
+                    due = stalls.read(now, due);
+                    if (stalls.capPassed(now)) return UnitPark.TIMEOUT;
+                }
+                if (now - due > 0 || !RegionScheduler.poolRunning()) {
+                    return UnitPark.TIMEOUT;
+                }
+                LockSupport.parkNanos(ParkStalls.PARK_NANOS);
+                continue;
+            }
+            Object previous = GLOBAL_FENCE_PARK_ACKS.putIfAbsent(owner, receipt);
+            if (previous != null) {
+                publishAndPropagate(new IllegalStateException(
+                        "unit waiter already has a global-fence park acknowledgement"));
+            }
+            frames.increment();
+            long frame0 = System.nanoTime();
+            Throwable failure = null;
+            try {
+                while (rs.globalFenceIntentMatches(receipt)) {
+                    RegionScheduler.throwWorkerFailureIfAny();
+                    LockSupport.parkNanos(50_000L);
+                }
+                RegionScheduler.throwWorkerFailureIfAny();
+                if (frameNanos != null) {
+                    long frame = System.nanoTime() - frame0;
+                    frameNanos[0] += frame;
+                    due += frame;
+                    // The frame's time is accounted here: not a stall.
+                    if (stalls != null) stalls.frame(frame, System.nanoTime());
+                }
+            } catch (Throwable primary) {
+                failure = publishFatalPreserving(primary);
+            }
+            try {
+                if (!GLOBAL_FENCE_PARK_ACKS.remove(owner, receipt)) {
+                    throw new IllegalStateException(
+                            "unit waiter lost its exact global-fence park acknowledgement");
+                }
+            } catch (Throwable cleanup) {
+                failure = publishFatalPreserving(FailStops.mergeFailure(failure, cleanup));
+            }
+            if (failure != null) {
+                FailStops.<RuntimeException>rethrow(failure);
+            }
+        }
     }
 
     private static boolean commandWaiterParkedForGlobalFence(
@@ -599,7 +779,13 @@ public final class IslandCommands {
      * {@code Scoreboard.forAllObjectives} on every player tick.
      */
     private record RoutedCmd(Invocation inv, BooleanSupplier body, RoutedResult fut,
-                             Runnable trackedBody, long ownerTime) {
+                             Runnable trackedBody, long ownerTime,
+                             IslandRegistry.PIsland owner, Thread waiter) {
+        /** A Main-side receipt or a body without a parked island waiter: never leased. */
+        RoutedCmd(Invocation inv, BooleanSupplier body, RoutedResult fut,
+                  Runnable trackedBody, long ownerTime) {
+            this(inv, body, fut, trackedBody, ownerTime, null, null);
+        }
     }
 
     private static final java.util.concurrent.ConcurrentLinkedQueue<RoutedCmd> ROUTED =
@@ -607,6 +793,11 @@ public final class IslandCommands {
 
     public static boolean hasRoutedPending() {
         return !ROUTED.isEmpty();
+    }
+
+    /** Routed bodies executed so far (a drain that ran none left only deferred bodies queued). */
+    public static long routedExecuted() {
+        return BATCH_EXECUTED.sum();
     }
 
     /**
@@ -651,15 +842,171 @@ public final class IslandCommands {
      * parked waiter (rebuild/save-all/player-save).
      */
     public static void drainRoutedBatch() {
+        drainRoutedBatch(false);
+    }
+
+    /**
+     * {@code mayLease}: the caller is a plain Main boundary (the routed self-nudge task or the
+     * post-tick drain) and holds nothing, so a batch of one island's commands may keep the fence
+     * as that island's lease (Design 12 p3). Claim spins and save/topology quiesces pass false.
+     */
+    public static void drainRoutedBatch(boolean mayLease) {
         // The typed Main control task leaves fence ownership to this batch.
         // Admit its drain against W without wrapping the receipt completion
         // in a second, externally owned gameplay fence.
         RegionScheduler.runSuccessBodyIfHealthy(() -> {
             offMainBelt("drainRoutedBatch");
             if (!ROUTED.isEmpty()) {
-                fabrolia$drainRoutedBatchEntered();
+                fabrolia$drainRoutedBatchEntered(mayLease);
             }
         });
+    }
+
+    /**
+     * FIX11 c5 (item 5): a step of one of Main's bounded waits for the player order
+     * ({@code PlayerTickOrder}, {@code AsyncIslandPlayerTicks}). Runs the queued routed bodies
+     * that are not deferred, in queue order, within the wait's own bound: the fence is taken only
+     * within the time left before {@code deadlineNanos} ({@link #quiesceAllExcept(IslandRegistry.PIsland, long)};
+     * a miss takes nothing and leaves every body queued, counted), and a body starts only before
+     * the deadline (the rest stay queued for Main's next drain, counted). A body that started
+     * runs to its end, so the wait overshoots its bound by at most one routed body. No lease.
+     */
+    public static void drainRoutedBatchUntil(long deadlineNanos) {
+        if (ROUTED.isEmpty()) return;
+        RegionScheduler.runSuccessBodyIfHealthy(() -> {
+            offMainBelt("drainRoutedBatchUntil");
+            if (!ROUTED.isEmpty()) {
+                fabrolia$drainRoutedBatchBounded(deadlineNanos);
+            }
+        });
+    }
+
+    /** FIX11 c5 (item 5): bounded drains whose fence missed the time left ({@link #drainRoutedBatchUntil}). */
+    static final LongAdder BOUNDED_FENCE_MISSES = new LongAdder();
+    /** FIX11 c5 (item 5): bounded drains that left runnable bodies queued at their deadline. */
+    static final LongAdder BOUNDED_DEADLINE_STOPS = new LongAdder();
+    static final LongAdder BOUNDED_EXECUTED = new LongAdder();
+
+    private static boolean runnableRoutedQueued(long now) {
+        for (RoutedCmd next : ROUTED) {
+            if (next.owner() != null && next.waiter() != null
+                    && PlayerTickOrder.deferredNow(next.inv(), next.ownerTime(), now)) {
+                continue;
+            }
+            return true;
+        }
+        return false;
+    }
+
+    private static void fabrolia$drainRoutedBatchBounded(long deadline) {
+        long now = System.nanoTime();
+        if (now >= deadline || !runnableRoutedQueued(now)) return;
+        java.util.ArrayList<RoutedCmd> done = new java.util.ArrayList<>();
+        RoutedCmd detached = null;
+        Throwable batchFailure = null;
+        boolean took = false;
+        try {
+            took = quiesceAllExcept(null, deadline - now);
+            if (!took) {
+                if (ACTIVE_FENCE != null) {
+                    throw new IllegalStateException(
+                            "bounded routed-command drain found an outer global frame");
+                }
+                if (requiresMainFence()) {
+                    // The fence missed the time left: nothing taken, every body stays queued.
+                    BOUNDED_FENCE_MISSES.increment();
+                    return;
+                }
+            }
+            inBatch = true;
+            Throwable fencedFailure = null;
+            try {
+                if (took) {
+                    long quiesceNanos = System.nanoTime() - now;
+                    RegionScheduler.commitSuccessIfHealthy(() -> QUIESCE_NANOS.add(quiesceNanos));
+                }
+                long deferNow = System.nanoTime();
+                java.util.Iterator<RoutedCmd> queued = ROUTED.iterator();
+                while (queued.hasNext()) {
+                    RoutedCmd next = queued.next();
+                    if (next.owner() != null && next.waiter() != null
+                            && PlayerTickOrder.deferRouted(next.inv(), next.ownerTime(), deferNow)) {
+                        continue;
+                    }
+                    if (System.nanoTime() >= deadline) {
+                        BOUNDED_DEADLINE_STOPS.increment();
+                        break;
+                    }
+                    queued.remove();
+                    detached = next;
+                    RoutedCmd owned = next;
+                    RegionScheduler.commitSuccessIfHealthy(() -> done.add(owned));
+                    detached = null;
+                    RegionScheduler.runSuccessBodyIfHealthy(() -> execute(owned));
+                    BATCH_EXECUTED.increment();
+                    BOUNDED_EXECUTED.increment();
+                }
+            } catch (Throwable bodyFailure) {
+                fencedFailure = publishFatalPreserving(bodyFailure);
+            }
+            inBatch = false;
+            if (took) {
+                took = false;
+                try {
+                    releaseAllExcept();
+                } catch (Throwable cleanupFailure) {
+                    fencedFailure = publishFatalPreserving(
+                            FailStops.mergeFailure(fencedFailure, cleanupFailure));
+                }
+            }
+            if (fencedFailure != null) {
+                FailStops.<RuntimeException>rethrow(fencedFailure);
+            }
+        } catch (Throwable failure) {
+            batchFailure = publishFatalPreserving(failure);
+        } finally {
+            inBatch = false;
+            // As in the unbounded batch: futures complete after the frame release, in the
+            // scheduler's success-vs-W cut.
+            if (batchFailure == null && !done.isEmpty()) {
+                try {
+                    for (int i = 0, n = done.size(); i < n; i++) {
+                        RoutedCmd d = done.get(i);
+                        if (d.inv.failure != null || d.inv.state != 1 || d.fut.isDone()) {
+                            throw new IllegalStateException(
+                                    "routed command lost its healthy completion state for invocation " + d.inv.id);
+                        }
+                        boolean result = d.inv.result != 0;
+                        RegionScheduler.commitSuccessIfHealthy(() -> {
+                            d.inv.state = 2;
+                            d.fut.completeSuccessInHealthyCut(result);
+                        });
+                    }
+                } catch (Throwable completionFailure) {
+                    batchFailure = publishFatalPreserving(completionFailure);
+                }
+            }
+            if (batchFailure != null) {
+                if (detached != null && !detached.fut.isDone()) {
+                    batchFailure = failAcceptedRouted(detached, batchFailure);
+                }
+                for (int i = 0, n = done.size(); i < n; i++) {
+                    RoutedCmd completed = done.get(i);
+                    if (!completed.fut.isDone()) {
+                        batchFailure = failAcceptedRouted(completed, batchFailure);
+                    }
+                }
+                RoutedCmd pending;
+                while ((pending = ROUTED.poll()) != null) {
+                    batchFailure = failAcceptedRouted(pending, batchFailure);
+                }
+            }
+        }
+        if (batchFailure != null) {
+            batchFailure = publishFatalPreserving(batchFailure);
+            RegionScheduler.throwWorkerFailureIfAny();
+            FailStops.<RuntimeException>rethrow(batchFailure);
+        }
     }
 
     /** True while the routed batch executes on Main under its shared writer
@@ -694,14 +1041,27 @@ public final class IslandCommands {
     }
 
 
-    private static void fabrolia$drainRoutedBatchEntered() {
+    private static void fabrolia$drainRoutedBatchEntered(boolean mayLease) {
         // Retain every detached obligation until its exact post-release completion.
         java.util.ArrayList<RoutedCmd> done = new java.util.ArrayList<>();
         java.util.ArrayList<RoutedCmd> fenced = new java.util.ArrayList<>();
         RoutedCmd detached = null;
         Throwable batchFailure = null;
+        boolean leased = false;
         try {
-            while ((detached = ROUTED.poll()) != null) {
+            long deferNow = System.nanoTime();
+            java.util.Iterator<RoutedCmd> queued = ROUTED.iterator();
+            while (queued.hasNext()) {
+                RoutedCmd next = queued.next();
+                // FIX11 c4 (C): a body of an island's tick L that can observe a player stays queued
+                // until the islands with players ran their doTick of L-1 (bounded, counted). Its
+                // island stays parked; the other bodies run now.
+                if (next.owner() != null && next.waiter() != null
+                        && PlayerTickOrder.deferRouted(next.inv(), next.ownerTime(), deferNow)) {
+                    continue;
+                }
+                queued.remove();
+                detached = next;
                 // Publish ledger ownership before entering any body. If
                 // allocation fails, detached still names the exact receipt.
                 // No body runs before the fence below is held.
@@ -739,6 +1099,15 @@ public final class IslandCommands {
                                 () -> done.add(command));
                         RegionScheduler.runSuccessBodyIfHealthy(
                                 () -> execute(command));
+                        BATCH_EXECUTED.increment();
+                    }
+                    // Design 12 p3: keep this frame as the routing island's lease. Its
+                    // futures complete inside the frame and Main serves its later routed
+                    // commands without a new fence; the frame is released below as always.
+                    IslandRegistry.PIsland lessee = mayLease && took ? leaseCandidate(fenced) : null;
+                    if (lessee != null) {
+                        leased = true;
+                        runLease(lessee, done);
                     }
                 } catch (Throwable bodyFailure) {
                     fencedFailure = publishFatalPreserving(bodyFailure);
@@ -760,6 +1129,8 @@ public final class IslandCommands {
             batchFailure = publishFatalPreserving(failure);
         } finally {
             inBatch = false;
+            // After the frame release: a lessee at its unit end waits for exactly that release.
+            if (leased) LEASE = null;
             // Fence release (when async remained live) is mandatory and already
             // complete. Normal DONE/future publication now shares the scheduler's
             // success-vs-W cut: if any peer selected W, none of these earlier
@@ -819,6 +1190,8 @@ public final class IslandCommands {
                             + " entered twice (state=" + rc.inv.state + ")");
         }
         rc.inv.state = 1;
+        if (ClockTrace.ENABLED) ClockTrace.routed(rc.ownerTime, rc.inv.sourceIslandId, rc.inv.command);
+        if (rc.owner != null) PlayerTickOrder.observedAt(rc.inv, rc.ownerTime);
         try {
             rc.inv.result = IslandClock.callWithRoutedOwnerTime(rc.ownerTime, rc.body) ? 1 : 0;
         } catch (Throwable t) {
@@ -852,6 +1225,302 @@ public final class IslandCommands {
                     FailStops.mergeFailure(failure, notificationFailure));
         }
         return failure;
+    }
+
+    // ------------------------------------------------------------------
+    // Design 12 p3: fence lease of the coupled command island
+    // ------------------------------------------------------------------
+
+    /**
+     * Without the lease every routed command of the merged command island parks it for a whole
+     * all-island fence, one command per fence (the serial park). With it, Main keeps the frame of
+     * a batch that came from that island alone, completes the futures inside the frame and runs
+     * the island's later routed commands of the same unit at once, without a new fence. Every
+     * other island stays at its unit boundary. Main runs nothing but those bodies while the lease
+     * is open, and runs each only while the lessee waits for it, so no Main-side reader of the
+     * frame can see the running lessee as quiescent.
+     *
+     * <p>Bounds: the lease ends at the lessee's unit end, after {@link #LEASE_IDLE_NANOS} without
+     * a routed command, after {@link #LEASE_MAX_NANOS}, as soon as {@code ROUTED} holds an entry,
+     * or on failure. Afterwards routed commands take the queued path again (fallback = p2).
+     */
+    static final boolean LEASE_ENABLED = CouplingGroups.ENABLED
+            && Boolean.parseBoolean(System.getProperty("fabrolia.d12.lease", "true"));
+    static final long LEASE_IDLE_NANOS =
+            Long.getLong("fabrolia.d12.leaseIdleMicros", 1_000L) * 1_000L;
+    static final long LEASE_MAX_NANOS =
+            Long.getLong("fabrolia.d12.leaseMaxMicros", 10_000L) * 1_000L;
+    static final long LEASE_END_WAIT_NANOS =
+            Long.getLong("fabrolia.d12.leaseEndWaitMicros", 500L) * 1_000L;
+    /** The lessee spins this long for its body before it parks (Main unparks it). */
+    private static final long LEASE_SPIN_NANOS = 10_000L;
+
+    static final LongAdder LEASES = new LongAdder();
+    static final LongAdder LEASE_CMDS = new LongAdder();
+    static final LongAdder LEASE_HOLD_NANOS = new LongAdder();
+    static final LongAdder LEASE_WAIT_NANOS = new LongAdder();
+    static final LongAdder LEASE_REFUSED = new LongAdder();
+    static final LongAdder LEASE_END_UNIT = new LongAdder();
+    static final LongAdder LEASE_END_IDLE = new LongAdder();
+    static final LongAdder LEASE_END_MAX = new LongAdder();
+    static final LongAdder LEASE_END_QUEUE = new LongAdder();
+    static final LongAdder LEASE_END_FAIL = new LongAdder();
+    static final LongAdder LEASE_END_WAIT_SUM_NANOS = new LongAdder();
+    static final LongAdder LEASE_END_WAIT_TIMEOUTS = new LongAdder();
+    static final LongAdder LEASE_COMPLETE_FENCE_SEEN = new LongAdder();
+    /** Must stay 0: Main saw its frame as held while a lease was open and no leased body ran. */
+    static final LongAdder LEASE_BELT = new LongAdder();
+
+    static final int END_UNIT = 1;
+    static final int END_IDLE = 2;
+    static final int END_MAX = 3;
+    static final int END_QUEUE = 4;
+    static final int END_FAIL = 5;
+
+    private static final class Lease {
+        final IslandRegistry.PIsland owner;
+        final GlobalFenceFrame frame;
+        final Thread main;
+        final long openedNanos = System.nanoTime();
+        final LeaseSlot<RoutedCmd> slot = new LeaseSlot<>();
+        volatile long lastResumeNanos;
+        volatile boolean bodyRunning;
+
+        Lease(IslandRegistry.PIsland owner, GlobalFenceFrame frame, Thread main) {
+            this.owner = owner;
+            this.frame = frame;
+            this.main = main;
+        }
+    }
+
+    /** Published by Main while it holds a leased frame; cleared after the frame's release. */
+    private static volatile Lease LEASE;
+
+    /**
+     * Main, inside the fenced batch: the island every command of {@code fenced} came from, when
+     * that island may lease this frame; null otherwise (the batch releases as in p2).
+     */
+    private static IslandRegistry.PIsland leaseCandidate(java.util.ArrayList<RoutedCmd> fenced) {
+        if (!LEASE_ENABLED || fenced.isEmpty() || !MAIN_HELD.isEmpty() || !ROUTED.isEmpty()) {
+            return null;
+        }
+        GlobalFenceFrame frame = ACTIVE_FENCE;
+        if (frame == null || frame.owner != Thread.currentThread()
+                || frame.phase != GlobalFencePhase.HELD || LEASE != null) {
+            return null;
+        }
+        if (CommandState.mainWindowHeld() || inMainScheduledFunctionCallback()) return null;
+        IslandRegistry.PIsland owner = fenced.get(0).owner();
+        if (owner == null || owner.retired) return null;
+        for (int i = 0, n = fenced.size(); i < n; i++) {
+            RoutedCmd command = fenced.get(i);
+            if (command.owner() != owner || command.waiter() == null
+                    || command.trackedBody() != null) {
+                return null;
+            }
+        }
+        return CouplingGroups.holdsAllCommandCells(owner) ? owner : null;
+    }
+
+    /**
+     * Main, inside the held frame after the batch bodies ran: complete the batch, then serve the
+     * lessee's routed commands until the lease ends. The caller releases the frame afterwards
+     * and clears {@link #LEASE} after that release.
+     */
+    private static void runLease(IslandRegistry.PIsland owner, java.util.ArrayList<RoutedCmd> done) {
+        Lease lease = new Lease(owner, ACTIVE_FENCE, Thread.currentThread());
+        LEASE = lease;
+        LEASES.increment();
+        Throwable failure = null;
+        int reason = END_FAIL;
+        try {
+            // The batch completes inside the frame: the lessee resumes while every other island
+            // stays at its boundary.
+            for (int i = 0, n = done.size(); i < n; i++) {
+                completeExecuted(done.get(i));
+            }
+            lease.lastResumeNanos = System.nanoTime();
+            for (int i = 0, n = done.size(); i < n; i++) {
+                LockSupport.unpark(done.get(i).waiter());
+            }
+            done.clear();
+            reason = serveLease(lease);
+        } catch (Throwable thrown) {
+            failure = publishFatalPreserving(thrown);
+            reason = END_FAIL;
+        } finally {
+            RoutedCmd stranded = lease.slot.forceClose();
+            if (stranded != null && !stranded.fut().isDone()) {
+                failure = failAcceptedRouted(stranded, failure != null ? failure
+                        : new IllegalStateException("fence lease ended with a posted routed command"));
+            }
+            LEASE_HOLD_NANOS.add(System.nanoTime() - lease.openedNanos);
+            switch (reason) {
+                case END_UNIT -> LEASE_END_UNIT.increment();
+                case END_IDLE -> LEASE_END_IDLE.increment();
+                case END_MAX -> LEASE_END_MAX.increment();
+                case END_QUEUE -> LEASE_END_QUEUE.increment();
+                default -> LEASE_END_FAIL.increment();
+            }
+        }
+        if (failure != null) FailStops.<RuntimeException>rethrow(failure);
+    }
+
+    /** The lease loop. Returns the end reason once the slot is closed and empty. */
+    private static int serveLease(Lease lease) {
+        while (true) {
+            RoutedCmd posted = lease.slot.posted();
+            if (posted != null) {
+                lease.bodyRunning = true;
+                try {
+                    RegionScheduler.runSuccessBodyIfHealthy(() -> execute(posted));
+                } finally {
+                    lease.bodyRunning = false;
+                }
+                // Empty the slot before the waiter can resume and post its next command.
+                lease.slot.served(posted);
+                LEASE_CMDS.increment();
+                completeExecuted(posted);
+                lease.lastResumeNanos = System.nanoTime();
+                LockSupport.unpark(posted.waiter());
+                continue;
+            }
+            if (lease.slot.closed()) return END_UNIT;
+            RegionScheduler.throwWorkerFailureIfAny();
+            long now = System.nanoTime();
+            int reason = leaseEndReason(RegionScheduler.poolRunning(), !ROUTED.isEmpty(), now,
+                    lease.lastResumeNanos, lease.openedNanos);
+            if (reason != 0) {
+                if (lease.slot.close()) return reason;
+                continue; // a submit or the lessee's own close won the race: serve or observe it
+            }
+            // Unparked by a submit or the lessee's unit end.
+            LockSupport.parkNanos(20_000L);
+        }
+    }
+
+    /**
+     * FIX11: the end decision of the lease loop once the slot is empty and open, 0 to keep
+     * serving. A stopped pool ends it first (fail end), then a queued routed entry (queue end),
+     * then the idle and the maximum bound. Pure, so the fail end is unit-tested.
+     */
+    static int leaseEndReason(boolean poolRunning, boolean queued, long now, long lastResumeNanos,
+                              long openedNanos) {
+        return !poolRunning ? END_FAIL
+                : queued ? END_QUEUE
+                : now - lastResumeNanos >= LEASE_IDLE_NANOS ? END_IDLE
+                : now - openedNanos >= LEASE_MAX_NANOS ? END_MAX
+                : 0;
+    }
+
+    /** The healthy completion of an executed routed command (same cut as the batch's). */
+    private static void completeExecuted(RoutedCmd d) {
+        if (d.inv.failure != null || d.inv.state != 1 || d.fut.isDone()) {
+            throw new IllegalStateException(
+                    "routed command lost its healthy completion state for invocation " + d.inv.id);
+        }
+        boolean result = d.inv.result != 0;
+        RegionScheduler.commitSuccessIfHealthy(() -> {
+            d.inv.state = 2;
+            d.fut.completeSuccessInHealthyCut(result);
+        });
+    }
+
+    /**
+     * The lessee: post one routed command into its open lease and wait for its result. Null when
+     * the lease is closed or a queued entry must not be overtaken; the caller then takes the
+     * queued path.
+     */
+    private static Boolean submitToLease(Lease lease, IslandRegistry.PIsland owner,
+                                         Invocation inv, BooleanSupplier body, String lane) {
+        if (!ROUTED.isEmpty()) {
+            // A Main task receipt of this island or another island's command is queued. It runs
+            // first; Main ends the lease when it sees the queue.
+            LEASE_REFUSED.increment();
+            return null;
+        }
+        RoutedResult fut = new RoutedResult();
+        RoutedCmd command = new RoutedCmd(inv, body, fut, null, IslandClock.contextTime(),
+                owner, Thread.currentThread());
+        boolean[] posted = new boolean[1];
+        RegionScheduler.runSuccessBodyIfHealthy(() -> posted[0] = lease.slot.submit(command));
+        if (!posted[0]) {
+            LEASE_REFUSED.increment();
+            return null;
+        }
+        ROUTED_GLOBAL.increment();
+        LockSupport.unpark(lease.main);
+        owner.waitingOnRoutedCommand = true;
+        long w0 = System.nanoTime();
+        try {
+            while (!fut.isDone() && RegionScheduler.poolRunning()) {
+                RegionScheduler.throwWorkerFailureIfAny();
+                if (System.nanoTime() - w0 < LEASE_SPIN_NANOS) {
+                    Thread.onSpinWait();
+                } else {
+                    LockSupport.parkNanos(50_000L);
+                }
+            }
+        } finally {
+            owner.waitingOnRoutedCommand = false;
+        }
+        long waited = System.nanoTime() - w0;
+        RegionScheduler.runSuccessBodyIfHealthy(() -> {
+            ROUTE_WAIT_NANOS.add(waited);
+            LEASE_WAIT_NANOS.add(waited);
+        });
+        return exactCommandResult(fut, inv, lane);
+    }
+
+    /**
+     * Island unit thread, at the end of its unit body (also on HOLD or failure), before the tail
+     * checks and the completion read the fence state: close this island's lease and wait, bounded,
+     * until Main has released the frame. On timeout the unit completes with the fence still
+     * visible (no chaining this tick, as during any fence acquisition).
+     */
+    public static void endLeaseAtUnitEnd(RegionizedServer rs, IslandRegistry.PIsland island) {
+        Lease lease = LEASE;
+        if (lease == null || lease.owner != island) return;
+        if (lease.slot.close()) LockSupport.unpark(lease.main);
+        long t0 = System.nanoTime();
+        boolean released;
+        while (!(released = ACTIVE_FENCE != lease.frame)) {
+            if (System.nanoTime() - t0 >= LEASE_END_WAIT_NANOS) break;
+            Thread.onSpinWait();
+        }
+        LEASE_END_WAIT_SUM_NANOS.add(System.nanoTime() - t0);
+        if (!released) LEASE_END_WAIT_TIMEOUTS.increment();
+        if (rs != null && rs.mainClaimsFenceActive()) LEASE_COMPLETE_FENCE_SEEN.increment();
+    }
+
+    /** Belt: Main sees its frame as held while a lease is open and no leased body runs. */
+    private static void leaseBelt() {
+        Lease lease = LEASE;
+        if (lease != null && !lease.bodyRunning && !lease.slot.closed()
+                && lease.main == Thread.currentThread()) {
+            LEASE_BELT.increment();
+        }
+    }
+
+    static String leaseDiagnostics() {
+        return " d12Lease=" + LEASE_ENABLED
+                + " d12Leases=" + LEASES.sum()
+                + " d12LeaseCmds=" + LEASE_CMDS.sum()
+                + " d12LeaseHoldUs=" + LEASE_HOLD_NANOS.sum() / 1_000
+                + " d12LeaseWaitUs=" + LEASE_WAIT_NANOS.sum() / 1_000
+                + " d12BoundedDrainFenceMisses=" + BOUNDED_FENCE_MISSES.sum()
+                + " d12BoundedDrainDeadlineStops=" + BOUNDED_DEADLINE_STOPS.sum()
+                + " d12BoundedDrainExecuted=" + BOUNDED_EXECUTED.sum()
+                + " d12LeaseRefused=" + LEASE_REFUSED.sum()
+                + " d12LeaseEndUnit=" + LEASE_END_UNIT.sum()
+                + " d12LeaseEndIdle=" + LEASE_END_IDLE.sum()
+                + " d12LeaseEndMax=" + LEASE_END_MAX.sum()
+                + " d12LeaseEndQueue=" + LEASE_END_QUEUE.sum()
+                + " d12LeaseEndFail=" + LEASE_END_FAIL.sum()
+                + " d12LeaseEndWaitUs=" + LEASE_END_WAIT_SUM_NANOS.sum() / 1_000
+                + " d12LeaseEndWaitTimeouts=" + LEASE_END_WAIT_TIMEOUTS.sum()
+                + " d12LeaseCompleteFenceSeen=" + LEASE_COMPLETE_FENCE_SEEN.sum()
+                + " d12LeaseBelt=" + LEASE_BELT.sum();
     }
 
     // ------------------------------------------------------------------
@@ -894,6 +1563,16 @@ public final class IslandCommands {
     /** Volatile so a foreign callback can never borrow Main's frame.  Frame
      * lists themselves remain confined to the exact owner. */
     private static volatile GlobalFenceFrame ACTIVE_FENCE;
+
+    /**
+     * FIX11 c2 (review M2): Main holds every island (a HELD all-island frame) or serves a lease, so
+     * only a lessee runs. An island waiting for another one then waits for Main, not for it.
+     */
+    static boolean mainHoldsIslands() {
+        if (LEASE != null) return true;
+        GlobalFenceFrame frame = ACTIVE_FENCE;
+        return frame != null && frame.phase == GlobalFencePhase.HELD;
+    }
 
     /** Worker-published rendezvous acknowledgements for command waiters. A
      *  waiter writes the exact active frame while parked, then performs no
@@ -1106,6 +1785,7 @@ public final class IslandCommands {
      *  any new off-main entry is a bug and trips the belt log. */
     public static void mainClaim(IslandRegistry.PIsland owner) {
         offMainBelt("mainClaim");
+        CommandState.forbidInMainWindow("blocking mainClaim");
         if (mainHolds(owner) || mainFenceOwns(owner)) {
             // The claim is not reentrant: this CAS can never succeed, so the
             // spin below would park Main until the watchdog kills the server.
@@ -1131,6 +1811,11 @@ public final class IslandCommands {
                 if (owner.waitingOnRoutedCommand) {
                     drainRoutedBatch();
                     continue;
+                }
+                if (owner.playerOrderParked && hasRoutedPending()) {
+                    // FIX11 c4: parked for the player order, the unit waits for other islands'
+                    // routed commands; run them, then keep servicing chunks below.
+                    drainRoutedBatch();
                 }
                 if (!RegionScheduler.poolRunning()) {
                     // Pool liveness is not ownership. A retained flag may still
@@ -1234,11 +1919,13 @@ public final class IslandCommands {
      */
     public static boolean mainFenceOwns(IslandRegistry.PIsland owner) {
         GlobalFenceFrame frame = ACTIVE_FENCE;
-        return owner != null && frame != null
+        boolean owns = owner != null && frame != null
                 && frame.owner == Thread.currentThread()
                 && frame.phase != GlobalFencePhase.RELEASING
                 && owner.claimHolder == Thread.currentThread()
                 && frame.claims.contains(owner);
+        if (owns) leaseBelt();
+        return owns;
     }
 
     public static void mainRelease(IslandRegistry.PIsland owner) {
@@ -1289,6 +1976,7 @@ public final class IslandCommands {
      *  never acknowledge, defer, replay, or skip the vanilla invocation. */
     public static boolean quiesceAllExcept(IslandRegistry.PIsland except, long spinBudgetNanos) {
         offMainBelt("quiesceAllExcept");
+        CommandState.forbidInMainWindow("all-island fence");
         long deadline = spinBudgetNanos == Long.MAX_VALUE
                 ? Long.MAX_VALUE : System.nanoTime() + spinBudgetNanos;
         GlobalFenceFrame frame = null;
@@ -1408,6 +2096,7 @@ public final class IslandCommands {
             GlobalFenceFrame acquiredFrame = frame;
             RegionScheduler.commitSuccessIfHealthy(
                     () -> acquiredFrame.phase = GlobalFencePhase.HELD);
+            if (ClockTrace.ENABLED) ClockTrace.fence("held");
             acquiredFrame.heldNanos = System.nanoTime();
             acquiredFrame.ledgerCaller = MainFallbackStats.FENCE_WAITS.record(
                     acquiredFrame.heldNanos - acquiredFrame.createdNanos);
@@ -1442,8 +2131,10 @@ public final class IslandCommands {
     public static boolean fenceWindowHeld() {
         GlobalFenceFrame frame = ACTIVE_FENCE;
         if (frame != null) {
-            return frame.owner == Thread.currentThread()
+            boolean held = frame.owner == Thread.currentThread()
                     && frame.phase == GlobalFencePhase.HELD;
+            if (held) leaseBelt();
+            return held;
         }
         boolean any = false;
         for (RegionizedServer rs : RegionScheduler.publishedLevels()) {
@@ -1655,6 +2346,7 @@ public final class IslandCommands {
 
         if (ACTIVE_FENCE == frame) {
             ACTIVE_FENCE = null;
+            if (ClockTrace.ENABLED) ClockTrace.fence("released");
         } else {
             failure = publishFatalPreserving(FailStops.mergeFailure(failure,
                     new IllegalStateException(

@@ -3,6 +3,7 @@ package com.axalotl.fabrolia.neoforge;
 import com.axalotl.fabrolia.common.FabroliaCommon;
 import com.axalotl.fabrolia.common.ParallelProcessor;
 import com.axalotl.fabrolia.common.commands.FabroliaCommand;
+import com.axalotl.fabrolia.common.regions.FreshBlockEntities;
 import com.axalotl.fabrolia.common.regions.RegionScheduler;
 import com.axalotl.fabrolia.neoforge.platform.NeoForgePermissions;
 import com.mojang.brigadier.CommandDispatcher;
@@ -30,6 +31,12 @@ public class FabroliaNeoForge extends FabroliaCommon {
 
     public FabroliaNeoForge(FMLModContainer container) {
         LOGGER.info("Initializing Fabrolia...");
+        // The loader platform is loaded here, as Fabric loads it in onInitialize: since 26.4 the command
+        // requirements are built when the commands register (RegisterCommandsEvent, during the data pack
+        // load), and that comes before ServerAboutToStartEvent.
+        this.initialize();
+        // FIX11 26.4 (owner question 8): the owner of a fresh block entity calls its onLoad.
+        FreshBlockEntities.install(net.minecraft.world.level.block.entity.BlockEntity::onLoad);
         NeoForge.EVENT_BUS.register(this);
         LOGGER.info("Initializing Fabrolia Config...");
         // FML 12 (NeoForge 26.3) renamed COMMON to LOCAL: both sides, not synced.
@@ -47,7 +54,6 @@ public class FabroliaNeoForge extends FabroliaCommon {
     @SubscribeEvent
     public void onServerAboutToStart(ServerAboutToStartEvent event) {
         LOGGER.info("Fabrolia Setting up thread-pool...");
-        this.initialize();
         loadConfig();
         ParallelProcessor.setServer(event.getServer());
         ParallelProcessor.setupThreadPool(getParallelism());

@@ -3,13 +3,14 @@ package com.axalotl.fabrolia.common.commands;
 import com.axalotl.fabrolia.common.config.FabroliaConfig;
 import com.axalotl.fabrolia.common.platform.PlatformPermission;
 import com.axalotl.fabrolia.common.platform.PlatformUtils;
-import com.mojang.brigadier.arguments.BoolArgumentType;
-import com.mojang.brigadier.arguments.StringArgumentType;
+import net.minecraft.commands.arguments.BooleanArgument;
+import net.minecraft.commands.arguments.StringArgument;
 import com.mojang.brigadier.builder.LiteralArgumentBuilder;
 import com.mojang.brigadier.context.CommandContext;
 import net.minecraft.ChatFormatting;
 import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.commands.Commands;
+import net.minecraft.commands.suggestions.SuggestionProviders;
 import net.minecraft.commands.arguments.IdentifierArgument;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.network.chat.Component;
@@ -120,7 +121,7 @@ public class ConfigCommand {
     private static LiteralArgumentBuilder<CommandSourceStack> buildAddEntityCommand() {
         return literal("add")
                 .then(Commands.argument("entity", IdentifierArgument.id())
-                        .suggests((_, builder) -> {
+                        .suggests(SuggestionProviders.serverOnly((_, _, builder) -> {
                             BuiltInRegistries.ENTITY_TYPE.keySet().forEach(
                                     id -> builder.suggest(id.toString())
                             );
@@ -129,10 +130,10 @@ public class ConfigCommand {
                                     .distinct()
                                     .forEach(ns -> builder.suggest(ns + ":*"));
                             return builder.buildFuture();
-                        })
+                        }))
                         .executes(ConfigCommand::addEntity)
                 )
-                .then(Commands.argument("namespace", StringArgumentType.greedyString())
+                .then(Commands.argument("namespace", StringArgument.greedyString())
                         .executes(ConfigCommand::addNamespace)
                 );
     }
@@ -140,13 +141,13 @@ public class ConfigCommand {
     private static LiteralArgumentBuilder<CommandSourceStack> buildRemoveEntityCommand() {
         return literal("remove")
                 .then(Commands.argument("entity", IdentifierArgument.id())
-                        .suggests((_, builder) -> {
+                        .suggests(SuggestionProviders.serverOnly((_, _, builder) -> {
                             FabroliaConfig.synchronizedEntities.forEach(builder::suggest);
                             return builder.buildFuture();
-                        })
+                        }))
                         .executes(ConfigCommand::removeEntity)
                 )
-                .then(Commands.argument("namespace", StringArgumentType.greedyString())
+                .then(Commands.argument("namespace", StringArgument.greedyString())
                         .executes(ConfigCommand::removeNamespace)
                 );
     }
@@ -159,9 +160,9 @@ public class ConfigCommand {
                             false);
                     return 1;
                 })
-                .then(Commands.argument("value", BoolArgumentType.bool())
+                .then(Commands.argument("value", BooleanArgument.bool())
                         .executes(ctx -> {
-                            boolean value = BoolArgumentType.getBool(ctx, "value");
+                            boolean value = BooleanArgument.getBool(ctx, "value");
                             FabroliaConfig.enableFabroliaSpawn = value;
 
                             sendMessage(ctx, "Fabrolia Entity Spawn set to ",
@@ -180,9 +181,9 @@ public class ConfigCommand {
                             false);
                     return 1;
                 })
-                .then(Commands.argument("value", BoolArgumentType.bool())
+                .then(Commands.argument("value", BooleanArgument.bool())
                         .executes(ctx -> {
-                            boolean value = BoolArgumentType.getBool(ctx, "value");
+                            boolean value = BooleanArgument.getBool(ctx, "value");
                             FabroliaConfig.enableFabroliaRandomTicks = value;
 
                             sendMessage(ctx, "Fabrolia Random Ticks set to ",
@@ -201,9 +202,9 @@ public class ConfigCommand {
                             false);
                     return 1;
                 })
-                .then(Commands.argument("value", BoolArgumentType.bool())
+                .then(Commands.argument("value", BooleanArgument.bool())
                         .executes(ctx -> {
-                            boolean value = BoolArgumentType.getBool(ctx, "value");
+                            boolean value = BooleanArgument.getBool(ctx, "value");
                             FabroliaConfig.enableFabroliaDespawn = value;
 
                             sendMessage(ctx, "Fabrolia Despawn set to ",
@@ -222,9 +223,9 @@ public class ConfigCommand {
                             false);
                     return 1;
                 })
-                .then(Commands.argument("value", BoolArgumentType.bool())
+                .then(Commands.argument("value", BooleanArgument.bool())
                         .executes(ctx -> {
-                            boolean value = BoolArgumentType.getBool(ctx, "value");
+                            boolean value = BooleanArgument.getBool(ctx, "value");
                             FabroliaConfig.enableFabroliaVmpTracking = value;
                             PlatformUtils.saveConfig();
 
@@ -277,7 +278,7 @@ public class ConfigCommand {
     }
 
     private static int addNamespace(CommandContext<CommandSourceStack> ctx) {
-        String namespace = StringArgumentType.getString(ctx, "namespace");
+        String namespace = StringArgument.getString(ctx, "namespace");
 
         if (!FabroliaConfig.matchesExistingNamespaceWildcard(namespace)) {
             sendErrorMessage(ctx, "Error namespace ", namespace, " does not exist.");
@@ -318,7 +319,7 @@ public class ConfigCommand {
     }
 
     private static int removeNamespace(CommandContext<CommandSourceStack> ctx) {
-        String namespace = StringArgumentType.getString(ctx, "namespace");
+        String namespace = StringArgument.getString(ctx, "namespace");
 
         if (!FabroliaConfig.synchronizedEntities.contains(namespace)) {
             sendErrorMessage(ctx, "Error namespace ", namespace, " is not in the synchronized list.");

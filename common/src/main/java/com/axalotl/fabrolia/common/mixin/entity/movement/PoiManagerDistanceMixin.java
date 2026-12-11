@@ -43,9 +43,13 @@ public abstract class PoiManagerDistanceMixin {
         tracker.fabrolia$enqueueTrackerUpdate(sectionPos);
     }
 
-    /** Same deferral for the section-load notification. */
+    /**
+     * Same deferral for the section-load notification. 26.4 passes the loaded
+     * section as well (same body); the synthetic bridge onSectionLoad(Object, long)
+     * only delegates here.
+     */
     @WrapOperation(
-            method = "onSectionLoad(J)V",
+            method = "onSectionLoad(Lnet/minecraft/world/entity/ai/village/poi/PoiSection;J)V",
             at = @At(value = "INVOKE",
                     target = "Lnet/minecraft/world/entity/ai/village/poi/PoiManager$DistanceTracker;update(JIZ)V"))
     private void fabrolia$deferSectionLoad(@Coerce FabroliaPoiTracker tracker,

@@ -6,10 +6,10 @@ import com.axalotl.fabrolia.common.regions.RegionScheduler;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
-import com.mojang.brigadier.ParseResults;
 import net.minecraft.commands.CommandSigningContext;
 import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.commands.Commands;
+import net.minecraft.commands.ParseBox;
 import net.minecraft.network.chat.LastSeenMessages;
 import net.minecraft.network.protocol.game.ServerboundChatCommandSignedPacket;
 import net.minecraft.server.MinecraftServer;
@@ -160,16 +160,18 @@ public abstract class ServerGamePacketListenerDeferredContinuationMixin {
             method = "performUnsignedChatCommand(Ljava/lang/String;)V",
             at = @At(value = "INVOKE",
                     target = "Lnet/minecraft/commands/Commands;"
-                            + "performCommand(Lcom/mojang/brigadier/ParseResults;"
+                            + "performCommand(Lnet/minecraft/commands/CommandSourceStack;"
+                            + "Lnet/minecraft/commands/ParseBox$Result;"
                             + "Ljava/lang/String;)V"),
             require = 1,
             allow = 1)
     private void fabrolia$frameUnsignedParsedCommand(
-            Commands commands, ParseResults<CommandSourceStack> parsed, String command,
+            CommandSourceStack source, ParseBox.Result parsed, String command,
             Operation<Void> original) {
+        // 26.4: performCommand is static; the edge is keyed by the source argument.
         PlayerCommandFenceScope.runParsedCommandEdge(
-                self(), commands, parsed, command,
-                () -> original.call(commands, parsed, command));
+                self(), source, parsed, command,
+                () -> original.call(source, parsed, command));
     }
 
     @WrapOperation(
@@ -179,16 +181,18 @@ public abstract class ServerGamePacketListenerDeferredContinuationMixin {
                     + "Lnet/minecraft/network/chat/LastSeenMessages;)V",
             at = @At(value = "INVOKE",
                     target = "Lnet/minecraft/commands/Commands;"
-                            + "performCommand(Lcom/mojang/brigadier/ParseResults;"
+                            + "performCommand(Lnet/minecraft/commands/CommandSourceStack;"
+                            + "Lnet/minecraft/commands/ParseBox$Result;"
                             + "Ljava/lang/String;)V"),
             require = 1,
             allow = 1)
     private void fabrolia$frameSignedParsedCommand(
-            Commands commands, ParseResults<CommandSourceStack> parsed, String command,
+            CommandSourceStack source, ParseBox.Result parsed, String command,
             Operation<Void> original) {
+        // 26.4: performCommand is static; the edge is keyed by the source argument.
         PlayerCommandFenceScope.runParsedCommandEdge(
-                self(), commands, parsed, command,
-                () -> original.call(commands, parsed, command));
+                self(), source, parsed, command,
+                () -> original.call(source, parsed, command));
     }
 
     @SuppressWarnings({"rawtypes", "unchecked"})
@@ -245,12 +249,16 @@ public abstract class ServerGamePacketListenerDeferredContinuationMixin {
         });
     }
 
-    /** Signed command arguments append their own filter/decorator continuations. */
+    /**
+     * Signed command arguments append their own filter/decorator continuations.
+     * 26.4 calls {@code withSigningContext} directly in performSignedChatCommand
+     * (26.3 did it in a source-mapping lambda).
+     */
     @WrapOperation(
-            method = "lambda$performSignedChatCommand$0("
-                    + "Lnet/minecraft/commands/CommandSigningContext;"
-                    + "Lnet/minecraft/commands/CommandSourceStack;)"
-                    + "Lnet/minecraft/commands/CommandSourceStack;",
+            method = "performSignedChatCommand("
+                    + "Lnet/minecraft/network/protocol/game/"
+                    + "ServerboundChatCommandSignedPacket;"
+                    + "Lnet/minecraft/network/chat/LastSeenMessages;)V",
             at = @At(value = "INVOKE",
                     target = "Lnet/minecraft/commands/CommandSourceStack;"
                             + "withSigningContext("

@@ -88,6 +88,7 @@ class PlayerTickExperimentRemovalTest {
         assertFalse(fields.contains("enableRegionPlayerTicks"));
         assertFalse(fields.contains("regionalPlayerTicksExperimental"));
 
+        com.axalotl.fabrolia.common.platform.TestMinecraftPlatform.install();
         CommandNode<CommandSourceStack> root = RegionCommand.register(Commands.literal("fabrolia")).build();
         CommandNode<CommandSourceStack> regions = root.getChild("regions");
         assertNotNull(regions);

@@ -55,15 +55,44 @@ public final class IslandBlockEntityTicks {
      * restores vanilla's whole-phase coherence; its page cursor makes a
      * per-BE read one array index while the pass stays inside a 32×32 page.
      */
-    static final class ChunkTickGate {
+    public static final class ChunkTickGate {
         private final java.util.function.LongPredicate blockTicking;
+        /** The level whose clock gives the pass time when none was given (read on first use). */
+        private final ServerLevel timeLevel;
+        /** The pass's game time for Lithium's wrapper tick time ({@link LithiumBlockEntityTickTime}). */
+        private long passTime;
 
-        private ChunkTickGate(java.util.function.LongPredicate blockTicking) {
+        private ChunkTickGate(java.util.function.LongPredicate blockTicking, ServerLevel timeLevel, long passTime) {
             this.blockTicking = blockTicking;
+            this.timeLevel = timeLevel;
+            this.passTime = passTime;
         }
 
+        /** A gate without a pass time: no Lithium tick time is written (tests). */
         static ChunkTickGate forLevel(ServerLevel level) {
-            return new ChunkTickGate(((BlockTickingPassAccess) level).fabrolia$blockTickingPass());
+            return new ChunkTickGate(((BlockTickingPassAccess) level).fabrolia$blockTickingPass(), null,
+                    LithiumBlockEntityTickTime.NONE);
+        }
+
+        /** A pass whose time is the level's {@code getGameTime()} on the pass's own thread (an island unit:
+         *  the island clock; Main: Main's game time), read once, at the first Lithium wrapper the pass
+         *  ticks. It is the clock the pass's hoppers stamp their own {@code tickedGameTime} with. */
+        static ChunkTickGate forLevelOwnClock(ServerLevel level) {
+            return new ChunkTickGate(((BlockTickingPassAccess) level).fabrolia$blockTickingPass(), level,
+                    LithiumBlockEntityTickTime.NONE);
+        }
+
+        /** Tests: a gate with a fixed ticking predicate and pass time, without a level. */
+        static ChunkTickGate forTest(java.util.function.LongPredicate blockTicking, long passTime) {
+            return new ChunkTickGate(blockTicking, null, passTime);
+        }
+
+        long passTime() {
+            long t = passTime;
+            if (t == LithiumBlockEntityTickTime.NONE && timeLevel != null) {
+                passTime = t = timeLevel.getGameTime();
+            }
+            return t;
         }
 
         boolean ticks(long chunkKey) {
@@ -125,6 +154,36 @@ public final class IslandBlockEntityTicks {
         }
     }
 
+    /** FIX11 c3 (A): block-entity registrations folded at Main's publish ({@link #foldAtPublish}). */
+    static final java.util.concurrent.atomic.LongAdder PUBLISH_FOLDS = new java.util.concurrent.atomic.LongAdder();
+
+    /**
+     * FIX11 c3 (A), physical Main, at Main's publish of a tick, before any island may start its unit
+     * of that tick ({@link MainClock#publish}).
+     *
+     * <p>Vanilla ticks a block entity registered between ticks, or by the head of tick T, in tick T
+     * (its ticker joins the list at the start of {@code tickBlockEntities}). Here a ticker registered
+     * on Main reaches the island cell index only at Main's fold ({@link #preUnitMaintenance}), which
+     * runs at the level's entity phase, after the publish. An island whose block-entity pass of T ran
+     * first missed it, and it first ticked in T+1. So the publish runs the same fold first. It is the
+     * Main maintenance that already overlaps running units (readers keep their captured lists); the
+     * entity-phase fold still runs and finds only later registrations.
+     */
+    static void foldAtPublish(net.minecraft.server.MinecraftServer server) {
+        for (ServerLevel level : server.getAllLevels()) {
+            RegionizedServer rs = RegionScheduler.forLevel(level);
+            if (rs == null || !rs.asyncActive) continue;
+            RegionScheduler.runSuccessBodyIfHealthy(() -> {
+                synchronized (registryLock(level)) {
+                    int pending = rs.pendingBeAddCount();
+                    if (pending == 0 && level.pendingBlockEntityTickers.isEmpty() && rs.beCellsValid) return;
+                    preUnitMaintenance(level, rs);
+                    PUBLISH_FOLDS.add(pending);
+                }
+            });
+        }
+    }
+
     /**
      * Main maintenance overlaps autonomous units. Fold the authoritative
      * pending list and publish its derived index under registration's gate;
@@ -153,6 +212,9 @@ public final class IslandBlockEntityTicks {
      */
     public static void tickIslandCells(ServerLevel level, RegionizedServer rs,
                                        IslandRegistry.PIsland island) {
+        // FIX11 26.4 (owner question 8): NeoForge loads fresh block entities at the head of the
+        // block-entity phase, frozen or not (FreshBlockEntities).
+        FreshBlockEntities.drainIsland(rs, island);
         if (!level.tickRateManager().runsNormally()) {
             return; // frozen: vanilla ticks no BEs, neither do units
         }
@@ -166,7 +228,8 @@ public final class IslandBlockEntityTicks {
         System.arraycopy(owned, 0, keys, 0, owned.length);
         System.arraycopy(halo, 0, keys, owned.length, halo.length);
         java.util.Arrays.sort(keys);
-        final ChunkTickGate tickable = ChunkTickGate.forLevel(level);
+        // getGameTime() on the island's unit answers the island clock, as for the hoppers' own reads.
+        final ChunkTickGate tickable = ChunkTickGate.forLevelOwnClock(level);
         // ONE TICK PER WRAPPER PER UNIT (2026-07-15 production trace, 11-then-fail):
         // a fresh BE is dual-written to pendingUnitBes (same-unit tick, vanilla
         // direct-add parity) AND pendingBeAdds, which MAIN folds into beCells every
@@ -264,7 +327,8 @@ public final class IslandBlockEntityTicks {
             // routed command this tick has parked — completing them HERE lets
             // the coordinator release its claim long before the next drive's
             // submit phase (the resume-vs-submit race halved cadence).
-            IslandCommands.drainRoutedBatch();
+            // Design 12 p3: no claim is held here, so the batch may lease.
+            IslandCommands.drainRoutedBatch(true);
         }
         if (!level.tickRateManager().runsNormally()) return false;
 
@@ -326,7 +390,7 @@ public final class IslandBlockEntityTicks {
                     tickCells(sl, rs, isolatedCells, removed);
                 }
                 if (posless != null) {
-                    tickSlice(posless, removed, ChunkTickGate.forLevel(sl));
+                    tickSlice(posless, removed, ChunkTickGate.forLevelOwnClock(sl));
                 }
                 sweepRemoved(level, rs, removed);
                 return true;
@@ -428,7 +492,7 @@ public final class IslandBlockEntityTicks {
                 FailStops.rethrow(failure);
             }
             if (posless != null) {
-                tickSlice(posless, removed, ChunkTickGate.forLevel(sl));
+                tickSlice(posless, removed, ChunkTickGate.forLevelOwnClock(sl));
             }
             sweepRemoved(level, rs, removed);
             return true;
@@ -447,7 +511,9 @@ public final class IslandBlockEntityTicks {
     private static void tickCells(ServerLevel level, RegionizedServer rs,
                                   ArrayList<BlockEntityTickerList> cells,
                                   java.util.Queue<TickingBlockEntity> removed) {
-        tickMerged(rs, cells, removed, ChunkTickGate.forLevel(level), null, null);
+        // Lithium's tick time: the level clock as read on this slice's own thread, the same clock its
+        // hoppers' own tickedGameTime reads (LithiumBlockEntityTickTime).
+        tickMerged(rs, cells, removed, ChunkTickGate.forLevelOwnClock(level), null, null);
     }
 
     static void tickMerged(RegionizedServer rs,
@@ -517,7 +583,11 @@ public final class IslandBlockEntityTicks {
         if (t.isRemoved()) { removed.add(t); return; }
         BlockPos pos = t.getPos();
         if (pos == null) return; // Lithium sleeping stub — keep it, it wakes later
-        if (tickable.ticks(ChunkPos.pack(pos))) RegionScheduler.runSuccessBodyIfHealthy(t::tick);
+        if (tickable.ticks(ChunkPos.pack(pos))) {
+            // Lithium 0.27 stamps the wrapper right before tick() inside Level.tickBlockEntities.
+            LithiumBlockEntityTickTime.stamp(t, tickable);
+            RegionScheduler.runSuccessBodyIfHealthy(t::tick);
+        }
     }
 
 

@@ -146,9 +146,13 @@ public final class RegionScheduler {
         // Parked island waiters (escalated function heads, routed commands):
         // Main holds no claim or fence at this boundary. Routed before and after
         // MAIN_SYNC so neither overtakes work published before the other.
-        if (IslandCommands.hasRoutedPending()) IslandCommands.drainRoutedBatch();
+        // Design 12 p3: a plain post-tick boundary may grant the routed fence lease.
+        if (IslandCommands.hasRoutedPending()) IslandCommands.drainRoutedBatch(true);
         drainMainSyncOutOfPhase();
-        if (IslandCommands.hasRoutedPending()) IslandCommands.drainRoutedBatch();
+        if (IslandCommands.hasRoutedPending()) IslandCommands.drainRoutedBatch(true);
+        // FIX11 c4: a routed body Main ran after the connection tick lands its owed player
+        // bodies of this tick here, before the next tick's #tick head.
+        AsyncIslandPlayerTicks.landBeforeConnections(mcServer);
         drainReadyMainTracking();
         while (true) {
             DeferredLifecycleTransition task;
@@ -2661,6 +2665,30 @@ public final class RegionScheduler {
                         }
                         if (routed) {
                             IslandCommands.drainRoutedBatch();
+                            continue;
+                        }
+                        IslandRegistry.PIsland parked = null;
+                        for (IslandRegistry.PIsland owner : buckets.keySet()) {
+                            if (owner.playerOrderParked) { parked = owner; break; }
+                        }
+                        if (parked != null) {
+                            // FIX11 c4: an island parked for the player order waits for
+                            // observers that have not routed their commands yet; the interest
+                            // announced here can keep them from starting. Withdraw it until the
+                            // park ended (PlayerTickOrder.awaitParkForMain), then announce again.
+                            java.util.List<IslandRegistry.PIsland> again = new java.util.ArrayList<>(announced);
+                            for (IslandRegistry.PIsland owner : again) {
+                                announced.remove(owner);
+                                owner.withdrawClaimInterest();
+                            }
+                            try {
+                                PlayerTickOrder.awaitParkForMain(parked, false);
+                            } finally {
+                                for (IslandRegistry.PIsland owner : again) {
+                                    owner.announceClaimInterest();
+                                    announced.add(owner);
+                                }
+                            }
                             continue;
                         }
                         if (!poolRunning()) {

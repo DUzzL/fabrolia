@@ -161,9 +161,28 @@ public class SynchronisePlugin implements IMixinConfigPlugin {
         return null;
     }
 
+    /**
+     * Fabrolia's VMP integration mixins. Without VMP they are rejected here, before Mixin
+     * resolves their declared targets: Mixin asks the config plugin per declared target
+     * before it looks the target class up, and that lookup logs "Error loading class" for
+     * an absent {@code @Pseudo} VMP target. {@link MixinCanceller} keeps its VMP gate as a
+     * second line; MixinSquared asks it only after the lookup.
+     */
+    private static final String VMP_MIXIN_PREFIX = "com.axalotl.fabrolia.common.mixin.vmp.";
+    private Boolean vmpLoaded;
+
     @Override
     public boolean shouldApplyMixin(String targetClassName, String mixinClassName) {
-        return true;
+        if (mixinClassName.startsWith(VMP_MIXIN_PREFIX)) {
+            if (vmpLoaded == null) {
+                vmpLoaded = MixinCanceller.modLoaded("vmp");
+            }
+            if (!vmpLoaded) {
+                return false;
+            }
+        }
+        return !mixinClassName.startsWith("com.axalotl.fabrolia.common.mixin.orderid.")
+                || Boolean.parseBoolean(System.getProperty("fabrolia.orderIds", "true"));
     }
 
     @Override
@@ -181,6 +200,8 @@ public class SynchronisePlugin implements IMixinConfigPlugin {
 
     @Override
     public void postApply(String targetClassName, ClassNode targetClass, String mixinClassName, IMixinInfo mixinInfo) {
+        // The optional metadata mixins add no collection rewrites to their targets.
+        if (mixinClassName.startsWith("com.axalotl.fabrolia.common.mixin.orderid.")) return;
         Collection<String> excludedMethods = mixin2MethodsExcludeMap.get(mixinClassName);
 
         if (syncAllSet.contains(mixinClassName)) {

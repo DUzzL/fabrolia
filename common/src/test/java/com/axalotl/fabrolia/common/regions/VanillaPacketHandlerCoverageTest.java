@@ -92,7 +92,7 @@ class VanillaPacketHandlerCoverageTest {
             handleConfigurationAcknowledged|net/minecraft/network/protocol/game/ServerboundConfigurationAcknowledgedPacket|D
             handleChunkBatchReceived|net/minecraft/network/protocol/game/ServerboundChunkBatchReceivedPacket|E
             handleDebugSubscriptionRequest|net/minecraft/network/protocol/game/ServerboundDebugSubscriptionRequestPacket|E
-            handleCustomPayload|net/minecraft/network/protocol/common/ServerboundCustomPayloadPacket|D
+            handleCustomPayload|net/minecraft/network/protocol/common/ServerboundCustomPayloadPacket|E
             handleClientTickEnd|net/minecraft/network/protocol/game/ServerboundClientTickEndPacket|E
             """;
 
@@ -107,9 +107,9 @@ class VanillaPacketHandlerCoverageTest {
     @Test
     void exactDeclaredHandlersAndThreadPoliciesMatchMinecraft263() throws Exception {
         byte[] bytes = classBytes(ServerGamePacketListenerImpl.class);
-        assertEquals("b963daf1a78106f08397f54c3fdefeda512a65b8f058031394c99b0e84a4ca8c",
+        assertEquals("77904e59bac5ec870a6bad205ce6caf9b75d04f991e141ed5d450dbad5c0f848",
                 hex(MessageDigest.getInstance("SHA-256").digest(bytes)),
-                "resolved ServerGamePacketListenerImpl is not the audited 26.3 class");
+                "resolved ServerGamePacketListenerImpl is not the audited 26.4 class");
 
         ClassNode node = read(bytes);
         Map<String, Expected> expected = parse(DECLARED);
@@ -126,9 +126,12 @@ class VanillaPacketHandlerCoverageTest {
         }
         // 26.3: command suggestions are queued to ServerCommandSuggestionsProvider
         // (drained from SGPLI.tick) instead of ensureRunningOnSameThread.
-        assertEquals(51, expected.values().stream()
+        // 26.4: handleCustomPayload ensures the server thread (the common handler
+        // records the brand and mod list in ClientDebugInfo); Fabrolia's lane for it
+        // was already MAIN_FIFO.
+        assertEquals(52, expected.values().stream()
                 .filter(e -> e.policy == Policy.ENSURED_MAIN).count());
-        assertEquals(10, expected.values().stream()
+        assertEquals(9, expected.values().stream()
                 .filter(e -> e.policy == Policy.INTENTIONAL_DIRECT).count());
     }
 

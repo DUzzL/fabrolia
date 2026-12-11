@@ -38,7 +38,7 @@ public final class IslandFunctionScope {
             FunctionPartition previous = w.functionScope;
             w.functionScope = partition;
             try {
-                body.run();
+                CommandState.read(body);
             } finally {
                 w.functionScope = previous;
             }
@@ -53,7 +53,7 @@ public final class IslandFunctionScope {
         nonWorkerThread = t;
         nonWorkerScope = partition;
         try {
-            body.run();
+            CommandState.read(body);
         } finally {
             nonWorkerScope = previous;
             nonWorkerThread = previous == null ? null : t;

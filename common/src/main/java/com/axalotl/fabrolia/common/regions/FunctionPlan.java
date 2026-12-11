@@ -61,14 +61,47 @@ public final class FunctionPlan {
     /** Plan diagnostics (Main-resident roots, conflicts) for the plan command. */
     public final List<String> notes;
 
+    /** FIX11: command-state verdicts, per exact function object and per id. */
+    private final Map<CommandFunction<?>, CommandStateFunctions.Verdict> commandStateFunctions;
+    private final Map<Identifier, CommandStateFunctions.Verdict> commandStateIds;
+
     FunctionPlan(List<RootPlan> tickRoots, Map<Identifier, RootPlan> loops,
                  Set<CommandFunction<?>> ownerLocalFunctions, Set<Identifier> ownerLocalIds,
                  List<String> notes) {
+        this(tickRoots, loops, ownerLocalFunctions, ownerLocalIds, notes, new IdentityHashMap<>(), Map.of());
+    }
+
+    FunctionPlan(List<RootPlan> tickRoots, Map<Identifier, RootPlan> loops,
+                 Set<CommandFunction<?>> ownerLocalFunctions, Set<Identifier> ownerLocalIds,
+                 List<String> notes,
+                 Map<CommandFunction<?>, CommandStateFunctions.Verdict> commandStateFunctions,
+                 Map<Identifier, CommandStateFunctions.Verdict> commandStateIds) {
         this.tickRoots = tickRoots;
         this.loops = loops;
         this.ownerLocalFunctions = ownerLocalFunctions;
         this.ownerLocalIds = ownerLocalIds;
         this.notes = notes;
+        this.commandStateFunctions = commandStateFunctions;
+        this.commandStateIds = commandStateIds;
+    }
+
+    /** Exact-object command-state verdict of this generation, or null (no verdict). */
+    public CommandStateFunctions.Verdict commandState(CommandFunction<?> function) {
+        return commandStateFunctions.get(function);
+    }
+
+    public CommandStateFunctions.Verdict commandState(Identifier id) {
+        return commandStateIds.get(id);
+    }
+
+    public boolean commandStateOk(CommandFunction<?> function) {
+        CommandStateFunctions.Verdict v = commandStateFunctions.get(function);
+        return v != null && v.ok();
+    }
+
+    public boolean commandStateOk(Identifier id) {
+        CommandStateFunctions.Verdict v = commandStateIds.get(id);
+        return v != null && v.ok();
     }
 
     /** Exact-object proof: this function body (this generation) is owner-local. */
@@ -99,6 +132,12 @@ public final class FunctionPlan {
         for (RootPlan r : tickRoots) describeRoot(out, "#minecraft:tick", r);
         for (RootPlan r : loops.values()) describeRoot(out, "1t loop", r);
         if (tickRoots.isEmpty() && loops.isEmpty()) out.add("no per-tick roots");
+        int state = 0;
+        for (CommandStateFunctions.Verdict v : commandStateIds.values()) if (v.ok()) state++;
+        if (!commandStateIds.isEmpty()) {
+            out.add("command-state functions (command-state window instead of the fence): " + state
+                    + " of " + commandStateIds.size());
+        }
         out.addAll(notes);
         return out;
     }

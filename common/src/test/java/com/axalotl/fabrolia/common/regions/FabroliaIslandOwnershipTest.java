@@ -393,7 +393,7 @@ class FabroliaIslandOwnershipTest {
         private MinecraftServer owner;
 
         private TestLevel() {
-            super(null, null, null, null, null, null, false, 0, null, false);
+            super(null, null, null, null, null, null, null, false);
             throw new AssertionError("constructor bypassed for the level identity fixture");
         }
 

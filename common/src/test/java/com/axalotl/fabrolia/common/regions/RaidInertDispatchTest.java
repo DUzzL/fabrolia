@@ -126,7 +126,7 @@ class RaidInertDispatchTest {
         Difficulty difficulty;
         GameRules rules;
 
-        private TestLevel() { super(null, null, null, null, null, null, false, 0, null, false); }
+        private TestLevel() { super(null, null, null, null, null, null, null, false); }
 
         static TestLevel create(boolean centerLoaded, Difficulty difficulty, boolean raids) throws Exception {
             TestLevel level = (TestLevel) unsafe().allocateInstance(TestLevel.class);

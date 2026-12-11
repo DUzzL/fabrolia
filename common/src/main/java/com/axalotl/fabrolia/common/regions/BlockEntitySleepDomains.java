@@ -9,7 +9,15 @@ import net.minecraft.world.level.ChunkPos;
  * never-waking-hopper fix, 2026-08-04) — the block-entity sibling of the
  * vibration-candidate translation in {@link VibrationDomains}.
  *
- * <p>THE DEFECT. Lithium's {@code SleepingBlockEntity.sleepOnlyCurrentTick()}
+ * <p>Lithium 0.27 (MC 26.4) no longer stamps a wake deadline: a sleeping
+ * block entity is a flag on its ticker wrapper, and {@code setCooldown} clears
+ * it unconditionally. The deadline defect below and its two-half fix applied
+ * to Lithium 0.25/0.26 (MC 26.3 and earlier); the 26.4 port removed the
+ * deadline stamp override and the residue predicate. What remains here is
+ * {@link #ownerNow} (also used by non-Lithium clock fixes) and
+ * {@link #healSearchStamp}.
+ *
+ * <p>THE DEFECT (Lithium 0.26 and earlier). Lithium's {@code SleepingBlockEntity.sleepOnlyCurrentTick()}
  * swaps a hopper's tick invoker for a {@code SleepUntilTimeBlockEntityTickInvoker}
  * stamped {@code world.getGameTime() + 1} on the STAMPING thread, and the
  * invoker later wakes on {@code getGameTime() >= deadline} evaluated on the
@@ -45,8 +53,8 @@ import net.minecraft.world.level.ChunkPos;
  *       listener-stamp rule. Same-domain stamps are byte-identical to
  *       Lithium's; a foreign-thread stamp now lands one tick ahead on the
  *       hopper's own clock instead of an arbitrary other clock's.</li>
- *   <li>HEAL residue at the comparison ({@link #deadlineUnreachable}): every
- *       legal stamp is at most {@code now + }{@link #MAX_RELATIVE_SLEEP} in
+ *   <li>HEAL residue at the comparison ({@code deadlineUnreachable}, removed in the 26.4 port): every
+ *       legal stamp is at most {@code now + MAX_RELATIVE_SLEEP} (1) in
  *       the evaluator's own timeline (the only producer,
  *       {@code sleepOnlyCurrentTick}, stamps now+1, and clocks are monotone),
  *       so a deadline further ahead than that can only be cross-domain
@@ -83,29 +91,7 @@ import net.minecraft.world.level.ChunkPos;
  */
 public final class BlockEntitySleepDomains {
 
-    /**
-     * The largest relative sleep any Lithium site stamps: the sole producer of
-     * {@code SleepUntilTimeBlockEntityTickInvoker} is
-     * {@code SleepingBlockEntity.sleepOnlyCurrentTick()} with {@code now + 1}
-     * (verified against lithium 0.25.0/0.25.1 bytecode — no other
-     * constructor call sites exist in the jar). If a future Lithium version
-     * stamps longer sleeps, a larger-but-legal deadline would over-wake
-     * (vanilla-safe), never over-sleep.
-     */
-    public static final long MAX_RELATIVE_SLEEP = 1L;
-
     private BlockEntitySleepDomains() {}
-
-    /**
-     * Residue predicate for the invoker's wake comparison: {@code true} when
-     * the deadline sits further ahead of the evaluator's clock than any legal
-     * same-timeline stamp could — cross-domain residue, wake now. Exclusive
-     * deadlines equal to {@code now + MAX_RELATIVE_SLEEP} are legal mid-sleep
-     * states and keep sleeping (the Lithium-exact case).
-     */
-    public static boolean deadlineUnreachable(long evaluatorNow, long deadlineExclusive) {
-        return deadlineExclusive - evaluatorNow > MAX_RELATIVE_SLEEP;
-    }
 
     /**
      * Failed-search stamp heal, run at the head of the hopper's tick against

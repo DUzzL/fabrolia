@@ -80,10 +80,11 @@ export JAVA_HOME=/path/to/jdk-25              # the JDK named by java_version in
   `neo_stress.py` stresses NeoForge's drop and snapshot capture, `island_regression.py`
   and `teleport_storm.py` drive island and teleport churn (see `tools/bench/README.md`).
   Work directories default to `build/bench` (`FABROLIA_BENCH_HOME`).
-- Fault-injection and stress subcommands of `/fabrolia regions debug` (`wedgemain`,
+- Fault-injection and stress subcommands of `/fabrolia regions debug` (`wedgemain`, `slowmain`,
   `failunittail`, `offmainpkt`, `crossdomain`, `eventsched`, `chunksender inject|stresstp`)
   exist only on a server
-  started with `-Dfabrolia.debugCommands=true` (`RegionCommand.DEBUG_COMMANDS`).
+  started with `-Dfabrolia.debugCommands=true` (`RegionCommand.DEBUG_COMMANDS`); `slowmain` also
+  needs order IDs enabled (absent with `-Dfabrolia.orderIds=false`).
 - Synchronous region threading (no independent island clocks) is a diagnostic control, not
   a config key: start with `-Dfabrolia.syncMode=true` (`FabroliaConfig.SYNC_MODE_PROPERTY`).
   With `-Dfabrolia.debugCommands=true`, `/fabrolia regions async [on|off]` flips it live
@@ -146,6 +147,39 @@ Core concepts and the classes that own them:
   - **L** = island logical tick: `PIsland.logicalTick` / `EpochDomain.unitGameTime`. `PrimaryLevelDataMixin` serves it from `getGameTime()` via `IslandClock.contextTime()`.
   - A routed island body (command block, escalated function line, enchantment `run_function` body) runs on Main and keeps W for its world effects; only vanilla's once-per-tick command-block guard and `time query gametime` read the routing island's L, bound by `IslandClock.callWithRoutedOwnerTime` (`BaseCommandBlockMixin`, `TimeCommandMixin`). `schedule` stays on the W-ticked TimerQueue; a per-tick root line that writes it keeps its root Main-resident (`FunctionPlanner`), so the line runs once per W tick as the queue's `(id, time)` dedupe assumes.
   - **G** = `server.getTickCount()`, for infrastructure only.
+  - Main's game time bounds L (`C/regions/MainClock.java`, `-Dfabrolia.islandClock.main=false` switches it
+    off): an island starts its unit of tick U only after Main published U (overworld `tickPending`,
+    after the `#tick` functions), its deadlines lie on Main's tick grid, and a behind island runs its
+    late units back to back toward Main's tick, never toward the wall clock. The publish first hands
+    the island block events queued in the levels' shared sets to their islands
+    (`IslandBlockEvents.handOffAtPublish`) and folds the block-entity tickers Main registered into the
+    island cell index (`IslandBlockEntityTicks.foldAtPublish`): Main's `runBlockEvents` slot and its
+    entity-phase fold both come after the publish.
+  - Players of an island tick L after the routed commands of L that can observe a player, and those
+    commands of L+1 run after the players' tick L (`C/regions/PlayerTickOrder.java`,
+    `C/regions/PlayerObservation.java`: a capped park before the entity phase of an island with
+    players, a Main-side deferral of observing routed bodies, a bounded wait at Main's `#tick` head and
+    connection tick, arrival marks at Main's publish; `-Dfabrolia.d12.playerOrder=false` switches it
+    off). A command-block run marks its island an observer when its command or its chain's can observe
+    a player (`PlayerTickOrder.commandBlockScan`). An A5 handoff that owes the player's tick of T (a
+    routed `tp` or `kill`, or an island's cut turn for a Main-only packet) lands before Main's
+    connection tick of T (`AsyncIslandPlayerTicks.landBeforeConnections`); for routed moves Main's
+    connection tick first waits for the islands whose commands can move a player. A listener tick that
+    Main's connection tick leaves to the player's island (also to an island that is only about to admit
+    the player, `d12VenueListenerSkips`), or skips for a player in a Main handoff, is
+    queued behind that player's Main entity tick of the same tick (now, or once the island or the
+    handoff queues it); the landing after Main's tick waits (bounded) until each such turn has run or
+    been queued, and runs a handoff such a turn waits behind instead of leaving it to the task queue.
+    A turn still open when that wait ends stays armed: it runs late behind the player's Main entity
+    tick of that tick once one is queued, or counts as dropped when the island's unit of the tick ended
+    without either (`d12SkipLateIslandRan`, `d12SkipLateRecovered`, `d12SkipLost`).
+    When Main has already run that player's entity tick of the tick (the island refused to admit the
+    player and queued its entity tick on Main, which Main's ingress drain ran before the connection
+    tick), no later entity tick would carry a skip: Main runs the listener tick itself, right after it
+    (`d12VenueMainBodyListeners`, `d12CutMainBodyListeners`).
+    Main's waits for the claims of several islands (the per-level quiesce, the bucket drain) withdraw
+    their claim intents while an island is parked for observers that have not routed their commands
+    yet, and run those commands until the park ended.
   - Rates and the pacer live in `C/regions/TemporalControl.java` (`Pacer`, `ensurePaced`). Rates never touch clocks.
   - **Naming trap:** in fail-stop comments, "W" means the winning fatal Throwable, not the world clock.
 
@@ -248,8 +282,8 @@ Tail:
 | Entity load/unload status | `C/mixin/server/PersistentEntityUnloadRetryMixin.java`, `IslandUnitAdmission.java` | `fabrolia$serializeUnloadStatusMutation`, `fabrolia$applyPendingStatusTransitions`, `fabrolia$applyStatusesBeforePendingLoads` | Visibility changes hold the chunk owner's claim and preserve per-chunk order. Progress polls skip busy chunks during ticks and vanilla managed entity-load waits, so a suspended login does not wait for another world tick. Unavailable claims remain non-blocking. A false entity store is retried every pass (vanilla contract restored over C2ME); `IslandUnitAdmission.EntityUnloadRetryAges` only ages pending retries for the 60 s stranded-chunk WARN. | `T/mixin/server/EntityStatusOwnerTransactionTest`, `EntityUnloadStarvationAdmissionTest`, `EntityUnloadRetryAgesTest` |
 | Saves / autosave | `C/save/AsyncSaveWriter.java`, `SaveDurability.java`, `PlayerFileJobs.java`, `DeferredSavedDataEncodes.java`, `IslandSaveGroup.java`, `C/mixin/server/PlayerListMixin.java`, `PlayerDataStorageSaveMixin.java`, `LevelStorageAccessSaveMixin.java`, `SavedDataStorageEncodeMixin.java` | `MinecraftServerMixin.fabrolia$quiesceIslandsForServerSave`, `PlayerListMixin.fabrolia$ownerSafePlayerSave`, `AsyncSaveWriter.submit` / `awaitAll` | Snapshots are taken under the claims, and IO happens on the writer. Each file is a FIFO. A leaving player's save is always durable. Main holds at most one island claim at a time. | `T/save/AsyncSaveWriterTest`, `PlayerFileJobsTest`, `DeferredSavedDataEncodesTest`, `IslandSaveGroupTest`, `IslandIncrementalSaveAdmissionTest`, `TickSaveRaceTest` |
 | POI | `C/utils/PoiStripes.java`, `PoiChunkLoadFence.java`, `FabroliaPoiTracker.java`, `FabroliaPoiLoadGate.java`, `PoiPublicationFence.java`, `C/mixin/entity/movement/PoiManagerMixin.java`, `PoiManagerDistanceMixin.java`, `C/mixin/world/SectionStorageMixin.java`, `ServerLevelPortalPreparationMixin.java` | `PoiStripes.takeTicketAtomically`, `PoiChunkLoadFence.runExclusively`, `PoiPublicationFence.submit`, `fabrolia$drainOnQuery`, `fabrolia$trackPortalPublication` | Never take a second stripe while holding one. The tracker is updated holding no POI lock. Distance queries drain accepted notifications before graph relaxation, without requesting additional POI loads. A block change's POI add/remove runs inline on the simulation thread that changed the block (vanilla `server.execute` on the ticking thread); only `nether_portal` callbacks enter the publication fence. | `PoiChunkLoadFenceTest`, `PoiPublicationFenceTest`, `PoiTakeTicketAtomicityTest`, `PoiTrackerDeferralTest`, `PoiBlockChangeCallbackTest`, `T/utils/PoiSectionReadSnapshotTest` |
-| c2me / lithium / vmp / carpet / servux | `C/mixin/c2me/`, `C/mixin/lithium/`, `C/mixin/vmp/`, `C/mixin/carpet/`, `C/mixin/servux/ServuxStructureWatchMainRouteMixin.java`, `C2meStrandHeal.java`, `WorkerChunkCache.java`, `C/vmp/PublishedLong2ObjectMap.java`, `CarpetPlayerMutationRouter.java`, `CarpetTpsLines.java`, `C/mixin/utils/MixinCanceller.java` | `MixinCanceller.shouldCancel` (drops Fabrolia's c2me/lithium/vmp mixins when that mod is absent, and cancels conflicting upstream mixins); carpet and servux use `@Pseudo` | Fabrolia diagnoses c2me broken strands but never restarts an upgrade. Carpet mutations go through the A5 Main FIFO. Third-party hooks on `ChunkMap.markChunkPendingToSend` may fire on island workers; Servux's structure tracking is routed to Main. | `T/mixin/c2me/C2me*WiringTest`, `T/mixin/lithium/LithiumLevelActorThreadWiringTest`, `T/mixin/utils/LithiumAiTaskCancellationTest`, `T/mixin/carpet/Carpet*Test`, `C2meStrandHealTest`, `WorkerChunkCacheTest`, `T/vmp/PublishedLong2ObjectMapTest` |
-| Metrics / TPS HUD | `TpsHud.java`, `TpsWindow.java`, `IslandMetrics.java`, `FlightRecorder.java`, `MainFallbackStats.java`, `C/utils/TickStats.java`, `C/commands/StatsCommand.java` | `TpsHud.tick` / `toggle`, `FlightRecorder.record` / `dump`, `/fabrolia stats`, `/fabrolia regions tps`, `regions debug flightrec`, `regions debug fallbacks [reset]` | Island TPS = completed units per real second, never clamped. Reads within one window are idempotent. `TpsHud.tick` samples every island once per second (`IslandMetrics.sampleAll`), averaging the last five seconds; an unmeasured window is NaN ("measuring"), never 0. Island health (`IslandMetrics.classify`) uses the rate only, never the clock offset to game time (islands do not make up lost ticks). `MainFallbackStats` counts A5 island-to-Main handoffs, Main entity-tick fallbacks and all-island fences per cause (packet class, payload channel, fence operation) only on those slow paths; client-chosen keys are capped. Its wait ledger records Main's blocked time per caller (the first three stack frames outside the wait code, read only after a wait): every all-island fence of `IslandCommands.quiesceAllExcept` (wait and hold), contended `IslandCommands.mainClaim` and the blocking `IslandBuckets.waitForRemaining` of complete drains; the pool pause and per-level `quiesceAllIslands` are not covered. Island stops by standing service requests are recorded per lane (request until served). Info-command layout: `C/commands/InfoText.java`; read-only replies use `sendSystemMessage` (`sendSuccess` is dropped while `sendCommandFeedback` is off). | `TpsWindowTest`, `TpsHudDimColorTest`, `CarpetTpsLinesTest`, `IslandTpsSamplingWiringTest`, `InfoTextTest`, `MainFallbackStatsTest` |
+| c2me / lithium / vmp / carpet / servux / collective | `C/mixin/c2me/`, `C/mixin/lithium/`, `C/mixin/vmp/`, `C/mixin/carpet/`, `C/mixin/servux/ServuxStructureWatchMainRouteMixin.java`, `C/mixin/collective/CollectiveDeathDropCaptureMixin.java`, `C2meStrandHeal.java`, `WorkerChunkCache.java`, `C/vmp/PublishedLong2ObjectMap.java`, `CarpetPlayerMutationRouter.java`, `CarpetTpsLines.java`, `C/mixin/utils/MixinCanceller.java` | `MixinCanceller.shouldCancel` (drops Fabrolia's c2me/lithium/vmp mixins when that mod is absent, and cancels conflicting upstream mixins); carpet, servux and collective use `@Pseudo` | Fabrolia diagnoses c2me broken strands but never restarts an upgrade. Carpet mutations go through the A5 Main FIFO. Third-party hooks on `ChunkMap.markChunkPendingToSend` may fire on island workers; Servux's structure tracking is routed to Main. Collective's death-drop capture (two static collections) is per thread. Lithium's `lithium$getLoadedExistingBlockEntity` answers on region workers from a loaded-only read (`FabroliaLithiumLevelActorThreadMixin`): its hopper cache of composter containers is invalidated through that lookup. | `T/mixin/c2me/C2me*WiringTest`, `T/mixin/lithium/LithiumLevelActorThreadWiringTest`, `T/mixin/utils/LithiumAiTaskCancellationTest`, `T/mixin/carpet/Carpet*Test`, `T/mixin/collective/CollectiveDeathDropCaptureMixinTest`, `C2meStrandHealTest`, `WorkerChunkCacheTest`, `T/vmp/PublishedLong2ObjectMapTest` |
+| Metrics / TPS HUD | `TpsHud.java`, `TpsWindow.java`, `IslandMetrics.java`, `FlightRecorder.java`, `MainFallbackStats.java`, `C/utils/TickStats.java`, `C/commands/StatsCommand.java` | `TpsHud.tick` / `toggle`, `FlightRecorder.record` / `dump`, `/fabrolia stats`, `/fabrolia regions tps`, `regions debug flightrec`, `regions debug fallbacks [reset]` | Island TPS = completed units per real second, never clamped. Reads within one window are idempotent. `TpsHud.tick` samples every island once per second (`IslandMetrics.sampleAll`), averaging the last five seconds; an unmeasured window is NaN ("measuring"), never 0. Island health (`IslandMetrics.classify`) uses the rate only, never the clock offset to game time (islands make up lost ticks back to back up to Main's game time). `MainFallbackStats` counts A5 island-to-Main handoffs, Main entity-tick fallbacks and all-island fences per cause (packet class, payload channel, fence operation) only on those slow paths; client-chosen keys are capped. Its wait ledger records Main's blocked time per caller (the first three stack frames outside the wait code, read only after a wait): every all-island fence of `IslandCommands.quiesceAllExcept` (wait and hold), contended `IslandCommands.mainClaim` and the blocking `IslandBuckets.waitForRemaining` of complete drains; the pool pause and per-level `quiesceAllIslands` are not covered. Island stops by standing service requests are recorded per lane (request until served). Info-command layout: `C/commands/InfoText.java`; read-only replies use `sendSystemMessage` (`sendSuccess` is dropped while `sendCommandFeedback` is off). | `TpsWindowTest`, `TpsHudDimColorTest`, `CarpetTpsLinesTest`, `IslandTpsSamplingWiringTest`, `InfoTextTest`, `MainFallbackStatsTest` |
 | Config | `C/config/FabroliaConfig.java` (static fields = live values), `fabric/src/main/java/com/axalotl/fabrolia/fabric/config/FabroliaConfig.java`, `neoforge/src/main/java/com/axalotl/fabrolia/neoforge/config/FabroliaConfig.java`, `C/commands/ConfigCommand.java` | Fields are read directly (`FabroliaConfig.asyncIslands`). Getters exist for derived values (`getRegionWorkerCount`). Reload: `/fabrolia config reload` → `PlatformUtils.reloadConfig` → `RegionalPlayerEntityTicksV2.applyConfiguredPreference`. | `enforceSafetyInvariants` forces the color gate on. Add a new key to the common class AND both loader persisters. | `PlayerTickExperimentRemovalTest` (reads all three sources), `EntitySafetyPolicyTest` |
 | Debug commands | `C/commands/RegionCommand.java`, `TickInspector.java`, `RegionViz.java`, `PortalStuckProbe.java`, `C/utils/FabroliaDebug.java` | `RegionCommand.register`: `regions here\|player\|list\|top\|ticks\|async\|tps\|debug <regionlist\|islandsummary\|dump\|show\|temporal\|flightrec\|advstats\|fallbacks\|portalstuck\|…>` | `TickInspector` runs on Main under the command fence and deletes only explicitly listed entries. | `CommandMainPublicationFailStopWiringTest`, `CommandEntityCatchEdgeWiringTest` |
 
@@ -259,9 +293,10 @@ Commands are registered in `FabroliaCommand.register` (bare `/fabrolia` and `hel
 
 | Symptom / question | Look here |
 |---|---|
-| Crash stack shows `fabrolia$X` in vanilla class `Y` | That is a mixin handler. Grep `fabrolia\$X` under `C/mixin/`; the class is usually `YMixin` in `C/mixin/<area>/` (areas: server, world, entity, network, commands, advancement, utils, c2me, lithium, vmp, carpet). Registered in `common/src/main/resources/fabrolia.common.mixins.json` (plus `fabric/src/main/resources/fabrolia.fabric.mixins.json`, `neoforge/src/main/resources/fabrolia.neoforge.mixins.json`). Frames named `handler$xxx$fabrolia$X` are the same handler. |
+| Crash stack shows `fabrolia$X` in vanilla class `Y` | That is a mixin handler. Grep `fabrolia\$X` under `C/mixin/`; the class is usually `YMixin` in `C/mixin/<area>/` (areas: server, world, entity, network, commands, advancement, utils, c2me, lithium, vmp, carpet, servux, collective). Registered in `common/src/main/resources/fabrolia.common.mixins.json` (plus `fabric/src/main/resources/fabrolia.fabric.mixins.json`, `neoforge/src/main/resources/fabrolia.neoforge.mixins.json`). Frames named `handler$xxx$fabrolia$X` are the same handler. |
 | Stack shows `synchronized` on a vanilla method, or fastutil maps swapped for concurrent ones | `C/mixin/utils/SynchronisePlugin.java` (the common config's mixin plugin; adds ACC_SYNCHRONIZED via `SyncAllMixin`) |
 | A compat mixin did not apply / an upstream mixin is missing | `C/mixin/utils/MixinCanceller.java` |
+| NeoForge only: `BlockEntity.onLoad()` not called, or `Level.freshBlockEntities` growing | `FreshBlockEntities`: NeoForge's `addFreshBlockEntities` hands each block entity to the queue of its chunk's owner (`neoforge/src/main/java/com/axalotl/fabrolia/neoforge/mixin/world/LevelFreshBlockEntitiesMixin.java`); an island drains its queue at the head of `IslandBlockEntityTicks.tickIslandCells`, Main at the head of `LevelMixin`'s block-entity tick; a topology rebuild hands every queued entry to its chunk's new owner (`FreshBlockEntities.carryAtRebuild`, counter `freshBeCarried`). |
 | NeoForge only: drops or block placements lost, `BlockDropsEvent`/`BlockSnapshot` null | NeoForge keeps drop capture (`Block.capturedDrops`, static) and block-snapshot capture (`Level.captureBlockSnapshots`, per dimension) as shared state; Fabrolia makes both per thread: `neoforge/src/main/java/com/axalotl/fabrolia/neoforge/world/BlockSnapshotCapture.java`, `neoforge/src/main/java/com/axalotl/fabrolia/neoforge/mixin/world/`. Reproduce with `tools/bench/neo_stress.py`. |
 | Server stopped with a "fatal" / first failure from a worker | `RegionWorkerPool.publishFatalFailure`, `RegionScheduler.publishFatalAndSelectWinner`, `throwWorkerFailureIfAny`. The original stack is the worker's. |
 | TPS drop on one island | `/fabrolia regions tps`, `/fabrolia regions debug islandsummary`, `regions top`. Code: `IslandMetrics`, `IslandTickUnit.runCoordinated` phases, `IslandScheduledTicks.recordHold` (HOLD streaks), `TemporalControl`. |
@@ -277,7 +312,7 @@ Commands are registered in `FabroliaCommand.register` (bare `/fabrolia` and `hel
 | Entity invisible / ghost / not tracked | `IslandEntityTracking` (`route`, `flush`), `NearbyEntityTrackingMixin`, `TrackerIndexChanges`, `ChunkMapTrackedEntityMixin` |
 | Mob spawning differs | `ServerChunkCacheMixin.fabrolia$tickIslandChunks`, `NaturalSpawnChunks`, `SpawnCapLanes`, `SpawnCensus`, `LocalCapPackReservation`, `regions debug spawncap\|spawncensus\|spawnrate`. |
 | Redstone / scheduled-tick timing differs | `IslandScheduledTicks`, `TickDomains` (clock domain per container), `LevelTicksMixin`, `CausalScheduledTickIndex`; repair: `regions ticks` (`TickInspector`) |
-| Hopper / furnace / BE timing | `IslandBlockEntityTicks`, `BlockEntitySleepDomains`, `HopperClockHeal`, `C/mixin/lithium/FabroliaLithiumHopperSleepMixin.java` |
+| Hopper / furnace / BE timing | `IslandBlockEntityTicks`, `BlockEntitySleepDomains`, `HopperClockHeal`, `C/mixin/lithium/FabroliaLithiumHopperSleepMixin.java`; first tick in a chunk that just started ticking: `NewlyTickingChunks` (counters `newlyTicking*` in `regions debug orderids`) |
 | Portal / dimension bug | `EntityHandlePortalMixin` → `NetherPortalTransfers` / `PlayerDimensionTransition.deferPortal`; non-players: `CrossDimTeleportMixin` → `CrossDimArrivals`; end platform: `EndPlatformHandoff`; probe: `regions debug portalstuck` (`PortalStuckProbe`) |
 | Ender pearls lost / chunk tickets | `C/parallelised/utils/PearlRegistration.java`, `PearlLoadRecovery.java`, `C/utils/PearlTicketHold.java`, `PearlTrace.java` |
 | Raid behaves oddly | `RaidIslandDispatch`, `RaidOwnership`, `RaidsOmenRouteMixin`; village checks: POI timing (`ServerLevelPortalPreparationMixin.fabrolia$trackPortalPublication`, `PoiManagerDistanceMixin`) |
@@ -371,7 +406,7 @@ All 160 files are listed here, grouped by topic. Each name is `C/regions/<Name>.
 - **World passes:**
   - Scheduled ticks: `IslandScheduledTicks`, `ScheduledTickIslandAdmission`, `CausalScheduledTickIndex`, `FabroliaTickDomain`, `TickDomains`, `LevelTicksIslandAccess`
   - Tick inspection and repair: `TickInspector`
-  - Block entities: `IslandBlockEntityTicks`, `BlockEntityTickerAccess`, `BlockEntityTickerList`, `BlockEntityTickerPositionIndex`, `BlockEntitySleepDomains`, `BlockEntityIndexRetention`, `BoundedPendingQueue`, `HopperClockHeal`
+  - Block entities: `IslandBlockEntityTicks`, `FreshBlockEntities` (NeoForge `onLoad`), `NewlyTickingChunks` (the first tick in a chunk that starts ticking), `BlockEntityTickerAccess`, `BlockEntityTickerList`, `BlockEntityTickerPositionIndex`, `BlockEntitySleepDomains`, `BlockEntityIndexRetention`, `BoundedPendingQueue`, `HopperClockHeal`
   - Block events and updates: `IslandBlockEvents`, `BlockEventQueueAccess`, `IslandBlockUpdateAccess`, `GlobalBlockUpdateDrain`, `BlockTickingPassAccess`
   - Chunk pass and spawning: `IslandChunkPassAccess`, `NaturalSpawnChunks`, `SpawnCapLanes`
   - Raids: `RaidIslandDispatch`, `RaidOwnership`, `RaidOwnerAccess`, `RaidRegistryAccess`
@@ -387,8 +422,13 @@ All 160 files are listed here, grouped by topic. Each name is `C/regions/<Name>.
 ## 11. Compatibility
 
 - Works with Lithium, C2ME, VMP, Carpet, ScalableLux and ServerCore; the integration
-  mixins live in `C/mixin/c2me/`, `lithium/`, `vmp/`, `carpet/`, `servux/`.
+  mixins live in `C/mixin/c2me/`, `lithium/`, `vmp/`, `carpet/`, `servux/`, `collective/`.
   `MixinCanceller` drops Fabrolia's integration mixins when the mod is absent.
+- Collective (Serilum's library, Fabric): its death-drop capture is per thread
+  (`CollectiveDeathDropCaptureMixin`). Its other shared state is used only when a mod
+  built on it registers a feature (spawn replacement queue `entitiesToSpawn`, block-entity
+  cache, player-placed-block tracking, the `BlockPosFunctions`/`FABFunctions` caches); none
+  of that is audited for island workers.
 - Not compatible with Moonrise and Open Parties and Claims (`neoforge.mods.toml` and
   `fabric.mod.json` declare the conflicts).
 - External mods compile against and reflect on these classes; renaming them breaks those
@@ -415,7 +455,35 @@ All 160 files are listed here, grouped by topic. Each name is `C/regions/<Name>.
   stall now also stops that island until Main reaches a safe point.
   `/fabrolia regions debug fallbacks` reports both sides (Main waits per caller, island
   stops per lane).
-- Islands do not catch up ticks lost to a pause (Main does).
+- Islands never run ahead of Main's game time and catch up only toward Main's tick (`MainClock`,
+  `IslandTickUnit.catchUp`): an island behind Main's tick runs its late units back to back; an
+  island whose units are slower than Main's ticks stays behind (it lags). With the Main clock off
+  (`-Dfabrolia.islandClock.main=false`) the older wall-clock rule applies (catch up within 1 s +
+  20 ticks, `-Dfabrolia.islandCatchUp=false` restores the skip).
+- The player order (`PlayerTickOrder`) bounds each wait at 50 ms (`fabrolia.d12.playerOrderWaitMicros`),
+  not each tick: one tick can hold several waits in series (the `#tick` head, the park, Main's connection
+  tick, the landing). The park counts only its own time outside global-fence frames and outside stalls of
+  the parked thread: a gap of more than 1 ms between two of its clock reads (`fabrolia.d12.playerParkStallMicros`;
+  a GC or safepoint pause, or the OS did not run the thread) moves its deadline. A hard cap of 140 ms outside
+  frames, stalls included (`fabrolia.d12.playerParkWallCapMicros`), still ends it (`d12PlayerParkCapTimeouts`),
+  and it ends early, not as a timeout, when its island has no player left (`d12PlayerParkNoPlayers`). The
+  cross-level order wait of inline command writes (`CommandLevelOrder`, 10 ms) excludes its stalls by the same
+  rule, with a 100 ms cap (`fabrolia.d12.levelOrderStallMicros`, `fabrolia.d12.levelOrderWallCapMicros`). The
+  other waits check the bound inside each step and start a routed body only before it, so a wait ends at most
+  one routed body past its bound; a deferred observing body is looked at again at Main's next routed drain,
+  at the latest at its bound (Main's wait for the next tick ends there,
+  `MinecraftServerMixin.fabrolia$wakeAtDeferralBound`). After a bound
+  the tick runs in the unordered c2 order (counted: `d12PlayerParkTimeouts`, `d12ObsDeferTimeouts`, `d12HeadTimeouts`,
+  `d12MainPlayerTimeouts`, `d12MainMoverTimeouts`, `d12LandTimeouts`, `d12CutTurnMisses`,
+  `d12SkipTimeouts`, `d12SkipHandoffMisses`, `d12MainParkYieldTimeouts`). The first
+  observing or moving command of an island after a quiet spell (60 s) is not anticipated: the players
+  of that one tick do not wait for it. For an observer on a later level, an island with
+  players that is no observer runs its players' `ServerPlayer.tick` after those commands, and an
+  observer island runs its players' `doTick` before them. A plain-text message to every online player
+  (`tellraw @a` and the other message commands with a bare `@a` target, whose components hold only text,
+  translation, keybind and style keys and no `@`) is not ordered against the players' ticks
+  (`PlayerObservation`); a message with a `selector`, `score` or `nbt` component is ordered like any
+  command that observes a player.
 - `schedule` inside a routed island body (command block, enchantment `run_function`, a
   function they call) computes its trigger time in W, and the TimerQueue dedupes `(id, time)`.
   When Main drains two island ticks of the same body within one W tick (Main tick jitter,
@@ -500,7 +568,7 @@ with `tools/raid-farm-ab/` (vanilla against Fabrolia, real protocol client) and 
 |---|---|---|---|
 | PvP hit, player interaction and rod reel-in without the all-island fence (`AsyncIslandPacketPolicy.requiresMainInteraction`, `PlayerInteractionOwnerMixin`) | Every hit on a player currently costs one unbudgeted fence over every island of every level plus a session handoff. | An A5 target can tick on a visited island that is not its chunk owner, so one island claim is not enough; Main would have to hold several claims at once, which no Main path does today. | HANDOFFS `interaction`, FENCES `ordered interaction packet` |
 | Held map at an island edge without the fence (`MapItemUpdates`) | One fence plus one handoff per tick per such player. | The pixel pass can read chunks of several islands and unowned chunks; the same multi-claim problem as above. | HANDOFFS `packet MainContinuationPacket`, FENCES `map update` |
-| Autosave per island (`MinecraftServerMixin.fabrolia$quiesceIslandsForServerSave`) | `saveAllChunks` stops every island for its whole duration (about 300 ms per minute in the 2026-10-10 profile); islands do not catch up. | Changes the save-fence shape, `SaveDurability`, `DeferredSavedDataEncodes` and the End-arrival SavedData (`EndArrivalSavedData`); every save path needs an audit. The chunk format stays vanilla. | FENCE_WAITS hold time of the save caller |
+| Autosave per island (`MinecraftServerMixin.fabrolia$quiesceIslandsForServerSave`) | `saveAllChunks` stops every island for its whole duration (about 300 ms per minute in the 2026-10-10 profile); islands catch the lost ticks up in a burst after it. | Changes the save-fence shape, `SaveDurability`, `DeferredSavedDataEncodes` and the End-arrival SavedData (`EndArrivalSavedData`); every save path needs an audit. The chunk format stays vanilla. | FENCE_WAITS hold time of the save caller |
 | Autosave interval (ServerCore, operations) | Fewer all-island save fences. | More data lost after a crash; the owner's call. | same |
 | `UseItemOn` and pick-block on the island (`AsyncIslandPacketPolicy`) | Largest single Main wait on 2026-10-11 (Main ingress about 120 ms/s). | Block placing and container opening move relative to the tick; beds, anchors, command signs, operator blocks and mod hooks (Ledger, WorldEdit) need an allow-list. Farm risk. | HANDOFFS per packet class, CLAIM_WAITS |
 | Riders on their island (`AsyncIslandPlayerTicks` eligibility) | Every riding player takes the Main fallback each tick. | AFK spots in boats and minecarts at farms; the rider's tick point moves. Farm risk. | FALLBACKS `riding` |
