@@ -493,7 +493,7 @@ class ChunkDeliveryPublicationProgressTest {
 
     private static final class TestLevel extends ServerLevel {
         TestChunkSource source;
-        private TestLevel() { super(null, null, null, null, null, null, false, 0L, null, false); }
+        private TestLevel() { super(null, null, null, null, null, null, null, false); }
         @Override public ServerChunkCache getChunkSource() { return source; }
     }
 

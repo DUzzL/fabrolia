@@ -268,7 +268,7 @@ class FunctionPartitionedExecutionTest {
         GameRules rules;
 
         private TestLevel() {
-            super(null, null, null, null, null, null, false, 0L, List.of(), false);
+            super(null, null, null, null, null, null, List.of(), false);
             throw new AssertionError("allocated without starting a world");
         }
 

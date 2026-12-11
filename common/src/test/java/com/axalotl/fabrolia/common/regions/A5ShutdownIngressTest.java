@@ -75,7 +75,8 @@ final class A5ShutdownIngressTest {
         int sequence = drain.indexOf("hasInvalidBlockAckSequence(inbound.packet)");
         int sequenceGate = drain.indexOf(
                 "vanillaHandlesQueuedPacket(inbound.packet, inbound.listener)", sequence);
-        int packetError = drain.indexOf("inbound.listener.onPacketError(", sequence);
+        // 26.4: onPacketError lives on PacketProcessor.Handler, reached through one helper.
+        int packetError = drain.indexOf("onPacketError(inbound.listener, inbound.packet,", sequence);
         assertTrue(sequence >= 0 && sequenceGate > sequence && packetError > sequenceGate,
                 "vanilla checks the block-ack sequence inside the handler, after both gates");
     }

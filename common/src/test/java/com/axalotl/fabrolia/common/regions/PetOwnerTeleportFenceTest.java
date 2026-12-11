@@ -13,6 +13,7 @@ import net.minecraft.world.entity.TamableAnimal;
 import net.minecraft.world.entity.animal.pig.Pig;
 import net.minecraft.world.entity.animal.wolf.Wolf;
 import net.minecraft.world.level.ChunkPos;
+import net.minecraft.world.level.Level;
 import net.minecraft.world.phys.Vec3;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -60,6 +61,10 @@ final class PetOwnerTeleportFenceTest {
                 "no runtime: nothing to fence");
         assertFalse(ParallelProcessor.teleportsToOwnerOutsideIsland(foreignOwner, f.runtime, f.home),
                 "only tamable animals teleport to an owner");
+        Pig netherOwner = f.at(Pig.class, new Vec3(1032.5, 64, 8.5));
+        field(Entity.class, "level").set(netherOwner, Fixture.level(Level.NETHER));
+        assertFalse(ParallelProcessor.teleportsToOwnerOutsideIsland(f.pet(netherOwner), f.runtime, f.home),
+                "26.4: a pet does not teleport to an owner in another dimension");
     }
 
     @Test
@@ -144,9 +149,10 @@ final class PetOwnerTeleportFenceTest {
         final ThreadedRegionizer regionizer;
         final IslandRegistry.PIsland home;
         final IslandRegistry.PIsland other;
+        final ServerLevel level;
 
         Fixture() throws Exception {
-            ServerLevel level = (ServerLevel) unsafe().allocateInstance(ServerLevel.class);
+            level = level(Level.OVERWORLD);
             runtime = (RegionizedServer) unsafe().allocateInstance(RegionizedServer.class);
             regionizer = new ThreadedRegionizer(level, new RegionGrid(3));
             regionizer.owner = runtime;
@@ -159,6 +165,13 @@ final class PetOwnerTeleportFenceTest {
             cells.put(regionizer.grid.keyFor(new ChunkPos(0, 0).pack()), home.domain);
             cells.put(regionizer.grid.keyFor(new ChunkPos(64, 0).pack()), other.domain);
             set(RegionizedServer.class, runtime, "cellDomainSnapshot", cells);
+        }
+
+        /** 26.4: shouldTryTeleportToOwner compares the pet's and the owner's dimension. */
+        static ServerLevel level(net.minecraft.resources.ResourceKey<Level> dimension) throws Exception {
+            ServerLevel level = (ServerLevel) unsafe().allocateInstance(ServerLevel.class);
+            set(Level.class, level, "dimension", dimension);
+            return level;
         }
 
         private static IslandRegistry.PIsland island(long id, ServerLevel level) {
@@ -180,6 +193,7 @@ final class PetOwnerTeleportFenceTest {
             field(Entity.class, "passengers").set(entity, ImmutableList.of());
             field(Entity.class, "position").set(entity, position);
             field(Entity.class, "blockPosition").set(entity, BlockPos.containing(position));
+            field(Entity.class, "level").set(entity, level);
             return entity;
         }
     }

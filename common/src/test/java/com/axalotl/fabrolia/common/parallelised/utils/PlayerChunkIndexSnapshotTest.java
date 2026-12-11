@@ -124,7 +124,7 @@ class PlayerChunkIndexSnapshotTest {
     private static final class TestLevel extends ServerLevel {
         private List<ServerPlayer> testPlayers;
         private TestLevel() {
-            super(null, null, null, null, null, null, false, 0, null, false);
+            super(null, null, null, null, null, null, null, false);
             throw new AssertionError("constructor bypassed for level identity fixture");
         }
         @Override public List<ServerPlayer> players() { return testPlayers; }

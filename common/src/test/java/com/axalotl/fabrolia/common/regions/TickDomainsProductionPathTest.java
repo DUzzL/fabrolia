@@ -149,7 +149,7 @@ class TickDomainsProductionPathTest {
         LevelTicks<Fluid> fabricatedFluidTicks;
 
         private TestLevel() {
-            super(null, null, null, null, null, null, false, 0L, null, false);
+            super(null, null, null, null, null, null, null, false);
             throw new AssertionError("never constructed — allocated via Unsafe");
         }
 
@@ -207,7 +207,6 @@ class TickDomainsProductionPathTest {
         @Override public void addReferenceForStructure(Structure structure, long reference) { throw new UnsupportedOperationException(); }
         @Override public Map<Structure, it.unimi.dsi.fastutil.longs.LongSet> getAllReferences() { throw new UnsupportedOperationException(); }
         @Override public void setAllReferences(Map<Structure, it.unimi.dsi.fastutil.longs.LongSet> references) { throw new UnsupportedOperationException(); }
-        @Override public Holder<Biome> getNoiseBiome(int x, int y, int z) { throw new UnsupportedOperationException(); }
         @Override public BlockEntity getBlockEntity(BlockPos pos) { throw new UnsupportedOperationException(); }
         @Override public BlockState getBlockState(BlockPos pos) { throw new UnsupportedOperationException(); }
         @Override public FluidState getFluidState(BlockPos pos) { throw new UnsupportedOperationException(); }

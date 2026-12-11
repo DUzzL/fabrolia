@@ -69,10 +69,14 @@ public final class BlockEntityTickerList extends AbstractList<TickingBlockEntity
         }
     }
 
+    public long sequenceAt(int index) {
+        return sequences[index];
+    }
+
     /** K-way merge with one reusable head per cell, not one allocation per wrapper.
      * Generic/foreign lists retain the historical missing-sequence MIN_VALUE rule.
      * Equal heads use the same PriorityQueue poll/reinsert discipline as before. */
-    static final class Merge {
+    public static final class Merge {
         private Head[] heap;
         private int size;
         private final Map<TickingBlockEntity, Long> fallbackSequences;
@@ -98,6 +102,10 @@ public final class BlockEntityTickerList extends AbstractList<TickingBlockEntity
             }
             current = poll();
             return current != null;
+        }
+
+        public long sequence() {
+            return current.sequence;
         }
 
         TickingBlockEntity ticker() {

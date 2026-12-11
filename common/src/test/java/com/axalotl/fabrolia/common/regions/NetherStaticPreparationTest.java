@@ -150,7 +150,7 @@ class NetherStaticPreparationTest {
     }
 
     private static final class TestLevel extends ServerLevel {
-        private TestLevel() { super(null, null, null, null, null, null, false, 0L, null, false); }
+        private TestLevel() { super(null, null, null, null, null, null, null, false); }
         @Override public ResourceKey<Level> dimension() { return Level.OVERWORLD; }
     }
 

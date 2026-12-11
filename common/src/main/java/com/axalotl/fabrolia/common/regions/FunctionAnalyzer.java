@@ -383,7 +383,8 @@ public final class FunctionAnalyzer {
         @Override
         public List<Identifier> tag(Identifier id) {
             if (!tags.contains(id)) return null;
-            List<CommandFunction<CommandSourceStack>> members = library.getTag(id);
+            // 26.4: getTag returns Optional (26.3 returned getOrDefault(id, List.of())).
+            List<CommandFunction<CommandSourceStack>> members = library.getTag(id).orElse(List.of());
             ArrayList<Identifier> out = new ArrayList<>(members.size());
             for (CommandFunction<CommandSourceStack> f : members) out.add(f.id());
             return out;

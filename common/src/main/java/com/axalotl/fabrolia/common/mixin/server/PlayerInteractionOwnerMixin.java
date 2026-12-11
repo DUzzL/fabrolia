@@ -72,10 +72,13 @@ public abstract class PlayerInteractionOwnerMixin {
     }
 
     /**
-     * Exact 26.3 split: only the four destroy-block actions consume the packet
-     * position. STAB, swap, drop and release-use mutate the source player (and a
-     * dropped item at that player's location); their wire position is a dummy
-     * value and must never be interpreted as an external island target.
+     * Exact 26.4 split: only the four destroy-block actions consume the packet
+     * position. STAB, swap, drop, release-use and cancel-use mutate the source
+     * player (and a dropped item at that player's location); their wire position
+     * is a dummy value and must never be interpreted as an external island
+     * target. 26.4 added CANCEL_USE_ITEM: ServerPlayer.cancelUsingItem is
+     * stopUsingItem plus resetLastActionTime, the same player-local body as the
+     * swap's stopUsingItem.
      */
     private long fabrolia$playerActionOwnerChunk(
             ServerboundPlayerActionPacket packet,
@@ -87,11 +90,12 @@ public abstract class PlayerInteractionOwnerMixin {
                 || action == ServerboundPlayerActionPacket.Action.SWAP_ITEM_WITH_OFFHAND
                 || action == ServerboundPlayerActionPacket.Action.DROP_ITEM
                 || action == ServerboundPlayerActionPacket.Action.DROP_ALL_ITEMS
-                || action == ServerboundPlayerActionPacket.Action.RELEASE_USE_ITEM) {
+                || action == ServerboundPlayerActionPacket.Action.RELEASE_USE_ITEM
+                || action == ServerboundPlayerActionPacket.Action.CANCEL_USE_ITEM) {
             return this.player.chunkPosition().pack();
         }
         throw com.axalotl.fabrolia.common.regions.AsyncIslandPlayerTicks
-                .packetInteractionFailure("unknown 26.3 player action owner: " + action);
+                .packetInteractionFailure("unknown 26.4 player action owner: " + action);
     }
 
     /** The actions routed to ServerPlayerGameMode#handleBlockBreakAction, which

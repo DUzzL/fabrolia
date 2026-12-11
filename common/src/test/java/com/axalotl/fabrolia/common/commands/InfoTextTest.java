@@ -85,6 +85,7 @@ class InfoTextTest {
 
     @Test
     void aOneShotLocalTpsCheckExistsForPlayersAndAdmins() {
+        com.axalotl.fabrolia.common.platform.TestMinecraftPlatform.install();
         CommandNode<CommandSourceStack> regions = RegionCommand.register(Commands.literal("fabrolia"))
                 .build().getChild("regions");
         CommandNode<CommandSourceStack> here = regions.getChild("here");

@@ -14,7 +14,8 @@ final class FunctionReloadTransactionWiringTest {
     @Test
     void exactCallerStagesAndListenerSuccessSealsWithoutASuppressor() throws Exception {
         String mixin = source("mixin/commands/ServerFunctionLibraryMixin.java");
-        int original = mixin.indexOf("original.call(id, dispatcher, source, lines)");
+        // 26.4: fromLines compiles through the library's CommandParser.Provider.
+        int original = mixin.indexOf("original.call(id, parsers, lines)");
         int analyze = mixin.indexOf("FunctionAnalyzer.analyzeInto(", original);
         int caught = mixin.indexOf("catch (Throwable failure)", analyze);
         int record = mixin.indexOf("FunctionAnalyzer.recordFailure(stage, failure)", caught);

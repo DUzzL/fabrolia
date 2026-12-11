@@ -45,7 +45,8 @@ class LivingEntityFallDamageParityTest {
         Field tags = field(Holder.Reference.class, "tags");
         Holder.Reference<Block> ladder = Blocks.LADDER.builtInRegistryHolder();
         Object previousTags = tags.get(ladder);
-        tags.set(ladder, Set.of(BlockTags.CLIMBABLE));
+        // 26.4 stores a holder's tags in a fastutil ReferenceSet (26.3: any Set).
+        tags.set(ladder, it.unimi.dsi.fastutil.objects.ReferenceSets.singleton(BlockTags.CLIMBABLE));
         try {
             sun.misc.Unsafe unsafe = (sun.misc.Unsafe) field(sun.misc.Unsafe.class, "theUnsafe").get(null);
             Subject subject = (Subject) unsafe.allocateInstance(Subject.class);
@@ -93,7 +94,7 @@ class LivingEntityFallDamageParityTest {
     }
 
     private static final class LadderLevel extends ServerLevel {
-        private LadderLevel() { super(null, null, null, null, null, null, false, 0, null, false); }
+        private LadderLevel() { super(null, null, null, null, null, null, null, false); }
         @Override public BlockState getBlockState(BlockPos pos) {
             return Blocks.LADDER.defaultBlockState();
         }

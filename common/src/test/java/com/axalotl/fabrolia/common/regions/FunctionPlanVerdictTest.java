@@ -35,6 +35,11 @@ class FunctionPlanVerdictTest {
     /** BACAP: #minecraft:tick root and its closure, rewards, the 1s timer. */
     private static FunctionPlanFixture bacap(FunctionPlanFixture f) {
         return f
+                // 26.4 compiles these advancement arguments against the pack's advancements.
+                .advancement("blazeandcave:technical/dive_bomb_check")
+                .advancement("blazeandcave:technical/below_void")
+                .advancement("blazeandcave:enchanting/whack_a_mole")
+                .advancement("blazeandcave:end/event_horizon")
                 .function("blazeandcave:tick_timer",
                         "# Function runs once per tick",
                         "execute as @a[scores={bac_event_death=1..}] run function blazeandcave:advancement/event_horizon_fail",
@@ -172,6 +177,8 @@ class FunctionPlanVerdictTest {
 
     private static FunctionPlanFixture armorStatues(FunctionPlanFixture f) {
         return f
+                // 26.4 compiles the loot argument against the pack's loot tables.
+                .lootTable("armor_statues:book")
                 .function("armor_statues:tick",
                         "#",
                         "# Description:\tProcessing every tick",

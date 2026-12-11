@@ -131,8 +131,8 @@ public abstract class ServerLevelMixin extends Level implements WorldGenLevel,
     @Unique
     private ArrayList<Entity> fabrolia$liveBuf;
 
-    protected ServerLevelMixin(WritableLevelData levelData, ResourceKey<Level> dimension, RegistryAccess registryAccess, Holder<DimensionType> dimensionTypeRegistration, boolean isClientSide, boolean isDebug, long biomeZoomSeed, int maxChainedNeighborUpdates) {
-        super(levelData, dimension, registryAccess, dimensionTypeRegistration, isClientSide, isDebug, biomeZoomSeed, maxChainedNeighborUpdates);
+    protected ServerLevelMixin(WritableLevelData levelData, ResourceKey<Level> dimension, RegistryAccess registryAccess, Holder<DimensionType> dimensionTypeRegistration, boolean isClientSide, int maxChainedNeighborUpdates) {
+        super(levelData, dimension, registryAccess, dimensionTypeRegistration, isClientSide, maxChainedNeighborUpdates);
     }
 
     @Inject(method = "<init>", at = @At("RETURN"))
@@ -146,6 +146,10 @@ public abstract class ServerLevelMixin extends Level implements WorldGenLevel,
         // vanilla id index linearizable; the default synchronized wrapper uses
         // itself as the mutex for get/put/remove and its collection views.
         dragonParts = Int2ObjectMaps.synchronize(dragonParts);
+        // FIX11 26.4 (owner question 11): the entity manager stamps chunks whose entities become loaded.
+        ((com.axalotl.fabrolia.common.regions.NewlyTickingChunks.EntitySink)
+                ((com.axalotl.fabrolia.common.mixin.world.ServerLevelEntityManagerAccessor) this).fabrolia$entityManager())
+                .fabrolia$setNewlyTickingChunks(com.axalotl.fabrolia.common.regions.NewlyTickingChunks.of(this.getLevel()));
     }
 
     @WrapMethod(method = "dragonParts")
@@ -574,6 +578,24 @@ public abstract class ServerLevelMixin extends Level implements WorldGenLevel,
     private void fabrolia$admitEntityManagerTick(
             net.minecraft.world.level.entity.PersistentEntitySectionManager<?> instance,
             Operation<Void> original) {
+        RegionScheduler.runSuccessBodyIfHealthy(() -> original.call(instance));
+    }
+
+    /**
+     * 26.4 moved {@code ServerEntity.sendChanges} out of {@code ChunkMap.tick}
+     * (admitted with the chunk-source tick, {@code ServerChunkCacheMixin
+     * .fabrolia$trackerOnMain}) into this level-tail call after entity
+     * management. Admit it like every other level stage: no Main entity
+     * publication after a fatal has won. Routing per tracker is unchanged
+     * ({@code ServerEntityIslandTrackingMixin}).
+     */
+    @WrapOperation(method = "tick(Ljava/util/function/BooleanSupplier;)V",
+            at = @At(value = "INVOKE",
+                    target = "Lnet/minecraft/server/level/ChunkMap;sendEntityChanges()V"),
+            require = 1,
+            allow = 1)
+    private void fabrolia$admitEntityTrackingSend(
+            net.minecraft.server.level.ChunkMap instance, Operation<Void> original) {
         RegionScheduler.runSuccessBodyIfHealthy(() -> original.call(instance));
     }
 

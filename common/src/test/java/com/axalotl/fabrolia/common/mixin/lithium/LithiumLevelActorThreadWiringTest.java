@@ -33,7 +33,10 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-/** Pins the exact Lithium 0.26.2 (mc26.3) compile and production seams. */
+/**
+ * Pins the exact Lithium compile seams (0.27.0, mc26.4; its three seam classes are
+ * byte-identical to 0.26.2) and the 26.3 production artifact (0.26.2, env-gated).
+ */
 class LithiumLevelActorThreadWiringTest {
 
     private static final int DEFAULT_MIXIN_PRIORITY = 1000;
@@ -94,8 +97,8 @@ class LithiumLevelActorThreadWiringTest {
             String metadata = new String(jar.getInputStream(
                     jar.getJarEntry("META-INF/neoforge.mods.toml")).readAllBytes(),
                     StandardCharsets.UTF_8);
-            assertTrue(metadata.contains("version = \"0.26.2\""),
-                    "common must compile against the audited Lithium 0.26.2 API");
+            assertTrue(metadata.contains("version = \"0.27.0\""),
+                    "common must compile against the audited Lithium 0.27.0 API");
             assertLithiumConfig(jar);
         }
     }
@@ -168,6 +171,53 @@ class LithiumLevelActorThreadWiringTest {
         assertEquals(0, levelHook.methods.stream().filter(method -> annotation(method,
                         "Lcom/llamalad7/mixinextras/injector/ModifyReturnValue;") != null).count(),
                 "Accessor bodies are generated after injector prepare and must never be targets");
+    }
+
+    /**
+     * A region worker gets Lithium's loaded-block-entity answer (hopper caches of
+     * composters are invalidated through it) from a loaded-only read that cannot park.
+     */
+    @Test
+    void regionWorkerLookupIsLoadedOnlyAndNeverTakesTheBlockingChunkBridge() throws Exception {
+        ClassNode levelHook = readClass(FabroliaLithiumLevelActorThreadMixin.class);
+        MethodNode lookup = method(levelHook, "fabrolia$loadedBlockEntityOnRegionWorker",
+                "(Lnet/minecraft/core/BlockPos;"
+                        + "Lcom/llamalad7/mixinextras/injector/wrapoperation/Operation;)"
+                        + "Lnet/minecraft/world/level/block/entity/BlockEntity;");
+        AnnotationNode wrap = annotation(lookup,
+                "Lcom/llamalad7/mixinextras/injector/wrapmethod/WrapMethod;");
+        assertNotNull(wrap);
+        Object selector = annotationValue(wrap, "method");
+        assertEquals(List.of("lithium$getLoadedExistingBlockEntity" + RETRIEVAL_DESC),
+                selector instanceof List<?> list ? list : List.of(selector));
+        assertEquals(1, annotationValue(wrap, "require"));
+        assertEquals(1, annotationValue(wrap, "allow"));
+        assertEquals(Boolean.FALSE, annotationValue(wrap, "remap"));
+
+        long workerChecks = 0;
+        for (AbstractInsnNode instruction : lookup.instructions) {
+            if (instruction.getOpcode() == Opcodes.INSTANCEOF
+                    && instruction instanceof org.objectweb.asm.tree.TypeInsnNode type
+                    && type.desc.equals("com/axalotl/fabrolia/common/regions/RegionWorkerThread")) {
+                workerChecks++;
+            }
+        }
+        assertEquals(1, workerChecks, "only a region worker leaves Lithium's own body");
+        assertEquals(1, callCount(lookup, internal(AsyncIslandPlayerTicks.class), "inOwnerTurn", "()Z"),
+                "an A5 owner turn keeps the thread-substitution path");
+        assertEquals(1, callCount(lookup, "net/minecraft/server/level/ServerChunkCache", "getChunkNow",
+                "(II)Lnet/minecraft/world/level/chunk/LevelChunk;"));
+        assertEquals(1, callCount(lookup, "net/minecraft/world/level/chunk/LevelChunk", "getBlockEntity",
+                RETRIEVAL_DESC));
+        assertEquals(1, callCount(lookup, "com/llamalad7/mixinextras/injector/wrapoperation/Operation",
+                "call", "([Ljava/lang/Object;)Ljava/lang/Object;"),
+                "every other thread runs Lithium's original lookup exactly once");
+        for (AbstractInsnNode instruction : lookup.instructions) {
+            if (instruction instanceof MethodInsnNode call) {
+                assertFalse(call.name.equals("getChunk"),
+                        "getChunk can park the worker on Main while it holds its island claim");
+            }
+        }
     }
 
     @Test

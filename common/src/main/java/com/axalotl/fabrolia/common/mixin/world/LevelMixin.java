@@ -25,6 +25,8 @@ import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.Redirect;
+import org.spongepowered.asm.mixin.injection.Slice;
+import org.objectweb.asm.Opcodes;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 @Mixin(value = Level.class, priority = 1500)
@@ -187,9 +189,19 @@ public abstract class LevelMixin implements LevelAccessor, AutoCloseable,
     }
 
     /** Move the pending clear into the addAll transaction. Vanilla's later
-     * clear must not erase a registration admitted after that transaction. */
+     * clear must not erase a registration admitted after that transaction.
+     *
+     * <p>Both wraps are sliced from the first read of {@code pendingBlockEntityTickers}.
+     * NeoForge 26.4 declares its {@code freshBlockEntities} and
+     * {@code pendingFreshBlockEntities} as {@code List} (26.3: {@code ArrayList}), so its
+     * fresh-block-entity transfer at the head of the method now also calls
+     * {@code List.addAll} and {@code List.clear}. Those calls come before the slice; the
+     * ticker flush after it is the only match on both loaders. */
     @WrapOperation(method = "tickBlockEntities", at = @At(value = "INVOKE",
-            target = "Ljava/util/List;addAll(Ljava/util/Collection;)Z"), require = 1, allow = 1)
+            target = "Ljava/util/List;addAll(Ljava/util/Collection;)Z"),
+            slice = @Slice(from = @At(value = "FIELD", opcode = Opcodes.GETFIELD,
+                    target = "Lnet/minecraft/world/level/Level;pendingBlockEntityTickers:Ljava/util/List;")),
+            require = 1, allow = 1)
     private boolean fabrolia$flushPendingTickers(java.util.List<?> tickers,
             java.util.Collection<?> pending, Operation<Boolean> original) {
         return com.axalotl.fabrolia.common.regions.IslandBlockEntityTicks
@@ -197,7 +209,10 @@ public abstract class LevelMixin implements LevelAccessor, AutoCloseable,
     }
 
     @WrapOperation(method = "tickBlockEntities", at = @At(value = "INVOKE",
-            target = "Ljava/util/List;clear()V"), require = 1, allow = 1)
+            target = "Ljava/util/List;clear()V"),
+            slice = @Slice(from = @At(value = "FIELD", opcode = Opcodes.GETFIELD,
+                    target = "Lnet/minecraft/world/level/Level;pendingBlockEntityTickers:Ljava/util/List;")),
+            require = 1, allow = 1)
     private void fabrolia$pendingTickersAlreadyCleared(java.util.List<?> pending,
             Operation<Void> original) {
         // Cleared atomically with addAll above, not again after releasing the gate.
@@ -212,6 +227,14 @@ public abstract class LevelMixin implements LevelAccessor, AutoCloseable,
      */
     @WrapMethod(method = "tickBlockEntities")
     private void fabrolia$regionizedTickBlockEntities(Operation<Void> original) {
+        // FIX11 26.4 (owner question 8): NeoForge's onLoad of the fresh block entities Main owns,
+        // at the head of this phase as in NeoForge (FreshBlockEntities; a no-op on Fabric).
+        com.axalotl.fabrolia.common.regions.FreshBlockEntities.drainMain((Level) (Object) this);
+        // FIX11 26.4 (owner question 11): Main's block-entity slot of this level starts; later input changes
+        // are visible to block entities from the next tick (NewlyTickingChunks).
+        if ((Object) this instanceof net.minecraft.server.level.ServerLevel serverLevel) {
+            com.axalotl.fabrolia.common.regions.NewlyTickingChunks.atMainSlot(serverLevel);
+        }
         if (!com.axalotl.fabrolia.common.regions.IslandBlockEntityTicks
                 .tickPartitioned((Level) (Object) this)) {
             Level level = (Level) (Object) this;

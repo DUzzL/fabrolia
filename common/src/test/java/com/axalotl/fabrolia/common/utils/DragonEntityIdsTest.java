@@ -142,7 +142,7 @@ class DragonEntityIdsTest {
         private IntFunction<Entity> lookup;
 
         private TestLevel() {
-            super(null, null, null, null, null, null, false, 0L, null, false);
+            super(null, null, null, null, null, null, null, false);
             throw new AssertionError("allocated via Unsafe");
         }
 

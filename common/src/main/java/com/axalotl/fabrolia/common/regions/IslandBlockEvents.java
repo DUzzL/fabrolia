@@ -190,6 +190,15 @@ public final class IslandBlockEvents {
     }
 
     private static void runPartitionedEntered(ServerLevel level, RegionizedServer rs) {
+        if (OrderIds.ENABLED) {
+            runPartitionedBatched(level, rs);
+        } else {
+            runPartitionedPerEvent(level, rs);
+        }
+    }
+
+    /** Feature off: the base transfer, one event per lock hold. */
+    private static void runPartitionedPerEvent(ServerLevel level, RegionizedServer rs) {
         BlockEventQueueAccess acc = (BlockEventQueueAccess) level;
         Object lock = acc.fabrolia$blockEventLock();
         ObjectLinkedOpenHashSet<BlockEventData> set = acc.fabrolia$blockEvents();
@@ -215,6 +224,91 @@ public final class IslandBlockEvents {
             }
         }
         requeueShared(level, resched);
+    }
+
+    private static void runPartitionedBatched(ServerLevel level, RegionizedServer rs) {
+        BlockEventQueueAccess acc = (BlockEventQueueAccess) level;
+        Object lock = acc.fabrolia$blockEventLock();
+        ObjectLinkedOpenHashSet<BlockEventData> set = acc.fabrolia$blockEvents();
+        ArrayList<BlockEventData> resched = new ArrayList<>();
+        while (true) {
+            BlockEventData ev;
+            synchronized (lock) {
+                // Design 11: transfer EVERY queued island event under one lock hold. Per-event
+                // transfer let a concurrently running unit of the receiving island take the first
+                // events of a pass and leave the rest for its next unit, splitting events vanilla
+                // runs in one runBlockEvents call (two pistons fired by one Main function, 1B).
+                // Ownerless events keep their queue position and their identity until they run.
+                var it = set.iterator();
+                while (it.hasNext()) {
+                    BlockEventData queued = it.next();
+                    IslandRegistry.PIsland owner = ownerIsland(rs, queued);
+                    if (owner != null) {
+                        it.remove();
+                        owner.stashBlockEvent(queued, level.getGameTime()); // keeps the admitted identity
+                    }
+                }
+                if (set.isEmpty()) break;
+                ev = set.removeFirst();
+                acc.fabrolia$pendingBlockEventIdentities().remove(ev);
+            }
+            if (level.shouldTickBlocksAt(ev.pos())) {
+                if (level.doBlockEvent(ev)) broadcast(level, ev);
+            } else {
+                resched.add(ev);
+            }
+        }
+        requeueShared(level, resched);
+    }
+
+    /** FIX11 c3 (A): island events handed over at Main's publish of a tick ({@link #handOffAtPublish}). */
+    static final java.util.concurrent.atomic.LongAdder PUBLISH_HANDOFFS = new java.util.concurrent.atomic.LongAdder();
+    /** Island events the publish left in the shared set (owner behind Main's tick, or claimed). */
+    static final java.util.concurrent.atomic.LongAdder PUBLISH_LEFT = new java.util.concurrent.atomic.LongAdder();
+
+    /**
+     * FIX11 c3 (A), physical Main, at Main's publish of tick {@code tick}, before any island may start
+     * its unit of that tick ({@link MainClock#publish}).
+     *
+     * <p>Vanilla runs an event queued between ticks, or by the head of tick T (a {@code #tick}
+     * function, a scheduled function), in the {@code runBlockEvents} of tick T. Here an event that a
+     * Main write posts at an island's position waits in the level's shared set until Main's
+     * {@link #runPartitioned} of tick T stashes it to its island. With the Main clock the island's unit
+     * of T may start at the publish, which comes before that slot (the overworld's
+     * {@code tickPending}; for the other levels, before their whole level tick). Its event phase then
+     * ran before the stash, and the event ran one tick late (the {@code pistons} fixture, 1B: 6 of 20
+     * rounds).
+     *
+     * <p>So the publish hands every island event already queued in a shared set to its island first.
+     * Only to an island that completed tick {@code tick - 1} and runs no unit: it cannot start
+     * {@code tick} before the publish, so its unit of {@code tick} takes the event. An event for any
+     * other island (behind Main's tick, or claimed) keeps its place in the shared set, and Main's
+     * {@code runBlockEvents} stashes it as before. The shared set keeps the order of the events left
+     * in it; each island keeps the order of its own events, as {@link #runPartitionedBatched} does.
+     */
+    static void handOffAtPublish(net.minecraft.server.MinecraftServer server, long tick) {
+        for (ServerLevel level : server.getAllLevels()) {
+            RegionizedServer rs = RegionScheduler.forLevel(level);
+            if (rs == null || !rs.asyncActive) continue;
+            BlockEventQueueAccess acc = (BlockEventQueueAccess) level;
+            synchronized (acc.fabrolia$blockEventLock()) {
+                ObjectLinkedOpenHashSet<BlockEventData> set = acc.fabrolia$blockEvents();
+                if (set.isEmpty()) continue;
+                var it = set.iterator();
+                while (it.hasNext()) {
+                    BlockEventData queued = it.next();
+                    IslandRegistry.PIsland owner = ownerIsland(rs, queued);
+                    if (owner == null) continue;
+                    if (owner.retired || owner.logicalTick != tick - 1 || owner.unitClaim.get()) {
+                        PUBLISH_LEFT.increment();
+                        continue;
+                    }
+                    it.remove();
+                    owner.stashBlockEvent(queued, level.getGameTime()); // keeps the admitted identity
+                    PUBLISH_HANDOFFS.increment();
+                }
+            }
+        }
     }
 
     static void runIslandEvents(RegionizedServer rs, IslandRegistry.PIsland island, EpochDomain d) {

@@ -6,11 +6,12 @@ import java.util.function.Predicate;
 
 public class PlatformPermission {
 
+    /** The same check as the command node's requirement ({@link #require}). */
     public static boolean check(CommandSourceStack source, String node, int level) {
-        return PlatformUtils.hasPermission(source, node, level);
+        return require(node, level).test(source);
     }
 
     public static Predicate<CommandSourceStack> require(String node, int level) {
-        return source -> check(source, node, level);
+        return PlatformUtils.commandRequirement(node, level);
     }
 }

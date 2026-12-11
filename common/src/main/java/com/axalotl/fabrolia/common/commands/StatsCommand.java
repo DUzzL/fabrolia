@@ -7,7 +7,7 @@ import com.axalotl.fabrolia.common.platform.PlatformUtils;
 import com.axalotl.fabrolia.common.regions.RegionScheduler;
 import com.axalotl.fabrolia.common.regions.TpsHud;
 import com.axalotl.fabrolia.common.utils.TickStats;
-import com.mojang.brigadier.arguments.IntegerArgumentType;
+import net.minecraft.commands.arguments.IntegerArgument;
 import com.mojang.brigadier.builder.LiteralArgumentBuilder;
 import net.minecraft.ChatFormatting;
 import net.minecraft.commands.CommandSourceStack;
@@ -45,19 +45,19 @@ public class StatsCommand {
                             showEntityStats(cmdCtx.getSource(), 10, false, 0);
                             return 1;
                         })
-                        .then(argument("count", IntegerArgumentType.integer(1, 100))
+                        .then(argument("count", IntegerArgument.integer(1, 100))
                                 .executes(cmdCtx -> {
-                                    int count = IntegerArgumentType.getInteger(cmdCtx, "count");
+                                    int count = IntegerArgument.getInteger(cmdCtx, "count");
                                     showEntityStats(cmdCtx.getSource(), count, false, 0);
                                     return 1;
                                 })
                                 // Bounded: the stats command is open to every
                                 // player, and recording polls on Main until it
                                 // ends (an unbounded window never ended).
-                                .then(argument("ticks", IntegerArgumentType.integer(1, MAX_RECORDING_TICKS))
+                                .then(argument("ticks", IntegerArgument.integer(1, MAX_RECORDING_TICKS))
                                         .executes(cmdCtx -> {
-                                            int count = IntegerArgumentType.getInteger(cmdCtx, "count");
-                                            int ticks = IntegerArgumentType.getInteger(cmdCtx, "ticks");
+                                            int count = IntegerArgument.getInteger(cmdCtx, "count");
+                                            int ticks = IntegerArgument.getInteger(cmdCtx, "ticks");
                                             startRecordingAndShow(cmdCtx.getSource(), count, ticks);
                                             return 1;
                                         })))));

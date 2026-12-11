@@ -401,8 +401,10 @@ public final class ParallelProcessor {
                     // fence-quiescent, live units defer it to the next iteration).
                     if (serviceRoutedCommands
                             && com.axalotl.fabrolia.common.regions.IslandCommands.hasRoutedPending()) {
+                        long ran0 = com.axalotl.fabrolia.common.regions.IslandCommands.routedExecuted();
                         com.axalotl.fabrolia.common.regions.IslandCommands.drainRoutedBatch();
-                        drained = true;
+                        // FIX11 c4: bodies deferred for a player's doTick stay queued; that is no progress.
+                        drained = com.axalotl.fabrolia.common.regions.IslandCommands.routedExecuted() != ran0;
                     }
                     if (!drained) {
                         if (System.nanoTime() < spinUntil) {
@@ -601,10 +603,10 @@ public final class ParallelProcessor {
      * TamableAnimalPanicGoal) and the landing area around the owner's block
      * position lies outside {@code owner}'s island. Vanilla reads the target
      * blocks and collisions, snaps the pet there and finishes its tick in that
-     * domain; such a tick must run under the global fence. Vanilla teleports
-     * within the pet's own level even when the owner is in another dimension, so
-     * the landing area is resolved in this runtime. Passengers cannot teleport
-     * ({@code unableToMoveToOwner}).
+     * domain; such a tick must run under the global fence. Since 26.4 vanilla
+     * teleports only to an owner in the pet's own dimension
+     * ({@code shouldTryTeleportToOwner}), so the landing area is resolved in this
+     * runtime. Passengers cannot teleport ({@code unableToMoveToOwner}).
      */
     public static boolean teleportsToOwnerOutsideIsland(Entity entity,
                                                        com.axalotl.fabrolia.common.regions.RegionizedServer runtime,

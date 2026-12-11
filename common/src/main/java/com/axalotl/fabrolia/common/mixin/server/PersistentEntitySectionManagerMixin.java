@@ -29,7 +29,34 @@ import java.util.concurrent.ConcurrentHashMap;
 @Mixin(PersistentEntitySectionManager.class)
 public abstract class PersistentEntitySectionManagerMixin<T extends EntityAccess> implements AutoCloseable,
         com.axalotl.fabrolia.common.parallelised.utils.TickingChunksAccess,
-        com.axalotl.fabrolia.common.parallelised.utils.LoadedPearlIndexAccess {
+        com.axalotl.fabrolia.common.parallelised.utils.LoadedPearlIndexAccess,
+        com.axalotl.fabrolia.common.regions.NewlyTickingChunks.EntitySink {
+
+    /** FIX11 26.4 (owner question 11): the level's stamps; set by {@code ServerLevelMixin} after construction. */
+    @org.spongepowered.asm.mixin.Unique
+    private volatile com.axalotl.fabrolia.common.regions.NewlyTickingChunks fabrolia$newlyTicking;
+
+    @Override
+    public void fabrolia$setNewlyTickingChunks(com.axalotl.fabrolia.common.regions.NewlyTickingChunks chunks) {
+        this.fabrolia$newlyTicking = chunks;
+    }
+
+    /**
+     * FIX11 26.4 (owner question 11): a chunk's entities become loaded here, in the level's entity management,
+     * after its block-entity phase. Stamp the chunk before the status is visible to the island workers, so an
+     * island's block-entity pass of this tick (run after this point) does not tick it before vanilla's next
+     * block-entity phase would.
+     */
+    @com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation(method = "processPendingLoads",
+            at = @At(value = "INVOKE",
+                    target = "Lit/unimi/dsi/fastutil/longs/Long2ObjectMap;put(JLjava/lang/Object;)Ljava/lang/Object;"),
+            require = 1, allow = 1)
+    private Object fabrolia$stampEntitiesLoaded(Long2ObjectMap map, long chunkKey, Object status,
+                                                Operation<Object> original) {
+        com.axalotl.fabrolia.common.regions.NewlyTickingChunks stamps = this.fabrolia$newlyTicking;
+        if (stamps != null && map.get(chunkKey) != status) stamps.entered(chunkKey);
+        return original.call(map, chunkKey, status);
+    }
 
     @Mutable
     @Shadow

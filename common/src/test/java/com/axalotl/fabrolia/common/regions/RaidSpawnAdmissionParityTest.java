@@ -127,7 +127,7 @@ class RaidSpawnAdmissionParityTest {
     private static final class TestLevel extends ServerLevel {
         int ticketLevel;
         WorldBorder border;
-        private TestLevel() { super(null, null, null, null, null, null, false, 0, null, false); }
+        private TestLevel() { super(null, null, null, null, null, null, null, false); }
         static TestLevel create(int ticketLevel) throws Exception {
             TestLevel level = (TestLevel) unsafe().allocateInstance(TestLevel.class);
             level.ticketLevel = ticketLevel;

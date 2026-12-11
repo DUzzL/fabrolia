@@ -10,8 +10,8 @@ import com.axalotl.fabrolia.common.regions.RegionViz;
 import com.axalotl.fabrolia.common.regions.RegionizedServer;
 import com.axalotl.fabrolia.common.regions.FailStops;
 import com.axalotl.fabrolia.common.regions.MainFallbackStats;
-import com.mojang.brigadier.arguments.BoolArgumentType;
-import com.mojang.brigadier.arguments.IntegerArgumentType;
+import net.minecraft.commands.arguments.BooleanArgument;
+import net.minecraft.commands.arguments.IntegerArgument;
 import com.mojang.brigadier.builder.LiteralArgumentBuilder;
 import com.mojang.brigadier.context.CommandContext;
 import net.minecraft.ChatFormatting;
@@ -88,22 +88,22 @@ public final class RegionCommand {
                 .executes(ctx -> islandTop(ctx.getSource(), 10, "mspt", false))
                 .then(literal("verbose")
                         .executes(ctx -> islandTop(ctx.getSource(), 10, "mspt", true))
-                        .then(net.minecraft.commands.Commands.argument("count", com.mojang.brigadier.arguments.IntegerArgumentType.integer(1, 100))
+                        .then(net.minecraft.commands.Commands.argument("count", net.minecraft.commands.arguments.IntegerArgument.integer(1, 100))
                                 .executes(ctx -> islandTop(ctx.getSource(),
-                                        com.mojang.brigadier.arguments.IntegerArgumentType.getInteger(ctx, "count"),
+                                        net.minecraft.commands.arguments.IntegerArgument.getInteger(ctx, "count"),
                                         "mspt", true))))
-                .then(net.minecraft.commands.Commands.argument("count", com.mojang.brigadier.arguments.IntegerArgumentType.integer(1, 100))
+                .then(net.minecraft.commands.Commands.argument("count", net.minecraft.commands.arguments.IntegerArgument.integer(1, 100))
                         .executes(ctx -> islandTop(ctx.getSource(),
-                                com.mojang.brigadier.arguments.IntegerArgumentType.getInteger(ctx, "count"),
+                                net.minecraft.commands.arguments.IntegerArgument.getInteger(ctx, "count"),
                                 "mspt", false))
-                        .then(net.minecraft.commands.Commands.argument("sort", com.mojang.brigadier.arguments.StringArgumentType.word())
-                                .suggests((c, b) -> {
+                        .then(net.minecraft.commands.Commands.argument("sort", net.minecraft.commands.arguments.StringArgument.word())
+                                .suggests(net.minecraft.commands.suggestions.SuggestionProviders.serverOnly((_, _, b) -> {
                                     b.suggest("mspt"); b.suggest("maxmspt"); b.suggest("lag"); b.suggest("tps");
                                     return b.buildFuture();
-                                })
+                                }))
                                 .executes(ctx -> islandTop(ctx.getSource(),
-                                        com.mojang.brigadier.arguments.IntegerArgumentType.getInteger(ctx, "count"),
-                                        com.mojang.brigadier.arguments.StringArgumentType.getString(ctx, "sort"),
+                                        net.minecraft.commands.arguments.IntegerArgument.getInteger(ctx, "count"),
+                                        net.minecraft.commands.arguments.StringArgument.getString(ctx, "sort"),
                                         false))));
         regionsCmd.then(topCmd);
         regionsCmd.then(literal("ticks").requires(PlatformPermission.require("command.regions.toggle", 4))
@@ -113,30 +113,30 @@ public final class RegionCommand {
                             send(ctx, "", com.axalotl.fabrolia.common.regions.TickInspector.inspect(ctx.getSource().getLevel(), pos), false);
                             return 1;
                         })))
-                .then(literal("status").then(net.minecraft.commands.Commands.argument("chunkX", com.mojang.brigadier.arguments.IntegerArgumentType.integer())
-                        .then(net.minecraft.commands.Commands.argument("chunkZ", com.mojang.brigadier.arguments.IntegerArgumentType.integer())
+                .then(literal("status").then(net.minecraft.commands.Commands.argument("chunkX", net.minecraft.commands.arguments.IntegerArgument.integer())
+                        .then(net.minecraft.commands.Commands.argument("chunkZ", net.minecraft.commands.arguments.IntegerArgument.integer())
                         .executes(ctx -> {
                             send(ctx, "", com.axalotl.fabrolia.common.regions.TickInspector.status(ctx.getSource().getLevel(),
-                                    com.mojang.brigadier.arguments.IntegerArgumentType.getInteger(ctx, "chunkX"),
-                                    com.mojang.brigadier.arguments.IntegerArgumentType.getInteger(ctx, "chunkZ")), false);
+                                    net.minecraft.commands.arguments.IntegerArgument.getInteger(ctx, "chunkX"),
+                                    net.minecraft.commands.arguments.IntegerArgument.getInteger(ctx, "chunkZ")), false);
                             return 1;
                         }))))
-                .then(literal("rebuild").then(net.minecraft.commands.Commands.argument("chunkX", com.mojang.brigadier.arguments.IntegerArgumentType.integer())
-                        .then(net.minecraft.commands.Commands.argument("chunkZ", com.mojang.brigadier.arguments.IntegerArgumentType.integer())
+                .then(literal("rebuild").then(net.minecraft.commands.Commands.argument("chunkX", net.minecraft.commands.arguments.IntegerArgument.integer())
+                        .then(net.minecraft.commands.Commands.argument("chunkZ", net.minecraft.commands.arguments.IntegerArgument.integer())
                         .executes(ctx -> {
                             send(ctx, "", com.axalotl.fabrolia.common.regions.TickInspector.rebuild(ctx.getSource().getLevel(),
-                                    com.mojang.brigadier.arguments.IntegerArgumentType.getInteger(ctx, "chunkX"),
-                                    com.mojang.brigadier.arguments.IntegerArgumentType.getInteger(ctx, "chunkZ")), false);
+                                    net.minecraft.commands.arguments.IntegerArgument.getInteger(ctx, "chunkX"),
+                                    net.minecraft.commands.arguments.IntegerArgument.getInteger(ctx, "chunkZ")), false);
                             return 1;
                         }))))
-                .then(literal("scan").then(net.minecraft.commands.Commands.argument("chunkX", com.mojang.brigadier.arguments.IntegerArgumentType.integer())
-                        .then(net.minecraft.commands.Commands.argument("chunkZ", com.mojang.brigadier.arguments.IntegerArgumentType.integer())
-                        .then(net.minecraft.commands.Commands.argument("radius", com.mojang.brigadier.arguments.IntegerArgumentType.integer(1, 16))
+                .then(literal("scan").then(net.minecraft.commands.Commands.argument("chunkX", net.minecraft.commands.arguments.IntegerArgument.integer())
+                        .then(net.minecraft.commands.Commands.argument("chunkZ", net.minecraft.commands.arguments.IntegerArgument.integer())
+                        .then(net.minecraft.commands.Commands.argument("radius", net.minecraft.commands.arguments.IntegerArgument.integer(1, 16))
                         .executes(ctx -> {
                             send(ctx, "", com.axalotl.fabrolia.common.regions.TickInspector.scan(ctx.getSource().getLevel(),
-                                    com.mojang.brigadier.arguments.IntegerArgumentType.getInteger(ctx, "chunkX"),
-                                    com.mojang.brigadier.arguments.IntegerArgumentType.getInteger(ctx, "chunkZ"),
-                                    com.mojang.brigadier.arguments.IntegerArgumentType.getInteger(ctx, "radius")), false);
+                                    net.minecraft.commands.arguments.IntegerArgument.getInteger(ctx, "chunkX"),
+                                    net.minecraft.commands.arguments.IntegerArgument.getInteger(ctx, "chunkZ"),
+                                    net.minecraft.commands.arguments.IntegerArgument.getInteger(ctx, "radius")), false);
                             return 1;
                         })))))
                 .then(literal("clear-stale")
@@ -202,11 +202,11 @@ public final class RegionCommand {
                             send(ctx, "", com.axalotl.fabrolia.common.regions.TickInspector.reschedule(ctx.getSource().getLevel(), pos, 1), false);
                             return 1;
                         })
-                        .then(net.minecraft.commands.Commands.argument("delay", com.mojang.brigadier.arguments.IntegerArgumentType.integer(1, 72000))
+                        .then(net.minecraft.commands.Commands.argument("delay", net.minecraft.commands.arguments.IntegerArgument.integer(1, 72000))
                         .executes(ctx -> {
                             var pos = net.minecraft.commands.arguments.coordinates.BlockPosArgument.getLoadedBlockPos(ctx, "pos");
                             send(ctx, "", com.axalotl.fabrolia.common.regions.TickInspector.reschedule(ctx.getSource().getLevel(), pos,
-                                    com.mojang.brigadier.arguments.IntegerArgumentType.getInteger(ctx, "delay")), false);
+                                    net.minecraft.commands.arguments.IntegerArgument.getInteger(ctx, "delay")), false);
                             return 1;
                         })))));
 
@@ -376,54 +376,54 @@ public final class RegionCommand {
 
         regionsCmd.then(literal("rate").requires(PlatformPermission.require("command.regions.toggle", 4))
                                 .then(literal("here").then(net.minecraft.commands.Commands.argument("tps",
-                                        com.mojang.brigadier.arguments.FloatArgumentType.floatArg(0.1f, 10000f))
+                                        net.minecraft.commands.arguments.FloatArgument.floatArg(0.1f, 10000f))
                                         .executes(ctx -> islandRateHere(ctx.getSource(),
-                                                com.mojang.brigadier.arguments.FloatArgumentType.getFloat(ctx, "tps")))))
-                                .then(literal("player").then(net.minecraft.commands.Commands.argument("name", com.mojang.brigadier.arguments.StringArgumentType.word())
-                                        .then(net.minecraft.commands.Commands.argument("tps", com.mojang.brigadier.arguments.FloatArgumentType.floatArg(0.1f, 10000f))
+                                                net.minecraft.commands.arguments.FloatArgument.getFloat(ctx, "tps")))))
+                                .then(literal("player").then(net.minecraft.commands.Commands.argument("name", net.minecraft.commands.arguments.StringArgument.word())
+                                        .then(net.minecraft.commands.Commands.argument("tps", net.minecraft.commands.arguments.FloatArgument.floatArg(0.1f, 10000f))
                                         .executes(ctx -> applyRate(ctx.getSource(), islandByPlayer(ctx.getSource(),
-                                                com.mojang.brigadier.arguments.StringArgumentType.getString(ctx, "name")),
-                                                com.mojang.brigadier.arguments.FloatArgumentType.getFloat(ctx, "tps"))))))
-                                .then(literal("handle").then(net.minecraft.commands.Commands.argument("handle", com.mojang.brigadier.arguments.StringArgumentType.word())
-                                        .then(net.minecraft.commands.Commands.argument("tps", com.mojang.brigadier.arguments.FloatArgumentType.floatArg(0.1f, 10000f))
+                                                net.minecraft.commands.arguments.StringArgument.getString(ctx, "name")),
+                                                net.minecraft.commands.arguments.FloatArgument.getFloat(ctx, "tps"))))))
+                                .then(literal("handle").then(net.minecraft.commands.Commands.argument("handle", net.minecraft.commands.arguments.StringArgument.word())
+                                        .then(net.minecraft.commands.Commands.argument("tps", net.minecraft.commands.arguments.FloatArgument.floatArg(0.1f, 10000f))
                                         .executes(ctx -> applyRate(ctx.getSource(), com.axalotl.fabrolia.common.regions.IslandMetrics.byHandle(
-                                                com.mojang.brigadier.arguments.StringArgumentType.getString(ctx, "handle")),
-                                                com.mojang.brigadier.arguments.FloatArgumentType.getFloat(ctx, "tps"))))))
-                                .then(literal("id").then(net.minecraft.commands.Commands.argument("dim", com.mojang.brigadier.arguments.StringArgumentType.word())
-                                        .then(net.minecraft.commands.Commands.argument("id", com.mojang.brigadier.arguments.LongArgumentType.longArg(0))
-                                        .then(net.minecraft.commands.Commands.argument("gen", com.mojang.brigadier.arguments.LongArgumentType.longArg(0))
-                                        .then(net.minecraft.commands.Commands.argument("tps", com.mojang.brigadier.arguments.FloatArgumentType.floatArg(0.1f, 10000f))
+                                                net.minecraft.commands.arguments.StringArgument.getString(ctx, "handle")),
+                                                net.minecraft.commands.arguments.FloatArgument.getFloat(ctx, "tps"))))))
+                                .then(literal("id").then(net.minecraft.commands.Commands.argument("dim", net.minecraft.commands.arguments.StringArgument.word())
+                                        .then(net.minecraft.commands.Commands.argument("id", net.minecraft.commands.arguments.LongArgument.longArg(0))
+                                        .then(net.minecraft.commands.Commands.argument("gen", net.minecraft.commands.arguments.LongArgument.longArg(0))
+                                        .then(net.minecraft.commands.Commands.argument("tps", net.minecraft.commands.arguments.FloatArgument.floatArg(0.1f, 10000f))
                                         .executes(ctx -> applyRate(ctx.getSource(), islandById(ctx.getSource(),
-                                                com.mojang.brigadier.arguments.StringArgumentType.getString(ctx, "dim"),
-                                                com.mojang.brigadier.arguments.LongArgumentType.getLong(ctx, "id"),
-                                                com.mojang.brigadier.arguments.LongArgumentType.getLong(ctx, "gen")),
-                                                com.mojang.brigadier.arguments.FloatArgumentType.getFloat(ctx, "tps")))))))));
+                                                net.minecraft.commands.arguments.StringArgument.getString(ctx, "dim"),
+                                                net.minecraft.commands.arguments.LongArgument.getLong(ctx, "id"),
+                                                net.minecraft.commands.arguments.LongArgument.getLong(ctx, "gen")),
+                                                net.minecraft.commands.arguments.FloatArgument.getFloat(ctx, "tps")))))))));
         regionsCmd.then(literal("sprint").requires(PlatformPermission.require("command.regions.toggle", 4))
                                 .then(literal("here").then(net.minecraft.commands.Commands.argument("ticks",
-                                        com.mojang.brigadier.arguments.LongArgumentType.longArg(1, 1000000))
+                                        net.minecraft.commands.arguments.LongArgument.longArg(1, 1000000))
                                         .executes(ctx -> islandSprintHere(ctx.getSource(),
-                                                com.mojang.brigadier.arguments.LongArgumentType.getLong(ctx, "ticks")))))
-                                .then(literal("player").then(net.minecraft.commands.Commands.argument("name", com.mojang.brigadier.arguments.StringArgumentType.word())
-                                        .then(net.minecraft.commands.Commands.argument("ticks", com.mojang.brigadier.arguments.LongArgumentType.longArg(1, 1000000))
+                                                net.minecraft.commands.arguments.LongArgument.getLong(ctx, "ticks")))))
+                                .then(literal("player").then(net.minecraft.commands.Commands.argument("name", net.minecraft.commands.arguments.StringArgument.word())
+                                        .then(net.minecraft.commands.Commands.argument("ticks", net.minecraft.commands.arguments.LongArgument.longArg(1, 1000000))
                                         .executes(ctx -> applySprint(ctx.getSource(), islandByPlayer(ctx.getSource(),
-                                                com.mojang.brigadier.arguments.StringArgumentType.getString(ctx, "name")),
-                                                com.mojang.brigadier.arguments.LongArgumentType.getLong(ctx, "ticks"))))))
-                                .then(literal("handle").then(net.minecraft.commands.Commands.argument("handle", com.mojang.brigadier.arguments.StringArgumentType.word())
-                                        .then(net.minecraft.commands.Commands.argument("ticks", com.mojang.brigadier.arguments.LongArgumentType.longArg(1, 1000000))
+                                                net.minecraft.commands.arguments.StringArgument.getString(ctx, "name")),
+                                                net.minecraft.commands.arguments.LongArgument.getLong(ctx, "ticks"))))))
+                                .then(literal("handle").then(net.minecraft.commands.Commands.argument("handle", net.minecraft.commands.arguments.StringArgument.word())
+                                        .then(net.minecraft.commands.Commands.argument("ticks", net.minecraft.commands.arguments.LongArgument.longArg(1, 1000000))
                                         .executes(ctx -> applySprint(ctx.getSource(), com.axalotl.fabrolia.common.regions.IslandMetrics.byHandle(
-                                                com.mojang.brigadier.arguments.StringArgumentType.getString(ctx, "handle")),
-                                                com.mojang.brigadier.arguments.LongArgumentType.getLong(ctx, "ticks"))))))
-                                .then(literal("id").then(net.minecraft.commands.Commands.argument("dim", com.mojang.brigadier.arguments.StringArgumentType.word())
-                                        .then(net.minecraft.commands.Commands.argument("id", com.mojang.brigadier.arguments.LongArgumentType.longArg(0))
-                                        .then(net.minecraft.commands.Commands.argument("gen", com.mojang.brigadier.arguments.LongArgumentType.longArg(0))
-                                        .then(net.minecraft.commands.Commands.argument("ticks", com.mojang.brigadier.arguments.LongArgumentType.longArg(1, 1000000))
+                                                net.minecraft.commands.arguments.StringArgument.getString(ctx, "handle")),
+                                                net.minecraft.commands.arguments.LongArgument.getLong(ctx, "ticks"))))))
+                                .then(literal("id").then(net.minecraft.commands.Commands.argument("dim", net.minecraft.commands.arguments.StringArgument.word())
+                                        .then(net.minecraft.commands.Commands.argument("id", net.minecraft.commands.arguments.LongArgument.longArg(0))
+                                        .then(net.minecraft.commands.Commands.argument("gen", net.minecraft.commands.arguments.LongArgument.longArg(0))
+                                        .then(net.minecraft.commands.Commands.argument("ticks", net.minecraft.commands.arguments.LongArgument.longArg(1, 1000000))
                                         .executes(ctx -> applySprint(ctx.getSource(), islandById(ctx.getSource(),
-                                                com.mojang.brigadier.arguments.StringArgumentType.getString(ctx, "dim"),
-                                                com.mojang.brigadier.arguments.LongArgumentType.getLong(ctx, "id"),
-                                                com.mojang.brigadier.arguments.LongArgumentType.getLong(ctx, "gen")),
-                                                com.mojang.brigadier.arguments.LongArgumentType.getLong(ctx, "ticks")))))))));
+                                                net.minecraft.commands.arguments.StringArgument.getString(ctx, "dim"),
+                                                net.minecraft.commands.arguments.LongArgument.getLong(ctx, "id"),
+                                                net.minecraft.commands.arguments.LongArgument.getLong(ctx, "gen")),
+                                                net.minecraft.commands.arguments.LongArgument.getLong(ctx, "ticks")))))))));
         regionsCmd.then(literal("name").requires(PlatformPermission.require("command.regions.toggle", 4))
-                                .then(literal("here").then(net.minecraft.commands.Commands.argument("alias", com.mojang.brigadier.arguments.StringArgumentType.word())
+                                .then(literal("here").then(net.minecraft.commands.Commands.argument("alias", net.minecraft.commands.arguments.StringArgument.word())
                                         .executes(ctx -> {
                                             final net.minecraft.server.level.ServerPlayer pl;
                                             try {
@@ -435,7 +435,7 @@ public final class RegionCommand {
                                             var rsN = com.axalotl.fabrolia.common.regions.RegionScheduler.forLevel(pl.level());
                                             var islN = rsN == null ? null : rsN.islandOwnerOfChunk(pl.chunkPosition().pack());
                                             if (islN == null) { send(ctx, "name: ", "no island here", false); return 0; }
-                                            islN.alias = com.mojang.brigadier.arguments.StringArgumentType.getString(ctx, "alias");
+                                            islN.alias = net.minecraft.commands.arguments.StringArgument.getString(ctx, "alias");
                                             islN.labelCache = null;
                                             send(ctx, "name: ", islN.alias + " [" + com.axalotl.fabrolia.common.regions.IslandMetrics.handle(rsN, islN) + "]", false);
                                             return 1;
@@ -612,11 +612,11 @@ public final class RegionCommand {
                             return 1;
                         }));
         dbg.then(literal("spawncap").requires(PlatformPermission.require("command.regions", 0))
-                        .then(net.minecraft.commands.Commands.argument("cx", com.mojang.brigadier.arguments.IntegerArgumentType.integer())
-                        .then(net.minecraft.commands.Commands.argument("cz", com.mojang.brigadier.arguments.IntegerArgumentType.integer())
+                        .then(net.minecraft.commands.Commands.argument("cx", net.minecraft.commands.arguments.IntegerArgument.integer())
+                        .then(net.minecraft.commands.Commands.argument("cz", net.minecraft.commands.arguments.IntegerArgument.integer())
                         .executes(ctx -> {
-                            int cx = com.mojang.brigadier.arguments.IntegerArgumentType.getInteger(ctx, "cx");
-                            int cz = com.mojang.brigadier.arguments.IntegerArgumentType.getInteger(ctx, "cz");
+                            int cx = net.minecraft.commands.arguments.IntegerArgument.getInteger(ctx, "cx");
+                            int cz = net.minecraft.commands.arguments.IntegerArgument.getInteger(ctx, "cz");
                             var lvl = ctx.getSource().getServer().overworld();
                             var st = lvl.getChunkSource().getLastSpawnState();
                             String out;
@@ -639,11 +639,11 @@ public final class RegionCommand {
                             send(ctx, "spawnrate: ", was ? "recording stopped" : "recording was not armed", false);
                             return 1;
                         }))
-                        .then(net.minecraft.commands.Commands.argument("ticks", com.mojang.brigadier.arguments.IntegerArgumentType.integer(1, 128))
+                        .then(net.minecraft.commands.Commands.argument("ticks", net.minecraft.commands.arguments.IntegerArgument.integer(1, 128))
                         .executes(ctx -> {
                             String out = com.axalotl.fabrolia.common.parallelised.utils.SpawnRateDiag.report(
                                     ctx.getSource().getLevel(),
-                                    com.mojang.brigadier.arguments.IntegerArgumentType.getInteger(ctx, "ticks"));
+                                    net.minecraft.commands.arguments.IntegerArgument.getInteger(ctx, "ticks"));
                             send(ctx, "", out, false);
                             org.slf4j.LoggerFactory.getLogger("fabrolia").info(out);
                             return 1;
@@ -651,9 +651,9 @@ public final class RegionCommand {
         ;
         if (DEBUG_COMMANDS) dbg.then(literal("wedgemain").requires(PlatformPermission.require("command.regions", 2))
                 .then(net.minecraft.commands.Commands.argument("ms",
-                        com.mojang.brigadier.arguments.IntegerArgumentType.integer(1, 120000))
+                        net.minecraft.commands.arguments.IntegerArgument.integer(1, 120000))
                         .executes(ctx -> {
-                            int ms = com.mojang.brigadier.arguments.IntegerArgumentType.getInteger(ctx, "ms");
+                            int ms = net.minecraft.commands.arguments.IntegerArgument.getInteger(ctx, "ms");
                             // Always enqueue the park behind this command. CommandsMixin
                             // holds the all-island command fence around the current dispatch;
                             // parking inline would therefore freeze the islands too and make
@@ -680,9 +680,9 @@ public final class RegionCommand {
                         }));
         if (DEBUG_COMMANDS) dbg.then(literal("failunittail").requires(PlatformPermission.require("command.regions", 2))
                 .then(net.minecraft.commands.Commands.argument("n",
-                        com.mojang.brigadier.arguments.IntegerArgumentType.integer(0, 64))
+                        net.minecraft.commands.arguments.IntegerArgument.integer(0, 64))
                         .executes(ctx -> {
-                            int n = com.mojang.brigadier.arguments.IntegerArgumentType.getInteger(ctx, "n");
+                            int n = net.minecraft.commands.arguments.IntegerArgument.getInteger(ctx, "n");
                             // task #25 rig fault injection: the next n island
                             // units throw in the finally TAIL — verifies the
                             // contained-tail + unskippable-release chain.
@@ -825,49 +825,49 @@ public final class RegionCommand {
                                     send(ctx, "", com.axalotl.fabrolia.common.regions.ChunkDelivery.status(null), false);
                                     return 1;
                                 })
-                                .then(net.minecraft.commands.Commands.argument("player", com.mojang.brigadier.arguments.StringArgumentType.word())
+                                .then(net.minecraft.commands.Commands.argument("player", net.minecraft.commands.arguments.StringArgument.word())
                                         .executes(ctx -> {
                                             var pl = ctx.getSource().getServer().getPlayerList().getPlayerByName(
-                                                    com.mojang.brigadier.arguments.StringArgumentType.getString(ctx, "player"));
+                                                    net.minecraft.commands.arguments.StringArgument.getString(ctx, "player"));
                                             send(ctx, "", com.axalotl.fabrolia.common.regions.ChunkDelivery.status(pl), false);
                                             return 1;
                                         })))
                         .then(literal("trace")
-                                .then(net.minecraft.commands.Commands.argument("player", com.mojang.brigadier.arguments.StringArgumentType.word())
-                                .then(net.minecraft.commands.Commands.argument("cx", com.mojang.brigadier.arguments.IntegerArgumentType.integer())
-                                .then(net.minecraft.commands.Commands.argument("cz", com.mojang.brigadier.arguments.IntegerArgumentType.integer())
+                                .then(net.minecraft.commands.Commands.argument("player", net.minecraft.commands.arguments.StringArgument.word())
+                                .then(net.minecraft.commands.Commands.argument("cx", net.minecraft.commands.arguments.IntegerArgument.integer())
+                                .then(net.minecraft.commands.Commands.argument("cz", net.minecraft.commands.arguments.IntegerArgument.integer())
                                         .executes(ctx -> {
                                             var pl = ctx.getSource().getServer().getPlayerList().getPlayerByName(
-                                                    com.mojang.brigadier.arguments.StringArgumentType.getString(ctx, "player"));
+                                                    net.minecraft.commands.arguments.StringArgument.getString(ctx, "player"));
                                             send(ctx, "", com.axalotl.fabrolia.common.regions.ChunkDelivery.traceCmd(pl,
-                                                    com.mojang.brigadier.arguments.IntegerArgumentType.getInteger(ctx, "cx"),
-                                                    com.mojang.brigadier.arguments.IntegerArgumentType.getInteger(ctx, "cz")), false);
+                                                    net.minecraft.commands.arguments.IntegerArgument.getInteger(ctx, "cx"),
+                                                    net.minecraft.commands.arguments.IntegerArgument.getInteger(ctx, "cz")), false);
                                             return 1;
                                         })))));
         // Fault injection and teleport stress: only with -Dfabrolia.debugCommands=true.
         if (DEBUG_COMMANDS) {
             chunkSender
                         .then(literal("inject")
-                                .then(net.minecraft.commands.Commands.argument("faults", com.mojang.brigadier.arguments.StringArgumentType.word())
+                                .then(net.minecraft.commands.Commands.argument("faults", net.minecraft.commands.arguments.StringArgument.word())
                                         .executes(ctx -> {
-                                            String f = com.mojang.brigadier.arguments.StringArgumentType.getString(ctx, "faults");
+                                            String f = net.minecraft.commands.arguments.StringArgument.getString(ctx, "faults");
                                             com.axalotl.fabrolia.common.regions.ChunkDelivery.faults = "none".equals(f) ? "" : f;
                                             send(ctx, "delivery faults: ", "'" + com.axalotl.fabrolia.common.regions.ChunkDelivery.faults + "'", false);
                                             return 1;
                                         })))
                         .then(literal("stresstp")
-                                .then(net.minecraft.commands.Commands.argument("player", com.mojang.brigadier.arguments.StringArgumentType.word())
-                                .then(net.minecraft.commands.Commands.argument("blocksPerSec", com.mojang.brigadier.arguments.IntegerArgumentType.integer(1, 100000))
-                                .then(net.minecraft.commands.Commands.argument("seconds", com.mojang.brigadier.arguments.IntegerArgumentType.integer(1, 600))
-                                .then(net.minecraft.commands.Commands.argument("seed", com.mojang.brigadier.arguments.LongArgumentType.longArg())
+                                .then(net.minecraft.commands.Commands.argument("player", net.minecraft.commands.arguments.StringArgument.word())
+                                .then(net.minecraft.commands.Commands.argument("blocksPerSec", net.minecraft.commands.arguments.IntegerArgument.integer(1, 100000))
+                                .then(net.minecraft.commands.Commands.argument("seconds", net.minecraft.commands.arguments.IntegerArgument.integer(1, 600))
+                                .then(net.minecraft.commands.Commands.argument("seed", net.minecraft.commands.arguments.LongArgument.longArg())
                                         .executes(ctx -> {
                                             var pl = ctx.getSource().getServer().getPlayerList().getPlayerByName(
-                                                    com.mojang.brigadier.arguments.StringArgumentType.getString(ctx, "player"));
+                                                    net.minecraft.commands.arguments.StringArgument.getString(ctx, "player"));
                                             if (pl == null) { send(ctx, "stresstp: ", "player not found", false); return 0; }
                                             send(ctx, "stresstp: ", com.axalotl.fabrolia.common.regions.ChunkDelivery.stressStart(pl,
-                                                    com.mojang.brigadier.arguments.IntegerArgumentType.getInteger(ctx, "blocksPerSec"),
-                                                    com.mojang.brigadier.arguments.IntegerArgumentType.getInteger(ctx, "seconds"),
-                                                    com.mojang.brigadier.arguments.LongArgumentType.getLong(ctx, "seed")), false);
+                                                    net.minecraft.commands.arguments.IntegerArgument.getInteger(ctx, "blocksPerSec"),
+                                                    net.minecraft.commands.arguments.IntegerArgument.getInteger(ctx, "seconds"),
+                                                    net.minecraft.commands.arguments.LongArgument.getLong(ctx, "seed")), false);
                                             return 1;
                                         }))))));
         }
@@ -886,11 +886,11 @@ public final class RegionCommand {
                             return 1;
                         })));
         dbg.then(literal("islanddebug").requires(PlatformPermission.require("command.regions.toggle", 4))
-                        .then(net.minecraft.commands.Commands.argument("id", com.mojang.brigadier.arguments.LongArgumentType.longArg(0))
-                        .then(net.minecraft.commands.Commands.argument("ms", com.mojang.brigadier.arguments.IntegerArgumentType.integer(0, 10_000))
+                        .then(net.minecraft.commands.Commands.argument("id", net.minecraft.commands.arguments.LongArgument.longArg(0))
+                        .then(net.minecraft.commands.Commands.argument("ms", net.minecraft.commands.arguments.IntegerArgument.integer(0, 10_000))
                         .executes(ctx -> {
-                            long id = com.mojang.brigadier.arguments.LongArgumentType.getLong(ctx, "id");
-                            int ms = com.mojang.brigadier.arguments.IntegerArgumentType.getInteger(ctx, "ms");
+                            long id = net.minecraft.commands.arguments.LongArgument.getLong(ctx, "id");
+                            int ms = net.minecraft.commands.arguments.IntegerArgument.getInteger(ctx, "ms");
                             int hit = 0;
                             for (net.minecraft.server.level.ServerLevel lvl : ctx.getSource().getServer().getAllLevels()) {
                                 var rs = com.axalotl.fabrolia.common.regions.RegionScheduler.forLevel(lvl);
@@ -951,15 +951,15 @@ public final class RegionCommand {
                             send(ctx, "Region access detector: ", status, false);
                             return 1;
                         })
-                        .then(Commands.argument("value", BoolArgumentType.bool())
+                        .then(Commands.argument("value", BooleanArgument.bool())
                                 .executes(ctx -> {
-                                    boolean v = BoolArgumentType.getBool(ctx, "value");
+                                    boolean v = BooleanArgument.getBool(ctx, "value");
                                     FabroliaConfig.fabroliaDebugRegionAccess = v;
                                     send(ctx, "Region access detector: ", v ? "ON" : "OFF",
                                             v ? "" : "  " + com.axalotl.fabrolia.common.regions.RegionAccessDetector.status());
                                     return 1;
                                 })));
-        regionsCmd.then(dbg);
+        regionsCmd.then(OrderIdCommands.register(dbg, DEBUG_COMMANDS));
         return root.then(regionsCmd);
     }
 
@@ -978,9 +978,9 @@ public final class RegionCommand {
                             String.valueOf(getter.getAsBoolean()), false);
                     return 1;
                 })
-                .then(Commands.argument("value", BoolArgumentType.bool())
+                .then(Commands.argument("value", BooleanArgument.bool())
                         .executes(ctx -> {
-                            boolean v = BoolArgumentType.getBool(ctx, "value");
+                            boolean v = BooleanArgument.getBool(ctx, "value");
                             setter.accept(v);
                             send(ctx, displayName + " set to ", v + " (diagnostic, not saved)", true);
                             return 1;
@@ -1786,13 +1786,13 @@ public final class RegionCommand {
     public static int tickRateIslandHere(
             com.mojang.brigadier.context.CommandContext<net.minecraft.commands.CommandSourceStack> ctx) {
         return islandRateHere(ctx.getSource(),
-                com.mojang.brigadier.arguments.FloatArgumentType.getFloat(ctx, "tps"));
+                net.minecraft.commands.arguments.FloatArgument.getFloat(ctx, "tps"));
     }
 
     public static int tickSprintIslandHere(
             com.mojang.brigadier.context.CommandContext<net.minecraft.commands.CommandSourceStack> ctx) {
         return islandSprintHere(ctx.getSource(),
-                com.mojang.brigadier.arguments.LongArgumentType.getLong(ctx, "ticks"));
+                net.minecraft.commands.arguments.LongArgument.getLong(ctx, "ticks"));
     }
 
     private static Object[] islandByPlayer(net.minecraft.commands.CommandSourceStack src, String name) {

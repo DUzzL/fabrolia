@@ -219,7 +219,7 @@ class NetherSourceChunkSnapshotTest {
     }
 
     private static final class TestLevel extends ServerLevel {
-        private TestLevel() { super(null, null, null, null, null, null, false, 0, null, false); }
+        private TestLevel() { super(null, null, null, null, null, null, null, false); }
         @Override public long getGameTime() { return 0L; }
     }
 

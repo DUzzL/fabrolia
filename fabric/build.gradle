@@ -16,7 +16,7 @@ modrinth {
     versionName.set(project.version.toString())
     versionType = "alpha"
     uploadFile.set(tasks.named('jar', Jar).flatMap { it.archiveFile })
-    gameVersions = ["26.3"]
+    gameVersions = ["26.4"]
     loaders = ["fabric", "quilt"]
     dependencies {
         required.project "fabric-api"

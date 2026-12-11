@@ -186,7 +186,7 @@ class BrushClockDomainTest {
         LevelData rawData;
         BlockState state;
         BrushableBlockEntity subject;
-        private TestLevel() { super(null, null, null, null, null, null, false, 0, null, false); }
+        private TestLevel() { super(null, null, null, null, null, null, null, false); }
         @Override public long getGameTime() { return now; }
         @Override public LevelData getLevelData() { return rawData; }
         @Override public MinecraftServer getServer() { return null; }

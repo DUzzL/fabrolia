@@ -374,7 +374,7 @@ class LivingEntityEffectIterationTest {
     }
 
     private static final class TestLevel extends ServerLevel {
-        private TestLevel() { super(null, null, null, null, null, null, false, 0, null, false); }
+        private TestLevel() { super(null, null, null, null, null, null, null, false); }
         @Override public int getNextEntityId() { return 1; }
     }
 

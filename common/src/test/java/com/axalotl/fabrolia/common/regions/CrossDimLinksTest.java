@@ -74,7 +74,7 @@ class CrossDimLinksTest {
         long fabricatedGameTime;
 
         private LinkLevel() {
-            super(null, null, null, null, null, null, false, 0L, null, false);
+            super(null, null, null, null, null, null, null, false);
             throw new AssertionError("never constructed — allocated via Unsafe");
         }
 

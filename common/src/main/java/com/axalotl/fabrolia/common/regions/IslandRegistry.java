@@ -240,6 +240,14 @@ public final class IslandRegistry {
         final ArrayList<net.minecraft.world.level.block.entity.TickingBlockEntity> carryBes =
                 new ArrayList<>(4);
 
+        /**
+         * FIX11 26.4 (owner question 8): NeoForge's fresh block entities of this island's chunks,
+         * loaded ({@code onLoad}) by its unit at the head of its block-entity phase
+         * ({@link FreshBlockEntities}).
+         */
+        final java.util.concurrent.ConcurrentLinkedQueue<net.minecraft.world.level.block.entity.BlockEntity>
+                freshBlockEntities = FreshBlockEntities.newQueue();
+
         /** Coordinator, once per unit: swap out mid-unit registrations. */
         ArrayList<net.minecraft.world.level.block.entity.TickingBlockEntity> drainPendingUnitBes() {
             synchronized (pendingUnitBes) {
@@ -553,6 +561,12 @@ public final class IslandRegistry {
          *  safe without taking the claim; topology/save spins instead drain
          *  the routed batch so the waiter can resume and finish its unit. */
         public volatile boolean waitingOnRoutedCommand;
+        /**
+         * FIX11 c4: the unit is parked before its entity phase for the player order
+         * ({@link PlayerTickOrder#beforeEntityPhase}); it waits for other islands' routed
+         * commands, so a Main claim spin on it runs a queued routed batch.
+         */
+        public volatile boolean playerOrderParked;
         /** Diagnostics ONLY: artificial per-unit cost injected after the
          *  entity barrier (/fabrolia regions islanddebug <id> <ms>) — a
          *  deterministic overload for scheduler differentials (TPS slip,
@@ -566,6 +580,48 @@ public final class IslandRegistry {
         public net.minecraft.server.level.ServerLevel domainLevel() {
             return level;
         }
+
+        /** Design 12: {@link CouplingGroups#holdsAllCommandCells} cache, confined to the island's units. */
+        long commandCellsVersion = -1L;
+        boolean commandCellsComplete;
+        /** FIX11: nanoTime of this island's last inline command-state command (0 = never). */
+        volatile long commandStateInlineNanos;
+        /** FIX11 level order: unit tick L of this island's last inline command-state command. */
+        volatile long commandStateLastL = Long.MIN_VALUE;
+        /** FIX11 level order: inline commands in unit {@link #commandStateLastL}; confined to the units. */
+        int commandStateUnitCount;
+        /** FIX11 level order: no order wait before this unit tick after a timeout (degraded). */
+        long commandStateOrderDegradedUntil = Long.MIN_VALUE;
+        /** FIX11 c3 (A): nanoTime since this island's next unit waits for Main's tick (0 = not waiting). */
+        volatile long mainClockWaitSince;
+        /**
+         * FIX11 c3 (C): the unit tick whose command phases (unit head, scheduled ticks, block events)
+         * have run, published before the entity phase of that tick (PlayerTickOrder).
+         */
+        volatile long commandsDoneL = Long.MIN_VALUE;
+        /** FIX11 c3 (C): nanoTime of this island's last command-block run or escalated function pass (0 = never). */
+        volatile long commandRunNanos;
+        /**
+         * FIX11 c4 (C): nanoTime of this island's last run or routed body that can move or kill a
+         * player (tp, kill, a dimension change; 0 = never). Main's connection tick waits for such
+         * an island's commands of the tick ({@link PlayerTickOrder#beforeConnections}).
+         */
+        volatile long playerMoveRunNanos;
+        /** FIX11 c3 (C), pacer daemon: nanoTime since the next unit waits for observers (0 = not waiting). */
+        volatile long playerOrderWaitSince;
+        /** FIX11 c3 (C), pacer daemon: the unit tick the player-order gate last counted. */
+        volatile long playerOrderCheckedL = Long.MIN_VALUE;
+        /**
+         * FIX11 c3: the last of Main's ticks at whose publish a player between island owners stood in
+         * this island's chunks ({@link PlayerTickOrder#markArrivals}); its unit of that tick may attach it.
+         */
+        volatile long playerArrivalL = Long.MIN_VALUE;
+        /**
+         * FIX11 c4 (C): the unit tick whose player late turns ({@code doTick}) have run, published
+         * right after them at the unit tail (PlayerTickOrder: a routed command of the next tick that
+         * can observe a player waits for it).
+         */
+        volatile long playersDoneL = Long.MIN_VALUE;
 
         PIsland(long id, long bornGameTime) {
             this.id = id;
@@ -614,6 +670,9 @@ public final class IslandRegistry {
 
     private long nextId = 1;
     private final Long2LongOpenHashMap cellToIsland = new Long2LongOpenHashMap(256);
+    /** FIX11 26.4 (owner question 8): fresh block entities of retired islands, drained by Main. */
+    final java.util.concurrent.ConcurrentLinkedQueue<net.minecraft.world.level.block.entity.BlockEntity>
+            orphanFreshBlockEntities = FreshBlockEntities.newQueue();
     { cellToIsland.defaultReturnValue(-1L); }
     private final it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<PIsland> islands =
             new it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<>();
@@ -674,14 +733,43 @@ public final class IslandRegistry {
      * Diffs against the previous assignment, emits merge/split/born/retire
      * events, keeps identities stable, then verifies 1:1 coverage.
      */
+    /** Lead of the rebuild in progress (Main only, see {@link #applyRebuild(List, long, long)}). */
+    private long birthLead;
+    /** First deadline of an island born in the rebuild in progress (0: its first unit anchors its grid). */
+    private long birthDeadline;
+
     public void applyRebuild(List<RegionizedServer.Island> bfsIslands, long gameTime) {
+        applyRebuild(bfsIslands, gameTime, 0L);
+    }
+
+    /**
+     * {@code birthLead}: Design 12 (P3) ticks added to the clock of an island born in this rebuild
+     * ({@link BirthClock}); 0 keeps {@code L = gameTime}.
+     */
+    public void applyRebuild(List<RegionizedServer.Island> bfsIslands, long gameTime, long birthLead) {
+        applyRebuild(bfsIslands, gameTime, birthLead, 0L);
+    }
+
+    /**
+     * FIX11 c2 (A): {@code birthDeadline}, the deadline of a newborn island's first unit on Main's tick
+     * grid ({@link BirthClock#firstDeadline}), so units L of all islands share Main tick L's slot.
+     */
+    public void applyRebuild(List<RegionizedServer.Island> bfsIslands, long gameTime, long birthLead,
+                             long birthDeadline) {
+        this.birthLead = birthLead;
+        this.birthDeadline = birthDeadline;
         ArrayList<LongArrayList> cellSets = new ArrayList<>(bfsIslands.size());
         for (RegionizedServer.Island b : bfsIslands) {
             LongArrayList cells = new LongArrayList(b.members().size());
             for (int m = 0; m < b.members().size(); m++) cells.add(b.members().get(m).gridKey);
             cellSets.add(cells);
         }
-        applyRebuildCells(cellSets, gameTime);
+        try {
+            applyRebuildCells(cellSets, gameTime);
+        } finally {
+            this.birthLead = 0L;
+            this.birthDeadline = 0L;
+        }
     }
 
     /** Pure core (no MC types): unit/fuzz-testable transaction spine. */
@@ -713,7 +801,11 @@ public final class IslandRegistry {
             }
             if (best < 0) {
                 best = nextId++;
-                islands.put(best, new PIsland(best, gameTime));
+                PIsland born = new PIsland(best, gameTime + birthLead);
+                born.nextDeadlineNanos = birthDeadline;
+                islands.put(best, born);
+                BirthClock.noteBirth(birthLead);
+                if (ClockTrace.ENABLED) ClockTrace.birth(String.valueOf(dim), best, gameTime, birthLead);
                 logEvent(gameTime, "BORN", best, new long[0], cells.size(), "new populated area");
             } else if (contributors.size() > 1) {
                 contributors.rem(best);
@@ -743,6 +835,9 @@ public final class IslandRegistry {
                                 + " L=" + survivor.logicalTick + " keeps clock; absorbed#"
                                 + gone.id + " L=" + gone.logicalTick
                                 + " delta=" + (survivor.logicalTick - gone.logicalTick));
+                        if (CouplingGroups.ENABLED) {
+                            CouplingGroups.noteMergeClock(survivor.logicalTick - gone.logicalTick);
+                        }
                     }
                 }
                 logEvent(gameTime, "MERGE", best, merged, cells.size(), "cell adjacency (≤2-cell gap closed)");
@@ -776,6 +871,9 @@ public final class IslandRegistry {
                         if (src != null) { // fragments inherit the source clock
                             p.logicalTick = src.logicalTick;
                             p.lagNanos = src.lagNanos;
+                            // FIX11 c2 (A): and its deadline grid (the clock's phase), so a fragment's
+                            // units stay in the slots of the source's (Main's tick grid).
+                            p.nextDeadlineNanos = src.nextDeadlineNanos;
                             // A split can land between a fail-closed HOLD and
                             // its same-L retry. Carry the unit-head stamp with
                             // the inherited clock so the fresh fragment cannot
@@ -834,6 +932,7 @@ public final class IslandRegistry {
                     e.getValue().retiredWallTime = gameTime;
                     e.getValue().retired = true;
                 }
+                FreshBlockEntities.retire(e.getValue(), orphanFreshBlockEntities);
                 it.remove();
             }
         }

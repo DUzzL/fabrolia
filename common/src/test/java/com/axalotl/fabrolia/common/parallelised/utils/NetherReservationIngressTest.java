@@ -93,9 +93,9 @@ class NetherReservationIngressTest {
         second.setItem(0, live);
         Menu menu = new Menu();
         menu.slots = NonNullList.create();
-        menu.slots.add(new Slot(new SimpleContainer(1), 0, 0, 0));
-        menu.slots.add(new Slot(first, 0, 0, 0));
-        menu.slots.add(new Slot(second, 0, 0, 0));
+        menu.slots.add(new Slot(new SimpleContainer(1), 0, 0, 0, Slot.Section.CONTAINER));
+        menu.slots.add(new Slot(first, 0, 0, 0, Slot.Section.CONTAINER));
+        menu.slots.add(new Slot(second, 0, 0, 0, Slot.Section.CONTAINER));
         Method click = method(ContainerMenuPortalReservationMixin.class, "fabrolia$guardReservedClick",
                 int.class, int.class, ContainerInput.class, Player.class, Operation.class);
         Operation<Void> mergeNonClickedSlot = args -> {

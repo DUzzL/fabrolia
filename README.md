@@ -72,15 +72,17 @@ Operators:
 | `/fabrolia regions on\|off\|toggle` | 4 | Region threading on or off. |
 | `/fabrolia regions rate here <tps>` | 4 | Slow down or speed up the island you stand on (also `/tick rate island here`). |
 | `/fabrolia regions top verbose [count]` | 4 | Raw island figures for diagnosis. |
+| `/fabrolia regions debug orderids` | 4 | Item order-ID counters: records, dropped and late records, pending movement-gate skips, forced slot closes, write landings, waits and their timeouts (absent with `-Dfabrolia.orderIds=false`). |
 | `/fabrolia regions crossdim [on\|off]` | 4 | Overworld/Nether island coupling. |
 | `/fabrolia config reload` | 4 | Reloads `config/fabrolia.toml`. |
 | `/fabrolia config toggle` | 4 | Disables or enables Fabrolia. |
 | `/fabrolia config synchronizedEntities [add\|remove <entity>]` | 4 | Entity types that always tick on the main thread. |
 
 Diagnostics live under `/fabrolia regions debug`. On Fabric, a permissions mod
-such as LuckPerms can grant the nodes `fabrolia.command.regions`,
-`fabrolia.command.regions.player`, `fabrolia.command.regions.toggle`,
-`fabrolia.command.statistics` and `fabrolia.command.config` instead of the levels.
+that answers Fabric API's permission checks can grant the permissions
+`fabrolia:command.regions`, `fabrolia:command.regions.player`,
+`fabrolia:command.regions.toggle`, `fabrolia:command.statistics` and
+`fabrolia:command.config` instead of the levels. On NeoForge only the levels apply.
 With Carpet, `/log tps` shows the main thread and the island you are on.
 
 ## Configuration
@@ -104,6 +106,198 @@ With Carpet, `/log tps` shows the main thread and the island you are on.
 Internal switches are not config keys. The `/fabrolia regions debug` toggles and
 `/fabrolia config setFabroliaEntitySpawn|setFabroliaRandomTicks|setFabroliaDespawn` change the
 running server only and are never saved.
+
+Async island units assign item order IDs automatically. Only the resting-item
+movement gate reads the corrected ID. Native entity IDs, experience orbs and
+scheduled tick execution retain their usual behavior.
+
+Within a slot, ranking replaces the placement of eligible foreign allocations
+and preserves native gaps left by other allocations. Consecutive units of the
+same island in a slot share an anchor, and the island's next slot continues
+with the step one tick loop gives from the island's last item before it, when
+the two slots rank in order. An item uses its native ID while its
+rank is pending. A rank can only replace that ID if it agrees with every
+movement-gate decision the item has already made.
+
+Only allocations inside a running island unit enter the resolver. Allocations
+on Main, on detached or chunk workers, and while loading from disk keep their
+native IDs. Ticks unpacked from disk have no transient order tag and sort before
+tagged ticks of the same phase and priority. Islands on different clock phases
+can still produce a different set of allocations in a slot than a vanilla server.
+
+A producer buffers up to 2,048 entries. Main budgets 16,384 entries each for
+draining and ranking and keeps up to 32,768 staged entries between cuts.
+An open unit can delay ranking in its slot for up to six slots. Sustained Main
+rates below about 4 TPS, stalls longer than the eight-item-tick admission
+window and queue overflow can leave affected items on their native IDs. Islands
+continue to tick without waiting for the resolver.
+
+Main's writes land on a common tick boundary (write landing). Before a console,
+RCON or player command, or a scheduled function that runs on Main, takes its
+all-island fence, Main picks the next boundary on the shared grid. Island units
+below it start at once and keep their deadlines, units at or beyond it wait,
+and Main lets every island finish below the boundary. Every island then sees the
+write from the same tick on, as in vanilla's single tick loop. Every wait is
+bounded and counted. Main waits at most 150 ms for the islands, then takes the
+fence as without landing. An island waits at most 100 ms at a stretch and, over
+time, at most a tenth of its running time; then it runs, and the write reaches
+it at its own next unit. Time in which an all-island fence holds an island does
+not count. An island in which a daylight detector ticked recently also waits
+at each 20-tick detector boundary until Main published that tick's inputs.
+Islands wait only in ticks in which Main writes and at detector boundaries.
+Other work Main does is not landed and reaches each island at its own next
+unit, as before: `#tick` function roots, single-island Main claims, packets
+handled on Main, autosave, topology changes, command blocks routed to Main
+and player lifecycle fences.
+`/fabrolia regions debug orderids` reports landings, waits and timeouts.
+`-Dfabrolia.landing=false` turns write landing off.
+
+Independent of order IDs, island threads look up loaded chunks in a copy of the
+server's visible chunk map instead of taking that map's shared lock. The copy is
+published together with the map it copies, so a lookup answers from the map the
+server holds at that moment. Each publication of a new chunk map copies it once
+more.
+
+Island daylight detectors use the inputs of their shared 20-slot boundary: the
+slot of Main's frame with world time divisible by 20, with the inputs of that
+frame, as in vanilla. An island holding a detector waits for those inputs (see
+write landing). Inside the boundary slot, work of different islands does not
+run in vanilla's order. An island ahead of or behind the grid reads the
+boundary at another tick of its own clock. An input published after a boundary
+reaches the next refresh. An island that reaches a boundary before Main has
+published it (a detector island whose wait ran out) fixes that boundary's
+input for every island with the input live at its read. An island that misses a boundary refreshes on
+its next unit. Detectors outside island units, dimensions with positional sun
+angles and islands without a retained boundary sample use the wall-epoch gate.
+With `-Dfabrolia.landing=false` the boundary is the slot after Main's frame,
+one slot after the wall-epoch gate, so that a clock a function starts keeps its
+tick parity to the detectors. `-Dfabrolia.orderIdSlotDetectors=false` selects
+the wall-epoch gate for all detectors.
+
+`-Dfabrolia.orderIds=false` omits the order hooks and their debug commands.
+With order IDs enabled, `/fabrolia regions debug orderids` reports resolver
+counters. With order IDs and debug commands enabled,
+`/fabrolia regions debug slowmain <ms> <frames>` injects a delay on the server
+thread.
+
+### Order ID limits
+
+Order IDs take no new shared lock or contended atomic on a hot path. Islands
+wait only in the bounded waits of write landing; when a wait runs out, the
+affected island or write behaves as without landing. Each limit below names its
+own cause. The limits are described with wireless test circuits that compare
+two items of a receiver island; a transmitter item on another island shifts
+their ID gap from 1 to 2. Measured rates are in the release notes.
+
+1. **Native fallback.** Main ranks a slot after the islands ran it, and an item
+   reads its native ID until then. Main below about 4 TPS, a single Main stall
+   longer than the eight-item-tick admission window, an island that runs much
+   faster than the grid (island-local rate or sprint, so that eight of its item
+   ticks pass before Main ranks the slot), or queue overflow leaves the
+   affected items on native IDs, so a circuit decodes its native gap.
+   Ranking these items in time would need the island to wait for Main.
+2. **Slot membership.** Each island takes a unit's slot from its own deadline on
+   the shared wall-time grid. Each island's deadlines keep the phase within the
+   tick period that its start or its last overload left, so two islands
+   usually start their units at different moments of one slot. When a
+   transmitter's allocation lands in another slot than the receiver's two, no
+   rank puts it between them and the receiver decodes the transmitter-off gap.
+   Two triggers do that:
+   - A command or a function Main schedules (and a clock it starts) lands
+     before the same tick of every island through write landing. Main work
+     that is not landed (see write landing), a write whose landing wait ran
+     out, and every write with `-Dfabrolia.landing=false` reach each island at
+     its own next unit instead; when such work lands between the two islands'
+     unit starts, one island reacts in that slot and the other in the next,
+     and a clock started that way stays split while it runs.
+   - Islands on the same tick of their own clocks fall into adjacent slots
+     when a slot boundary lies between their phases, so a clock pair that
+     started on the same tick can run one slot apart.
+
+   Circuits triggered by island daylight detectors are not affected in the
+   punctual state: detectors refresh by slot, so both ends start in one slot
+   whatever the phases. Re-anchored deadlines (rate change, sprint, pause,
+   lost ticks) and an island that reads the grid in the instant a global sprint
+   starts can still put one tick of two islands into adjacent slots. An area's
+   unit in a slot where it already ran (an island's second unit there, or the
+   first unit after a split or merge in its predecessor's last slot) ranks
+   after the first unit of every island there. In the tests, native IDs alone
+   decoded these circuits as off in most cycles, and order IDs never decoded a
+   cycle wrong whose native IDs were right. One deadline phase on the
+   grid for every island would remove the second trigger for punctual islands,
+   but it changes the island scheduler of every server and is not built. One
+   shared slot per tick in every case needs islands that agree on their tick,
+   that is, wait for each other beyond the bounded landing waits.
+3. **Cross-island order inside a slot.** Ranks reorder allocations within a
+   slot, but each island's records there keep an anchor at their first native
+   ID; there is no single ID sequence across islands. A circuit that compares
+   IDs of items from two islands can see a gap that differs from vanilla's and
+   from the native one, because each island's IDs are corrected on their own.
+   Gaps between items of one island follow vanilla's step, within the limits
+   of 5 and one exception: when another island's unit of the previous slot
+   (a slot boundary lies between the two units' starts) is still allocating
+   while this island's unit runs, those allocations keep their native width
+   inside this island's gaps, so two items of one island in one slot can see
+   a gap wider than vanilla's by that count. In one tick loop no allocation of
+   another tick lies between them.
+   A single sequence would need every rank before any item reads its ID.
+4. **Clock phase and start ticks.** Islands follow the server's game time:
+   an island never runs a tick the server has not reached, and an island that
+   falls behind (pause, stall, a long fence) runs its late ticks back to back
+   until it is back at the server's tick. An island whose ticks take longer
+   than the server's stays behind until it is lighter again. A
+   load or clock started by commands starts at the tick each command lands
+   in. Each command waits for its landing, so a burst of separate commands
+   that vanilla runs within one tick can straddle a tick boundary here, and
+   the sites started by later commands then run one tick later than in
+   vanilla. Periodic loads on several islands whose allocations share a slot
+   with a circuit's records then put other allocation counts between the
+   receiver's records than vanilla, where vanilla's equal counts cancel, and
+   the receiver decodes a wrong bit in some cycles; with the second trigger
+   of 2 and the exception of 3 the same can happen to loads started in one
+   tick. Which cycles, and how many, changes from run to run, and the decoded
+   values can be ones vanilla never shows. Loads that one function starts so
+   that they allocate on other ticks than the circuit decoded like vanilla in
+   the tests. The same offset makes an island read the detector boundary at
+   another tick of its own clock. Equal offsets would need islands that wait
+   or skip ticks.
+5. **Rotated anchors and the step between slots.** An item that read its
+   movement gate while its rank was pending keeps that phase. When the in-slot
+   gap then needs another phase for its island's first record in the slot, the
+   whole group of that island in that slot is rotated, so the observed phase
+   and the in-slot gap both stay as in vanilla. An item whose own early read
+   does not fit the rotation keeps its read, so its gap to its neighbours can
+   differ from vanilla. The island's next slot continues with the step one tick
+   loop gives from the island's last item (or last allocation) before it, when
+   that slot ranks after the previous one. The step is the native one instead
+   when an item of the next slot already read its native phase before its rank
+   (it keeps it), after a unit of the island failed or its allocations have a
+   gap, when a later slot of the island ranks before an earlier one (an open
+   unit of another island can delay the earlier), in the first slot of an
+   island split off another one, and when the island ranked nothing for more
+   than 1200 slots. Keeping the anchor native would break the in-slot gap or
+   flip a decision the item already acted on, taking the rotation over an early
+   read would flip that read, and waiting for the earlier slot would make one
+   slot wait for another.
+6. **Detector seal.** An island that reaches a detector boundary before Main
+   published it fixes its input: an island without a detector, or a detector
+   island whose wait ran out, reads the input of the frame before the boundary.
+   A change Main publishes after that read, still before the boundary, reaches
+   detectors at the following boundary, 20 slots later, on every island alike.
+   A seal is never replaced by a reader of an earlier boundary: if Main falls
+   more than eight boundaries behind while islands are eight boundaries apart,
+   the lagging island reads that boundary's live input without a seal, so its
+   detectors of that boundary can read different inputs. These guarantees hold
+   only within the eight retained boundaries. One input per boundary without
+   an unbounded wait for Main means the first reader decides.
+7. **Wall-gate detectors.** Detectors outside island units, without a retained
+   boundary sample, in dimensions with positional sun angles or with
+   `-Dfabrolia.orderIdSlotDetectors=false` refresh when their own read of world
+   time crosses a multiple of 20, with the inputs live at that read. That need
+   not be the boundary slot of grid detectors: with write landing off, grid
+   detectors refresh one slot after Main's frame, while Main's own detectors
+   refresh inside it. The relation of world time to the slot grid also drifts
+   with missed or slow Main frames.
 
 ## Building
 

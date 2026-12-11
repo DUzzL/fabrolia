@@ -119,6 +119,12 @@ public final class TemporalControl {
                 claimRetryWaiters = new java.util.concurrent.ConcurrentHashMap<>();
         private final java.util.concurrent.ConcurrentLinkedQueue<ClaimWaiter> releasedClaims =
                 new java.util.concurrent.ConcurrentLinkedQueue<>();
+        /** FIX11 c3 (A): islands whose next unit waits for Main's tick, with their retry ticket. */
+        private final java.util.concurrent.ConcurrentHashMap<IslandRegistry.PIsland, ClaimWaiter>
+                mainClockWaiters = new java.util.concurrent.ConcurrentHashMap<>();
+        /** FIX11 c3 (C): islands whose next unit waits for observer islands, with their retry ticket. */
+        private final java.util.concurrent.ConcurrentHashMap<IslandRegistry.PIsland, ClaimWaiter>
+                playerOrderWaiters = new java.util.concurrent.ConcurrentHashMap<>();
 
         private record ClaimWaiter(RegionizedServer rs, IslandRegistry.PIsland island, long ticketId) {}
 
@@ -145,6 +151,43 @@ public final class TemporalControl {
             if (waiter == null) return;
             releasedClaims.add(waiter);
             wake();
+        }
+
+        /**
+         * FIX11 c3 (A), physical Main after it published its tick: every island that waits for
+         * Main's tick re-checks now (its retry ticket is pulled forward to its deadline). Only map
+         * removals and a wake; the daemon re-arms in its own pacer body.
+         */
+        void mainTickPublished() {
+            if (mainClockWaiters.isEmpty()) return;
+            int n = 0;
+            for (var each : mainClockWaiters.entrySet()) {
+                if (mainClockWaiters.remove(each.getKey(), each.getValue())) {
+                    releasedClaims.add(each.getValue());
+                    n++;
+                }
+            }
+            MainClock.noteWake(n);
+            if (n > 0) wake();
+        }
+
+        /**
+         * FIX11 c3 (C), region worker: an observer island published its command phases of a tick;
+         * every island the player-order gate holds and that may start now re-checks now. Only map
+         * removals and a wake; the daemon re-arms in its own pacer body.
+         */
+        void observerProgress() {
+            if (playerOrderWaiters.isEmpty()) return;
+            int n = 0;
+            for (var each : playerOrderWaiters.entrySet()) {
+                if (PlayerTickOrder.ready(each.getKey())
+                        && playerOrderWaiters.remove(each.getKey(), each.getValue())) {
+                    releasedClaims.add(each.getValue());
+                    n++;
+                }
+            }
+            PlayerTickOrder.noteWake(n);
+            if (n > 0) wake();
         }
 
         static long retryDelayNanos(IslandTickUnit.AttemptOutcome outcome) {
@@ -213,6 +256,19 @@ public final class TemporalControl {
                         ? nowNanos : Math.max(nowNanos, old.deadlineNanos);
                 if (fireAt >= old.fireAtNanos) return null;
                 return new Ticket(++nextId, pacingGen, old.deadlineNanos, fireAt);
+            }
+
+            /**
+             * Write landing (order IDs only; base never calls this): the queued ticket of a unit
+             * below {@code boundary} fires now, before its deadline. Null when no queued ticket of
+             * this generation waits for such a deadline.
+             */
+            synchronized Ticket prepareLandingPull(long pacingGen, long nowNanos, long boundary) {
+                Ticket old = current;
+                if (!queued || old == null || old.pacingGen != pacingGen) return null;
+                if (old.deadlineNanos == 0 || old.deadlineNanos >= boundary) return null;
+                if (old.fireAtNanos <= nowNanos) return null;
+                return new Ticket(++nextId, pacingGen, old.deadlineNanos, nowNanos);
             }
 
             /** Publication receipt commit; caller still holds this monitor. */
@@ -545,10 +601,14 @@ public final class TemporalControl {
             });
             queue.removeIf(entry -> entry.rs == rs);
             claimRetryWaiters.values().removeIf(waiter -> waiter.rs() == rs);
+            mainClockWaiters.values().removeIf(waiter -> waiter.rs() == rs);
+            playerOrderWaiters.values().removeIf(waiter -> waiter.rs() == rs);
         }
 
         private void cancel(IslandRegistry.PIsland island) {
             claimRetryWaiters.remove(island);
+            mainClockWaiters.remove(island);
+            playerOrderWaiters.remove(island);
             TicketState state = states.remove(island);
             if (state != null) state.cancel();
         }
@@ -558,6 +618,8 @@ public final class TemporalControl {
             states.clear();
             queue.clear();
             claimRetryWaiters.clear();
+            mainClockWaiters.clear();
+            playerOrderWaiters.clear();
             releasedClaims.clear();
         }
 
@@ -1055,6 +1117,124 @@ public final class TemporalControl {
                 cancel(e.island);
             }
         }
+
+        // ---- Write landing (order IDs only). Base never calls these; the order-ID pacer mixin
+        // does, and only while a landing gate is installed.
+
+        /** Whether a write landing gate is installed (order-ID pacer mixin). */
+        public static boolean landingActive() {
+            return LandingGate.active() != null;
+        }
+
+        /**
+         * Order-ID pacer mixin: the deadline tail of {@link #fire} with the landing gate. A unit at
+         * or beyond the ceiling waits for Main's write; a unit below a landing boundary starts now
+         * and keeps its deadline.
+         */
+        public static IslandTickUnit.AttemptReceipt landingFire(Object entry) {
+            Entry e = (Entry) entry;
+            return e.pacer.fireLanding(e);
+        }
+
+        private IslandTickUnit.AttemptReceipt fireLanding(Entry e) {
+            LandingGate gate = LandingGate.active();
+            long now = System.nanoTime();
+            // FIX11 c3 (A): no unit of a tick Main has not published (MainClock). The retry ticket
+            // is registered for Main's publish wake; the re-check after the registration closes the
+            // race with a publish in between.
+            if (MainClock.ENABLED && pacedNormally(e.rs, e.island)) {
+                long wait = MainClock.gate(e.island, now);
+                if (wait > 0) {
+                    TicketState.Ticket retry = finishAndReseed(e, wait);
+                    if (retry != null) {
+                        ClaimWaiter waiter = new ClaimWaiter(e.rs, e.island, retry.id());
+                        mainClockWaiters.put(e.island, waiter);
+                        if (MainClock.open(e.island) && mainClockWaiters.remove(e.island, waiter)) {
+                            pullForward(waiter);
+                        }
+                    }
+                    return null;
+                }
+            }
+            // FIX11 c3 (C): an island with players starts its unit after the observer islands ran
+            // their command phases of the tick (PlayerTickOrder), at most for the order's bound.
+            if (PlayerTickOrder.ENABLED && pacedNormally(e.rs, e.island)) {
+                long wait = PlayerTickOrder.gate(e.island, now);
+                if (wait > 0) {
+                    TicketState.Ticket retry = finishAndReseed(e, wait);
+                    if (retry != null) {
+                        ClaimWaiter waiter = new ClaimWaiter(e.rs, e.island, retry.id());
+                        playerOrderWaiters.put(e.island, waiter);
+                        if (PlayerTickOrder.ready(e.island) && playerOrderWaiters.remove(e.island, waiter)) {
+                            pullForward(waiter);
+                        }
+                    }
+                    return null;
+                }
+            }
+            long deadline = e.island.nextDeadlineNanos;
+            long decision = gate == null ? (deadline != 0 && deadline > now ? LandingGate.NOT_DUE : 0L)
+                    : gate.admit(OrderIds.landing(e.island), deadline, now, OrderIds.detectorTick(e.island.level));
+            if (decision > 0) {
+                finishAndReseed(e, decision);
+                return null;
+            }
+            if (decision == LandingGate.NOT_DUE) {
+                finishAndReseed(e, deadline - now);
+                return null;
+            }
+            return IslandTickUnit.submitDeadlineUnit(e.rs, e.island, now, -decision);
+        }
+
+        /**
+         * Order-ID pacer mixin, once per daemon pass: while a landing pulls, every queued ticket
+         * that waits for a deadline below the landing boundary fires now.
+         */
+        public void landingPass() throws InterruptedException {
+            LandingGate gate = LandingGate.active();
+            long boundary = gate == null ? 0L : gate.pullBoundary();
+            if (boundary == 0) return;
+            for (var each : states.entrySet()) {
+                IslandRegistry.PIsland island = each.getKey();
+                TicketState state = each.getValue();
+                RegionizedServer rs = island.level == null ? null : RegionScheduler.forLevel(island.level);
+                if (rs == null) continue;
+                RegionScheduler.runPacerBodyIfCurrent(rs, () -> pullQueued(rs, island, state, boundary));
+            }
+        }
+
+        private void pullQueued(RegionizedServer rs, IslandRegistry.PIsland island, TicketState state,
+                                long boundary) {
+            if (!eligible(rs, island) || isCoherent(rs, island)) return;
+            TicketState.Ticket superseded;
+            TicketState.Ticket ticket;
+            synchronized (state) {
+                superseded = state.current;
+                ticket = state.prepareLandingPull(island.pacingGen, System.nanoTime(), boundary);
+            }
+            if (ticket == null) return;
+            Entry entry = new Entry(this, rs, island, state, ticket);
+            PreparedArm prepared = null;
+            try {
+                queue.add(entry);
+                prepared = new PreparedArm(state, ticket, entry, null, superseded);
+                PreparedArm commit = prepared;
+                if (!RegionScheduler.commitUnitSuccessIfCurrent(rs, commit::commit)) {
+                    commit.cancel(null);
+                    cancel(island);
+                }
+            } catch (Throwable armFailure) {
+                Throwable failure = RegionScheduler.publishFatalAndSelectWinner(rs, armFailure);
+                failure = prepared != null ? prepared.cancel(failure) : failure;
+                if (prepared == null) entry.cancelPublication();
+                FailStops.<RuntimeException>rethrow(failure);
+            }
+        }
+    }
+
+    /** Write landing: an island the rate pacer drives at its own deadlines (not coherent, not sprinting). */
+    static boolean pacedNormally(RegionizedServer rs, IslandRegistry.PIsland island) {
+        return Pacer.eligible(rs, island) && !isCoherent(rs, island) && !isSprinting(rs, island);
     }
 
     /** Main drive bootstrap/watchdog; never directly submits an ordinary unit. */

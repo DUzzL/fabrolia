@@ -8,16 +8,14 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * Never-waking-hopper fix (2026-08-04) — Lithium's sleeping-hopper deadlines
- * and failed-search stamps must survive a clock-domain change.
+ * Never-waking-hopper fix (2026-08-04) — Lithium's hopper failed-search
+ * stamps must survive a clock-domain change.
  *
  * <p>Lithium's mixins do not apply on the test classpath, so its contract is
  * emulated with mirrors — the house pattern ({@code TickRemoveIfImplAgnosticTest},
- * {@code VibrationClockDomainTest}). {@link MirrorInvoker} mirrors
- * {@code SleepUntilTimeBlockEntityTickInvoker.tick()} statement for statement,
- * with {@code FabroliaLithiumSleepInvokerMixin}'s residue wrap applied exactly
- * as the production mixin installs it ({@code fixed = true}) or Lithium-raw
- * ({@code fixed = false}); {@link MirrorCollect} mirrors the
+ * {@code VibrationClockDomainTest}). The deadline-invoker mirror and its four
+ * tests were removed in the 26.4 port: Lithium 0.27 has no
+ * {@code SleepUntilTimeBlockEntityTickInvoker}. {@link MirrorCollect} mirrors the
  * {@code lithiumGetInputItemEntities} tracker shortcut with
  * {@code FabroliaLithiumHopperSleepMixin}'s pushItemsTick-head heal. The
  * clock-domain decisions under test come from {@link BlockEntitySleepDomains}
@@ -26,39 +24,6 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class HopperSleepClockDomainTest {
 
     // ---------------------------------------------------------------- mirrors
-
-    /** Mirror of {@code SleepUntilTimeBlockEntityTickInvoker.tick()}; with
-     *  {@code fixed}, the {@code FabroliaLithiumSleepInvokerMixin} wrap runs
-     *  first, exactly as merged. */
-    private static final class MirrorInvoker {
-        final long sleepUntilTickExclusive;
-        final boolean fixed;
-        boolean awake;
-        int delegateTicks;
-
-        MirrorInvoker(long deadlineExclusive, boolean fixed) {
-            this.sleepUntilTickExclusive = deadlineExclusive;
-            this.fixed = fixed;
-        }
-
-        /** One BE-phase evaluation under the evaluating venue's clock. */
-        void tick(long evaluatorNow) {
-            if (awake) { // post-wake the wrapper holds the delegate again
-                delegateTicks++;
-                return;
-            }
-            if (fixed && BlockEntitySleepDomains.deadlineUnreachable(evaluatorNow, sleepUntilTickExclusive)) {
-                awake = true;
-                delegateTicks++;
-                return;
-            }
-            // lithium verbatim
-            if (evaluatorNow >= sleepUntilTickExclusive) {
-                awake = true;
-                delegateTicks++;
-            }
-        }
-    }
 
     /** Max-merge movement tracker: lithium's post-Fabrolia
      *  {@code isUnchangedSince} semantics ({@code lastChecked <= max} = changed). */
@@ -103,87 +68,6 @@ class HopperSleepClockDomainTest {
             wasEmpty = !itemsPresent;
             return itemsPresent;
         }
-    }
-
-    // ------------------------------------------------- invoker: same timeline
-
-    /** One clock (vanilla / same island throughout): the fix must be
-     *  BIT-IDENTICAL to Lithium — still asleep at stamp tick, awake exactly
-     *  one tick later. Pins that the residue rule never over-wakes a legal
-     *  mid-sleep state. */
-    @Test
-    void sameTimelineIsBitIdenticalToLithium() {
-        long l = 2000;
-        for (boolean fixed : new boolean[]{false, true}) {
-            MirrorInvoker inv = new MirrorInvoker(l + 1, fixed);
-            inv.tick(l); // BE phase of the stamping tick
-            assertFalse(inv.awake, "must sleep through the stamping tick (fixed=" + fixed + ")");
-            assertEquals(0, inv.delegateTicks);
-            inv.tick(l + 1);
-            assertTrue(inv.awake, "must wake exactly next tick (fixed=" + fixed + ")");
-            assertEquals(1, inv.delegateTicks);
-        }
-    }
-
-    // --------------------------------------- invoker: cross-clock wedge/heal
-
-    /** The production wedge: deadline stamped on a fresh-born island clock
-     *  (born at raw game time, L ≈ W) whose cell then merges into a
-     *  long-lived machine island trailing wall by thousands of ticks
-     *  (survivor keeps its clock; the Lithium record is invisible to the
-     *  rebase). Raw Lithium sleeps for the full clock gap — forever, for any
-     *  practical session; the fixed shape wakes on the first evaluation. */
-    @Test
-    void mergeOntoOlderClockWakesInsteadOfSleepingForever() {
-        long freshIslandStamp = 100_000;             // W-born clock at stamp time
-        long survivorClock = 2_000;                  // machine island's L
-
-        MirrorInvoker raw = new MirrorInvoker(freshIslandStamp + 1, false);
-        for (long now = survivorClock; now < survivorClock + 10_000; now++) {
-            raw.tick(now);
-        }
-        assertFalse(raw.awake, "pre-fix shape: 10k island ticks and the delegate never ran");
-        assertEquals(0, raw.delegateTicks);
-
-        MirrorInvoker fixed = new MirrorInvoker(freshIslandStamp + 1, true);
-        fixed.tick(survivorClock);
-        assertTrue(fixed.awake, "fixed shape: cross-clock residue wakes on first evaluation");
-        assertEquals(1, fixed.delegateTicks);
-    }
-
-    /** Foreign-venue stamp: main (wall W) sets the cooldown of a sleeping
-     *  hopper on an island trailing at L ≪ W. Raw Lithium's deadline W+1 is
-     *  unreachable until the island somehow catches up W−L ticks; fixed wakes
-     *  immediately (degrades to a vanilla tick — the safe direction). */
-    @Test
-    void mainThreadStampOnLaggingIslandWakes() {
-        long wall = 50_000;
-        long islandL = 1_000;
-
-        MirrorInvoker raw = new MirrorInvoker(wall + 1, false);
-        for (long now = islandL; now < islandL + 5_000; now++) {
-            raw.tick(now);
-        }
-        assertFalse(raw.awake, "pre-fix shape: W+1 deadline unreachable under island L");
-
-        MirrorInvoker fixed = new MirrorInvoker(wall + 1, true);
-        fixed.tick(islandL);
-        assertTrue(fixed.awake);
-    }
-
-    /** Boundary pin for the residue rule itself: now+1 is the legal mid-sleep
-     *  maximum (sleep); now+2 is beyond any legal stamp (residue → wake);
-     *  clock jumped PAST the deadline (merge onto a newer clock) wakes via
-     *  Lithium's own branch. */
-    @Test
-    void residueBoundaryIsExactlyMaxRelativeSleep() {
-        assertFalse(BlockEntitySleepDomains.deadlineUnreachable(2000, 2001),
-                "now+1 is the legal sleepOnlyCurrentTick stamp");
-        assertTrue(BlockEntitySleepDomains.deadlineUnreachable(2000, 2002),
-                "beyond now+MAX_RELATIVE_SLEEP only cross-domain residue exists");
-        MirrorInvoker jumpedPast = new MirrorInvoker(2001, true);
-        jumpedPast.tick(90_000);
-        assertTrue(jumpedPast.awake, "clock ahead of deadline wakes via lithium's own compare");
     }
 
     // ------------------------------------------- collect path: residue stamp

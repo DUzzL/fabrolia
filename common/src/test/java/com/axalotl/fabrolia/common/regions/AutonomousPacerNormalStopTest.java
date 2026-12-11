@@ -275,7 +275,7 @@ class AutonomousPacerNormalStopTest {
         volatile Thread lookupThread;
         int lookups;
 
-        private TestLevel() { super(null, null, null, null, null, null, false, 0, null, false); }
+        private TestLevel() { super(null, null, null, null, null, null, null, false); }
         @Override public ResourceKey<Level> dimension() { return Level.OVERWORLD; }
         @Override public long getGameTime() { return 100L; }
 

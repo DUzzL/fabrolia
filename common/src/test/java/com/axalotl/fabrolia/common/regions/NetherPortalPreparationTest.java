@@ -186,7 +186,7 @@ class NetherPortalPreparationTest {
 
     private static final class TestLevel extends ServerLevel implements NetherPortalPreparation.PoiAccess {
         private PoiPublicationFence publications;
-        private TestLevel() { super(null, null, null, null, null, null, false, 0L, null, false); }
+        private TestLevel() { super(null, null, null, null, null, null, null, false); }
         @Override public PoiPublicationFence fabrolia$portalPublications() { return publications; }
     }
 

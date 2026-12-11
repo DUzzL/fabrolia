@@ -516,8 +516,7 @@ class RegionPreparationRoutedCommandTest {
             for (String command : List.of(
                     "scoreboard objectives add tmp0 minecraft.custom:minecraft.play_time",
                     "scoreboard objectives remove tmp0",
-                    "/scoreboard players reset * pt_7",
-                    "scoreboard players add #arn t 1")) {
+                    "/scoreboard players reset * pt_7")) {
                 AtomicBoolean entered = new AtomicBoolean();
                 boolean result = routeFromIslandUnit(f, command, () -> {
                     assertSame(f.main, Thread.currentThread(),
@@ -532,6 +531,259 @@ class RegionPreparationRoutedCommandTest {
                 assertTrue(result);
                 assertTrue(entered.get(), () -> "routed '" + command + "' never executed");
             }
+        }
+    }
+
+    /**
+     * Design 12: a command block whose command touches only command state (here a fake-player
+     * score) runs inline on its island worker under the command-state write lock: no routing, no
+     * all-island fence. Its island clock is the worker's unit time.
+     */
+    @Test
+    void commandStateCommandBlocksRunInlineUnderTheWriteLock() throws Exception {
+        org.junit.jupiter.api.Assumptions.assumeTrue(CommandState.ENABLED);
+        try (Fixture f = new Fixture()) {
+            f.pool.start();
+            AtomicBoolean entered = new AtomicBoolean();
+            boolean result = routeFromIslandUnit(f, "scoreboard players add #arn t 1", 7_000L, () -> {
+                assertTrue(Thread.currentThread() instanceof RegionWorkerThread w && w.commandStateInline,
+                        "a command-state command block runs on its island worker");
+                assertTrue(CommandState.writeHeldByCurrentThread(), "under the command-state write lock");
+                assertFalse(IslandCommands.fenceWindowHeld(), "without the all-island fence");
+                assertEquals(7_000L, IslandClock.contextTime(), "on the island's unit time");
+                entered.set(true);
+                return true;
+            });
+            assertTrue(result);
+            assertTrue(entered.get());
+            assertFalse(CommandState.writeHeldByCurrentThread());
+        }
+    }
+
+    /**
+     * FIX11 c2 (review B1): a command-block run (head plus chain, one {@code CommandBlock.tick})
+     * reads a fake score twice while the command-state writer of another island writes it. Vanilla
+     * runs the chain whole, so both reads see one value. Per command (c1, {@code runHold} off) the
+     * other island takes the write side between the two reads; with the run hold it waits for its
+     * bound, takes its fallback (routed, fenced Main) and lands after the run.
+     */
+    @Test
+    void aCommandBlockRunIsAtomicAgainstAnotherIslandsCommandStateWriter() throws Exception {
+        org.junit.jupiter.api.Assumptions.assumeTrue(CommandState.ENABLED);
+        boolean previous = CommandState.RUN_HOLD;
+        try {
+            CommandState.RUN_HOLD = false;
+            int[] perCommand = twoReadsAgainstAWriter();
+            CommandState.RUN_HOLD = true;
+            int[] run = twoReadsAgainstAWriter();
+            assertEquals(0, perCommand[0], "per command: the first read sees the old value");
+            assertEquals(5, perCommand[1], "per command: the other island's write falls between the reads (B1)");
+            assertEquals(1, perCommand[2], "per command: the writer ran inline");
+            assertEquals(run[0], run[1], "a run sees one value");
+            assertEquals(0, run[0]);
+            assertEquals(0, run[2], "the writer did not run inline during the run");
+            assertEquals(5, run[3], "the writer's fallback ran after the run");
+        } finally {
+            CommandState.RUN_HOLD = previous;
+        }
+    }
+
+    /**
+     * FIX11 c2 (B1): a run that reaches a routed chain block gives up its write hold before the
+     * island parks; Main's fenced body reads command state (here the read side, as every
+     * scoreboard access does) and must not wait for the parked island. The run takes the write
+     * side again at its next inline command.
+     */
+    @Test
+    void aRunReleasesItsWriteHoldBeforeARoutedChainBlockParks() throws Exception {
+        org.junit.jupiter.api.Assumptions.assumeTrue(CommandState.ENABLED && CommandState.RUN_HOLD);
+        try (Fixture f = new Fixture()) {
+            f.pool.start();
+            long splits0 = CommandState.RUN_SPLITS.sum();
+            AtomicReference<Throwable> failure = new AtomicReference<>();
+            CountDownLatch done = new CountDownLatch(1);
+            boolean[] seen = new boolean[4];
+            assertTrue(f.pool.enqueueUnit(() -> islandUnit(f, f.island, 9_100L, failure, done, () ->
+                    CommandState.islandRun(() -> {
+                        routeCommandBlock(f, "scoreboard players add #b1s t 1", () -> {
+                            seen[0] = CommandState.writeHeldByCurrentThread();
+                            return true;
+                        });
+                        seen[1] = CommandState.writeHeldByCurrentThread();
+                        routeCommandBlock(f, "say routed between two inline blocks", () -> {
+                            assertSame(f.main, Thread.currentThread());
+                            CommandState.read(() -> seen[2] = true);
+                            return true;
+                        });
+                        routeCommandBlock(f, "scoreboard players add #b1s t 1", () -> {
+                            seen[3] = CommandState.writeHeldByCurrentThread();
+                            return true;
+                        });
+                    }))));
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            while (!done.await(1, TimeUnit.MILLISECONDS)) {
+                for (TickTask task; (task = f.tasks.poll()) != null;) task.run();
+                assertTrue(System.nanoTime() < deadline, "the run did not complete (deadlock)");
+            }
+            if (failure.get() != null) throw new AssertionError("island unit failed", failure.get());
+            assertArrayEquals(new boolean[]{true, true, true, true}, seen,
+                    "held by the run, released for the routed block (Main read), taken again");
+            assertEquals(splits0 + 1, CommandState.RUN_SPLITS.sum(), "one split, counted");
+            assertFalse(CommandState.writeHeldByCurrentThread());
+        }
+    }
+
+    /**
+     * FIX11 c2 (B1): a run longer than the optional yield bound, while a reader of another island
+     * waits for the lock. The chain sets a score to 1 and then to 2; vanilla runs it whole, so the
+     * reader sees 0 or 2. By default the run does not yield and the reader sees 2. With the
+     * yield set ({@code fabrolia.d12.runYieldMicros}, the c2 work-in-progress default of 2000 µs)
+     * or per command ({@code runHold} off, c1) the reader gets in between the two blocks and sees 1.
+     */
+    @Test
+    void aReaderOfAnotherIslandSeesARunWhole() throws Exception {
+        org.junit.jupiter.api.Assumptions.assumeTrue(CommandState.ENABLED && CommandState.RUN_HOLD);
+        long previous = CommandState.RUN_YIELD_NANOS;
+        try {
+            assertEquals(0L, previous, "no yield by default");
+            long yields0 = CommandState.RUN_YIELDS.sum();
+            assertEquals(2, readerAgainstALongRun(), "the reader sees the run whole");
+            assertEquals(yields0, CommandState.RUN_YIELDS.sum());
+            CommandState.RUN_YIELD_NANOS = 2_000_000L;
+            assertEquals(1, readerAgainstALongRun(), "the yield shows the reader a half-done chain");
+            assertEquals(yields0 + 1, CommandState.RUN_YIELDS.sum());
+            CommandState.RUN_YIELD_NANOS = previous;
+            CommandState.RUN_HOLD = false;
+            assertEquals(1, readerAgainstALongRun(), "per command, the reader sees a half-done chain (B1)");
+        } finally {
+            CommandState.RUN_YIELD_NANOS = previous;
+            CommandState.RUN_HOLD = true;
+        }
+    }
+
+    /** The value a reader of another island sees while a run of two writes holds the lock. */
+    private static int readerAgainstALongRun() throws Exception {
+        try (Fixture f = new Fixture(ServerLevel.class, 2, new long[]{1L << 20})) {
+            IslandRegistry.PIsland other = f.extra.get(0);
+            f.pool.start();
+            java.util.concurrent.atomic.AtomicInteger score = new java.util.concurrent.atomic.AtomicInteger();
+            java.util.concurrent.atomic.AtomicInteger seen = new java.util.concurrent.atomic.AtomicInteger(-1);
+            CountDownLatch go = new CountDownLatch(1);
+            CountDownLatch done = new CountDownLatch(2);
+            AtomicReference<Throwable> failure = new AtomicReference<>();
+            assertTrue(f.pool.enqueueUnit(() -> islandUnit(f, f.island, 9_200L, failure, done, () ->
+                    CommandState.islandRun(() -> {
+                        long start = System.nanoTime();
+                        routeCommandBlock(f, "scoreboard players set #b1r t 1", () -> {
+                            score.set(1);
+                            return true;
+                        });
+                        go.countDown();
+                        // Between two chain blocks: the reader queued (or, per command, already
+                        // read), and the run passes 3 ms.
+                        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+                        while ((!(CommandState.lockQueued() || seen.get() >= 0)
+                                || System.nanoTime() - start < 3_000_000L)
+                                && System.nanoTime() < deadline) {
+                            java.util.concurrent.locks.LockSupport.parkNanos(100_000L);
+                        }
+                        assertTrue(CommandState.lockQueued() || seen.get() >= 0, "the reader ran or waits");
+                        routeCommandBlock(f, "scoreboard players set #b1r t 2", () -> {
+                            score.set(2);
+                            return true;
+                        });
+                    }))));
+            assertTrue(f.pool.enqueueUnit(() -> islandUnit(f, other, 9_200L, failure, done, () -> {
+                await(go, "the chain's first block ran");
+                seen.set(CommandState.readValue(score::get));
+            })));
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            while (!done.await(1, TimeUnit.MILLISECONDS)) {
+                for (TickTask task; (task = f.tasks.poll()) != null;) task.run();
+                assertTrue(System.nanoTime() < deadline, "the two units did not complete");
+            }
+            if (failure.get() != null) throw new AssertionError("island unit failed", failure.get());
+            assertFalse(CommandState.writeHeldByCurrentThread());
+            return seen.get();
+        }
+    }
+
+    /** {first read, second read, writer inline (1/0), value after both units}. */
+    private static int[] twoReadsAgainstAWriter() throws Exception {
+        try (Fixture f = new Fixture(ServerLevel.class, 2, new long[]{1L << 20})) {
+            IslandRegistry.PIsland other = f.extra.get(0);
+            f.pool.start();
+            java.util.concurrent.atomic.AtomicInteger score = new java.util.concurrent.atomic.AtomicInteger();
+            int[] reads = new int[2];
+            AtomicBoolean writerInline = new AtomicBoolean();
+            CountDownLatch go = new CountDownLatch(1);
+            CountDownLatch done = new CountDownLatch(2);
+            AtomicReference<Throwable> failure = new AtomicReference<>();
+            long timeouts0 = CommandState.WRITE_TIMEOUTS.sum();
+            assertTrue(f.pool.enqueueUnit(() -> islandUnit(f, f.island, 9_000L, failure, done, () ->
+                    CommandState.islandRun(() -> {
+                        routeCommandBlock(f, "scoreboard players get #b1 t", () -> {
+                            reads[0] = score.get();
+                            return true;
+                        });
+                        go.countDown();
+                        // Between two chain blocks: wait until the other island's write either ran
+                        // or gave up on the write side (bounded).
+                        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+                        while (score.get() == 0 && CommandState.WRITE_TIMEOUTS.sum() == timeouts0
+                                && System.nanoTime() < deadline) {
+                            java.util.concurrent.locks.LockSupport.parkNanos(100_000L);
+                        }
+                        routeCommandBlock(f, "scoreboard players get #b1 t", () -> {
+                            reads[1] = score.get();
+                            return true;
+                        });
+                    }))));
+            assertTrue(f.pool.enqueueUnit(() -> islandUnit(f, other, 9_000L, failure, done, () -> {
+                await(go, "the chain's first read ran");
+                routeCommandBlock(f, "scoreboard players set #b1 t 5", () -> {
+                    writerInline.set(Thread.currentThread() instanceof RegionWorkerThread);
+                    score.set(5);
+                    return true;
+                });
+            })));
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            while (!done.await(1, TimeUnit.MILLISECONDS)) {
+                for (TickTask task; (task = f.tasks.poll()) != null;) task.run();
+                assertTrue(System.nanoTime() < deadline, "the two units did not complete");
+            }
+            if (failure.get() != null) throw new AssertionError("island unit failed", failure.get());
+            assertFalse(CommandState.writeHeldByCurrentThread());
+            return new int[]{reads[0], reads[1], writerInline.get() ? 1 : 0, score.get()};
+        }
+    }
+
+    private static void routeCommandBlock(Fixture f, String command, java.util.function.BooleanSupplier body) {
+        assertTrue(IslandCommands.routeCommandBlock(command, f.level, BlockPos.ZERO, null, body));
+    }
+
+    /** One unit of {@code island} on the current worker (claim, unit time, domain), then {@code body}. */
+    private static void islandUnit(Fixture f, IslandRegistry.PIsland island, long unitGameTime,
+                                   AtomicReference<Throwable> failure, CountDownLatch done, Runnable body) {
+        RegionWorkerThread worker = (RegionWorkerThread) Thread.currentThread();
+        boolean claimed = false;
+        try {
+            assertTrue(island.tryClaimAutonomousWork());
+            claimed = true;
+            island.noteClaim("b1-run-regression");
+            island.domain.unitGameTime = unitGameTime;
+            worker.currentDomain = island.domain;
+            body.run();
+        } catch (Throwable problem) {
+            failure.compareAndSet(null, problem);
+        } finally {
+            island.domain.unitGameTime = 0L;
+            worker.currentDomain = null;
+            if (claimed) {
+                island.clearClaim();
+                island.unitClaim.set(false);
+            }
+            done.countDown();
         }
     }
 
@@ -552,7 +804,7 @@ class RegionPreparationRoutedCommandTest {
             for (int i = 0; i < 2; i++) {
                 long islandTick = 5_000L + i;
                 int index = i;
-                assertTrue(routeFromIslandUnit(f, "scoreboard players add #runs t 1", islandTick, () -> {
+                assertTrue(routeFromIslandUnit(f, "say routed", islandTick, () -> {
                     assertSame(f.main, Thread.currentThread());
                     assertEquals(-1L, IslandClock.contextTime(),
                             "Main keeps W for the body's world effects");
@@ -633,11 +885,9 @@ class RegionPreparationRoutedCommandTest {
             set(Entity.class, target, "tags", new HashSet<String>());
             set(Entity.class, target, "level", level);
             set(Entity.class, target, "position", Vec3.ZERO);
-            Commands commands = (Commands) unsafe.allocateInstance(Commands.class);
-            CommandDispatcher<CommandSourceStack> dispatcher = new CommandDispatcher<>();
-            TagCommand.register(dispatcher);
-            dispatcher.setConsumer(ExecutionCommandSource.resultConsumer());
-            set(Commands.class, commands, "dispatcher", dispatcher);
+            // 26.4: Commands builds its ParseBox from a registration callback (and sets
+            // vanilla's result consumer itself); 26.3 took a reflected dispatcher.
+            Commands commands = new Commands(TagCommand::register);
             installCommands(f.server, commands);
 
             CountDownLatch done = new CountDownLatch(1);
@@ -706,6 +956,11 @@ class RegionPreparationRoutedCommandTest {
         sun.misc.Unsafe unsafe = (sun.misc.Unsafe) get(sun.misc.Unsafe.class, null, "theUnsafe");
         var managers = (ReloadableServerResources) unsafe.allocateInstance(ReloadableServerResources.class);
         set(ReloadableServerResources.class, managers, "commands", commands);
+        // 26.4: a command parses in ParseContext.of(source), which reads the server's
+        // reloaded registries (filtered by the level's enabled features).
+        set(ReloadableServerResources.class, managers, "fullRegistryHolder",
+                new net.minecraft.server.ReloadableServerRegistries.Holder(
+                        net.minecraft.data.registries.VanillaRegistries.createWorldLookup()));
         Field resources = MinecraftServer.class.getDeclaredField("resources");
         resources.setAccessible(true);
         var constructor = resources.getType().getDeclaredConstructors()[0];
@@ -751,7 +1006,7 @@ class RegionPreparationRoutedCommandTest {
         boolean commandBlocksEnabled;
 
         private CommandLevel() {
-            super(null, null, null, null, null, null, false, 0L, List.of(), false);
+            super(null, null, null, null, null, null, List.of(), false);
             throw new AssertionError("allocated without starting a world");
         }
 
@@ -760,6 +1015,12 @@ class RegionPreparationRoutedCommandTest {
 
         @Override
         public boolean isCommandBlockEnabled() { return commandBlocksEnabled; }
+
+        // 26.4: ParseContext.of(source) reads the level's enabled features.
+        @Override
+        public net.minecraft.world.flag.FeatureFlagSet enabledFeatures() {
+            return net.minecraft.world.flag.FeatureFlags.VANILLA_SET;
+        }
 
         @Override
         public GameRules getGameRules() { return rules; }
@@ -925,6 +1186,7 @@ class RegionPreparationRoutedCommandTest {
         final ServerLevel level;
         final RegionizedServer runtime;
         final IslandRegistry.PIsland island;
+        final List<IslandRegistry.PIsland> extra;
         final Map<ServerLevel, RegionizedServer> levels;
         final Object previousPool = get(RegionScheduler.class, null, "pool");
         final Object previousActive = get(RegionScheduler.class, null, "active");
@@ -942,8 +1204,13 @@ class RegionPreparationRoutedCommandTest {
             this(levelClass, 1);
         }
 
-        @SuppressWarnings("unchecked")
         Fixture(Class<? extends ServerLevel> levelClass, int workers) throws Exception {
+            this(levelClass, workers, new long[0]);
+        }
+
+        /** {@code extraCells}: one more single-cell island per key ({@link #extra}). */
+        @SuppressWarnings("unchecked")
+        Fixture(Class<? extends ServerLevel> levelClass, int workers, long[] extraCells) throws Exception {
             sun.misc.Unsafe unsafe = (sun.misc.Unsafe) get(sun.misc.Unsafe.class, null, "theUnsafe");
             server = (MinecraftServer) unsafe.allocateInstance(com.axalotl.fabrolia.common.regions.TestDedicatedServer.class);
             pool = new RegionWorkerPool(workers);
@@ -960,9 +1227,19 @@ class RegionPreparationRoutedCommandTest {
             set(RegionizedServer.class, runtime, "regionizer",
                     new ThreadedRegionizer(level, new RegionGrid(RegionGrid.DEFAULT_SHIFT)));
             IslandRegistry registry = new IslandRegistry();
-            registry.applyRebuildCells(List.of(new LongArrayList(new long[]{0L})), 0L);
+            java.util.ArrayList<LongArrayList> cells = new java.util.ArrayList<>();
+            cells.add(new LongArrayList(new long[]{0L}));
+            for (long cell : extraCells) cells.add(new LongArrayList(new long[]{cell}));
+            registry.applyRebuildCells(cells, 0L);
             island = registry.byCell(0L);
             island.level = level;
+            java.util.ArrayList<IslandRegistry.PIsland> more = new java.util.ArrayList<>();
+            for (long cell : extraCells) {
+                IslandRegistry.PIsland other = registry.byCell(cell);
+                other.level = level;
+                more.add(other);
+            }
+            extra = List.copyOf(more);
             set(RegionizedServer.class, runtime, "islandRegistry", registry);
             runtime.asyncActive = true;
             levels = (Map<ServerLevel, RegionizedServer>) get(RegionScheduler.class, null, "PER_LEVEL");

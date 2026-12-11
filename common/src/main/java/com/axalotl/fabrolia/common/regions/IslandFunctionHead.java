@@ -272,11 +272,45 @@ public final class IslandFunctionHead {
         if (pass.isEmpty()) return;
         RegionScheduler.commitSuccessIfHealthy(FunctionFenceDiag.ISLAND_ROOT_PASSES::increment);
         CommandSourceStack source = server.getFunctions().getGameLoopSender();
+        // FIX11 c2 (review B1): one read-side hold for the whole pass. A command-state writer (an
+        // inline command block, the Main window) lands before or after the pass, never between two
+        // of its lines; vanilla runs each function whole. Each line's own read re-enters it. The
+        // hold ends before the escalation parks for Main.
+        long held0 = System.nanoTime();
+        Escalation esc = CommandState.readValue(() -> runPassLines(armed, steps, source, pass, server));
+        if (CommandState.ENABLED) CommandState.notePassHold(System.nanoTime() - held0);
+        if (esc == null || esc == Escalation.STALE) {
+            if (esc == null) RegionScheduler.throwWorkerFailureIfAny();
+            return;
+        }
+        RegionScheduler.commitSuccessIfHealthy(() -> {
+            FunctionFenceDiag.ISLAND_ESCALATIONS.increment();
+            FunctionFenceDiag.escalated(esc.label());
+        });
+        // FIX11 c3 (C): the escalated lines run on Main and can observe players (PlayerTickOrder).
+        PlayerTickOrder.noteObserver(island);
+        IslandCommands.routeFencedIslandBody(rs, island, "function head from " + esc.label(), () -> {
+            IslandFunctionScope.runUnscoped(() -> runRemainderFenced(
+                    armed.plan(), steps, esc.from(), esc.matches(), esc.aborted(), pass, server));
+            return true;
+        });
+        RegionScheduler.throwWorkerFailureIfAny();
+    }
+
+    /** The first line of a pass that must run fenced on Main, with the state the remainder needs. */
+    private record Escalation(int from, List<List<Entity>> matches, FunctionPlan.RootPlan aborted, String label) {
+        /** The library was swapped during the pass: nothing more runs. */
+        static final Escalation STALE = new Escalation(-1, null, null, null);
+    }
+
+    /** The lines of one island pass up to the first escalation (null: the pass ran whole). */
+    private static Escalation runPassLines(Armed armed, List<Step> steps, CommandSourceStack source,
+                                           FunctionPartition.Pass pass, MinecraftServer server) {
         FunctionPlan.RootPlan aborted = null;
         for (int i = 0; i < steps.size(); i++) {
             // The library swap holds the global fence while islands are live:
             // a head never straddles it, but a parked one may observe it.
-            if (FunctionAnalyzer.plan() != armed.plan()) return;
+            if (FunctionAnalyzer.plan() != armed.plan()) return Escalation.STALE;
             Step step = steps.get(i);
             if (step.root() == aborted) continue;
             List<List<Entity>> matches;
@@ -288,22 +322,9 @@ public final class IslandFunctionHead {
                 continue;
             }
             if (matches == null) continue;
-            int from = i;
-            FunctionPlan.RootPlan abortedNow = aborted;
-            String label = step.root().id() + ":" + step.line().sourceLine();
-            RegionScheduler.commitSuccessIfHealthy(() -> {
-                FunctionFenceDiag.ISLAND_ESCALATIONS.increment();
-                FunctionFenceDiag.escalated(label);
-            });
-            IslandCommands.routeFencedIslandBody(rs, island, "function head from " + label, () -> {
-                IslandFunctionScope.runUnscoped(() -> runRemainderFenced(
-                        armed.plan(), steps, from, matches, abortedNow, pass, server));
-                return true;
-            });
-            RegionScheduler.throwWorkerFailureIfAny();
-            return;
+            return new Escalation(i, matches, aborted, step.root().id() + ":" + step.line().sourceLine());
         }
-        RegionScheduler.throwWorkerFailureIfAny();
+        return null;
     }
 
     /**
@@ -314,6 +335,13 @@ public final class IslandFunctionHead {
      */
     private static List<List<Entity>> partitionStep(FunctionPlan.LinePlan line, CommandSourceStack source,
                                                     FunctionPartition.Pass pass, MinecraftServer server) {
+        // Design 12: the fake-score pre-check and the line it admits read command state as one
+        // step against inline command-state writers (CommandState).
+        return CommandState.readValue(() -> partitionStepRead(line, source, pass, server));
+    }
+
+    private static List<List<Entity>> partitionStepRead(FunctionPlan.LinePlan line, CommandSourceStack source,
+                                                        FunctionPartition.Pass pass, MinecraftServer server) {
         if (line.kind() == FunctionPlan.LineKind.PARTITION
                 && fakeScoresPresent(line, server.getScoreboard())) {
             IslandFunctionScope.run(pass.partition, () -> runLine(line, source, fanOutOf(pass)));

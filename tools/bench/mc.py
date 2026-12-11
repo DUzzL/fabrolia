@@ -409,7 +409,9 @@ class Server:
     def command_line(self):
         jvm = [JAVA, '-Xms' + self.xms, '-Xmx' + self.xmx] + self.jvm_extra
         if self.loader == 'neoforge':
-            args = next((self.dir / 'libraries/net/neoforged/neoforge').glob('*/win_args.txt'))
+            # The installer writes both files; they differ in the class path separator.
+            name = 'win_args.txt' if os.name == 'nt' else 'unix_args.txt'
+            args = next((self.dir / 'libraries/net/neoforged/neoforge').glob('*/' + name))
             return jvm + ['@' + str(args.relative_to(self.dir)).replace('\\', '/'), 'nogui']
         if self.loader == 'fabric':
             return jvm + ['-jar', 'fabric-server-launch.jar', 'nogui']

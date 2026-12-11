@@ -6,10 +6,10 @@ import com.axalotl.fabrolia.common.regions.FailStops;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
-import com.mojang.brigadier.CommandDispatcher;
 import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.commands.ExecutionCommandSource;
 import net.minecraft.commands.functions.CommandFunction;
+import net.minecraft.commands.functions.CommandParser;
 import net.minecraft.resources.Identifier;
 import net.minecraft.server.ServerFunctionLibrary;
 import net.minecraft.server.packs.resources.PreparableReloadListener;
@@ -76,29 +76,28 @@ public abstract class ServerFunctionLibraryMixin
     /**
      * The caller seam sees the final object returned by every mixin/compiler
      * inside CommandFunction.fromLines. Vanilla parse failures bypass this
-     * success tail. Analyzer failures are recorded and rethrown exactly here;
+     * success tail. 26.4 compiles through the library's CommandParser.Provider
+     * instead of a dispatcher plus a compilation source. Analyzer failures are recorded and rethrown exactly here;
      * seal() promotes the same failure above vanilla's per-function omission
      * handler and fails the candidate reload.
      */
     @WrapOperation(
             method = "lambda$reload$3(Ljava/util/Map$Entry;"
-                    + "Lnet/minecraft/resources/Identifier;"
-                    + "Lnet/minecraft/commands/CommandSourceStack;)"
+                    + "Lnet/minecraft/resources/Identifier;)"
                     + "Lnet/minecraft/commands/functions/CommandFunction;",
             at = @At(value = "INVOKE",
                     target = "Lnet/minecraft/commands/functions/CommandFunction;fromLines("
                             + "Lnet/minecraft/resources/Identifier;"
-                            + "Lcom/mojang/brigadier/CommandDispatcher;"
-                            + "Lnet/minecraft/commands/ExecutionCommandSource;"
+                            + "Lnet/minecraft/commands/functions/CommandParser$Provider;"
                             + "Ljava/util/List;)"
                             + "Lnet/minecraft/commands/functions/CommandFunction;"),
             require = 1,
             allow = 1)
     private <T extends ExecutionCommandSource<T>> CommandFunction<T> fabrolia$analyzeExactFunction(
-            Identifier id, CommandDispatcher<T> dispatcher, T source,
+            Identifier id, CommandParser.Provider<T> parsers,
             List<String> lines, Operation<CommandFunction<T>> original) {
         FunctionAnalyzer.ReloadStage stage = FunctionAnalyzer.currentReloadStage();
-        CommandFunction<T> function = original.call(id, dispatcher, source, lines);
+        CommandFunction<T> function = original.call(id, parsers, lines);
         try {
             FunctionAnalyzer.analyzeInto(stage, id, function, lines);
         } catch (Throwable failure) {

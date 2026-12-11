@@ -207,6 +207,11 @@ public final class RegionalPlayerEntityTicksV2 {
             throw new IllegalStateException(
                     "regional player connection barrier ran off main");
         }
+        if (ClockTrace.ENABLED) ClockTrace.mainEdge("conn");
+        // FIX11 c4: the observers' commands of this tick first (they can move or kill a player),
+        // then the bodies Main owes its players, then their listener ticks.
+        PlayerTickOrder.beforeConnections(server);
+        AsyncIslandPlayerTicks.landBeforeConnections(server);
         GlobalPhase phase = CURRENT.get();
         if (phase == null) return;
         if (!CURRENT.compareAndSet(phase, null)) {

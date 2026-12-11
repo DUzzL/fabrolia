@@ -42,7 +42,7 @@ class RoutedCommandBlockWiringTest {
         String park = section(commands, "private static boolean routeAndPark",
                 "private static boolean parkCommandWaiterForGlobalFence");
         assertTrue(park.contains("sv.schedule(new net.minecraft.server.TickTask(sv.getTickCount(), () -> {")
-                        && park.contains("if (!fut.isDone()) drainRoutedBatch();"),
+                        && park.contains("if (!fut.isDone()) drainRoutedBatch(true);"),
                 "the routed drain nudge is a tick task skipped once its receipt is done");
         assertFalse(park.contains("sv.execute("), "never execute the routed drain inline");
     }
@@ -53,7 +53,7 @@ class RoutedCommandBlockWiringTest {
         String park = section(commands, "private static boolean routeAndPark",
                 "private static boolean parkCommandWaiterForGlobalFence");
         int capture = park.indexOf("long ownerTime = IslandClock.contextTime();");
-        int publish = park.indexOf("ROUTED.add(new RoutedCmd(inv, body, fut, null, ownerTime))");
+        int publish = park.indexOf("ROUTED.add(new RoutedCmd(inv, body, fut, null, ownerTime,");
         assertTrue(capture >= 0 && publish > capture,
                 "the coordinator captures the clock its inline bodies read before publishing");
         String execute = section(commands, "private static void execute(RoutedCmd rc)",

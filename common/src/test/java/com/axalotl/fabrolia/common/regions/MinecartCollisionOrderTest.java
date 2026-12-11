@@ -84,7 +84,7 @@ class MinecartCollisionOrderTest {
     private static final class TestLevel extends ServerLevel {
         private int nextId;
 
-        private TestLevel() { super(null, null, null, null, null, null, false, 0, List.of(), false); }
+        private TestLevel() { super(null, null, null, null, null, null, List.of(), false); }
 
         @Override public FeatureFlagSet enabledFeatures() { return FeatureFlags.VANILLA_SET; }
         @Override public int getNextEntityId() { return ++nextId; }

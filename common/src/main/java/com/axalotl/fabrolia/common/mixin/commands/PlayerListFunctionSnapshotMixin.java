@@ -52,8 +52,8 @@ public abstract class PlayerListFunctionSnapshotMixin {
 
     @Inject(method = "getPlayers", at = @At("HEAD"), cancellable = true)
     private void fabrolia$snapshotForIslandFunctions(CallbackInfoReturnable<List<ServerPlayer>> cir) {
-        if (Thread.currentThread() instanceof RegionWorkerThread
-                && IslandFunctionScope.current() != null) {
+        if (Thread.currentThread() instanceof RegionWorkerThread w
+                && (IslandFunctionScope.current() != null || w.commandStateInline)) {
             cir.setReturnValue(FunctionPlayerSnapshot.players());
         }
     }

@@ -128,7 +128,9 @@ public final class TickDomains {
         if (rs != null) {
             for (IslandRegistry.PIsland p : rs.islandRegistry().islands()) {
                 if (p.id == id) {
-                    return p.logicalTick;
+                    return p.domain != null
+                            ? VibrationDomains.domainNow(p.logicalTick, p.domain.unitGameTime)
+                            : p.logicalTick;
                 }
             }
             synchronized (rs.islandLastL) {

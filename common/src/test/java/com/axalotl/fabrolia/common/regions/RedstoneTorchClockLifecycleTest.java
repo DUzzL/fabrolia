@@ -78,7 +78,7 @@ class RedstoneTorchClockLifecycleTest {
 
     private static final class TestLevel extends ServerLevel {
         long wall;
-        private TestLevel() { super(null, null, null, null, null, null, false, 0L, null, false); }
+        private TestLevel() { super(null, null, null, null, null, null, null, false); }
         @Override public long getGameTime() { return wall; }
         @Override public LevelData getLevelData() { return null; }
         @Override public MinecraftServer getServer() { return null; }

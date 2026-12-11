@@ -625,7 +625,7 @@ final class AsyncIslandPlayerLifecycleWiringTest {
 
     private static final class TestLevel extends ServerLevel {
         MinecraftServer server;
-        private TestLevel() { super(null, null, null, null, null, null, false, 0, null, false); }
+        private TestLevel() { super(null, null, null, null, null, null, null, false); }
         @Override public MinecraftServer getServer() { return server; }
         @Override public ResourceKey<Level> dimension() { return Level.OVERWORLD; }
     }
