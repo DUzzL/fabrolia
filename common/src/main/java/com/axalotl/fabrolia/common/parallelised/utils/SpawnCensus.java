@@ -17,6 +17,8 @@ import net.minecraft.world.entity.Mob;
 import net.minecraft.world.entity.MobCategory;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.NaturalSpawner;
+import net.minecraft.world.level.entity.EntityAccess;
+import net.minecraft.world.level.entity.EntitySectionStorage;
 
 import java.util.Arrays;
 import java.util.Set;
@@ -69,6 +71,31 @@ import java.util.function.BiFunction;
 public final class SpawnCensus {
 
     private SpawnCensus() {}
+
+    /**
+     * Optional observers of the level-wide census, before any lane or FULL-chunk
+     * filtering. A null category means no contribution on that side. The entity
+     * is an identity token, not permission to read the world. The callback runs
+     * under this entity's ledger lock, in order for this entity; different
+     * entities can report concurrently. Do not call back into game code.
+     */
+    @FunctionalInterface
+    public interface Observer {
+        void change(ServerLevel level, Entity entity, long oldChunk, MobCategory oldCategory,
+                    long newChunk, MobCategory newCategory);
+    }
+
+    private static volatile Observer[] observers = new Observer[0];
+
+    public static boolean hasObservers() {
+        return observers.length != 0;
+    }
+
+    /** Loader bootstrap only, before a server can start tracking entities. */
+    public static void installObservers(java.util.List<Observer> listeners) {
+        if (!LEVELS.isEmpty()) throw new IllegalStateException("Cannot replace observers on a live census");
+        observers = listeners.toArray(Observer[]::new);
+    }
 
     private static final MobCategory[] CATEGORIES = MobCategory.values();
     private static final int C = CATEGORIES.length;
@@ -239,6 +266,13 @@ public final class SpawnCensus {
             }
             led.fabrolia$setCensusChunk(newChunk);
             led.fabrolia$setCensusState(newState);
+            // Live -> corpse changes the vanilla lane, not level membership.
+            if (oldChunk != newChunk || oldState == 0 || newState == 0 || (oldState >>> 3) != (newState >>> 3)) {
+                for (Observer observer : observers) {
+                    observer.change(level, e, oldChunk, oldState == 0 ? null : CATEGORIES[oldState >>> 3],
+                            newChunk, newState == 0 ? null : CATEGORIES[newState >>> 3]);
+                }
+            }
             fabrolia$syncCostSet(level, e, newState != 0);
         }
     }
@@ -924,19 +958,7 @@ public final class SpawnCensus {
                 .fabrolia$entityManager();
         var storage = ((TickingChunksAccess) em).fabrolia$sectionStorage();
         for (Entity e : SpawnIndex.getEntities(level)) {
-            RegionScheduler.runSuccessBodyIfHealthy(() -> {
-                if (e == null) return;
-                boolean gone = e.isRemoved()
-                        || !ParallelSpawnHelper.fabrolia$inSectionsTolerant(level, e);
-                if (!gone) {
-                    SpawnIndex.clearStrike(level, e);
-                    update(level, e, true);
-                } else if (SpawnIndex.strikeForPurge(level, e)
-                        && SpawnIndex.purge(level, e, x -> x.isRemoved()
-                                || !ParallelSpawnHelper.fabrolia$inSectionsTolerant(level, x))) {
-                    SpawnCensusDiag.onPurgeSections(e);
-                }
-            });
+            RegionScheduler.runSuccessBodyIfHealthy(() -> auditEntry(level, storage, e));
         }
         int[] healedSlot = new int[1];
         RegionScheduler.runSuccessBodyIfHealthy(
@@ -949,6 +971,19 @@ public final class SpawnCensus {
         LevelCensus c = census(level);
         fabrolia$sweepZeroVectors(c.live, c.liveCells);
         fabrolia$sweepZeroVectors(c.corpse, c.corpseCells);
+    }
+
+    static void auditEntry(ServerLevel level, EntitySectionStorage<EntityAccess> storage, Entity e) {
+        if (!e.isRemoved() && ParallelSpawnHelper.fabrolia$inSectionsTolerant(storage, e, true)) {
+            SpawnIndex.clearStrike(level, e);
+            // A weak iterator may still yield an entity after stopTracking.
+            // Refresh its contribution, never re-create membership from that sighting.
+            update(level, e, null);
+        } else if (SpawnIndex.strikeForPurge(level, e)
+                && SpawnIndex.purge(level, e, x -> x.isRemoved()
+                        || !ParallelSpawnHelper.fabrolia$inSectionsTolerant(storage, x, true))) {
+            SpawnCensusDiag.onPurgeSections(e);
+        }
     }
 
     static void fabrolia$sweepZeroVectors(ConcurrentHashMap<Long, AtomicIntegerArray> map,

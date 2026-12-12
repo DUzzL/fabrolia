@@ -194,7 +194,12 @@ public final class SpawnIndex {
                                 if (!(ea instanceof Entity e) || e.isRemoved()) return;
                                 if (!accessible && !ea.isAlwaysTicking()) return;
                                 Set<Entity> set = VISIBLE_PER_LEVEL.get(level);
-                                if (set == null || !set.contains(e)) {
+                                if (set != null && set.contains(e)) return;
+                                // A section traversal can outlive a move, hide or removal.
+                                // Only the rare repair path rechecks under the membership lock.
+                                synchronized (transactionLock(e)) {
+                                    if (e.isRemoved() || e.level() != level || (set != null && set.contains(e))
+                                            || !ParallelSpawnHelper.fabrolia$inSections(storage, e, true)) return;
                                     ensurePresent(level, e);
                                     healed[0]++;
                                 }

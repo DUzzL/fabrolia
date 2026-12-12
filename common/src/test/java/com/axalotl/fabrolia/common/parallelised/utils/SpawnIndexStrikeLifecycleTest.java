@@ -8,7 +8,11 @@ import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.entity.EntityTypes;
 import net.minecraft.world.entity.MobCategory;
 import net.minecraft.world.entity.animal.cow.Cow;
+import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.Level;
+import net.minecraft.world.level.entity.EntityAccess;
+import net.minecraft.world.level.entity.EntitySectionStorage;
+import net.minecraft.world.level.entity.Visibility;
 import net.minecraft.world.level.storage.WritableLevelData;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -23,6 +27,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+@org.junit.jupiter.api.parallel.Isolated
 class SpawnIndexStrikeLifecycleTest {
     @BeforeAll
     static void bootstrap() {
@@ -70,6 +75,74 @@ class SpawnIndexStrikeLifecycleTest {
                     "a strike on an entity outside the visible set must not stay in the ledger");
         } finally {
             SpawnIndex.clearLevel(level);
+        }
+    }
+
+    @Test
+    void observerSeesOnlyChangesToLevelMembership() throws Exception {
+        record Delta(long from, MobCategory before, long to, MobCategory after) {}
+        var deltas = new java.util.ArrayList<Delta>();
+        LedgerZombie mob = ledgerZombie(105);
+        SpawnCensus.installObservers(java.util.List.of((world, entity, from, before, to, after) -> {
+            assertTrue(Thread.holdsLock(mob.lock));
+            assertTrue(entity == mob);
+            deltas.add(new Delta(from, before, to, after));
+        }));
+        try {
+            ServerLevel level = censusLevel();
+            try {
+                SpawnIndex.onTrackingStart(level, mob);
+                SpawnIndex.onTrackingStart(level, mob);
+                mob.position = new BlockPos(-1, 80, 16);
+                SpawnCensus.update(level, mob, null);
+                mob.dying = true;
+                SpawnCensus.update(level, mob, null);
+                mob.persistent = true;
+                SpawnCensus.update(level, mob, null);
+                SpawnIndex.onTrackingEnd(level, mob);
+                long moved = ChunkPos.pack(-1, 1);
+                var monsters = MobCategory.MONSTER;
+                assertEquals(java.util.List.of(new Delta(0, null, 0, monsters),
+                        new Delta(0, monsters, moved, monsters), new Delta(moved, monsters, 0, null)), deltas);
+            } finally {
+                SpawnIndex.clearLevel(level);
+                SpawnCensus.clearLevel(level);
+            }
+        } finally {
+            SpawnCensus.installObservers(java.util.List.of());
+        }
+    }
+
+    @Test
+    void auditCannotResurrectAnEndedMembershipOrRetainAHiddenSection() throws Exception {
+        ServerLevel level = censusLevel();
+        var mob = ledgerZombie(106);
+        mob.owner = level;
+        var storage = new EntitySectionStorage<>(EntityAccess.class, key -> Visibility.TRACKED);
+        var section = storage.getOrCreateSection(0L);
+        section.add(mob);
+        try {
+            SpawnIndex.onTrackingStart(level, mob);
+            var held = SpawnIndex.getEntities(level).iterator().next();
+            SpawnIndex.onTrackingEnd(level, mob);
+            SpawnCensus.auditEntry(level, storage, held);
+            assertAgreement(level, mob, false);
+
+            // The section is still accessible: only a fresh reconciliation may re-enrol it.
+            assertEquals(1, SpawnIndex.reconcile(level, storage));
+            assertAgreement(level, mob, true);
+            section.updateChunkStatus(Visibility.HIDDEN);
+            SpawnCensus.auditEntry(level, storage, mob);
+            assertAgreement(level, mob, true);
+            SpawnCensus.auditEntry(level, storage, mob);
+            assertAgreement(level, mob, false);
+            assertEquals(0, SpawnIndex.reconcile(level, storage));
+            section.updateChunkStatus(Visibility.TRACKED);
+            assertEquals(1, SpawnIndex.reconcile(level, storage));
+            assertAgreement(level, mob, true);
+        } finally {
+            SpawnIndex.clearLevel(level);
+            SpawnCensus.clearLevel(level);
         }
     }
 
@@ -197,6 +270,7 @@ class SpawnIndexStrikeLifecycleTest {
     private static LedgerZombie ledgerZombie(int id) throws Exception {
         LedgerZombie mob = (LedgerZombie) unsafe().allocateInstance(LedgerZombie.class);
         mob.lock = new Object();
+        mob.position = BlockPos.ZERO;
         mob.setId(id);
         return mob;
     }
@@ -214,10 +288,15 @@ class SpawnIndexStrikeLifecycleTest {
         }
 
         @Override public EntityType<?> getType() { return EntityTypes.ZOMBIE; }
-        @Override public BlockPos blockPosition() { return BlockPos.ZERO; }
-        @Override public boolean isPersistenceRequired() { return false; }
+        BlockPos position;
+        ServerLevel owner;
+        boolean persistent, dying;
+        @Override public Level level() { return owner; }
+        @Override public boolean isAlwaysTicking() { return false; }
+        @Override public BlockPos blockPosition() { return position; }
+        @Override public boolean isPersistenceRequired() { return persistent; }
         @Override public boolean requiresCustomPersistence() { return false; }
-        @Override public boolean isDeadOrDying() { return false; }
+        @Override public boolean isDeadOrDying() { return dying; }
         @Override public Object fabrolia$censusLock() { return lock; }
         @Override public boolean fabrolia$censusTracked() { return tracked; }
         @Override public void fabrolia$setCensusTracked(boolean value) { tracked = value; }

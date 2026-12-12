@@ -18,6 +18,8 @@ import net.minecraft.world.entity.MobCategory;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.LocalMobCapCalculator;
 import net.minecraft.world.level.NaturalSpawner;
+import net.minecraft.world.level.entity.EntityAccess;
+import net.minecraft.world.level.entity.EntitySectionStorage;
 import net.minecraft.world.level.PotentialCalculator;
 import net.minecraft.world.level.biome.MobSpawnSettings;
 
@@ -490,9 +492,8 @@ public final class ParallelSpawnHelper {
                 && ParallelProcessor.executor != null;
     }
 
-    /** Main-only ledger audit for the island lanes when Main's own census
-     *  uses vanilla createState: the islands still census from the ledger,
-     *  so its self-heal must still run on Main's single-entry cadence. */
+    /** Main-only repair when Main uses vanilla createState but island lanes
+     *  or a census observer still depend on the incremental ledger. */
     public static void auditLedgerForIslandLanes(ServerLevel level) {
         fabrolia$auditFailStop(level);
     }
@@ -554,24 +555,27 @@ public final class ParallelSpawnHelper {
      *  section check is one map get + an identity scan of one section's
      *  small list, at census time, on whatever thread reads the index —
      *  independent of any island ticking or unload path firing. */
-    private static boolean fabrolia$inSections(ServerLevel level, Entity e) {
-        var storage = ((com.axalotl.fabrolia.common.parallelised.utils.TickingChunksAccess)
-                ((com.axalotl.fabrolia.common.mixin.world.ServerLevelEntityManagerAccessor) level)
-                        .fabrolia$entityManager()).fabrolia$sectionStorage();
+    static boolean fabrolia$inSections(EntitySectionStorage<EntityAccess> storage, Entity e, boolean visibleOnly) {
         var section = storage.getSection(net.minecraft.core.SectionPos.asLong(e.blockPosition()));
-        if (section == null) return false;
-        final boolean[] found = {false};
-        section.getEntities().forEach(x -> { if (x == e) found[0] = true; });
-        return found[0];
+        if (section == null || (visibleOnly && !section.getStatus().isAccessible() && !e.isAlwaysTicking())) {
+            return false;
+        }
+        return section.getEntities().anyMatch(x -> x == e);
     }
 
     /** Membership check with one settle retry for an in-flight section move.
      * A thrown collection failure propagates: treating an unreadable section as
      * present silently changes the vanilla census and can retain a false mob cap. */
-    static boolean fabrolia$inSectionsTolerant(ServerLevel level, Entity e) {
-        if (fabrolia$inSections(level, e)) return true;
+    static boolean fabrolia$inSectionsTolerant(EntitySectionStorage<EntityAccess> storage, Entity e, boolean visibleOnly) {
+        if (fabrolia$inSections(storage, e, visibleOnly)) return true;
         Thread.onSpinWait();
-        return fabrolia$inSections(level, e);
+        return fabrolia$inSections(storage, e, visibleOnly);
+    }
+
+    static boolean fabrolia$inSectionsTolerant(ServerLevel level, Entity e) {
+        var em = ((com.axalotl.fabrolia.common.mixin.world.ServerLevelEntityManagerAccessor) level)
+                .fabrolia$entityManager();
+        return fabrolia$inSectionsTolerant(((TickingChunksAccess) em).fabrolia$sectionStorage(), e, false);
     }
 
     private static Throwable fabrolia$mergeFailure(Throwable primary, Throwable secondary) {
