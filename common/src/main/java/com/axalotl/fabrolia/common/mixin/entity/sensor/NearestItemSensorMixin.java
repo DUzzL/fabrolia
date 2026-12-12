@@ -1,6 +1,6 @@
 package com.axalotl.fabrolia.common.mixin.entity.sensor;
 
-import com.axalotl.fabrolia.common.parallelised.utils.FastBitRadixSort;
+import com.axalotl.fabrolia.common.parallelised.utils.SensorCandidateScratch;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import net.minecraft.server.level.ServerLevel;
@@ -12,13 +12,11 @@ import net.minecraft.world.entity.item.ItemEntity;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Unique;
 
-import java.util.*;
+import java.util.List;
+import java.util.Optional;
 
 @Mixin(value = NearestItemSensor.class, priority = 1500)
 public class NearestItemSensorMixin {
-    @Unique
-    private static final FastBitRadixSort itemSorter = new FastBitRadixSort();
-
     @WrapMethod(method = "doTick(Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/world/entity/Mob;)V")
     private void doTick(ServerLevel level, Mob body, Operation<Void> original) {
         Brain<?> brain = body.getBrain();
@@ -28,16 +26,19 @@ public class NearestItemSensorMixin {
                 (_) -> true
         );
 
-        Object[] arr = list.toArray();
-        itemSorter.sort(arr, arr.length, body.position());
-
-        Optional<ItemEntity> optional = Arrays.stream(arr)
-                .map(o -> (ItemEntity) o)
-                .filter(e -> body.wantsToPickUp(level, e.getItem()))
-                .filter(e -> e.closerThan(body, 32.0F))
-                .filter(body::hasLineOfSight)
-                .findFirst();
-
+        Optional<ItemEntity> optional = SensorCandidateScratch.withSortedSnapshot(
+                list, true, level, body, NearestItemSensorMixin::fabrolia$firstWanted);
         brain.setMemory(MemoryModuleType.NEAREST_VISIBLE_WANTED_ITEM, optional);
+    }
+
+    @Unique
+    private static Optional<ItemEntity> fabrolia$firstWanted(Object[] candidates, int size, ServerLevel level, Mob body) {
+        for (int i = 0; i < size; i++) {
+            ItemEntity item = (ItemEntity) candidates[i];
+            if (body.wantsToPickUp(level, item.getItem()) && item.closerThan(body, 32.0F) && body.hasLineOfSight(item)) {
+                return Optional.of(item);
+            }
+        }
+        return Optional.empty();
     }
 }

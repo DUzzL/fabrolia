@@ -490,7 +490,11 @@ public final class Int2ObjectConcurrentHashMap<V> extends Int2ObjectOpenHashMap<
                 if (lock == null) continue;
                 long stamp = lock.readLock();
                 try {
-                    for (Int2ObjectMap.Entry<V> entry : segments[i].int2ObjectEntrySet()) {
+                    // The fast iterator reuses its Entry. Copy both fields under
+                    // this stripe's read lock, before advancing to the next key.
+                    var entries = segments[i].int2ObjectEntrySet().fastIterator();
+                    while (entries.hasNext()) {
+                        var entry = entries.next();
                         int requiredSize = snapshotSize + 1;
                         if (requiredSize > snapshotKeys.length) {
                             snapshotKeys = IntArrays.grow(snapshotKeys, requiredSize);
