@@ -160,16 +160,26 @@ public final class IslandFunctionScope {
         throw failure;
     }
 
+    /**
+     * The Main remainder partition while this thread holds the all-island fence: every island is
+     * at its unit boundary, so no access races an island tick. The owner-local proof then guards
+     * nothing; a line that reaches past its partition (an entity or chunk whose owner changed after
+     * the pass opened) runs as vanilla would instead of stopping the server.
+     */
+    private static boolean fencedMain(FunctionPartition p) {
+        return p instanceof FunctionPartition.MainPartition && IslandCommands.fenceWindowHeld();
+    }
+
     public static void checkEntity(Entity entity, String what) {
         FunctionPartition p = current();
-        if (p != null && !p.owns(entity)) {
+        if (p != null && !p.owns(entity) && !fencedMain(p)) {
             throw violation(p, what + " on non-owned entity " + entity);
         }
     }
 
     public static void checkChunk(ServerLevel level, int cx, int cz) {
         FunctionPartition p = current();
-        if (p != null && !p.ownsChunk(level, cx, cz)) {
+        if (p != null && !p.ownsChunk(level, cx, cz) && !fencedMain(p)) {
             throw violation(p, "chunk access " + level.dimension().identifier() + " [" + cx + "," + cz + "]");
         }
     }
