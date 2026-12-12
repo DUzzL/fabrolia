@@ -25,6 +25,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.BrokenBarrierException;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeoutException;
@@ -235,6 +236,137 @@ class TrackedEntityPendingPairingTest {
         }
     }
 
+    @Test
+    void repeatedPresentKeepsItsPositionUnlessTheExactPlayerRebinds() throws Exception {
+        try (Fixture f = new Fixture()) {
+            GuardedPlayer rebound = f.player(), unchanged = f.player();
+            GuardedPlayer returning = f.player(), later = f.player();
+            f.tracker.viewers().add(returning.connection);
+
+            assertTrue(f.tracker.fabrolia$queueIslandPairing(rebound));
+            assertTrue(f.tracker.fabrolia$queueIslandPairing(unchanged));
+            assertTrue(f.tracker.fabrolia$queueIslandRemoval(returning));
+            assertTrue(f.tracker.fabrolia$queueIslandPairing(unchanged));
+
+            rebound.connection = f.listener(rebound);
+            assertTrue(f.tracker.fabrolia$queueIslandPairing(rebound));
+            assertTrue(f.tracker.fabrolia$queueIslandPairing(later));
+            assertTrue(f.tracker.fabrolia$queueIslandPairing(returning),
+                    "reversing a same-session removal keeps its original position");
+            assertTrue(f.tracker.fabrolia$queueIslandPairing(rebound));
+
+            f.tracker.fabrolia$commitIslandPairings();
+
+            assertViewerOrder(f.tracker.paired, unchanged, returning, rebound, later);
+            assertTrue(f.tracker.removed.isEmpty());
+            assertEquals(Set.of(unchanged.connection, returning.connection, rebound.connection, later.connection),
+                    f.tracker.viewers());
+        }
+    }
+
+    @Test
+    void alternatingDenseAndSmallDrainsPreserveExactViewerOrder() throws Exception {
+        try (Fixture f = new Fixture()) {
+            var viewers = new ArrayList<ServerPlayer>(200);
+            for (int i = 0; i < 200; i++) viewers.add(f.player());
+            GuardedPlayer departing = f.player();
+
+            for (int count : new int[]{200, 2, 200, 0, 193}) {
+                for (int i = 0; i < count; i++) {
+                    assertTrue(f.tracker.fabrolia$queueIslandPairing(viewers.get(i)));
+                }
+                if (count > 0) {
+                    var first = viewers.getFirst();
+                    assertTrue(f.tracker.fabrolia$queueIslandRemoval(first));
+                    assertTrue(f.tracker.fabrolia$queueIslandPairing(first));
+                    f.tracker.viewers().add(departing.connection);
+                    assertTrue(f.tracker.fabrolia$queueIslandRemoval(departing));
+                }
+
+                f.tracker.fabrolia$commitIslandPairings();
+
+                assertEquals(count, f.tracker.paired.size(), "pairing count for batch of " + count);
+                for (int i = 0; i < count; i++) {
+                    // Removal and re-staging moved the first obligation to the tail.
+                    assertSame(viewers.get((i + 1) % count), f.tracker.paired.get(i),
+                            "viewer at position " + i + " for batch of " + count);
+                }
+                if (count > 0) assertViewerOrder(f.tracker.removed, departing);
+                else assertTrue(f.tracker.removed.isEmpty());
+                assertTrue(f.tracker.fabrolia$passAbsentAndIdle(departing));
+                f.tracker.paired.clear();
+                f.tracker.removed.clear();
+            }
+        }
+    }
+
+    @Test
+    void absentViewerIsNotIdleWhileDetachedPairingCallbackRuns() throws Exception {
+        try (Fixture f = new Fixture()) {
+            GuardedPlayer viewer = f.player(), absent = f.player();
+            var callbackReady = new CountDownLatch(1);
+            var releaseCallback = new CountDownLatch(1);
+            f.tracker.afterPairing = () -> {
+                // Cancel real staged work after the original pairing has left the queue.
+                assertTrue(f.tracker.fabrolia$queueIslandPairing(absent));
+                f.tracker.fabrolia$cancelIslandPairing(absent);
+                assertFalse(f.tracker.fabrolia$hasPendingIslandPairings());
+                callbackReady.countDown();
+                try {
+                    assertTrue(releaseCallback.await(5, SECONDS), "idle check did not release the pairing callback");
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw new AssertionError(interrupted);
+                }
+            };
+
+            assertTrue(f.tracker.fabrolia$passAbsentAndIdle(absent));
+            assertTrue(f.tracker.fabrolia$queueIslandPairing(viewer));
+            assertFalse(f.tracker.fabrolia$passAbsentAndIdle(absent));
+            try (PairingWorker worker = new PairingWorker(f.tracker::fabrolia$commitIslandPairings)) {
+                assertAll(() -> {
+                    try {
+                        assertTrue(callbackReady.await(5, SECONDS), "pairing callback did not reach the idle check");
+                        assertFalse(f.tracker.fabrolia$passAbsentAndIdle(absent),
+                                "the queue is empty, but the pairing body has not returned");
+                    } finally {
+                        releaseCallback.countDown();
+                    }
+                }, worker::await);
+            }
+            assertViewerOrder(f.tracker.paired, viewer);
+            assertTrue(f.tracker.fabrolia$passAbsentAndIdle(absent));
+        }
+    }
+
+    @Test
+    void repeatedBulkRefreshHonorsRemovalStagedByItsPairingCallback() throws Exception {
+        try (Fixture f = new Fixture()) {
+            GuardedPlayer viewer = f.player();
+            field(ServerLevel.class, "players").set(f.level, List.of(viewer));
+            f.tracker.afterPairing = () ->
+                    assertTrue(f.tracker.fabrolia$queueIslandRemoval(viewer));
+
+            assertTrue(f.tracker.fabrolia$queueIslandBulkPairingRefresh());
+            assertTrue(f.tracker.fabrolia$queueIslandBulkPairingRefresh());
+            assertFalse(f.tracker.fabrolia$passAbsentAndIdle(viewer));
+
+            f.tracker.fabrolia$commitIslandPairings();
+
+            assertViewerOrder(f.tracker.paired, viewer);
+            assertViewerOrder(f.tracker.removed, viewer);
+            assertTrue(f.tracker.viewers().isEmpty(), "the removed viewer must not remain in seenBy");
+            assertTrue(f.tracker.fabrolia$passAbsentAndIdle(viewer));
+        }
+    }
+
+    private static void assertViewerOrder(List<ServerPlayer> actual, ServerPlayer... expected) {
+        assertEquals(expected.length, actual.size());
+        for (int i = 0; i < expected.length; i++) {
+            assertSame(expected[i], actual.get(i), "viewer at callback " + i);
+        }
+    }
+
     private static IslandPendingPairing removalOf(ServerPlayer player) {
         return new IslandPendingPairing(player, player.connection, IslandPendingPairing.Intent.REMOVE);
     }
@@ -335,6 +467,7 @@ class TrackedEntityPendingPairingTest {
     private static final class Tracker extends ChunkMapTrackedEntityMixin implements AutoCloseable {
         final List<ServerPlayer> paired = new ArrayList<>();
         final List<ServerPlayer> removed = new ArrayList<>();
+        Runnable afterPairing;
         boolean retired;
 
         Tracker(Entity entity) throws Exception {
@@ -347,6 +480,7 @@ class TrackedEntityPendingPairingTest {
         @Override public void updatePlayer(ServerPlayer player) {
             paired.add(player);
             viewers().add(player.connection);
+            if (afterPairing != null) afterPairing.run();
         }
 
         @Override public void updatePlayers(List<ServerPlayer> players) {
@@ -416,10 +550,14 @@ class TrackedEntityPendingPairingTest {
             field(Entity.class, "level").set(player, level);
             field(Entity.class, "passengers").set(player, ImmutableList.of());
             player.lease = new EntityTickLease();
+            player.connection = listener(player);
+            return player;
+        }
+
+        ServerGamePacketListenerImpl listener(ServerPlayer player) throws Exception {
             var listener = (ServerGamePacketListenerImpl) unsafe.allocateInstance(ServerGamePacketListenerImpl.class);
             listener.player = player;
-            player.connection = listener;
-            return player;
+            return listener;
         }
 
         @Override public void close() throws Exception {

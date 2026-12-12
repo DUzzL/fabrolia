@@ -364,14 +364,13 @@ public final class AsyncIslandPlayerTicks {
     }
 
     /**
-     * FIX11 c4: the Main ingress task of one player. It runs once: from the server task queue, or
-     * earlier from {@link #landBeforeConnections} (then the queued copy returns at once). Both run
-     * on physical Main.
+     * A queued decision is not yet a Main body. The task identity under PlayerState
+     * arbitrates between the server queue, early landing, and island admission.
+     * Once Main takes it, mainIngressScheduled stays closed throughout the drain.
      */
     private static final class MainIngressTask implements Runnable {
         private final PlayerState state;
         private final ServerGamePacketListenerImpl listener;
-        private boolean taken;
 
         private MainIngressTask(PlayerState state, ServerGamePacketListenerImpl listener) {
             this.state = state;
@@ -380,10 +379,9 @@ public final class AsyncIslandPlayerTicks {
 
         @Override
         public void run() {
-            if (taken) return;
-            taken = true;
             synchronized (state) {
-                if (state.queuedIngressTask == this) state.queuedIngressTask = null;
+                if (state.queuedIngressTask != this) return;
+                state.queuedIngressTask = null;
             }
             runFailStopMainTask(() -> drainMainIngress(state, listener));
         }
@@ -3285,6 +3283,7 @@ public final class AsyncIslandPlayerTicks {
         }
         state.routedIngressCount = 0;
         state.causalRoutedCutoff = 0L;
+        state.queuedIngressTask = null;
         state.mainIngressScheduled = false;
         state.mainEntityFallbackPending = false;
         state.mainEntityFallbackAdmitted = false;
@@ -4959,6 +4958,11 @@ public final class AsyncIslandPlayerTicks {
         state.listenerGate = listener;
         if (state.mainExecutionLeases != 0) return null;
         if (state.netherReservation != null) return null;
+        // The handoff can have completed its entity body before this island
+        // reaches the same ordinal. Leave that tick to markMainFallback's
+        // deduplication even when only safe movement remains in the queue.
+        if (state.owedHandoffEntityL != Long.MIN_VALUE
+                && state.owedHandoffEntityL == unitOrMainTick()) return null;
 
         IslandPlayerTurnSession.View view = state.session.view();
         // A completed Main prefix may leave an island-safe suffix at the head of
@@ -5018,8 +5022,21 @@ public final class AsyncIslandPlayerTicks {
         if (!Thread.holdsLock(state)) {
             throw new IllegalStateException("A5 island-prefix admission without state lock");
         }
-        return !state.mainIngressScheduled
+        return mayTakeIngressTaskLocked(state, listener)
                 && islandPrefixHeadMayResumeLocked(state, listener, player, view);
+    }
+
+    /**
+     * Netty cannot inspect the live venue, so it schedules a decision even for
+     * movement. Refusing an otherwise safe attach just because that task is
+     * queued would append a Main entity ordinal behind the very same movement.
+     * A claimed drain, including an inline or tagged command, has no queued ticket.
+     */
+    static boolean mayTakeIngressTaskLocked(PlayerState state, ServerGamePacketListenerImpl listener) {
+        MainIngressTask task = state.queuedIngressTask;
+        return state.listenerGate == listener && state.mainExecutionLeases == 0
+                && state.lifecycleMutationBodyDepth == 0 && state.netherReservation == null
+                && (!state.mainIngressScheduled || task != null && task.listener == listener);
     }
 
     /**
@@ -5031,6 +5048,11 @@ public final class AsyncIslandPlayerTicks {
     private static boolean islandPrefixHeadMayResumeLocked(
             PlayerState state, ServerGamePacketListenerImpl listener,
             ServerPlayer player, IslandPlayerTurnSession.View view) {
+        return islandOnlyIngressLocked(state, listener, player, view) && islandVenueAvailable(player);
+    }
+
+    static boolean islandOnlyIngressLocked(PlayerState state, ServerGamePacketListenerImpl listener,
+                                            ServerPlayer player, IslandPlayerTurnSession.View view) {
         if (!Thread.holdsLock(state)) {
             throw new IllegalStateException("A5 island-prefix decision without state lock");
         }
@@ -5043,6 +5065,7 @@ public final class AsyncIslandPlayerTicks {
                 || state.lifecycleInvalidated
                 || state.fallbackEntityAfterHandoff
                 || state.causalRoutedCutoff != 0L
+                || state.owedMainEntityOrdinals != 0 || state.routedIngressCount != 0
                 || listener.player != player
                 || state.mainIngress.isEmpty()) {
             return false;
@@ -5056,7 +5079,7 @@ public final class AsyncIslandPlayerTicks {
                 return false;
             }
         }
-        return islandVenueAvailable(player);
+        return true;
     }
 
     /** Moves the complete island-safe retained FIFO into the newly attached owner. */
@@ -5066,6 +5089,11 @@ public final class AsyncIslandPlayerTicks {
         if (!Thread.holdsLock(state)) {
             throw new IllegalStateException("A5 island-prefix transfer without state lock");
         }
+        // The new session is installed. Disarm only its still-unentered decision
+        // under the same lock as MainIngressTask.run; old queued copies stay inert
+        // even if the listener has already armed a new task when they execute.
+        state.queuedIngressTask = null;
+        state.mainIngressScheduled = false;
         while (true) {
             InboundPacket inbound = state.mainIngress.peekFirst();
             if (inbound == null) return;
@@ -6987,6 +7015,9 @@ public final class AsyncIslandPlayerTicks {
             if (queued) retainExactMainCommandDrainLocked(state, listener);
             blocked = queued
                     && exactMainCommandBlockedLocked(state, listener, packet);
+            // The unblocked tagged task is itself the drain owner. A blocked
+            // command still needs the older decision to process its prefix.
+            if (queued && !blocked) state.queuedIngressTask = null;
         }
 
         if (corrupt) {

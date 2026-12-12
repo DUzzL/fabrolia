@@ -2,12 +2,18 @@ package com.axalotl.fabrolia.common.regions;
 
 import com.axalotl.fabrolia.api.utils.SyncItemPickup;
 import com.axalotl.fabrolia.common.ParallelProcessor;
+import com.axalotl.fabrolia.common.regions.AsyncIslandPlayerTicks.InboundPacket;
+import com.axalotl.fabrolia.common.regions.IslandPlayerTurnSession.OwnerStamp;
 import com.google.common.collect.ImmutableList;
 import com.axalotl.fabrolia.common.config.FabroliaConfig;
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 import net.minecraft.core.BlockPos;
+import net.minecraft.network.protocol.common.ServerboundKeepAlivePacket;
+import net.minecraft.network.protocol.game.ServerboundAttackPacket;
+import net.minecraft.network.protocol.game.ServerboundChatCommandPacket;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.TickTask;
 
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
@@ -19,10 +25,15 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.parallel.Isolated;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.lang.reflect.Field;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 
@@ -215,6 +226,174 @@ final class AsyncIslandPlayerLifecycleWiringTest {
                 set(com.axalotl.fabrolia.common.ParallelProcessor.class,
                         null, "server", previousMain);
                 set(RegionalPlayerEntityTicksV2.class, null, "enabled", previousEnabled);
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void revokedDecisionCannotReplayAnIslandFifoOrStealARearmedDrain(boolean rearm)
+            throws Exception {
+        try (Fixture f = new Fixture()) {
+            f.withIngressMain(() -> {
+                var state = f.player.state;
+                var listener = f.player.connection;
+                assertTrue(f.finishSessionOnMain(f.owner).isEmpty());
+
+                var first = new InboundPacket(new ServerboundKeepAlivePacket(11L), listener);
+                var second = new InboundPacket(new ServerboundKeepAlivePacket(12L), listener);
+                f.enqueueIngress(first);
+                f.enqueueIngress(second);
+                Runnable oldDecision = f.mainTasks.remove();
+                var next = new OwnerStamp(f.player, listener, f.island, f.island.id, f.island.gen,
+                        f.island.domain, f.player.fabrolia$playerLifecycleEpoch(), 2L,
+                        IslandPlayerTurnSession.PlayerKind.REAL);
+                synchronized (state) {
+                    assertTrue(AsyncIslandPlayerTicks.mayTakeIngressTaskLocked(state, listener));
+                    assertTrue(AsyncIslandPlayerTicks.islandOnlyIngressLocked(
+                            state, listener, f.player, state.session.view()));
+                    // Untransformed test players cannot pass the live venue classifier.
+                    // Install its accepted owner, then use the real FIFO transfer.
+                    assertTrue(state.session.attach(next));
+                    f.ingressOperation("moveIslandPrefixToOwnerLocked", OwnerStamp.class, next);
+                    assertTrue(state.mainIngress.isEmpty());
+                }
+
+                if (!rearm) oldDecision.run();
+                var moved = f.finishSessionOnMain(next);
+                assertEquals(2, moved.size());
+                assertSame(first, moved.get(0));
+                assertSame(second, moved.get(1));
+
+                if (rearm) {
+                    List<String> effects = new ArrayList<>();
+                    f.enqueueIngress(InboundPacket.listenerTick(listener, () -> effects.add("successor")));
+                    oldDecision.run();
+                    assertTrue(effects.isEmpty(), "the old task cannot handle the successor's FIFO");
+                    f.mainTasks.remove().run();
+                    assertEquals(List.of("successor"), effects, "the successor still owns its body");
+                }
+            });
+        }
+    }
+
+    @Test
+    void islandPrefixNeedsTheExactReceiverAndNoMainWorkAnywhereInTheFifo() throws Exception {
+        try (Fixture f = new Fixture()) {
+            assertTrue(f.finishSessionOnMain(f.owner).isEmpty());
+            var state = f.player.state;
+            var listener = f.player.connection;
+            var otherListener = (ServerGamePacketListenerImpl) unsafe()
+                    .allocateInstance(ServerGamePacketListenerImpl.class);
+            otherListener.player = f.player;
+            var otherPlayer = (ServerPlayer) unsafe().allocateInstance(ServerPlayer.class);
+            var command = (ServerboundChatCommandPacket) unsafe().allocateInstance(ServerboundChatCommandPacket.class);
+            var attack = (ServerboundAttackPacket) unsafe().allocateInstance(ServerboundAttackPacket.class);
+            synchronized (state) {
+                state.listenerGate = listener;
+                state.mainIngress.addLast(new InboundPacket(new ServerboundKeepAlivePacket(1L), listener));
+                assertTrue(AsyncIslandPlayerTicks.islandOnlyIngressLocked(
+                        state, listener, f.player, state.session.view()));
+                assertFalse(AsyncIslandPlayerTicks.islandOnlyIngressLocked(
+                        state, listener, otherPlayer, state.session.view()), "player identity must match");
+                assertFalse(AsyncIslandPlayerTicks.mayTakeIngressTaskLocked(state, otherListener));
+
+                state.mainIngress.addLast(new InboundPacket(new ServerboundKeepAlivePacket(2L), otherListener));
+                assertFalse(AsyncIslandPlayerTicks.islandOnlyIngressLocked(
+                        state, listener, f.player, state.session.view()), "a foreign listener at the tail blocks");
+                state.mainIngress.removeLast();
+
+                state.mainIngress.addLast(new InboundPacket(command, listener));
+                assertFalse(AsyncIslandPlayerTicks.islandOnlyIngressLocked(
+                        state, listener, f.player, state.session.view()), "an island-safe head cannot overtake a command");
+                state.mainIngress.removeLast();
+
+                var interaction = new InboundPacket(attack, listener);
+                state.mainIngress.addLast(interaction);
+                assertTrue(AsyncIslandPlayerTicks.islandOnlyIngressLocked(
+                        state, listener, f.player, state.session.view()));
+                state.mainInteractionPacket = interaction;
+                assertFalse(AsyncIslandPlayerTicks.islandOnlyIngressLocked(
+                        state, listener, f.player, state.session.view()), "the exact Main interaction stays on Main");
+            }
+        }
+    }
+
+    @Test
+    void startedDecisionRetainsMainOwnershipUntilTheTaggedCommandRuns() throws Exception {
+        try (Fixture f = new Fixture()) {
+            f.withIngressMain(() -> {
+                var state = f.player.state;
+                var listener = f.player.connection;
+                assertTrue(f.finishSessionOnMain(f.owner).isEmpty());
+                List<String> effects = new ArrayList<>();
+                f.enqueueIngress(InboundPacket.listenerTick(listener, () -> effects.add("listener")));
+
+                // Substitute the mixin capture only; publish the real tagged Main command.
+                var capture = AsyncIslandPacketContinuations.ContinuationOwner.class.getDeclaredConstructor(
+                        ServerGamePacketListenerImpl.class, ServerPlayer.class,
+                        AsyncIslandPlayerTicks.PlayerState.class, ServerLevel.class, RegionizedServer.class, long.class);
+                capture.setAccessible(true);
+                var owner = capture.newInstance(listener, f.player, state, f.level, f.runtime,
+                        f.player.fabrolia$playerLifecycleEpoch());
+                Runnable command = AsyncIslandPacketContinuations.enqueueMainCommand(
+                        owner, "test command", () -> effects.add("command"));
+                assertNotNull(command);
+                synchronized (state) {
+                    assertTrue(AsyncIslandPlayerTicks.mayTakeIngressTaskLocked(state, listener),
+                            "the decision is still queued; checking its ticket does not inspect the FIFO");
+                }
+
+                f.mainTasks.remove().run();
+                assertEquals(List.of("listener"), effects, "the decision must stop before the tagged slot");
+                synchronized (state) {
+                    assertFalse(AsyncIslandPlayerTicks.mayTakeIngressTaskLocked(state, listener),
+                            "an already-claimed drain cannot be taken even between handlers");
+                }
+                command.run();
+                assertEquals(List.of("listener", "command"), effects);
+                synchronized (state) {
+                    assertTrue(AsyncIslandPlayerTicks.mayTakeIngressTaskLocked(state, listener),
+                            "the exact command released the Main ownership cut");
+                }
+            });
+        }
+    }
+
+    @Test
+    void sameTickHandoffDebtRefusesAnotherIslandOwnerButDoesNotBlockTheNextTick() throws Exception {
+        try (Fixture f = new Fixture()) {
+            assertTrue(f.finishSessionOnMain(f.owner).isEmpty());
+            var state = f.player.state;
+            var admission = AsyncIslandPlayerTicks.class.getDeclaredMethod("ensureOwner",
+                    AsyncIslandPlayerTicks.PlayerState.class, ServerPlayer.class,
+                    ServerGamePacketListenerImpl.class, RegionizedServer.class, IslandRegistry.PIsland.class,
+                    EpochDomain.class, IslandPlayerTurnSession.PlayerKind.class);
+            admission.setAccessible(true);
+            Object previousClock = get(MainClock.class, null, "published");
+            try {
+                long tick = 42L;
+                synchronized (state) {
+                    state.owedHandoffEntityL = tick;
+                    state.nextSessionEpoch.set(2L);
+                    MainClock.publishForTest(tick, 0L, 50_000_000L);
+                    assertNull(admission.invoke(null, state, f.player, f.player.connection, f.runtime,
+                            f.island, f.island.domain, IslandPlayerTurnSession.PlayerKind.REAL));
+
+                    var pending = new InboundPacket(new ServerboundKeepAlivePacket(1L), f.player.connection);
+                    state.mainIngress.addLast(pending);
+                    assertNull(admission.invoke(null, state, f.player, f.player.connection, f.runtime,
+                            f.island, f.island.domain, IslandPlayerTurnSession.PlayerKind.REAL));
+                    assertSame(pending, state.mainIngress.removeFirst());
+
+                    MainClock.publishForTest(tick + 1L, 0L, 50_000_000L);
+                    assertSame(admission.invoke(null, state, f.player, f.player.connection, f.runtime,
+                                    f.island, f.island.domain, IslandPlayerTurnSession.PlayerKind.REAL),
+                            state.session.view().owner());
+                    assertEquals(IslandPlayerTurnSession.Phase.ISLAND_READY, state.session.view().phase());
+                }
+            } finally {
+                set(MainClock.class, null, "published", previousClock);
             }
         }
     }
@@ -516,6 +695,7 @@ final class AsyncIslandPlayerLifecycleWiringTest {
         final Region neighbor;
         final Region distant;
         final Map<ServerLevel, RegionizedServer> levels;
+        final ConcurrentLinkedQueue<TickTask> mainTasks = new ConcurrentLinkedQueue<>();
         final Object previousPool = get(RegionScheduler.class, null, "pool");
         final Object previousServer = get(RegionScheduler.class, null, "server");
         final Object previousActive = get(RegionScheduler.class, null, "active");
@@ -527,8 +707,7 @@ final class AsyncIslandPlayerLifecycleWiringTest {
             MinecraftServer server = (MinecraftServer) unsafe().allocateInstance(com.axalotl.fabrolia.common.regions.TestDedicatedServer.class);
             set(MinecraftServer.class, server, "serverThread", Thread.currentThread());
             set(MinecraftServer.class, server, "levels", Map.of());
-            set(net.minecraft.util.thread.BlockableEventLoop.class, server, "pendingRunnables",
-                    new java.util.concurrent.ConcurrentLinkedQueue<net.minecraft.server.TickTask>());
+            set(net.minecraft.util.thread.BlockableEventLoop.class, server, "pendingRunnables", mainTasks);
             pool = new RegionWorkerPool(1);
             level = (TestLevel) unsafe().allocateInstance(TestLevel.class);
             level.server = server;
@@ -572,6 +751,40 @@ final class AsyncIslandPlayerLifecycleWiringTest {
             set(RegionScheduler.class, null, "active", true);
             FabroliaConfig.enableRegionThreading = true;
             levels.put(level, runtime);
+        }
+
+        void withIngressMain(CheckedBody body) throws Exception {
+            Object priorMain = get(ParallelProcessor.class, null, "server");
+            Object priorEnabled = get(RegionalPlayerEntityTicksV2.class, null, "enabled");
+            try {
+                set(ParallelProcessor.class, null, "server", level.getServer());
+                set(RegionalPlayerEntityTicksV2.class, null, "enabled", true);
+                body.run();
+            } finally {
+                set(RegionalPlayerEntityTicksV2.class, null, "enabled", priorEnabled);
+                set(ParallelProcessor.class, null, "server", priorMain);
+            }
+        }
+
+        List<InboundPacket> finishSessionOnMain(OwnerStamp current) {
+            var session = player.state.session;
+            var handoff = session.beginMainHandoff(current).orElseThrow();
+            var fifo = session.completeMainHandoff(handoff).orElseThrow();
+            assertTrue(session.finishMainHandoff(handoff));
+            return fifo.stream().map(IslandPlayerTurnSession.PacketEnvelope::packet).toList();
+        }
+
+        void enqueueIngress(InboundPacket envelope) throws Exception {
+            synchronized (player.state) {
+                ingressOperation("enqueueMainIngressLocked", InboundPacket.class, envelope);
+            }
+        }
+
+        void ingressOperation(String name, Class<?> argumentType, Object argument) throws Exception {
+            var method = AsyncIslandPlayerTicks.class.getDeclaredMethod(name,
+                    AsyncIslandPlayerTicks.PlayerState.class, ServerGamePacketListenerImpl.class, argumentType);
+            method.setAccessible(true);
+            method.invoke(null, player.state, player.connection, argument);
         }
 
         void position(int chunkX, int chunkZ, long indexedKey) throws Exception {

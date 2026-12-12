@@ -299,19 +299,14 @@ class IslandEntityTrackingWiringTest {
 
         int queuedEntity = fieldReadIndex(queue, TRACKED_ENTITY_MIXIN, "entity");
         int queuedSelfReject = referenceCompareIndexAfter(queue, queuedEntity);
-        int queuedLookup = callIndex(queue, PENDING_QUEUE, "get",
-                "(Ljava/lang/Object;)Ljava/lang/Object;");
+        int queuedIntent = callIndex(queue, PENDING_PAIRING, "present",
+                "(Lnet/minecraft/server/level/ServerPlayer;)L" + PENDING_PAIRING + ";");
         assertTrue(queuedEntity >= 0 && queuedSelfReject > queuedEntity
-                        && queuedLookup > queuedSelfReject,
+                        && queuedIntent > queuedSelfReject,
                 "the tracked ServerPlayer itself is never converted into pending seenBy "
                         + "membership; self publication is a persistent-clock concern");
         assertEquals(1, callCount(queue, PENDING_PAIRING, "matchesExactly"),
                 "pending deduplication must include the exact listener session");
-        assertEquals(1, callCount(queue, PENDING_QUEUE, "get"));
-        assertEquals(1, callCount(queue, PENDING_QUEUE, "put"),
-                "an intent change keeps the session's queue position");
-        assertEquals(1, callCount(queue, PENDING_QUEUE, "putAndMoveToLast"),
-                "a new identity, or a defensively tolerated rebound session, takes the tail");
 
         assertEquals(1, callCount(queueRemoval, PENDING_QUEUE, "remove"),
                 "desired-ABSENT first coalesces every obligation for the player identity");

@@ -3,22 +3,29 @@ package com.axalotl.fabrolia.common.regions;
 import it.unimi.dsi.fastutil.objects.Reference2ReferenceLinkedOpenHashMap;
 
 /**
- * One tracker's identity FIFO, confined to its monitor. Every island publication
- * drains the queue down to zero. fastutil's removeFirst would halve the table
- * several times on every drain and grow it back on the next movement pass.
- * Start small; retain at most 256 slots (~4 KiB) through a complete drain.
- * The inherited removal still unlinks and clears both references immediately.
+ * One tracker's identity FIFO, confined to its monitor. A drain reaches zero
+ * even if the next movement pass will refill every slot. Judge fastutil's
+ * shrink threshold against demand at the start of the drain, not its tail.
+ * Removal still unlinks and clears each pair immediately.
  */
 public final class IslandPairingQueue<K, V> extends Reference2ReferenceLinkedOpenHashMap<K, V> {
-    private static final int RETAINED_SLOTS = 256;
+    private static final int MIN_RETAINED = 256;
+    private static final int MAX_RETAINED = 1024;
+    private int drainDemand;
 
     public IslandPairingQueue(int expected) {
         super(expected);
     }
 
+    /** Snapshot the attempt budget, never the contents: callbacks can change the FIFO. */
+    public int beginDrain() {
+        return drainDemand = size();
+    }
+
     @Override
     protected void rehash(int capacity) {
-        if (capacity < n && capacity < RETAINED_SLOTS) return;
+        if (capacity < n && (capacity < MIN_RETAINED
+                || n <= MAX_RETAINED && drainDemand >= maxFill / 4)) return;
         super.rehash(capacity);
     }
 }

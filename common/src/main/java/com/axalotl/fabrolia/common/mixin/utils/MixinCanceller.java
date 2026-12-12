@@ -138,7 +138,9 @@ public class MixinCanceller implements com.bawnorton.mixinsquared.api.MixinCance
             // error at best and silent duplicate state at worst.
             case "net.caffeinemc.mods.lithium.mixin.util.entity_movement_tracking.EntitySectionMixin":
 
-            // ClassInstanceMultiMapMixin owns the concurrent type index and wraps find.
+            // Fabrolia installs the concurrent type index at constructor return.
+            // Lithium's earlier byClass copy would be allocated and discarded.
+            case "net.caffeinemc.mods.lithium.mixin.collections.entity_by_type.ClassInstanceMultiMapMixin":
             case "net.caffeinemc.mods.lithium.mixin.collections.entity_filtering.ClassInstanceMultiMapMixin":
             case "com.ishland.vmp.mixins.general.collections.MixinTypeFilterableList":
 

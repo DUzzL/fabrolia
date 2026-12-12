@@ -91,7 +91,7 @@ public final class ConcurrentIdentitySet<E> extends AbstractSet<E> {
         }
 
         @SuppressWarnings("unchecked")
-        private static <E> IdentityKey<E> lookup(E referent) {
+        public static <E> IdentityKey<E> lookup(E referent) {
             if (!(referent instanceof Keyed keyed)) return new IdentityKey<>(referent);
             IdentityKey<?> key = keyed.fabrolia$identityKey();
             if (key.referent != referent) throw new IllegalArgumentException("foreign identity key");
