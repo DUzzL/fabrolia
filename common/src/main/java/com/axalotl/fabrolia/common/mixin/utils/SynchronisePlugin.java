@@ -1,5 +1,6 @@
 package com.axalotl.fabrolia.common.mixin.utils;
 
+import com.axalotl.fabrolia.common.utils.ProximityRosterTransform;
 import com.google.common.collect.ArrayListMultimap;
 import com.google.common.collect.Multimap;
 
@@ -187,6 +188,7 @@ public class SynchronisePlugin implements IMixinConfigPlugin {
 
     @Override
     public void acceptTargets(Set<String> myTargets, Set<String> otherTargets) {
+        ProximityRosterTransform.registerExtensionOnce();
     }
 
     @Override
@@ -196,6 +198,9 @@ public class SynchronisePlugin implements IMixinConfigPlugin {
 
     @Override
     public void preApply(String targetClassName, ClassNode targetClass, String mixinClassName, IMixinInfo mixinInfo) {
+        if (mixinClassName.endsWith(".server.PlayerMapMixin")) {
+            ProximityRosterTransform.markNativeMap(targetClass);
+        }
     }
 
     @Override
@@ -221,6 +226,9 @@ public class SynchronisePlugin implements IMixinConfigPlugin {
         // LevelChunk's game-event sections, ...) is pinned by no test, and narrowing it
         // unproven could silently drop a concurrency fix.
         rewriteFastutilInstantiations(targetClassName, targetClass);
+        if ("net.minecraft.server.level.ChunkMap".equals(targetClassName)) {
+            ProximityRosterTransform.registerExtensionOnce();
+        }
     }
 
     private void rewriteFastutilInstantiations(String targetClassName, ClassNode cls) {

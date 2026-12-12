@@ -285,7 +285,8 @@ class OrderIdWiringTest {
         }
         // IslandUnitOrderMixin ends the unit body at writes 1 and 2 (the two restores after write 0).
         assertEquals(3, domainWrites.size(), "currentDomain writes in runCoordinated");
-        int claim = firstCall(code, "tryClaimAutonomousWork");
+        // The unit takes its claim inside the copper container admission (CopperIslandClaims.tryUnit).
+        int claim = firstCall(code, "tryUnit");
         int capture = firstCall(code, "beginUnitCapture");
         int lastWork = firstCall(code, "sealPending");
         int acquire = code.indexOf(domainWrites.get(0));

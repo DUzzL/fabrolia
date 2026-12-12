@@ -80,7 +80,7 @@ class RoutedFenceLeaseTest {
         String commands = source("common/regions/IslandCommands.java");
         String drain = section(commands, "private static void fabrolia$drainRoutedBatchEntered",
                 "private static void execute");
-        int fence = drain.indexOf("boolean took = quiesceAllExcept(null);");
+        int fence = drain.indexOf("took = quiesceAllExcept(null);");
         int bodies = drain.indexOf("() -> execute(command));");
         int grant = drain.indexOf("IslandRegistry.PIsland lessee = mayLease && took ? leaseCandidate(fenced) : null;");
         int run = drain.indexOf("runLease(lessee, done);");
@@ -94,8 +94,11 @@ class RoutedFenceLeaseTest {
 
         // Plain boundaries only: the self-nudge task, the level drive head, the block-entity slot
         // and the post-tick drain. Main holds no island claim at any of them.
-        assertEquals(1, count(commands, "drainRoutedBatch(true)"),
+        assertEquals(1, count(commands, "scheduleRoutedDrain(sv, fut, true)"),
                 "the routed self-nudge is the only lease-capable drain in IslandCommands");
+        assertEquals(0, count(commands, "drainRoutedBatch(true)"), "no other drain of IslandCommands may lease");
+        assertEquals(1, count(commands, "scheduleRoutedDrain(server, receipt, false)"),
+                "a fenced continuation's nudge never grants a lease");
         String scheduler = source("common/regions/RegionScheduler.java");
         assertEquals(2, count(scheduler, "IslandCommands.drainRoutedBatch(true)"),
                 "the two post-tick drains may grant a lease");
@@ -164,7 +167,7 @@ class RoutedFenceLeaseTest {
                 "private static boolean commandWaiterParkedForGlobalFence(");
         assertTrue(park.contains("while (rs.globalFenceIntentMatches(receipt) && !fut.isDone())"),
                 "the second exit is the waiter's own future");
-        assertTrue(park.indexOf("GLOBAL_FENCE_PARK_ACKS.remove(owner, receipt)")
+        assertTrue(park.indexOf("worker.parkedCommandFence = null;")
                         > park.indexOf("while (rs.globalFenceIntentMatches(receipt) && !fut.isDone())"),
                 "the acknowledgement is removed before the waiter returns to its unit");
     }

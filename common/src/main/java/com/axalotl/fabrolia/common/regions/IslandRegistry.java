@@ -542,6 +542,13 @@ public final class IslandRegistry {
         public final java.util.Set<net.minecraft.server.level.ChunkHolder>
                 pendingBlockUpdates = java.util.concurrent.ConcurrentHashMap.newKeySet();
 
+        /**
+         * {@code System.nanoTime()} of this island's last own publication slot (a unit's chunk
+         * slot), 0 before the first. While it is recent the island is publishing on its own
+         * clock and Main's global drain only hands holders over.
+         */
+        public volatile long blockUpdateSlotNanos;
+
         /** Persistent entity trackers whose sendChanges clock is this island's L. */
         public final java.util.Set<IslandTrackedEntityAccess> pendingEntityUpdates =
                 new com.axalotl.fabrolia.common.parallelised.utils.ConcurrentIdentitySet<>();
@@ -578,6 +585,15 @@ public final class IslandRegistry {
          * commands, so a Main claim spin on it runs a queued routed batch.
          */
         public volatile boolean playerOrderParked;
+
+        /** A different unit can reserve this idle island for a native container interaction.
+         * Publication lends no authority on its own; callers must verify the actual claim. */
+        volatile PIsland containerClaimSource;
+
+        boolean hasRoutedWaiter() {
+            PIsland source = containerClaimSource;
+            return waitingOnRoutedCommand || source != null && source.waitingOnRoutedCommand;
+        }
         /** Diagnostics ONLY: artificial per-unit cost injected after the
          *  entity barrier (/fabrolia regions islanddebug <id> <ms>) — a
          *  deterministic overload for scheduler differentials (TPS slip,

@@ -18,11 +18,18 @@ import java.util.function.Consumer;
  * block-entity map writes (2026-10-06 production crash: a piston block event rehashed the map while
  * Main read it).
  *
- * <p>Holders on Main's lane (no live island owner) are published in place. Each island's holders are
- * published under one non-blocking claim of that island. A busy island receives them as unit-tail
- * hints instead and publishes them itself before its listener tail
- * ({@code fabrolia$flushIslandBlockUpdates}); the global token stays in the set, so a later pass
- * retries a holder whose island stops or retires before publishing it.
+ * <p>Holders on Main's lane (no live island owner) are published in place. An island that is ticking
+ * publishes its own holders at its chunk slot ({@code fabrolia$flushIslandBlockUpdates}, vanilla's
+ * {@code broadcastChangedChunks} position in the island's tick), so its block changes leave on the
+ * island's clock: one island tick after the block-event packets of the tick that made them. Main's
+ * pass runs at Main's phase, between two units of the island, and would send them up to a tick early;
+ * a client that simulates a piston from its block event then gets the final block before its own
+ * animation has finished pushing. Main therefore only hands such holders over. It publishes an
+ * island's holders itself, under one non-blocking claim, when the island is not publishing: the
+ * server is frozen (units are gated, vanilla's frozen tick still broadcasts), or the island's last
+ * slot is more than two of its tick periods old (no unit yet, a scheduled-tick HOLD, a fence). The
+ * global token stays in the set, so a later pass retries a holder whose island stops or retires
+ * before publishing it.
  */
 public final class GlobalBlockUpdateDrain {
 
@@ -33,12 +40,20 @@ public final class GlobalBlockUpdateDrain {
 
         boolean mainHolds(I island);
 
+        /**
+         * {@code true} while the island's own units publish its holders at their chunk slot; Main
+         * then hands over instead of publishing at its own phase.
+         */
+        default boolean publishesAtOwnSlot(I island) {
+            return false;
+        }
+
         /** Non-blocking claim; {@code false} means the island is busy and nothing is owned. */
         boolean tryClaim(I island);
 
         void release(I island);
 
-        /** The island publishes this holder at its next unit tail. */
+        /** The island publishes this holder at its next chunk slot. */
         void handOff(I island, H holder);
 
         void publish(H holder);
@@ -71,7 +86,7 @@ public final class GlobalBlockUpdateDrain {
                 for (H holder : holders) lane.publish(holder);
                 continue;
             }
-            if (!lane.tryClaim(island)) {
+            if (lane.publishesAtOwnSlot(island) || !lane.tryClaim(island)) {
                 for (H holder : holders) lane.handOff(island, holder);
                 continue;
             }
@@ -105,6 +120,26 @@ public final class GlobalBlockUpdateDrain {
         @Override
         public boolean mainHolds(IslandRegistry.PIsland island) {
             return runtime.currentThreadHoldsAllClaims() || IslandCommands.mainHolds(island);
+        }
+
+        @Override
+        public boolean publishesAtOwnSlot(IslandRegistry.PIsland island) {
+            var server = runtime.level.getServer();
+            // Frozen: units are gated at submit, and vanilla's frozen tick still broadcasts.
+            if (server == null || !server.tickRateManager().runsNormally()) return false;
+            long slot = island.blockUpdateSlotNanos;
+            // No slot yet: nothing has established this island's publication clock.
+            if (slot == 0L) return false;
+            long period = TemporalControl.effectiveTargetNanos(runtime, island);
+            CrossDimLinks.Coupling coupling = island.crossDimCoupling;
+            if (coupling != null && coupling.sharedTargetNanos > period) {
+                period = coupling.sharedTargetNanos;
+            }
+            // Main's pass falls anywhere inside the island's period, so a live island's slot is
+            // at most one period old here; the second period tolerates one late unit. Older than
+            // that the island is not reaching its slot (a HOLD skips it, a fence stops units)
+            // and Main's pass is the fallback publisher.
+            return System.nanoTime() - slot < 2 * period;
         }
 
         /**

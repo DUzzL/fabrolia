@@ -43,10 +43,18 @@ class RoutedCommandBlockWiringTest {
         String commands = source("common/regions/IslandCommands.java");
         String park = section(commands, "private static boolean routeAndPark",
                 "private static boolean parkCommandWaiterForGlobalFence");
-        assertTrue(park.contains("sv.schedule(new net.minecraft.server.TickTask(sv.getTickCount(), () -> {")
-                        && park.contains("if (!fut.isDone()) drainRoutedBatch(true);"),
-                "the routed drain nudge is a tick task skipped once its receipt is done");
+        // FIX11 Design 12 p3: the self-nudge is a plain Main boundary, so its batch may keep the
+        // fence as the island's lease.
+        assertTrue(park.contains("scheduleRoutedDrain(sv, fut, true)"),
+                "routeAndPark must schedule the routed drain via scheduleRoutedDrain");
         assertFalse(park.contains("sv.execute("), "never execute the routed drain inline");
+
+        String helper = section(commands, "private static void scheduleRoutedDrain(",
+                "private static void runLentRiddenBodies(");
+        assertTrue(helper.contains("server.schedule(new TickTask(server.getTickCount(), () -> {")
+                        && helper.contains("if (!receipt.isDone()) drainRoutedBatch(mayLease);"),
+                "the routed drain nudge is a tick task skipped once its receipt is done");
+        assertFalse(helper.contains("server.execute("), "never execute the routed drain inline");
     }
 
     @Test

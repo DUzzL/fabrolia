@@ -100,9 +100,9 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
 
     /**
      * Remember the owning island as well as vanilla's global broadcast set.
-     * The island publishes this holder before its listener tail acknowledges
-     * block prediction; the global slot remains a fallback for gap chunks,
-     * topology handoff, and changes produced outside an island turn.
+     * The island publishes this holder at its next chunk slot; the global slot
+     * remains a fallback for gap chunks, topology handoff, and an island that
+     * is not running units.
      */
     @Inject(method = "blockChanged", at = @At("TAIL"))
     private void fabrolia$queueIslandBlockUpdate(net.minecraft.core.BlockPos pos,
@@ -113,6 +113,8 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
         // holder publication below updates every watcher; this per-listener
         // journal also covers cross-island targets and VMP viewer filtering.
         AsyncIslandPlayerTicks.recordPredictedBlockChange(pos);
+        // The same correction for a packet body Main runs under an island's claim.
+        com.axalotl.fabrolia.common.regions.MainPacketBlockCorrections.record(pos);
 
         RegionizedServer runtime = RegionScheduler.forLevel(this.level);
         if (runtime == null || !runtime.asyncActive) {
@@ -181,11 +183,11 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
         }
     }
 
-    /** Publish pending holders owned by {@code island} before player ACKs. */
+    /** Publish pending holders owned by {@code island}: its chunk slot, or Main under its claim. */
     @Override
     public void fabrolia$flushIslandBlockUpdates(RegionizedServer runtime,
                                                   IslandRegistry.PIsland island) {
-        // Bound one owner-tail slice. A residual generation re-added below is
+        // Bound one publication slice. A residual generation re-added below is
         // always work for the next island unit, never another pass through the
         // same weakly-consistent CHM iterator.
         for (ChunkHolder holder : new ArrayList<>(island.pendingBlockUpdates)) {
@@ -1322,8 +1324,7 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
                     .fabrolia$forEachSpawnCountedPlayer((player, chunkKey) -> {
                         if (rs.islandOwnerOfChunk(chunkKey) == null) lanePlayerChunks.add(chunkKey);
                     });
-            laneChunkCount = com.axalotl.fabrolia.common.regions.NaturalSpawnChunks
-                    .candidates(lanePlayerChunks.iterator()).size();
+            laneChunkCount = NaturalSpawnChunks.count(lanePlayerChunks);
             islandSlots = rs.spawnCapLanes.sum(rs.islandRegistry().identitySnapshot(), null, false);
             stateChunkCount = laneChunkCount + islandSlots[SpawnCapLanes.CHUNKS];
         }
@@ -1501,9 +1502,7 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
             tickingChunkConsumer.accept(c);
         }
 
-        // The spawn future rides to the entity-phase barrier (one park covers
-        // max(spawn, entities)); a mob spawned mid-entity-phase takes its first tick
-        // next tick, as vanilla does for entities added during entityTickList iteration.
+        // Main joins the accepted flat spawn work before taking its entity-list cut.
         boolean rideAlong = !FabroliaConfig.disabled;
         CompletableFuture<Void> combined;
         if (rideAlong) {

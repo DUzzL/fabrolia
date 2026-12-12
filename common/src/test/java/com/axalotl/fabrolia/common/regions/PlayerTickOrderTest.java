@@ -389,7 +389,7 @@ class PlayerTickOrderTest {
                 "a routed body that can observe a player makes an observer and takes no lease while players are behind");
         int drain = routed.indexOf("private static void fabrolia$drainRoutedBatchEntered(boolean mayLease)");
         int defer = routed.indexOf("PlayerTickOrder.deferRouted(next.inv(), next.ownerTime(), deferNow)", drain);
-        int fence = routed.indexOf("boolean took = quiesceAllExcept(null);", drain);
+        int fence = routed.indexOf("took = quiesceAllExcept(null);", drain);
         assertTrue(defer > drain && fence > defer, "deferred bodies stay queued before the batch fence");
         assertTrue(unit.indexOf("PlayerTickOrder.afterPlayersLate(island);")
                         > unit.indexOf("AsyncIslandPlayerTicks.runLate(island);"),
