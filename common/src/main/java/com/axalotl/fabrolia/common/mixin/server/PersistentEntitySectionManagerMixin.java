@@ -1,10 +1,13 @@
 package com.axalotl.fabrolia.common.mixin.server;
 
 import com.axalotl.fabrolia.api.fastutil.Long2ObjectConcurrentHashMap;
+import com.axalotl.fabrolia.common.parallelised.utils.SpawnIndex;
 import it.unimi.dsi.fastutil.longs.Long2ObjectMap;
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import it.unimi.dsi.fastutil.longs.LongSet;
 import it.unimi.dsi.fastutil.longs.LongSets;
+import net.minecraft.server.level.ServerLevel;
+import net.minecraft.world.entity.Entity;
 import net.minecraft.world.level.entity.EntityAccess;
 import net.minecraft.world.level.entity.PersistentEntitySectionManager;
 import net.minecraft.world.level.entity.Visibility;
@@ -28,9 +31,18 @@ import java.util.concurrent.ConcurrentHashMap;
 @SuppressWarnings({"rawtypes", "unchecked"})
 @Mixin(PersistentEntitySectionManager.class)
 public abstract class PersistentEntitySectionManagerMixin<T extends EntityAccess> implements AutoCloseable,
+        SpawnIndex.ManagerBinding,
         com.axalotl.fabrolia.common.parallelised.utils.TickingChunksAccess,
         com.axalotl.fabrolia.common.parallelised.utils.LoadedPearlIndexAccess,
         com.axalotl.fabrolia.common.regions.NewlyTickingChunks.EntitySink {
+
+    @org.spongepowered.asm.mixin.Unique
+    private volatile ServerLevel fabrolia$spawnIndexLevel;
+
+    @Override
+    public void fabrolia$bindSpawnIndex(ServerLevel level) {
+        this.fabrolia$spawnIndexLevel = level;
+    }
 
     /** FIX11 26.4 (owner question 11): the level's stamps; set by {@code ServerLevelMixin} after construction. */
     @org.spongepowered.asm.mixin.Unique
@@ -290,9 +302,9 @@ public abstract class PersistentEntitySectionManagerMixin<T extends EntityAccess
      */
     @Inject(method = "startTracking(Lnet/minecraft/world/level/entity/EntityAccess;)V", at = @At("HEAD"))
     private void fabrolia$onStartTracking(EntityAccess entityAccess, CallbackInfo ci) {
-        if (!(entityAccess instanceof net.minecraft.world.entity.Entity entity)) return;
-        if (entity.level() instanceof net.minecraft.server.level.ServerLevel serverLevel) {
-            com.axalotl.fabrolia.common.parallelised.utils.SpawnIndex.onTrackingStart(serverLevel, entity);
+        ServerLevel level = this.fabrolia$spawnIndexLevel;
+        if (level != null && entityAccess instanceof Entity entity) {
+            SpawnIndex.onTrackingStart(level, entity);
         }
     }
 
@@ -307,9 +319,11 @@ public abstract class PersistentEntitySectionManagerMixin<T extends EntityAccess
      */
     @Inject(method = "stopTracking(Lnet/minecraft/world/level/entity/EntityAccess;)V", at = @At("HEAD"))
     private void fabrolia$onStopTracking(EntityAccess entityAccess, CallbackInfo ci) {
-        if (!(entityAccess instanceof net.minecraft.world.entity.Entity entity)) return;
-        if (entity.level() instanceof net.minecraft.server.level.ServerLevel serverLevel) {
-            com.axalotl.fabrolia.common.parallelised.utils.SpawnIndex.onTrackingEnd(serverLevel, entity);
+        // A departing entity can already name the destination. This event still
+        // belongs to the manager whose visible lookup is being changed.
+        ServerLevel level = this.fabrolia$spawnIndexLevel;
+        if (level != null && entityAccess instanceof Entity entity) {
+            SpawnIndex.onTrackingEnd(level, entity);
         }
     }
 }

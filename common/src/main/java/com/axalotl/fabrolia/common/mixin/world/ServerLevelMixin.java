@@ -3,9 +3,11 @@ package com.axalotl.fabrolia.common.mixin.world;
 import com.axalotl.fabrolia.common.ParallelProcessor;
 import com.axalotl.fabrolia.common.config.FabroliaConfig;
 import com.axalotl.fabrolia.common.parallelised.utils.FabroliaNavigationBatch;
+import com.axalotl.fabrolia.common.parallelised.utils.SpawnIndex;
 import com.axalotl.fabrolia.common.regions.RegionScheduler;
 import com.axalotl.fabrolia.api.utils.ConcurrentCollections;
 import com.axalotl.fabrolia.api.utils.SnapshotList;
+import com.llamalad7.mixinextras.injector.ModifyExpressionValue;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
@@ -30,6 +32,7 @@ import net.minecraft.world.level.*;
 import net.minecraft.world.level.dimension.DimensionType;
 import net.minecraft.world.level.dimension.end.EnderDragonFight;
 import net.minecraft.world.level.entity.EntityTickList;
+import net.minecraft.world.level.entity.PersistentEntitySectionManager;
 import net.minecraft.world.level.storage.WritableLevelData;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
@@ -133,6 +136,14 @@ public abstract class ServerLevelMixin extends Level implements WorldGenLevel,
 
     protected ServerLevelMixin(WritableLevelData levelData, ResourceKey<Level> dimension, RegistryAccess registryAccess, Holder<DimensionType> dimensionTypeRegistration, boolean isClientSide, int maxChainedNeighborUpdates) {
         super(levelData, dimension, registryAccess, dimensionTypeRegistration, isClientSide, maxChainedNeighborUpdates);
+    }
+
+    @ModifyExpressionValue(method = "<init>",
+            at = @At(value = "NEW", target = "net/minecraft/world/level/entity/PersistentEntitySectionManager"),
+            require = 1, allow = 1)
+    private PersistentEntitySectionManager<Entity> fabrolia$bindSpawnIndex(PersistentEntitySectionManager<Entity> manager) {
+        ((SpawnIndex.ManagerBinding) manager).fabrolia$bindSpawnIndex((ServerLevel) (Object) this);
+        return manager;
     }
 
     @Inject(method = "<init>", at = @At("RETURN"))

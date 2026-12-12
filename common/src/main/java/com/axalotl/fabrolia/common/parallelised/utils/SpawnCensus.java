@@ -59,9 +59,8 @@ import java.util.function.BiFunction;
  * <p><b>Self-heal:</b> the c2me chunk system can drop entities without firing
  * the mirrored seams (task #32). The 256-gt audit reuses the established
  * two-strike purge + ground-truth reconcile on the producer owner, and corrects
- * exclusively through per-entity {@link #update} calls — never by vector
- * surgery — so the ledger invariant survives every correction. Drift direction
- * until the audit lands is counts-too-high (spawn suppression), never runaway.
+ *  exclusively through per-entity {@link #update} calls — never by vector
+ *  surgery — so the ledger invariant survives every correction.
  */
 public final class SpawnCensus {
 
@@ -81,8 +80,9 @@ public final class SpawnCensus {
     /** Mixin duck on {@link Entity}: the last-applied census contribution. */
     public interface Ledger {
         Object fabrolia$censusLock();
-        boolean fabrolia$censusTracked();
-        void fabrolia$setCensusTracked(boolean tracked);
+        /** Level that owns the tracking entry and any recorded contribution, or null. */
+        ServerLevel fabrolia$censusLevel();
+        void fabrolia$setCensusLevel(ServerLevel level);
         long fabrolia$censusChunk();
         void fabrolia$setCensusChunk(long chunkKey);
         /** 0 = no contribution; else bits0-1 bucket (1 live, 2 corpse),
@@ -170,15 +170,24 @@ public final class SpawnCensus {
     // ---- events --------------------------------------------------------
 
     /** Single funnel: subtract the recorded contribution, re-evaluate, add the
-     *  new one. {@code tracked} is the SpawnIndex visibility fact (null = keep
-     *  the ledger's current tracked flag — used by move/flip events). */
+     *  new one. {@code tracked} is the SpawnIndex visibility fact (null = refresh
+     *  only if still tracked here). Index admission retires any previous level's
+     *  entry before passing true. */
     public static void update(ServerLevel level, Entity e, Boolean tracked) {
         if (!(e instanceof Ledger led) || level == null) {
             return;
         }
         synchronized (led.fabrolia$censusLock()) {
-            boolean t = tracked != null ? tracked : led.fabrolia$censusTracked();
-            led.fabrolia$setCensusTracked(t);
+            boolean t = tracked == null || tracked;
+            if (tracked != null && tracked) {
+                led.fabrolia$setCensusLevel(level);
+            } else if (led.fabrolia$censusLevel() != level) {
+                // Late refreshes and departures from an old level do not own
+                // the destination's ledger, even when the entity is reused.
+                return;
+            } else if (!t) {
+                led.fabrolia$setCensusLevel(null);
+            }
             int oldState = led.fabrolia$censusState();
             long oldChunk = led.fabrolia$censusChunk();
             int newState = 0;
@@ -801,19 +810,7 @@ public final class SpawnCensus {
                 .fabrolia$entityManager();
         var storage = ((TickingChunksAccess) em).fabrolia$sectionStorage();
         for (Entity e : SpawnIndex.getEntities(level)) {
-            RegionScheduler.runSuccessBodyIfHealthy(() -> {
-                if (e == null) return;
-                boolean gone = e.isRemoved()
-                        || !ParallelSpawnHelper.fabrolia$inSectionsTolerant(level, e);
-                if (!gone) {
-                    SpawnIndex.clearStrike(level, e);
-                    update(level, e, true);
-                } else if (SpawnIndex.strikeForPurge(level, e)
-                        && SpawnIndex.purge(level, e, x -> x.isRemoved()
-                                || !ParallelSpawnHelper.fabrolia$inSectionsTolerant(level, x))) {
-                    SpawnCensusDiag.onPurgeSections(e);
-                }
-            });
+            RegionScheduler.runSuccessBodyIfHealthy(() -> SpawnIndex.auditEntry(level, storage, e));
         }
         int[] healedSlot = new int[1];
         RegionScheduler.runSuccessBodyIfHealthy(
