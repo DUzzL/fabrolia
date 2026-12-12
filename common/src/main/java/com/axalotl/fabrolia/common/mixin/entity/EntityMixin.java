@@ -355,9 +355,22 @@ public abstract class EntityMixin implements ParallelProcessor.TickGuard, Region
                     || reason == Entity.RemovalReason.DISCARDED) {
                 return;
             }
-            throw new IllegalStateException(
-                    "portal-pending source received non-resolver removal: entity="
-                            + self + " reason=" + reason);
+            // An unload comes first in the serial order: the owner of an ender pearl logs out
+            // (PlayerList.remove saves the pearls, then removes them UNLOADED_WITH_PLAYER) or the
+            // chunk unloads while the transfer still waits for Main. Vanilla would have unloaded
+            // the entity before its portal tick, so the transfer is dropped and the entity is
+            // removed where it is (2026-12-12: a pearl thrown into a portal and a logout right
+            // after it stopped the server). Only when the transfer cannot be dropped any more
+            // (its body has started) does the old fail-stop remain.
+            if (reason == Entity.RemovalReason.UNLOADED_WITH_PLAYER
+                    || reason == Entity.RemovalReason.UNLOADED_TO_CHUNK) {
+                com.axalotl.fabrolia.common.regions.NetherPortalTransfers.cancelForLifecycle(self);
+            }
+            if (fabrolia$portalPending) {
+                throw new IllegalStateException(
+                        "portal-pending source received non-resolver removal: entity="
+                                + self + " reason=" + reason);
+            }
         }
         fabrolia$withPlayerLifecycleLease(
                 com.axalotl.fabrolia.common.regions.RegionalPlayerEntityTicksV2
