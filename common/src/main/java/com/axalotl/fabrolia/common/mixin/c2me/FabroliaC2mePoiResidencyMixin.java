@@ -17,14 +17,16 @@ import java.util.concurrent.CompletableFuture;
  */
 @Mixin(targets = "com.ishland.c2me.rewrites.chunksystem.common.statuses.ReadFromDisk", remap = false)
 public abstract class FabroliaC2mePoiResidencyMixin {
+    // Minecraft 26.4: SectionStorage.prefetch takes the chunk's x and z (26.3: a ChunkPos), and
+    // C2ME's 26.4 build calls that overload here.
     @WrapOperation(
             method = "lambda$invokeInitialChunkRead$3",
             at = @At(value = "INVOKE",
-                    target = "Lnet/minecraft/world/entity/ai/village/poi/PoiManager;prefetch(Lnet/minecraft/world/level/ChunkPos;)Ljava/util/concurrent/CompletableFuture;"),
+                    target = "Lnet/minecraft/world/entity/ai/village/poi/PoiManager;prefetch(II)Ljava/util/concurrent/CompletableFuture;"),
             require = 1)
     private static CompletableFuture<?> fabrolia$beginPoiResidency(
-            PoiManager manager, ChunkPos chunk, Operation<CompletableFuture<?>> original) {
-        ((FabroliaPoiLoadGate) manager).fabrolia$beginPoiResidency(chunk.pack());
-        return original.call(manager, chunk);
+            PoiManager manager, int chunkX, int chunkZ, Operation<CompletableFuture<?>> original) {
+        ((FabroliaPoiLoadGate) manager).fabrolia$beginPoiResidency(ChunkPos.pack(chunkX, chunkZ));
+        return original.call(manager, chunkX, chunkZ);
     }
 }
