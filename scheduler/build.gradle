@@ -1,0 +1,23 @@
+plugins {
+    id 'java-library'
+}
+
+java {
+    toolchain.languageVersion = JavaLanguageVersion.of(project.java_version)
+}
+
+base.archivesName = 'fabrolia-scheduler'
+
+jar {
+    manifest.attributes('Automatic-Module-Name': 'com.axalotl.fabrolia.scheduler',
+                        'FMLModType': 'GAMELIBRARY')
+}
+
+repositories { mavenCentral() }
+
+dependencies {
+    testImplementation 'org.junit.jupiter:junit-jupiter:5.9.1'
+    testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+}
+
+test { useJUnitPlatform() }
