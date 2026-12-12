@@ -77,7 +77,14 @@ public abstract class FunctionPartition {
          * pass (counted, reported); its owner passes it from its next tick on.
          */
         private boolean stillOwned(Entity e) {
-            if (partition.owns(e)) return true;
+            // The entity's own chunk too: its region key moves only with its own tick, so after a
+            // push, a knockback or a teleport its position can already lie in another owner's chunk,
+            // and a line reading blocks around it (a location predicate, positioned ~ ~ ~) would
+            // reach that chunk.
+            if (partition.owns(e) && (!(e.level() instanceof ServerLevel level)
+                    || partition.ownsChunk(level, e.chunkPosition().x(), e.chunkPosition().z()))) {
+                return true;
+            }
             LOST_MEMBERS.increment();
             ThrottledLog.warn(LOGGER, "function-partition-lost-member", e.getType() + "/" + partition.describe(),
                     "[functions] {} #{} left partition {} between the pass's opening and its line; it is not run"
