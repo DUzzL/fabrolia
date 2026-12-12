@@ -103,9 +103,11 @@ class RiddenTreeLendWiringTest {
     void theLendIsOnByDefaultAndMarkedOnlyOnRiddenTrees() throws Exception {
         String commands = source("IslandCommands.java");
         assertTrue(commands.contains("System.getProperty(\"fabrolia.riddenLend\", \"true\")"));
-        assertEquals(1, count(commands, "inv.riddenLend = RIDDEN_LEND;"));
+        // A unit that holds a copper container window keeps the fence (FenceParkLendWiringTest).
+        assertEquals(1, count(commands, "inv.riddenLend = RIDDEN_LEND && !window;"));
+        assertEquals(1, count(commands, "inv.riddenLend = "));
         String route = section(commands, "static boolean routeEntityOrdinal(", "static final boolean RIDDEN_LEND =");
-        assertTrue(route.contains("inv.riddenLend = RIDDEN_LEND;"), "only routeEntityOrdinal marks a body lendable");
+        assertTrue(route.contains("inv.riddenLend = RIDDEN_LEND && !window;"), "only routeEntityOrdinal marks a body lendable");
     }
 
     private static String section(String text, String from, String to) {
