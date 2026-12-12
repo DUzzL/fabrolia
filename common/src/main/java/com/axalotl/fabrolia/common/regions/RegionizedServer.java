@@ -4477,6 +4477,12 @@ public final class RegionizedServer {
             RegionScheduler.queueMainSyncFencedTick(e, () -> fabrolia$admitFencedTick(e, lvl), null);
             return;
         }
+        // FIX11 26.4 (GitHub pull request #4): a tree that carries a player ticks at this place
+        // of the serial pass, on Main, instead of after the island's unit.
+        if (containsPlayerTick && !directPlayer && !ParallelProcessor.requiresMainThreadBesidesPlayers(e)
+                && RegionScheduler.tryTickRiddenTreeInOrder(this, region, e)) {
+            return;
+        }
         if (containsPlayerTick || ParallelProcessor.requiresMainThread(e)) {
             RegionScheduler.queueMainSyncTick(e);
             return;

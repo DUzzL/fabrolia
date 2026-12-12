@@ -177,6 +177,9 @@ public abstract class ServerLevelMixin extends Level implements WorldGenLevel,
                                                 long gameTime, int maxTicks,
                                                 java.util.function.BiConsumer<net.minecraft.core.BlockPos, T> ticker,
                                                 Operation<Void> original) {
+        // FIX11 26.4 step 6: Main's scheduled-tick slot of this level starts; later input changes are visible to
+        // the scheduled ticks from the next tick (NewlyTickingChunks).
+        com.axalotl.fabrolia.common.regions.NewlyTickingChunks.atSchedSlot(this.getLevel());
         RegionScheduler.runSuccessBodyIfHealthy(() -> {
             if (com.axalotl.fabrolia.common.regions.IslandScheduledTicks
                     .slotPartitionedAsync(

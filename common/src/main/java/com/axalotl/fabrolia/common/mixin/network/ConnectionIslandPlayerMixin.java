@@ -180,6 +180,24 @@ public abstract class ConnectionIslandPlayerMixin
         }
     }
 
+    /**
+     * FIX11 26.4 (owner question 13): the check after the listener tick. A connection whose
+     * listener tick of this tick ran outside the connection loop on a channel still open after it
+     * stays until the next tick ({@link AsyncIslandPlayerTicks#connectedForConnectionTick}).
+     */
+    @WrapOperation(
+            method = "tick()V",
+            at = @At(value = "INVOKE",
+                    target = "Lnet/minecraft/network/Connection;isConnected()Z",
+                    ordinal = 0),
+            require = 1,
+            allow = 1)
+    private boolean fabrolia$connectedAfterListenerTick(Connection connection,
+                                                       Operation<Boolean> original) {
+        return AsyncIslandPlayerTicks.connectedForConnectionTick(
+                connection, original.call(connection), false);
+    }
+
     @WrapOperation(
             method = "channelRead0(Lio/netty/channel/ChannelHandlerContext;"
                     + "Lnet/minecraft/network/protocol/Packet;)V",

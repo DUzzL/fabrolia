@@ -148,11 +148,13 @@ class RoutedFenceLeaseTest {
                         && decision.contains("LEASE_IDLE_NANOS ? END_IDLE")
                         && decision.contains("LEASE_MAX_NANOS ? END_MAX"),
                 "every lease end bound is in the decision");
-        // Exactly three routed execution sites: the fenced batch, the bounded drain of Main's
-        // player-order waits (FIX11 c5) and the leased loop.
+        // Exactly four routed execution sites: the fenced batch, the bounded drain of Main's
+        // player-order waits (FIX11 c5), the leased loop, and FIX11 item 4's lend (a ridden-tree
+        // body under its own island's lent claim, pinned by RiddenTreeLendWiringTest).
         assertEquals(3, count(commands, "execute(command)") + count(commands, "execute(posted)")
                 + count(commands, "execute(owned)"));
-        assertEquals(3, count(commands, "() -> execute("));
+        assertEquals(1, count(commands, "() -> execute(rc)"));
+        assertEquals(4, count(commands, "() -> execute("));
     }
 
     @Test

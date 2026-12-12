@@ -48,6 +48,29 @@ public final class IslandBlockEvents {
      *  positions may join its drain (a seam machine's cross-island posts
      *  must take the shared set → partition → the true owner's stash). */
     static final ThreadLocal<IslandRegistry.PIsland> CAPTURING_ISLAND = new ThreadLocal<>();
+    /** FIX11 d12: the island a routed command body belongs to, bound on the thread that runs
+     *  the body (Main) for exactly the body. The island's coordinator is parked for the body,
+     *  so in vanilla terms the body runs at the island's current phase: its posts for the
+     *  island's own positions join the open unit capture (same-tick drain, as an inline body's
+     *  posts do), or the next-unit stash once the capture is closed (vanilla: a post after
+     *  runBlockEvents runs in the next tick). Before d12 they took the shared set and reached
+     *  the island one unit late (a command block's {@code execute ... run setblock} drove a
+     *  piston one tick late). Other positions keep the shared-set path. */
+    private static final ThreadLocal<IslandRegistry.PIsland> ROUTED_OWNER = new ThreadLocal<>();
+
+    /** Binds {@code owner} as the routed body's island; returns the previous binding. */
+    static IslandRegistry.PIsland enterRoutedBody(IslandRegistry.PIsland owner) {
+        IslandRegistry.PIsland previous = ROUTED_OWNER.get();
+        if (owner == null) ROUTED_OWNER.remove();
+        else ROUTED_OWNER.set(owner);
+        return previous;
+    }
+
+    /** Restores the binding {@link #enterRoutedBody} returned. */
+    static void exitRoutedBody(IslandRegistry.PIsland previous) {
+        if (previous == null) ROUTED_OWNER.remove();
+        else ROUTED_OWNER.set(previous);
+    }
 
     /** Vanilla's pending identity remains admitted across queue transfers,
      * island stashes and capture, until its single-event dequeue. Keeping
@@ -64,13 +87,18 @@ public final class IslandBlockEvents {
     /** The level lock is held; queue transfer never executes a callback. */
     private static boolean captureLocalEntered(ServerLevel level, BlockEventData ev) {
         Thread t = Thread.currentThread();
-        IslandRegistry.PIsland ctx = null;
-        if (CAPTURING.get()) {
-            ctx = CAPTURING_ISLAND.get();
-        } else if (t instanceof RegionWorkerThread w) {
-            EpochDomain d = w.currentRegion != null && w.currentRegion.domain != null
-                    ? w.currentRegion.domain : w.currentDomain;
-            ctx = d != null ? d.owner : null;
+        // FIX11 d12: a routed body's island (see ROUTED_OWNER) comes first, whichever thread
+        // runs the body.
+        IslandRegistry.PIsland ctx = ROUTED_OWNER.get();
+        final boolean routed = ctx != null;
+        if (!routed) {
+            if (CAPTURING.get()) {
+                ctx = CAPTURING_ISLAND.get();
+            } else if (t instanceof RegionWorkerThread w) {
+                EpochDomain d = w.currentRegion != null && w.currentRegion.domain != null
+                        ? w.currentRegion.domain : w.currentDomain;
+                ctx = d != null ? d.owner : null;
+            }
         }
         if (ctx == null || ctx.retired) {
             return false; // main/global context: shared set → partition → stamp
@@ -84,7 +112,7 @@ public final class IslandBlockEvents {
         if (rs == null || ownerIsland(rs, ev) != ctx) {
             return false;
         }
-        if (CAPTURING.get()) {
+        if (routed ? ctx.unitCaptureOpen : CAPTURING.get()) {
             ctx.captureUnitBlockEvent(ev);
         } else {
             ctx.stashNextUnitEvent(ev);
@@ -95,6 +123,7 @@ public final class IslandBlockEvents {
     public static void beginUnitCapture(IslandRegistry.PIsland island) {
         CAPTURING.set(Boolean.TRUE);
         CAPTURING_ISLAND.set(island);
+        if (island != null) island.unitCaptureOpen = true;
     }
 
     /** End capture; any leftovers (unit aborted before its event segment)
@@ -107,6 +136,9 @@ public final class IslandBlockEvents {
         if (island == null) return;
         BlockEventQueueAccess acc = (BlockEventQueueAccess) level;
         synchronized (acc.fabrolia$blockEventLock()) {
+            // FIX11 d12: closed under the lock a routed body's enqueue reads it under, so no
+            // routed post can join the capture after its leftovers were taken.
+            island.unitCaptureOpen = false;
             ArrayList<BlockEventData> leftovers = island.takeCapturedBlockEvents();
             if (leftovers != null) {
                 for (BlockEventData ev : leftovers) {

@@ -3,6 +3,7 @@ package com.axalotl.fabrolia.common.regions;
 import com.axalotl.fabrolia.common.ParallelProcessor;
 import com.axalotl.fabrolia.common.config.FabroliaConfig;
 import net.minecraft.core.BlockPos;
+import net.minecraft.network.Connection;
 import net.minecraft.network.PacketListener;
 import net.minecraft.network.protocol.Packet;
 import net.minecraft.network.protocol.PacketFlow;
@@ -96,6 +97,61 @@ public final class AsyncIslandPlayerTicks {
     /** FIX11 c5 (item 7): the part of {@link #LANDED_SKIP_HANDOFFS} landed before the skip wait. */
     static final LongAdder LANDED_SKIP_HANDOFFS_BEFORE_WAIT = new LongAdder();
     static final LongAdder SKIP_HANDOFF_MISSES = new LongAdder();
+    /**
+     * FIX11 26.4 (owner question 13, the logout tick): vanilla's connection loop ticks a listener
+     * only while its channel is open and drops a closed one before its listener tick, so the
+     * disconnect tick has the entity body without doTick; {@code Connection.tick} drops a channel
+     * that closed during the listener tick right after it, in the same tick. A listener tick that
+     * runs outside that loop (an island's late half, which runs before Main's connection
+     * tick) makes both checks around it, and a channel still open after it counts as open for this
+     * tick's connection loop: a close in between is handled in the next tick, as in vanilla when the
+     * channel closes after the loop. Switch: {@code -Dfabrolia.d12.closedListener=false} (the d7L
+     * order).
+     */
+    static final boolean CLOSED_LISTENER_SKIP =
+            Boolean.parseBoolean(System.getProperty("fabrolia.d12.closedListener", "true"));
+    /** Owner question 13: listener ticks skipped because the channel had already closed. */
+    static final LongAdder CLOSED_LISTENER_SKIPS = new LongAdder();
+    /**
+     * Owner question 13: closed connections Main's connection loop kept for one more tick because
+     * their listener tick of this tick ran outside the loop on a channel still open after it.
+     */
+    static final LongAdder CLOSED_LISTENER_DEFERRALS = new LongAdder();
+    /**
+     * Owner question 13 (diagnostic): disconnects handled in a tick whose listener tick ran outside
+     * the connection loop on a channel still open after it (a kick, which vanilla also handles at
+     * once, or a close the deferral did not cover).
+     */
+    static final LongAdder DISCONNECTS_AFTER_ISLAND_LISTENER = new LongAdder();
+    /**
+     * Owner question 13 (diagnostic): listener ticks outside the loop that ran on an open channel which was
+     * closed after them (vanilla's {@code Connection.tick} then drops it in the same tick).
+     */
+    static final LongAdder CLOSED_LISTENER_CLOSED_DURING = new LongAdder();
+    /**
+     * Owner question 13: listener ticks outside the loop that ran on a channel already closed, because the
+     * connection loop of their tick had found it open before (vanilla ran the listener tick there).
+     */
+    static final LongAdder CLOSED_LISTENER_AFTER_LOOP = new LongAdder();
+    /**
+     * Owner question 13 (diagnostic): closed connections of a live player that Main's connection loop drops
+     * (not kept), by the state of the player's turn of this tick: no listed island; its listener turn of this
+     * tick already ran outside the loop (run or skipped); no such turn yet but its island finished the tick;
+     * no such turn yet and its island has not finished the tick (the player then loses E and D of the tick).
+     */
+    static final LongAdder CLOSED_LOOP_DROPS_NO_ISLAND = new LongAdder();
+    static final LongAdder CLOSED_LOOP_DROPS_TURN_DONE = new LongAdder();
+    static final LongAdder CLOSED_LOOP_DROPS_UNIT_DONE = new LongAdder();
+    static final LongAdder CLOSED_LOOP_DROPS_UNIT_OPEN = new LongAdder();
+    /** Owner question 13: Main's waits for the island turn of a player whose channel closed. */
+    static final LongAdder CLOSED_TURN_WAITS = new LongAdder();
+    static final LongAdder CLOSED_TURN_WAIT_NANOS = new LongAdder();
+    static final AtomicLong CLOSED_TURN_WAIT_MAX_NANOS = new AtomicLong();
+    /** Owner question 13: such waits that ended at their bound (the player then loses that E). */
+    static final LongAdder CLOSED_TURN_TIMEOUTS = new LongAdder();
+    /** Owner question 13: not waited for, the island lags or Main held a claim or a fence. */
+    static final LongAdder CLOSED_TURN_LAGGING = new LongAdder();
+    static final LongAdder CLOSED_TURN_SKIPS = new LongAdder();
     /** FIX11 c4 (diagnostic): a recorded cut turn of another tick, dropped at the landing. */
     static final LongAdder CUT_TURN_STALE = new LongAdder();
     /** FIX11 c4 (diagnostic): a cut turn whose handoff was staged by a lifecycle body (not recorded). */
@@ -254,6 +310,24 @@ public final class AsyncIslandPlayerTicks {
         long causalRoutedCutoff;
         int lastIslandListenerServerTick = Integer.MIN_VALUE;
         ServerPlayer lastIslandListenerPlayer;
+        /**
+         * Owner question 13: the server tick (and player) through whose connection loop the channel
+         * counts as open, because a listener tick of that tick ran outside the loop and the channel
+         * was still open after it.
+         */
+        int connectedThroughTick = Integer.MIN_VALUE;
+        ServerPlayer connectedThroughPlayer;
+        /**
+         * Owner question 13 (diagnostic): the server tick of this player's last listener turn outside the
+         * connection loop (run or skipped), under this monitor.
+         */
+        int listenerTurnTick = Integer.MIN_VALUE;
+        /**
+         * Owner question 13: the server tick whose connection loop found this player's channel open (vanilla
+         * then runs its listener tick); a listener turn of that tick outside the loop that comes after it runs
+         * once even if the channel closed since. Under this monitor; consumed by that turn.
+         */
+        int loopOpenTick = Integer.MIN_VALUE;
         volatile IslandRegistry.PIsland listedIsland;
         volatile boolean eligible;
         /** Exact self-tracker generation and authorized cadence, under this monitor. */
@@ -1704,8 +1778,12 @@ public final class AsyncIslandPlayerTicks {
                     pending.state.lastIslandListenerServerTick = server.getTickCount();
                     pending.state.lastIslandListenerPlayer = pending.player;
                 }
-                sendPredictedBlockCorrections(pending);
-                pending.listener.tick();
+                // Owner question 13: the connection loop's checks around the listener tick. The
+                // obligation of this tick is consumed either way.
+                tickListenerAsConnectionLoop(pending.state, pending.listener, server, () -> {
+                    sendPredictedBlockCorrections(pending);
+                    pending.listener.tick();
+                });
                 // doTick is this player's entity body; unlike the regional
                 // tickEntity path it has no outer departure-visibility closer.
                 // The queued transfer stays reserved, but source tracking must
@@ -1778,6 +1856,190 @@ public final class AsyncIslandPlayerTicks {
                 FailStops.rethrow(publishFatalFailure(failure));
             }
             return true;
+    }
+
+    /**
+     * Owner question 13: a listener tick outside vanilla's connection loop, with that loop's two
+     * checks. A closed channel skips it (counted), as {@code ServerConnectionListener.tick} drops a
+     * closed connection before {@code Connection.tick}. A channel that closed during it is dropped by
+     * Main's loop of this tick, as {@code Connection.tick} does right after the listener tick. A
+     * channel still open after it counts as open for this tick's loop
+     * ({@link #connectedForConnectionTick}). Reads the connection itself: the listener's
+     * {@code isAcceptingMessages} also refuses while it waits for the switch to configuration, and
+     * the loop ticks it then.
+     *
+     * @return whether the listener tick ran
+     */
+    private static boolean tickListenerAsConnectionLoop(PlayerState state,
+                                                        ServerGamePacketListenerImpl listener,
+                                                        MinecraftServer server, Runnable tick) {
+        if (!CLOSED_LISTENER_SKIP) {
+            tick.run();
+            return true;
+        }
+        Connection connection = ((com.axalotl.fabrolia.common.mixin.network
+                .ServerCommonPacketListenerAccessor) listener).fabrolia$getConnection();
+        int turnTick = server.getTickCount();
+        synchronized (state) {
+            state.listenerTurnTick = turnTick;
+        }
+        if (!connection.isConnected()) {
+            // The loop of this tick may already have passed this connection as open (the island's late half
+            // runs after Main's connection loop): vanilla ran the listener tick there, so it runs here once.
+            // Main records the open check right after reading it, so only a close inside that gap of a few
+            // instructions is still taken as closed before the loop.
+            boolean loopSawOpen;
+            synchronized (state) {
+                loopSawOpen = state.loopOpenTick == turnTick;
+                if (loopSawOpen) state.loopOpenTick = Integer.MIN_VALUE;
+            }
+            if (!loopSawOpen) {
+                CLOSED_LISTENER_SKIPS.increment();
+                return false;
+            }
+            CLOSED_LISTENER_AFTER_LOOP.increment();
+            tick.run();
+            return true;
+        }
+        tick.run();
+        if (connection.isConnected()) {
+            synchronized (state) {
+                state.connectedThroughTick = server.getTickCount();
+                state.connectedThroughPlayer = listener.player;
+            }
+        } else {
+            CLOSED_LISTENER_CLOSED_DURING.increment();
+        }
+        return true;
+    }
+
+    /**
+     * Owner question 13, physical Main right before its connection loop of T: vanilla runs every
+     * player's entity body of T before that loop drops a closed connection. A player whose channel
+     * closed and whose island has not finished its unit of T is waited for (bounded by
+     * {@link PlayerTickOrder#WAIT_NANOS}, counted), so that island runs its E of T and skips its
+     * listener tick on the closed channel before the loop removes it. An island lagging by more than
+     * {@link PlayerTickOrder#ACTIVE_TICKS} is not waited for (counted).
+     */
+    public static void awaitClosedPlayerTurns(MinecraftServer server) {
+        if (!CLOSED_LISTENER_SKIP || server == null) return;
+        long t = MainClock.tick();
+        if (t == Long.MIN_VALUE) return;
+        List<IslandRegistry.PIsland> islands = null;
+        for (ServerPlayer player : server.getPlayerList().getPlayers()) {
+            ServerGamePacketListenerImpl listener = player.connection;
+            if (listener == null || player.hasDisconnected()) continue;
+            Connection connection = ((com.axalotl.fabrolia.common.mixin.network
+                    .ServerCommonPacketListenerAccessor) listener).fabrolia$getConnection();
+            if (connection.isConnected()) continue;
+            PlayerState state = ((AsyncIslandListenerAccess) listener).fabrolia$asyncIslandPlayerState();
+            IslandRegistry.PIsland island = state == null ? null : state.listedIsland;
+            if (island == null || island.retired || island.logicalTick >= t) continue;
+            if (island.logicalTick < t - PlayerTickOrder.ACTIVE_TICKS) {
+                CLOSED_TURN_LAGGING.increment();
+                continue;
+            }
+            if (islands == null) islands = new java.util.ArrayList<>(2);
+            if (!islands.contains(island)) islands.add(island);
+        }
+        if (islands == null) return;
+        if (RegionWorkerPool.currentThreadCausalOwnerOrNull() != null
+                || IslandCommands.fenceWindowHeld() || IslandCommands.mainHoldsAnyClaim()) {
+            CLOSED_TURN_SKIPS.increment();
+            return;
+        }
+        long start = System.nanoTime();
+        long deadline = start + PlayerTickOrder.WAIT_NANOS;
+        CLOSED_TURN_WAITS.increment();
+        while (closedTurnPending(islands, t)) {
+            if (System.nanoTime() - deadline > 0 || !RegionScheduler.poolRunning()) {
+                CLOSED_TURN_TIMEOUTS.increment();
+                break;
+            }
+            RegionScheduler.throwWorkerFailureIfAny();
+            IslandCommands.drainMainChunkServices();
+            RegionScheduler.drainMainSyncOutOfPhase();
+            IslandCommands.drainRoutedBatchUntil(deadline);
+            java.util.concurrent.locks.LockSupport.parkNanos(20_000L);
+        }
+        long waited = System.nanoTime() - start;
+        CLOSED_TURN_WAIT_NANOS.add(waited);
+        CLOSED_TURN_WAIT_MAX_NANOS.accumulateAndGet(waited, Math::max);
+    }
+
+    private static boolean closedTurnPending(List<IslandRegistry.PIsland> islands, long t) {
+        for (IslandRegistry.PIsland island : islands) {
+            if (!island.retired && island.logicalTick < t) return true;
+        }
+        return false;
+    }
+
+    /**
+     * Owner question 13, physical Main, the {@code isConnected} checks of
+     * {@code ServerConnectionListener.tick} and {@code Connection.tick}: a closed channel whose
+     * listener tick of this server tick ran outside the loop on a channel still open after it counts
+     * as open until the next tick. Its player then gets the entity body of the next tick and loses
+     * that tick's listener tick, as in vanilla when the channel closes after the loop. A disconnect
+     * already handled, or a player whose session already ends, is never kept.
+     *
+     * @param loop the loop's check (counted), not {@code Connection.tick}'s after the listener tick
+     */
+    public static boolean connectedForConnectionTick(Connection connection, boolean connected, boolean loop) {
+        if (!CLOSED_LISTENER_SKIP) return connected;
+        if (connected) {
+            if (loop) noteLoopOpen(connection);
+            return true;
+        }
+        if (!(connection.getPacketListener() instanceof ServerGamePacketListenerImpl game)) return false;
+        ServerPlayer player = game.player;
+        PlayerState state = ((AsyncIslandListenerAccess) game).fabrolia$asyncIslandPlayerState();
+        if (player == null || state == null || player.hasDisconnected()) return false;
+        MinecraftServer server = ((com.axalotl.fabrolia.common.mixin.network
+                .ServerCommonPacketListenerAccessor) game).fabrolia$getServer();
+        if (server == null || !RegionalPlayerEntityTicksV2.isPhysicalServerThread(server)) return false;
+        int turnTick;
+        synchronized (state) {
+            turnTick = state.listenerTurnTick;
+            if (state.mainDisconnectPending || state.connectedThroughPlayer != player
+                    || state.connectedThroughTick != server.getTickCount()) {
+                if (loop) countLoopDrop(state, turnTick == server.getTickCount());
+                return false;
+            }
+        }
+        if (loop) CLOSED_LISTENER_DEFERRALS.increment();
+        return true;
+    }
+
+    /**
+     * Owner question 13, physical Main, the connection loop's check found the channel open: vanilla runs this
+     * connection's listener tick now, so a listener turn of this tick outside the loop that comes later runs
+     * even if the channel closed in between ({@link #tickListenerAsConnectionLoop}).
+     */
+    private static void noteLoopOpen(Connection connection) {
+        if (!(connection.getPacketListener() instanceof ServerGamePacketListenerImpl game)) return;
+        PlayerState state = ((AsyncIslandListenerAccess) game).fabrolia$asyncIslandPlayerState();
+        if (state == null) return;
+        MinecraftServer server = ((com.axalotl.fabrolia.common.mixin.network
+                .ServerCommonPacketListenerAccessor) game).fabrolia$getServer();
+        if (server == null) return;
+        synchronized (state) {
+            state.loopOpenTick = server.getTickCount();
+        }
+    }
+
+    /** Owner question 13 (diagnostic): classifies a closed connection Main's loop drops. */
+    private static void countLoopDrop(PlayerState state, boolean turnThisTick) {
+        IslandRegistry.PIsland island = state.listedIsland;
+        long t = MainClock.tick();
+        if (island == null) {
+            CLOSED_LOOP_DROPS_NO_ISLAND.increment();
+        } else if (turnThisTick) {
+            CLOSED_LOOP_DROPS_TURN_DONE.increment();
+        } else if (t != Long.MIN_VALUE && island.logicalTick >= t) {
+            CLOSED_LOOP_DROPS_UNIT_DONE.increment();
+        } else {
+            CLOSED_LOOP_DROPS_UNIT_OPEN.increment();
+        }
     }
 
     /**
@@ -2834,8 +3096,23 @@ public final class AsyncIslandPlayerTicks {
         }
         if (NetherPortalPlayerAccess.deferDisconnect(listener,
                 () -> runPhysicalMainDisconnect(listener, server, disconnect))) return;
+        noteDisconnectAfterIslandListener(listener, server);
         MainDisconnectScope scope = beginPhysicalMainDisconnect(listener, server);
         scope.execute(disconnect);
+    }
+
+    /** Owner question 13 (diagnostic): see {@link #DISCONNECTS_AFTER_ISLAND_LISTENER}. */
+    private static void noteDisconnectAfterIslandListener(
+            ServerGamePacketListenerImpl listener, MinecraftServer server) {
+        if (listener == null || listener.player == null) return;
+        PlayerState state = ((AsyncIslandListenerAccess) listener).fabrolia$asyncIslandPlayerState();
+        if (state == null) return;
+        synchronized (state) {
+            if (state.connectedThroughPlayer == listener.player
+                    && state.connectedThroughTick == server.getTickCount()) {
+                DISCONNECTS_AFTER_ISLAND_LISTENER.increment();
+            }
+        }
     }
 
     private static void finishPhysicalMainDisconnect(

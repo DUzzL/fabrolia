@@ -561,6 +561,17 @@ public final class IslandRegistry {
          *  safe without taking the claim; topology/save spins instead drain
          *  the routed batch so the waiter can resume and finish its unit. */
         public volatile boolean waitingOnRoutedCommand;
+        /** FIX11 d12: this island's unit capture is open ({@link IslandBlockEvents#beginUnitCapture}
+         *  to {@link IslandBlockEvents#endUnitCapture}), the window in which its own block events
+         *  join the unit's drain. Written by the coordinator, read by Main for a routed body of
+         *  this island while the coordinator is parked for it. */
+        public volatile boolean unitCaptureOpen;
+        /** FIX11 item 4: the lend state ({@code IslandCommands.Invocation.lend}) of the routed
+         *  ridden-tree receipt whose body Main runs under this island's claim, lent by the parked
+         *  coordinator ({@code IslandCommands.runUnderLentClaim}); null when no lend is open (one
+         *  at a time). Written by Main only: set before the claim ledger names Main, cleared after
+         *  it names the coordinator again. */
+        public volatile Object riddenLend;
         /**
          * FIX11 c4: the unit is parked before its entity phase for the player order
          * ({@link PlayerTickOrder#beforeEntityPhase}); it waits for other islands' routed

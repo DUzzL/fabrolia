@@ -185,6 +185,75 @@ class BlockEventPendingParityTest {
         }
     }
 
+    /** FIX11 d12: a routed body runs on Main while its island's coordinator is parked inside
+     *  the unit; its post for the island's own position joins the open unit capture, so the
+     *  unit's own drain runs it (vanilla: the same tick's runBlockEvents). */
+    @Test
+    void routedBodyPostJoinsTheOwnersOpenUnitCapture() throws Exception {
+        try (Fixture f = new Fixture(true)) {
+            IslandBlockEvents.beginUnitCapture(f.island);
+            try {
+                routed(f.island, () -> f.post(1));
+                assertTrue(f.level.events.isEmpty(), "an own-position routed post bypasses the shared set");
+                assertEquals(0, f.island.eventStashDepths()[1], "the capture is open: not the next unit");
+                IslandBlockEvents.runIslandEvents(f.runtime, f.island, f.island.domain);
+                assertEquals(List.of(1), f.level.ran);
+            } finally {
+                IslandBlockEvents.endUnitCapture(f.level);
+            }
+            assertTrue(f.level.pending.isEmpty());
+        }
+    }
+
+    /** FIX11 d12: after the capture closed (vanilla: a post after runBlockEvents) the routed
+     *  post waits for the island's next unit, never for Main's partition. */
+    @Test
+    void routedBodyPostAfterTheCaptureClosedJoinsTheNextUnit() throws Exception {
+        try (Fixture f = new Fixture(true)) {
+            IslandBlockEvents.beginUnitCapture(f.island);
+            IslandBlockEvents.endUnitCapture(f.level);
+            routed(f.island, () -> f.post(1));
+            assertTrue(f.level.events.isEmpty());
+            assertEquals(1, f.island.eventStashDepths()[1]);
+            assertFalse(IslandBlockEvents.enqueue(f.level, f.event(1)), "the stash keeps the pending identity");
+            f.drain();
+            assertEquals(List.of(1), f.level.ran);
+            assertTrue(f.level.pending.isEmpty());
+        }
+    }
+
+    /** FIX11 d12: a routed post for a position its island does not own keeps the shared set. */
+    @Test
+    void routedBodyPostOutsideItsIslandTakesTheSharedSet() throws Exception {
+        try (Fixture f = new Fixture(true)) {
+            BlockEventData far = new BlockEventData(new BlockPos(100_000, 64, 0), f.level.block, 7, 0);
+            IslandBlockEvents.beginUnitCapture(f.island);
+            try {
+                routed(f.island, () -> assertTrue(IslandBlockEvents.enqueue(f.level, far)));
+            } finally {
+                IslandBlockEvents.endUnitCapture(f.level);
+            }
+            assertEquals(1, f.level.events.size());
+            assertEquals(0, f.island.eventStashDepths()[1]);
+        }
+    }
+
+    /** Runs {@code post} on a thread outside any unit (as Main runs a routed body), bound as
+     *  a routed body of {@code owner}. */
+    private static void routed(IslandRegistry.PIsland owner, Runnable post) throws Exception {
+        java.util.concurrent.atomic.AtomicReference<Throwable> failure =
+                new java.util.concurrent.atomic.AtomicReference<>();
+        Thread main = new Thread(() -> {
+            IslandRegistry.PIsland outer = IslandBlockEvents.enterRoutedBody(owner);
+            try { post.run(); } catch (Throwable thrown) { failure.set(thrown); }
+            finally { IslandBlockEvents.exitRoutedBody(outer); }
+        }, "routed-body");
+        main.start();
+        main.join(3_000);
+        assertFalse(main.isAlive());
+        assertNull(failure.get());
+    }
+
     @Test
     void cancellationDuringCarryCannotResurrectAnEqualNewAdmission() throws Exception {
         try (Fixture f = new Fixture(true)) {

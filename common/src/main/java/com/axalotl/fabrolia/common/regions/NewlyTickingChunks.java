@@ -40,8 +40,17 @@ import java.util.concurrent.atomic.LongAdder;
  *
  * <p>Not covered (named in report 4.2): a change Main makes between the publish of tick T and the level's
  * block-entity phase of T (the chunk source tick of T) can come after an island already ran its pass of T;
- * the island then ticks such a chunk first at T+1. Scheduled ticks, random ticks and block events read the
- * same inputs and are not stamped.
+ * the island then ticks such a chunk first at T+1.
+ *
+ * <p>Scheduled ticks (FIX11 26.4 step 6). Vanilla collects a chunk's due scheduled ticks in the level's
+ * scheduled-tick phase, at the head of the level tick, when {@code isPositionTickingWithEntitiesLoaded} holds (the
+ * same inputs). A second stamp per chunk ({@link #schedTicksAt}) holds the first tick whose scheduled-tick phase
+ * sees the change, measured against Main's scheduled-tick slot ({@link #atSchedSlot}); the slot comes before the
+ * chunk source tick, so a change made there is seen by the scheduled ticks one tick later than by the block
+ * entities. An island lane treats a stamped chunk below its stamp as vanilla's per-container refusal (the
+ * container stays indexed and is offered again at the next tick), never as a hold of the unit: a hold would keep
+ * the island at the same tick, which can never reach the stamp. Block events follow (they come from scheduled
+ * ticks and block entities). Random ticks are not stamped: the step 6 probe found them within vanilla's spread.
  */
 public final class NewlyTickingChunks {
 
@@ -54,6 +63,9 @@ public final class NewlyTickingChunks {
     static final LongAdder HELD = new LongAdder();
     static final LongAdder PRUNED = new LongAdder();
     static final LongAdder DROPPED = new LongAdder();
+    static final LongAdder SCHED_HELD = new LongAdder();
+    static final LongAdder SCHED_PRUNED = new LongAdder();
+    static final LongAdder SCHED_DROPPED = new LongAdder();
 
     /** The level's chunk map owns one instance ({@code ChunkMapMixin}). */
     public interface Access {
@@ -70,6 +82,10 @@ public final class NewlyTickingChunks {
     private final ConcurrentHashMap<Long, Long> since = new ConcurrentHashMap<>();
     /** Game time of Main's last block-entity slot of this level; Main writes it. */
     private volatile long lastMainSlot = Long.MIN_VALUE;
+    /** Chunk key to the first tick whose scheduled-tick phase of this level sees the chunk ticking. */
+    private final ConcurrentHashMap<Long, Long> schedSince = new ConcurrentHashMap<>();
+    /** Game time of Main's last scheduled-tick slot of this level; Main writes it. */
+    private volatile long lastSchedSlot = Long.MIN_VALUE;
 
     public NewlyTickingChunks(ServerLevel level) {
         this.level = level;
@@ -79,9 +95,23 @@ public final class NewlyTickingChunks {
         return ((Access) level.getChunkSource().chunkMap).fabrolia$newlyTickingChunks();
     }
 
+    /** The level's stamps for the island scheduled-tick lanes; null for a level without Fabrolia's chunk map (unit
+     *  tests): its lanes then read vanilla's inputs only. */
+    static NewlyTickingChunks ofOrNull(ServerLevel level) {
+        if (level == null) return null;
+        var source = level.getChunkSource();
+        if (source == null || !(((Object) source.chunkMap) instanceof Access access)) return null;
+        return access.fabrolia$newlyTickingChunks();
+    }
+
     /** The first tick whose block-entity slot of this level comes after a change Main makes at game time {@code now}. */
     long visibleFrom(long now) {
         return lastMainSlot >= now ? now + 1 : now;
+    }
+
+    /** The first tick whose scheduled-tick slot of this level comes after a change Main makes at game time {@code now}. */
+    long visibleFromSched(long now) {
+        return lastSchedSlot >= now ? now + 1 : now;
     }
 
     /** Main, before the change is visible: the chunk's block entities may tick from {@link #visibleFrom} on.
@@ -92,6 +122,7 @@ public final class NewlyTickingChunks {
 
     void entered(long chunkKey, long mainGameTime) {
         since.put(chunkKey, visibleFrom(mainGameTime));
+        schedSince.put(chunkKey, visibleFromSched(mainGameTime));
         STAMPED.increment();
     }
 
@@ -113,17 +144,40 @@ public final class NewlyTickingChunks {
         return false;
     }
 
+    /**
+     * Island scheduled-tick lanes: whether the due containers of the chunk may be collected at the island's tick
+     * {@code tick}. False is vanilla's per-container refusal of that tick (the caller keeps the container indexed
+     * and never holds the unit for it).
+     */
+    public boolean schedTicksAt(long chunkKey, long tick) {
+        if (schedSince.isEmpty()) return true;
+        Long from = schedSince.get(chunkKey);
+        if (from == null || from <= tick) return true;
+        SCHED_HELD.increment();
+        return false;
+    }
+
+    /** Main, at the head of each of the level's scheduled-tick slots (block and fluid; the second is a no-op). */
+    public static void atSchedSlot(ServerLevel level) {
+        of(level).schedSlot(IslandClock.wallTime(level));
+    }
+
+    void schedSlot(long now) {
+        lastSchedSlot = now;
+    }
+
     /** Main, at the head of the level's block-entity slot. */
     public static void atMainSlot(ServerLevel level) {
         NewlyTickingChunks chunks = of(level);
         long now = IslandClock.wallTime(level);
-        chunks.mainSlot(now, chunks.since.isEmpty() ? Long.MAX_VALUE : nextIslandTick(level));
+        chunks.mainSlot(now, chunks.since.isEmpty() && chunks.schedSince.isEmpty()
+                ? Long.MAX_VALUE : nextIslandTick(level));
     }
 
     /** Main's block-entity slot of tick {@code now}; {@code nextIslandTick} is the lowest tick an island can still run. */
     void mainSlot(long now, long nextIslandTick) {
         lastMainSlot = now;
-        if (since.isEmpty()) return;
+        if (since.isEmpty() && schedSince.isEmpty()) return;
         prune(Math.min(now, nextIslandTick), now);
     }
 
@@ -140,24 +194,35 @@ public final class NewlyTickingChunks {
 
     /** Drops stamps no island can still be before ({@code from <= reached}); past {@link #CAP}, also old ones. */
     void prune(long reached, long now) {
-        for (Iterator<Map.Entry<Long, Long>> it = since.entrySet().iterator(); it.hasNext(); ) {
+        prune(since, reached, now, PRUNED, DROPPED);
+        prune(schedSince, reached, now, SCHED_PRUNED, SCHED_DROPPED);
+    }
+
+    private static void prune(ConcurrentHashMap<Long, Long> stamps, long reached, long now,
+                              LongAdder pruned, LongAdder dropped) {
+        if (stamps.isEmpty()) return;
+        for (Iterator<Map.Entry<Long, Long>> it = stamps.entrySet().iterator(); it.hasNext(); ) {
             if (it.next().getValue() <= reached) {
                 it.remove();
-                PRUNED.increment();
+                pruned.increment();
             }
         }
-        if (since.size() <= CAP) return;
+        if (stamps.size() <= CAP) return;
         long floor = now - CAP_KEEP_TICKS;
-        for (Iterator<Map.Entry<Long, Long>> it = since.entrySet().iterator(); it.hasNext(); ) {
+        for (Iterator<Map.Entry<Long, Long>> it = stamps.entrySet().iterator(); it.hasNext(); ) {
             if (it.next().getValue() <= floor) {
                 it.remove();
-                DROPPED.increment();
+                dropped.increment();
             }
         }
     }
 
     int size() {
         return since.size();
+    }
+
+    int schedSize() {
+        return schedSince.size();
     }
 
     static long key(int chunkX, int chunkZ) {
@@ -168,6 +233,9 @@ public final class NewlyTickingChunks {
         return " newlyTickingStamped=" + STAMPED.sum()
                 + " newlyTickingHeld=" + HELD.sum()
                 + " newlyTickingPruned=" + PRUNED.sum()
-                + " newlyTickingDropped=" + DROPPED.sum();
+                + " newlyTickingDropped=" + DROPPED.sum()
+                + " newlyTickingSchedHeld=" + SCHED_HELD.sum()
+                + " newlyTickingSchedPruned=" + SCHED_PRUNED.sum()
+                + " newlyTickingSchedDropped=" + SCHED_DROPPED.sum();
     }
 }

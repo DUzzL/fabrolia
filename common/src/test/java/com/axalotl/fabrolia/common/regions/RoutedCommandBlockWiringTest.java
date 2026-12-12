@@ -23,6 +23,8 @@ class RoutedCommandBlockWiringTest {
                 "no routed command may be classified as fenceless");
         assertFalse(commands.contains("boolean fenceless") || commands.contains(".fenceless"),
                 "the routed batch has no fenceless lane");
+        // FIX11 item 4: ridden-tree bodies run before this batch, each under its own island's lent
+        // claim (runLentRiddenBodies, pinned by RiddenTreeLendWiringTest); this pins the batch's own.
         String drain = section(commands, "private static void fabrolia$drainRoutedBatchEntered",
                 "private static void execute");
         int fence = drain.indexOf("quiesceAllExcept(null)");

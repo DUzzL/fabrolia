@@ -175,6 +175,7 @@
     "network.PacketProcessorPlayerTickMixin",
     "network.PacketProcessorAccessor",
     "network.ConnectionIslandPlayerMixin",
+    "network.ServerConnectionListenerMixin",
     "server.BlockableEventLoopMainWaitGuardMixin",
     "server.ChunkMapMixin",
     "server.ChunkMapTrackedEntityMixin",
