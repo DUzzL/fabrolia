@@ -2429,6 +2429,18 @@ public final class IslandCommands {
                         if (cleanup != null) FailStops.<RuntimeException>rethrow(cleanup);
                         RegionScheduler.commitSuccessIfHealthy(() -> {});
                         drainRoutedBatch();
+                        // FIX11: a body the player order defers (PlayerTickOrder.deferRouted)
+                        // stays queued over that drain. The frame is given back, so the
+                        // islands it waits for run their players; drain again as the bodies
+                        // become due (bounded by the deferral's own bound), instead of taking
+                        // and returning a frame per attempt.
+                        while (island.hasRoutedWaiter() && hasRoutedPending()
+                                && RegionScheduler.poolRunning()) {
+                            RegionScheduler.throwWorkerFailureIfAny();
+                            drainMainChunkServices();
+                            LockSupport.parkNanos(20_000L);
+                            drainRoutedBatch();
+                        }
                         FENCE_RETRIES_AFTER_ROUTED_PARK.increment();
                         // Shown by /fabrolia regions debug fallbacks: how often a fence
                         // met an island parked in the middle of its unit.
