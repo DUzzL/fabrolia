@@ -103,11 +103,7 @@ class LithiumAiTaskCancellationTest {
                 "casts to MemoryModificationCounter and calls lithium$onMemoryModified");
     }
 
-    /**
-     * The three point-cancels are matched pairs / conflicts with strictly-better
-     * Fabrolia implementations, documented as such in {@link MixinCanceller}. They
-     * stay.
-     */
+    /** Cancel the replaced providers, not other mixins on the same target. */
     @Test
     void pointCancelsWithFabroliaReplacementsStayCancelled() {
         MixinCanceller canceller = new MixinCanceller();
@@ -115,8 +111,17 @@ class LithiumAiTaskCancellationTest {
                 "net.caffeinemc.mods.lithium.mixin.collections.attributes.AttributeMapMixin"));
         assertTrue(canceller.shouldCancel(ANY_TARGET,
                 "net.caffeinemc.mods.lithium.mixin.util.entity_movement_tracking.EntitySectionMixin"));
-        assertTrue(canceller.shouldCancel(ANY_TARGET,
+
+        var classInstances = List.of("net.minecraft.util.ClassInstanceMultiMap");
+        assertTrue(canceller.shouldCancel(classInstances,
                 "net.caffeinemc.mods.lithium.mixin.collections.entity_filtering.ClassInstanceMultiMapMixin"));
+        String groupProvider =
+                "net.caffeinemc.mods.lithium.mixin.chunk.entity_class_groups.ClassInstanceMultiMapMixin";
+        assertTrue(onClasspath(groupProvider), "Lithium must still have the separate group provider");
+        assertTrue(canceller.shouldCancel(classInstances, groupProvider),
+                "Fabrolia must be the sole group provider");
+        assertFalse(canceller.shouldCancel(classInstances,
+                "net.caffeinemc.mods.lithium.mixin.block.hopper.ClassInstanceMultiMapMixin"));
     }
 
     /**

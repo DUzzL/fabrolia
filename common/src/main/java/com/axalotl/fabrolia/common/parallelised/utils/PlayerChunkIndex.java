@@ -1,5 +1,6 @@
 package com.axalotl.fabrolia.common.parallelised.utils;
 
+import com.axalotl.fabrolia.api.utils.SnapshotList;
 import com.axalotl.fabrolia.common.regions.IslandClock;
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 import it.unimi.dsi.fastutil.objects.Reference2IntOpenHashMap;
@@ -61,11 +62,17 @@ public final class PlayerChunkIndex {
      */
     public static void rebuild(ServerLevel level) {
         PlayerChunkIndex idx = new PlayerChunkIndex();
-        ArrayList<ServerPlayer> snapshot = new ArrayList<>();
-        int ordinal = 0;
-        // SnapshotList's iterator pins one generation; separate size/get calls do not.
-        for (ServerPlayer p : level.players()) {
-            snapshot.add(p);
+        List<ServerPlayer> roster = level.players();
+        if (roster instanceof SnapshotList<ServerPlayer> live) {
+            idx.players = live.pin();
+        } else {
+            // A foreign list may pin its generation only when obtaining the iterator.
+            ArrayList<ServerPlayer> copy = new ArrayList<>();
+            for (ServerPlayer p : roster) copy.add(p);
+            idx.players = java.util.Collections.unmodifiableList(copy);
+        }
+        for (int ordinal = 0; ordinal < idx.players.size(); ordinal++) {
+            ServerPlayer p = idx.players.get(ordinal);
             long key = bucketKey(Mth.floor(p.getX()) >> 4, Mth.floor(p.getZ()) >> 4);
             ArrayList<ServerPlayer> bucket = idx.buckets.get(key);
             if (bucket == null) {
@@ -73,19 +80,32 @@ public final class PlayerChunkIndex {
                 idx.buckets.put(key, bucket);
             }
             bucket.add(p);
-            idx.ordinals.put(p, ordinal++);
+            idx.ordinals.put(p, ordinal);
         }
-        idx.players = java.util.Collections.unmodifiableList(snapshot);
         idx.builtAtWallTime = IslandClock.wallTime(level);
         BY_LEVEL.put(level, idx);
     }
 
-    /** The index for this level if it was built this tick, else null. */
+    /** Immutable membership and order only; player state is live. */
+    public List<ServerPlayer> census() {
+        return players;
+    }
+
+    private boolean currentRoster(ServerLevel level) {
+        List<ServerPlayer> live = level.players();
+        if (players instanceof SnapshotList.Snapshot<?> pinned) return pinned.isCurrent(live);
+        int i = 0;
+        for (ServerPlayer player : live) {
+            if (i == players.size() || players.get(i++) != player) return false;
+        }
+        return i == players.size();
+    }
+
+    /** Buckets require both the captured wall tick and the same roster. */
     public static PlayerChunkIndex usable(ServerLevel level) {
         PlayerChunkIndex idx = BY_LEVEL.get(level);
-        return idx != null
-                && idx.builtAtWallTime == IslandClock.wallTime(level)
-                ? idx : null;
+        return idx != null && idx.builtAtWallTime == IslandClock.wallTime(level)
+                && idx.currentRoster(level) ? idx : null;
     }
 
     private static long bucketKey(int cx, int cz) {
@@ -156,12 +176,29 @@ public final class PlayerChunkIndex {
         return result;
     }
 
+    /** In encounter order the first tie already wins. No bucket or ordinal
+     * lookup. A predicate can re-enter and move a player before its turn. */
+    @Nullable
+    public static ServerPlayer nearestUnbounded(List<ServerPlayer> live, double x, double y, double z,
+                                                @Nullable Predicate<Entity> predicate) {
+        ServerPlayer result = null;
+        double best = -1.0;
+        for (ServerPlayer player : live) {
+            if (predicate != null && !predicate.test(player)) continue;
+            double distance = player.distanceToSqr(x, y, z);
+            if (best == -1.0 || distance < best) {
+                best = distance;
+                result = player;
+            }
+        }
+        return result;
+    }
+
     @Nullable
     public ServerPlayer nearestPlayer(double x, double y, double z, double maxDistance,
                                       @Nullable Predicate<Entity> predicate) {
-        List<ServerPlayer> candidates = maxDistance < 0
-                ? players
-                : candidates(x, z, maxDistance);
+        if (maxDistance < 0) return nearestUnbounded(players, x, y, z, predicate);
+        List<ServerPlayer> candidates = candidates(x, z, maxDistance);
         double best = -1.0;
         int bestOrd = Integer.MAX_VALUE;
         ServerPlayer result = null;
@@ -169,7 +206,7 @@ public final class PlayerChunkIndex {
             ServerPlayer p = candidates.get(i);
             if (predicate != null && !predicate.test(p)) continue;
             double distance = p.distanceToSqr(x, y, z);
-            if (maxDistance < 0 || distance < maxDistance * maxDistance) {
+            if (distance < maxDistance * maxDistance) {
                 int ordinal = ordinalOf(p);
                 if (result == null || distance < best
                         || (distance == best && ordinal < bestOrd)) {

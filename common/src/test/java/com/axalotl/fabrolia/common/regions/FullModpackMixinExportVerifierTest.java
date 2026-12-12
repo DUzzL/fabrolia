@@ -236,7 +236,7 @@ class FullModpackMixinExportVerifierTest {
             "com/axalotl/fabrolia/common/regions/IslandTrackedEntityAccess";
     /** Identity-keyed, insertion-ordered staging queue of ChunkMapTrackedEntityMixin. */
     private static final String PENDING_PAIRING_QUEUE =
-            "it/unimi/dsi/fastutil/objects/Reference2ReferenceLinkedOpenHashMap";
+            "com/axalotl/fabrolia/common/regions/IslandPairingQueue";
     private static final String REGIONIZED_SERVER =
             "com/axalotl/fabrolia/common/regions/RegionizedServer";
     private static final String P_ISLAND =
@@ -316,7 +316,8 @@ class FullModpackMixinExportVerifierTest {
                 export.type(SERVER_ENTITY), export.type(CHUNK_MAP_TRACKED_ENTITY),
                 export.type(VMP_NEARBY_ENTITY_TRACKING),
                 readArtifactType(export.artifact(), ISLAND_ENTITY_TRACKING),
-                readArtifactType(export.artifact(), REGIONIZED_SERVER));
+                readArtifactType(export.artifact(), REGIONIZED_SERVER),
+                readArtifactType(export.artifact(), A5_PLAYER_TICKS + "$PendingLate"));
         verifyBlockPublicationComposition(
                 export.type(SERVER_CHUNK_CACHE), export.type(CHUNK_MAP),
                 export.type(PLAYER_MAP),
@@ -2309,7 +2310,7 @@ class FullModpackMixinExportVerifierTest {
     /** Final merged proof for VMP membership staging and the dual publication clock. */
     private static void verifyEntityTrackingComposition(
             ClassNode serverEntity, ClassNode tracker, ClassNode nearby,
-            ClassNode tracking, ClassNode regionizedServer) {
+            ClassNode tracking, ClassNode regionizedServer, ClassNode pendingLate) {
         MethodNode send = method(serverEntity, "sendChanges", "()V");
         MethodNode route = generatedMethod(serverEntity,
                 "$fabrolia$routeAutonomousEntityPublication");
@@ -2986,20 +2987,26 @@ class FullModpackMixinExportVerifierTest {
                         "com/axalotl/fabrolia/common/regions/IslandPlayerTurnSession",
                         "isRunningRealLate"),
                 "HANDOFF must retain the exact active late-token proof");
+        assertEquals(1, callCountByName(invariant,
+                        A5_PLAYER_TICKS + "$PendingLate",
+                        "matchesSourceOwnerLocked"),
+                "immutable late authority must verify PendingLate source ownership");
+        MethodNode matchesSourceOwner = method(pendingLate, "matchesSourceOwnerLocked",
+                "(Lcom/axalotl/fabrolia/common/regions/IslandRegistry$PIsland;)Z");
         String ownerStamp = "com/axalotl/fabrolia/common/regions/"
                 + "IslandPlayerTurnSession$OwnerStamp";
         for (String ownerField : List.of("playerIdentity", "listenerIdentity",
                 "islandIdentity", "islandId", "islandGeneration", "domainIdentity", "kind")) {
-            assertEquals(1, callCountByName(invariant, ownerStamp, ownerField),
+            assertEquals(1, callCountByName(matchesSourceOwner, ownerStamp, ownerField),
                     "immutable late authority must pin OwnerStamp." + ownerField);
         }
-        assertEquals(1, callCountByName(invariant, ownerStamp, "matchesExactly"));
+        assertEquals(1, callCountByName(matchesSourceOwner, ownerStamp, "matchesExactly"));
+        assertEquals(0, callCountByName(matchesSourceOwner, ownerStamp, "lifecycleEpoch"));
         assertEquals(1, callCountByName(invariant, A5_LISTENER_STATE_ACCESS,
                 "fabrolia$asyncIslandPlayerState"));
         assertEquals(0, callCountByName(invariant,
                 "com/axalotl/fabrolia/common/regions/PlayerTickPhaseStamp",
                 "fabrolia$playerLifecycleEpoch"));
-        assertEquals(0, callCountByName(invariant, ownerStamp, "lifecycleEpoch"));
         assertTrue(calls(invariant).stream().noneMatch(call -> List.of(
                         "level", "isRemoved", "isChangingDimension", "hasDisconnected",
                         "hasClientLoaded").contains(call.name)),
@@ -3539,8 +3546,7 @@ class FullModpackMixinExportVerifierTest {
                         + "Lnet/minecraft/world/level/chunk/LevelChunk;)V");
         int physicalMain = callIndexByName(track, PLAYER_TICKS,
                 "isPhysicalServerThread");
-        int oldRecordSweep = callIndexByName(track,
-                "java/util/concurrent/ConcurrentHashMap", "clear");
+        int oldRecordSweep = callIndexByName(track, CHUNK_DELIVERY + "Records", "clear");
         assertTrue(physicalMain >= 0 && physicalMain < oldRecordSweep,
                 "level epoch cut must assert physical Main before retiring old records");
         assertEquals(1, callCountByName(track, PLAYER_TICKS,
@@ -3569,7 +3575,7 @@ class FullModpackMixinExportVerifierTest {
         assertEquals(1, callCountByName(onAck, CHUNK_DELIVERY_REC, "cas"));
         assertEquals(0, fieldCount(onAck, Opcodes.GETFIELD,
                 CHUNK_DELIVERY + "$PlayerState", "records",
-                "Ljava/util/concurrent/ConcurrentHashMap;"),
+                "L" + CHUNK_DELIVERY + "Records;"),
                 "ACK must CAS the pinned Rec, never resolve a current same-key record");
 
         MethodNode deliverySend = method(delivery, "sendNextChunks",
@@ -3931,7 +3937,7 @@ class FullModpackMixinExportVerifierTest {
                 "(Lnet/minecraft/server/level/ServerPlayer;"
                         + "Lnet/minecraft/world/level/chunk/LevelChunk;)V");
         assertEquals(1, callCountByName(track,
-                "java/util/concurrent/ConcurrentHashMap", "compute"));
+                CHUNK_DELIVERY + "Records", "compute"));
         assertEquals(0, callCountByName(track,
                 "java/util/concurrent/ConcurrentHashMap", "put"));
         MethodNode trackTransaction = uniqueMethod(delivery,
@@ -3948,7 +3954,7 @@ class FullModpackMixinExportVerifierTest {
                 "(Lnet/minecraft/server/level/ServerPlayer;J"
                         + "Lnet/minecraft/world/level/ChunkPos;)Z");
         assertEquals(1, callCountByName(untrack,
-                "java/util/concurrent/ConcurrentHashMap", "compute"));
+                CHUNK_DELIVERY + "Records", "compute"));
         assertEquals(0, callCountByName(untrack,
                 "java/util/concurrent/ConcurrentHashMap", "remove"));
         MethodNode dropTransaction = uniqueMethod(delivery,

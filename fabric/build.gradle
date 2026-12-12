@@ -39,10 +39,11 @@ dependencies {
     include 'com.electronwill.night-config:toml:3.8.1'
     include 'com.electronwill.night-config:core:3.8.1'
 
-    implementation "maven.modrinth:lithium:${lithium_version}-neoforge"
+    implementation "maven.modrinth:lithium:${lithium_version}-fabric"
     compileOnly("maven.modrinth:vmp-fabric:${vmp_version}") { transitive = false }
     implementation(include("me.lucko:fabric-permissions-api:${project.permission_api}"))
     implementation include(project(":api"))
+    implementation include(project(":scheduler"))
 }
 
 loom {

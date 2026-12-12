@@ -1,0 +1,410 @@
+package com.axalotl.fabrolia.common.regions;
+
+import org.junit.jupiter.api.Test;
+
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+class RegionWorkerPoolSchedulerTest {
+    @Test
+    void inlineReadySignalDoesNotRunBeforeHeadUnwindsAndTailSurvivesDrain() {
+        var pool = new RegionWorkerPool(2);
+        var signalled = new CountDownLatch(1);
+        var releaseHead = new CountDownLatch(1);
+        var otherUnit = new CountDownLatch(1);
+        var postedOutbox = new AtomicBoolean();
+        var headExiting = new AtomicBoolean();
+        var tails = new AtomicInteger();
+        pool.start();
+        try {
+            assertTrue(pool.enqueueUnit(() -> {
+                // Queue a held off-loop operation on the current physical
+                // carrier; the continuation must observe its scheduling.
+                new ConnectionOutbox().offer(task -> {
+                    postedOutbox.set(true);
+                    task.run();
+                }, () -> {}, false, true);
+                var unit = pool.retainUnit(() -> {}, failure -> {
+                    throw new AssertionError("orderly drain cancelled retained unit", failure);
+                });
+                assertTrue(unit.enqueue(() -> {
+                    try {
+                        assertTrue(headExiting.get(), "tail entered before the retained head unwound");
+                        assertTrue(postedOutbox.get(), "tail entered before the physical outbox closed");
+                        tails.incrementAndGet();
+                    } finally {
+                        unit.close();
+                    }
+                }));
+                signalled.countDown();
+                await(releaseHead);
+                headExiting.set(true);
+            }));
+            await(signalled);
+            assertTrue(pool.enqueueUnit(otherUnit::countDown));
+            await(otherUnit); // A later FIFO unit passed; the first tail is not visible yet.
+            assertEquals(0, tails.get());
+            pool.beginDraining(Thread.currentThread());
+        } finally {
+            releaseHead.countDown();
+            pool.stop();
+        }
+        assertEquals(1, tails.get());
+    }
+
+    @Test
+    void physicalExitHookHasNoCausalAuthorityButStillPinsTheStep() {
+        var pool = new RegionWorkerPool(1);
+        var hookEntered = new CountDownLatch(1);
+        var releaseHook = new CountDownLatch(1);
+        var ownerInHook = new AtomicReference<RegionWorkerPool>();
+        pool.start();
+        try {
+            assertTrue(pool.enqueueUnit(() -> {
+                var worker = (RegionWorkerThread) Thread.currentThread();
+                worker.afterIslandHeadStep(failure -> {
+                    ownerInHook.set(RegionWorkerPool.currentThreadCausalOwnerOrNull());
+                    hookEntered.countDown();
+                    await(releaseHook);
+                });
+            }));
+            await(hookEntered);
+            assertNull(ownerInHook.get(), "the unwound head could still admit causal work");
+            assertFalse(pool.workersIdleForMainService(),
+                    "the exit hook retired its active-step receipt early");
+        } finally {
+            releaseHook.countDown();
+            pool.stop();
+        }
+    }
+
+    @Test
+    void oneCarrierFinishesTheDetachedIslandBeforeAdmittingACommandWaiter() {
+        commandFenceWaitsForDetachedIsland(1);
+    }
+
+    @Test
+    void saturatedCarriersLeaveOneForTheDetachedIslandThatMainMustFence() {
+        commandFenceWaitsForDetachedIsland(3);
+    }
+
+    private static void commandFenceWaitsForDetachedIsland(int carriers) {
+        var pool = new RegionWorkerPool(carriers);
+        var islandHead = new CountDownLatch(1);
+        var letHeadUnwind = new CountDownLatch(1);
+        var mainFenceOpen = new CountDownLatch(1);
+        var parkedCommands = new CountDownLatch(carriers - 1);
+        var detachedTerminal = new CountDownLatch(1);
+        var retained = new AtomicReference<RegionWorkerPool.RetainedUnit>();
+        var admittedBeforeTerminal = new AtomicInteger();
+        var allCommandsEntered = new CountDownLatch(carriers);
+        var terminal = new AtomicBoolean();
+        pool.start();
+        try {
+            assertTrue(pool.enqueueUnit(() -> {
+                retained.set(pool.retainUnit(() -> {}, failure -> {}));
+                islandHead.countDown();
+                await(letHeadUnwind);
+            }));
+            await(islandHead);
+            for (int i = 0; i < carriers; i++) {
+                assertTrue(pool.enqueueUnit(() -> {
+                    if (!terminal.get()) admittedBeforeTerminal.incrementAndGet();
+                    parkedCommands.countDown();
+                    allCommandsEntered.countDown();
+                    // Same wait graph as routed commands: this coordinator
+                    // holds its own claim and lends/parks until Main is done.
+                    await(mainFenceOpen);
+                }));
+            }
+            await(parkedCommands);
+            assertTrue(pool.enqueueGlobal(() -> {
+                // This member receipt is the only route to A's terminal cut.
+                var unit = retained.get();
+                assertTrue(unit.enqueue(() -> {
+                    terminal.set(true);
+                    unit.close();
+                    detachedTerminal.countDown();
+                }));
+            }));
+            letHeadUnwind.countDown();
+            // Main cannot release command waiters before fencing detached A.
+            await(detachedTerminal);
+            assertEquals(carriers - 1, admittedBeforeTerminal.get());
+            mainFenceOpen.countDown();
+            await(allCommandsEntered);
+        } finally {
+            // Teardown only: a regression can unfence B so the test cannot leak workers.
+            letHeadUnwind.countDown();
+            mainFenceOpen.countDown();
+            stopTestPool(pool, allCommandsEntered.getCount() == 0L && detachedTerminal.getCount() == 0L);
+        }
+    }
+
+    @Test
+    void spareCoordinatorSlotLetsAnIndependentIslandAdvanceDuringADetachedMember() {
+        var pool = new RegionWorkerPool(2);
+        var memberEntered = new CountDownLatch(1);
+        var finishMember = new CountDownLatch(1);
+        var independentAdvanced = new CountDownLatch(1);
+        var retainedAdvanced = new CountDownLatch(1);
+        pool.start();
+        try {
+            assertTrue(pool.enqueueUnit(() -> {
+                var unit = pool.retainUnit(() -> {}, failure -> {});
+                assertTrue(pool.enqueueGlobal(() -> {
+                    memberEntered.countDown();
+                    await(finishMember);
+                    assertTrue(unit.enqueue(() -> {
+                        unit.close();
+                        retainedAdvanced.countDown();
+                    }));
+                }));
+                pool.wake(1);
+            }));
+            await(memberEntered);
+            assertTrue(pool.enqueueUnit(independentAdvanced::countDown));
+            await(independentAdvanced);
+            assertEquals(1L, retainedAdvanced.getCount(), "island advanced before its held member joined");
+            finishMember.countDown();
+            await(retainedAdvanced);
+        } finally {
+            finishMember.countDown();
+            stopTestPool(pool, retainedAdvanced.getCount() == 0L);
+        }
+    }
+
+    private static void stopTestPool(RegionWorkerPool pool, boolean completed) {
+        if (completed) {
+            pool.stop();
+            return;
+        }
+        var teardown = new IllegalStateException("test ended before the retained work could settle");
+        pool.publishFatalFailure(teardown);
+        try {
+            pool.stop();
+        } catch (IllegalStateException failure) {
+            if (failure != teardown) throw failure;
+        }
+    }
+
+    @Test
+    void steadyReadyBacklogDoesNotStrandRetainedGroupOrTail() {
+        var pool = new RegionWorkerPool(1);
+        var registered = new CountDownLatch(1);
+        var releaseHead = new CountDownLatch(1);
+        var retained = new AtomicReference<RegionWorkerPool.RetainedUnit>();
+        var groupBacklog = new AtomicInteger();
+        var tailBacklog = new AtomicInteger();
+        var ordinaryUnitBacklog = new AtomicInteger();
+        var tailRan = new CountDownLatch(1);
+        pool.start();
+        try {
+            assertTrue(pool.enqueueUnit(() -> {
+                retained.set(pool.retainUnit(() -> {}, failure -> {
+                    throw new AssertionError("ordinary traffic blocked an accepted unit", failure);
+                }));
+                registered.countDown();
+                await(releaseHead);
+            }));
+            await(registered);
+            for (int i = 0; i < 64; i++) {
+                // NEW regions yield immediately while maintaining FIFO depth.
+                RegionWorkerPoolMainOnlyLaneTest.publishReady(pool, new Region(null, i));
+            }
+            assertTrue(pool.enqueueUnit(() ->
+                    ordinaryUnitBacklog.set(RegionWorkerPoolMainOnlyLaneTest.readyCount(pool))));
+            // Same autonomous global lane used by grouped island dependencies.
+            assertTrue(pool.enqueueGlobal(() -> {
+                groupBacklog.set(RegionWorkerPoolMainOnlyLaneTest.readyCount(pool));
+                var unit = retained.get();
+                assertTrue(unit.enqueue(() -> {
+                    tailBacklog.set(RegionWorkerPoolMainOnlyLaneTest.readyCount(pool));
+                    unit.close();
+                    tailRan.countDown();
+                }));
+            }));
+            releaseHead.countDown();
+            await(tailRan);
+        } finally {
+            releaseHead.countDown();
+            pool.stop();
+        }
+        assertTrue(ordinaryUnitBacklog.get() > 0, "regular unit waited for ready exhaustion");
+        assertTrue(groupBacklog.get() > 0, "group prerequisite waited for ready exhaustion");
+        assertTrue(tailBacklog.get() > 0, "retained tail waited for ready exhaustion");
+    }
+
+    @Test
+    void exactTurnWaitsForPreviouslyAdmittedContinuationWithoutDeferringIt() {
+        var pool = new RegionWorkerPool(1);
+        var afterHead = new CountDownLatch(1);
+        var retained = new AtomicReference<RegionWorkerPool.RetainedUnit>();
+        var ran = new AtomicBoolean();
+        var signalled = new AtomicBoolean();
+        pool.start();
+        boolean paused = false;
+        try {
+            assertTrue(pool.enqueueUnit(() -> retained.set(pool.retainUnit(
+                    () -> {}, failure -> {}))));
+            assertTrue(pool.enqueueGlobal(afterHead::countDown));
+            pool.wake(1);
+            await(afterHead);
+            assertFalse(ran.get());
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+            pool.pauseExactTurnAndAwait(() -> {
+                if (signalled.compareAndSet(false, true)) {
+                    var unit = retained.get();
+                    assertTrue(unit.enqueue(() -> {
+                        ran.set(true);
+                        unit.close();
+                    }));
+                }
+                assertTrue(ran.get() || System.nanoTime() - deadline < 0L,
+                        "accepted continuation deferred behind the exact cut it owns");
+            });
+            paused = true;
+            assertTrue(ran.get(), "exact Main turn opened before the accepted continuation");
+        } finally {
+            if (paused) pool.resumeExactTurn();
+            if (!signalled.get()) pool.publishFatalFailure(
+                    new IllegalStateException("test ended before the dependency could complete"));
+            pool.stop();
+        }
+    }
+
+    @Test
+    void failureAbortsDetachedUnitWithoutDependingOnBarrierCompletion() {
+        var pool = new RegionWorkerPool(2);
+        var headRegistered = new CountDownLatch(1);
+        var headExitedBody = new AtomicBoolean();
+        var aborted = new AtomicReference<Throwable>();
+        var abortCalls = new AtomicInteger();
+        var primary = new IllegalStateException("synthetic owner failure");
+        pool.start();
+        assertTrue(pool.enqueueUnit(() -> {
+            pool.retainUnit(() -> {}, failure -> {
+                assertTrue(headExitedBody.get());
+                abortCalls.incrementAndGet();
+                aborted.set(failure);
+            });
+            headRegistered.countDown();
+            headExitedBody.set(true);
+        }));
+        await(headRegistered);
+        assertTrue(pool.enqueueUnit(() -> { throw primary; }));
+        assertSame(primary, assertThrows(IllegalStateException.class, pool::stop));
+        assertSame(primary, aborted.get());
+        assertEquals(1, abortCalls.get());
+    }
+
+    @Test
+    void pureCalculationJoinsTheEnteredRemoteBodyEvenWhenItsSiblingFails() throws InterruptedException {
+        var pool = new RegionWorkerPool(2);
+        var remoteEntered = new CountDownLatch(1);
+        var releaseRemote = new CountDownLatch(1);
+        var localFailed = new CountDownLatch(1);
+        var coordinatorReturned = new CountDownLatch(1);
+        var remoteExited = new AtomicBoolean();
+        var joinedBeforeThrow = new AtomicBoolean();
+        var remoteThread = new AtomicReference<Thread>();
+        var coordinator = new AtomicReference<Thread>();
+        var caught = new AtomicReference<Throwable>();
+        var primary = new IllegalStateException("synthetic calculation failure");
+        pool.start();
+        try {
+            assertTrue(pool.enqueueUnit(() -> {
+                coordinator.set(Thread.currentThread());
+                try {
+                    pool.tryRunEntityCalculation(20, 10, (from, to) -> {
+                        if (from != 0) {
+                            remoteThread.set(Thread.currentThread());
+                            remoteEntered.countDown();
+                            await(releaseRemote);
+                            remoteExited.set(true);
+                        } else {
+                            await(remoteEntered);
+                            localFailed.countDown();
+                            throw primary;
+                        }
+                    });
+                } catch (Throwable failure) {
+                    joinedBeforeThrow.set(remoteExited.get());
+                    caught.set(failure);
+                    throw failure;
+                } finally {
+                    coordinatorReturned.countDown();
+                }
+            }));
+            await(localFailed);
+            assertFalse(coordinatorReturned.await(100, TimeUnit.MILLISECONDS),
+                    "failure returned despite the controlled remote body still being active");
+        } finally {
+            releaseRemote.countDown();
+            assertSame(primary, assertThrows(IllegalStateException.class, pool::stop));
+        }
+        await(coordinatorReturned);
+        assertTrue(joinedBeforeThrow.get());
+        assertTrue(remoteThread.get() != coordinator.get());
+        assertSame(primary, caught.get());
+    }
+
+    @Test
+    void failingCalculationDoesNotRunAnUnenteredPartOnTheOrigin() {
+        var pool = new RegionWorkerPool(2);
+        var helperOccupied = new CountDownLatch(1);
+        var releaseHelper = new CountDownLatch(1);
+        var coordinatorReturned = new CountDownLatch(1);
+        var ranUnentered = new AtomicBoolean();
+        var caught = new AtomicReference<Throwable>();
+        var primary = new IllegalStateException("coordinator range failed");
+        pool.start();
+        try {
+            assertTrue(pool.enqueueGlobal(() -> {
+                helperOccupied.countDown();
+                await(releaseHelper);
+            }));
+            pool.wake(1);
+            await(helperOccupied);
+            assertTrue(pool.enqueueUnit(() -> {
+                try {
+                    pool.tryRunEntityCalculation(20, 10, (from, to) -> {
+                        if (from == 0) throw primary;
+                        ranUnentered.set(true);
+                    });
+                } catch (Throwable failure) {
+                    caught.set(failure);
+                    throw failure;
+                } finally {
+                    coordinatorReturned.countDown();
+                }
+            }));
+            await(coordinatorReturned);
+            assertFalse(ranUnentered.get(), "an unentered partition ran after the batch failed");
+            assertSame(primary, caught.get());
+        } finally {
+            releaseHelper.countDown();
+            assertSame(primary, assertThrows(IllegalStateException.class, pool::stop));
+        }
+        assertFalse(ranUnentered.get(), "failure drain entered queued calculation work");
+    }
+
+    private static void await(CountDownLatch signal) {
+        try {
+            assertTrue(signal.await(3, TimeUnit.SECONDS), "worker checkpoint did not arrive");
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new AssertionError(interrupted);
+        }
+    }
+}

@@ -1,5 +1,7 @@
 package com.axalotl.fabrolia.common.mixin.utils;
 
+import com.axalotl.fabrolia.common.utils.ProximityRosterTransform;
+
 import java.util.List;
 
 public class MixinCanceller implements com.bawnorton.mixinsquared.api.MixinCanceller {
@@ -33,6 +35,14 @@ public class MixinCanceller implements com.bawnorton.mixinsquared.api.MixinCance
 
     @Override
     public boolean shouldCancel(List<String> targetClassNames, String mixinClassName) {
+        boolean cancel = shouldCancelInternal(mixinClassName);
+        if (!cancel) {
+            ProximityRosterTransform.observeTargets(targetClassNames, mixinClassName);
+        }
+        return cancel;
+    }
+
+    private boolean shouldCancelInternal(String mixinClassName) {
         if (mixinClassName.contains("lithium") && !mixinClassName.contains("fabrolia")) {
             LITHIUM = true;
         }
@@ -128,15 +138,14 @@ public class MixinCanceller implements com.bawnorton.mixinsquared.api.MixinCance
             // error at best and silent duplicate state at worst.
             case "net.caffeinemc.mods.lithium.mixin.util.entity_movement_tracking.EntitySectionMixin":
 
-            // MATCHED PAIR with mixin/lithium/FabroliaLithiumClassGroupFilterableListMixin,
-            // and with the VMP cancel below — three mods rewriting ClassInstanceMultiMap.find.
-            // lithium @Overwrite's it as get-then-put on the plain byClass HashMap (vanilla's
-            // computeIfAbsent is one map op, so lithium is marginally worse, but BOTH are
-            // unsafe). The actual repair is Fabrolia's parallel ConcurrentHashMap index keyed
-            // by EntityClassGroup, maintained from @Inject(add/remove, RETURN). DO NOT
-            // un-cancel: same duplicate-implementor problem as above.
+            // ClassInstanceMultiMapMixin owns the concurrent type index and wraps find.
             case "net.caffeinemc.mods.lithium.mixin.collections.entity_filtering.ClassInstanceMultiMapMixin":
             case "com.ishland.vmp.mixins.general.collections.MixinTypeFilterableList":
+
+            // Separate from find: this provider implements ClassGroupFilterableList and
+            // mutates its group cache at add/remove HEAD. FabroliaLithiumClassGroupFilterableListMixin
+            // supplies that interface with ordered snapshots of successful mutations instead.
+            case "net.caffeinemc.mods.lithium.mixin.chunk.entity_class_groups.ClassInstanceMultiMapMixin":
 
             case "me.drex.vanish.mixin.interaction.SimpleCriterionTriggerMixin":
                 return true;
@@ -157,17 +166,7 @@ public class MixinCanceller implements com.bawnorton.mixinsquared.api.MixinCance
                 // A5 owner-turn compatibility: wraps a method Lithium merges
                 // onto Level, so it may not load without Lithium.
                 mixinClassName.endsWith("com.axalotl.fabrolia.common.mixin.lithium.FabroliaLithiumLevelActorThreadMixin") ||
-                // Task #38: these three target Lithium-merged methods / a
-                // Lithium anonymous class, so without Lithium they must not
-                // load — and WITH Lithium they must fail LOUDLY if a target
-                // string rots (default require), which is why they are gated
-                // here rather than written with require = 0.
-                // Never-waking-hopper fix (2026-08-04): the hopper mixin
-                // shadows Lithium-merged block.hopper search stamps, so it may
-                // not load without Lithium, and WITH Lithium it fails loudly if
-                // a target rots (default require), same as the Task-#38 trio.
-                // Lithium 0.27 (MC 26.4) dropped the deadline-based sleep
-                // invoker; its wake-side mixin was removed with it.
+                // These hooks require Lithium-merged members, including the hopper search stamps.
                 mixinClassName.endsWith("com.axalotl.fabrolia.common.mixin.lithium.FabroliaLithiumHopperSleepMixin") ||
                 mixinClassName.endsWith("com.axalotl.fabrolia.common.mixin.lithium.FabroliaLithiumInBlockStateMixin") ||
                 mixinClassName.endsWith("com.axalotl.fabrolia.common.mixin.lithium.FabroliaLithiumPoiStorageMixin") ||

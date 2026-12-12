@@ -37,7 +37,7 @@ public final class VectorOpsBootstrap {
         if (AVAILABLE) {
             LOGGER.info("Vector API (jdk.incubator.vector) is resolved — SIMD fast-paths enabled.");
         } else {
-            LOGGER.info("Vector API is not resolved — using scalar SoA fallback. " + "For extra throughput pass --add-modules=jdk.incubator.vector to the JVM.");
+            LOGGER.info("Vector API is not resolved — using the scalar fallback. " + "For extra throughput pass --add-modules=jdk.incubator.vector to the JVM.");
         }
     }
 

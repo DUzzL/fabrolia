@@ -16,7 +16,7 @@ final class ServerCoreSnapshotClearTest {
         String text = source("common/mixin/server/ServerChunkCacheMixin.java");
         int gate = text.indexOf("if (!fabrolia$servercoreRandomTickDistanceAffectsRandomTicks()) {");
         int clear = text.indexOf("fabrolia$publishIslandRandomTickSnapshots(List.of());", gate);
-        int positions = text.indexOf("forEachEntityTickingChunk(positions::add);", clear);
+        int positions = text.indexOf("forEachEntityTickingChunk(", clear);
         assertTrue(gate >= 0 && clear > gate && positions > clear);
     }
 

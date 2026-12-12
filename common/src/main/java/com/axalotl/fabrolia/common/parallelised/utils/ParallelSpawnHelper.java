@@ -7,6 +7,7 @@ import com.axalotl.fabrolia.common.utils.LocalCapBridge;
 import com.axalotl.fabrolia.common.regions.FailStops;
 import com.axalotl.fabrolia.api.spawn.FabroliaLocalCapView;
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
+import it.unimi.dsi.fastutil.longs.LongList;
 import it.unimi.dsi.fastutil.objects.Object2IntOpenHashMap;
 import net.minecraft.core.BlockPos;
 import net.minecraft.server.level.ServerLevel;
@@ -445,7 +446,7 @@ public final class ParallelSpawnHelper {
     public static LaneCensus censusIslandLane(ServerLevel level,
                                               NaturalSpawner.ChunkGetter laneGetter,
                                               java.util.function.LongPredicate laneKeys,
-                                              long[] ownCells, int cellShift,
+                                              LongList ownCells, int cellShift,
                                               LocalMobCapCalculator localMobCap) {
         RegionScheduler.throwWorkerFailureIfAny();
         SpawnCensus.Reduced[] reducedSlot = new SpawnCensus.Reduced[1];

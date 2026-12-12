@@ -85,7 +85,7 @@ public class FabroliaConfig {
         // ───── Islands ─────
         BUILDER.push("islands");
 
-        islandEntityParallel = BUILDER.comment("Tick the entities of one island in parallel per region. false = one serial pass in vanilla order. Runtime: /fabrolia regions islandentities vanilla|parallel.")
+        islandEntityParallel = BUILDER.comment("Parallelize dense entity calculations. Entity ticks stay in vanilla order. Runtime: /fabrolia regions islandentities vanilla|parallel.")
                 .define("islandEntityParallel", com.axalotl.fabrolia.common.config.FabroliaConfig.islandEntityParallel);
         fabroliaCrossDimCoupling = BUILDER.comment("Overworld and Nether islands that overlap share one clock anchor and the lower TPS. Runtime: /fabrolia regions crossdim on|off.")
                 .define("fabroliaCrossDimCoupling", com.axalotl.fabrolia.common.config.FabroliaConfig.fabroliaCrossDimCoupling);

@@ -257,10 +257,7 @@ class OrderIdWiringTest {
         }
     }
 
-    // The order mixins address the mod's own classes by details a refactor can move without a
-    // compile error: a compiler-generated lambda name, the ordinals of a field write and a local
-    // captured by name. This pins them, so such a refactor fails here and not at server start
-    // (or, for a shifted ordinal, not at all).
+    // The scheduled order mixin targets a compiler-generated lambda.
     @Test
     void orderMixinTargetsInTheModsOwnClassesStillExist() throws Exception {
         var scheduled = compiled(IslandScheduledTicks.class);
@@ -273,40 +270,6 @@ class OrderIdWiringTest {
         }
         assertEquals(1, accepts, "one BiConsumer.accept runs the collected tick");
 
-        var unit = compiled(IslandTickUnit.class);
-        var coordinated = unit.methods.stream().filter(method -> method.name.equals("runCoordinated")).toList();
-        assertEquals(1, coordinated.size());
-        var code = coordinated.get(0).instructions;
-        var domainWrites = new java.util.ArrayList<org.objectweb.asm.tree.FieldInsnNode>();
-        for (var instruction : code) {
-            if (instruction instanceof org.objectweb.asm.tree.FieldInsnNode field
-                    && field.getOpcode() == org.objectweb.asm.Opcodes.PUTFIELD && field.name.equals("currentDomain")
-                    && field.owner.equals("com/axalotl/fabrolia/common/regions/RegionWorkerThread")) domainWrites.add(field);
-        }
-        // IslandUnitOrderMixin ends the unit body at writes 1 and 2 (the two restores after write 0).
-        assertEquals(3, domainWrites.size(), "currentDomain writes in runCoordinated");
-        int claim = firstCall(code, "tryClaimAutonomousWork");
-        int capture = firstCall(code, "beginUnitCapture");
-        int lastWork = firstCall(code, "sealPending");
-        int acquire = code.indexOf(domainWrites.get(0));
-        int normalRestore = code.indexOf(domainWrites.get(1));
-        int exceptionalRestore = code.indexOf(domainWrites.get(2));
-        assertTrue(claim < acquire && acquire < capture && capture < lastWork);
-        assertTrue(lastWork < normalRestore && normalRestore < exceptionalRestore);
-        assertEquals(org.objectweb.asm.Opcodes.ALOAD, domainWrites.get(0).getPrevious().getOpcode());
-        for (var restore : domainWrites.subList(1, 3)) {
-            assertEquals(org.objectweb.asm.Opcodes.ACONST_NULL, restore.getPrevious().getOpcode());
-        }
-        assertTrue(coordinated.get(0).tryCatchBlocks.stream().anyMatch(block -> {
-            int handler = code.indexOf(block.handler);
-            return block.type == null && code.indexOf(block.start) <= capture
-                    && lastWork < code.indexOf(block.end) && normalRestore < handler && handler < exceptionalRestore;
-        }), "exceptional restore is in the body cleanup handler");
-        assertTrue(coordinated.get(0).localVariables.stream()
-                .anyMatch(local -> local.name.equals("start") && local.desc.equals("J")), "local long start");
-        String mixin = Files.readString(mixinSource("IslandUnitOrderMixin.java"));
-        assertTrue(mixin.contains("opcode = Opcodes.PUTFIELD, ordinal = 1,") && mixin.contains("opcode = Opcodes.PUTFIELD, ordinal = 2,")
-                && mixin.contains("require = 2, allow = 2") && mixin.contains("@Local(name = \"start\") long startNanos"));
         assertTrue(Files.readString(mixinSource("IslandScheduledOrderMixin.java"))
                 .contains("@WrapOperation(method = \"lambda$runOneCollectedTick$0\","));
     }

@@ -18,7 +18,7 @@ import java.util.function.Function;
 
 /**
  * Raiders of one raid tick in different regions (up to 112 blocks from the
- * centre; parallel with islandEntityParallel) and Main loads raiders from disk,
+ * centre; potentially on separate islands) and Main loads raiders from disk,
  * so the raid's shared state (wave sets, leaders, heroes, total health, boss
  * bar) is mutated from several threads. One monitor per raid serialises those
  * mutators (audit D-15: the former region tick lock differed per region). They

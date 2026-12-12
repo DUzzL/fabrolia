@@ -322,38 +322,47 @@ class RegionDoneSealRaceTest {
         });
 
         RegionizedServer runtime = allocateRuntimeWithoutConstructor();
+        setRuntimeField(runtime, "globalDomain", f.domain);
+        setRuntimeField(runtime, "queueOnlyEntityEpoch", f.epoch);
+        setRuntimeField(runtime, "regionizer", new ThreadedRegionizer(null, new RegionGrid(RegionGrid.DEFAULT_SHIFT)));
         CompletableFuture<Void> groupFuture = new CompletableFuture<>();
+        CompletableFuture<Void> observed = groupFuture.thenRun(() ->
+                assertTrue(f.region.hasSealedDone(f.epoch),
+                        "queue-only group completed without its region seal"));
         Method processGroup = RegionizedServer.class.getDeclaredMethod(
                 "processGroup", ArrayList.class, int.class,
-                CompletableFuture.class, boolean.class);
+                CompletableFuture.class, boolean.class,
+                EpochDomain.EntityDispatchPublication.class);
         processGroup.setAccessible(true);
         ArrayList<Region> group = new ArrayList<>();
         group.add(f.region);
         RegionWorkerThread worker = new RegionWorkerThread(() -> {
             try {
-                processGroup.invoke(runtime, group, 0, groupFuture, false);
+                processGroup.invoke(runtime, group, 0, groupFuture, false,
+                        f.domain.entityDispatchPublication);
             } catch (Throwable thrown) {
                 Throwable cause = thrown.getCause();
                 failure.compareAndSet(null, cause == null ? thrown : cause);
             }
         }, "queue-only-help-group");
+        worker.setDaemon(true);
         worker.start();
 
-        assertTrue(helperEntered.await(2, TimeUnit.SECONDS));
-        assertFalse(groupFuture.isDone(),
-                "queue-only group future completed before helper terminal");
-        allowHelperTerminal.countDown();
-        worker.join(2_000L);
+        try {
+            assertTrue(helperEntered.await(2, TimeUnit.SECONDS));
+            assertFalse(groupFuture.isDone(),
+                    "queue-only group future completed before helper terminal");
+        } finally {
+            allowHelperTerminal.countDown();
+            worker.join(2_000L);
+        }
 
         assertFalse(worker.isAlive());
         assertNull(failure.get());
-        assertTrue(groupFuture.isDone());
-        assertFalse(groupFuture.isCompletedExceptionally());
+        assertTrue(observed.isDone(), "queue-only group did not complete after its helper terminal");
+        observed.join();
         assertEquals(1, helperBodies.get());
         assertTrue(f.region.helpQueue.isEmpty());
-        assertTrue(ColorGate.publishDoneIfQuiescent(
-                        f.region, f.domain, f.epoch, true, true),
-                "queue-only legacy group did not close after its helper terminal");
     }
 
     @Test
@@ -643,6 +652,13 @@ class RegionDoneSealRaceTest {
                 failure.compareAndSet(null, thrown);
             }
         }, name);
+    }
+
+    private static void setRuntimeField(RegionizedServer runtime, String name, Object value)
+            throws ReflectiveOperationException {
+        Field field = RegionizedServer.class.getDeclaredField(name);
+        field.setAccessible(true);
+        field.set(runtime, value);
     }
 
     private static RegionizedServer allocateRuntimeWithoutConstructor() throws Exception {

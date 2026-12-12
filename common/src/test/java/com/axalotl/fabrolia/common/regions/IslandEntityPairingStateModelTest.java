@@ -27,7 +27,7 @@ class IslandEntityPairingStateModelTest {
         Tracker tracker = new Tracker(island);
 
         assertTrue(tracker.stagePresent(viewer));
-        assertEquals(List.of(Intent.ADD), tracker.pendingIntents(viewer));
+        assertEquals(List.of(Intent.PRESENT), tracker.pendingIntents(viewer));
         assertFalse(tracker.visible(viewer.connection));
         assertEquals(List.of(), tracker.eventsFor(viewer.connection),
                 "staging updatePlayer must not expose seenBy or send a packet");
@@ -53,7 +53,7 @@ class IslandEntityPairingStateModelTest {
 
         assertTrue(tracker.stagePresent(viewer));
         assertTrue(tracker.stagePresent(viewer));
-        assertEquals(List.of(Intent.ADD), tracker.pendingIntents(viewer),
+        assertEquals(List.of(Intent.PRESENT), tracker.pendingIntents(viewer),
                 "duplicate desired-PRESENT requests remain one ADD");
 
         assertTrue(tracker.stageAbsent(viewer));
@@ -66,14 +66,14 @@ class IslandEntityPairingStateModelTest {
         assertTrue(tracker.islandTail(island));
         assertTrue(tracker.stagePresent(viewer));
         assertTrue(tracker.stagePresent(viewer));
-        assertEquals(List.of(Intent.REVALIDATE), tracker.pendingIntents(viewer),
+        assertEquals(List.of(Intent.PRESENT), tracker.pendingIntents(viewer),
                 "a listener already in seenBy coalesces to one REVALIDATE");
 
         assertTrue(tracker.stageAbsent(viewer));
         assertEquals(List.of(Intent.REMOVE), tracker.pendingIntents(viewer),
                 "desired-ABSENT replaces an outstanding REVALIDATE");
         assertTrue(tracker.stagePresent(viewer));
-        assertEquals(List.of(Intent.REVALIDATE), tracker.pendingIntents(viewer),
+        assertEquals(List.of(Intent.PRESENT), tracker.pendingIntents(viewer),
                 "a later desired-PRESENT wins without duplicating the session");
     }
 
@@ -115,11 +115,11 @@ class IslandEntityPairingStateModelTest {
         assertTrue(tracker.stagePresent(viewer));
         assertTrue(tracker.islandTail(island));
         assertTrue(tracker.stagePresent(viewer));
-        assertEquals(List.of(Intent.REVALIDATE), tracker.pendingIntents(viewer));
+        assertEquals(List.of(Intent.PRESENT), tracker.pendingIntents(viewer));
 
-        tracker.failNext(Intent.REVALIDATE);
+        tracker.failNext(Intent.PRESENT);
         assertThrows(ModelFailure.class, () -> tracker.islandTail(island));
-        assertEquals(List.of(Intent.REVALIDATE), tracker.pendingIntents(viewer),
+        assertEquals(List.of(Intent.PRESENT), tracker.pendingIntents(viewer),
                 "failed REVALIDATE is recomputed and retained even though success is terminal");
 
         tracker.quarantineAfterIslandFailure();
@@ -417,7 +417,7 @@ class IslandEntityPairingStateModelTest {
 
     private enum State { ACTIVE, RETIRED, QUARANTINED }
 
-    private enum Intent { ADD, REVALIDATE, REMOVE }
+    private enum Intent { PRESENT, REMOVE }
 
     private enum Kind { REFRESH, SPAWN, DELTA, REMOVE }
 
@@ -673,8 +673,7 @@ class IslandEntityPairingStateModelTest {
                     || viewer.removed || viewer.disconnected
                     || viewer.level != ModelLevel.INSTANCE
                     || viewer.connection.player != viewer) return false;
-            Intent intent = visible.containsKey(viewer.connection)
-                    ? Intent.REVALIDATE : Intent.ADD;
+            Intent intent = Intent.PRESENT;
             Pending staged = pending.get(viewer);
             if (staged == null || !staged.matchesExactly(viewer)) {
                 // Rebound session (defensive-only in production): stale record dropped, live one at the tail.
@@ -810,7 +809,8 @@ class IslandEntityPairingStateModelTest {
                     throw new ModelFailure();
                 }
                 switch (candidate.intent()) {
-                    case ADD -> {
+                    case PRESENT -> {
+                        if (visible.containsKey(candidate.listener())) break;
                         if (declineNextAdd) {
                             declineNextAdd = false;
                         } else {
@@ -819,7 +819,6 @@ class IslandEntityPairingStateModelTest {
                                     candidate.listener(), venue));
                         }
                     }
-                    case REVALIDATE -> { }
                     case REMOVE -> {
                         if (declineNextRemove) {
                             declineNextRemove = false;
@@ -837,7 +836,7 @@ class IslandEntityPairingStateModelTest {
 
         private boolean mustRetry(Pending candidate) {
             return switch (candidate.intent()) {
-                case ADD, REVALIDATE -> false;
+                case PRESENT -> false;
                 case REMOVE -> visible.containsKey(candidate.listener());
             };
         }

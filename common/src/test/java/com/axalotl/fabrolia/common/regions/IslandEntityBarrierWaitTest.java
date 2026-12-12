@@ -52,7 +52,6 @@ final class IslandEntityBarrierWaitTest {
                 assertTrue(reachedFallback.await(2, TimeUnit.SECONDS),
                         "coordinator never reached the real fallback consumer");
                 fixture.completeOwnPhase();
-                assertTrue(fixture.barrier.isDone());
                 assertEquals(0, fixture.source.domain.entityPending.get());
                 returnedWithoutForeign = waiter.finished.await(2, TimeUnit.SECONDS);
             } finally {
@@ -291,7 +290,7 @@ final class IslandEntityBarrierWaitTest {
             return worker;
         }
 
-        void completeOwnPhase() {
+        void completeOwnPhase() throws Exception {
             assertSame(Thread.currentThread(), sourceRegion.currentWorker());
             RegionScheduler.commitSuccessIfHealthy(() -> runtime.commitEntityPhase(sourceRegion));
             sourceRegion.release(Thread.currentThread());
@@ -299,6 +298,9 @@ final class IslandEntityBarrierWaitTest {
             assertTrue(ColorGate.publishDoneIfQuiescent(
                     sourceRegion, source.domain, source.domain.epoch, true, false));
             runtime.contributeEntityBarrier(sourceRegion);
+            // Either claimant can win the last contribution. Its future is completed
+            // outside the commit; the losing claimant can legally return before then.
+            barrier.get(2, TimeUnit.SECONDS);
         }
 
         void finishWait(Worker waiter) throws InterruptedException {

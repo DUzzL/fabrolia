@@ -137,7 +137,7 @@ public class FabroliaConfig {
                 "Region worker threads. -1 = cores minus 2.",
                 () -> regionWorkerCount, v -> regionWorkerCount = v));
         e.add(bool("islandEntityParallel", null,
-                "Tick the entities of one island in parallel per region. false = one serial pass in vanilla order. Runtime: /fabrolia regions islandentities vanilla|parallel.",
+                "Parallelize dense entity calculations. Entity ticks stay in vanilla order. Runtime: /fabrolia regions islandentities vanilla|parallel.",
                 () -> islandEntityParallel, v -> islandEntityParallel = v));
         e.add(bool("fabroliaCrossDimCoupling", null,
                 "Overworld and Nether islands that overlap share one clock anchor and the lower TPS. Runtime: /fabrolia regions crossdim on|off.",
@@ -194,9 +194,8 @@ public class FabroliaConfig {
      *  comments and applies the safety invariants. */
     private static void loadConfigValues() {
         // asyncIslands left the config file; saveConfig drops the stale key, so say so once.
-        if (Boolean.FALSE.equals(CONFIG.get("asyncIslands"))) {
-            LOGGER.warn("Config key asyncIslands=false is ignored; islands now always run async. "
-                    + "Start the server with -D{}=true for the synchronous diagnostic mode.",
+        if (CONFIG.get("asyncIslands") != null) {
+            LOGGER.warn("Ignoring obsolete asyncIslands setting. Islands tick independently by default; start with -D{}=true for synchronous diagnostics.",
                     com.axalotl.fabrolia.common.config.FabroliaConfig.SYNC_MODE_PROPERTY);
         }
         for (Entry entry : ENTRIES) {

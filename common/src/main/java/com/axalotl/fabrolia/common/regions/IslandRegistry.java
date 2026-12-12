@@ -317,6 +317,9 @@ public final class IslandRegistry {
          *  ({@code RegionScheduler.MainTrackingService}) for overdue Main-owned
          *  tracker publications. Never saved/restored. */
         public volatile boolean mainTrackingWanted;
+        // Main writes under the player claim; only ordinary pacer admission
+        // observes the hint. It is not a waiter, a claim, or an ordering permit.
+        volatile long rideListenerUntil;
         /** Main-confined: when {@link #mainTrackingWanted} was raised (stuck forensics). */
         long mainTrackingWantedSinceNanos;
         /** True while a standing Main service request stops this island at its
@@ -348,10 +351,10 @@ public final class IslandRegistry {
          *  forensics — the 2026-07-14 silent fence freezes; extended for the
          *  2026-07-23 all-workers-idle production wedges, task #25). Set on
          *  every successful acquire via {@link #noteClaim}, cleared on release
-         *  via {@link #clearClaim} — never written any other way, so the
-         *  stuck reports can name the exact acquisition site, the holder
-         *  thread (and whether it is still alive), and the wall-clock
-         *  acquisition time. */
+         *  via {@link #clearClaim}. An island unit may remain logically claimed
+         *  between physical slices; then only claimHolder is null and the original
+         *  site and acquisition time remain intact. No worker can lend the claim
+         *  to Main while detached. */
         public volatile String claimSite;
         public volatile long claimSiteNanos;
         public volatile Thread claimHolder;
@@ -364,6 +367,14 @@ public final class IslandRegistry {
             claimSite = site;
             claimSiteNanos = System.nanoTime();
             claimWallMillis = System.currentTimeMillis();
+            claimHolder = Thread.currentThread();
+        }
+
+        void suspendClaimHolder() {
+            claimHolder = null;
+        }
+
+        void resumeClaimHolder() {
             claimHolder = Thread.currentThread();
         }
 
@@ -388,7 +399,7 @@ public final class IslandRegistry {
             sb.append("flag=").append(unitClaim.get())
               .append(" site='").append(site).append('\'');
             if (h == null) {
-                sb.append(" holder=<none-recorded>");
+                sb.append(site == null ? " holder=<none-recorded>" : " holder=<detached>");
             } else {
                 sb.append(" holder='").append(h.getName())
                   .append("' alive=").append(h.isAlive())
@@ -433,6 +444,9 @@ public final class IslandRegistry {
          *  complete owned write halo, or after rebuild adopts it as core.
          *  Rebuilt every topology pass on main. */
         public final LongOpenHashSet haloCells = new LongOpenHashSet();
+        /** Spawn-pass geometry memo, used only while holding this island's
+         *  unit claim; live ownership is rechecked at every pass entry. */
+        public final NaturalSpawnChunks.Memo naturalSpawnChunks = new NaturalSpawnChunks.Memo();
         /** Cross-dimension arrival cohorts routed to this island; published
          *  whole at the unit head (monitor-guarded, rebuild-carried). */
         public final java.util.ArrayList<CrossDimArrivals.StagedOp> pendingArrivals =
@@ -450,10 +464,11 @@ public final class IslandRegistry {
 
         /** Next tick deadline (nanos, System.nanoTime domain); 0 = unscheduled. */
         public volatile long nextDeadlineNanos;
-        /** Unit claim: true while this island's tick unit executes or topology/
-         *  save operations hold the island quiesced. One unit at a time, ever. */
+        /** Unit claim: true across all slices of one tick, including the detached
+         *  barrier wait, or while Main holds the island quiesced. */
         public final java.util.concurrent.atomic.AtomicBoolean unitClaim =
                 new java.util.concurrent.atomic.AtomicBoolean();
+        final IslandWorkContext executionContext = new IslandWorkContext();
         /** Non-Main claim admission for one autonomous unit/body. */
         public boolean tryClaimAutonomousWork() {
             synchronized (unitAdmissionLock) {
@@ -542,6 +557,13 @@ public final class IslandRegistry {
         public final java.util.Set<net.minecraft.server.level.ChunkHolder>
                 pendingBlockUpdates = java.util.concurrent.ConcurrentHashMap.newKeySet();
 
+        /**
+         * {@code System.nanoTime()} of this island's last own publication slot (a unit's chunk
+         * slot), 0 before the first. While it is recent the island is publishing on its own
+         * clock and Main's global drain only hands holders over.
+         */
+        public volatile long blockUpdateSlotNanos;
+
         /** Persistent entity trackers whose sendChanges clock is this island's L. */
         public final java.util.Set<IslandTrackedEntityAccess> pendingEntityUpdates =
                 new com.axalotl.fabrolia.common.parallelised.utils.ConcurrentIdentitySet<>();
@@ -567,6 +589,23 @@ public final class IslandRegistry {
          * commands, so a Main claim spin on it runs a queued routed batch.
          */
         public volatile boolean playerOrderParked;
+
+        /** A different unit can reserve this idle island for a native container interaction.
+         * Publication lends no authority on its own; callers must verify the actual claim. */
+        volatile PIsland containerClaimSource;
+
+        boolean hasRoutedWaiter() {
+            PIsland source = containerClaimSource;
+            return waitingOnRoutedCommand || source != null && source.waitingOnRoutedCommand;
+        }
+
+        /** A reserved chest can be the first claim Main encounters, not the unit doing the waiting. */
+        PIsland playerOrderWaiter() {
+            if (playerOrderParked) return this;
+            PIsland source = containerClaimSource;
+            return source != null && source.playerOrderParked ? source : null;
+        }
+
         /** Diagnostics ONLY: artificial per-unit cost injected after the
          *  entity barrier (/fabrolia regions islanddebug <id> <ms>) — a
          *  deterministic overload for scheduler differentials (TPS slip,

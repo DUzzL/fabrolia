@@ -253,20 +253,11 @@ public final class TickDomains {
     }
 
     /**
-     * Task #37 (2026-07-28 22:10 production NPE) — implementation-agnostic
-     * {@code removeIf}. Lithium's overwritten {@code removeIf} iterates
-     * ABSOLUTE indices {@code 0..size()} over its poll-compacted
-     * OrderedTickQueue ring, but live data occupies
-     * {@code [firstIndex, lastIndexExclusive)} and every polled slot is
-     * nulled — on any PARTIALLY-POLLED bucket the loop reads those nulls and
-     * NPEs ({@code nextTick.pos()}). Island tick slicing leaves
-     * partially-polled buckets routinely (vanilla only reaches that state
-     * when the MAX_TICKS budget interrupts a drain — their latent bug, hit
-     * via clearArea//fill). Poll-drain + re-schedule survivors uses only the
-     * hot-path methods BOTH implementations keep correct (poll maintains the
-     * dedup set in each), under the container monitor so the swap is atomic
-     * against the synchronized container API. Survivors re-fire onTickAdded —
-     * a benign LevelTicks next-trigger recompute.
+     * TickInspector can select just one of two already accepted ticks with
+     * the same position and type. Native removal would forget the surviving
+     * tick's dedup key. Rebuild it here only, counting actual removals rather
+     * than distinct keys. Normal area clears remove every match at a position
+     * together and use the native queue directly.
      */
     public static <T> int drainRemoveIf(LevelChunkTicks<T> c,
                                         java.util.function.Predicate<ScheduledTick<T>> remove) {
@@ -370,30 +361,11 @@ public final class TickDomains {
      *  live {@code poll()} failure recovery counter. */
     public static final AtomicLong CONTAINER_COMPACTIONS = new AtomicLong();
 
-    /**
-     * IDENTITY-COMPARED sentinel predicate. {@code LevelChunkTicksMixin}'s
-     * {@code removeIf} wrap normally replaces the whole body with
-     * {@link #drainRemoveIf} (task #37 — Lithium's overwrite NPEs on
-     * partially-polled buckets). This one predicate is the exception: the wrap
-     * forwards it to the UNDERLYING implementation instead, because Lithium's
-     * {@code removeIf} is the only public operation that evicts stale-EMPTY
-     * buckets from its tree map and then re-points {@code nextTickQueue}, and
-     * that is precisely the repair a wedged container needs. Removing nothing
-     * (the predicate is constant false, and null-tolerant, so Lithium's
-     * absolute-index loop cannot NPE on a polled slot) makes the forward safe.
-     * On vanilla it is an inert scan of the PriorityQueue.
-     */
-    public static final java.util.function.Predicate<ScheduledTick<?>> COMPACT_ONLY = t -> false;
-
-    /**
-     * Implementation-level compaction: evict empty buckets and re-derive the
-     * head pointer. See {@link #COMPACT_ONLY}. No-op semantics — not one
-     * scheduled tick is added, removed or reordered on either implementation.
-     */
-    @SuppressWarnings({"unchecked", "rawtypes"})
+    /** Lithium evicts empty buckets and refreshes its head even when no tick
+     * matches. Vanilla just scans the queue without changing it. */
     public static void compact(LevelChunkTicks<?> c) {
         synchronized (c) {
-            ((LevelChunkTicks) c).removeIf((java.util.function.Predicate) COMPACT_ONLY);
+            c.removeIf(tick -> false);
         }
         CONTAINER_COMPACTIONS.incrementAndGet();
     }

@@ -120,6 +120,9 @@ final class EpochDomain {
     }
 
     static final class EntityDispatchPublication {
+        private static final java.util.concurrent.atomic.AtomicIntegerFieldUpdater<EntityDispatchPublication>
+                GROUP_RECEIPTS = java.util.concurrent.atomic.AtomicIntegerFieldUpdater.newUpdater(
+                        EntityDispatchPublication.class, "groupReceipts");
         private static final int OFFERING = 0;
         private static final int ACCEPTED = 1;
         private static final int CANCELLED = 2;
@@ -127,6 +130,8 @@ final class EpochDomain {
                 new EntityDispatchPublication(ACCEPTED);
 
         private final java.util.concurrent.atomic.AtomicInteger state;
+        /** A birth retains only this empty identity, never the publication or its waiting threads. */
+        final Object rootVisitCut;
         /**
          * Exact ready-lane receipts belonging to this publication object, not
          * merely to its domain. Benign duplicate ready entries may outlive the
@@ -136,6 +141,8 @@ final class EpochDomain {
          */
         private final java.util.concurrent.atomic.AtomicInteger readyReceipts =
                 new java.util.concurrent.atomic.AtomicInteger();
+        /** Exact legacy group roots, including queued successors of an executing group. */
+        private volatile int groupReceipts;
 
         /**
          * Consumers parked in {@link #awaitAccepted}: a Treiber stack drained by
@@ -157,11 +164,20 @@ final class EpochDomain {
         }
 
         EntityDispatchPublication() {
-            this(OFFERING);
+            this(false);
+        }
+
+        EntityDispatchPublication(boolean deferRootBirths) {
+            this(OFFERING, deferRootBirths);
         }
 
         private EntityDispatchPublication(int initial) {
+            this(initial, false);
+        }
+
+        private EntityDispatchPublication(int initial, boolean deferRootBirths) {
             state = new java.util.concurrent.atomic.AtomicInteger(initial);
+            rootVisitCut = deferRootBirths ? new Object() : null;
         }
 
         void accept() {
@@ -236,6 +252,18 @@ final class EpochDomain {
 
         int readyReceiptCount() {
             return readyReceipts.get();
+        }
+
+        void openGroupReceipt() {
+            GROUP_RECEIPTS.incrementAndGet(this);
+        }
+
+        void closeGroupReceipt() {
+            GROUP_RECEIPTS.decrementAndGet(this);
+        }
+
+        boolean hasGroupReceipts() {
+            return groupReceipts > 0;
         }
     }
 

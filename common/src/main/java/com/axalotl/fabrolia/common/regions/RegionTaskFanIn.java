@@ -226,6 +226,7 @@ public final class RegionTaskFanIn {
             if (duplicateFailure != null) recordFailure(duplicateFailure);
             if (!started) return;
             Throwable failure = null;
+            Region previousEntityBody = RegionWorkerThread.suspendParallelEntityBody();
             try {
                 // NEW -> RUNNING is protected by the fan-in monitor, not by
                 // the scheduler lifecycle lock.  Atomically admit the actual
@@ -236,15 +237,14 @@ public final class RegionTaskFanIn {
             } catch (Throwable thrown) {
                 recordFailure(thrown);
                 failure = thrown;
+            } finally {
+                RegionWorkerThread.restoreParallelEntityBody(previousEntityBody);
             }
             if (failure == null) {
                 try {
                     // A normal helper terminal is observable through pending==0. Make
                     // that success edge share the scheduler's exact success-vs-W cut.
-                    RegionScheduler.commitSuccessIfHealthy(() -> {
-                        state.set(TERMINAL);
-                        pending.decrementAndGet();
-                    });
+                    RegionScheduler.commitSuccessIfHealthy(this::retireRunning);
                     return;
                 } catch (Throwable selectedFailure) {
                     recordFailure(selectedFailure);
@@ -253,10 +253,13 @@ public final class RegionTaskFanIn {
             }
             // W was selected above. Retiring the already-entered obligation is
             // mandatory failure cleanup, never a normal helper completion.
-            if (failure != null) {
-                state.set(TERMINAL);
-                pending.decrementAndGet();
-            }
+            if (failure != null) retireRunning();
+        }
+
+        private void retireRunning() {
+            // A concurrent fail-stop can win the post-commit check even if the
+            // successful commit already retired this task. Never retire its sibling.
+            if (state.compareAndSet(RUNNING, TERMINAL)) pending.decrementAndGet();
         }
 
         /**

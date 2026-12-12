@@ -1,13 +1,15 @@
 package com.axalotl.fabrolia.common.mixin.server;
 
 import com.axalotl.fabrolia.api.utils.ConcurrentCollections;
+import com.axalotl.fabrolia.common.parallelised.utils.ConcurrentIdentitySet;
 import com.axalotl.fabrolia.common.regions.IslandEntityTracking;
+import com.axalotl.fabrolia.common.regions.IslandPairingQueue;
+import com.axalotl.fabrolia.common.regions.IslandPendingPairing;
 import com.axalotl.fabrolia.common.regions.IslandTrackedEntityAccess;
 import com.axalotl.fabrolia.common.regions.RegionScheduler;
 import com.axalotl.fabrolia.common.regions.TrackedEntityPassAccess;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
-import it.unimi.dsi.fastutil.objects.Reference2ReferenceLinkedOpenHashMap;
 import net.minecraft.server.level.ChunkMap;
 import net.minecraft.server.level.ServerEntity;
 import net.minecraft.server.level.ServerLevel;
@@ -33,8 +35,15 @@ import java.util.concurrent.atomic.AtomicLong;
 
 @Mixin(value = ChunkMap.TrackedEntity.class)
 public abstract class ChunkMapTrackedEntityMixin
-        implements com.axalotl.fabrolia.common.regions.IslandTrackedEntityAccess,
-        TrackedEntityPassAccess {
+        implements IslandTrackedEntityAccess, TrackedEntityPassAccess, ConcurrentIdentitySet.Keyed {
+
+    @Unique
+    private ConcurrentIdentitySet.IdentityKey<?> fabrolia$identityKey;
+
+    @Override
+    public ConcurrentIdentitySet.IdentityKey<?> fabrolia$identityKey() {
+        return this.fabrolia$identityKey;
+    }
 
     /** Written under the tracker monitor; volatile for the tracker tick's lock-free reads. */
     @Unique
@@ -113,7 +122,7 @@ public abstract class ChunkMapTrackedEntityMixin
      * one player in a dense mob crowd removes from thousands of trackers.
      */
     @Unique
-    private Reference2ReferenceLinkedOpenHashMap<ServerPlayer,
+    private IslandPairingQueue<ServerPlayer,
             com.axalotl.fabrolia.common.regions.IslandPendingPairing>
             fabrolia$pendingIslandPairings;
 
@@ -163,8 +172,9 @@ public abstract class ChunkMapTrackedEntityMixin
         this.fabrolia$islandTrackingState =
                 IslandTrackedEntityAccess.TRACKING_ACTIVE;
         this.fabrolia$lastMainTrackingServerTick = Integer.MIN_VALUE;
-        this.fabrolia$pendingIslandPairings = new Reference2ReferenceLinkedOpenHashMap<>(2);
+        this.fabrolia$pendingIslandPairings = new IslandPairingQueue<>(2);
         this.fabrolia$passTickClaim = new AtomicLong();
+        this.fabrolia$identityKey = new ConcurrentIdentitySet.IdentityKey<>(this);
         IslandEntityTracking.registerPlayerTracker(this);
     }
 
@@ -213,12 +223,7 @@ public abstract class ChunkMapTrackedEntityMixin
                 == IslandTrackedEntityAccess.TRACKING_RETIRED
                 || player == null || player == this.entity
                 || player.connection == null) return false;
-        com.axalotl.fabrolia.common.regions.IslandPendingPairing.Intent intent =
-                this.seenBy.contains(player.connection)
-                        ? com.axalotl.fabrolia.common.regions.IslandPendingPairing.Intent.REVALIDATE
-                        : com.axalotl.fabrolia.common.regions.IslandPendingPairing.Intent.ADD;
-        com.axalotl.fabrolia.common.regions.IslandPendingPairing staged =
-                this.fabrolia$pendingIslandPairings.get(player);
+        var staged = this.fabrolia$pendingIslandPairings.get(player);
         if (staged == null || !staged.matchesExactly(player)) {
             // Defensive only: vanilla assigns ServerPlayer.connection once per
             // instance and every stager authenticates connection.player, so a
@@ -226,14 +231,10 @@ public abstract class ChunkMapTrackedEntityMixin
             // from vanilla. Should a mod rebind the listener in place, the
             // stale record would be dropped at commit anyway; the fresh
             // session takes the tail like any new obligation.
-            this.fabrolia$pendingIslandPairings.putAndMoveToLast(player,
-                    new com.axalotl.fabrolia.common.regions.IslandPendingPairing(
-                            player, player.connection, intent));
-        } else if (staged.intent() != intent) {
+            this.fabrolia$pendingIslandPairings.putAndMoveToLast(player, IslandPendingPairing.present(player));
+        } else if (staged.intent() == IslandPendingPairing.Intent.REMOVE) {
             // Same queue position: the session's obligation was already ordered.
-            this.fabrolia$pendingIslandPairings.put(player,
-                    new com.axalotl.fabrolia.common.regions.IslandPendingPairing(
-                            player, player.connection, intent));
+            this.fabrolia$pendingIslandPairings.put(player, IslandPendingPairing.present(player));
         }
         this.fabrolia$publishStagedMembershipWork();
         return true;
@@ -369,7 +370,7 @@ public abstract class ChunkMapTrackedEntityMixin
     private boolean fabrolia$mustRetry(
             com.axalotl.fabrolia.common.regions.IslandPendingPairing pending) {
         return switch (pending.intent()) {
-            case ADD, REVALIDATE -> false;
+            case PRESENT -> false;
             case REMOVE -> this.seenBy.contains(pending.listener());
         };
     }

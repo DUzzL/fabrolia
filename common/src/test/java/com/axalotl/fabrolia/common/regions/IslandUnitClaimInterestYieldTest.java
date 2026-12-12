@@ -5,9 +5,7 @@ import net.minecraft.server.Bootstrap;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
-import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
-import java.lang.reflect.Method;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -61,9 +59,12 @@ class IslandUnitClaimInterestYieldTest {
         RegionizedServer runtime = (RegionizedServer) unsafe().allocateInstance(RegionizedServer.class);
         runtime.asyncActive = true;
         island.submitQueued.set(true);
-        IslandTickUnit.AttemptReceipt receipt = receipt();
+        var receipt = new IslandTickUnit.AttemptReceipt();
 
-        runCoordinated(runtime, island, receipt);
+        var publication = new IslandTickUnit.UnitPublication(runtime, island, receipt,
+                island.logicalTick, false, Long.MIN_VALUE, 0L, null);
+        publication.accept();
+        publication.run();
 
         assertTrue(receipt.isDone());
         assertNull(receipt.failureOrNull());
@@ -72,22 +73,6 @@ class IslandUnitClaimInterestYieldTest {
         assertFalse(island.submitQueued.get(), "the queue reservation is released for the retry");
         assertTrue(island.tryClaimAutonomousWork(), "nothing else was left claimed");
         island.unitClaim.set(false);
-    }
-
-    private static void runCoordinated(RegionizedServer runtime, IslandRegistry.PIsland island,
-                                       IslandTickUnit.AttemptReceipt receipt) throws Exception {
-        Method method = IslandTickUnit.class.getDeclaredMethod("runCoordinated",
-                RegionizedServer.class, IslandRegistry.PIsland.class, IslandTickUnit.AttemptReceipt.class,
-                long.class, boolean.class, long.class, long.class, IslandTickUnit.GlobalSprintRequest.class);
-        method.setAccessible(true);
-        method.invoke(null, runtime, island, receipt, island.logicalTick, false, Long.MIN_VALUE, 0L, null);
-    }
-
-    private static IslandTickUnit.AttemptReceipt receipt() throws Exception {
-        Constructor<IslandTickUnit.AttemptReceipt> constructor =
-                IslandTickUnit.AttemptReceipt.class.getDeclaredConstructor();
-        constructor.setAccessible(true);
-        return constructor.newInstance();
     }
 
     private static sun.misc.Unsafe unsafe() throws Exception {

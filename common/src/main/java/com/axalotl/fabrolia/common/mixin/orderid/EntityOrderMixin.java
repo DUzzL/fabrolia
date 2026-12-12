@@ -14,7 +14,7 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 @Mixin(Entity.class)
 abstract class EntityOrderMixin implements OrderIds.EntityAccess {
-    @Unique private long fabrolia$tickOrder = Long.MAX_VALUE;
+    @Unique private volatile long fabrolia$tickOrder = Long.MAX_VALUE;
 
     @Override
     public long fabrolia$entityTickOrder() {

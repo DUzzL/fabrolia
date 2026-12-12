@@ -8,18 +8,9 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * Never-waking-hopper fix (2026-08-04) — Lithium's hopper failed-search
- * stamps must survive a clock-domain change.
- *
- * <p>Lithium's mixins do not apply on the test classpath, so its contract is
- * emulated with mirrors — the house pattern ({@code TickRemoveIfImplAgnosticTest},
- * {@code VibrationClockDomainTest}). The deadline-invoker mirror and its four
- * tests were removed in the 26.4 port: Lithium 0.27 has no
- * {@code SleepUntilTimeBlockEntityTickInvoker}. {@link MirrorCollect} mirrors the
- * {@code lithiumGetInputItemEntities} tracker shortcut with
- * {@code FabroliaLithiumHopperSleepMixin}'s pushItemsTick-head heal. The
- * clock-domain decisions under test come from {@link BlockEntitySleepDomains}
- * — the same production functions the mixins call.
+ * Exercises {@link BlockEntitySleepDomains#healSearchStamp} through Lithium's
+ * failed-item-search shortcut. Lithium's mixins are not applied in unit tests,
+ * so {@link MirrorCollect} models the shortcut with the production clock fix.
  */
 class HopperSleepClockDomainTest {
 

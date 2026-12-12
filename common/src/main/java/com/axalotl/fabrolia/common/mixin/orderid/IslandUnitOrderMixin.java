@@ -1,67 +1,64 @@
 package com.axalotl.fabrolia.common.mixin.orderid;
 
 import com.axalotl.fabrolia.common.regions.IslandRegistry;
-import com.axalotl.fabrolia.common.regions.IslandTickUnit;
 import com.axalotl.fabrolia.common.regions.OrderIds;
-import com.llamalad7.mixinextras.sugar.Local;
-import org.objectweb.asm.Opcodes;
+import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
-@Mixin(value = IslandTickUnit.class, remap = false)
+/** The order window belongs to the publication, not to either worker that runs it. */
+@Mixin(targets = "com.axalotl.fabrolia.common.regions.IslandTickUnit$UnitPublication", remap = false)
 abstract class IslandUnitOrderMixin {
-    @Inject(method = "runCoordinated", at = @At(value = "INVOKE",
+    @Shadow @Final private IslandRegistry.PIsland island;
+    @Shadow private long start;
+
+    @Inject(method = "runHead", at = @At(value = "INVOKE",
             target = "Lcom/axalotl/fabrolia/common/regions/IslandBlockEvents;beginUnitCapture"))
-    private static void fabrolia$beginUnit(CallbackInfo ci,
-            @Local(argsOnly = true) IslandRegistry.PIsland island, @Local(name = "start") long startNanos) {
-        OrderIds.beginIslandUnit(island, startNanos);
+    private void fabrolia$beginUnit(CallbackInfoReturnable<Boolean> cir) {
+        OrderIds.beginIslandUnit(island, start);
     }
 
-    @Inject(method = "runCoordinated", at = {
-            @At(value = "FIELD", opcode = Opcodes.PUTFIELD, ordinal = 1,
-                    target = "Lcom/axalotl/fabrolia/common/regions/RegionWorkerThread;currentDomain:Lcom/axalotl/fabrolia/common/regions/EpochDomain;"),
-            @At(value = "FIELD", opcode = Opcodes.PUTFIELD, ordinal = 2,
-                    target = "Lcom/axalotl/fabrolia/common/regions/RegionWorkerThread;currentDomain:Lcom/axalotl/fabrolia/common/regions/EpochDomain;")
-    }, require = 2, allow = 2)
-    private static void fabrolia$endUnit(CallbackInfo ci, @Local(argsOnly = true) IslandRegistry.PIsland island) {
+    @Inject(method = "completePhases", at = @At("HEAD"))
+    private void fabrolia$endUnit(CallbackInfoReturnable<Throwable> cir) {
         OrderIds.endIslandBody(island);
     }
 
-    @Inject(method = "runCoordinated", at = @At(value = "INVOKE",
+    @Inject(method = "runHead", at = @At(value = "INVOKE",
             target = "Lcom/axalotl/fabrolia/common/regions/RaidIslandDispatch;service"))
-    private static void fabrolia$chunks(CallbackInfo ci) {
+    private void fabrolia$chunks(CallbackInfoReturnable<Boolean> cir) {
         OrderIds.phase(OrderIds.CHUNKS, false);
     }
 
-    @Inject(method = "runCoordinated", at = @At(value = "INVOKE",
+    @Inject(method = "runHead", at = @At(value = "INVOKE",
             target = "Lcom/axalotl/fabrolia/common/regions/IslandBlockEvents;runIslandEvents"))
-    private static void fabrolia$events(CallbackInfo ci) {
+    private void fabrolia$events(CallbackInfoReturnable<Boolean> cir) {
         OrderIds.phase(OrderIds.BLOCK_EVENTS, false);
     }
 
-    @Inject(method = "runCoordinated", at = @At(value = "INVOKE",
+    @Inject(method = "runHead", at = @At(value = "INVOKE",
             target = "Lcom/axalotl/fabrolia/common/regions/RegionizedServer;dispatchEntityPhase"))
-    private static void fabrolia$dispatch(CallbackInfo ci) {
+    private void fabrolia$dispatch(CallbackInfoReturnable<Boolean> cir) {
         OrderIds.phase(OrderIds.ENTITIES, true);
     }
 
-    @Inject(method = "runCoordinated", at = @At(value = "INVOKE",
-            target = "Lcom/axalotl/fabrolia/common/regions/IslandTickUnit;awaitEntityBarrier", shift = At.Shift.AFTER))
-    private static void fabrolia$join(CallbackInfo ci) {
+    @Inject(method = "runAfterBarrier", at = @At("HEAD"))
+    private void fabrolia$join(CallbackInfo ci) {
         OrderIds.phase(OrderIds.ENTITIES, false);
     }
 
-    @Inject(method = "runCoordinated", at = @At(value = "INVOKE",
+    @Inject(method = "runAfterBarrier", at = @At(value = "INVOKE",
             target = "Lcom/axalotl/fabrolia/common/regions/IslandBlockEntityTicks;tickIslandCells"))
-    private static void fabrolia$blockEntities(CallbackInfo ci) {
+    private void fabrolia$blockEntities(CallbackInfo ci) {
         OrderIds.phase(OrderIds.BLOCK_ENTITIES, false);
     }
 
-    @Inject(method = "runCoordinated", at = @At(value = "INVOKE",
+    @Inject(method = "runAfterBarrier", at = @At(value = "INVOKE",
             target = "Lcom/axalotl/fabrolia/common/regions/AsyncIslandPlayerTicks;runLate"))
-    private static void fabrolia$tail(CallbackInfo ci) {
+    private void fabrolia$tail(CallbackInfo ci) {
         OrderIds.phase(OrderIds.TAIL, false);
     }
 }

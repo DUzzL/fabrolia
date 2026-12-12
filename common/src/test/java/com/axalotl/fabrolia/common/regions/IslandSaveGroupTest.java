@@ -5,9 +5,7 @@ import net.minecraft.server.Bootstrap;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
-import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
-import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.IdentityHashMap;
 import java.util.List;
@@ -81,26 +79,18 @@ class IslandSaveGroupTest {
         RegionizedServer runtime = (RegionizedServer) unsafe().allocateInstance(RegionizedServer.class);
         runtime.asyncActive = true;
         island.submitQueued.set(true);
-        IslandTickUnit.AttemptReceipt receipt = receipt();
+        var receipt = new IslandTickUnit.AttemptReceipt();
 
-        Method method = IslandTickUnit.class.getDeclaredMethod("runCoordinated",
-                RegionizedServer.class, IslandRegistry.PIsland.class, IslandTickUnit.AttemptReceipt.class,
-                long.class, boolean.class, long.class, long.class, IslandTickUnit.GlobalSprintRequest.class);
-        method.setAccessible(true);
-        method.invoke(null, runtime, island, receipt, island.logicalTick, false, Long.MIN_VALUE, 0L, null);
+        var publication = new IslandTickUnit.UnitPublication(runtime, island, receipt,
+                island.logicalTick, false, Long.MIN_VALUE, 0L, null);
+        publication.accept();
+        publication.run();
 
         assertTrue(receipt.isDone());
         assertNull(receipt.failureOrNull());
         assertEquals(IslandTickUnit.AttemptOutcome.NO_BODY, receipt.outcome(), "the unit must not run");
         assertFalse(island.unitClaim.get(), "the unit did not take the free claim");
         assertFalse(island.submitQueued.get());
-    }
-
-    private static IslandTickUnit.AttemptReceipt receipt() throws Exception {
-        Constructor<IslandTickUnit.AttemptReceipt> constructor =
-                IslandTickUnit.AttemptReceipt.class.getDeclaredConstructor();
-        constructor.setAccessible(true);
-        return constructor.newInstance();
     }
 
     private static sun.misc.Unsafe unsafe() throws Exception {

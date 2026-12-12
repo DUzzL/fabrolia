@@ -1,5 +1,6 @@
 package com.axalotl.fabrolia.api.utils;
 
+import java.util.AbstractCollection;
 import java.util.AbstractList;
 import java.util.Arrays;
 import java.util.Collection;
@@ -8,6 +9,7 @@ import java.util.Iterator;
 import java.util.IdentityHashMap;
 import java.util.NoSuchElementException;
 import java.util.Objects;
+import java.util.Spliterator;
 import java.util.concurrent.locks.StampedLock;
 import java.util.function.Consumer;
 import java.util.function.Predicate;
@@ -73,6 +75,7 @@ public final class ConcurrentList<E> extends AbstractList<E> {
      * queries iterate unchanged lists far more often than they change.
      */
     private volatile Object[] iterationSnapshot;
+    private volatile Collection<E> readOnlyView;
 
     /** Every mutation takes the write lock here: the cached snapshot dies with it. */
     private long writeLock() {
@@ -379,6 +382,7 @@ public final class ConcurrentList<E> extends AbstractList<E> {
     }
 
     private static final Object[] EMPTY_ARRAY = new Object[0];
+    private static final Iterator<?> EMPTY_READ_ONLY_ITERATOR = new SnapshotIterator<>(EMPTY_ARRAY, null);
 
     @Override
     public Object[] toArray() {
@@ -430,33 +434,95 @@ public final class ConcurrentList<E> extends AbstractList<E> {
 
     @Override
     public Iterator<E> iterator() {
-        // Fast path: volatile size read; if empty, skip lock + Arrays.copyOf entirely.
-        // Weakly-consistent with respect to concurrent add — same semantics as the
-        // snapshot path, which also misses inserts that happen after the snapshot.
-        // EntitySection.find() / spawn iterator walks 1000s of empty sections per tick.
-        if (size == 0) return Collections.emptyIterator();
+        Object[] snapshot = snapshotForIteration();
+        return snapshot.length == 0 ? Collections.emptyIterator() : new SnapshotIterator<>(snapshot, this);
+    }
+
+    /** A snapshot iterator that cannot remove elements; empty lists use {@link Collections#emptyIterator()}. */
+    public Iterator<E> readOnlyIterator() {
+        return readOnlyIterator(Collections.emptyIterator());
+    }
+
+    private Iterator<E> readOnlyIterator(Iterator<E> empty) {
+        Object[] snapshot = snapshotForIteration();
+        return snapshot.length == 0 ? empty : new SnapshotIterator<>(snapshot, null);
+    }
+
+    /**
+     * A live unmodifiable collection over this list. Each traversal sees a snapshot,
+     * but a retained view sees later mutations on subsequent reads.
+     */
+    public Collection<E> readOnlyView() {
+        Collection<E> view = readOnlyView;
+        if (view != null) return view;
+        synchronized (this) {
+            view = readOnlyView;
+            if (view == null) readOnlyView = view = new ReadOnlyView();
+            return view;
+        }
+    }
+
+    private Object[] snapshotForIteration() {
+        if (size == 0) return EMPTY_ARRAY;
         Object[] snapshot = iterationSnapshot;
-        if (snapshot != null) return new SnapshotIterator(snapshot);
+        if (snapshot != null) return snapshot;
         long stamp = lock.readLock();
         try {
             int s = size;
-            if (s == 0) return Collections.emptyIterator();
-            snapshot = Arrays.copyOf(array, s);
-            // Under the read lock no writer is between its invalidation and its
-            // unlock, so this copy is the current content until the next writer.
-            iterationSnapshot = snapshot;
+            if (s == 0) return EMPTY_ARRAY;
+            snapshot = iterationSnapshot;
+            if (snapshot == null) {
+                snapshot = Arrays.copyOf(array, s);
+                // While readers hold this lock, no writer can invalidate the copy.
+                iterationSnapshot = snapshot;
+            }
+            return snapshot;
         } finally {
             lock.unlockRead(stamp);
         }
-        return new SnapshotIterator(snapshot);
     }
 
-    private final class SnapshotIterator implements Iterator<E> {
+    private final class ReadOnlyView extends AbstractCollection<E> {
+        @Override
+        @SuppressWarnings("unchecked")
+        public Iterator<E> iterator() {
+            return readOnlyIterator((Iterator<E>) EMPTY_READ_ONLY_ITERATOR);
+        }
+
+        @Override
+        @SuppressWarnings("unchecked")
+        public void forEach(Consumer<? super E> action) {
+            Objects.requireNonNull(action);
+            for (Object element : snapshotForIteration()) action.accept((E) element);
+        }
+
+        @Override public int size() { return ConcurrentList.this.size(); }
+        @Override public boolean isEmpty() { return ConcurrentList.this.isEmpty(); }
+        @Override public boolean contains(Object o) { return ConcurrentList.this.contains(o); }
+        @Override public boolean containsAll(Collection<?> c) { return ConcurrentList.this.containsAll(c); }
+        @Override public Object[] toArray() { return ConcurrentList.this.toArray(); }
+        @Override public <T> T[] toArray(T[] a) { return ConcurrentList.this.toArray(a); }
+        @Override public Spliterator<E> spliterator() { return ConcurrentList.this.spliterator(); }
+
+        @Override public boolean add(E e) { throw new UnsupportedOperationException(); }
+        @Override public boolean addAll(Collection<? extends E> c) { throw new UnsupportedOperationException(); }
+        @Override public boolean remove(Object o) { throw new UnsupportedOperationException(); }
+        @Override public boolean removeAll(Collection<?> c) { throw new UnsupportedOperationException(); }
+        @Override public boolean retainAll(Collection<?> c) { throw new UnsupportedOperationException(); }
+        @Override public boolean removeIf(Predicate<? super E> filter) { throw new UnsupportedOperationException(); }
+        @Override public void clear() { throw new UnsupportedOperationException(); }
+    }
+
+    private static final class SnapshotIterator<E> implements Iterator<E> {
         private final Object[] snapshot;
+        private final ConcurrentList<E> mutableSource;
         private int cursor;
         private int lastRet = -1;
 
-        SnapshotIterator(Object[] snapshot) { this.snapshot = snapshot; }
+        SnapshotIterator(Object[] snapshot, ConcurrentList<E> mutableSource) {
+            this.snapshot = snapshot;
+            this.mutableSource = mutableSource;
+        }
 
         @Override public boolean hasNext() { return cursor < snapshot.length; }
 
@@ -470,8 +536,9 @@ public final class ConcurrentList<E> extends AbstractList<E> {
 
         @Override
         public void remove() {
+            if (mutableSource == null) throw new UnsupportedOperationException();
             if (lastRet < 0) throw new IllegalStateException();
-            ConcurrentList.this.remove(snapshot[lastRet]);
+            mutableSource.remove(snapshot[lastRet]);
             lastRet = -1;
         }
 

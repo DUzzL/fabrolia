@@ -120,7 +120,7 @@ class CommandStateWindowTest {
         String claim = section(state, "private static boolean claimOne(", "private static final ThreadLocal<Boolean> MAIN_WINDOW");
         assertTrue(claim.contains("island.announceClaimInterest()") && claim.contains("island.withdrawClaimInterest()"));
         assertTrue(claim.contains("IslandCommands.drainMainChunkServices()"), "every Main claim spin pumps");
-        assertTrue(claim.contains("island.waitingOnRoutedCommand"), "an island that waits for Main is not waited for");
+        assertTrue(claim.contains("island.hasRoutedWaiter()"), "a claim lent to a routed waiter must also yield");
         assertTrue(claim.contains("System.nanoTime() - deadline > 0"), "the claims are bounded");
     }
 
