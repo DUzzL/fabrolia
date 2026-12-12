@@ -404,6 +404,10 @@ public abstract class PlayerListMixin {
      */
     @WrapMethod(method = "saveAll()V", require = 1, allow = 1)
     private void fabrolia$deferPlayerFileWrites(Operation<Void> original) {
+        if (fabrolia$runOnMainForForeignThread("saveAll",
+                () -> ((PlayerList) (Object) this).saveAll())) {
+            return;
+        }
         com.axalotl.fabrolia.common.save.SaveDurability.runDeferred(() -> {
             com.axalotl.fabrolia.common.regions.IslandSaveGroup group =
                     com.axalotl.fabrolia.common.regions.RegionalPlayerEntityTicksV2
@@ -442,8 +446,62 @@ public abstract class PlayerListMixin {
                 ? null : owner;
     }
 
+    /**
+     * A mod thread that is neither the server thread nor a region worker (a chat bridge's
+     * {@code java.util.Timer} calling {@code saveAll} every few minutes, 2026-12-12) must not take
+     * island claims: the claim machinery and the routed batch it pumps are the server thread's, and
+     * a routed body (a ridden vehicle's tick) entered from that thread stops the server ("MAIN_SYNC
+     * entity claim entered off physical Main"). The save runs on the server thread instead, as one
+     * of its tasks, and the caller waits for it (bounded), so the files are written when it returns,
+     * as in vanilla. Returns false when the caller runs the body itself.
+     */
+    @org.spongepowered.asm.mixin.Unique
+    private boolean fabrolia$runOnMainForForeignThread(String what, Runnable body) {
+        if (!RegionScheduler.isActive()
+                || Thread.currentThread() instanceof com.axalotl.fabrolia.common.regions.RegionWorkerThread
+                || com.axalotl.fabrolia.common.regions.RegionalPlayerEntityTicksV2
+                        .isPhysicalServerThread(this.server)
+                || !this.server.isRunning()) {
+            return false;
+        }
+        FABROLIA$FOREIGN_SAVES.increment();
+        java.util.concurrent.CompletableFuture<Void> done = this.server.submit(body);
+        try {
+            done.get(30, java.util.concurrent.TimeUnit.SECONDS);
+        } catch (java.util.concurrent.TimeoutException timeout) {
+            // Still queued on the server thread; it runs there later. Do not run it here.
+            org.slf4j.LoggerFactory.getLogger("Fabrolia-Save").warn(
+                    "[save] PlayerList.{} from thread '{}' handed to the server thread did not finish within 30 s;"
+                            + " it stays queued there", what, Thread.currentThread().getName());
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+        } catch (java.util.concurrent.ExecutionException failed) {
+            Throwable cause = failed.getCause() != null ? failed.getCause() : failed;
+            if (cause instanceof RuntimeException re) throw re;
+            if (cause instanceof Error err) throw err;
+            throw new IllegalStateException(cause);
+        }
+        if (!FABROLIA$FOREIGN_SAVE_LOGGED.getAndSet(true)) {
+            org.slf4j.LoggerFactory.getLogger("Fabrolia-Save").info(
+                    "[save] PlayerList.{} called from thread '{}' runs on the server thread (logged once)",
+                    what, Thread.currentThread().getName());
+        }
+        return true;
+    }
+
+    @org.spongepowered.asm.mixin.Unique
+    private static final java.util.concurrent.atomic.LongAdder FABROLIA$FOREIGN_SAVES =
+            new java.util.concurrent.atomic.LongAdder();
+    @org.spongepowered.asm.mixin.Unique
+    private static final java.util.concurrent.atomic.AtomicBoolean FABROLIA$FOREIGN_SAVE_LOGGED =
+            new java.util.concurrent.atomic.AtomicBoolean();
+
     @WrapMethod(method = "save(Lnet/minecraft/server/level/ServerPlayer;)V")
     private void fabrolia$ownerSafePlayerSave(ServerPlayer player, Operation<Void> original) {
+        if (fabrolia$runOnMainForForeignThread("save",
+                () -> fabrolia$ownerSafePlayerSave(player, original))) {
+            return;
+        }
         // Outside saveAll (logout, mods) the files must be on disk when save
         // returns, as in vanilla; wait for them after the owner claim is gone.
         com.axalotl.fabrolia.common.save.SaveDurability.Batch batch =
