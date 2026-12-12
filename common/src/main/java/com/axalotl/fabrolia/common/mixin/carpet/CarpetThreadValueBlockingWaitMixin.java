@@ -10,7 +10,7 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 /**
  * Fail-stop guard for Carpet task waits entered from a live region step.
  *
- * <p>Carpet {@code 26.2+v260616}'s {@code ThreadValue.join()} blocks on its opaque
+ * <p>Carpet {@code 26.4+v261209}'s {@code ThreadValue.join()} blocks on its opaque
  * {@code CompletableFuture}, while {@code next()} is the blocking implementation behind
  * {@code task_await} and the iterator bridge.  Neither wait publishes a receipt which Main
  * can safely drain while an island claim is held.  Rejecting at method HEAD therefore

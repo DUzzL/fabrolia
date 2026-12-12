@@ -44,6 +44,18 @@ public final class TemporalControl {
     /** Global island target (nanos per logical tick). Vanilla /tick rate sets it. */
     public static volatile long globalIslandTargetNanos = 50_000_000L;
 
+    /** Main publishes a single control bit to the pacer and unit workers. */
+    public interface ManualTickMode {
+        boolean fabrolia$manuallyDriven();
+    }
+
+    static boolean manuallyDriven(net.minecraft.server.MinecraftServer server) {
+        if (server == null) return false;
+        var manager = server.tickRateManager();
+        if (manager instanceof ManualTickMode mode) return mode.fabrolia$manuallyDriven();
+        return manager.isFrozen() || manager.isSprinting(); // untransformed vanilla manager
+    }
+
     public static final class Session {
         public final long id = SESSION_IDS.incrementAndGet();
         /** Membership snapshot — treat as IMMUTABLE after the session is
@@ -96,7 +108,7 @@ public final class TemporalControl {
     public static final Pacer PACER = new Pacer();
 
     public static final class Pacer implements Runnable {
-        private static final long CLAIM_RETRY_NANOS = 2_000_000L;
+        static final long CLAIM_RETRY_NANOS = 2_000_000L;
         private static final long READINESS_RETRY_NANOS = 50_000_000L;
         private static final long CONTROL_RETRY_NANOS = 25_000_000L;
         private final java.util.concurrent.DelayQueue<Entry> queue = new java.util.concurrent.DelayQueue<>();
@@ -544,7 +556,7 @@ public final class TemporalControl {
                 return PreparedArm.NONE;
             }
             var server = RegionScheduler.getServer();
-            if (server != null && server.tickRateManager().isSprinting()) {
+            if (manuallyDriven(server) || server != null && !server.tickRateManager().runsNormally()) {
                 return prepareArm(rs, island, deadlineNanos,
                         System.nanoTime() + CONTROL_RETRY_NANOS, true);
             }
@@ -883,8 +895,7 @@ public final class TemporalControl {
             }
 
             var server = RegionScheduler.getServer();
-            if (server != null && (!server.tickRateManager().runsNormally()
-                    || server.tickRateManager().isSprinting())) {
+            if (manuallyDriven(server) || server != null && !server.tickRateManager().runsNormally()) {
                 finishAndReseed(e, CONTROL_RETRY_NANOS);
                 return null;
             }
@@ -923,6 +934,13 @@ public final class TemporalControl {
                 return IslandTickUnit.submitUnit(e.rs, e.island);
             }
             long now = System.nanoTime();
+            // Only before ordinary admission, never after gate.admit publishes
+            // a start. Already accepted units, exact steps and claims are untouched.
+            long delay = RideConnectionWindow.remaining(e.island, now);
+            if (delay > 0) {
+                finishAndReseed(e, delay);
+                return null;
+            }
             long deadline = e.island.nextDeadlineNanos;
             if (deadline != 0 && deadline > now) {
                 finishAndReseed(e, deadline - now);
@@ -1142,7 +1160,8 @@ public final class TemporalControl {
             // FIX11 c3 (A): no unit of a tick Main has not published (MainClock). The retry ticket
             // is registered for Main's publish wake; the re-check after the registration closes the
             // race with a publish in between.
-            if (MainClock.ENABLED && pacedNormally(e.rs, e.island)) {
+            boolean ordinary = pacedNormally(e.rs, e.island);
+            if (MainClock.ENABLED && ordinary) {
                 long wait = MainClock.gate(e.island, now);
                 if (wait > 0) {
                     TicketState.Ticket retry = finishAndReseed(e, wait);
@@ -1158,7 +1177,7 @@ public final class TemporalControl {
             }
             // FIX11 c3 (C): an island with players starts its unit after the observer islands ran
             // their command phases of the tick (PlayerTickOrder), at most for the order's bound.
-            if (PlayerTickOrder.ENABLED && pacedNormally(e.rs, e.island)) {
+            if (PlayerTickOrder.ENABLED && ordinary) {
                 long wait = PlayerTickOrder.gate(e.island, now);
                 if (wait > 0) {
                     TicketState.Ticket retry = finishAndReseed(e, wait);
@@ -1474,9 +1493,8 @@ public final class TemporalControl {
                 if (rem > 1) chain = true;
             }
         }
-        // Global sprint lockstep owns tick production — never self-chain then.
-        if (chain && RegionScheduler.getServer() != null
-                && RegionScheduler.getServer().tickRateManager().isSprinting()) {
+        // Global sprint / manual step lockstep owns tick production — never self-chain then.
+        if (chain && manuallyDriven(RegionScheduler.getServer())) {
             chain = false;
         }
         Session[] decrementArray = decrements == null

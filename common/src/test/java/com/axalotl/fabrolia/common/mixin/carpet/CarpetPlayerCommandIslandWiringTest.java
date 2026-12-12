@@ -1,6 +1,5 @@
 package com.axalotl.fabrolia.common.mixin.carpet;
 
-import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
 import org.objectweb.asm.ClassReader;
 import org.objectweb.asm.Opcodes;
@@ -15,11 +14,7 @@ import org.objectweb.asm.tree.TypeInsnNode;
 
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
-import java.nio.file.Path;
-import java.security.MessageDigest;
 import java.util.ArrayList;
-import java.util.HexFormat;
 import java.util.List;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
@@ -43,8 +38,6 @@ class CarpetPlayerCommandIslandWiringTest {
             "com/axalotl/fabrolia/common/regions/IslandCommands";
     private static final String OPERATION =
             "com/llamalad7/mixinextras/injector/wrapoperation/Operation";
-    private static final String EXPECTED_CARPET_SHA256 =
-            "f6ada912af65c91536d4b0d80adf26cc438253252ddaf259f2c6617ae471311c";
 
     @Test
     void commandMutationHubAndKillAreExactRequiredCallsites() throws Exception {
@@ -86,13 +79,7 @@ class CarpetPlayerCommandIslandWiringTest {
 
     @Test
     void installedCarpetArtifactStillHasTheAuditedMutationTopology() throws Exception {
-        Path artifact = carpetArtifact();
-        Assumptions.assumeTrue(artifact != null,
-                "exact Carpet artifact is optional outside the full-modpack workspace");
-        assertEquals(EXPECTED_CARPET_SHA256, sha256(artifact),
-                "a new Carpet artifact requires a fresh owner-concurrency audit");
-
-        try (ZipFile zip = new ZipFile(artifact.toFile())) {
+        try (ZipFile zip = AuditedCarpet.open()) {
             ClassNode command = readJarClass(zip, "carpet/commands/PlayerCommand");
             MethodNode manipulate = method(command, "manipulate",
                     "(Lcom/mojang/brigadier/context/CommandContext;Ljava/util/function/Consumer;)I");
@@ -160,31 +147,6 @@ class CarpetPlayerCommandIslandWiringTest {
                     "onDisconnect"),
                     "the scheduled ordinary kill retains its direct disconnect bypass");
         }
-    }
-
-    private static Path carpetArtifact() {
-        String configured = System.getProperty("fabrolia.carpetArtifact");
-        if (configured != null && !configured.isBlank()) {
-            Path path = Path.of(configured).toAbsolutePath().normalize();
-            return Files.isRegularFile(path) ? path : null;
-        }
-        List<Path> candidates = List.of(
-                Path.of("runtime-smoke.NTEH8H/server/mods/fabric-carpet-26.2+v260616.jar"),
-                Path.of("../runtime-smoke.NTEH8H/server/mods/fabric-carpet-26.2+v260616.jar"));
-        return candidates.stream().map(path -> path.toAbsolutePath().normalize())
-                .filter(Files::isRegularFile).findFirst().orElse(null);
-    }
-
-    private static String sha256(Path path) throws Exception {
-        MessageDigest digest = MessageDigest.getInstance("SHA-256");
-        try (InputStream in = Files.newInputStream(path)) {
-            byte[] buffer = new byte[64 * 1024];
-            int read;
-            while ((read = in.read(buffer)) >= 0) {
-                digest.update(buffer, 0, read);
-            }
-        }
-        return HexFormat.of().formatHex(digest.digest());
     }
 
     private static boolean npeHandlerCovers(MethodNode method, int first, int second) {

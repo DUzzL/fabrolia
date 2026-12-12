@@ -6,6 +6,7 @@ import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 import it.unimi.dsi.fastutil.longs.LongConsumer;
 import it.unimi.dsi.fastutil.longs.LongIterator;
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
+import net.minecraft.world.level.ChunkPos;
 
 import java.util.Arrays;
 import java.util.function.IntPredicate;
@@ -70,13 +71,37 @@ public final class CompletedChunkLevels {
         public int get(long chunkPos) {
             int x = (int) chunkPos;
             int z = (int) (chunkPos >>> 32);
+            byte[] data = pageAt(x, z);
+            return data == null ? levels.defaultLevel : data[slot(x, z)];
+        }
+
+        /**
+         * One aligned 8x8 cell fits in a single 32x32 page. Keep predicate calls
+         * interleaved with visits on the caller, including when a page is absent.
+         */
+        void forEachInCell(long cellKey, IntPredicate include, java.util.function.LongConsumer visit) {
+            final int shift = RegionGrid.DEFAULT_SHIFT;
+            final int side = 1 << shift;
+            int x = (int) cellKey << shift;
+            int z = (int) (cellKey >>> 32) << shift;
+            byte[] data = pageAt(x, z);
+            for (int row = 0, offset = slot(x, z); row < side; row++, offset += PAGE_SIDE) {
+                for (int col = 0; col < side; col++) {
+                    long key = ChunkPos.pack(x + col, z + row);
+                    int level = data == null ? levels.defaultLevel : data[offset + col];
+                    if (include.test(level)) visit.accept(key);
+                }
+            }
+        }
+
+        private byte[] pageAt(int x, int z) {
             long key = pageKey(x, z);
             if (!resolved || key != pageKey) {
                 page = levels.pages.get(key);
                 pageKey = key;
                 resolved = true;
             }
-            return page == null ? levels.defaultLevel : page[slot(x, z)];
+            return page;
         }
     }
 

@@ -775,7 +775,9 @@ public final class PlayerTickOrder {
         // FIX11 c4: every island with players parks here (c3: only observers; the others waited
         // in the pacer before their whole unit). An observer waits for the observers of the same
         // or an earlier level (CommandLevelOrder orders later levels); any other island for all.
-        boolean sameOrEarlier = observer;
+        // During /tick step or global sprint Main joins one dimension before
+        // starting the next. A later dimension cannot publish while we wait.
+        boolean sameOrEarlier = observer || island.globalSprintRequest != null;
         PARK_CHECKS.increment();
         if (!pending(island, l, now, sameOrEarlier, true)) return;
         int cap = Math.max(0, RegionScheduler.workerCount() - 1);

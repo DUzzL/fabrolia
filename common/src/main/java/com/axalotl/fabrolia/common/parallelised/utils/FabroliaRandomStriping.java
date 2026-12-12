@@ -28,17 +28,15 @@ public final class FabroliaRandomStriping {
     private static final long INCREMENT = 11L;
     private static final long MASK = (1L << 48) - 1;
 
-    /** Bound on the sources one thread keeps stripes for (one per level is usual;
-     *  a region worker ticks every level, so the bound must exceed any level count). */
+    /** Bound source retention per stripe set; one carrier can tick many levels. */
     static final int MAX_SOURCES = 256;
 
     /** Contended only when a worker first cuts a stripe for a shared source. */
     private static final AtomicLong SEED_NONCE = new AtomicLong(1);
 
     /**
-     * One thread's private LCG states, keyed by source identity. A thread draws
-     * from a handful of level sources, so an identity scan over a short array is
-     * cheaper than hashing on every draw.
+     * Private LCG states keyed by source identity. A carrier or suspended island
+     * owns each set exclusively. A short identity scan avoids hashing on every draw.
      */
     static final class Stripes {
         Object[] sources = new Object[4];

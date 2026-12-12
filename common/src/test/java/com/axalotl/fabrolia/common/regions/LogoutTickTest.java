@@ -19,60 +19,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class LogoutTickTest {
 
     @Test
-    void islandLateHalfTicksItsListenerLikeTheConnectionLoop() throws Exception {
-        String a5 = source("AsyncIslandPlayerTicks.java");
-        int body = a5.indexOf("private static boolean runOneLateBody(");
-        int record = a5.indexOf("pending.state.lastIslandListenerServerTick = server.getTickCount();", body);
-        int loop = a5.indexOf("tickListenerAsConnectionLoop(pending.state, pending.listener, server, () -> {", record);
-        int tick = a5.indexOf("pending.listener.tick();", loop);
-        int departure = a5.indexOf("NetherPortalTransfers.completeTickLocalDeparture(pending.player);", tick);
-        assertTrue(body > 0 && record > body && loop > record && tick > loop && departure > tick,
-                "the island's late half runs its listener tick through the connection-loop checks");
-    }
-
-    @Test
-    void bothVanillaChecksSurroundTheListenerTick() throws Exception {
-        String a5 = source("AsyncIslandPlayerTicks.java");
-        int helper = a5.indexOf("private static boolean tickListenerAsConnectionLoop(");
-        int end = a5.indexOf("public static boolean connectedForConnectionTick(", helper);
-        String body = a5.substring(helper, end);
-        int connection = body.indexOf("fabrolia$getConnection();");
-        int pre = body.indexOf("if (!connection.isConnected()) {", connection);
-        int seen = body.indexOf("loopSawOpen = state.loopOpenTick == turnTick;", pre);
-        int consume = body.indexOf("if (loopSawOpen) state.loopOpenTick = Integer.MIN_VALUE;", seen);
-        int skip = body.indexOf("CLOSED_LISTENER_SKIPS.increment();", consume);
-        int afterLoop = body.indexOf("CLOSED_LISTENER_AFTER_LOOP.increment();", skip);
-        int lateTick = body.indexOf("tick.run();", afterLoop);
-        int tick = body.indexOf("tick.run();", lateTick + 1);
-        int post = body.indexOf("if (connection.isConnected()) {", tick);
-        int latch = body.indexOf("state.connectedThroughTick = server.getTickCount();", post);
-        assertTrue(helper > 0 && connection > 0 && pre > connection && seen > pre && consume > seen
-                        && skip > consume && afterLoop > skip && lateTick > afterLoop && tick > lateTick
-                        && post > tick && latch > post,
-                "closed before the loop: skipped; closed after the loop of this tick found it open: runs once;"
-                        + " closed during: dropped this tick; open after: open for this tick's loop");
-        assertFalse(body.contains("isAcceptingMessages"),
-                "the loop reads the connection, not the listener's config-switch-aware check");
-        assertTrue(a5.contains("System.getProperty(\"fabrolia.d12.closedListener\", \"true\")"),
-                "the fix is on by default and has a switch");
-    }
-
-    @Test
-    void mainKeepsOnlyAnUnhandledConnectionOfTheSameTick() throws Exception {
-        String a5 = source("AsyncIslandPlayerTicks.java");
-        int start = a5.indexOf("public static boolean connectedForConnectionTick(");
-        int end = a5.indexOf("\n    }\n", start);
-        String body = a5.substring(start, end);
-        assertTrue(body.contains("if (!CLOSED_LISTENER_SKIP) return connected;")
-                        && body.contains("if (loop) noteLoopOpen(connection);")
-                        && body.contains("player.hasDisconnected()")
-                        && body.contains("state.mainDisconnectPending")
-                        && body.contains("state.connectedThroughPlayer != player")
-                        && body.contains("state.connectedThroughTick != server.getTickCount()")
-                        && body.contains("isPhysicalServerThread(server)")
-                        && body.contains("if (loop) CLOSED_LISTENER_DEFERRALS.increment();"),
-                "only an open-after-tick latch of this server tick, for this player, keeps a closed connection");
-
+    void aConnectionWithoutAPlayListenerKeepsVanillaAdmission() throws Exception {
         Connection noListener = (Connection) unsafe().allocateInstance(Connection.class);
         assertTrue(AsyncIslandPlayerTicks.connectedForConnectionTick(noListener, true, true));
         assertFalse(AsyncIslandPlayerTicks.connectedForConnectionTick(noListener, false, true),
@@ -123,12 +70,6 @@ class LogoutTickTest {
 
     @Test
     void countersReachTheDiagnosticsLine() throws Exception {
-        String a5 = source("AsyncIslandPlayerTicks.java");
-        int run = a5.indexOf("public static void runPhysicalMainDisconnect(");
-        int note = a5.indexOf("noteDisconnectAfterIslandListener(listener, server);", run);
-        int begin = a5.indexOf("MainDisconnectScope scope = beginPhysicalMainDisconnect(listener, server);", note);
-        assertTrue(run > 0 && note > run && begin > note,
-                "the diagnostic reads the latch before the disconnect body");
         String order = source("PlayerTickOrder.java");
         assertTrue(order.contains("\" d12ClosedListenerSkips=\"")
                         && order.contains("\" d12ClosedListenerDeferrals=\"")

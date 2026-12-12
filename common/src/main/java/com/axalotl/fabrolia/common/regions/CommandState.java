@@ -495,11 +495,11 @@ public final class CommandState {
         try {
             while (true) {
                 // It waits for Main (a routed command), or it is gone: the fence path handles both.
-                if (island.retired || island.waitingOnRoutedCommand) {
+                if (island.retired || island.hasRoutedWaiter()) {
                     CLAIM_TIMEOUTS.increment();
                     return false;
                 }
-                if (island.playerOrderParked) {
+                if (island.playerOrderWaiter() != null) {
                     // FIX11 c4: it waits for other islands' routed commands (the player order):
                     // the fence path runs them and finds it parked at its frame.
                     CLAIM_PLAYER_PARKED.increment();

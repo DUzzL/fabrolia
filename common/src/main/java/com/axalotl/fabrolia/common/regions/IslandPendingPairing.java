@@ -9,11 +9,18 @@ public record IslandPendingPairing(
         ServerGamePacketListenerImpl listener,
         Intent intent) {
 
-    public enum Intent { ADD, REVALIDATE, REMOVE }
+    // updatePlayer rechecks live visibility at commit, including after a bulk
+    // refresh. Whether the viewer was seen at staging cannot affect this action.
+    public enum Intent { PRESENT, REMOVE }
 
-    public IslandPendingPairing(ServerPlayer player,
-                                ServerGamePacketListenerImpl listener) {
-        this(player, listener, Intent.ADD);
+    /** Cache on the entity, never the listener (which can outlive it across respawn). */
+    public interface Source {
+        IslandPendingPairing fabrolia$presentPairing();
+    }
+
+    public static IslandPendingPairing present(ServerPlayer player) {
+        return player instanceof Source source ? source.fabrolia$presentPairing()
+                : new IslandPendingPairing(player, player.connection, Intent.PRESENT);
     }
 
     public boolean matchesExactly(ServerPlayer candidate) {

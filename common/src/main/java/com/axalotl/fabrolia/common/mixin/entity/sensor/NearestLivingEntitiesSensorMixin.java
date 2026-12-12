@@ -1,6 +1,6 @@
 package com.axalotl.fabrolia.common.mixin.entity.sensor;
 
-import com.axalotl.fabrolia.common.parallelised.utils.FastBitRadixSort;
+import com.axalotl.fabrolia.common.parallelised.utils.SensorCandidateScratch;
 import com.axalotl.fabrolia.common.utils.SensorCandidateBridge;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
@@ -20,13 +20,6 @@ import java.util.List;
 
 @Mixin(value = NearestLivingEntitySensor.class, priority = 1500)
 public class NearestLivingEntitiesSensorMixin<T extends LivingEntity> {
-    // ThreadLocal (2026-07-14): sensors tick on region workers and pool threads
-    // concurrently; a single shared sorter's internal buffers raced across
-    // threads and could garble NEAREST_* memory ordering.
-    @Unique
-    private static final ThreadLocal<FastBitRadixSort> entitySorter =
-            ThreadLocal.withInitial(FastBitRadixSort::new);
-
     @WrapMethod(method = "doTick(Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/world/entity/LivingEntity;)V")
     private void doTick(ServerLevel level, T body, Operation<Void> original) {
         double d0 = body.getAttributeValue(Attributes.FOLLOW_RANGE);
@@ -36,7 +29,8 @@ public class NearestLivingEntitiesSensorMixin<T extends LivingEntity> {
         // the vanilla query below, just without the section walk. Null →
         // not applicable this sense (not batched / coverage / no provider).
         List<LivingEntity> list = SensorCandidateBridge.tryNearestLiving(level, body, d0);
-        if (list == null) {
+        boolean ownsList = list == null; // The provider does not promise ownership of its result.
+        if (ownsList) {
             AABB aabb = body.getBoundingBox().inflate(d0, d0, d0);
             list = level.getEntitiesOfClass(
                     LivingEntity.class,
@@ -45,15 +39,19 @@ public class NearestLivingEntitiesSensorMixin<T extends LivingEntity> {
             );
         }
 
-        Object[] arr = list.toArray();
-        entitySorter.get().sort(arr, arr.length, body.position());
-
-        List<LivingEntity> sorted = new ArrayList<>(arr.length);
-        for (Object o : arr) sorted.add((LivingEntity) o);
-
+        List<LivingEntity> sorted = SensorCandidateScratch.withSortedSnapshot(
+                list, ownsList, level, body, NearestLivingEntitiesSensorMixin::fabrolia$copySorted);
         Brain<?> brain = body.getBrain();
         brain.setMemory(MemoryModuleType.NEAREST_LIVING_ENTITIES, sorted);
         brain.setMemory(MemoryModuleType.NEAREST_VISIBLE_LIVING_ENTITIES,
                 new NearestVisibleLivingEntities(level, body, sorted));
+    }
+
+    @Unique
+    private static List<LivingEntity> fabrolia$copySorted(
+            Object[] candidates, int size, ServerLevel ignoredLevel, LivingEntity ignoredBody) {
+        List<LivingEntity> sorted = new ArrayList<>(size);
+        for (int i = 0; i < size; i++) sorted.add((LivingEntity) candidates[i]);
+        return sorted;
     }
 }

@@ -1,12 +1,18 @@
 package com.axalotl.fabrolia.common.mixin.world;
 
+import com.axalotl.fabrolia.common.regions.MainPacketBlockCorrections;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
+import it.unimi.dsi.fastutil.shorts.ShortSet;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.SectionPos;
 import net.minecraft.server.level.ChunkHolder;
+import net.minecraft.world.level.LevelHeightAccessor;
 import net.minecraft.world.level.LightLayer;
 import net.minecraft.world.level.chunk.LevelChunk;
+import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Shadow;
 
 /**
  * Guards the three mutator paths on a {@link ChunkHolder} that can race when random ticks
@@ -22,7 +28,10 @@ import org.spongepowered.asm.mixin.Mixin;
  * global lock while letting N workers update N different holders in parallel.
  */
 @Mixin(value = ChunkHolder.class, priority = 1500)
-public class ChunkHolderMixin {
+public class ChunkHolderMixin implements MainPacketBlockCorrections.Holder {
+    @Shadow @Final private LevelHeightAccessor levelHeightAccessor;
+    @Shadow @Final private ShortSet[] changedBlocksPerSection;
+    @Shadow private boolean hasChangedSections;
 
     @WrapMethod(method = "broadcastChanges")
     private void wrapBroadcastChanges(LevelChunk chunk, Operation<Void> original) {
@@ -34,8 +43,34 @@ public class ChunkHolderMixin {
     @WrapMethod(method = "blockChanged")
     private boolean wrapBlockChanged(BlockPos pos, Operation<Boolean> original) {
         synchronized (this) {
-            return original.call(pos);
+            if (!MainPacketBlockCorrections.capturing()) return original.call(pos);
+            ChunkHolder holder = (ChunkHolder) (Object) this;
+            LevelChunk chunk = holder.getTickingChunk();
+            if (chunk == null) return original.call(pos);
+            int index = levelHeightAccessor.getSectionIndex(pos.getY());
+            ShortSet before = changedBlocksPerSection[index];
+            short local = SectionPos.sectionRelativePos(pos);
+            boolean pending = before != null && before.contains(local);
+            boolean result = original.call(pos);
+            ShortSet after = changedBlocksPerSection[index];
+            if (!pending && after != null && after.contains(local)) {
+                MainPacketBlockCorrections.dirty(holder, chunk, pos, after);
+            }
+            return result;
         }
+    }
+
+    @Override
+    public synchronized boolean fabrolia$takePacketChange(BlockPos pos, ShortSet generation) {
+        int index = levelHeightAccessor.getSectionIndex(pos.getY());
+        if (!MainPacketBlockCorrections.take(changedBlocksPerSection, index, pos, generation)) return false;
+        if (changedBlocksPerSection[index] == null) {
+            for (ShortSet remaining : changedBlocksPerSection) {
+                if (remaining != null) return true;
+            }
+            hasChangedSections = false;
+        }
+        return true;
     }
 
     @WrapMethod(method = "sectionLightChanged")

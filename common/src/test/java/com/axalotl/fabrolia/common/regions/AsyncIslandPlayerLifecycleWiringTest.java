@@ -2,12 +2,26 @@ package com.axalotl.fabrolia.common.regions;
 
 import com.axalotl.fabrolia.api.utils.SyncItemPickup;
 import com.axalotl.fabrolia.common.ParallelProcessor;
+import com.axalotl.fabrolia.common.mixin.network.PacketProcessorAccessor;
+import com.axalotl.fabrolia.common.mixin.network.ServerCommonPacketListenerAccessor;
+import com.axalotl.fabrolia.common.regions.AsyncIslandPlayerTicks.InboundPacket;
+import com.axalotl.fabrolia.common.regions.IslandPlayerTurnSession.OwnerStamp;
 import com.google.common.collect.ImmutableList;
 import com.axalotl.fabrolia.common.config.FabroliaConfig;
+import io.netty.channel.embedded.EmbeddedChannel;
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 import net.minecraft.core.BlockPos;
+import net.minecraft.network.Connection;
+import net.minecraft.network.DisconnectionDetails;
+import net.minecraft.network.PacketProcessor;
+import net.minecraft.network.chat.Component;
+import net.minecraft.network.protocol.PacketFlow;
+import net.minecraft.network.protocol.common.ServerboundKeepAlivePacket;
+import net.minecraft.network.protocol.game.ServerboundAttackPacket;
+import net.minecraft.network.protocol.game.ServerboundChatCommandPacket;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.TickTask;
 
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
@@ -19,10 +33,16 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.parallel.Isolated;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.lang.reflect.Field;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 
@@ -76,8 +96,8 @@ final class AsyncIslandPlayerLifecycleWiringTest {
                 RegionWorkerThread self = (RegionWorkerThread) Thread.currentThread();
                 Region claimed = self.currentRegion;
                 self.currentRegion = null;
-                try (IslandEntityPhaseScope ignored = IslandEntityPhaseScope.enter(f.runtime, f.island)) {
-                    self.currentRegion = claimed;
+                try (IslandEntityPhaseScope serial = IslandEntityPhaseScope.enter(f.runtime, f.island)) {
+                    serial.selectRegion(claimed);
                     assertTrue(f.owns(), "the exclusive serial pass owns its island's player lifecycle");
                 } finally {
                     self.currentRegion = claimed;
@@ -217,6 +237,361 @@ final class AsyncIslandPlayerLifecycleWiringTest {
                 set(RegionalPlayerEntityTicksV2.class, null, "enabled", previousEnabled);
             }
         }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void revokedDecisionCannotReplayAnIslandFifoOrStealARearmedDrain(boolean rearm)
+            throws Exception {
+        try (Fixture f = new Fixture()) {
+            f.withIngressMain(() -> {
+                var state = f.player.state;
+                var listener = f.player.connection;
+                assertTrue(f.finishSessionOnMain(f.owner).isEmpty());
+
+                var first = new InboundPacket(new ServerboundKeepAlivePacket(11L), listener);
+                var second = new InboundPacket(new ServerboundKeepAlivePacket(12L), listener);
+                f.enqueueIngress(first);
+                f.enqueueIngress(second);
+                Runnable oldDecision = f.mainTasks.remove();
+                var next = new OwnerStamp(f.player, listener, f.island, f.island.id, f.island.gen,
+                        f.island.domain, f.player.fabrolia$playerLifecycleEpoch(), 2L,
+                        IslandPlayerTurnSession.PlayerKind.REAL);
+                synchronized (state) {
+                    assertTrue(AsyncIslandPlayerTicks.mayTakeIngressTaskLocked(state, listener));
+                    assertTrue(AsyncIslandPlayerTicks.islandOnlyIngressLocked(
+                            state, listener, f.player, state.session.view()));
+                    // Untransformed test players cannot pass the live venue classifier.
+                    // Install its accepted owner, then use the real FIFO transfer.
+                    assertTrue(state.session.attach(next));
+                    f.ingressOperation("moveIslandPrefixToOwnerLocked", OwnerStamp.class, next);
+                    assertTrue(state.mainIngress.isEmpty());
+                }
+
+                if (!rearm) oldDecision.run();
+                var moved = f.finishSessionOnMain(next);
+                assertEquals(2, moved.size());
+                assertSame(first, moved.get(0));
+                assertSame(second, moved.get(1));
+
+                if (rearm) {
+                    List<String> effects = new ArrayList<>();
+                    f.enqueueIngress(InboundPacket.listenerTick(listener, () -> effects.add("successor")));
+                    oldDecision.run();
+                    assertTrue(effects.isEmpty(), "the old task cannot handle the successor's FIFO");
+                    f.mainTasks.remove().run();
+                    assertEquals(List.of("successor"), effects, "the successor still owns its body");
+                }
+            });
+        }
+    }
+
+    @Test
+    void islandPrefixNeedsTheExactReceiverAndNoMainWorkAnywhereInTheFifo() throws Exception {
+        try (Fixture f = new Fixture()) {
+            assertTrue(f.finishSessionOnMain(f.owner).isEmpty());
+            var state = f.player.state;
+            var listener = f.player.connection;
+            var otherListener = (ServerGamePacketListenerImpl) unsafe()
+                    .allocateInstance(ServerGamePacketListenerImpl.class);
+            otherListener.player = f.player;
+            var otherPlayer = (ServerPlayer) unsafe().allocateInstance(ServerPlayer.class);
+            var command = (ServerboundChatCommandPacket) unsafe().allocateInstance(ServerboundChatCommandPacket.class);
+            var attack = (ServerboundAttackPacket) unsafe().allocateInstance(ServerboundAttackPacket.class);
+            synchronized (state) {
+                state.listenerGate = listener;
+                state.mainIngress.addLast(new InboundPacket(new ServerboundKeepAlivePacket(1L), listener));
+                assertTrue(AsyncIslandPlayerTicks.islandOnlyIngressLocked(
+                        state, listener, f.player, state.session.view()));
+                assertFalse(AsyncIslandPlayerTicks.islandOnlyIngressLocked(
+                        state, listener, otherPlayer, state.session.view()), "player identity must match");
+                assertFalse(AsyncIslandPlayerTicks.mayTakeIngressTaskLocked(state, otherListener));
+
+                state.mainIngress.addLast(new InboundPacket(new ServerboundKeepAlivePacket(2L), otherListener));
+                assertFalse(AsyncIslandPlayerTicks.islandOnlyIngressLocked(
+                        state, listener, f.player, state.session.view()), "a foreign listener at the tail blocks");
+                state.mainIngress.removeLast();
+
+                state.mainIngress.addLast(new InboundPacket(command, listener));
+                assertFalse(AsyncIslandPlayerTicks.islandOnlyIngressLocked(
+                        state, listener, f.player, state.session.view()), "an island-safe head cannot overtake a command");
+                state.mainIngress.removeLast();
+
+                var interaction = new InboundPacket(attack, listener);
+                state.mainIngress.addLast(interaction);
+                assertTrue(AsyncIslandPlayerTicks.islandOnlyIngressLocked(
+                        state, listener, f.player, state.session.view()));
+                state.mainInteractionPacket = interaction;
+                assertFalse(AsyncIslandPlayerTicks.islandOnlyIngressLocked(
+                        state, listener, f.player, state.session.view()), "the exact Main interaction stays on Main");
+            }
+        }
+    }
+
+    @Test
+    void startedDecisionRetainsMainOwnershipUntilTheTaggedCommandRuns() throws Exception {
+        try (Fixture f = new Fixture()) {
+            f.withIngressMain(() -> {
+                var state = f.player.state;
+                var listener = f.player.connection;
+                assertTrue(f.finishSessionOnMain(f.owner).isEmpty());
+                List<String> effects = new ArrayList<>();
+                f.enqueueIngress(InboundPacket.listenerTick(listener, () -> effects.add("listener")));
+
+                // Substitute the mixin capture only; publish the real tagged Main command.
+                var capture = AsyncIslandPacketContinuations.ContinuationOwner.class.getDeclaredConstructor(
+                        ServerGamePacketListenerImpl.class, ServerPlayer.class,
+                        AsyncIslandPlayerTicks.PlayerState.class, ServerLevel.class, RegionizedServer.class, long.class);
+                capture.setAccessible(true);
+                var owner = capture.newInstance(listener, f.player, state, f.level, f.runtime,
+                        f.player.fabrolia$playerLifecycleEpoch());
+                Runnable command = AsyncIslandPacketContinuations.enqueueMainCommand(
+                        owner, "test command", () -> effects.add("command"));
+                assertNotNull(command);
+                synchronized (state) {
+                    assertTrue(AsyncIslandPlayerTicks.mayTakeIngressTaskLocked(state, listener),
+                            "the decision is still queued; checking its ticket does not inspect the FIFO");
+                }
+
+                f.mainTasks.remove().run();
+                assertEquals(List.of("listener"), effects, "the decision must stop before the tagged slot");
+                synchronized (state) {
+                    assertFalse(AsyncIslandPlayerTicks.mayTakeIngressTaskLocked(state, listener),
+                            "an already-claimed drain cannot be taken even between handlers");
+                }
+                command.run();
+                assertEquals(List.of("listener", "command"), effects);
+                synchronized (state) {
+                    assertTrue(AsyncIslandPlayerTicks.mayTakeIngressTaskLocked(state, listener),
+                            "the exact command released the Main ownership cut");
+                }
+            });
+        }
+    }
+
+    @Test
+    void handoffEntityDebtCoversOnlyItsOwnMainTickAcrossRepeatedHandoffs() throws Exception {
+        try (Fixture f = new Fixture()) {
+            f.withIngressMain(() -> withTestClock(() -> {
+                var effects = new ArrayList<String>();
+                f.captureMainEntityBodies(effects);
+                var state = f.player.state;
+                state.nextSessionEpoch.set(2L);
+                for (long t : new long[]{42L, 63L}) {
+                    MainClock.publishForTest(t, 0L, 50_000_000L);
+                    state.lastIslandTurnL = t - 1;
+                    AsyncIslandPlayerTicks.invalidateForLifecycleMutation(
+                            f.player, RegionalPlayerEntityTicksV2.LifecycleMutationKind.SOFT_HANDOFF);
+                    f.player.fabrolia$bumpPlayerLifecycleEpoch();
+
+                    int before = effects.size();
+                    assertTrue(AsyncIslandPlayerTicks.deferGlobalPassPlayerTick(f.player));
+                    assertTrue(AsyncIslandPlayerTicks.deferGlobalPassPlayerTick(f.player),
+                            "a second visit to the same Main ordinal must not consume the receipt");
+                    f.drainPlayerWork();
+                    assertEquals(before + 1, effects.size(), "the handoff owns exactly one E");
+                    assertTrue(AsyncIslandPlayerTicks.deferGlobalPassPlayerTick(f.player),
+                            "closing the handoff does not reopen that Main ordinal");
+
+                    MainClock.publishForTest(t + 5, 0L, 50_000_000L);
+                    f.onWorker(worker -> f.withCoordinatorClaim(worker, () -> {
+                        f.island.domain.unitGameTime = t;
+                        synchronized (state) {
+                            var owner = invokePlayerTicks("ensureOwner",
+                                    new Class<?>[]{AsyncIslandPlayerTicks.PlayerState.class,
+                                            ServerPlayer.class, ServerGamePacketListenerImpl.class,
+                                            RegionizedServer.class, IslandRegistry.PIsland.class,
+                                            EpochDomain.class, IslandPlayerTurnSession.PlayerKind.class},
+                                    state, f.player, f.player.connection, f.runtime, f.island,
+                                    f.island.domain, IslandPlayerTurnSession.PlayerKind.REAL);
+                            assertNotNull(owner,
+                                    "a lagging island reaching the old number is not in the old Main tick");
+                            assertSame(owner, state.session.view().owner());
+                        }
+                    }));
+                }
+                assertEquals(List.of("E", "E"), effects);
+            }));
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"false,false,false", "true,false,false", "true,true,false", "true,false,true", "true,true,true"})
+    void routedKickWaitsForTheExactEarlyDoneTurn(boolean loopSawOpen, boolean ridden,
+                                                boolean advanceDuringEarly) throws Exception {
+        try (Fixture f = new Fixture()) {
+            var channel = new EmbeddedChannel();
+            try {
+                f.withIngressMain(() -> withTestClock(() -> {
+                    long t = 100L;
+                    MainClock.publishForTest(t, 0L, 50_000_000L);
+                    Connection wire = f.bindWire(channel);
+                    TestListener listener = (TestListener) f.player.connection;
+                    var effects = new ArrayList<String>();
+                    listener.tickBody = () -> effects.add("L");
+                    listener.disconnectBody = () -> effects.add("disconnect");
+                    if (loopSawOpen) assertTrue(AsyncIslandPlayerTicks.connectedForConnectionTick(wire, true, true));
+
+                    var entered = new java.util.concurrent.CountDownLatch(1);
+                    var observed = new java.util.concurrent.CountDownLatch(1);
+                    var worker = f.submitWorker(owner -> f.withCoordinatorClaim(owner, () -> {
+                        var early = f.publishEarly(t, () -> {
+                            if (advanceDuringEarly) {
+                                entered.countDown();
+                                assertTrue(observed.await(5, TimeUnit.SECONDS));
+                            }
+                        });
+                        effects.add("E");
+                        // This player also crossed out of its source during the early/late
+                        // interval, so an owed listener slot must travel through Main ingress.
+                        f.moveOffSource();
+                        java.util.function.BooleanSupplier kick = () -> {
+                            if (ridden) {
+                                assertTrue(IslandCommands.mainHolds(f.island));
+                                assertNotNull(f.island.riddenLend);
+                                assertFalse(IslandCommands.mainFenceOwns(f.island));
+                            } else {
+                                assertTrue(IslandCommands.mainFenceOwns(f.island));
+                            }
+                            if (loopSawOpen && !advanceDuringEarly) {
+                                MainClock.publishForTest(t + 1, 0L, 50_000_000L);
+                                assertTrue(AsyncIslandPlayerTicks.connectedForConnectionTick(wire, true, true),
+                                        "a newer open check must not replace the outstanding slot's receipt");
+                            }
+                            wire.disconnect(new DisconnectionDetails(Component.literal("kicked")));
+                            wire.handleDisconnection();
+                            assertTrue(f.player.state.session.isAwaitingRealLate(early));
+                            assertTrue(f.player.state.mainDisconnectPending);
+                            assertEquals(List.of("E"), effects, "teardown cannot cross the owed slot");
+                            return true;
+                        };
+                        assertTrue(ridden ? IslandCommands.routeEntityOrdinal(f.runtime, f.island, kick)
+                                : IslandCommands.routeFencedIslandBody(f.runtime, f.island, "kick test", kick));
+                        AsyncIslandPlayerTicks.runLate(f.island);
+                        assertEquals(early.turnToken(), f.player.state.session.view().ledger().lastTerminalToken());
+                    }));
+                    if (advanceDuringEarly) {
+                        try {
+                            assertTrue(entered.await(5, TimeUnit.SECONDS));
+                            MainClock.publishForTest(t + 1, 0L, 50_000_000L);
+                            assertTrue(AsyncIslandPlayerTicks.connectedForConnectionTick(wire, true, true));
+                        } finally {
+                            observed.countDown();
+                        }
+                    }
+                    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                    while (!IslandCommands.hasRoutedPending() && !worker.isDone()
+                            && System.nanoTime() < deadline) {
+                        Thread.onSpinWait();
+                    }
+                    if (worker.isDone()) worker.get(5, TimeUnit.SECONDS);
+                    assertTrue(IslandCommands.hasRoutedPending());
+                    IslandCommands.drainRoutedBatch();
+                    worker.get(5, TimeUnit.SECONDS);
+
+                    f.drainPlayerWork();
+                    List<String> expected = loopSawOpen
+                            ? List.of("E", "L", "disconnect") : List.of("E", "disconnect");
+                    assertEquals(expected, effects);
+                    assertEquals(IslandPlayerTurnSession.Phase.DISCONNECTED, f.player.state.session.view().phase());
+                    wire.handleDisconnection();
+                    listener.onDisconnect(new DisconnectionDetails(Component.literal("duplicate")));
+                    f.drainPlayerWork();
+                    assertEquals(expected, effects, "neither callback delivery path can repeat teardown");
+                }));
+            } finally {
+                channel.finishAndReleaseAll();
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void transferredSlotPrecedesDistinctDestinationOrdinalsAndNeverReplays(boolean advanceMain) throws Exception {
+        try (Fixture f = new Fixture()) {
+            var channel = new EmbeddedChannel();
+            try {
+                f.withIngressMain(() -> withTestClock(() -> {
+                    long source = 100L;
+                    MainClock.publishForTest(source, 0L, 50_000_000L);
+                    f.bindWire(channel);
+                    TestListener listener = (TestListener) f.player.connection;
+                    var effects = new ArrayList<String>();
+                    f.captureMainEntityBodies(effects);
+                    listener.tickBody = () -> effects.add("source L");
+                    f.onWorker(worker -> f.withCoordinatorClaim(worker, () -> {
+                        f.publishEarly(source);
+                        effects.add("source E");
+                        f.moveOffSource();
+                    }));
+                    assertTrue(AsyncIslandPlayerTicks.deferGlobalPassPlayerTick(f.player));
+                    assertTrue(AsyncIslandPlayerTicks.deferGlobalPassPlayerTick(f.player));
+
+                    if (advanceMain) {
+                        // Main advances while the source unit still owes L=100. Exercise both
+                        // event orders: loop before the E marker, then E before loop.
+                        MainClock.publishForTest(source + 1, 0L, 50_000_000L);
+                        AsyncIslandPlayerTicks.runMainListenerTick(listener, () -> effects.add("L101"));
+                        assertTrue(AsyncIslandPlayerTicks.deferGlobalPassPlayerTick(f.player));
+                        MainClock.publishForTest(source + 2, 0L, 50_000_000L);
+                        assertTrue(AsyncIslandPlayerTicks.deferGlobalPassPlayerTick(f.player));
+                        AsyncIslandPlayerTicks.runMainListenerTick(listener, () -> effects.add("L102"));
+                    }
+
+                    f.onWorker(worker -> f.withCoordinatorClaim(worker,
+                            () -> AsyncIslandPlayerTicks.runLate(f.island)));
+                    if (advanceMain) {
+                        // Run the real publication and closer, then stop before Main
+                        // ingress. The next global pass visits a now-MAIN player.
+                        f.mainTasks.remove().run();
+                        f.mainTasks.remove().run();
+                        assertEquals(IslandPlayerTurnSession.Phase.MAIN, f.player.state.session.view().phase());
+                        assertEquals(List.of("source E"), effects);
+                        MainClock.publishForTest(source + 3, 0L, 50_000_000L);
+                        assertTrue(AsyncIslandPlayerTicks.deferGlobalPassPlayerTick(f.player),
+                                "the next global E must queue behind the detached ingress");
+                        AsyncIslandPlayerTicks.runMainListenerTick(listener, () -> effects.add("L103"));
+                    }
+                    f.drainPlayerWork();
+                    List<String> landed = advanceMain
+                            ? List.of("source E", "source L", "E", "L101", "E", "L102", "E", "L103")
+                            : List.of("source E", "source L");
+                    assertEquals(landed, effects);
+                    if (!advanceMain) {
+                        assertTrue(AsyncIslandPlayerTicks.deferGlobalPassPlayerTick(f.player),
+                                "the old source E stays served after the Main handoff closes");
+                        AsyncIslandPlayerTicks.runMainListenerTick(listener,
+                                () -> fail("a second listener of the transferred tick must not run"));
+                    }
+
+                    MainClock.publishForTest(MainClock.tick() + 1, 0L, 50_000_000L);
+                    assertFalse(AsyncIslandPlayerTicks.deferGlobalPassPlayerTick(f.player));
+                    f.level.tickNonPassenger(f.player);
+                    AsyncIslandPlayerTicks.runMainListenerTick(listener, () -> effects.add("native L"));
+                    f.drainPlayerWork();
+                    var expected = new ArrayList<>(landed);
+                    expected.addAll(List.of("E", "native L"));
+                    assertEquals(expected, effects, "no retained work leaks into the next native Main turn");
+                }));
+            } finally {
+                channel.finishAndReleaseAll();
+            }
+        }
+    }
+
+    private static void withTestClock(CheckedBody body) throws Exception {
+        Object previous = get(MainClock.class, null, "published");
+        try {
+            body.run();
+        } finally {
+            set(MainClock.class, null, "published", previous);
+        }
+    }
+
+    private static Object invokePlayerTicks(String name, Class<?>[] signature, Object... args) throws Exception {
+        var method = AsyncIslandPlayerTicks.class.getDeclaredMethod(name, signature);
+        method.setAccessible(true);
+        return method.invoke(null, args);
     }
 
     @Test
@@ -516,6 +891,7 @@ final class AsyncIslandPlayerLifecycleWiringTest {
         final Region neighbor;
         final Region distant;
         final Map<ServerLevel, RegionizedServer> levels;
+        final ConcurrentLinkedQueue<TickTask> mainTasks = new ConcurrentLinkedQueue<>();
         final Object previousPool = get(RegionScheduler.class, null, "pool");
         final Object previousServer = get(RegionScheduler.class, null, "server");
         final Object previousActive = get(RegionScheduler.class, null, "active");
@@ -527,8 +903,7 @@ final class AsyncIslandPlayerLifecycleWiringTest {
             MinecraftServer server = (MinecraftServer) unsafe().allocateInstance(com.axalotl.fabrolia.common.regions.TestDedicatedServer.class);
             set(MinecraftServer.class, server, "serverThread", Thread.currentThread());
             set(MinecraftServer.class, server, "levels", Map.of());
-            set(net.minecraft.util.thread.BlockableEventLoop.class, server, "pendingRunnables",
-                    new java.util.concurrent.ConcurrentLinkedQueue<net.minecraft.server.TickTask>());
+            set(net.minecraft.util.thread.BlockableEventLoop.class, server, "pendingRunnables", mainTasks);
             pool = new RegionWorkerPool(1);
             level = (TestLevel) unsafe().allocateInstance(TestLevel.class);
             level.server = server;
@@ -574,6 +949,40 @@ final class AsyncIslandPlayerLifecycleWiringTest {
             levels.put(level, runtime);
         }
 
+        void withIngressMain(CheckedBody body) throws Exception {
+            Object priorMain = get(ParallelProcessor.class, null, "server");
+            Object priorEnabled = get(RegionalPlayerEntityTicksV2.class, null, "enabled");
+            try {
+                set(ParallelProcessor.class, null, "server", level.getServer());
+                set(RegionalPlayerEntityTicksV2.class, null, "enabled", true);
+                body.run();
+            } finally {
+                set(RegionalPlayerEntityTicksV2.class, null, "enabled", priorEnabled);
+                set(ParallelProcessor.class, null, "server", priorMain);
+            }
+        }
+
+        List<InboundPacket> finishSessionOnMain(OwnerStamp current) {
+            var session = player.state.session;
+            var handoff = session.beginMainHandoff(current).orElseThrow();
+            var fifo = session.completeMainHandoff(handoff).orElseThrow();
+            assertTrue(session.finishMainHandoff(handoff));
+            return fifo.stream().map(IslandPlayerTurnSession.PacketEnvelope::packet).toList();
+        }
+
+        void enqueueIngress(InboundPacket envelope) throws Exception {
+            synchronized (player.state) {
+                ingressOperation("enqueueMainIngressLocked", InboundPacket.class, envelope);
+            }
+        }
+
+        void ingressOperation(String name, Class<?> argumentType, Object argument) throws Exception {
+            var method = AsyncIslandPlayerTicks.class.getDeclaredMethod(name,
+                    AsyncIslandPlayerTicks.PlayerState.class, ServerGamePacketListenerImpl.class, argumentType);
+            method.setAccessible(true);
+            method.invoke(null, player.state, player.connection, argument);
+        }
+
         void position(int chunkX, int chunkZ, long indexedKey) throws Exception {
             set(Entity.class, player, "chunkPosition", new ChunkPos(chunkX, chunkZ));
             set(Entity.class, player, "blockPosition", new BlockPos(chunkX * 16, 64, chunkZ * 16));
@@ -599,6 +1008,10 @@ final class AsyncIslandPlayerLifecycleWiringTest {
         }
 
         void onWorker(WorkerBody body) throws Exception {
+            submitWorker(body).get(5L, TimeUnit.SECONDS);
+        }
+
+        CompletableFuture<Void> submitWorker(WorkerBody body) {
             CompletableFuture<Void> completion = new CompletableFuture<>();
             assertTrue(pool.enqueueGlobal(() -> {
                 try {
@@ -608,12 +1021,92 @@ final class AsyncIslandPlayerLifecycleWiringTest {
                     completion.completeExceptionally(failure);
                 }
             }));
-            completion.get(5L, TimeUnit.SECONDS);
+            return completion;
+        }
+
+        void withCoordinatorClaim(RegionWorkerThread worker, CheckedBody body) throws Exception {
+            assertTrue(island.tryClaimAutonomousWork());
+            island.noteClaim("player-lifecycle-regression");
+            worker.currentDomain = island.domain;
+            try {
+                body.run();
+            } finally {
+                worker.currentDomain = null;
+                island.clearClaim();
+                island.unitClaim.set(false);
+            }
+        }
+
+        IslandPlayerTurnSession.EarlyPermit<InboundPacket> publishEarly(long l) throws Exception {
+            return publishEarly(l, null);
+        }
+
+        IslandPlayerTurnSession.EarlyPermit<InboundPacket> publishEarly(long l, CheckedBody afterEntry) throws Exception {
+            island.domain.unitGameTime = l;
+            var state = player.state;
+            state.listenerGate = player.connection;
+            var permit = state.session.tryReserveEarly(owner, island.domain.tickToken()).orElseThrow();
+            assertTrue(state.session.enterIslandBody(permit));
+            if (afterEntry != null) afterEntry.run();
+            invokePlayerTicks("publishRealEarlySuccess",
+                    new Class<?>[]{AsyncIslandPlayerTicks.PendingLate.class, IslandRegistry.PIsland.class},
+                    new AsyncIslandPlayerTicks.PendingLate(state, player, player.connection, owner, permit), island);
+            return permit;
+        }
+
+        void moveOffSource() throws Exception {
+            AsyncIslandPlayerTicks.invalidateForLifecycleMutation(
+                    player, RegionalPlayerEntityTicksV2.LifecycleMutationKind.SOFT_HANDOFF);
+            player.fabrolia$bumpPlayerLifecycleEpoch();
+            position(128, 0, source.gridKey);
+        }
+
+        Connection bindWire(EmbeddedChannel channel) throws Exception {
+            Connection wire = new Connection(PacketFlow.SERVERBOUND);
+            TestListener listener = (TestListener) player.connection;
+            set(Connection.class, wire, "channel", channel);
+            set(Connection.class, wire, "packetListener", listener);
+            listener.testConnection = wire;
+            listener.testServer = level.getServer();
+            set(MinecraftServer.class, listener.testServer, "packetProcessor", new TestPacketProcessor());
+            return wire;
+        }
+
+        void captureMainEntityBodies(List<String> effects) {
+            player.lease = new EntityTickLease();
+            level.tickProbe = entity -> {
+                assertSame(player, entity);
+                assertTrue(RegionalPlayerEntityTicksV2.isPhysicalServerThread(level.getServer()));
+                effects.add("E");
+            };
+        }
+
+        void drainPlayerWork() {
+            for (int i = 0; i < 8; i++) {
+                for (TickTask task; (task = mainTasks.poll()) != null;) task.run();
+                // This is the entity-phase service point. Ownerless global E work
+                // intentionally cannot run through the out-of-phase island drain.
+                if (!RegionScheduler.drainReadyMainSyncTicks() && mainTasks.isEmpty()) return;
+            }
+            fail("the exact player work did not drain");
         }
 
         @Override public void close() throws Exception {
-            try { pool.stop(() -> pool.drainMainSafeAll(true)); }
-            finally {
+            try {
+                withIngressMain(() -> {
+                    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+                    pool.stop(() -> {
+                        for (TickTask task; (task = mainTasks.poll()) != null;) {
+                            assertTrue(System.nanoTime() < deadline, "fixture Main tasks did not stop");
+                            task.run();
+                        }
+                        assertTrue(System.nanoTime() < deadline, "fixture scheduler obligations did not stop");
+                        pool.drainMainSafeAll(true);
+                        RegionScheduler.drainMainSyncTicks();
+                        IslandCommands.drainRoutedBatch();
+                    });
+                });
+            } finally {
                 levels.remove(level, runtime);
                 FabroliaConfig.enableRegionThreading = previousThreading;
                 set(RegionScheduler.class, null, "active", previousActive);
@@ -625,9 +1118,11 @@ final class AsyncIslandPlayerLifecycleWiringTest {
 
     private static final class TestLevel extends ServerLevel {
         MinecraftServer server;
+        java.util.function.Consumer<Entity> tickProbe;
         private TestLevel() { super(null, null, null, null, null, null, null, false); }
         @Override public MinecraftServer getServer() { return server; }
         @Override public ResourceKey<Level> dimension() { return Level.OVERWORLD; }
+        @Override public void tickNonPassenger(Entity entity) { tickProbe.accept(entity); }
     }
 
     private static final class TestPlayer extends ServerPlayer
@@ -639,8 +1134,10 @@ final class AsyncIslandPlayerLifecycleWiringTest {
         boolean rejectRideRead;
         long lifecycle;
         volatile boolean pending;
+        EntityTickLease lease;
         private TestPlayer() { super(null, null, null, null); }
         @Override public ServerLevel level() { return localLevel; }
+        @Override public String getScoreboardName() { return "test player"; }
         @Override public Entity getCamera() { return cameraTarget == null ? this : cameraTarget; }
         @Override public Entity getVehicle() {
             if (rejectRideRead) throw new AssertionError("admission live-read a foreign follower's ride topology");
@@ -648,7 +1145,10 @@ final class AsyncIslandPlayerLifecycleWiringTest {
         }
         @Override public boolean fabrolia$isPortalPending() { return pending; }
         @Override public void fabrolia$setPortalPending(boolean value) { pending = value; }
-        @Override public EntityTickLease fabrolia$tickLease() { throw new AssertionError("not ticking"); }
+        @Override public EntityTickLease fabrolia$tickLease() {
+            if (lease == null) throw new AssertionError("not ticking");
+            return lease;
+        }
         @Override public byte fabrolia$getSyncCache() { return 0; }
         @Override public void fabrolia$setSyncCache(byte value) {}
         @Override public AsyncIslandPlayerTicks.PlayerState fabrolia$asyncIslandPlayerState() { return state; }
@@ -660,9 +1160,20 @@ final class AsyncIslandPlayerLifecycleWiringTest {
         @Override public boolean fabrolia$carryRegionTickMark(long from, long to) { throw new AssertionError("not a migration"); }
     }
 
-    private static final class TestListener extends ServerGamePacketListenerImpl implements AsyncIslandListenerAccess {
+    private static final class TestListener extends ServerGamePacketListenerImpl
+            implements AsyncIslandListenerAccess, ServerCommonPacketListenerAccessor {
         AsyncIslandPlayerTicks.PlayerState state;
+        MinecraftServer testServer;
+        Connection testConnection;
+        Runnable tickBody;
+        Runnable disconnectBody;
         private TestListener() { super(null, null, null, null); }
+        @Override public MinecraftServer fabrolia$getServer() { return testServer; }
+        @Override public Connection fabrolia$getConnection() { return testConnection; }
+        @Override public void tick() { tickBody.run(); }
+        @Override public void onDisconnect(DisconnectionDetails details) {
+            AsyncIslandPlayerTicks.runPhysicalMainDisconnect(this, testServer, disconnectBody);
+        }
         @Override public AsyncIslandPlayerTicks.PlayerState fabrolia$asyncIslandPlayerState() { return state; }
         @Override public boolean fabrolia$bindAsyncIslandPlayerState(AsyncIslandPlayerTicks.PlayerState candidate) {
             if (state != null) return state == candidate;
@@ -674,6 +1185,11 @@ final class AsyncIslandPlayerLifecycleWiringTest {
             state = null;
             return true;
         }
+    }
+
+    private static final class TestPacketProcessor extends PacketProcessor implements PacketProcessorAccessor {
+        TestPacketProcessor() { super(Thread.currentThread()); }
+        @Override public boolean fabrolia$isClosed() { return false; }
     }
 
     private static sun.misc.Unsafe unsafe() throws Exception {

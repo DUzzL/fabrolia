@@ -1,14 +1,21 @@
 package com.axalotl.fabrolia.common.regions;
 
 import com.axalotl.fabrolia.common.config.FabroliaConfig;
+import com.axalotl.fabrolia.scheduler.ReadyQueue;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.LockSupport;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
+import java.util.function.LongSupplier;
+import java.util.function.ObjLongConsumer;
 
 /**
  * Region-worker pool.
@@ -27,6 +34,7 @@ import java.util.concurrent.ConcurrentLinkedQueue;
 public final class RegionWorkerPool {
     private static final Logger LOGGER = LoggerFactory.getLogger(RegionWorkerPool.class);
     private static final AtomicInteger WORKER_COUNTER = new AtomicInteger();
+    private static final int MAX_REGULAR_BEFORE_PROBE = 4;
     /** Explicitly propagated parent step for a worker -> foreign-executor handoff.
      *  Cleared with {@code set(null)}, never {@code remove()}: every admitted body
      *  reads it, and a removed entry makes the next read re-create it (an
@@ -75,6 +83,18 @@ public final class RegionWorkerPool {
     private final AtomicInteger activeSteps = new AtomicInteger();
     /** Published work held outside the pool's own CLQs (region/help/MAIN_SYNC). */
     private long externalObligations;
+    /** Retained claims are ordinary external obligations, visible to exact turn and stop. */
+    private final ArrayList<RetainedUnit> retainedUnits = new ArrayList<>();
+    /** Exited heads waiting for their barrier, ordered by poll deadline under lifecycleLock. */
+    private final ArrayDeque<RetainedUnit> retainedPolls = new ArrayDeque<>();
+    private volatile long nextRetainedPoll; // Zero if no poll is scheduled.
+    /** Only this carrier may shorten its idle park. Assignment and idle exit share lifecycleLock. */
+    private RegionWorkerThread retainedPollWaiter;
+    private long retainedParkDeadline; // Advertised timed park, or zero if not yet parked/re-signal needed.
+    private static final long RETAINED_POLL_INTERVAL_NANOS = 20_000L;
+    private static final long IDLE_PARK_NANOS = 10_000_000L;
+    private final LongSupplier retainedClock;
+    private final ObjLongConsumer<RegionWorkerPool> idlePark;
     /** Region/help receipts still QUEUED; their next unit may follow a Main preparation turn. */
     private long queuedRegionalObligations;
     /**
@@ -120,6 +140,8 @@ public final class RegionWorkerPool {
         synchronized (lifecycleLock) {
             if (fatalFailure == null) fatalFailure = failure;
             accepting = false;
+            retainedPollWaiter = null;
+            retainedParkDeadline = 0L;
             signalLifecycleWaiters();
         }
         for (Thread worker : workers) if (worker != null) LockSupport.unpark(worker);
@@ -434,7 +456,7 @@ public final class RegionWorkerPool {
      * it runs outside {@link #lifecycleLock}.
      */
     void pauseExactTurnAndAwait(Runnable progress) {
-        pauseExactTurnAndAwait(progress, false);
+        pauseExactTurnAndAwait(progress, false, null);
     }
 
     /**
@@ -444,10 +466,15 @@ public final class RegionWorkerPool {
      * False leaves no pause ownership and replays every accepted deferred root.
      */
     boolean pauseMainPreparationAndAwait(Runnable progress) {
-        return pauseExactTurnAndAwait(progress, true);
+        return pauseMainPreparationAndAwait(progress, null);
     }
 
-    private boolean pauseExactTurnAndAwait(Runnable progress, boolean retainQueuedRegions) {
+    boolean pauseMainPreparationAndAwait(Runnable progress, BooleanSupplier yieldWhileBusy) {
+        return pauseExactTurnAndAwait(progress, true, yieldWhileBusy);
+    }
+
+    private boolean pauseExactTurnAndAwait(Runnable progress, boolean retainQueuedRegions,
+                                           BooleanSupplier yieldWhileBusy) {
         if (progress == null) throw new NullPointerException("progress");
         if (isOwnWorker(Thread.currentThread())) {
             throw new IllegalStateException("a region worker cannot pause its own pool");
@@ -532,6 +559,15 @@ public final class RegionWorkerPool {
             }
             try {
                 throwIfFailed();
+                // An already accepted worker can acquire a second island after Main
+                // requested this cut. Let unrelated roots resume rather than waiting
+                // out that native operation with all future island units deferred.
+                if (!validatingPausedCut && yieldWhileBusy != null && yieldWhileBusy.getAsBoolean()) {
+                    resumeExactTurn(true);
+                    throwIfFailed();
+                    if (interrupted) Thread.currentThread().interrupt();
+                    return false;
+                }
                 progress.run();
                 throwIfFailed();
             } catch (Throwable failure) {
@@ -596,17 +632,19 @@ public final class RegionWorkerPool {
                         + "queuedRegionalObligations={}, rootAdmissions={}, activeSteps={}, "
                         + "ready={}, global={}, mainOnly={}, mainSafe={}, units={})",
                 retainQueuedRegions, external, regional, admissions, steps, ready.size(),
-                globalTasks.size(), mainOnlyTasks.size(), mainSafeTasks.size(), unitTasks.size());
+                globalTasks.size(), mainOnlyTasks.size(), mainSafeTasks.size(),
+                unitTasks.size() + retainedTails.size());
     }
 
     /**
-     * No pool step is live, queued or being admitted: the only open obligations are external
-     * permits. Main fixed points service venues that workers may also touch (fake-player
-     * transport queues) only then.
+     * Main's embedded transport service must not race a worker step or an island
+     * retaining its execution context across steps. Independent external permits
+     * may still be open; servicing their callbacks is part of the fixed point.
      */
     boolean workersIdleForMainService() {
         synchronized (lifecycleLock) {
-            return activeSteps.get() == 0 && ordinaryQueuesEmpty() && exactRootAdmissions == 0L;
+            return activeSteps.get() == 0 && retainedUnits.isEmpty()
+                    && ordinaryQueuesEmpty() && exactRootAdmissions == 0L;
         }
     }
 
@@ -852,12 +890,14 @@ public final class RegionWorkerPool {
     private void runCausalHandoffBodyIfHealthy(StepToken token, Runnable body) {
         ExternalPermit permit = reserveCausalHandoffPermit(token);
         Throwable failure = null;
+        Region previousEntityBody = RegionWorkerThread.suspendParallelEntityBody();
         try {
             runAcceptedExternalBody(permit, body);
             return;
         } catch (Throwable thrown) {
             failure = publishAndSelectFatal(thrown);
         } finally {
+            RegionWorkerThread.restoreParallelEntityBody(previousEntityBody);
             // Covers a ThreadLocal publication/setup failure before the common
             // body envelope could terminalize the permit. W already exists.
             if (permit.state.get() != ExternalPermit.TERMINAL) {
@@ -966,7 +1006,14 @@ public final class RegionWorkerPool {
     }
 
     RegionWorkerPool(int size) {
+        this(size, System::nanoTime, LockSupport::parkNanos);
+    }
+
+    RegionWorkerPool(int size, LongSupplier retainedClock, ObjLongConsumer<RegionWorkerPool> idlePark) {
         this.workers = new Thread[Math.max(1, size)];
+        this.ready = new ReadyQueue<>(workers.length);
+        this.retainedClock = retainedClock;
+        this.idlePark = idlePark;
     }
 
     void start() {
@@ -980,7 +1027,7 @@ public final class RegionWorkerPool {
             int priority = FabroliaConfig.getThreadPriority();
             for (int i = 0; i < workers.length; i++) {
                 RegionWorkerThread t = new RegionWorkerThread(this::workerLoop,
-                        "Fabrolia-Region-Worker-" + WORKER_COUNTER.incrementAndGet());
+                        "Fabrolia-Region-Worker-" + WORKER_COUNTER.incrementAndGet(), this, i);
                 t.setDaemon(true);
                 t.setPriority(priority);
                 t.setUncaughtExceptionHandler((thr, ex) -> {
@@ -1163,7 +1210,7 @@ public final class RegionWorkerPool {
                         globalSize = globalTasks.size();
                         mainOnlySize = mainOnlyTasks.size();
                         mainSafeSize = mainSafeTasks.size();
-                        unitSize = unitTasks.size();
+                        unitSize = unitTasks.size() + retainedTails.size();
                     }
                     try {
                         LOGGER.error("RegionWorkerPool: drain still waiting; teardown remains closed "
@@ -1342,6 +1389,13 @@ public final class RegionWorkerPool {
             failure = FailStops.mergeFailureCapped(failure, cleanup);
         }
         try {
+            while ((queued = retainedTails.poll()) != null) {
+                failure = cancelQueuedEntry(queued, failure);
+            }
+        } catch (Throwable cleanup) {
+            failure = FailStops.mergeFailureCapped(failure, cleanup);
+        }
+        try {
             ArrayList<Runnable> deferred;
             synchronized (lifecycleLock) {
                 deferred = takeDeferredRootsLocked();
@@ -1358,7 +1412,7 @@ public final class RegionWorkerPool {
         // must retire every detached hint rather than bulk-clearing past its cleanup.
         try {
             ReadyEntry readyEntry;
-            while ((readyEntry = ready.poll()) != null) {
+            while ((readyEntry = ready.poll(-1)) != null) {
                 try {
                     readyEntry.cancelPublication();
                 } catch (Throwable cleanup) {
@@ -1368,6 +1422,7 @@ public final class RegionWorkerPool {
         } catch (Throwable cleanup) {
             failure = FailStops.mergeFailureCapped(failure, cleanup);
         }
+        failure = abortRetainedUnits(failure);
         try {
             return RegionScheduler.cancelFailedGenerationQueues(this, failure);
         } catch (Throwable cleanup) {
@@ -1379,9 +1434,47 @@ public final class RegionWorkerPool {
         synchronized (lifecycleLock) {
             return globalTasks.isEmpty() && mainOnlyTasks.isEmpty()
                     && mainSafeTasks.isEmpty()
-                    && unitTasks.isEmpty() && ready.isEmpty()
+                    && unitTasks.isEmpty() && retainedTails.isEmpty() && ready.isEmpty()
                     && exactDeferredRoots.isEmpty();
         }
+    }
+
+    private Throwable abortRetainedUnits(Throwable failure) {
+        // The failure drain has already waited for every entered worker step.
+        // Abort never executes an unstarted tail or holds lifecycleLock across cleanup.
+        while (true) {
+            RetainedUnit unit;
+            synchronized (lifecycleLock) {
+                if (retainedUnits.isEmpty()) return failure;
+                unit = retainedUnits.getLast();
+            }
+            try {
+                unit.abort.accept(failure);
+            } catch (Throwable cleanup) {
+                failure = FailStops.mergeFailureCapped(failure, cleanup);
+            } finally {
+                unit.close();
+            }
+        }
+    }
+
+    String workerActivity() {
+        long unitResumes = 0L;
+        long remoteCalculations = 0L;
+        long sensorSorts = 0, remoteSensorRuns = 0, remoteTrackerRuns = 0;
+        for (Thread thread : workers) {
+            if (thread instanceof RegionWorkerThread worker) {
+                unitResumes += worker.unitResumes;
+                remoteCalculations += worker.remoteCalculations;
+                sensorSorts += worker.sensorSorts;
+                remoteSensorRuns += worker.remoteSensorRuns;
+                remoteTrackerRuns += worker.remoteTrackerRuns;
+            }
+        }
+        return "readySteals=" + ready.steals() + ", unitResumes=" + unitResumes
+                + ", remoteCalculations=" + remoteCalculations
+                + ", sensorSorts=" + sensorSorts + ", remoteSensorRuns=" + remoteSensorRuns
+                + ", remoteTrackerRuns=" + remoteTrackerRuns;
     }
 
     /** Unpark all workers. Called when work lands in a region queue. */
@@ -1547,17 +1640,8 @@ public final class RegionWorkerPool {
         }
     }
 
-    /**
-     * Global ready-queue of regions with pending work. Submit paths push the region
-     * here (always — duplicates are benign); workers poll O(1) instead of the old
-     * linear scan over every region snapshot. The scan was the region-owned-ticking
-     * killer: ~400 region tasks/tick × 30 workers × `synchronized snapshot()`
-     * (ArrayList copy of the whole region map under the regionizer monitor) per
-     * claim attempt = O(R²) copies and a serialized claim path (tick median 24 → 37ms,
-     * live 2026-06-09). CLQ claim protocol below closes the stranded-task race:
-     * whoever holds the claim re-arms the region at release if its queue refilled.
-     */
-    private final ConcurrentLinkedQueue<ReadyEntry> ready = new ConcurrentLinkedQueue<>();
+    /** One ready-signal inventory: external FIFO and bounded, immediately stealable worker FIFOs. */
+    private final ReadyQueue<ReadyEntry> ready;
 
     /** Non-null result meaning the live holder had no helper ready to detach. */
     private static final Runnable LIVE_CLAIM_WITHOUT_HELP = () -> {
@@ -1565,6 +1649,10 @@ public final class RegionWorkerPool {
     };
 
     private ReadyEntry offerReady(Region region) {
+        return offerReady(region, -1);
+    }
+
+    private ReadyEntry offerReady(Region region, int producer) {
         EpochDomain domain = region.domain;
         long epoch = domain == null ? -1L : domain.epoch;
         EpochDomain.EntityDispatchPublication entityPublication =
@@ -1573,17 +1661,18 @@ public final class RegionWorkerPool {
                         && region.groupedEpoch == epoch
                         && region.entityEpoch < epoch
                         ? domain.entityDispatchPublication : null;
-        return offerReady(region, entityPublication, epoch);
+        return offerReady(region, entityPublication, epoch, producer);
     }
 
     private ReadyEntry offerReady(
             Region region,
             EpochDomain.EntityDispatchPublication entityPublication,
-            long entityEpoch) {
+            long entityEpoch,
+            int producer) {
         ReadyEntry entry = new ReadyEntry(
                 region, false, entityPublication, entityEpoch);
         try {
-            ready.add(entry);
+            ready.offer(entry, producer);
         } catch (Throwable publicationFailure) {
             Throwable failure = publishAndSelectFatal(
                     publicationFailure);
@@ -1614,16 +1703,31 @@ public final class RegionWorkerPool {
 
     private ReadyEntry pollReady() {
         ReadyEntry entry;
-        while ((entry = ready.poll()) != null) {
-            if (entry.awaitPublication()) return entry;
-            entry.closeEntityReceipt();
-            throwIfFailed();
+        int consumer = readyIndex();
+        while ((entry = ready.poll(consumer)) != null) {
+            if (acceptReady(entry)) return entry;
         }
         return null;
     }
 
+    private int readyIndex() {
+        return Thread.currentThread() instanceof RegionWorkerThread worker
+                ? worker.readyIndex(this) : -1;
+    }
+
+    private boolean acceptReady(ReadyEntry entry) {
+        if (entry.awaitPublication()) return true;
+        entry.closeEntityReceipt();
+        throwIfFailed();
+        return false;
+    }
+
     boolean enqueueReady(Region r) {
-        return enqueueReady(r, null, -1L);
+        return enqueueReady(r, null, -1L, null, -1L);
+    }
+
+    boolean rearmReady(Region r, EpochDomain source, long sourceEpoch) {
+        return enqueueReady(r, null, -1L, source, sourceEpoch);
     }
 
     boolean enqueueEntityReady(
@@ -1631,13 +1735,15 @@ public final class RegionWorkerPool {
             EpochDomain.EntityDispatchPublication entityPublication,
             long entityEpoch) {
         if (entityPublication == null) throw new NullPointerException("entityPublication");
-        return enqueueReady(r, entityPublication, entityEpoch);
+        return enqueueReady(r, entityPublication, entityEpoch, null, -1L);
     }
 
     private boolean enqueueReady(
             Region r,
             EpochDomain.EntityDispatchPublication entityPublication,
-            long entityEpoch) {
+            long entityEpoch,
+            EpochDomain rearmSource,
+            long rearmEpoch) {
         enterRootAdmission();
         ReadyEntry publication = null;
         DeferredRoot deferred = null;
@@ -1672,9 +1778,11 @@ public final class RegionWorkerPool {
                                     throw new IllegalStateException(
                                             "entity-ready obligation crossed a domain rebase cut");
                                 }
+                                int producer = rearmSource != null && r.domain == rearmSource
+                                        && rearmSource.epoch == rearmEpoch ? readyIndex() : -1;
                                 publication = entityPublication == null
-                                        ? offerReady(r)
-                                        : offerReady(r, entityPublication, entityEpoch);
+                                        ? offerReady(r, producer)
+                                        : offerReady(r, entityPublication, entityEpoch, -1);
                             }
                             accepted = true;
                         }
@@ -2452,7 +2560,7 @@ public final class RegionWorkerPool {
                     }
                     CAUSAL_STEP.set(executionAuthority);
                 }
-                body.run();
+                RegionWorkerThread.runOutsideParallelEntityBody(body);
                 // RegionTaskFanIn records helper failure so its coordinator can
                 // drain siblings.  The pool wrapper must still observe W before
                 // its caller publishes metrics, re-arms a region, or continues a
@@ -2569,7 +2677,7 @@ public final class RegionWorkerPool {
             }
             Throwable failure = null;
             try {
-                body.run();
+                RegionWorkerThread.runOutsideParallelEntityBody(body);
                 // A peer may have selected the generation winner while this
                 // body was running.  Do not publish a normal root terminal in
                 // that generation: surface the exact shared W first.
@@ -2700,6 +2808,94 @@ public final class RegionWorkerPool {
                     publishAndSelectFatal(failure));
         }
         return accepted;
+    }
+
+    boolean tryRunEntityCalculation(int size, int minimumBatch, RegionScheduler.IntRangeTask body) {
+        int ranges = Math.min(workers.length, size / minimumBatch);
+        if (ranges < 2 || !(Thread.currentThread() instanceof RegionWorkerThread origin)
+                || origin.readyIndex(this) < 0 || currentThreadCausalStepForThisPoolOrNull() == null) {
+            return false;
+        }
+        var fanIn = new RegionTaskFanIn();
+        var signals = new CalculationSignal[ranges];
+        try {
+            for (int i = 0; i < ranges; i++) {
+                int start = (int) ((long) size * i / ranges);
+                int end = (int) ((long) size * (i + 1) / ranges);
+                var part = fanIn.register(() -> {
+                    runAcceptedCausalBody(currentThreadCausalStepForThisPoolOrNull(),
+                            () -> body.run(start, end));
+                    RegionWorkerThread worker = (RegionWorkerThread) Thread.currentThread();
+                    if (worker != origin) worker.remoteCalculations++;
+                });
+                signals[i] = new CalculationSignal(part);
+            }
+            synchronized (lifecycleLock) {
+                throwIfFailed();
+                // These are children of the live coordinator step, never
+                // exterior roots that could be deferred behind its exact cut.
+                for (int i = 1; i < ranges; i++) {
+                    var signal = signals[i];
+                    globalTasks.add(new QueuedRootTask(signal, signal, true));
+                }
+            }
+            wake(ranges - 1);
+            // Contend only for this batch's exact signals. Even if every worker
+            // is itself a coordinator, no caller waits on its own unstarted work
+            // or enters unrelated region bodies in order to complete this batch.
+            for (CalculationSignal signal : signals) signal.run();
+        } catch (Throwable failure) {
+            fanIn.fail(publishAndSelectFatal(failure));
+        }
+        fanIn.awaitAndRethrow();
+        throwIfFailed();
+        return true;
+    }
+
+    private static final class CalculationSignal
+            implements Runnable, RegionTaskFanIn.CancellableQueueEntry {
+        private final AtomicReference<RegionTaskFanIn.RegisteredTask> action;
+
+        CalculationSignal(RegionTaskFanIn.RegisteredTask action) {
+            this.action = new AtomicReference<>(action);
+        }
+
+        @Override public void run() {
+            var task = action.getAndSet(null);
+            if (task == null) return;
+            RegionWorkerThread worker = (RegionWorkerThread) Thread.currentThread();
+            Region region = worker.currentRegion;
+            EpochDomain domain = worker.currentDomain;
+            Region entityBody = worker.parallelEntityBody;
+            Object rootCut = worker.parallelEntityRootCut;
+            IslandEntityPhaseScope exclusive = worker.exclusiveEntityPhase;
+            FunctionPartition function = worker.functionScope;
+            worker.currentRegion = null;
+            worker.currentDomain = null;
+            worker.parallelEntityBody = null;
+            worker.parallelEntityRootCut = null;
+            worker.exclusiveEntityPhase = null;
+            worker.functionScope = null;
+            try {
+                task.run();
+            } finally {
+                worker.functionScope = function;
+                worker.exclusiveEntityPhase = exclusive;
+                worker.parallelEntityRootCut = rootCut;
+                worker.parallelEntityBody = entityBody;
+                worker.currentDomain = domain;
+                worker.currentRegion = region;
+            }
+        }
+
+        @Override public void cancelQueuedBeforeStart() {
+            cancelQueuedBeforeStartWithFailure(null);
+        }
+
+        @Override public void cancelQueuedBeforeStartWithFailure(Throwable failure) {
+            var task = action.getAndSet(null);
+            if (task != null) task.cancelBeforeStart(failure);
+        }
     }
 
     /**
@@ -3226,6 +3422,218 @@ public final class RegionWorkerPool {
      *  nesting would stack unit latencies and coordinator stacks arbitrarily
      *  deep. Only the top-level worker loop starts units. */
     private final ConcurrentLinkedQueue<Runnable> unitTasks = new ConcurrentLinkedQueue<>();
+    /** Already-admitted work must not sit behind a fresh head waiting for its slot. */
+    private final ConcurrentLinkedQueue<Runnable> retainedTails = new ConcurrentLinkedQueue<>();
+    /**
+     * Fresh unit heads can park while Main fences all islands. Count even detached
+     * coordinators until settlement so parked heads cannot occupy every carrier
+     * while Main waits for a detached island. Writes use lifecycleLock.
+     */
+    private volatile int liveCoordinators;
+
+    RetainedUnit retainUnit(Runnable poll, Consumer<Throwable> abort) {
+        StepToken step = currentThreadCausalStepForThisPoolOrNull();
+        if (!(Thread.currentThread() instanceof RegionWorkerThread worker)
+                || worker.readyIndex(this) < 0 || step == null || !step.unitActive) {
+            throw new IllegalStateException("island continuation retained without an owning unit step");
+        }
+        var retained = new RetainedUnit(poll, abort);
+        synchronized (lifecycleLock) {
+            throwIfFailed();
+            retainedUnits.add(retained);
+            externalObligations++;
+            try {
+                worker.afterIslandHeadStep(retained::headExited);
+                step.retainedUnit = retained;
+            } catch (Throwable failure) {
+                retained.close();
+                throw failure;
+            }
+        }
+        return retained;
+    }
+
+    /** One continuation of an already-admitted unit, not an unrelated root. */
+    final class RetainedUnit {
+        final Runnable poll;
+        final Consumer<Throwable> abort;
+        private Runnable tail;
+        private boolean ready;
+        private boolean exited;
+        private boolean headReceiptRetired;
+        private volatile boolean closed;
+        private long pollAtNanos;
+
+        RetainedUnit(Runnable poll, Consumer<Throwable> abort) {
+            this.poll = java.util.Objects.requireNonNull(poll);
+            this.abort = java.util.Objects.requireNonNull(abort);
+        }
+
+        boolean enqueue(Runnable body) {
+            java.util.Objects.requireNonNull(body);
+            boolean wake;
+            try {
+                synchronized (lifecycleLock) {
+                    if (closed || ready || fatalFailure != null) return false;
+                    if (exited) removeRetainedPollLocked(this);
+                    ready = true;
+                    tail = body;
+                    wake = publishIfReadyLocked();
+                }
+            } catch (Throwable failure) {
+                publishAndSelectFatal(failure);
+                return false; // The retained receipt is still owned by the failed-generation drain.
+            }
+            if (wake) wake(1);
+            return true;
+        }
+
+        private void headExited(Throwable failure) {
+            long pollAt = delayedRetainedPoll();
+            boolean wakeTail = false;
+            Thread wakeWaiter = null;
+            synchronized (lifecycleLock) {
+                exited = true;
+                if (failure != null || fatalFailure != null || closed) return;
+                if (ready) {
+                    wakeTail = publishIfReadyLocked();
+                } else {
+                    scheduleRetainedPollLocked(this, pollAt);
+                    wakeWaiter = signalRetainedPollWaiterLocked(true);
+                }
+            }
+            LockSupport.unpark(wakeWaiter);
+            if (wakeTail) wake(1);
+        }
+
+        private boolean publishIfReadyLocked() {
+            if (!exited || tail == null || closed || fatalFailure != null) return false;
+            // The retained receipt already belongs to this generation. Do not
+            // send this through fresh admission (the exact cut is waiting for it).
+            retainedTails.add(new QueuedRootTask(tail, null, true));
+            tail = null;
+            signalLifecycleWaiters();
+            return true;
+        }
+
+        void close() {
+            boolean wakeHead;
+            synchronized (lifecycleLock) {
+                if (closed) return;
+                closed = true;
+                tail = null;
+                if (exited && !ready) removeRetainedPollLocked(this);
+                retainedUnits.remove(this);
+                externalObligations--;
+                wakeHead = headReceiptRetired && releaseCoordinatorLocked();
+                if (rootAdmissionClosed) shutdownActivityEpoch++;
+                signalLifecycleWaiters();
+            }
+            if (wakeHead) wake(1);
+        }
+    }
+
+    private long delayedRetainedPoll() {
+        // Round up by at most 1 ns to reserve zero for the idle fast path.
+        return (retainedClock.getAsLong() + RETAINED_POLL_INTERVAL_NANOS) | 1L;
+    }
+
+    private void scheduleRetainedPollLocked(RetainedUnit unit, long pollAt) {
+        // Clock reads happen outside the monitor. A carrier delayed at entry
+        // still appends after the last registered poll, never before a timer's
+        // already advertised deadline.
+        RetainedUnit last = retainedPolls.peekLast();
+        unit.pollAtNanos = last != null && pollAt - last.pollAtNanos < 0L
+                ? last.pollAtNanos : pollAt;
+        retainedPolls.addLast(unit);
+        if (last == null) nextRetainedPoll = unit.pollAtNanos;
+    }
+
+    private void removeRetainedPollLocked(RetainedUnit unit) {
+        if (retainedPolls.peekFirst() == unit) {
+            retainedPolls.removeFirst();
+            updateRetainedPollDeadlineLocked();
+        } else {
+            retainedPolls.removeFirstOccurrence(unit);
+        }
+    }
+
+    private void updateRetainedPollDeadlineLocked() {
+        RetainedUnit first = retainedPolls.peekFirst();
+        nextRetainedPoll = first == null ? 0L : first.pollAtNanos;
+    }
+
+    /** Assign under the idle-exit cut, or bring an advertised park forward. */
+    private RegionWorkerThread signalRetainedPollWaiterLocked(boolean assignIdle) {
+        if (nextRetainedPoll == 0L || !running || fatalFailure != null) return null;
+        if (retainedPollWaiter != null) {
+            if (retainedParkDeadline != 0L && nextRetainedPoll - retainedParkDeadline < 0L) {
+                // One signal is enough to re-read the deadline. In particular,
+                // a head sampled before a cancellation can arm an earlier poll
+                // after the old queue became empty.
+                retainedParkDeadline = 0L;
+                return retainedPollWaiter;
+            }
+            return null;
+        }
+        if (!assignIdle) return null;
+        for (Thread thread : workers) {
+            if (thread instanceof RegionWorkerThread worker && worker.parked) {
+                retainedPollWaiter = worker;
+                return worker;
+            }
+        }
+        return null;
+    }
+
+    private void releaseRetainedPollWaiterLocked(RegionWorkerThread me) {
+        if (retainedPollWaiter == me) {
+            retainedPollWaiter = null;
+            retainedParkDeadline = 0L;
+        }
+    }
+
+    private void yieldRetainedPollWaiter(RegionWorkerThread me) {
+        Thread wake;
+        synchronized (lifecycleLock) {
+            releaseRetainedPollWaiterLocked(me);
+            wake = signalRetainedPollWaiterLocked(true);
+        }
+        LockSupport.unpark(wake);
+    }
+
+    private void pollRetainedUnit(StepToken step, RegionWorkerThread me, boolean timerOnly) {
+        long deadline = nextRetainedPoll;
+        if (deadline == 0L) return;
+        long now = retainedClock.getAsLong();
+        if (now - deadline < 0L) return;
+        RetainedUnit due;
+        Thread wake;
+        synchronized (lifecycleLock) {
+            due = retainedPolls.peekFirst();
+            if (due == null || now - due.pollAtNanos < 0L || fatalFailure != null) return;
+            // The callback may block. Detach its deadline before entry so
+            // another carrier can poll a different retained claim.
+            retainedPolls.removeFirst();
+            updateRetainedPollDeadlineLocked();
+            releaseRetainedPollWaiterLocked(me);
+            wake = signalRetainedPollWaiterLocked(true);
+        }
+        LockSupport.unpark(wake);
+        if (!due.closed) runAcceptedCausalBody(step, due.poll);
+
+        long pollAt = delayedRetainedPoll();
+        wake = null;
+        synchronized (lifecycleLock) {
+            if (!due.ready && !due.closed && fatalFailure == null) {
+                scheduleRetainedPollLocked(due, pollAt);
+                // A timed idle turn goes straight back to the park cut. It
+                // can re-arm its own wait without waking a peer on every poll.
+                wake = signalRetainedPollWaiterLocked(!timerOnly);
+            }
+        }
+        LockSupport.unpark(wake);
+    }
 
     boolean enqueueUnit(Runnable task) {
         enterRootAdmission();
@@ -3265,11 +3673,14 @@ public final class RegionWorkerPool {
             FailStops.<RuntimeException>rethrow(
                     publishAndSelectFatal(failure));
         }
+        if (queued != null) wake(1);
         return accepted;
     }
 
     private void workerLoop() {
         RegionWorkerThread me = (RegionWorkerThread) Thread.currentThread();
+        boolean timerOnly = false;
+        long nextOrdinaryProbe = 0L;
         while (true) {
             Throwable stepFailure = null;
             StepToken step;
@@ -3282,41 +3693,123 @@ public final class RegionWorkerPool {
                         // A wake-up cannot bypass the exact/global admission cut.
                     }
                 }
-                if (!running || fatalFailure != null) break;
+                if (!running || fatalFailure != null) {
+                    releaseRetainedPollWaiterLocked(me);
+                    break;
+                }
                 step = new StepToken(this);
                 step.active = true;
                 activeSteps.incrementAndGet();
             }
-            CAUSAL_STEP.set(step);
-            // Held packets leave when the step ends, before its step receipt retires.
-            me.outbound.open();
-            boolean worked;
+            boolean worked = false;
             try {
-                worked = workOnce(me, true);
+                CAUSAL_STEP.set(step);
+                me.outbound.open();
+                pollRetainedUnit(step, me, timerOnly);
+                if (!timerOnly) worked = workOnce(me, true);
                 me.outbound.close();
             } catch (Throwable thrown) {
-                me.outbound.closeAfter(thrown);
-                stepFailure = thrown;
-                worked = false;
-                publishFatalFailure(thrown);
-            } finally {
-                synchronized (lifecycleLock) {
-                    step.active = false;
-                    activeSteps.decrementAndGet();
-                    signalLifecycleWaiters();
+                stepFailure = publishAndSelectFatal(thrown);
+                try {
+                    me.outbound.closeAfter(stepFailure);
+                } catch (Throwable cleanup) {
+                    stepFailure = publishAndSelectFatal(FailStops.mergeFailureCapped(stepFailure, cleanup));
                 }
-                CAUSAL_STEP.set(null);
-                me.chunkCache.clear();
+            } finally {
+                try {
+                    me.chunkCache.clear();
+                } catch (Throwable cleanup) {
+                    stepFailure = publishAndSelectFatal(FailStops.mergeFailureCapped(stepFailure, cleanup));
+                }
+                boolean handoff = me.hasIslandHeadStep();
+                try {
+                    if (handoff) {
+                        // A suspended head loses causal authority before it can
+                        // publish another carrier, but its step receipt still pins
+                        // exact turns and teardown until this callback returns.
+                        synchronized (lifecycleLock) {
+                            step.active = false;
+                        }
+                        CAUSAL_STEP.set(null);
+                        me.finishIslandHeadStep(stepFailure != null ? stepFailure : fatalFailure);
+                    }
+                } catch (Throwable cleanup) {
+                    stepFailure = publishAndSelectFatal(FailStops.mergeFailureCapped(stepFailure, cleanup));
+                } finally {
+                    boolean wakeHead = false;
+                    synchronized (lifecycleLock) {
+                        // Ordinary steps have no callback between revocation and
+                        // retirement, so both can share this one lifecycle cut.
+                        if (!handoff) step.active = false;
+                        if (step.admittedUnitHead) {
+                            RetainedUnit retained = step.retainedUnit;
+                            if (retained == null || retained.closed) {
+                                wakeHead = releaseCoordinatorLocked();
+                            } else {
+                                retained.headReceiptRetired = true;
+                            }
+                        }
+                        activeSteps.decrementAndGet();
+                        signalLifecycleWaiters();
+                    }
+                    if (!handoff) CAUSAL_STEP.set(null);
+                    if (wakeHead) wake(1);
+                }
             }
             if (stepFailure != null) return;
             if (worked) continue;
-            me.parked = true;
-            if (ready.peek() == null && globalTasks.peek() == null
-                    && mainSafeTasks.peek() == null && unitTasks.peek() == null) {
-                LockSupport.parkNanos(this, 10_000_000L);
+            if (!timerOnly) nextOrdinaryProbe = 0L;
+            timerOnly = parkIdleWorker(me, nextOrdinaryProbe);
+            if (timerOnly && nextOrdinaryProbe == 0L) {
+                // Detached portal work is found by the ordinary worker probe,
+                // not necessarily by a ready/queue signal. Keep its idle fallback.
+                nextOrdinaryProbe = (retainedClock.getAsLong() + IDLE_PARK_NANOS) | 1L;
             }
-            me.parked = false;
         }
+    }
+
+    private boolean ordinaryWorkVisible() {
+        return globalTasks.peek() != null || mainSafeTasks.peek() != null
+                || mayHaveEligibleUnit() || ready.mayHaveWork();
+    }
+
+    /** Return true only for a deadline-only step, not entry into ordinary work. */
+    private boolean parkIdleWorker(RegionWorkerThread me, long nextOrdinaryProbe) {
+        me.parked = true;
+        if (!ordinaryWorkVisible()) {
+            long deadline = 0L;
+            synchronized (lifecycleLock) {
+                if (running && fatalFailure == null && nextRetainedPoll != 0L
+                        && (retainedPollWaiter == null || retainedPollWaiter == me)) {
+                    retainedPollWaiter = me;
+                    deadline = retainedParkDeadline = nextRetainedPoll;
+                } else {
+                    // Register no timer when falling back to an ordinary park.
+                    // A new head can then assign/unpark an idle carrier.
+                    releaseRetainedPollWaiterLocked(me);
+                }
+            }
+            long parkNanos = deadline == 0L ? IDLE_PARK_NANOS
+                    : deadline - retainedClock.getAsLong();
+            if (parkNanos > 0L) idlePark.accept(this, parkNanos);
+        }
+        boolean ownsWait;
+        synchronized (lifecycleLock) {
+            // A publisher must either assign this registered idle carrier
+            // before this cut or pick another; it cannot assign a busy worker.
+            me.parked = false;
+            ownsWait = retainedPollWaiter == me;
+            if (ownsWait) {
+                retainedParkDeadline = 0L;
+            } else if (retainedPollWaiter != null || nextRetainedPoll == 0L) {
+                return false;
+            }
+        }
+        if (ownsWait && running && fatalFailure == null && nextRetainedPoll != 0L
+                && (nextOrdinaryProbe == 0L || retainedClock.getAsLong() - nextOrdinaryProbe < 0L)
+                && !ordinaryWorkVisible()) return true;
+        yieldRetainedPollWaiter(me);
+        return false;
     }
 
     boolean isOwnWorker(Thread thread) {
@@ -3438,6 +3931,9 @@ public final class RegionWorkerPool {
     private static final class StepToken {
         final RegionWorkerPool owner;
         boolean active;
+        boolean unitActive;
+        boolean admittedUnitHead;
+        RetainedUnit retainedUnit;
 
         StepToken(RegionWorkerPool owner) {
             this.owner = owner;
@@ -3447,7 +3943,7 @@ public final class RegionWorkerPool {
     private boolean ordinaryQueuesEmpty() {
         return ready.isEmpty() && globalTasks.isEmpty()
                 && mainOnlyTasks.isEmpty() && mainSafeTasks.isEmpty()
-                && unitTasks.isEmpty();
+                && unitTasks.isEmpty() && retainedTails.isEmpty();
     }
 
     /** Detached accepted data waits while ordinary roots drain into an exact turn. */
@@ -3493,24 +3989,91 @@ public final class RegionWorkerPool {
     }
 
     private boolean workOnceBody(RegionWorkerThread me, boolean allowUnits, boolean allowReady) {
-            throwIfFailed();
-            if (allowUnits && NetherPortalTransfers.serviceOne()) return true;
-            ReadyEntry readyEntry = allowReady ? pollReady() : null;
-            if (readyEntry == null) {
-                Runnable global = allowUnits ? unitTasks.poll() : null;
-                if (global == null) {
-                    global = globalTasks.poll();
+        throwIfFailed();
+        boolean regularWorker = allowUnits && me != null;
+        if (regularWorker && me.regularSelections >= MAX_REGULAR_BEFORE_PROBE) {
+            me.regularSelections = 0;
+            boolean preferDependency = me.preferDependencyProbe;
+            me.preferDependencyProbe = !preferDependency;
+            if (preferDependency && workDependency()) return true;
+            if (workUnit()) return true;
+            if (!preferDependency && workDependency()) return true;
+        }
+        // Portal work retains its ordinary priority, but a continuous stream of
+        // transfers cannot indefinitely postpone the bounded unit/dependency probe.
+        if (allowUnits && NetherPortalTransfers.serviceOne()) {
+            if (regularWorker) me.regularSelections++;
+            return true;
+        }
+        ReadyEntry entry = allowReady ? ready.poll(readyIndex()) : null;
+        if (entry != null) {
+            // Count selections even when a ready receipt was stale or lost its
+            // claim. Sustained ready/units cannot block the retained unit's
+            // dependency roots (or vice versa).
+            if (regularWorker) me.regularSelections++;
+            return acceptReady(entry) && workReadyEntry(me, entry);
+        }
+        if (allowUnits && workUnit()) {
+            if (regularWorker) me.regularSelections++;
+            return true;
+        }
+        if (!workDependency()) return false;
+        if (regularWorker) me.regularSelections = 0;
+        return true;
+    }
+
+    private boolean workUnit() {
+        Runnable task = retainedTails.poll();
+        if (task != null) {
+            task.run();
+            return true;
+        }
+        if (liveCoordinators >= workers.length || unitTasks.peek() == null) return false;
+        synchronized (lifecycleLock) {
+            if (liveCoordinators >= workers.length) return false;
+            task = unitTasks.poll();
+            if (task == null) return false;
+            liveCoordinators++;
+        }
+        StepToken step = currentThreadCausalStepForThisPoolOrNull();
+        if (step != null) {
+            step.admittedUnitHead = true;
+            step.unitActive = true;
+        }
+        try {
+            task.run();
+        } finally {
+            if (step != null) {
+                step.unitActive = false;
+            } else {
+                boolean wakeHead;
+                synchronized (lifecycleLock) {
+                    wakeHead = releaseCoordinatorLocked();
                 }
-                if (global == null) {
-                    global = mainSafeTasks.poll();
-                }
-                if (global != null) {
-                    global.run();
-                    return true;
-                }
-                return false;
+                if (wakeHead) wake(1);
             }
-            return workReadyEntry(me, readyEntry);
+        }
+        return true;
+    }
+
+    /** Idle scout only; admission rechecks under lifecycleLock. */
+    private boolean mayHaveEligibleUnit() {
+        return retainedTails.peek() != null
+                || (liveCoordinators < workers.length && unitTasks.peek() != null);
+    }
+
+    /** Caller holds lifecycleLock. A full-to-eligible transition can wake a parked carrier. */
+    private boolean releaseCoordinatorLocked() {
+        return liveCoordinators-- == workers.length && fatalFailure == null
+                && unitTasks.peek() != null;
+    }
+
+    private boolean workDependency() {
+        Runnable task = globalTasks.poll();
+        if (task == null) task = mainSafeTasks.poll();
+        if (task == null) return false;
+        task.run();
+        return true;
     }
 
     private boolean workReadyEntry(RegionWorkerThread me, ReadyEntry readyEntry) {

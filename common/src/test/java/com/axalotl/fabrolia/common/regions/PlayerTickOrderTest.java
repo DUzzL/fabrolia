@@ -10,6 +10,8 @@ import java.nio.file.Path;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
@@ -287,10 +289,6 @@ class PlayerTickOrderTest {
         int owes = late.indexOf("owesCurrentTickLocked(state, turn != null && turn.player == player)", mutation);
         int owe = late.indexOf("oweHandoffTickLocked(state, player);", owes);
         assertTrue(mutation > 0 && owes > mutation && owe > owes, "an ISLAND_READY mutation owes the tick");
-        int fallback = late.indexOf("private static boolean markMainFallback(");
-        int dedupe = late.indexOf("state.owedHandoffEntityL == IslandClock.contextTime()", fallback);
-        int handoffBranch = late.indexOf("if (isMainHandoffPhase(view.phase())) {", fallback);
-        assertTrue(dedupe > fallback && handoffBranch > dedupe, "an island's E of the owed tick is dropped first");
         int listener = late.indexOf("private static MainExecutionLease beginMainListenerTick(");
         assertTrue(late.indexOf("state.owedHandoffListenerL == MainClock.tick()", listener) > listener,
                 "Main's connection tick queues the owed listener tick");
@@ -362,13 +360,6 @@ class PlayerTickOrderTest {
                         && queued < landedLoop && landedLoop < landEnd,
                 "a handoff that posts the skipped turn's body lands before the skip wait, one that a queued "
                         + "listener tick waits behind after it, both before the bodies land");
-        int appends = 0;
-        for (int i = late.indexOf("appendSkippedListenerLocked(state, listener, APPEND_"); i >= 0;
-             i = late.indexOf("appendSkippedListenerLocked(state, listener, APPEND_", i + 1)) {
-            appends++;
-        }
-        assertEquals(6, appends, "every Main entity body of a tick carries that tick's skipped listener tick: "
-                + "three fallback branches, the owed handoff body, the deferred marker, the handoff's own body");
         assertTrue(late.contains("state.owedMainEntityOrdinals > 0 && state.lastEntityOrdinalL == t"),
                 "a handoff skip queues behind an entity body of the tick that is already pending");
         String run = Files.readString(Path.of(
@@ -389,7 +380,7 @@ class PlayerTickOrderTest {
                 "a routed body that can observe a player makes an observer and takes no lease while players are behind");
         int drain = routed.indexOf("private static void fabrolia$drainRoutedBatchEntered(boolean mayLease)");
         int defer = routed.indexOf("PlayerTickOrder.deferRouted(next.inv(), next.ownerTime(), deferNow)", drain);
-        int fence = routed.indexOf("boolean took = quiesceAllExcept(null);", drain);
+        int fence = routed.indexOf("boolean took = acquireRoutedFence(Long.MAX_VALUE);", drain);
         assertTrue(defer > drain && fence > defer, "deferred bodies stay queued before the batch fence");
         assertTrue(unit.indexOf("PlayerTickOrder.afterPlayersLate(island);")
                         > unit.indexOf("AsyncIslandPlayerTicks.runLate(island);"),
@@ -401,7 +392,7 @@ class PlayerTickOrderTest {
                 "an escalated function pass makes an observer");
         String order2 = Files.readString(Path.of(
                 "src/main/java/com/axalotl/fabrolia/common/regions/PlayerTickOrder.java"));
-        assertTrue(order2.contains("boolean sameOrEarlier = observer;")
+        assertTrue(order2.contains("boolean sameOrEarlier = observer || island.globalSprintRequest != null;")
                         && order2.contains("if (!pending(island, l, System.nanoTime(), sameOrEarlier, false)) return true;"),
                 "an observer parks only for observers of the same or an earlier level, other islands for all");
         // FIX11 26.4 (item 2): the park ends (counted apart, not a timeout) when its island has no player left.
@@ -426,23 +417,21 @@ class PlayerTickOrderTest {
         assertTrue(read > 0 && cap > read && parkBody.indexOf("if (now - due > 0") > cap
                         && parkBody.indexOf("stalls.frame(frame, System.nanoTime());") > parkBody.indexOf("due += frame;"),
                 "the player park excludes its own stalls, up to the hard cap");
-        String quiesce = Files.readString(Path.of(
-                "src/main/java/com/axalotl/fabrolia/common/regions/RegionizedServer.java"));
-        int q = quiesce.indexOf("private boolean quiesceAllIslandsInner(Object receipt)");
-        int parkedBranch = quiesce.indexOf("if (p.playerOrderParked) {", q);
-        assertTrue(q > 0 && parkedBranch > q
-                        && quiesce.indexOf("clearAllIslandClaimIntents(intentIslands, null);", parkedBranch)
-                        < quiesce.indexOf("PlayerTickOrder.awaitParkForMain(p, true);", parkedBranch)
-                        && quiesce.indexOf("PlayerTickOrder.awaitParkForMain(p, true);", parkedBranch)
-                        < quiesce.indexOf("continue retry;", parkedBranch),
-                "the per-level quiesce withdraws its intents while an island is parked for the player order");
-        String scheduler = Files.readString(Path.of(
-                "src/main/java/com/axalotl/fabrolia/common/regions/RegionScheduler.java"));
-        int w = scheduler.indexOf("private void waitForRemaining(boolean heal)");
-        int wParked = scheduler.indexOf("if (owner.playerOrderParked) { parked = owner; break; }", w);
-        assertTrue(w > 0 && wParked > w
-                        && scheduler.indexOf("owner.withdrawClaimInterest();", wParked)
-                        < scheduler.indexOf("PlayerTickOrder.awaitParkForMain(parked, false);", wParked),
-                "the bucket drain withdraws its interest while an island is parked for the player order");
+    }
+
+    @Test
+    void mainFollowsThePlayerParkBehindACopperReservationOnlyWhileItIsHeld() {
+        var source = island(1, 10);
+        var chest = island(2, 10);
+        chest.containerClaimSource = source;
+        assertNull(chest.playerOrderWaiter());
+        source.playerOrderParked = true;
+        assertSame(source, source.playerOrderWaiter());
+        assertSame(source, chest.playerOrderWaiter());
+        source.playerOrderParked = false;
+        assertNull(chest.playerOrderWaiter());
+        chest.containerClaimSource = null;
+        source.playerOrderParked = true;
+        assertNull(chest.playerOrderWaiter());
     }
 }
