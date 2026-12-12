@@ -32,6 +32,8 @@ import java.util.function.Predicate;
  */
 public abstract class FunctionPartition {
 
+    private static final org.slf4j.Logger LOGGER = org.slf4j.LoggerFactory.getLogger("Fabrolia-Functions");
+
     private static final Comparator<Entity> BY_ID = Comparator.comparingInt(Entity::getId);
 
     /** Candidate entities (players included), any order. */
@@ -67,6 +69,24 @@ public abstract class FunctionPartition {
         }
 
         /**
+         * A member is selected only while its partition still owns it. The pass is opened before
+         * the Main remainder takes its fence, and a dimension change or an index move between the
+         * opening and the line can hand the entity to another owner; the owner-local guard would
+         * then stop the server for it ("score access ... on non-owned entity", 2026-12-12, a player
+         * who had thrown an ender pearl through a nether portal). Such a member misses this one
+         * pass (counted, reported); its owner passes it from its next tick on.
+         */
+        private boolean stillOwned(Entity e) {
+            if (partition.owns(e)) return true;
+            LOST_MEMBERS.increment();
+            ThrottledLog.warn(LOGGER, "function-partition-lost-member", e.getType() + "/" + partition.describe(),
+                    "[functions] {} #{} left partition {} between the pass's opening and its line; it is not run"
+                            + " by this pass ({} such members so far)",
+                    e.getType(), e.getId(), partition.describe(), LOST_MEMBERS.sum());
+            return false;
+        }
+
+        /**
          * Vanilla {@code EntitySelector.findEntities} restricted to this pass:
          * the selector's own predicate (options, type, aabb, distance, feature
          * flags), world limit and permission check, over the claimed members in
@@ -84,6 +104,7 @@ public abstract class FunctionPartition {
                 Predicate<Entity> predicate = selector.getPredicate(pos, box, null);
                 for (ServerPlayer player : players) {
                     if (player.isRemoved() || (worldLimited && player.level() != level)) continue;
+                    if (!stillOwned(player)) continue;
                     if (predicate.test(player)) out.add(player);
                 }
                 return out;
@@ -92,6 +113,7 @@ public abstract class FunctionPartition {
             for (Entity e : entities) {
                 if (e.isRemoved() || (worldLimited && e.level() != level)) continue;
                 if (selector.type.tryCast(e) == null) continue;
+                if (!stillOwned(e)) continue;
                 if (predicate.test(e)) out.add(e);
             }
             return out;
@@ -144,18 +166,18 @@ public abstract class FunctionPartition {
             ArrayList<Entity> out = new ArrayList<>();
             EpochDomain d = island.domain;
             for (LongIterator it = island.cells.iterator(); it.hasNext(); ) {
-                addRegion(out, regionizer.peekByGridKey(it.nextLong()), d);
+                addRegion(out, regionizer.peekByGridKey(it.nextLong()), d, rs.level);
             }
             for (LongIterator it = island.haloCells.iterator(); it.hasNext(); ) {
-                addRegion(out, regionizer.peekByGridKey(it.nextLong()), d);
+                addRegion(out, regionizer.peekByGridKey(it.nextLong()), d, rs.level);
             }
             return out;
         }
 
-        private static void addRegion(List<Entity> out, Region r, EpochDomain d) {
+        private static void addRegion(List<Entity> out, Region r, EpochDomain d, ServerLevel level) {
             if (r == null || r.domain != d || r.state() != RegionState.ACTIVE) return;
             for (Entity e : r.entities) {
-                if (live(e) && tickOwnedByCurrentThread(e)) out.add(e);
+                if (live(e) && listedHere(e, level, r) && tickOwnedByCurrentThread(e)) out.add(e);
             }
         }
 
@@ -234,7 +256,7 @@ public abstract class FunctionPartition {
                     // ticks, so an entity that never ticks would be passed
                     // once and then never again.
                     level.entityTickList.forEach(e -> {
-                        if (live(e)) out.add(e);
+                        if (live(e) && listedHere(e, level, null)) out.add(e);
                     });
                 } else {
                     // Copy-free walk; an empty region (exact entityCount) is
@@ -245,7 +267,7 @@ public abstract class FunctionPartition {
                     rs.regionizer().forEachRegion(r -> {
                         if (r.domain != global || r.entityCount.get() == 0L) return;
                         for (Entity e : r.entities) {
-                            if (live(e)) out.add(e);
+                            if (live(e) && listedHere(e, level, r)) out.add(e);
                         }
                     });
                 }
@@ -288,6 +310,43 @@ public abstract class FunctionPartition {
     public static boolean tickOwnedByCurrentThread(Entity e) {
         return !(e instanceof net.minecraft.server.level.ServerPlayer p)
                 || PlayerTurnOwnership.currentThreadOwns(p);
+    }
+
+    /** Pass members their partition no longer owned when a line selected them ({@link Pass#select}). */
+    public static final java.util.concurrent.atomic.LongAdder LOST_MEMBERS =
+            new java.util.concurrent.atomic.LongAdder();
+
+    /** Listings that were not membership ({@link #listedHere}); shown by the throttled warning. */
+    public static final java.util.concurrent.atomic.LongAdder FOREIGN_LISTINGS =
+            new java.util.concurrent.atomic.LongAdder();
+
+    /**
+     * Whether the listing of {@code e} in {@code listed} (a region of {@code level}; null: the
+     * level's tick list) is membership: the entity is of that level and its own region key names
+     * that region, which is what {@link #owns} reads.
+     *
+     * <p>A listing can outlive that for a moment. A player keeps its object through a dimension
+     * change, and a reserved portal source stays listed until its transfer is settled; an
+     * entity's key moves with its own tick. Taking such a listing as membership let a pass claim
+     * an entity its partition does not own, and the owner-local guard then stopped the server
+     * ("score access ... on non-owned entity", 2026-12-12, a player that had just come through
+     * a Nether portal in a vehicle). The entity is passed by the owner of its next tick instead.
+     */
+    private static boolean listedHere(Entity e, ServerLevel level, Region listed) {
+        if (e.level() == level
+                && (listed == null || ((RegionKeyed) e).fabrolia$getRegionKey() == listed.gridKey)) {
+            return true;
+        }
+        FOREIGN_LISTINGS.increment();
+        ThrottledLog.warn(LOGGER, "function-partition-foreign-listing",
+                e.getType() + "/" + (e.level() == level),
+                "[functions] {} #{} is listed in {} (region key {}) but is of {} with key {}: not a member of this pass"
+                        + " ({} such listings so far)",
+                e.getType(), e.getId(), level.dimension().identifier(),
+                listed == null ? "tick list" : Long.toString(listed.gridKey),
+                e.level() instanceof ServerLevel own ? own.dimension().identifier() : "no server level",
+                ((RegionKeyed) e).fabrolia$getRegionKey(), FOREIGN_LISTINGS.sum());
+        return false;
     }
 
     private static boolean live(Entity e) {
