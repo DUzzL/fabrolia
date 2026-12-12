@@ -236,6 +236,10 @@ class VisibleChunkReadSnapshotTest {
         String publish = mixin.substring(mixin.indexOf("private void fabrolia$publishVisibleRead("),
                 mixin.indexOf("@WrapMethod(method = \"getVisibleChunkIfPresent\")"));
         assertTrue(publish.indexOf("VisibleChunkReadSnapshot.of(nextVisible)") < publish.indexOf("original.call(instance, nextVisible)"));
+        // A replaced holder lookup (C2ME's chunk system) keeps no copy: vanilla's map stays empty there.
+        assertTrue(publish.contains("this.fabrolia$holderMapReplaced ? null : VisibleChunkReadSnapshot.of(nextVisible)"));
+        assertTrue(mixin.contains("fabrolia$visibleRead = fabrolia$holderMapReplaced ? null : VisibleChunkReadSnapshot.of(this.visibleChunkMap);"));
+        assertTrue(mixin.contains("\"com.ishland.c2me.rewrites.chunksystem.common.ducks.IChunkSystemAccess\""));
         assertTrue(publish.indexOf("original.call(instance, nextVisible)") < publish.indexOf("this.fabrolia$visibleRead = read;"));
         String lookup = mixin.substring(mixin.indexOf("private ChunkHolder fabrolia$lockFreeVisibleChunk("));
         lookup = lookup.substring(0, lookup.indexOf("\n    }\n"));
