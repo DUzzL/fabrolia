@@ -11,8 +11,7 @@ import java.util.concurrent.atomic.LongAdder;
  * Mixin forbids transformed target classes from directly loading an ordinary helper
  * from a package it owns.
  *
- * <p>Audited against fabric-carpet {@code 26.2+v260616}, artifact SHA-256
- * {@code f6ada912af65c91536d4b0d80adf26cc438253252ddaf259f2c6617ae471311c}.
+ * <p>Audited against fabric-carpet {@code 26.4+v261209} (pinned in AuditedCarpet).
  * Carpet injects {@code EntityPlayerActionPack.onUpdate()} at the HEAD of
  * {@code ServerPlayer.tick()}.  With A5 that read/update therefore runs on the island,
  * while {@code PlayerCommand.manipulate} would otherwise mutate the same action pack and

@@ -774,7 +774,10 @@ public abstract class ChunkMapMixin extends SimpleRegionStorage implements Chunk
         // Same lock-order rule as getPlayers. Vanilla consumes PlayerMap's detached
         // getAllPlayers snapshot and builds an ImmutableList; VMP's component index has
         // its own shared snapshot lease. ChunkMap must never be a viewer-read lock.
-        return List.copyOf(original.call(pos));
+        List<ServerPlayer> players = original.call(pos);
+        // Vanilla's builder already detached the result. List.copyOf on Guava's
+        // immutable list otherwise materialises and copies the full roster again.
+        return players instanceof com.google.common.collect.ImmutableList<?> ? players : List.copyOf(players);
     }
 
     /**

@@ -32,16 +32,22 @@ class PlayerChunkIndexSnapshotTest {
         SnapshotList<ServerPlayer> backing = new SnapshotList<>();
         backing.add(first);
         backing.add(second);
-        // Force publication between structural operations, not a probabilistic race.
+        // Force a publication during capture while leaving native membership intact.
         List<ServerPlayer> changing = new AbstractList<>() {
+            private boolean firstRead = true;
+
             @Override public Iterator<ServerPlayer> iterator() {
                 Iterator<ServerPlayer> generation = backing.iterator();
-                backing.clear();
+                if (firstRead) {
+                    firstRead = false;
+                    backing.clear();
+                    backing.addAll(List.of(first, second));
+                }
                 return generation;
             }
             @Override public int size() {
                 int count = backing.size();
-                backing.clear();
+                if (firstRead) backing.clear();
                 return count;
             }
             @Override public ServerPlayer get(int index) { return backing.get(index); }
@@ -51,13 +57,53 @@ class PlayerChunkIndexSnapshotTest {
             PlayerChunkIndex.rebuild(level);
             PlayerChunkIndex index = PlayerChunkIndex.usable(level);
             assertNotNull(index);
-            assertEquals(List.of(first, second), index.candidates(0, 0, Double.POSITIVE_INFINITY));
-            assertTrue(backing.isEmpty());
+            List<ServerPlayer> captured = index.candidates(0, 0, Double.POSITIVE_INFINITY);
+            assertEquals(2, captured.size());
+            assertSame(first, captured.getFirst());
+            assertSame(second, captured.getLast());
+
+            backing.set(0, player(-2, 0));
+            assertNull(PlayerChunkIndex.usable(level));
         } finally {
             PlayerChunkIndex.onLevelUnload(level);
         }
     }
 
+
+    @Test
+    void sameTickReplacementInvalidatesTheIndexButKeepsPinnedCandidates() throws Exception {
+        ServerPlayer removed = player(-2, 0);
+        ServerPlayer retained = player(-1, 0);
+        ServerPlayer replacement = player(1, 0);
+        var backing = new SnapshotList<>(List.of(removed, retained));
+        TestLevel level = level(backing);
+        try {
+            PlayerChunkIndex.rebuild(level);
+            PlayerChunkIndex index = PlayerChunkIndex.usable(level);
+            assertNotNull(index);
+            List<ServerPlayer> pinned = index.candidates(0, 0, Double.POSITIVE_INFINITY);
+
+            backing.set(0, replacement);
+            assertNull(PlayerChunkIndex.usable(level));
+
+            PlayerChunkIndex.rebuild(level);
+            PlayerChunkIndex rebuilt = PlayerChunkIndex.usable(level);
+            assertNotNull(rebuilt);
+            List<ServerPlayer> current = rebuilt.candidates(0, 0, Double.POSITIVE_INFINITY);
+            assertEquals(2, current.size());
+            assertSame(replacement, current.getFirst());
+            assertSame(retained, current.getLast());
+            assertEquals(2, pinned.size());
+            assertSame(removed, pinned.getFirst());
+            assertSame(retained, pinned.getLast());
+
+            var nativeWinner = level.getNearestPlayer(0, 0, 0, -1, null);
+            assertSame(replacement, nativeWinner);
+            assertSame(nativeWinner, rebuilt.nearestPlayer(0, 0, 0, -1, null));
+        } finally {
+            PlayerChunkIndex.onLevelUnload(level);
+        }
+    }
 
     @Test
     void hugeAndInfiniteRadiusHavePlayerBoundedCostAndKeepTheWholeCensus() throws Exception {

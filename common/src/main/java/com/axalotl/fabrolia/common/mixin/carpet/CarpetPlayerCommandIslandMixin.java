@@ -13,7 +13,7 @@ import org.spongepowered.asm.mixin.injection.At;
 import java.util.function.Consumer;
 
 /**
- * Exact optional adapter for fabric-carpet {@code 26.2+v260616}'s
+ * Exact optional adapter for fabric-carpet {@code 26.4+v261209}'s
  * {@code /player} mutation hub.
  *
  * <p>Every action-pack command in this Carpet artifact converges on the one

@@ -3,6 +3,7 @@ package com.axalotl.fabrolia.common.regions;
 import com.axalotl.fabrolia.api.fastutil.Long2ObjectConcurrentHashMap;
 import com.axalotl.fabrolia.common.ParallelProcessor;
 import com.axalotl.fabrolia.common.config.FabroliaConfig;
+import it.unimi.dsi.fastutil.objects.ObjectArrays;
 import net.minecraft.server.level.ChunkHolder;
 import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.server.level.DistanceManager;
@@ -10,16 +11,19 @@ import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.TickRateManager;
 import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.animal.golem.CopperGolem;
 import net.minecraft.world.level.ChunkPos;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.locks.LockSupport;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.LongPredicate;
 import net.minecraft.server.level.ServerChunkCache;
 
 /**
@@ -43,6 +47,7 @@ public final class RegionizedServer {
 
     public final ServerLevel level;
     private final ThreadedRegionizer regionizer;
+    final CopperIslandClaims copperContainers = new CopperIslandClaims();
 
     // NOTE: the per-level loadedChunks LevelChunk cache (+ pendingChunkUpdates queue) that
     // lived here was REMOVED 2026-07-01: the block-tick worker-resolve rewrite dropped its
@@ -826,6 +831,22 @@ public final class RegionizedServer {
     }
 
     /**
+     * beginTrackingTopologyTransition requires physical Main to hold every
+     * island claim in this level. While routing synchronously inside a claimed
+     * unit, its coordinator already excludes that writer. A dispatched helper,
+     * a foreign level and a detached continuation get no such exemption.
+     * This proves only the topology cut, never a tracker or player binding.
+     */
+    boolean unitPinsTrackingTopology() {
+        if (!(Thread.currentThread() instanceof RegionWorkerThread worker)) return false;
+        EpochDomain domain = worker.currentDomain;
+        IslandRegistry.PIsland unit = domain == null ? null : domain.owner;
+        return unit != null && unit.domain == domain && unit.domainLevel() == level
+                && unit.claimHolder == worker && unit.unitClaim.get() && !unit.retired
+                && trackingTopologyTransition == null;
+    }
+
+    /**
      * Enter one tracker-routing decision.  The read side spans the complete
      * detach/attach/schedule choice, so publishing a topology receipt on the
      * write side drains every decision which began against the old owner map.
@@ -1101,14 +1122,15 @@ public final class RegionizedServer {
                             // ownership. The outer fail-stop envelope releases only
                             // claims this quiesce actually acquired.
                             if (stuckReports >= 3 && !asyncActive
-                                    && !p.waitingOnRoutedCommand) {
+                                    && !p.hasRoutedWaiter()) {
                                 throw new IllegalStateException(
                                         "island claim remained held after forensic threshold: "
                                                 + IslandCommands.claimForensics(p));
                             }
                         }
-                        if (p.waitingOnRoutedCommand
-                                || (p.playerOrderParked && IslandCommands.hasRoutedPending())) {
+                        IslandRegistry.PIsland parked = p.playerOrderWaiter();
+                        if (p.hasRoutedWaiter()
+                                || (parked != null && IslandCommands.hasRoutedPending())) {
                             Throwable retryFailure =
                                     clearAllIslandClaimIntents(intentIslands, null);
                             intentIslands = null;
@@ -1121,7 +1143,7 @@ public final class RegionizedServer {
                             IslandCommands.drainRoutedBatch();
                             continue retry;
                         }
-                        if (p.playerOrderParked) {
+                        if (parked != null) {
                             // FIX11 c4: parked for the player order, the unit waits for observers
                             // that have not routed their commands yet; this quiesce's intents
                             // keep them from starting, so only the park's bound would end the
@@ -1136,7 +1158,7 @@ public final class RegionizedServer {
                                         RegionScheduler.publishFatalAndSelectWinner(
                                                 retryFailure));
                             }
-                            PlayerTickOrder.awaitParkForMain(p, true);
+                            PlayerTickOrder.awaitParkForMain(parked, true);
                             continue retry;
                         }
                         IslandCommands.drainMainChunkServices();
@@ -2792,6 +2814,30 @@ public final class RegionizedServer {
         return regionizer.regionCount();
     }
 
+    /** Cold generation start under the physical Main cut. Seed from the very sections used
+     * by getEntities(AABB), not EntityTickList or the manager's UUID lookup. */
+    void seedTrackedCopper() {
+        var storage = ((com.axalotl.fabrolia.common.mixin.world.ServerLevelEntityManagerAccessor)
+                level).fabrolia$entityManager().sectionStorage;
+        for (var chunks = storage.getAllChunksWithExistingSections().iterator(); chunks.hasNext();) {
+            storage.getExistingSectionsInChunk(chunks.nextLong()).forEach(section ->
+                    ((CopperSectionAccess) section).fabrolia$seedTrackedCopper(this));
+        }
+    }
+
+    /** Stop can clear active before an entered worker finishes moving an entity. Keep
+     * publishing to its generation until its claims retire. Removal never creates one. */
+    public static RegionizedServer copperSectionRuntime(ServerLevel level, boolean entering) {
+        var runtime = RegionScheduler.publishedForLevel(level);
+        return runtime != null || !entering ? runtime : RegionScheduler.forLevel(level);
+    }
+
+    public void updateCopperSection(long chunkKey, CopperGolem golem, boolean accessible) {
+        long key = regionizer.grid.keyFor(chunkKey);
+        if (accessible) copperContainers.add(key, golem);
+        else copperContainers.remove(key, golem);
+    }
+
     // ---------------------------------------------------------------------
     // Region-owned entity index
     // ---------------------------------------------------------------------
@@ -2802,14 +2848,20 @@ public final class RegionizedServer {
         ((RegionKeyed) e).fabrolia$setRegionKey(key);
         // Canonical island/global passes use a finite EntityTickList snapshot:
         // births after that cut first appear next phase, regardless of target
-        // region claims. Preserve token deferral for legacy live-set dispatches,
-        // but never consume a birth's token during the queue-only join. Scheduled
+        // region claims. Preserve the legacy claim-based rule for other additions,
+        // but do not spend a transferable tick token on an explicitly deferred birth.
+        // Never consume a birth's token during the queue-only join. Scheduled
         // and block-event births precede the snapshot and tick this phase.
         // Cross-dimension publication keeps its explicit same-epoch admission.
-        if (r.currentWorker() != null && r.domain != null
-                && !isQueueOnlyEntityEpoch(r.domain, r.domain.epoch)
+        EpochDomain domain = r.domain;
+        if (r.currentWorker() != null && domain != null
+                && !isQueueOnlyEntityEpoch(domain, domain.epoch)
                 && !CrossDimArrivals.PUBLISHING.get()) {
-            ((RegionKeyed) e).fabrolia$tryMarkRegionTick(r.domain.tickToken());
+            Object rootVisitCut = domain.entityDispatchPublication.rootVisitCut;
+            if (rootVisitCut == null || !((ParallelProcessor.TickGuard) e).fabrolia$tickLease()
+                    .isRootVisitDeferred(rootVisitCut)) {
+                ((RegionKeyed) e).fabrolia$tryMarkRegionTick(domain.tickToken());
+            }
         }
     }
 
@@ -2818,7 +2870,7 @@ public final class RegionizedServer {
         long key = keyed.fabrolia$getRegionKey();
         if (key == RegionKeyed.NO_REGION) return;
         Region r = regionizer.peekByGridKey(key);
-        if (r != null && r.entities.remove(e)) r.entityCount.decrementAndGet();
+        if (r != null) removeFromIndex(r, e);
         keyed.fabrolia$setRegionKey(RegionKeyed.NO_REGION);
     }
 
@@ -2858,7 +2910,7 @@ public final class RegionizedServer {
     }
 
     private void indexMove(Entity e, Region from, long newKey) {
-        if (from.entities.remove(e)) from.entityCount.decrementAndGet();
+        removeFromIndex(from, e);
         Region to = regionizer.admitEntity(newKey, e);
         ((RegionKeyed) e).fabrolia$setRegionKey(newKey);
         // audit10: an island MERGE keeps the survivor's tick identity, so entities
@@ -2873,12 +2925,16 @@ public final class RegionizedServer {
         }
     }
 
-    private static void dropFromRegion(Region r, Entity e) {
+    private void dropFromRegion(Region r, Entity e) {
         // isRemoved also exposes a claim-local departure view. A still-live
         // reserved source must remain tick-indexed so a refused transition can
         // resume it. Real removal callbacks/reasons retain their normal cleanup.
         if (e.getRemovalReason() == null
                 && com.axalotl.fabrolia.common.regions.NetherPortalTransfers.isSourceMutationBlocked(e)) return;
+        removeFromIndex(r, e);
+    }
+
+    private void removeFromIndex(Region r, Entity e) {
         if (r.entities.remove(e)) r.entityCount.decrementAndGet();
     }
 
@@ -2988,12 +3044,46 @@ public final class RegionizedServer {
         return dispatchOwnedEntityTicks(false);
     }
 
+    // Physical Main only. Set before publishing the first global chunk callback;
+    // a failed dispatch/join leaves admission closed for the failed generation.
+    boolean globalPreEntityWorkPending;
+
+    void armGlobalPreEntityWork() {
+        if (globalPreEntityWorkPending) throw new IllegalStateException("overlapping global entity phases");
+        globalPreEntityWorkPending = true;
+        if ((Object) level.getChunkSource() instanceof com.axalotl.fabrolia.common.utils.SpawnFutureTaker chunks) {
+            RegionScheduler.runSuccessBodyIfHealthy(chunks::fabrolia$armDeferredChunkWork);
+        }
+    }
+
+    public void joinGlobalPreEntityWork(CompletableFuture<Void> regionAll) {
+        if (!globalPreEntityWorkPending) throw new IllegalStateException("no global entity phase to join");
+        if ((Object) level.getChunkSource() instanceof com.axalotl.fabrolia.common.utils.SpawnFutureTaker chunks) {
+            CompletableFuture<Void> spawn = chunks.fabrolia$takeSpawnFuture();
+            CompletableFuture<Void> blocks = chunks.fabrolia$takeBlockTicksFuture();
+            if (spawn != null) regionAll = CompletableFuture.allOf(regionAll, spawn);
+            if (blocks != null) regionAll = CompletableFuture.allOf(regionAll, blocks);
+        }
+        try {
+            ParallelProcessor.pumpUntilDone(regionAll);
+        } catch (Throwable failure) {
+            FailStops.<RuntimeException>rethrow(RegionScheduler.publishFatalAndSelectWinner(failure));
+            return;
+        }
+        globalPreEntityWorkPending = false;
+    }
+
     /** Canonical Main pass over the global remainder after its queue-only join. */
     public void tickGlobalEntitiesInVanillaOrder(java.util.function.Consumer<Entity> consumer) {
         if (!RegionalPlayerEntityTicksV2.isPhysicalServerThread(level.getServer())
+                || globalPreEntityWorkPending
                 || !isQueueOnlyEntityEpoch(globalDomain, globalDomain.epoch)
                 || !globalDomain.entityDispatchPublication.isAccepted()) {
             throw new IllegalStateException("global ordered entity pass outside its Main queue boundary");
+        }
+        if (!FabroliaConfig.ALLOW_INDEPENDENT_CLOCKS) {
+            tickSharedClockEntities(consumer);
+            return;
         }
         // An entity is visited only through its region key, and indexAdd/indexMove
         // admit it to that region's set before publishing the key. With async
@@ -3020,19 +3110,42 @@ public final class RegionizedServer {
                 }
                 regionsByKey.put(key, region);
             }
-            Region owner = region;
             RegionScheduler.runSuccessBodyIfHealthy(() -> {
-                // Lazy cross-cell re-routing, as the region tick body did for
-                // global entities: keep the ownership index on the entity's
-                // current cell so an island adopts it once it walks in.
-                if (!entity.isRemoved()) {
-                    long current = regionizer.grid.keyFor(entity.chunkPosition().pack());
-                    if (current != owner.gridKey) indexMove(entity, owner, current);
-                }
-                if (((RegionKeyed) entity).fabrolia$tryMarkRegionTick(globalDomain.tickToken())) {
-                    consumer.accept(entity);
+                reindexGlobalEntityIfMoved(entity, key);
+                if (((RegionKeyed) entity).fabrolia$tryMarkRegionTick(globalDomain.tickToken())
+                        && !(entity instanceof ServerPlayer player && AsyncIslandPlayerTicks.deferGlobalPassPlayerTick(player))) {
+                    if (asyncActive && ParallelProcessor.containsCopperGolemTree(entity)) {
+                        AsyncIslandPlayerTicks.runFencedMainMutation("global copper entity tick", () -> {
+                            if (entity.level() == level && !entity.isRemoved()) consumer.accept(entity);
+                            reindexMovedTree(entity);
+                        });
+                    } else {
+                        consumer.accept(entity);
+                    }
                 }
             });
+        }
+    }
+
+    /** A golem can still address its old container, and a vehicle can acquire a golem
+     * during its own tick. Keep the native list turn, not just a pickup/put-down method,
+     * exclusive. Do not consume queued regional work owed to a future chunk phase. */
+    private void tickSharedClockEntities(java.util.function.Consumer<Entity> consumer) {
+        RegionScheduler.runSharedClockTurn(() -> level.entityTickList.forEach(entity ->
+                RegionScheduler.runSuccessBodyIfHealthy(() -> {
+                    reindexGlobalEntityIfMoved(entity, ((RegionKeyed) entity).fabrolia$getRegionKey());
+                    // Only this iterator visits roots. A birth before its cut is owed a turn
+                    // even if an early chunk worker stamped the regional dispatch token.
+                    consumer.accept(entity);
+                })));
+    }
+
+    private void reindexGlobalEntityIfMoved(Entity entity, long indexedKey) {
+        if (indexedKey == RegionKeyed.NO_REGION || entity.isRemoved() || entity.level() != level) return;
+        long current = regionizer.grid.keyFor(entity.chunkPosition().pack());
+        if (current != indexedKey) {
+            Region old = regionizer.peekByGridKey(indexedKey);
+            if (old != null) indexMove(entity, old, current);
         }
     }
 
@@ -3301,21 +3414,19 @@ public final class RegionizedServer {
                 }
             }
             long waitStart = System.nanoTime();
-            int stuckReports = 0;
             while (island.submitQueued.get()) {
                 RegionScheduler.throwWorkerFailureIfAny();
-                if (!RegionScheduler.poolRunning()) {
+                if (!RegionScheduler.poolRunning() || !currentThreadHoldsAllClaims()
+                        || !island.unitClaim.get() || island.globalSprintRequest != null
+                        || !(island.globalSprintFenced || globalSprintAdmissionFenced)) {
                     throw new IllegalStateException(
-                            "global sprint lost the unit pool while draining its fence");
+                            "global sprint lost its pool or claim boundary while draining its fence");
                 }
                 IslandCommands.drainMainChunkServices();
                 if (System.nanoTime() - waitStart > 5_000_000_000L) {
                     waitStart = System.nanoTime();
-                    if (++stuckReports >= 3) {
-                        throw new IllegalStateException(
-                                "global sprint ordinary publication did not drain: "
-                                        + IslandCommands.claimForensics(island));
-                    }
+                    LOGGER.warn("[async-islands] global sprint waiting for fenced ordinary publication: {}",
+                            IslandCommands.claimForensics(island));
                 }
                 java.util.concurrent.locks.LockSupport.parkNanos(20_000L);
             }
@@ -3397,8 +3508,12 @@ public final class RegionizedServer {
             // units, never between phases). Local sprint chaining pauses
             // (TemporalControl.prepareUnitCompletion) so counts stay exact. Topology
             // committed above at the tick head = the sprint-tick boundary.
-            if (level.getServer().tickRateManager().isSprinting()) {
+            var manager = level.getServer().tickRateManager();
+            if (manager.runsNormally() && (manager.isFrozen() || manager.isSprinting())) {
                 runGlobalSprintIslandFrame(due);
+                // The strict frame includes the Main bodies its islands handed off.
+                // Settle those before arming global work that needs this dispatch.
+                if (!tickEntities) armGlobalPreEntityWork();
                 AtomicReference<ArrayList<Region>> sprintGlobalsRef =
                         new AtomicReference<>();
                 RegionScheduler.runSuccessBodyIfHealthy(() -> {
@@ -3487,6 +3602,7 @@ public final class RegionizedServer {
             }
             // Global remainder lane: gap regions holding executeAt work and
             // regions born on the global domain since the rebuild above.
+            if (!tickEntities) armGlobalPreEntityWork();
             List<Region> regions = regionizer.snapshotAtEntityDispatchCut(globalDomain);
             ArrayList<Region> globals = new ArrayList<>(Math.max(8, regions.size() / 4));
             for (int i = 0, n = regions.size(); i < n; i++) {
@@ -3539,6 +3655,7 @@ public final class RegionizedServer {
             }
             return dispatchEntityPhase(globalDomain, globals, tickEntities);
         }
+        if (!tickEntities) armGlobalPreEntityWork();
         return dispatchEntityPhase(
                 globalDomain,
                 regionizer.snapshotAtEntityDispatchCut(globalDomain),
@@ -3553,10 +3670,8 @@ public final class RegionizedServer {
      * published under the region-creation WRITE cutoff; every member has
      * {@code r.domain == d} (single-domain dispatch; the ColorGate ignores
      * cross-domain neighbors).
-     * With {@code tickEntities=false} (serial island units and the global lane, i.e.
-     * every production dispatch) the region-group path performs the queue-only join;
-     * the event-driven ready path serves only {@code tickEntities=true}
-     * ({@code islandEntityParallel} and sync mode).
+     * Autonomous units and the global lane use the queue-only join. Only explicit
+     * region-owned dispatches ({@code tickEntities=true}) can use the event path.
      */
     CompletableFuture<Void> dispatchEntityPhase(EpochDomain d, List<Region> regions,
                                                          boolean tickEntities) {
@@ -3592,7 +3707,7 @@ public final class RegionizedServer {
                 }
             } else if (roots != null) {
                 for (int i = 0, n = roots.size(); i < n; i++) {
-                    RegionScheduler.enqueueGlobal(roots.get(i));
+                    RegionScheduler.enqueueOwnedGroup(roots.get(i));
                 }
             }
 
@@ -3727,7 +3842,7 @@ public final class RegionizedServer {
         CompletableFuture<Void> result;
         ArrayList<Runnable> roots = null;
         EpochDomain.EntityDispatchPublication publication =
-                new EpochDomain.EntityDispatchPublication();
+                new EpochDomain.EntityDispatchPublication(tickEntities && d.owner != null && !active.isEmpty());
 
         if (active.isEmpty()) {
             result = eventBarrier != null
@@ -3792,7 +3907,8 @@ public final class RegionizedServer {
      * find a free worker (deadlock-free by construction; colors are a DAG).
      */
     private void processGroup(ArrayList<Region> group, int depth, CompletableFuture<Void> cf,
-                              boolean tickEntities) {
+                              boolean tickEntities,
+                              EpochDomain.EntityDispatchPublication publication) {
         RegionWorkerThread me = (RegionWorkerThread) Thread.currentThread();
         ArrayList<Region> deferred = null;
         try {
@@ -3806,9 +3922,9 @@ public final class RegionizedServer {
                 // Token mismatch retires this OLD group obligation. Deferring
                 // it would let the old root spin on, or enter, the replacement
                 // domain whose own dispatch is now authoritative.
-                if (r.domain != claimDomain
-                        || (claimDomain != null
-                            && claimDomain.epoch != claimEpoch)) {
+                if (r.domain != claimDomain || claimDomain == null
+                        || claimDomain.entityDispatchPublication != publication
+                        || claimDomain.epoch != claimEpoch) {
                     continue;
                 }
                 if (!claimEligible) {
@@ -3948,6 +4064,16 @@ public final class RegionizedServer {
                 if (regionFailure != null) {
                     FailStops.<RuntimeException>rethrow(regionFailure);
                 }
+                // A helper can arrive during the FIFO drain, or a ready worker
+                // can win the claim between release and DONE_SEAL. Neither is
+                // completion. Keep the queue-only join outstanding until this
+                // exact publication is sealed; never replay an entity body.
+                if (!tickEntities && !r.hasSealedDone(claimEpoch)
+                        && r.domain == claimDomain && claimDomain.epoch == claimEpoch
+                        && claimDomain.entityDispatchPublication == publication) {
+                    if (deferred == null) deferred = new ArrayList<>(rn - ri);
+                    deferred.add(r);
+                }
             }
         } catch (Throwable t) {
             // Close the generation-wide start gate before publishing this group's
@@ -3959,6 +4085,7 @@ public final class RegionizedServer {
             Throwable winner = RegionScheduler.publishFatalAndSelectWinner(t);
             completeExceptionallyAndRethrow(cf, winner);
         }
+        Runnable successor = null;
         try {
             // The group-local body may have returned normally while another
             // worker selected W.  Keep both the normal future terminal and a
@@ -3994,12 +4121,18 @@ public final class RegionizedServer {
                     }
                 }
                 RegionScheduler.throwWorkerFailureIfAny();
-                RegionScheduler.enqueueGlobal(
-                        cancellableGroupRoot(rest, depth + 1, cf, tickEntities,
-                                rest.get(0).domain.entityDispatchPublication));
+                successor = cancellableGroupRoot(rest, depth + 1, cf, tickEntities, publication);
+                RegionScheduler.enqueueOwnedGroup(successor);
             }
         } catch (Throwable terminalFailure) {
             Throwable winner = RegionScheduler.publishFatalAndSelectWinner(terminalFailure);
+            if (successor instanceof RegionTaskFanIn.CancellableQueueEntry cancellable) {
+                try {
+                    cancellable.cancelQueuedBeforeStartWithFailure(winner);
+                } catch (Throwable cleanupFailure) {
+                    winner = FailStops.publishMergedFailure(winner, cleanupFailure);
+                }
+            }
             completeExceptionallyAndRethrow(cf, winner);
         }
     }
@@ -4020,15 +4153,28 @@ public final class RegionizedServer {
                                           CompletableFuture<Void> future,
                                           boolean tickEntities,
                                           EpochDomain.EntityDispatchPublication publication) {
-        return RegionScheduler.cancellableRoot(
+        Runnable root = RegionScheduler.cancellableRoot(
                 () -> {
-                    if (!publication.awaitAccepted()) {
-                        RegionScheduler.throwWorkerFailureIfAny();
-                        return;
+                    try {
+                        if (!publication.awaitAccepted()) {
+                            RegionScheduler.throwWorkerFailureIfAny();
+                            return;
+                        }
+                        processGroup(group, depth, future, tickEntities, publication);
+                    } finally {
+                        // processGroup has already linked its successor, if any.
+                        publication.closeGroupReceipt();
                     }
-                    processGroup(group, depth, future, tickEntities);
                 },
-                future::completeExceptionally);
+                failure -> {
+                    try {
+                        future.completeExceptionally(failure);
+                    } finally {
+                        publication.closeGroupReceipt();
+                    }
+                });
+        publication.openGroupReceipt();
+        return root;
     }
 
     /** Future notification is diagnostic/wakeup work and cannot replace the phase primary. */
@@ -4050,46 +4196,55 @@ public final class RegionizedServer {
      * actual linked EntityTickList. Independent island coordinators remain
      * parallel; interacting regions of this island share the same serial pass.
      */
-    void tickIslandEntitiesInVanillaOrder(IslandRegistry.PIsland island) {
+    void tickIslandEntitiesInVanillaOrder(IslandRegistry.PIsland island, boolean parallelCalculations) {
         RegionWorkerThread worker = (RegionWorkerThread) Thread.currentThread();
         EpochDomain domain = island.domain;
-        var phases = new java.util.LinkedHashMap<Region, IslandEntityRegionPhase>();
-        var visits = new ArrayList<IslandEntityVisit>();
+        var visits = IslandVisits.take(worker);
+        var phases = visits.ordered;
         Throwable failure = null;
-        try (IslandEntityPhaseScope ignored = IslandEntityPhaseScope.enter(this, island)) {
+        try (visits; IslandEntityPhaseScope serial = IslandEntityPhaseScope.enter(this, island)) {
+            serial.parallelCalculations = parallelCalculations;
             RegionScheduler.runSuccessBodyIfHealthy(() -> {
                 List<Entity> snapshot = ((EntityTickListSnapshotAccess) level.entityTickList)
                         .fabrolia$snapshotEntities();
                 // The snapshot spans the whole level, so resolve each grid key once
                 // (a concurrent-map probe per entity dominated this cut). This unit
                 // owns its regions; a foreign key cannot become ours mid-unit.
-                var phaseByKey = new it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<IslandEntityRegionPhase>();
+                var phaseByKey = visits.byKey;
+                var ownership = cellDomainSnapshot;
+                long lastKey = 0;
+                IslandEntityRegionPhase phase = null;
                 for (Entity entity : snapshot) {
                     long key = ((RegionKeyed) entity).fabrolia$getRegionKey();
-                    IslandEntityRegionPhase phase = phaseByKey.get(key);
-                    if (phase == null) {
-                        Region region = regionizer.peekByGridKey(key);
-                        phase = region == null || region.domain != domain
-                                || region.state() != RegionState.ACTIVE
-                                ? IslandEntityRegionPhase.FOREIGN
-                                : phases.computeIfAbsent(region, IslandEntityRegionPhase::new);
-                        phaseByKey.put(key, phase);
+                    if (phase == null || key != lastKey) {
+                        lastKey = key;
+                        if (ownership != null && ownership.get(key) != domain) {
+                            phase = IslandEntityRegionPhase.FOREIGN;
+                            continue;
+                        }
+                        phase = phaseByKey.get(key);
+                        if (phase == null) {
+                            Region region = regionizer.peekByGridKey(key);
+                            if (region == null || region.domain != domain || region.state() != RegionState.ACTIVE) {
+                                phase = IslandEntityRegionPhase.FOREIGN;
+                            } else {
+                                phase = new IslandEntityRegionPhase(region,
+                                        new EntityChunkGate(regionizer.grid.shift, region.gridKey));
+                                phases.add(phase);
+                            }
+                            phaseByKey.put(key, phase);
+                        }
                     }
-                    if (phase != IslandEntityRegionPhase.FOREIGN) {
-                        visits.add(new IslandEntityVisit(entity, phase));
-                    }
+                    if (phase != IslandEntityRegionPhase.FOREIGN) visits.add(entity, phase);
                 }
             });
             try {
                 // Keep the mod-facing region hooks and spatial APIs under real
                 // region claims as well as the exclusive enclosing unit claim.
-                for (IslandEntityRegionPhase phase : phases.values()) {
+                for (IslandEntityRegionPhase phase : phases) {
                     RegionScheduler.runSuccessBodyIfHealthy(() -> {
-                        worker.currentRegion = phase.region;
-                        if (!phase.region.tryClaimIslandEntityPhase(worker, domain, domain.epoch)) {
-                            throw new IllegalStateException(
-                                    "joined island entity region still has a claimant");
-                        }
+                        serial.selectRegion(phase.region);
+                        claimAfterQueueJoin(phase.region, worker, domain);
                         phase.claimed = true;
                         phase.region.stampAcquire("island-entities");
                         phase.stamped = true;
@@ -4098,15 +4253,26 @@ public final class RegionizedServer {
                 }
                 TickRateManager tickRate = level.tickRateManager();
                 DistanceManager distance = level.getChunkSource().chunkMap.getDistanceManager();
-                for (IslandEntityVisit visit : visits) {
-                    IslandEntityRegionPhase phase = visit.phase;
-                    worker.currentRegion = phase.region;
+                LongPredicate readTickingRange = packed -> distance.inEntityTickingRange(packed);
+                for (int i = 0, n = visits.size; i < n; i++) {
+                    IslandEntityRegionPhase phase = visits.phases[i];
+                    Entity entity = visits.entities[i];
+                    // A fenced callback may have re-keyed a later root or rider
+                    // while this unit was parked. The cut fixes order, not rights
+                    // over a different island. Do not spend the new owner's token.
+                    long key = ((RegionKeyed) entity).fabrolia$getRegionKey();
+                    if (key != phase.region.gridKey) {
+                        if (key == RegionKeyed.NO_REGION) continue;
+                        Region destination = regionizer.peekByGridKey(key);
+                        if (destination == null || destination.domain != domain) continue;
+                    }
+                    serial.selectRegion(phase.region);
                     long start = System.nanoTime();
-                    tickOne(phase.region, visit.entity, level, tickRate, distance, phase.gate);
+                    tickOne(phase.region, entity, level, tickRate, readTickingRange, phase.gate, null);
                     phase.nanos += System.nanoTime() - start;
                 }
-                for (IslandEntityRegionPhase phase : phases.values()) {
-                    worker.currentRegion = phase.region;
+                for (IslandEntityRegionPhase phase : phases) {
+                    serial.selectRegion(phase.region);
                     RegionScheduler.runSuccessBodyIfHealthy(() -> RegionTickHooks.firePost(phase.region));
                     RegionScheduler.commitSuccessIfHealthy(() -> {
                         phase.region.stagedPhaseNanos = phase.nanos;
@@ -4116,9 +4282,9 @@ public final class RegionizedServer {
             } catch (Throwable thrown) {
                 failure = RegionScheduler.publishFatalAndSelectWinner(thrown);
             } finally {
-                for (IslandEntityRegionPhase phase : phases.values()) {
+                for (IslandEntityRegionPhase phase : phases) {
                     if (!phase.claimed) continue;
-                    worker.currentRegion = phase.region;
+                    serial.selectRegion(phase.region);
                     if (phase.stamped) {
                         try {
                             phase.region.stampRelease("island-entities");
@@ -4137,7 +4303,7 @@ public final class RegionizedServer {
                         failure = RegionScheduler.publishFatalAndSelectWinner(FailStops.mergeFailureCapped(failure, cleanup));
                     }
                 }
-                worker.currentRegion = null;
+                serial.selectRegion(null);
             }
         } catch (Throwable thrown) {
             failure = RegionScheduler.publishFatalAndSelectWinner(FailStops.mergeFailureCapped(failure, thrown));
@@ -4146,43 +4312,109 @@ public final class RegionizedServer {
         RegionScheduler.throwWorkerFailureIfAny();
     }
 
-    private record IslandEntityVisit(Entity entity, IslandEntityRegionPhase phase) {}
+    private static void claimAfterQueueJoin(Region region, RegionWorkerThread worker, EpochDomain domain) {
+        long epoch = domain.epoch;
+        int spins = 0;
+        while (!region.tryClaimIslandEntityPhase(worker, domain, epoch)) {
+            if (!region.transientJoinedClaim(worker, epoch) || region.claimRebaseClosed()
+                    || region.domain != domain || domain.epoch != epoch) {
+                throw new IllegalStateException("joined island entity region still has a claimant");
+            }
+            RegionScheduler.throwWorkerFailureIfAny();
+            if (++spins < 64) Thread.onSpinWait();
+            else LockSupport.parkNanos(10_000L);
+        }
+    }
 
-    /**
-     * Primed TNT and all minecarts depend on Vanilla insertion order across
-     * region borders. TNT needs impulse before motion and one priming per
-     * block; AbstractMinecart.push updates both carts' current momentum, so
-     * successive collisions do not commute. A unit whose members hold one
-     * keeps the serial pass even when {@code islandEntityParallel} is on.
-     * Read by the coordinator under its unit claim before dispatch; TNT or
-     * carts that appear after this selection switch the next unit to the
-     * serial pass.
-     */
-    static boolean holdsOrderSensitiveEntity(List<Region> members) {
-        for (int i = 0, n = members.size(); i < n; i++) {
-            for (Entity e : members.get(i).entities) {
-                if (e instanceof net.minecraft.world.entity.item.PrimedTnt
-                        || e instanceof net.minecraft.world.entity.vehicle.minecart.AbstractMinecart) {
-                    return true;
+    /** Ordered (entity, phase at the cut) pairs. Only the idle frame is worker-reachable. */
+    static final class IslandVisits implements AutoCloseable {
+        // Bound idle memory, not gameplay: even an oversized cut grows normally.
+        private static final int MAX_RETAINED = 4096;
+        private static final Entity[] NO_ENTITIES = new Entity[0];
+        private static final IslandEntityRegionPhase[] NO_PHASES = new IslandEntityRegionPhase[0];
+
+        private final RegionWorkerThread worker;
+        private final ArrayList<IslandEntityRegionPhase> ordered = new ArrayList<>();
+        private final it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<IslandEntityRegionPhase> byKey =
+                new it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<>();
+        private Entity[] entities = NO_ENTITIES;
+        private IslandEntityRegionPhase[] phases = NO_PHASES;
+        // Keep the last in-budget pair while a larger cut is active.
+        private Entity[] retainedEntities;
+        private IslandEntityRegionPhase[] retainedPhases;
+        private int size;
+
+        private IslandVisits(RegionWorkerThread worker) {
+            this.worker = worker;
+        }
+
+        private static IslandVisits take(RegionWorkerThread worker) {
+            IslandVisits visits = worker.idleIslandVisits;
+            if (visits == null) return new IslandVisits(worker);
+            worker.idleIslandVisits = null;
+            return visits;
+        }
+
+        private void add(Entity entity, IslandEntityRegionPhase phase) {
+            if (size == entities.length) {
+                // Keep the old pair intact if either allocation fails.
+                Entity[] grown = grow(entities);
+                IslandEntityRegionPhase[] grownPhases = grow(phases);
+                if (size == MAX_RETAINED) {
+                    retainedEntities = entities;
+                    retainedPhases = phases;
                 }
+                entities = grown;
+                phases = grownPhases;
+            }
+            entities[size] = entity;
+            phases[size] = phase;
+            size++;
+        }
+
+        private static <T> T[] grow(T[] slots) {
+            int n = slots.length;
+            // Don't cross the idle limit just because fastutil grows by half.
+            if (n < MAX_RETAINED && n + (n >> 1) > MAX_RETAINED) {
+                return Arrays.copyOf(slots, MAX_RETAINED);
+            }
+            return ObjectArrays.grow(slots, Math.max(16, n + 1));
+        }
+
+        @Override public void close() {
+            boolean keep = byKey.size() <= 256;
+            ordered.clear();
+            byKey.clear();
+            if (retainedEntities != null) {
+                entities = retainedEntities;
+                phases = retainedPhases;
+                retainedEntities = null;
+                retainedPhases = null;
+                size = entities.length;
+            }
+            Arrays.fill(entities, 0, size, null);
+            Arrays.fill(phases, 0, size, null);
+            size = 0;
+            // A nested pass may already have returned a usable frame.
+            if (keep && (worker.idleIslandVisits == null || entities.length >= worker.idleIslandVisits.entities.length)) {
+                worker.idleIslandVisits = this;
             }
         }
-        return false;
     }
 
     private static final class IslandEntityRegionPhase {
         /** Cut-local marker for a grid key outside this island; never claimed. */
-        static final IslandEntityRegionPhase FOREIGN = new IslandEntityRegionPhase(null);
+        static final IslandEntityRegionPhase FOREIGN = new IslandEntityRegionPhase(null, null);
 
         final Region region;
-        final it.unimi.dsi.fastutil.longs.Long2ByteOpenHashMap gate =
-                new it.unimi.dsi.fastutil.longs.Long2ByteOpenHashMap(16);
+        final EntityChunkGate gate;
         boolean claimed;
         boolean stamped;
         long nanos;
 
-        IslandEntityRegionPhase(Region region) {
+        IslandEntityRegionPhase(Region region, EntityChunkGate gate) {
             this.region = region;
+            this.gate = gate;
         }
     }
 
@@ -4193,30 +4425,46 @@ public final class RegionizedServer {
     private void tickOwned(Region region) {
         long phaseStart = System.nanoTime();
         try {
-            RegionScheduler.runSuccessBodyIfHealthy(
-                    () -> RegionTickHooks.firePre(region));
-            ServerLevel lvl = level;
-            TickRateManager trm = lvl.tickRateManager();
-            ServerChunkCache chunkSource = lvl.getChunkSource();
-            DistanceManager dm = chunkSource.chunkMap.getDistanceManager();
-            var gate = new it.unimi.dsi.fastutil.longs.Long2ByteOpenHashMap(16);
-            Entity prevGap = null;
-            long gapT0 = System.nanoTime();
-            for (Entity e : region.entities) {
-                tickOne(region, e, lvl, trm, dm, gate);
-                long t1 = System.nanoTime();
-                if (t1 - gapT0 > 100_000_000L) {
-                    FlightRecorder.record("PHASE-GAP region=" + Long.toHexString(region.gridKey)
-                            + " ms=" + (t1 - gapT0) / 1_000_000L
-                            + " in=" + e.getType() + "#" + e.getId()
-                            + " after=" + (prevGap == null ? "-" : prevGap.getType() + "#" + prevGap.getId())
-                            + " L=" + (region.domain != null ? region.domain.unitGameTime : -1));
-                }
-                prevGap = e;
-                gapT0 = t1;
+            Object rootVisitCut = region.domain.entityDispatchPublication.rootVisitCut;
+            RegionWorkerThread worker = rootVisitCut == null ? null : (RegionWorkerThread) Thread.currentThread();
+            Region previous = worker == null ? null : worker.parallelEntityBody;
+            Object previousCut = worker == null ? null : worker.parallelEntityRootCut;
+            if (worker != null) {
+                worker.parallelEntityBody = region;
+                worker.parallelEntityRootCut = rootVisitCut;
             }
-            RegionScheduler.runSuccessBodyIfHealthy(
-                    () -> RegionTickHooks.firePost(region));
+            try {
+                RegionScheduler.runSuccessBodyIfHealthy(
+                        () -> RegionTickHooks.firePre(region));
+                ServerLevel lvl = level;
+                TickRateManager trm = lvl.tickRateManager();
+                ServerChunkCache chunkSource = lvl.getChunkSource();
+                DistanceManager dm = chunkSource.chunkMap.getDistanceManager();
+                LongPredicate readTickingRange = packed -> dm.inEntityTickingRange(packed);
+                var gate = new EntityChunkGate(regionizer.grid.shift, region.gridKey);
+                Entity prevGap = null;
+                long gapT0 = System.nanoTime();
+                for (Entity e : region.entities) {
+                    tickOne(region, e, lvl, trm, readTickingRange, gate, rootVisitCut);
+                    long t1 = System.nanoTime();
+                    if (t1 - gapT0 > 100_000_000L) {
+                        FlightRecorder.record("PHASE-GAP region=" + Long.toHexString(region.gridKey)
+                                + " ms=" + (t1 - gapT0) / 1_000_000L
+                                + " in=" + e.getType() + "#" + e.getId()
+                                + " after=" + (prevGap == null ? "-" : prevGap.getType() + "#" + prevGap.getId())
+                                + " L=" + (region.domain != null ? region.domain.unitGameTime : -1));
+                    }
+                    prevGap = e;
+                    gapT0 = t1;
+                }
+                RegionScheduler.runSuccessBodyIfHealthy(
+                        () -> RegionTickHooks.firePost(region));
+            } finally {
+                if (worker != null) {
+                    worker.parallelEntityRootCut = previousCut;
+                    worker.parallelEntityBody = previous;
+                }
+            }
             long phaseNanos = System.nanoTime() - phaseStart;
             RegionScheduler.commitSuccessIfHealthy(
                     () -> region.stagedPhaseNanos = phaseNanos);
@@ -4226,45 +4474,10 @@ public final class RegionizedServer {
         }
     }
 
-    /**
-     * Vanilla per-chunk entity-ticking gate ({@code inEntityTickingRange}), memoized
-     * PER REGION TASK: one coherent answer per chunk per tick, mirroring vanilla —
-     * which evaluates this on main where nothing mutates ticket state mid-phase.
-     * Evaluated live per entity on a worker it raced
-     * (a) distance-tracker propagation waves from ChunkMap.move on OTHER workers
-     * (off-main movement callbacks: remove-source decay then re-add — intermediate levels are
-     * visible in the concurrent maps mid-wave) and (b) main's barrier pump applying
-     * ticket updates mid-phase. A read landing in the decay window sees the chunk
-     * transiently OUT of entity-ticking range and the entity silently skips a whole
-     * tick — items freezing/jittering in sorter water streams near moving players,
-     * load-scaled (2026-07-06). One memoized read per chunk is also cheaper than the
-     * old per-entity probes.
-     *
-     * <p>Do NOT add a live {@code ChunkHolder.getTickingChunk()} condition here.
-     * Vanilla 26.2's guarded entity loop uses only {@code inEntityTickingRange}.
-     * With c2me the holder's BLOCK_TICKING future changes asynchronously and can
-     * temporarily be incomplete after our completed simulation snapshot already
-     * says entity-ticking. The extra condition can skip minecarts/items for one
-     * region unit while block events and BEs continue.
-     *
-     * <p>The memo belongs to the serial region owner; newly encountered chunks
-     * are resolved lazily and cached for the rest of this phase.
-     */
-    private byte fabrolia$chunkGate(long packed, it.unimi.dsi.fastutil.longs.Long2ByteOpenHashMap memo,
-                                 DistanceManager dm) {
-        byte g = memo.get(packed);   // 0 = unknown, 1 = tick, 2 = skip
-        if (g != 0) {
-            return g;
-        }
-        boolean ok = dm.inEntityTickingRange(packed);
-        g = ok ? (byte) 1 : (byte) 2;
-        memo.put(packed, g);
-        return g;
-    }
-
-    private void tickOne(Region region, Entity e, ServerLevel lvl, TickRateManager trm, DistanceManager dm,
-                         it.unimi.dsi.fastutil.longs.Long2ByteOpenHashMap gate) {
-        RegionScheduler.runSuccessBodyIfHealthy(() -> tickOneAdmitted(region, e, lvl, trm, dm, gate));
+    private void tickOne(Region region, Entity e, ServerLevel lvl, TickRateManager trm,
+                         LongPredicate readTickingRange, EntityChunkGate gate, Object rootVisitCut) {
+        RegionScheduler.runSuccessBodyIfHealthy(
+                () -> tickOneAdmitted(region, e, lvl, trm, readTickingRange, gate, rootVisitCut));
     }
 
     private boolean fabrolia$fishingOwnerIsRemote(Region region, ServerPlayer owner) {
@@ -4279,12 +4492,13 @@ public final class RegionizedServer {
      *  predates the fence). */
     private boolean fabrolia$admitFencedTick(Entity entity, ServerLevel sourceLevel) {
         ServerChunkCache source = sourceLevel.getChunkSource();
-        long chunkKey = entity.chunkPosition().pack();
         while (source.mainThreadProcessor.pollTask()) {
             // drain queued main-thread chunk work before re-checking admission
         }
-        return entity.level() == sourceLevel && !entity.isRemoved()
-                && source.chunkMap.getDistanceManager().inEntityTickingRange(chunkKey)
+        if (entity.level() != sourceLevel || entity.isRemoved()
+                || sourceLevel.getEntity(entity.getId()) != entity) return false;
+        long chunkKey = entity.chunkPosition().pack();
+        return source.chunkMap.getDistanceManager().inEntityTickingRange(chunkKey)
                 && fabrolia$ownChunkFull(source, chunkKey);
     }
 
@@ -4304,15 +4518,14 @@ public final class RegionizedServer {
      * fence needs, while the bridged load sits FIFO behind the downgrade
      * callbacks main is serving one per fence iteration (live hang, 2026-09-27).
      *
-     * <p>This is a LIVE holder read per entity (never memoized): the per-task
-     * {@code fabrolia$chunkGate} memo is the ticket-level authority and stays
-     * as-is; this only re-establishes the tick-list membership vanilla would
-     * have. Deliberately NOT {@code getTickingChunk()} — see the BLOCK_TICKING
-     * flap note on {@code fabrolia$chunkGate}. {@code getChunkIfPresent(FULL)}
-     * (c2me: target and actual status both at least SERVER_ACCESSIBLE) is
-     * stricter than the bridge's own read, which still serves a LevelChunk
-     * whose ticket was dropped but whose detach task has not run yet; vanilla
-     * likewise drops the entity at the ticket change, not at the detach.
+     * <p>This is a LIVE holder read per entity (never memoized), separate from
+     * the per-task ticket-level check. Deliberately NOT {@code getTickingChunk()}:
+     * c2me can flap its BLOCK_TICKING future while the completed simulation view
+     * still says entity-ticking. {@code getChunkIfPresent(FULL)} (c2me: target
+     * and actual status both at least SERVER_ACCESSIBLE) is stricter than the
+     * bridge's own read, which still serves a LevelChunk whose ticket was dropped
+     * but whose detach task has not run yet; vanilla drops the entity at the ticket
+     * change, not at the detach.
      */
     static boolean fabrolia$ownChunkFull(ServerChunkCache source, long packed) {
         ChunkHolder h = source.getVisibleChunkIfPresent(packed);
@@ -4345,8 +4558,8 @@ public final class RegionizedServer {
 
     /** One entity through vanilla admission and tick on the region owner.
      *  The per-entity tick token deduplicates same-epoch migration visits. */
-    private void tickOneAdmitted(Region region, Entity e, ServerLevel lvl, TickRateManager trm, DistanceManager dm,
-                                 it.unimi.dsi.fastutil.longs.Long2ByteOpenHashMap gate) {
+    private void tickOneAdmitted(Region region, Entity e, ServerLevel lvl, TickRateManager trm,
+                                 LongPredicate readTickingRange, EntityChunkGate gate, Object rootVisitCut) {
         if (e == null) return;
         if (e.isRemoved()) {
             // Removal callbacks normally pull entities out; repair a stale key.
@@ -4360,6 +4573,8 @@ public final class RegionizedServer {
             indexMove(e, region, curKey);
         }
         RegionKeyed keyed = (RegionKeyed) e;
+        if (rootVisitCut != null && ((ParallelProcessor.TickGuard) e).fabrolia$tickLease()
+                .isRootVisitDeferred(rootVisitCut)) return;
         if (!keyed.fabrolia$tryMarkRegionTick(region.domain.tickToken())) return;
         if (trm.isEntityFrozen(e)) return;
         if (((ParallelProcessor.TickGuard) e).fabrolia$tickLease().isArrivalPending()) return;
@@ -4367,11 +4582,9 @@ public final class RegionizedServer {
         if (keyed instanceof ParallelProcessor.TickGuard tg && tg.fabrolia$isPortalPending()) return;
         boolean directPlayer = e instanceof ServerPlayer;
         boolean containsPlayerTick = ParallelProcessor.containsServerPlayerTick(e);
-        // Ticking-readiness gate, ONE coherent answer per chunk per region task (see
-        // fabrolia$chunkGate — live per-entity reads raced distance-tracker propagation
-        // and missed ticks). The completed DistanceManager view is the exact vanilla
-        // authority; a second live holder-future probe is both non-vanilla and racy.
-        if (!directPlayer && fabrolia$chunkGate(packed, gate, dm) != 1) {
+        // Use the first completed ticket-view answer for this chunk in the region task.
+        // Later publications must not give different eligibility to entities in the same chunk.
+        if (!directPlayer && !gate.permits(packed, curKey, readTickingRange)) {
             // VANILLA ORDER (26.2 ServerLevel guarded entity loop, bytecode-
             // verified): checkDespawn runs BEFORE the entity-ticking range
             // gate, for every tick-list entity — a mob parked beyond the
@@ -4416,7 +4629,23 @@ public final class RegionizedServer {
                     && vg.fabrolia$isPortalPending()) {
                 return;
             }
-            if (!vehicle.isRemoved() && vehicle.hasPassenger(e)) return;
+            if (!vehicle.isRemoved() && vehicle.hasPassenger(e)) {
+                // VANILLA ORDER (26.3 ServerLevel guarded entity loop, bytecode-
+                // verified): checkDespawn runs for every tick-list entity BEFORE
+                // the vehicle decision, so a riding mob gets it each tick although
+                // its body is ticked by the vehicle. Mob.checkDespawn resets
+                // noActionTime while a player is within 32 blocks and discards
+                // hostile riders in peaceful. Without the call a rider's
+                // noActionTime only grew: a raider held in a boat could no longer
+                // join a raid after 2400 ticks (Raids.canJoinRaid) and was dropped
+                // from its raid by updateRaiders (raid farm A/B, 2026-11-18).
+                // Players define no despawn check and may tick on Main.
+                if (!directPlayer) {
+                    e.checkDespawn();
+                    if (e.isRemoved()) dropFromRegion(region, e);
+                }
+                return;
+            }
             e.stopRiding();
         }
 
@@ -4435,6 +4664,12 @@ public final class RegionizedServer {
             }
         }
 
+        // A moved or newly attached golem can acquire a dependency after this unit's
+        // admission cut. Do not start its vanilla body without the missing authority.
+        if (asyncActive && CopperIslandClaims.treeNeedsMain(this, region.domain.owner, e)) {
+            RegionScheduler.queueMainSyncJoinedTick(e, () -> fabrolia$admitFencedTick(e, lvl), null);
+            return;
+        }
         if (e instanceof net.minecraft.world.entity.projectile.FishingHook hook
                 && hook.getPlayerOwner() instanceof ServerPlayer serverOwner
                 && fabrolia$fishingOwnerIsRemote(region, serverOwner)) {

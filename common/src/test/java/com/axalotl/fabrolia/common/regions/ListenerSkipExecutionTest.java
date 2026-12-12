@@ -2,6 +2,7 @@ package com.axalotl.fabrolia.common.regions;
 
 import net.minecraft.SharedConstants;
 import net.minecraft.server.Bootstrap;
+import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.network.ServerGamePacketListenerImpl;
@@ -127,6 +128,58 @@ class ListenerSkipExecutionTest {
         assertEquals(T, state.owedHandoffEntityL);
         assertEquals(T, state.owedHandoffListenerL);
         assertEquals(T, state.handoffQueuedL, "Main lands the handoff at its post-tick boundary of T");
+    }
+
+    @Test
+    void theGlobalPassDoesNotDuplicateTheEntityBodyAlreadyOwedByAHandoff() throws Exception {
+        try (AsyncFixture f = new AsyncFixture()) {
+            assertTrue(f.state.session.attach(f.owner));
+            assertTrue(f.state.session.beginMainHandoff(f.owner).isPresent());
+            f.noteSkip();
+            synchronized (f.state) {
+                call("oweHandoffTickLocked", new Class<?>[]{
+                        AsyncIslandPlayerTicks.PlayerState.class, ServerPlayer.class}, f.state, f.player);
+            }
+
+            assertTrue(AsyncIslandPlayerTicks.deferGlobalPassPlayerTick(f.player));
+            f.assertEntityBodyThenListenerTick();
+            assertEquals(2, f.state.mainIngress.size(), "there is one entity body and one listener tick of T");
+        }
+    }
+
+    @Test
+    void anAfterEarlyCutLeavesJustOneListenerTickForTheHandoffTick() throws Exception {
+        try (AsyncFixture f = new AsyncFixture()) {
+            MinecraftServer server = (MinecraftServer) unsafe.allocateInstance(TestDedicatedServer.class);
+            field(MinecraftServer.class, "serverThread").set(server, Thread.currentThread());
+            field(ServerLevel.class, "server").set(f.level, server);
+
+            f.state.listenerGate = f.listener;
+            assertTrue(f.state.session.attach(f.owner));
+            var permit = f.state.session.tryReserveEarly(f.owner, 1L).orElseThrow();
+            assertTrue(f.state.session.enterIslandBody(permit));
+            assertTrue(f.state.session.completeRealEarly(permit));
+            assertTrue(f.state.session.beginRealLate(permit));
+            f.state.lastIslandTurnL = T;
+            var pending = new AsyncIslandPlayerTicks.PendingLate(f.state, f.player, f.listener, f.owner, permit);
+            call("handOwedListenerTickToMain", new Class<?>[]{AsyncIslandPlayerTicks.PendingLate.class}, pending);
+
+            assertTrue(f.state.session.completeRealLate(permit));
+            var handoff = f.state.session.beginMainHandoff(f.owner).orElseThrow();
+            f.state.session.completeMainHandoff(handoff).orElseThrow();
+            assertTrue(f.state.session.finishMainHandoff(handoff));
+            f.state.mainIngressScheduled = true;
+
+            assertTrue(AsyncIslandPlayerTicks.deferGlobalPassPlayerTick(f.player),
+                    "the source island already ran the entity body of T");
+            AsyncIslandPlayerTicks.runMainListenerTick(f.listener, body);
+            assertEquals(1, f.state.mainIngress.size(), "Main must not enqueue a second listener tick of T");
+
+            MainClock.publishForTest(T + 1, 0L, 50_000_000L);
+            AsyncIslandPlayerTicks.runMainListenerTick(f.listener, body);
+            assertEquals(2, f.state.mainIngress.size(), "T + 1 still owes its own listener tick");
+            assertSame(body, accessor(f.state.mainIngress.peekLast(), "listenerTick"));
+        }
     }
 
     @Test

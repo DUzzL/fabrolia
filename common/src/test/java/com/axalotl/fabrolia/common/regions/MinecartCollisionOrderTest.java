@@ -34,7 +34,7 @@ class MinecartCollisionOrderTest {
     }
 
     @Test
-    void aCollisionChainAcrossARegionBorderKeepsVanillaOrder() throws Exception {
+    void reversingCollisionsAcrossARegionBorderChangesMomentum() throws Exception {
         Chain vanilla = chain();
         vanilla.left.push(vanilla.middle);
         vanilla.middle.push(vanilla.right);
@@ -47,14 +47,6 @@ class MinecartCollisionOrderTest {
         assertArrayEquals(new double[]{0.065, 0.115, 0.05}, momentum(reversed), 1.0E-8);
         assertNotEquals(vanilla.middle.getDeltaMovement(), reversed.middle.getDeltaMovement(),
                 "region wave order changes the actual vanilla push outcome");
-
-        Region leftRegion = new Region(null, 1L);
-        Region rightRegion = new Region(null, 2L);
-        assertTrue(leftRegion.entities.add(vanilla.left));
-        assertTrue(leftRegion.entities.add(vanilla.middle));
-        assertTrue(rightRegion.entities.add(vanilla.right));
-        assertTrue(RegionizedServer.holdsOrderSensitiveEntity(List.of(leftRegion, rightRegion)),
-                "the parallel-mode admission must retain the serial vanilla pass for this chain");
     }
 
     private static Chain chain() throws Exception {

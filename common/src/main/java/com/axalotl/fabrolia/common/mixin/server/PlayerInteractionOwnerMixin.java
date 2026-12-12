@@ -2,7 +2,7 @@ package com.axalotl.fabrolia.common.mixin.server;
 
 import com.axalotl.fabrolia.common.mixin.network.ServerCommonPacketListenerAccessor;
 import com.axalotl.fabrolia.common.regions.IslandCommands;
-import com.axalotl.fabrolia.common.regions.IslandBlockUpdateAccess;
+import com.axalotl.fabrolia.common.regions.MainPacketBlockCorrections;
 import com.axalotl.fabrolia.common.regions.AsyncIslandPlayerTicks;
 import com.axalotl.fabrolia.common.regions.IslandRegistry;
 import com.axalotl.fabrolia.common.regions.RegionScheduler;
@@ -338,13 +338,10 @@ public abstract class PlayerInteractionOwnerMixin {
             return;
         }
         if (runtime.currentThreadHoldsAllClaims()) {
-            RegionScheduler.runSuccessBodyIfHealthy(body);
             // Same ACK ordering as the claimed path below, while every island is held.
-            IslandRegistry.PIsland target = runtime.islandOwnerOfChunk(chunkPos);
-            if (target != null && !target.retired && !target.pendingBlockUpdates.isEmpty()) {
-                ((IslandBlockUpdateAccess) sl.getChunkSource())
-                        .fabrolia$flushIslandBlockUpdates(runtime, target);
-            }
+            ServerPlayer actor = this.player;
+            MainPacketBlockCorrections.send(actor, sl, MainPacketBlockCorrections.capture(
+                    () -> RegionScheduler.runSuccessBodyIfHealthy(body)));
             return;
         }
         IslandRegistry.PIsland owner = runtime.islandOwnerOfChunk(chunkPos);
@@ -367,15 +364,14 @@ public abstract class PlayerInteractionOwnerMixin {
                     && RegionScheduler.forLevel(sl) == runtime
                     && runtime.islandOwnerOfChunk(chunkPos) == owner
                     && !owner.retired) {
-                RegionScheduler.runSuccessBodyIfHealthy(body);
-                // Main's chunk-tick drain leaves a busy island's holders to that island's
-                // unit tail, which can come after this listener's block-change ACK. While
-                // Main still holds the island, publish what the body dirtied: watchers get
-                // the update before the actor's ACK, as in vanilla.
-                if (!owner.pendingBlockUpdates.isEmpty()) {
-                    ((IslandBlockUpdateAccess) sl.getChunkSource())
-                            .fabrolia$flushIslandBlockUpdates(runtime, owner);
-                }
+                // The island publishes its holders at its own chunk slot, which can come
+                // after this listener's block-change ACK. While Main still holds the island,
+                // send the actor the blocks this body changed. Publishing the island's pending
+                // holders here instead sent a moving piston's final block at Main's phase, up
+                // to a tick early (MainPacketBlockCorrections). Other watchers follow the
+                // island's slot, at most one island tick later than in vanilla.
+                MainPacketBlockCorrections.send(expected, sl, MainPacketBlockCorrections.capture(
+                        () -> RegionScheduler.runSuccessBodyIfHealthy(body)));
             }
         } catch (Throwable bodyFailure) {
             failure = RegionScheduler.publishFatalAndSelectWinner(bodyFailure);

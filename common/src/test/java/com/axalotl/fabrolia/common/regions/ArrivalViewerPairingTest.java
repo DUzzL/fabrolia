@@ -140,6 +140,55 @@ class ArrivalViewerPairingTest {
     }
 
     @Test
+    void reboundSessionDoesNotInheritAnOldAddOrRevalidation() throws Exception {
+        try (Fixture f = new Fixture()) {
+            var other = new Tracker(f.tracker.entity);
+            f.tracker.fabrolia$queueIslandPairing(f.viewer);
+            other.viewers().add(f.viewer.connection);
+            other.fabrolia$queueIslandPairing(f.viewer);
+            var prior = f.viewer.connection;
+            f.viewer.connection = f.listener(f.viewer);
+            var add = new Tracker(f.tracker.entity);
+            var refresh = new Tracker(f.tracker.entity);
+            refresh.viewers().add(f.viewer.connection);
+            add.fabrolia$queueIslandPairing(f.viewer);
+            refresh.fabrolia$queueIslandPairing(f.viewer);
+            for (var target : List.of(f.tracker, other, add, refresh)) target.fabrolia$commitIslandPairings();
+            assertTrue(f.tracker.nativeEntries.isEmpty());
+            assertTrue(other.nativeEntries.isEmpty());
+            assertEquals(List.of(f.viewer), add.nativeEntries);
+            assertEquals(List.of(f.viewer), refresh.nativeEntries);
+            assertFalse(add.viewers().contains(prior));
+            assertTrue(add.viewers().contains(f.viewer.connection));
+        }
+    }
+
+    @Test
+    void denseDrainPreservesFifoThroughGrowthRemovalAndReuse() throws Exception {
+        try (Fixture f = new Fixture()) {
+            var players = new ArrayList<ServerPlayer>();
+            for (int i = 0; i < 430; i++) players.add(f.player());
+            for (int n : new int[]{430, 1, 180, 0, 430}) {
+                var ordered = new ArrayList<>(players.subList(0, n));
+                for (ServerPlayer player : ordered) f.tracker.fabrolia$queueIslandPairing(player);
+                if (n > 1) {
+                    var first = ordered.removeFirst();
+                    f.tracker.fabrolia$cancelIslandPairing(first);
+                    f.tracker.fabrolia$queueIslandPairing(first);
+                    ordered.add(first);
+                }
+                f.tracker.fabrolia$commitIslandPairings();
+                assertEquals(n, f.tracker.nativeEntries.size());
+                for (int i = 0; i < n; i++) {
+                    org.junit.jupiter.api.Assertions.assertSame(ordered.get(i), f.tracker.nativeEntries.get(i));
+                }
+                f.tracker.nativeEntries.clear();
+                assertFalse(f.tracker.fabrolia$hasPendingIslandPairings());
+            }
+        }
+    }
+
+    @Test
     void canceledOldWaitCannotRemoveReboundListenerWaitOrItsPendingPairing() throws Exception {
         try (Fixture f = new Fixture()) {
             Arrival arrival = f.arrive(f.viewer);

@@ -354,6 +354,12 @@ public final class IslandPlayerTurnSession<P> {
                         observed.hasTerminal, observed.lastTerminal));
     }
 
+    /** Sample the owner and phase atomically without materialising a diagnostic ledger. */
+    OwnerStamp ownerInPhase(java.util.function.Predicate<Phase> accepted) {
+        Frame<P> observed = frame.get();
+        return accepted.test(observed.phase) ? observed.owner : null;
+    }
+
     /** Allocation-free phase probe for failure cleanup and invariant reporting. */
     public Phase phase() {
         return frame.get().phase;

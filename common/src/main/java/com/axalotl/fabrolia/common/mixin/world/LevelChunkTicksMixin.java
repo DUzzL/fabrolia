@@ -41,16 +41,9 @@ import java.util.List;
  *        and is the only mutation surface Fabrolia uses now. Packed
  *        (deserialized, not-yet-unpacked) state is intentionally unreachable
  *        through that API, so packed containers are never mutated.</li>
- *    <li><b>task #37 (2026-07-28 22:10 production NPE):</b> the one API
- *        member the audit trusted too much is {@code removeIf} — Lithium's
- *        overwrite iterates ABSOLUTE indices {@code 0..size()} over its
- *        poll-compacted OrderedTickQueue ring and NPEs on any
- *        partially-polled bucket (island tick slicing produces those
- *        routinely; vanilla reaches the state only via MAX_TICKS budget
- *        interrupts — their latent {@code /fill}-crash). The wrap below
- *        replaces every {@code removeIf} body with the poll-drain
- *        equivalent ({@link com.axalotl.fabrolia.common.regions.TickDomains#drainRemoveIf}),
- *        which uses only the methods both implementations keep correct.</li>
+ *    <li>Vanilla and Lithium 0.27 remove in place. Lithium now iterates the
+ *        live range of partially polled queues. Draining and re-enqueuing
+ *        survivors here would fire spurious {@code onTickAdded} callbacks.</li>
  *    <li><b>task #41 (2026-08-01, Lithium audit part 4):</b> {@code removeIf}
  *        was not the only member classified too generously. {@code getAll} and
  *        {@code pack} are read-SHAPED and write-BEHAVING on Lithium — both
@@ -136,28 +129,6 @@ public abstract class LevelChunkTicksMixin implements FabroliaTickDomain,
         fabrolia$mayContainPulseSensitiveTick = true;
     }
 
-    /** Priority 2000: must wrap the FINAL body (after Lithium's @Overwrite at
-     *  1000). Never calls {@code original} — the drain IS the replacement
-     *  semantics, identical for vanilla and required for Lithium.
-     *
-     *  <p>ONE EXCEPTION (task #41): {@link com.axalotl.fabrolia.common.regions.TickDomains#COMPACT_ONLY}
-     *  is forwarded to the underlying implementation. It is the constant-false,
-     *  null-tolerant predicate, so the forward removes nothing and cannot hit
-     *  Lithium's absolute-index NPE — but on Lithium it is the only public
-     *  operation that evicts stale-EMPTY buckets and re-derives
-     *  {@code nextTickQueue}, which is the repair a wedged container needs. */
-    @SuppressWarnings({"unchecked", "rawtypes"})
-    @com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod(method = "removeIf")
-    private void fabrolia$implAgnosticRemoveIf(java.util.function.Predicate<net.minecraft.world.ticks.ScheduledTick<?>> predicate,
-                                               com.llamalad7.mixinextras.injector.wrapoperation.Operation<Void> original) {
-        if (predicate == com.axalotl.fabrolia.common.regions.TickDomains.COMPACT_ONLY) {
-            original.call(predicate);
-            return;
-        }
-        com.axalotl.fabrolia.common.regions.TickDomains.drainRemoveIfErased(
-                (LevelChunkTicks<?>) (Object) this, (java.util.function.Predicate) predicate);
-    }
-
     // ------------------------------------------------------------------
     // Task #41 — the two read-SHAPED but write-BEHAVING members of the
     // container API, plus containment for Lithium's data-destroying invariant
@@ -209,7 +180,7 @@ public abstract class LevelChunkTicksMixin implements FabroliaTickDomain,
 
     @Unique
     private static final java.util.List<String> fabrolia$BLANKET_METHODS =
-            java.util.List.of("schedule", "peek", "poll", "hasScheduledTick", "unpack");
+            java.util.List.of("schedule", "peek", "poll", "removeIf", "hasScheduledTick", "unpack");
 
     @Unique
     private static final org.slf4j.Logger fabrolia$LOGGER =

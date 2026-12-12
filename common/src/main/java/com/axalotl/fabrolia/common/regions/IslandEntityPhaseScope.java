@@ -22,7 +22,16 @@ public final class IslandEntityPhaseScope implements AutoCloseable {
     private final EpochDomain domain;
     private final long epoch;
     private final IslandEntityPhaseScope previous;
+    private final Region previousRegion;
     private boolean closed;
+    private Region selectedRegion;
+    boolean parallelCalculations;
+
+    /** No new restriction outside island passes (shared-clock sorts have their own policy). */
+    public static boolean allowsParallelCalculations(RegionWorkerThread worker) {
+        var scope = worker.exclusiveEntityPhase;
+        return scope == null || scope.parallelCalculations;
+    }
 
     private IslandEntityPhaseScope(RegionWorkerThread worker, RegionizedServer runtime,
                                    IslandRegistry.PIsland island,
@@ -33,6 +42,8 @@ public final class IslandEntityPhaseScope implements AutoCloseable {
         this.domain = island.domain;
         this.epoch = domain.epoch;
         this.previous = previous;
+        this.previousRegion = worker.currentRegion;
+        this.selectedRegion = previous == null ? null : previous.selectedRegion;
     }
 
     /** Enter only after the exact queue-only dispatch completed successfully. */
@@ -44,7 +55,7 @@ public final class IslandEntityPhaseScope implements AutoCloseable {
         }
         EpochDomain domain = island.domain;
         long epoch = domain.epoch;
-        if (island.retired || island.domainLevel() != runtime.level || domain.owner != island
+        if (worker.islandDispatchInFlight || island.retired || island.domainLevel() != runtime.level || domain.owner != island
                 || !island.unitClaim.get() || island.claimHolder != worker
                 || worker.currentDomain != domain
                 || worker.currentRegion != null && worker.currentRegion.domain != domain) {
@@ -90,10 +101,21 @@ public final class IslandEntityPhaseScope implements AutoCloseable {
                 && scope.runtime.islandOwnerOfCell(region.gridKey) == scope.island;
     }
 
+    /** Set by the serial visit loop, never by nested worker helpers. */
+    void selectRegion(Region region) {
+        selectedRegion = region;
+        worker.currentRegion = region;
+    }
+
     /** A context stamp cannot authorize a foreign level, island, or helper body. */
     boolean ownsTarget(Level level, BlockPos position) {
-        return liveAuthority() && level == runtime.level
-                && runtime.islandOwnerOfChunk(ChunkPos.pack(position)) == island;
+        if (level != runtime.level || worker.islandDispatchInFlight || !liveAuthority()
+                || worker.currentRegion != selectedRegion
+                || selectedRegion != null && selectedRegion.currentWorker() != worker
+                || !queueJoinSucceeded(domain, epoch)) return false;
+        IslandRegistry.PIsland owner = runtime.islandOwnerOfChunk(ChunkPos.pack(position));
+        return owner == island || owner != null && owner.domainLevel() == level
+                && owner.domain.owner == owner && CopperIslandClaims.ownsExtra(owner, island);
     }
 
     @Override
@@ -101,6 +123,7 @@ public final class IslandEntityPhaseScope implements AutoCloseable {
         if (closed || Thread.currentThread() != worker || worker.exclusiveEntityPhase != this) {
             throw new IllegalStateException("exclusive island entity scopes must close once in stack order on their worker");
         }
+        worker.currentRegion = previous == null ? previousRegion : previous.selectedRegion;
         worker.exclusiveEntityPhase = previous;
         closed = true;
     }

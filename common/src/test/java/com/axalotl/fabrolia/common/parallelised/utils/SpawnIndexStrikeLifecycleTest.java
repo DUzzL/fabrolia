@@ -175,7 +175,7 @@ class SpawnIndexStrikeLifecycleTest {
     }
 
     private static int monsters(ServerLevel level) {
-        var vector = SpawnCensus.census(level).live.get(0L);
+        var vector = SpawnCensus.census(level).live.get(SpawnCensus.fabrolia$mapKey(0L));
         return vector == null ? 0 : vector.get(MobCategory.MONSTER.ordinal());
     }
 

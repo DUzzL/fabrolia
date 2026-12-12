@@ -33,10 +33,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-/**
- * Pins the exact Lithium compile seams (0.27.0, mc26.4; its three seam classes are
- * byte-identical to 0.26.2) and the 26.3 production artifact (0.26.2, env-gated).
- */
+/** Pins Lithium 0.27.0's identical level seams in the NeoForge and Fabric artifacts. */
 class LithiumLevelActorThreadWiringTest {
 
     private static final int DEFAULT_MIXIN_PRIORITY = 1000;
@@ -67,11 +64,11 @@ class LithiumLevelActorThreadWiringTest {
             "db09026bf5b51d8f31d4abc9bb40f6bbf2cd5f7df463e654003a00b1c1b797d4";
     private static final String CHUNK_STATUS_TRACKER_CLASS_SHA256 =
             "d3184c392722d7d67b74e79774fc8fcc350d312ba6e3515faac720c2fb8a40d0";
-    private static final String PRODUCTION_0262_JAR_SHA256 =
-            "0be5b17ef9f6e9244cd07b24b227553a73aec0cf93158cf28099f3094c167f1b";
+    private static final String FABRIC_JAR_SHA256 =
+            "22a9a63d9df653e8c9efcb197f7c816e925109dcb5a84d695ee7f4400f449e1f";
 
     @Test
-    void compileLithium0262HasTheExactAuditedLevelSeams() throws Exception {
+    void compileLithiumHasTheAuditedLevelSeams() throws Exception {
         URL retrievalUrl = LithiumLevelActorThreadWiringTest.class.getClassLoader()
                 .getResource(RETRIEVAL_CLASS);
         assertNotNull(retrievalUrl, "Lithium LevelMixin must be on the common compile/test classpath");
@@ -104,18 +101,18 @@ class LithiumLevelActorThreadWiringTest {
     }
 
     @Test
-    void productionLithium0262HasTheByteIdenticalAuditedLevelSeams() throws Exception {
-        String configured = System.getenv("FABROLIA_LITHIUM_0262_JAR");
+    void fabricLithiumHasTheSameAuditedLevelSeams() throws Exception {
+        String configured = System.getenv("FABROLIA_LITHIUM_0270_JAR");
         Assumptions.assumeTrue(configured != null && !configured.isBlank(),
-                "set FABROLIA_LITHIUM_0262_JAR for the external production-artifact pin");
+                "set FABROLIA_LITHIUM_0270_JAR to the Lithium 0.27.0 Fabric artifact");
         Path jarPath = Path.of(configured);
         assertTrue(Files.isRegularFile(jarPath), jarPath.toString());
-        assertEquals(PRODUCTION_0262_JAR_SHA256, sha256(Files.readAllBytes(jarPath)));
+        assertEquals(FABRIC_JAR_SHA256, sha256(Files.readAllBytes(jarPath)));
 
         try (JarFile jar = new JarFile(jarPath.toFile())) {
             String metadata = new String(jar.getInputStream(jar.getJarEntry("fabric.mod.json"))
                     .readAllBytes(), StandardCharsets.UTF_8);
-            assertTrue(metadata.contains("\"version\": \"0.26.2+mc26.3\""));
+            assertTrue(metadata.contains("\"version\": \"0.27.0+mc26.4\""));
             byte[] retrieval = jar.getInputStream(jar.getJarEntry(RETRIEVAL_CLASS)).readAllBytes();
             byte[] accessor = jar.getInputStream(jar.getJarEntry(ACCESSOR_CLASS)).readAllBytes();
             byte[] tracker = jar.getInputStream(

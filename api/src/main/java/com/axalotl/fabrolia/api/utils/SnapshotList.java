@@ -8,6 +8,7 @@ import java.util.Collections;
 import java.util.Iterator;
 import java.util.NoSuchElementException;
 import java.util.Objects;
+import java.util.RandomAccess;
 import java.util.function.Consumer;
 import java.util.function.Predicate;
 
@@ -40,6 +41,30 @@ public final class SnapshotList<E> extends AbstractList<E> {
 
     private volatile Object[] snapshot;
     private final Object lock = new Object();
+
+    /** Pin one published array without copying it. Reads never follow subsequent
+     * mutations of the source; the elements themselves are not frozen. */
+    public Snapshot<E> pin() {
+        return new Snapshot<>(snapshot);
+    }
+
+    public static final class Snapshot<E> extends AbstractList<E> implements RandomAccess {
+        private final Object[] members;
+
+        private Snapshot(Object[] members) {
+            this.members = members;
+        }
+
+        /** One volatile read is the membership cut, including same-size replacements. */
+        public boolean isCurrent(java.util.List<?> source) {
+            return source instanceof SnapshotList<?> live && live.snapshot == members;
+        }
+
+        @Override public int size() { return members.length; }
+
+        @Override @SuppressWarnings("unchecked")
+        public E get(int index) { return (E) members[index]; }
+    }
 
     public SnapshotList() {
         this.snapshot = EMPTY;

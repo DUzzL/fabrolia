@@ -2,7 +2,11 @@ package com.axalotl.fabrolia.common.parallelised.utils;
 
 import com.axalotl.fabrolia.api.fastutil.Long2IntConcurrentHashMap;
 import com.axalotl.fabrolia.common.regions.RegionScheduler;
+import it.unimi.dsi.fastutil.longs.AbstractLongList;
+import it.unimi.dsi.fastutil.longs.LongArrayList;
+import it.unimi.dsi.fastutil.longs.LongImmutableList;
 import net.minecraft.world.entity.MobCategory;
+import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.NaturalSpawner;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
@@ -64,18 +68,18 @@ class SpawnCensusQueryAcceptanceTest {
     @Test
     void eachQueryResetsAcceptanceAndReadsVectorsAndTickingAfterTheQuery() {
         SpawnCensus.LevelCensus census = new SpawnCensus.LevelCensus();
-        census.live.put(1L, vector(2, 1));
-        census.corpse.put(1L, vector(30, 20));
-        census.live.put(2L, vector(100, 100));
-        census.live.put(3L, vector(9, 9));
-        census.corpse.put(3L, vector(6, 6));
+        census.live.put(SpawnCensus.fabrolia$mapKey(1L), vector(2, 1));
+        census.corpse.put(SpawnCensus.fabrolia$mapKey(1L), vector(30, 20));
+        census.live.put(SpawnCensus.fabrolia$mapKey(2L), vector(100, 100));
+        census.live.put(SpawnCensus.fabrolia$mapKey(3L), vector(9, 9));
+        census.corpse.put(SpawnCensus.fabrolia$mapKey(3L), vector(6, 6));
         Long2IntConcurrentHashMap ticking = new Long2IntConcurrentHashMap();
         List<Long> queries = new ArrayList<>();
         NaturalSpawner.ChunkGetter getter = (key, accepted) -> {
             queries.add(key);
             if (key == 2L) return;
             if (key == 3L) {
-                census.live.put(3L, vector(4, 4));
+                census.live.put(SpawnCensus.fabrolia$mapKey(3L), vector(4, 4));
                 ticking.put(3L, 1);
             }
             // The census callback records eligibility only; it does not inspect a chunk.
@@ -97,7 +101,7 @@ class SpawnCensusQueryAcceptanceTest {
     @Test
     void failedQueryIsTheExactWinnerAndCannotAdvanceToAnotherKey() {
         SpawnCensus.LevelCensus census = new SpawnCensus.LevelCensus();
-        census.live.put(1L, vector(2, 1));
+        census.live.put(SpawnCensus.fabrolia$mapKey(1L), vector(2, 1));
         RuntimeException failure = new RuntimeException("query failed");
         List<Long> queries = new ArrayList<>();
         NaturalSpawner.ChunkGetter getter = (key, accepted) -> {
@@ -112,6 +116,50 @@ class SpawnCensusQueryAcceptanceTest {
         assertEquals(List.of(1L, 2L), queries);
         assertEquals(2, part.counts[0]);
         assertSame(failure, assertThrows(Throwable.class, RegionScheduler::throwWorkerFailureIfAny));
+    }
+
+    @Test
+    void collidingSignedChunkKeysReachTheNativeQueriesAndSweepInOriginalCoordinates() {
+        var census = new SpawnCensus.LevelCensus();
+        int liveMob = 1 | 4 | (MobCategory.MONSTER.ordinal() << 3);
+        int corpseMob = 2 | 4 | (MobCategory.MONSTER.ordinal() << 3);
+        var cells = new LongArrayList();
+        var ticking = new Long2IntConcurrentHashMap();
+        long[] keys = new long[65];
+        for (int i = 0; i < keys.length; i++) {
+            long key = ChunkPos.pack(i - 32, i - 32);
+            keys[i] = key;
+            cells.add(SpawnCensus.CELL_GRID.keyFor(key));
+            applyAt(census, key, liveMob, 1);
+            applyAt(census, key, corpseMob, 1);
+            if ((i & 1) == 0) ticking.put(key, 1);
+        }
+        assertArrayEquals(keys, SpawnCensus.fabrolia$snapshotKeys(census));
+        assertArrayEquals(keys, SpawnCensus.fabrolia$snapshotCellKeys(census, cells));
+
+        var observed = new LongArrayList();
+        var part = new SpawnCensus.CensusPart(0, keys.length);
+        SpawnCensus.fabrolia$reduceRange(census, ticking, (key, accept) -> {
+            observed.add(key);
+            if (key != 0L) accept.accept(null);
+        }, keys, part, null);
+        var result = SpawnCensus.fabrolia$mergeParts(keys, new SpawnCensus.CensusPart[]{part});
+        assertArrayEquals(keys, observed.toLongArray());
+        assertEquals(96, result.totalMobs());
+        assertEquals(96, result.counts().getInt(MobCategory.MONSTER));
+        assertFalse(result.mobSeed().containsKey(0L));
+        assertEquals(2, result.mobSeed().get(ChunkPos.pack(-32, -32))[MobCategory.MONSTER.ordinal()]);
+        assertEquals(1, result.mobSeed().get(ChunkPos.pack(-31, -31))[MobCategory.MONSTER.ordinal()]);
+
+        for (long key : keys) {
+            applyAt(census, key, liveMob, -1);
+            applyAt(census, key, corpseMob, -1);
+        }
+        applyAt(census, keys[0], corpseMob, 1);
+        sweep(census.live, census.liveCells);
+        sweep(census.corpse, census.corpseCells);
+        assertArrayEquals(new long[]{keys[0]}, SpawnCensus.fabrolia$snapshotKeys(census));
+        assertArrayEquals(new long[]{keys[0]}, SpawnCensus.fabrolia$snapshotCellKeys(census, cells));
     }
 
     @Test
@@ -196,11 +244,94 @@ class SpawnCensusQueryAcceptanceTest {
         applyAt(census, d, live, 1);
         applyAt(census, e, corpse, 1);
 
-        long[] own = {SpawnCensus.CELL_GRID.keyFor(a), SpawnCensus.CELL_GRID.keyFor(c),
-                SpawnCensus.CELL_GRID.keyFor(e)};
+        var own = LongImmutableList.of(SpawnCensus.CELL_GRID.keyFor(a), SpawnCensus.CELL_GRID.keyFor(c),
+                SpawnCensus.CELL_GRID.keyFor(e));
         long[] expected = {a, c, e};
         java.util.Arrays.sort(expected);
         assertArrayEquals(expected, SpawnCensus.fabrolia$snapshotCellKeys(census, own));
+    }
+
+    @Test
+    void islandSnapshotSortsDenseAndSparseRowsAcrossSignedChunkKeyBoundaries() {
+        var census = new SpawnCensus.LevelCensus();
+        int live = 1 | (MobCategory.MONSTER.ordinal() << 3);
+        int corpse = 2 | (MobCategory.MONSTER.ordinal() << 3);
+        var expected = new LongArrayList();
+        var cells = new LongArrayList();
+        cells.add(ChunkPos.pack(18, -23)); // unoccupied neighbor
+        int min = Integer.MIN_VALUE;
+        int maxBase = Integer.MAX_VALUE - 7;
+        int[][] bases = {{min, maxBase}, {maxBase, min}, {-8, -8}, {-8, 0}, {0, 0},
+                {min, min}, {0, min}, {-8, min}, {maxBase, maxBase}};
+        for (int[] base : bases) {
+            for (int z = 0; z < 8; z++) {
+                for (int x = 0; x < 8; x++) {
+                    // Leave holes, including two empty rows of one cell that
+                    // shares a band with another occupied cell.
+                    if (base[0] == -8 && base[1] == 0 && (z < 2 || (x + z) % 3 == 0)) continue;
+                    long key = ChunkPos.pack(base[0] + x, base[1] + z);
+                    if ((x & 1) == 0) applyAt(census, key, live, 1);
+                    if ((x & 1) != 0 || z == 7) applyAt(census, key, corpse, 1);
+                    expected.add(key);
+                }
+            }
+            long cell = ChunkPos.pack(Math.floorDiv(base[0], 8), Math.floorDiv(base[1], 8));
+            cells.add(cell);
+            cells.add(cell);
+        }
+        long[] sorted = expected.toLongArray();
+        java.util.Arrays.sort(sorted);
+        assertArrayEquals(sorted, SpawnCensus.fabrolia$snapshotCellKeys(census, cells));
+        assertArrayEquals(new long[0], SpawnCensus.fabrolia$snapshotCellKeys(census, LongImmutableList.of()));
+        assertArrayEquals(new long[0], SpawnCensus.fabrolia$snapshotCellKeys(census,
+                LongImmutableList.of(ChunkPos.pack(18, -23))));
+    }
+
+    @Test
+    void repeatedCellKeepsBothVisitsWhenTheFirstHolderWasDetached() {
+        assertRepeatedCellKeepsBothVisits(false);
+        assertRepeatedCellKeepsBothVisits(true);
+    }
+
+    private static void assertRepeatedCellKeepsBothVisits(boolean denseNeighbor) {
+        var census = new SpawnCensus.LevelCensus();
+        int live = 1 | (MobCategory.MONSTER.ordinal() << 3);
+        long first = ChunkPos.pack(-8, -1);
+        long next = ChunkPos.pack(-1, -1); // same cell, high bit
+        long cell = ChunkPos.pack(-1, -1);
+        applyAt(census, first, live, 1);
+        var expected = new LongArrayList();
+        if (denseNeighbor) {
+            for (int x = 0; x < 8; x++) {
+                long key = ChunkPos.pack(x, -1);
+                applyAt(census, key, live, 1);
+                expected.add(key);
+            }
+        }
+        expected.add(first);
+        expected.add(next);
+        var cells = new AbstractLongList() {
+            @Override public int size() {
+                return denseNeighbor ? 4 : 3;
+            }
+
+            @Override public long getLong(int index) {
+                if (index == 1) {
+                    applyAt(census, first, live, -1);
+                    sweep(census.live, census.liveCells);
+                    applyAt(census, next, live, 1);
+                } else if (index == 2) {
+                    applyAt(census, next, live, -1);
+                    sweep(census.live, census.liveCells);
+                    applyAt(census, first, live, 1);
+                }
+                if (index == 3) return ChunkPos.pack(0, -1);
+                return cell;
+            }
+        };
+        assertArrayEquals(expected.toLongArray(), SpawnCensus.fabrolia$snapshotCellKeys(census, cells));
+        assertArrayEquals(new long[]{first},
+                SpawnCensus.fabrolia$snapshotCellKeys(census, LongImmutableList.of(cell)));
     }
 
     @Test
@@ -266,10 +397,10 @@ class SpawnCensusQueryAcceptanceTest {
             }
             expected.addAll(expectedLive);
             expected.addAll(expectedCorpse);
-            assertEquals(expectedLive, new java.util.TreeSet<>(census.live.keySet()));
-            assertEquals(expectedCorpse, new java.util.TreeSet<>(census.corpse.keySet()));
-            long[] cells = java.util.Arrays.stream(keys).map(SpawnCensus.CELL_GRID::keyFor)
-                    .distinct().toArray();
+            assertEquals(expectedLive, positions(census.live));
+            assertEquals(expectedCorpse, positions(census.corpse));
+            var cells = LongImmutableList.of(java.util.Arrays.stream(keys)
+                    .map(SpawnCensus.CELL_GRID::keyFor).distinct().toArray());
             assertArrayEquals(expected.stream().mapToLong(Long::longValue).toArray(),
                     SpawnCensus.fabrolia$snapshotCellKeys(census, cells),
                     "the per-cell index must mirror the ledger key sets exactly");
@@ -278,6 +409,12 @@ class SpawnCensusQueryAcceptanceTest {
             pool.shutdownNow();
             assertTrue(pool.awaitTermination(10, TimeUnit.SECONDS));
         }
+    }
+
+    private static java.util.Set<Long> positions(ConcurrentHashMap<Long, AtomicIntegerArray> vectors) {
+        var positions = new java.util.TreeSet<Long>();
+        for (Long key : vectors.keySet()) positions.add(SpawnCensus.fabrolia$position(key));
+        return positions;
     }
 
     private static PausingVectors installVectors(
@@ -307,7 +444,7 @@ class SpawnCensusQueryAcceptanceTest {
     /** The ledger keys an island lane owning chunk 1's cell would snapshot. */
     private static long[] indexedKeys(SpawnCensus.LevelCensus census) {
         return SpawnCensus.fabrolia$snapshotCellKeys(census,
-                new long[]{SpawnCensus.CELL_GRID.keyFor(1L)});
+                LongImmutableList.of(SpawnCensus.CELL_GRID.keyFor(1L)));
     }
 
     private static void invokeCensus(String name, Class<?>[] parameterTypes, Object... arguments) {

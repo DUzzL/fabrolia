@@ -25,6 +25,7 @@ import java.util.Iterator;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
 @Mixin(value = SectionedEntityMovementTracker.class, remap = false)
@@ -78,6 +79,9 @@ public abstract class FabroliaLithiumEntityMovementTrackerMixin<E extends Entity
     private AtomicLong fabrolia$maxChangeTime;
 
     @Unique
+    private AtomicInteger fabrolia$activeRearms;
+
+    @Unique
     private void fabrolia$setChanged(long atTime) {
         AtomicLong max = this.fabrolia$maxChangeTime;
         long cur;
@@ -105,15 +109,17 @@ public abstract class FabroliaLithiumEntityMovementTrackerMixin<E extends Entity
     @SuppressWarnings("unchecked")
     private void fabrolia$listenToAllSections() {
         SectionedEntityMovementTracker<E> self = (SectionedEntityMovementTracker<E>) (Object) this;
-        EntityMovementTrackerSection section;
-        while ((section = this.fabrolia$notListeningTo.poll()) != null) {
-            // Re-arm FIRST, then read the change time (Lithium's order): a movement
-            // after the re-arm re-emits into the queue, a movement before it is in
-            // the time we read. Publish per section, not once after the drain — a
-            // concurrent check on a shared tracker must never observe "queue empty"
-            // while a polled section's newer time is still sitting in a local.
-            section.lithium$listenToMovementOnce(self, this.trackedIndex);
-            this.fabrolia$setChanged(section.lithium$getChangeTime(this.trackedIndex));
+        // A section remains dirty from poll through publication. Multiple consumers
+        // can drain the shared tracker; an empty queue alone is not a clean snapshot.
+        this.fabrolia$activeRearms.incrementAndGet();
+        try {
+            EntityMovementTrackerSection section;
+            while ((section = this.fabrolia$notListeningTo.poll()) != null) {
+                section.lithium$listenToMovementOnce(self, this.trackedIndex);
+                this.fabrolia$setChanged(section.lithium$getChangeTime(this.trackedIndex));
+            }
+        } finally {
+            this.fabrolia$activeRearms.decrementAndGet();
         }
     }
 
@@ -122,6 +128,7 @@ public abstract class FabroliaLithiumEntityMovementTrackerMixin<E extends Entity
         this.fabrolia$notListeningTo = new ConcurrentLinkedQueue<>();
         this.fabrolia$listeners = ConcurrentHashMap.newKeySet();
         this.fabrolia$maxChangeTime = new AtomicLong(this.maxChangeTime);
+        this.fabrolia$activeRearms = new AtomicInteger();
     }
 
     @WrapMethod(method = "notifyAllListeners")
@@ -131,14 +138,13 @@ public abstract class FabroliaLithiumEntityMovementTrackerMixin<E extends Entity
 
     @WrapMethod(method = "isUnchangedSince")
     private boolean fabrolia$wrapIsUnchangedSince(long lastCheckedTime, Operation<Boolean> original) {
-        if (lastCheckedTime <= this.fabrolia$maxChangeTime.get()) {
-            return false;
-        }
         if (!this.fabrolia$notListeningTo.isEmpty()) {
+            if (lastCheckedTime <= this.fabrolia$maxChangeTime.get()) return false;
             this.fabrolia$listenToAllSections();
-            return lastCheckedTime > this.fabrolia$maxChangeTime.get();
         }
-        return true;
+        // While another reader owns a polled section, do the real search instead
+        // of waiting. Read max AFTER checking completion to see the published time.
+        return this.fabrolia$activeRearms.get() == 0 && lastCheckedTime > this.fabrolia$maxChangeTime.get();
     }
 
     @WrapMethod(method = "listenToEntityMovementOnce")
@@ -152,8 +158,8 @@ public abstract class FabroliaLithiumEntityMovementTrackerMixin<E extends Entity
     @WrapMethod(method = "emitEntityMovement")
     private void fabrolia$wrapEmitEntityMovement(int classMask, EntityMovementTrackerSection section, Operation<Void> original) {
         if ((classMask & (1 << this.trackedIndex)) != 0) {
-            this.fabrolia$notifyListeners();
             this.fabrolia$notListeningTo.add(section);
+            this.fabrolia$notifyListeners();
         }
     }
 

@@ -1,6 +1,7 @@
 package com.axalotl.fabrolia.common.parallelised.utils;
 
 import jdk.incubator.vector.DoubleVector;
+import jdk.incubator.vector.VectorOperators;
 import jdk.incubator.vector.VectorSpecies;
 
 /**
@@ -20,10 +21,11 @@ public final class VectorOps {
 
     /**
      * For each lane {@code i}, compute {@code (ex[i]-tx)^2 + (ey[i]-ty)^2 + (ez[i]-tz)^2}
-     * and store the raw IEEE-754 bit pattern of the double result in
+     * and store the canonical IEEE-754 bit pattern of the double result in
      * {@code outBits[i]}. Ordering of the resulting longs matches ordering
-     * of the squared distances for non-negative inputs, which is all that
-     * {@link FastBitRadixSort} requires.
+     * of the squared distances for non-negative inputs (with NaNs canonicalized
+     * to {@code 0x7ff8000000000000L}, sorting after {@code +Infinity}), which
+     * is all that {@link FastBitRadixSort} requires.
      * <p>
      * The tail past {@code SP.loopBound(n)} is processed with a scalar loop
      * that is bit-for-bit identical to the non-vector path, keeping sort
@@ -37,6 +39,7 @@ public final class VectorOps {
         DoubleVector vtx = DoubleVector.broadcast(SP, tx);
         DoubleVector vty = DoubleVector.broadcast(SP, ty);
         DoubleVector vtz = DoubleVector.broadcast(SP, tz);
+        DoubleVector nanCanonical = DoubleVector.broadcast(SP, Double.NaN);
 
         int upper = SP.loopBound(n);
         int i = 0;
@@ -45,13 +48,14 @@ public final class VectorOps {
             DoubleVector dy = DoubleVector.fromArray(SP, ey, i).sub(vty);
             DoubleVector dz = DoubleVector.fromArray(SP, ez, i).sub(vtz);
             DoubleVector distSq = dx.mul(dx).add(dy.mul(dy)).add(dz.mul(dz));
-            distSq.reinterpretAsLongs().intoArray(outBits, i);
+            distSq.blend(nanCanonical, distSq.test(VectorOperators.IS_NAN))
+                    .reinterpretAsLongs().intoArray(outBits, i);
         }
         for (; i < n; i++) {
             double dx = ex[i] - tx;
             double dy = ey[i] - ty;
             double dz = ez[i] - tz;
-            outBits[i] = Double.doubleToRawLongBits(dx * dx + dy * dy + dz * dz);
+            outBits[i] = Double.doubleToLongBits(dx * dx + dy * dy + dz * dz);
         }
     }
 }

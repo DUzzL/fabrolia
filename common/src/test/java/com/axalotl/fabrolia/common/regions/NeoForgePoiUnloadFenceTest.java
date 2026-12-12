@@ -34,9 +34,15 @@ final class NeoForgePoiUnloadFenceTest {
         Path cache = Paths.get(System.getProperty("user.home"), ".gradle", "caches", "modules-2", "files-2.1",
                 "net.neoforged", "neoforge");
         if (!Files.isDirectory(cache)) return null;
-        try (var jars = Files.walk(cache)) {
+        var versions = new java.util.Properties();
+        try (var input = new java.io.StringReader(source("gradle.properties"))) {
+            versions.load(input);
+        }
+        Path version = cache.resolve(versions.getProperty("neoforge_version"));
+        if (!Files.isDirectory(version)) return null;
+        try (var jars = Files.walk(version)) {
             Path jar = jars.filter(p -> p.getFileName().toString().endsWith("-sources.jar"))
-                    .filter(p -> p.toString().contains("26.3.0.38")).findFirst().orElse(null);
+                    .findFirst().orElse(null);
             if (jar == null) return null;
             try (var zip = new java.util.zip.ZipFile(jar.toFile())) {
                 var entry = zip.getEntry("net/neoforged/neoforge/common/CommonHooks.java");

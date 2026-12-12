@@ -1,5 +1,7 @@
 package com.axalotl.fabrolia.common.mixin.utils;
 
+import com.axalotl.fabrolia.common.utils.C2meRegionalHolderCompatibility;
+import com.axalotl.fabrolia.common.utils.ProximityRosterTransform;
 import com.google.common.collect.ArrayListMultimap;
 import com.google.common.collect.Multimap;
 
@@ -181,12 +183,18 @@ public class SynchronisePlugin implements IMixinConfigPlugin {
                 return false;
             }
         }
+        if (mixinClassName.endsWith(".c2me.FabroliaC2meRegionalHolderProbeMixin")
+                || mixinClassName.endsWith(".c2me.FabroliaC2meRegionalHolderProviderMixin")) {
+            return MixinCanceller.modLoaded("c2me-rewrites-chunk-system")
+                    && C2meRegionalHolderCompatibility.supportedLayout();
+        }
         return !mixinClassName.startsWith("com.axalotl.fabrolia.common.mixin.orderid.")
                 || Boolean.parseBoolean(System.getProperty("fabrolia.orderIds", "true"));
     }
 
     @Override
     public void acceptTargets(Set<String> myTargets, Set<String> otherTargets) {
+        ProximityRosterTransform.registerExtensionOnce();
     }
 
     @Override
@@ -196,6 +204,9 @@ public class SynchronisePlugin implements IMixinConfigPlugin {
 
     @Override
     public void preApply(String targetClassName, ClassNode targetClass, String mixinClassName, IMixinInfo mixinInfo) {
+        if (mixinClassName.endsWith(".server.PlayerMapMixin")) {
+            ProximityRosterTransform.markNativeMap(targetClass);
+        }
     }
 
     @Override
@@ -221,6 +232,47 @@ public class SynchronisePlugin implements IMixinConfigPlugin {
         // LevelChunk's game-event sections, ...) is pinned by no test, and narrowing it
         // unproven could silently drop a concurrency fix.
         rewriteFastutilInstantiations(targetClassName, targetClass);
+        if ("net.minecraft.server.level.ChunkMap".equals(targetClassName)) {
+            ProximityRosterTransform.registerExtensionOnce();
+        }
+        if (mixinClassName.endsWith(".server.ServerWaypointManagerMixin")) {
+            for (MethodNode method : targetClass.methods) {
+                if (method.name.equals("updateWaypoint") || method.name.equals("updatePlayer")) {
+                    compactWaypointSnapshot(method);
+                }
+            }
+        }
+    }
+
+    /**
+     * Both locator loops consume ImmutableSet.copyOf(map.entrySet()).iterator() once.
+     * Map keys already give uniqueness. Snapshot the very same entry objects, in order,
+     * before callbacks can change the table. Copy from the iterator: computing size()
+     * on a Guava column would scan all rows once more. Leave modified shapes alone.
+     */
+    private static void compactWaypointSnapshot(MethodNode method) {
+        String set = "com/google/common/collect/ImmutableSet";
+        String list = "com/google/common/collect/ImmutableList";
+        for (AbstractInsnNode node : method.instructions) {
+            if (!(node instanceof MethodInsnNode copy)
+                    || copy.getOpcode() != Opcodes.INVOKESTATIC || !copy.owner.equals(set)
+                    || !copy.name.equals("copyOf") || !copy.desc.equals("(Ljava/util/Collection;)L" + set + ";")
+                    || !(copy.getPrevious() instanceof MethodInsnNode entries)
+                    || entries.getOpcode() != Opcodes.INVOKEINTERFACE || !entries.owner.equals("java/util/Map")
+                    || !entries.name.equals("entrySet") || !entries.desc.equals("()Ljava/util/Set;")
+                    || !(copy.getNext() instanceof MethodInsnNode iterator)
+                    || iterator.getOpcode() != Opcodes.INVOKEVIRTUAL || !iterator.owner.equals(set)
+                    || !iterator.name.equals("iterator")
+                    || !iterator.desc.equals("()Lcom/google/common/collect/UnmodifiableIterator;")) continue;
+            boolean column = method.name.equals("updateWaypoint");
+            if (column) {
+                method.instructions.insertBefore(copy, new MethodInsnNode(Opcodes.INVOKEINTERFACE,
+                        "java/util/Set", "iterator", "()Ljava/util/Iterator;", true));
+            }
+            copy.owner = list;
+            copy.desc = (column ? "(Ljava/util/Iterator;)L" : "(Ljava/util/Collection;)L") + list + ";";
+            iterator.owner = list;
+        }
     }
 
     private void rewriteFastutilInstantiations(String targetClassName, ClassNode cls) {

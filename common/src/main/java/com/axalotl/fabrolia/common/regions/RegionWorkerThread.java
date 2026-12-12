@@ -23,8 +23,66 @@ public final class RegionWorkerThread extends Thread {
      *  getGameTime redirect. */
     volatile EpochDomain currentDomain;
 
+    /** Coordinator-confined: a member group can execute from dispatch until the exact join.
+     * Queue-only groups do not contribute to EpochDomain.entityPending. */
+    boolean islandDispatchInFlight;
+
+    /** This worker alone sets/clears its ACK. Main must match this very worker as
+     * claim holder, its coordinating domain, and the exact active fence intent. */
+    volatile Object parkedCommandFence;
+
     /** Exact post-queue, serial island entity phase; thread-confined and stacked. */
     IslandEntityPhaseScope exclusiveEntityPhase;
+
+    /** The one reusable serial entity cut; detached while in use on this worker. */
+    RegionizedServer.IslandVisits idleIslandVisits;
+
+    /** Carrier-confined preparation buffer and the scoped hint for a native table lookup. */
+    RegionalHolderLookup idleHolderLookup;
+    RegionalHolderLookup activeHolderLookup;
+
+    /** Probe opaque table entries under the backend's non-blocking read protocol. This grants
+     * no world access. Admission and physical join are tied to this worker's own pool generation. */
+    boolean tryPrepareHolderRanges(int ranges, RegionScheduler.IntRangeTask probes) {
+        return readyOwner != null && readyOwner.tryRunEntityCalculation(ranges, 1, probes);
+    }
+
+    /** Same-generation calculation only. Helpers never encounter a live entity. */
+    public boolean tryRankSensor(int runs, RegionScheduler.IntRangeTask ranking) {
+        if (readyOwner == null || Thread.currentThread() != this
+                || !IslandEntityPhaseScope.allowsParallelCalculations(this)) return false;
+        boolean ranked = readyOwner.tryRunEntityCalculation(runs, 1, (from, to) -> {
+            ranking.run(from, to);
+            RegionWorkerThread executor = (RegionWorkerThread) Thread.currentThread();
+            if (executor != this) executor.remoteSensorRuns += to - from;
+        });
+        if (ranked) sensorSorts++;
+        return ranked;
+    }
+
+    /** Exact claimed entity phase (including its hooks); never inherited by queued work. */
+    Region parallelEntityBody;
+    Object parallelEntityRootCut;
+
+    static void runOutsideParallelEntityBody(Runnable body) {
+        Region previous = suspendParallelEntityBody();
+        try {
+            body.run();
+        } finally {
+            restoreParallelEntityBody(previous);
+        }
+    }
+
+    static Region suspendParallelEntityBody() {
+        if (!(Thread.currentThread() instanceof RegionWorkerThread worker)) return null;
+        Region previous = worker.parallelEntityBody;
+        if (previous != null) worker.parallelEntityBody = null;
+        return previous;
+    }
+
+    static void restoreParallelEntityBody(Region previous) {
+        if (previous != null) ((RegionWorkerThread) Thread.currentThread()).parallelEntityBody = previous;
+    }
 
     /** Ownership partition of the owner-local function body this thread is
      *  executing ({@link IslandFunctionScope}); thread-confined, null outside. */
@@ -48,14 +106,58 @@ public final class RegionWorkerThread extends Thread {
      *  the unpark-ALL storm (1.1s of Unsafe.unpark self-time, 2026-07-01 profile). */
     volatile boolean parked;
 
-    /** Thread-confined level-RNG stripes ({@code FabroliaRandomStriping.Stripes}). */
+    /** Single-writer counters for this generation's operator summary; never synchronization inputs. */
+    volatile long unitResumes;
+    volatile long remoteCalculations;
+    volatile long sensorSorts;
+    volatile long remoteSensorRuns;
+
+    /** Exclusive entropy stripes of the currently attached worker step or island unit. */
     public Object randomStripes;
 
-    /** Listener-free sends/flushes this worker's current step holds back until the step
-     *  ends ({@link ConnectionOutbox}); thread-confined, open only inside a step. */
-    final ConnectionOutbox.WorkerScope outbound = new ConnectionOutbox.WorkerScope();
+    /** Swapped only by the carrier: held sends belong to the unit even while it is suspended. */
+    ConnectionOutbox.WorkerScope outbound = new ConnectionOutbox.WorkerScope();
+
+    private java.util.function.Consumer<Throwable> islandHeadExit;
+
+    /** Only the top-level worker step can hand an island off, once and after physical cleanup. */
+    void afterIslandHeadStep(java.util.function.Consumer<Throwable> handoff) {
+        if (Thread.currentThread() != this || islandHeadExit != null) {
+            throw new IllegalStateException("island handoff already occupied or not on carrier");
+        }
+        islandHeadExit = java.util.Objects.requireNonNull(handoff);
+    }
+
+    /** Read only by the carrier after its physical step scopes are closed. */
+    boolean hasIslandHeadStep() {
+        return islandHeadExit != null;
+    }
+
+    void finishIslandHeadStep(Throwable failure) {
+        var handoff = islandHeadExit;
+        if (handoff != null) {
+            islandHeadExit = null;
+            handoff.accept(failure);
+        }
+    }
+
+    private final RegionWorkerPool readyOwner;
+    private final int readyIndex;
+    /** Ordinary ready/unit selections since the last bounded lower-lane probe. */
+    int regularSelections;
+    boolean preferDependencyProbe;
+
+    int readyIndex(RegionWorkerPool pool) {
+        return readyOwner == pool ? readyIndex : -1;
+    }
 
     RegionWorkerThread(Runnable target, String name) {
+        this(target, name, null, -1);
+    }
+
+    RegionWorkerThread(Runnable target, String name, RegionWorkerPool owner, int index) {
         super(target, name);
+        readyOwner = owner;
+        readyIndex = index;
     }
 }

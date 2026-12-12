@@ -10,8 +10,10 @@ import java.util.concurrent.CompletionException;
 import java.util.concurrent.locks.LockSupport;
 
 /**
- * A2 — one island's independent tick unit, executed as a COORDINATOR task on a
- * region worker (docs/ASYNC-ISLANDS.md; the a2 checkpoint tracks increments).
+ * A2 — one independent island tick. The head and the tail each run on a
+ * {@link RegionWorkerThread}; a pending member barrier retains the island's
+ * claim but not the coordinator worker. The worker that takes the eligible
+ * tail binds that same island timeline before entering any more phases.
  *
  * <p>Per unit, all under the island's claim, all on the island's own
  * {@link EpochDomain} timeline (its epoch, its barrier, its entity tick token,
@@ -88,7 +90,7 @@ public final class IslandTickUnit {
         private volatile Throwable failure;
         private volatile TemporalControl.Pacer watcher;
 
-        private AttemptReceipt() {}
+        AttemptReceipt() {}
 
         public boolean isDone() {
             return terminal.get();
@@ -193,6 +195,27 @@ public final class IslandTickUnit {
                 // The sprint fence itself suspends transfers. Its exact reserved
                 // unit must not wait on a transfer prelude which waits on that fence.
                 return island.unitClaim.compareAndSet(false, true);
+            }
+        }
+
+        CopperIslandClaims.Window awaitClaims() {
+            long lastReport = System.nanoTime();
+            while (true) {
+                receipt.throwIfFailed();
+                receipt.requireUncommitted();
+                // tryClaim validates this exact request, fence and live island under admission.
+                CopperIslandClaims.Window window = runtime.copperContainers.tryUnit(runtime, island, this);
+                if (window != CopperIslandClaims.Window.BUSY) return window;
+                if (!RegionScheduler.poolRunning()) {
+                    throw new IllegalStateException("global sprint unit lost its worker pool before claim");
+                }
+                long now = System.nanoTime();
+                if (now - lastReport > 5_000_000_000L) {
+                    lastReport = now;
+                    LOGGER.warn("[async-islands] global sprint waiting for source or container claim: {}",
+                            IslandCommands.claimForensics(island));
+                }
+                LockSupport.parkNanos(this, 20_000L);
             }
         }
 
@@ -415,7 +438,7 @@ public final class IslandTickUnit {
         try {
             RegionScheduler.runSuccessBodyIfHealthy(() -> {
                 var srv = RegionScheduler.getServer();
-                if (srv != null && !srv.tickRateManager().runsNormally()) {
+                if (TemporalControl.manuallyDriven(srv) || srv != null && !srv.tickRateManager().runsNormally()) {
                     commitAndFinishReceipt(receipt, AttemptOutcome.NO_BODY,
                             island.logicalTick, island.logicalTick);
                     return;
@@ -458,16 +481,21 @@ public final class IslandTickUnit {
         // speed (probe: L 315->434 across a 6 s freeze while gt held 318;
         // observer pulses ran against runsNormally-frozen moving-piston BEs
         // and the oscillator wedged — the production flying-machine stop).
-        // runsNormally() is the exact per-tick vanilla flag: false while
-        // frozen, true during /tick step frames and sprint frames — so this
-        // one choke point covers the deadline drive, coherent pin, local
-        // sprint chaining, the rate pacer and the manual kick command alike.
-        // Deadlines stay due through the freeze; the first post-unfreeze
-        // drive resumes every island immediately. Nothing consumed or lost.
+        // A frozen /tick step admits exactly one unit at the server's frame boundary,
+        // even on an island paced at a different TPS. More than one wall deadline
+        // can expire while that same vanilla frame is marked live.
         var srv = RegionScheduler.getServer();
-        if (srv != null && !srv.tickRateManager().runsNormally()) {
+        if (TemporalControl.manuallyDriven(srv) || srv != null && !srv.tickRateManager().runsNormally()) {
             commitAndFinishReceipt(receipt, AttemptOutcome.NO_BODY,
                     island.logicalTick, island.logicalTick);
+            return;
+        }
+        if (RegionScheduler.ownsExactExecutionTurn()) {
+            // An ordinary island unit requires a region worker. The paused
+            // owner cannot run it inline, and must not reserve a root that its
+            // exact turn could wait on. The cadence drive retries the same L.
+            long currentL = island.logicalTick;
+            commitAndFinishReceipt(receipt, AttemptOutcome.NO_BODY, currentL, currentL);
             return;
         }
         // DUPLICATE-QUEUE GUARD (2026-07-16 audit follow-up: the reset at the
@@ -497,13 +525,6 @@ public final class IslandTickUnit {
         Runnable queuedUnit = null;
         try {
             queuedUnit = RegionScheduler.cancellableRoot(publication, publication::cancelBeforeStart);
-            if (RegionScheduler.ownsExactExecutionTurn()) {
-                // The exact-turn owner is already the causal owner; accept before
-                // running inline so an OFFERING waiter can never self-deadlock.
-                publication.accept();
-                RegionScheduler.runSuccessBodyIfHealthy(queuedUnit);
-                return;
-            }
             if (!RegionScheduler.enqueueUnit(rs, queuedUnit)) {
                 // The generation closed before this receipt became visible.
                 // No simulation body exists to fail or retry; retire the old
@@ -551,7 +572,7 @@ public final class IslandTickUnit {
      * inside enqueueUnit; offer-then-throw therefore cancels an unentered root
      * instead of producing a ghost tick.
      */
-    private static final class UnitPublication implements Runnable {
+    static final class UnitPublication implements Runnable {
         private static final int OFFERING = 0;
         private static final int ACCEPTED = 1;
         private static final int RUNNING = 2;
@@ -570,11 +591,25 @@ public final class IslandTickUnit {
         private final java.util.concurrent.atomic.AtomicInteger state =
                 new java.util.concurrent.atomic.AtomicInteger(OFFERING);
 
-        private UnitPublication(RegionizedServer rs, IslandRegistry.PIsland island,
-                                AttemptReceipt receipt, long submittedAtL,
-                                boolean frontierBound, long submittedDeadlineNanos,
-                                long deadlineSlackNanos,
-                                GlobalSprintRequest globalSprintRequest) {
+        private AttemptOutcome terminalOutcome = AttemptOutcome.NO_BODY;
+        private boolean claimAcquired;
+        private CopperIslandClaims.Window containerClaims;
+        private boolean bodyStarted;
+        private boolean captureOpen;
+        private boolean scheduledHold;
+        private boolean bodyCompleted;
+        private long start;
+        private long lAtStart;
+        private boolean contextOwned;
+        private RegionWorkerThread contextWorker;
+        private RegionWorkerPool.RetainedUnit retained;
+        private BarrierJoin retainedBarrier;
+
+        UnitPublication(RegionizedServer rs, IslandRegistry.PIsland island,
+                        AttemptReceipt receipt, long submittedAtL,
+                        boolean frontierBound, long submittedDeadlineNanos,
+                        long deadlineSlackNanos,
+                        GlobalSprintRequest globalSprintRequest) {
             this.rs = rs;
             this.island = island;
             this.receipt = receipt;
@@ -658,13 +693,807 @@ public final class IslandTickUnit {
                 if (state.get() == CANCELLED) return;
                 throw new IllegalStateException("island unit publication executed twice");
             }
+            runCoordinated();
+        }
+
+        private void runCoordinated() {
+            Throwable failure = null;
+            boolean suspended = false;
             try {
-                runCoordinated(rs, island, receipt, submittedAtL, frontierBound,
-                        submittedDeadlineNanos, deadlineSlackNanos,
-                        globalSprintRequest);
+                try {
+                    NetherPortalTransfers.beforeUnitAdmission();
+                    if (!rs.asyncActive || island.retired) {
+                        if (globalSprintRequest != null) {
+                            throw new IllegalStateException(
+                                    "global sprint unit lost its live island before claim");
+                        }
+                        // Shutdown/ASYNC->SYNC may quiesce and collapse the island
+                        // after this unit was queued but before it acquired the claim.
+                        // Such a future-cadence unit has not started any vanilla phase;
+                        // retire the queue reservation instead of executing it against
+                        // the already-collapsed wall domain.
+                        terminalOutcome = AttemptOutcome.RETIRED;
+                        return;
+                    }
+                    if (globalSprintRequest != null) {
+                        containerClaims = globalSprintRequest.awaitClaims();
+                        claimAcquired = true;
+                    } else if (island.mainInterest() || rs.mainClaimsFenceActive()) {
+                        // Main announced interest (a claim waiter, entity-status
+                        // escalation, a MAIN_SYNC service request or a global fence
+                        // intent). A back-to-back chaining island would otherwise
+                        // win this claim on every pass; yield with NO_BODY so the
+                        // pacer (CLAIM_RETRY_NANOS) or the sprint/coherent Main
+                        // drive (submits on !unitClaim each wall tick) retries
+                        // afterwards. A service request is answered at Main's next
+                        // safe point: wake an idle Main.
+                        if (island.mainServiceWanted()) RegionScheduler.requestMainSyncService();
+                        return;
+                    } else {
+                        containerClaims = rs.copperContainers.tryUnit(rs, island, null);
+                        if (containerClaims == CopperIslandClaims.Window.BUSY) {
+                            long spinUntil = System.nanoTime() + 200_000L;
+                            while (System.nanoTime() < spinUntil && !island.mainInterest() && !rs.mainClaimsFenceActive()) {
+                                if ((containerClaims = rs.copperContainers.tryUnit(rs, island, null))
+                                        != CopperIslandClaims.Window.BUSY) break;
+                                Thread.onSpinWait();
+                            }
+                            if (containerClaims == CopperIslandClaims.Window.BUSY) {
+                                if (island.mainServiceWanted()) RegionScheduler.requestMainSyncService();
+                                return; // no body, no logical tick, and no claim retained on a miss
+                            }
+                        }
+                        claimAcquired = true;
+                    }
+                } finally {
+                    // CLAIM-ADMISSION HANDSHAKE (2026-08-22 c2me enhanced autosave):
+                    // keep submitQueued=true while this task is queued AND while it is
+                    // trying to claim. C2ME's main-idle incremental save checks the flag
+                    // before/after its own claim CAS, closing the default main deadline
+                    // queue→idle-save gap that could drop this unit after 200us and advance
+                    // W while L stayed frozen. Once we own unitClaim, the claim itself excludes
+                    // the save and the flag may reopen for the next submission. Finally
+                    // makes every pre-claim Throwable/return release the reservation.
+                    synchronized (island.unitAdmissionLock) {
+                        island.submitQueued.set(false);
+                    }
+                }
+                // The pre-claim retired check can race a topology rebuild that
+                // acquires/releases this claim in between. Once we own the claim,
+                // revalidate the identity before touching its dead domain/cells.
+                if (island.retired) {
+                    if (globalSprintRequest != null) {
+                        throw new IllegalStateException(
+                                "global sprint island retired after exact claim");
+                    }
+                    terminalOutcome = AttemptOutcome.RETIRED;
+                    return;
+                }
+                // Async OFF races the pre-claim check: Main takes every island
+                // claim of the level and only then writes asyncActive=false
+                // (RegionizedServer.switchToWallUnderQuiesce). A unit that holds its
+                // claim before that runs its whole body under the ON latch and Main
+                // waits for its complete(); a unit claiming after Main's release
+                // reads false here (the claim CAS orders it after the write) and
+                // retires without a body.
+                if (globalSprintRequest == null && !rs.asyncActive) {
+                    terminalOutcome = AttemptOutcome.RETIRED;
+                    return;
+                }
+                if (globalSprintRequest == null && TemporalControl.manuallyDriven(RegionScheduler.getServer())) return;
+                if (globalSprintRequest != null
+                        && (island.globalSprintRequest != globalSprintRequest
+                            || !island.globalSprintFenced)) {
+                    throw new IllegalStateException(
+                            "global sprint request identity changed after exact claim");
+                }
+                // STALE-FOLLOWER ADMISSION (2026-08-22 universal-crafter incident):
+                // submitQueued reopens after U acquires its claim, before U completes.
+                // While U still owns that claim, main can therefore enqueue follower F
+                // from U's still-due deadline. If the pool delays F until after U rolls L,
+                // the old code ran F without any deadline/L recheck: two complete island
+                // units back-to-back while main advanced once. Under a main/save stall that
+                // can phase-compress redstone machines and let cart banks surge together.
+                // Deliberate local-sprint/coherence chaining captures the post-complete L,
+                // so it remains fresh. Release this unrecorded claim and let the next real
+                // drive decide; no phase and no logical-clock increment has happened yet.
+                if (!IslandUnitAdmission.isFresh(submittedAtL, island.logicalTick)
+                        || (frontierBound
+                            && (!IslandUnitAdmission.isSameDeadline(submittedDeadlineNanos,
+                                        island.nextDeadlineNanos)
+                                || !IslandUnitAdmission.isDeadlineDue(island.nextDeadlineNanos,
+                                        System.nanoTime(), deadlineSlackNanos)))) {
+                    // The explicit CAS marker owns release even though this claim
+                    // has not reached noteClaim. A hostile diagnostic is caught by
+                    // the outer envelope and cannot retain the island claim.
+                    reportStaleFollower(island, submittedAtL);
+                    if (globalSprintRequest != null) {
+                        throw new IllegalStateException(
+                                "global sprint unit did not start at its exact fromL="
+                                        + globalSprintRequest.fromLogicalTick
+                                        + " currentL=" + island.logicalTick);
+                    }
+                    return;
+                }
+                island.noteClaim("unit");
+                start = System.nanoTime();
+                lAtStart = island.logicalTick;
+                bodyStarted = true;
+                RegionScheduler.throwWorkerFailureIfAny();
+                EpochDomain d = island.domain;
+                // Region members and both coordinator slices use the same candidate L.
+                // Only the completion transaction can commit it to logicalTick.
+                d.unitGameTime = lAtStart + 1;
+                RegionWorkerThread me = (RegionWorkerThread) Thread.currentThread();
+                // Extra copper claims are authenticated by the source's physical holder.
+                // The separate global-sprint request also keeps its exact worker turn.
+                boolean movable = globalSprintRequest == null
+                        && (containerClaims == null || !containerClaims.requiresPhysicalOwner());
+                if (movable) {
+                    island.executionContext.enter(me);
+                    contextOwned = true;
+                    contextWorker = me;
+                }
+                EpochDomain previous = me.currentDomain;
+                me.currentDomain = d;
+                try {
+                    suspended = runHead(me, d, movable);
+                } finally {
+                    me.currentDomain = previous;
+                }
+            } catch (Throwable thrown) {
+                failure = RegionScheduler.publishFatalAndSelectWinner(thrown);
+            } finally {
+                if (!suspended) {
+                    failure = finishAndRetire(failure);
+                    if (failure != null) FailStops.<RuntimeException>rethrow(failure);
+                }
+            }
+        }
+
+        /** Runs scheduled work and events and publishes one finite member cut. */
+        private boolean runHead(RegionWorkerThread me, EpochDomain d, boolean movable) {
+            // The old due causal edge must be admitted before any
+            // command/task/arrival producer can encounter vanilla's
+            // unique (pos,type) entry. Pure terrain containers take
+            // only the cold monotonic-hint rejection here.
+            // A freshly populated halo without its write margin holds the
+            // complete unit at this L until Main's pending rebuild closes
+            // the frontier (audit X-03), as scheduled ticks already did.
+            boolean frontierHold = globalSprintRequest == null
+                    && rs.topologyRebuildPending()
+                    && IslandScheduledTicks.hasOpenPopulatedFrontier(rs, d);
+            boolean scheduledHeadAdmitted = !frontierHold
+                    && IslandScheduledTicks.preflightIslandScheduled(
+                            rs, d, d.unitGameTime);
+            RegionScheduler.throwWorkerFailureIfAny();
+            if (!scheduledHeadAdmitted) {
+                scheduledHold = true;
+                if (globalSprintRequest != null) {
+                    throw new IllegalStateException(
+                            "global sprint unit reached scheduled-tick head HOLD at L="
+                                    + d.unitGameTime);
+                }
+                return false;
+            }
+            // Cadence-bound work applies before scheduled ticks.
+            d.handlingTickPhase = true; // vanilla phases 0-6 window
+            captureOpen = true;
+            IslandBlockEvents.beginUnitCapture(island);
+            RegionScheduler.throwWorkerFailureIfAny();
+            // Unit-head work is stamped before execution. The stamp is
+            // inherited across topology splits and keeps this cadence
+            // point idempotent if another admission seam ever retries
+            // the same candidate L.
+            if (ScheduledTickIslandAdmission.shouldApplyUnitHead(
+                    island.unitHeadAppliedL, d.unitGameTime)) {
+                island.unitHeadAppliedL = d.unitGameTime;
+                RegionScheduler.throwWorkerFailureIfAny();
+                CommandShards.serviceIslandTasks(island);
+                RegionScheduler.throwWorkerFailureIfAny();
+            }
+            // Cross-dimension arrival cohorts: publish WHOLE batches
+            // at the unit head, before scheduled ticks and the entity
+            // phase — every member becomes tickable at this same
+            // boundary (vanilla: arrivals precede the destination's
+            // entire tick).
+            RegionScheduler.throwWorkerFailureIfAny();
+            CrossDimArrivals.publishIsland(island);
+            RegionScheduler.throwWorkerFailureIfAny();
+            // DATAPACK FUNCTION HEAD — armed per-tick roots
+            // (#minecraft:tick, 1t self-rearming loops) for this
+            // island's entities at its own cadence: after arrivals
+            // (they precede the destination's whole tick), before
+            // scheduled ticks and the entity phase. Vanilla runs
+            // functions outside the level tick, so handlingTick is
+            // off for the pass. Own stamp, unitHeadAppliedL discipline.
+            if (ScheduledTickIslandAdmission.shouldApplyUnitHead(
+                    island.functionHeadAppliedL, d.unitGameTime)) {
+                island.functionHeadAppliedL = d.unitGameTime;
+                d.handlingTickPhase = false;
+                try {
+                    IslandFunctionHead.runIslandHead(rs, island);
+                } finally {
+                    d.handlingTickPhase = true;
+                }
+                RegionScheduler.throwWorkerFailureIfAny();
+            }
+            // Scheduled block/fluid ticks collected at THIS island's
+            // time — a lagging island's repeaters keep its own cadence.
+            // First segment: vanilla order [scheduled → events →
+            // entities → BEs] island-relative.
+            boolean scheduledAdmitted = IslandScheduledTicks.runIslandScheduled(
+                    rs, d, d.unitGameTime);
+            RegionScheduler.throwWorkerFailureIfAny();
+            if (!scheduledAdmitted) {
+                scheduledHold = true;
+                if (globalSprintRequest != null) {
+                    throw new IllegalStateException(
+                            "global sprint unit reached scheduled-tick HOLD at L="
+                                    + d.unitGameTime);
+                }
+                return false;
+            }
+            // RAIDS — vanilla's exact slot: after this island's
+            // scheduled ticks, before its block events; unit-driven
+            // (1:1 with the island's own cadence, main-rate-proof).
+            RegionScheduler.throwWorkerFailureIfAny();
+            RaidIslandDispatch.service(rs, island, rs.level);
+            RegionScheduler.throwWorkerFailureIfAny();
+            // CHUNK PASS — vanilla's exact slot (ServerLevel.tick:
+            // raids → chunkSource.tick → runBlockEvents): natural
+            // spawning for this island's spawnable chunks, then
+            // random/fluid/thunder ticks for its entity-ticking
+            // chunks, on this island's L, serially on the coordinator.
+            // Main arms only regions with no island owner.
+            ((IslandChunkPassAccess) rs.level.getChunkSource())
+                    .fabrolia$tickIslandChunks(rs, island, d.unitGameTime);
+            RegionScheduler.throwWorkerFailureIfAny();
+            // BLOCK-UPDATE BROADCAST — vanilla's exact slot: the end of
+            // chunkSource.tick (ServerChunkCache.broadcastChangedChunks),
+            // after the chunk pass and before runBlockEvents. It carries
+            // the previous unit's event/entity/block-entity changes and
+            // this unit's head, scheduled-tick, raid and chunk-pass
+            // changes. Clients simulate pistons themselves from the
+            // block-event packet and need that full tick: the final
+            // block of a moving piston must not reach them before their
+            // own second push (a tail broadcast in the SAME unit removed
+            // the client's moving block halfway and left the player
+            // inside the pushed block — 2026-11-30 leaf-farm lift).
+            // Deliberate deviation: a block changed by a player's packet
+            // (replayed in the entity phase) reaches OTHER watchers at
+            // most one island tick later than in vanilla; the actor is
+            // corrected directly in runLate before its ACK.
+            ((IslandBlockUpdateAccess) rs.level.getChunkSource())
+                    .fabrolia$flushIslandBlockUpdates(rs, island);
+            island.blockUpdateSlotNanos = System.nanoTime();
+            RegionScheduler.throwWorkerFailureIfAny();
+            // Block events routed to this island by the main slot's
+            // partition — BEFORE the entity phase.
+            IslandBlockEvents.runIslandEvents(rs, island, d);
+            RegionScheduler.throwWorkerFailureIfAny();
+            IslandBlockEvents.endUnitCapture(rs.level);
+            captureOpen = false;
+            RegionScheduler.throwWorkerFailureIfAny();
+            PlayerTickOrder.beforeEntityPhase(rs, island);
+            RegionScheduler.throwWorkerFailureIfAny();
+
+            d.handlingTickPhase = false; // vanilla flips before entities
+            d.epoch++;
+
+            // Linearize this finite core+halo membership generation
+            // against cold Region creation/replacement for THIS
+            // domain. A creator already admitted through the domain
+            // READ finishes and appears below; a later one waits,
+            // observes cut=E, and cannot owe or contribute to this
+            // barrier. Creators for other domains cannot become
+            // members here, so other islands' cuts do not wait.
+            ThreadedRegionizer regionizer = rs.regionizer();
+            ArrayList<Region> coreAtCut =
+                    new ArrayList<>(island.cells.size());
+            ArrayList<Region> haloAtCut =
+                    new ArrayList<>(island.haloCells.size());
+            regionizer.lockDomainCreationCut(d);
+            try {
+                LongIterator it = island.cells.iterator();
+                while (it.hasNext()) {
+                    RegionScheduler.throwWorkerFailureIfAny();
+                    Region r = regionizer.peekByGridKey(it.nextLong());
+                    if (r != null) coreAtCut.add(r);
+                }
+                LongIterator hstamp = island.haloCells.iterator();
+                while (hstamp.hasNext()) {
+                    RegionScheduler.throwWorkerFailureIfAny();
+                    Region r = regionizer.peekByGridKey(hstamp.nextLong());
+                    if (r != null) haloAtCut.add(r);
+                }
+                d.entityDispatchCutEpoch = d.epoch;
+            } finally {
+                regionizer.unlockDomainCreationCut(d);
+            }
+
+            // Do domain-rebase waits and callbacks only after releasing
+            // the domain cut WRITE: a drained callback may itself create a
+            // destination Region. Every object below was already on the
+            // captured side of the cut.
+            ArrayList<Region> members =
+                    new ArrayList<>(coreAtCut.size() + haloAtCut.size());
+            for (int ri = 0, rn = coreAtCut.size(); ri < rn; ri++) {
+                RegionScheduler.throwWorkerFailureIfAny();
+                Region r = coreAtCut.get(ri);
+                long cellKey = r.gridKey;
+                if (r.state() == RegionState.ACTIVE && r.domain == d) {
+                    members.add(r);
+                } else if (r.domain == d) {
+                    // Same-domain but not dispatchable (state flipped
+                    // since rebuild): stamp done so same-domain
+                    // neighbors' color eligibility can't wait on it.
+                    r.doneEpoch = d.epoch;
+                } else if (r.state() == RegionState.ACTIVE) {
+                    // STALE-DOMAIN HEAL (task #26 — reproduced portal-cart
+                    // inert arrival, 2026-07-23). This loop iterates THE
+                    // ISLAND'S OWN core cells: a mismatched (or null)
+                    // domain pointer on an ACTIVE region here is a
+                    // rebuild-race artifact, not foreign ownership — and
+                    // the old policy of "leave it to the global lane"
+                    // abandoned it to NOBODY (main's remainder lane
+                    // filters domain != global; the 2026-07-15 halo-parity
+                    // class, resurfacing for core cells). Every entity in
+                    // the region — including a freshly PUBLISHED cross-
+                    // dimension arrival — froze until the next topology
+                    // change: the production minecart stuck at the portal
+                    // boundary until a player visit. Heal the pointer
+                    // under the unit claim (rebuilds quiesce this unit;
+                    // core-cell ownership is exclusive) and dispatch
+                    // normally. Scheduled-tick clock tags self-heal at
+                    // consume via the task-#31 lane enforcement; entity
+                    // tick-token dedup is domain-prefix-unique, so no
+                    // cross-domain token collision is possible.
+                    FlightRecorder.record("STALE-DOMAIN-HEAL island#" + island.id
+                            + "/g" + island.gen + " cell=" + Long.toHexString(cellKey)
+                            + " oldDomain=" + (r.domain == null ? "null"
+                                    : (r.domain.owner == null ? "global"
+                                    : "island#" + r.domain.owner.id + "/g" + r.domain.owner.gen))
+                            + " entities=" + r.entities.size());
+                    // Exact safe-point adoption: close stale claim
+                    // admission, reset every epoch gate to E-1, and
+                    // publish the new domain last. A delayed ready
+                    // claimant from the old timeline then sees one
+                    // coherent new-domain pre-dispatch baseline.
+                    RegionizedServer.rebaseDomainEpochAtSafePoint(r, d);
+                    members.add(r);
+                }
+            }
+            // HALO PARTITION PARITY (2026-07-15, Folia V2 verdict —
+            // "the partition function for entities must equal the
+            // partition function for block events"): a halo-domain
+            // region's entities were ticked by NOBODY (not island
+            // membership, filtered out of main's remainder lane by
+            // domain != global) — a rebuild that flickered a machine
+            // cell to halo froze its falling blocks mid-air
+            // (rig storm: 72 falls, 0 portal contacts). Halo regions
+            // WITH work join the phase as members; empty ones keep
+            // the done-stamp (FRONTIER HALO epoch discipline,
+            // 2026-07-14 watchdogs: an unstamped same-domain halo
+            // neighbor blocks every core edge region's ColorGate
+            // eligibility forever).
+            for (int ri = 0, rn = haloAtCut.size(); ri < rn; ri++) {
+                RegionScheduler.throwWorkerFailureIfAny();
+                Region hr = haloAtCut.get(ri);
+                if (hr.domain != d) continue;
+                if (hr.state() == RegionState.ACTIVE
+                        && RegionizedServer.hasEntityDispatchWork(hr, true)) {
+                    members.add(hr); // ticks in THIS island's phase
+                } else {
+                    hr.doneEpoch = d.epoch;
+                }
+            }
+            RegionScheduler.throwWorkerFailureIfAny();
+            // A queue callback can still spawn or move an entity. Never decide
+            // which bodies may race from the pre-drain membership of a cell.
+            boolean parallelCalculations = com.axalotl.fabrolia.common.config.FabroliaConfig.islandEntityParallel;
+            boolean previousDispatch = me.islandDispatchInFlight;
+            me.islandDispatchInFlight = true;
+            try {
+                CompletableFuture<Void> barrier = rs.dispatchEntityPhase(d, members, false);
+                if (movable && !barrier.isDone()) {
+                    suspendAtBarrier(me, new BarrierJoin(rs, island, d, members, barrier), parallelCalculations);
+                    return true;
+                }
+                awaitEntityBarrier(rs, island, d, members, barrier);
+            } finally {
+                me.islandDispatchInFlight = previousDispatch;
+            }
+            runAfterBarrier(me, d, parallelCalculations);
+            return false;
+        }
+
+        private void suspendAtBarrier(RegionWorkerThread worker, BarrierJoin join, boolean parallelCalculations) {
+            // Admission belongs to the current physical step. The pool will not
+            // expose the queued slice to any worker until that step has exited.
+            retainedBarrier = join;
+            Runnable tail = () -> resumeAfterBarrier(join, parallelCalculations);
+            var handle = RegionScheduler.retainUnit(rs, join::poll, this::abortRetained);
+            retained = handle;
+            island.executionContext.detach(worker);
+            contextWorker = null;
+            island.suspendClaimHolder();
+            join.barrier.whenComplete((ignored, dependencyFailure) -> {
+                // This may fire on the last region group's stack. It neither
+                // takes island execution authority nor calls the tail inline.
+                try {
+                    handle.enqueue(tail);
+                } catch (Throwable publicationFailure) {
+                    RegionScheduler.publishFatalAndSelectWinner(rs, publicationFailure);
+                }
+            });
+        }
+
+        private void resumeAfterBarrier(BarrierJoin join, boolean parallelCalculations) {
+            if (!join.stopPolling()) return;
+            Throwable failure = null;
+            RegionWorkerThread me = (RegionWorkerThread) Thread.currentThread();
+            EpochDomain previous = me.currentDomain;
+            try {
+                joinOriginal(join.barrier); // The only enqueue edge is a terminal dependency.
+                RegionScheduler.throwWorkerFailureIfAny();
+                island.resumeClaimHolder();
+                island.executionContext.resume(me);
+                contextWorker = me;
+                me.currentDomain = join.domain;
+                runAfterBarrier(me, join.domain, parallelCalculations);
+            } catch (Throwable thrown) {
+                failure = RegionScheduler.publishFatalAndSelectWinner(thrown);
+            } finally {
+                me.currentDomain = previous;
+                failure = finishAndRetire(failure);
+            }
+            if (failure != null) FailStops.<RuntimeException>rethrow(failure);
+        }
+
+        private void abortRetained(Throwable failure) {
+            // Generation teardown may be outside the worker entirely; the
+            // detached head already closed event capture and its domain binding.
+            if (retainedBarrier.stopPolling()) finishAndRetire(failure);
+        }
+
+        /** Continues one joined member cut, with the claim physically bound here. */
+        private void runAfterBarrier(RegionWorkerThread me, EpochDomain d, boolean parallelCalculations) {
+            rs.tickIslandEntitiesInVanillaOrder(island, parallelCalculations);
+            long debugCost = island.debugCostNanos;
+            if (debugCost > 0) {
+                // Diagnostics knob: park in a loop — pool wake permits
+                // land on this worker thread and return parkNanos
+                // early (the 2026-07-12 a2lagk run measured ~50ms of
+                // an injected 120ms), which would understate the
+                // simulated overload.
+                long until = System.nanoTime() + debugCost;
+                long left;
+                while ((left = until - System.nanoTime()) > 0) {
+                    RegionScheduler.throwWorkerFailureIfAny();
+                    LockSupport.parkNanos(left);
+                }
+                RegionScheduler.throwWorkerFailureIfAny();
+            }
+            // FRONTIER HALO tail (2026-07-14): a halo carrying work at
+            // the dispatch snapshot joined the ordinary queue->entity
+            // phase above. A task admitted after an ungrouped halo's
+            // dispatch cutoff, or after a grouped halo committed its
+            // entity body, belongs to the NEXT unit and must remain in
+            // FIFO; draining it here would run queue work after entities.
+            // Keep the old claim/drain belt only for a pre-entity
+            // participant which somehow still owns current-E work.
+            LongIterator hit = island.haloCells.iterator();
+            while (hit.hasNext()) {
+                RegionScheduler.throwWorkerFailureIfAny();
+                Region hr = rs.regionizer().peekByGridKey(hit.nextLong());
+                if (hr == null || hr.state() != RegionState.ACTIVE || hr.domain != d) {
+                    continue;
+                }
+                if (hr.queue().isEmpty() && hr.helpQueue.isEmpty()) {
+                    continue;
+                }
+                EpochDomain haloDomain = hr.domain;
+                long haloEpoch = haloDomain != null
+                        ? haloDomain.epoch : Long.MIN_VALUE;
+                if (haloDomain != null
+                        && haloDomain.dispatchedEpoch == haloEpoch
+                        && (hr.groupedEpoch != haloEpoch
+                            || hr.entityEpoch >= haloEpoch)) {
+                    continue; // retained, and re-seeded by the next dispatch
+                }
+                if (!hr.tryClaim(Thread.currentThread(), haloDomain, haloEpoch)) {
+                    continue; // helper mid-drain — it owns the queue
+                }
+                Region prevR = me.currentRegion;
+                me.currentRegion = hr;
+                Throwable haloFailure = null;
+                try {
+                    while (runOneHaloTask(hr.queue())) {
+                        // One queued body per fatal-cut admission.
+                    }
+                    while (runOneHaloTask(hr.helpQueue)) {
+                        // One queued body per fatal-cut admission.
+                    }
+                } catch (Throwable thrown) {
+                    haloFailure = RegionScheduler.publishFatalAndSelectWinner(thrown);
+                }
+                try {
+                    me.currentRegion = prevR;
+                    hr.release(Thread.currentThread());
+                } catch (Throwable cleanupFailure) {
+                    haloFailure = FailStops.publishMergedFailure(haloFailure, cleanupFailure);
+                }
+                try {
+                    // This halo belt has no later ready/barrier receipt;
+                    // release is its complete claim-transaction tail.
+                    hr.finishClaimTransaction();
+                } catch (Throwable cleanupFailure) {
+                    haloFailure = FailStops.publishMergedFailure(haloFailure, cleanupFailure);
+                }
+                if (haloFailure != null) {
+                    FailStops.<RuntimeException>rethrow(haloFailure);
+                }
+            }
+            // Island-internal cross-region replay: single-threaded,
+            // every member region quiescent, other islands unreachable
+            // by the separation invariant.
+            RegionScheduler.throwWorkerFailureIfAny();
+            RegionizedServer.drainDeferredOps(d);
+            RegionScheduler.throwWorkerFailureIfAny();
+            // BE phase on the island's timeline.
+            IslandBlockEntityTicks.tickIslandCells(rs.level, rs, island);
+            RegionScheduler.throwWorkerFailureIfAny();
+            // No holder broadcast here: block changes of this unit's
+            // event, entity and block-entity phases are published at the
+            // NEXT unit's chunk slot (see above), one island tick after
+            // their block-event packets, as in vanilla. runLate's exact
+            // direct actor correction is the authority before its
+            // ClientboundBlockChangedAckPacket.
+            // Pairing/membership remains globally coordinated, but
+            // movement, metadata and velocity packets advance at the
+            // same clock as the entities that produced them. This
+            // general generation publishes non-player/READY state now;
+            // exact real PendingLate self trackers are deferred until
+            // runLate has applied listener.tick/doTick physics.
+            IslandEntityTracking.flush(rs, island);
+            RegionScheduler.throwWorkerFailureIfAny();
+            // A5 real-player late half. The complete play-listener tick runs
+            // exactly once here under the same island claim, after BEs and
+            // entity publication but before the final coherent chunk snapshot.
+            // Connection transport, disconnect and flush stay on physical
+            // Main; Carpet fake players have a combined early body and never
+            // enter this queue.
+            AsyncIslandPlayerTicks.runLate(island);
+            RegionScheduler.throwWorkerFailureIfAny();
+            PlayerTickOrder.afterPlayersLate(island);
+            // Chunk-packet snapshots LAST: the tick's final coherent
+            // state, still under the unit claim (sender redesign
+            // 2026-07-14 — no per-packet claims anywhere).
+            ChunkDelivery.sealPending(rs, island);
+            RegionScheduler.throwWorkerFailureIfAny();
+            bodyCompleted = true;
+        }
+
+        private Throwable completePhases(Throwable unitFailure) {
+            // End the logical unit's lease once, never on the carrier's suspension edge.
+            try {
+                IslandCommands.endLeaseAtUnitEnd(rs, island);
+            } catch (Throwable leaseFailure) {
+                unitFailure = FailStops.publishMergedFailure(unitFailure, leaseFailure);
+            }
+            // Tail checks and state cleanup never convert a failed phase
+            // into success. Secondary cleanup failures are diagnostics on
+            // the exact primary; the island claim is released regardless.
+            try {
+                // MACHINE INVARIANT: L may move only through this unit's
+                // successful complete(). Any mid-unit write is fatal.
+                if (island.logicalTick != lAtStart) {
+                    FlightRecorder.record("CLOCK-DISCONTINUITY island#" + island.id
+                            + " L " + lAtStart + " -> " + island.logicalTick + " mid-unit");
+                    FlightRecorder.dump("island#" + island.id + " logical clock changed mid-unit ("
+                            + lAtStart + " -> " + island.logicalTick + ")");
+                    throw new IllegalStateException("island logical clock changed mid-unit: "
+                            + lAtStart + " -> " + island.logicalTick);
+                }
+                if (debugFailTail > 0) {
+                    debugFailTail--;
+                    throw new IllegalStateException("debug: injected unit-tail failure");
+                }
+            } catch (Throwable tailFailure) {
+                unitFailure = FailStops.publishMergedFailure(unitFailure, tailFailure);
+            }
+
+            try {
+                // A fatal head must not leak its thread-local capture. The
+                // detached path already ended it before publishing regions.
+                island.domain.handlingTickPhase = false;
+                if (captureOpen) IslandBlockEvents.endUnitCapture(rs.level);
+            } catch (Throwable cleanupFailure) {
+                unitFailure = FailStops.publishMergedFailure(unitFailure, cleanupFailure);
+            }
+
+            if (unitFailure == null) {
+                unitFailure = RegionScheduler.workerFailureOrNull();
+            }
+            // Flush the unit-scoped outbox before the clock cut, not as a
+            // side effect of the host worker's later step cleanup.
+            if (contextOwned) {
+                try {
+                    if (unitFailure == null) island.executionContext.finish(contextWorker);
+                    else island.executionContext.finishAfter(contextWorker, unitFailure);
+                } catch (Throwable contextFailure) {
+                    unitFailure = FailStops.publishMergedFailure(unitFailure, contextFailure);
+                }
+                contextOwned = false;
+                contextWorker = null;
+            }
+            if (unitFailure == null) {
+                CrossDimArrivals.PreparedSeal preparedSeal = null;
+                PreparedSuccessor preparedSuccessor = null;
+                try {
+                    if (scheduledHold) {
+                        // No scheduled handler or later vanilla phase ran.
+                        // Seal unit-head arrival publication, restore the
+                        // between-units clock view, and return the same L to
+                        // the pacer.  No completion metrics/deadline/L write
+                        // and no successor publication is permitted here.
+                        preparedSeal = CrossDimArrivals.prepareSeal(island.domain);
+                        RegionScheduler.throwWorkerFailureIfAny();
+                        CrossDimArrivals.PreparedSeal sealCommit = preparedSeal;
+                        receipt.requireUncommitted();
+                        RegionScheduler.commitSuccessIfHealthy(() -> {
+                            sealCommit.commit();
+                            island.domain.unitGameTime = island.logicalTick;
+                            receipt.commitOutcome(AttemptOutcome.HOLD,
+                                    lAtStart, lAtStart);
+                        });
+                    } else {
+                        // Commit output only for a phase-clean unit. A
+                        // throwing phase never seals partial cross-dimension
+                        // work and never advances L/deadline/completion metrics.
+                        if (!bodyCompleted) {
+                            throw new IllegalStateException(
+                                    "island unit reached completion without its full body");
+                        }
+                        // Prepare every fallible completion dependency, then
+                        // offer arrivals behind a receipt. Successor
+                        // publication still happens under this claim; only
+                        // after it succeeds do the raw completion fields and
+                        // the arrival receipt become visible.
+                        CompletionPlan completion = prepareCompletion(island, start);
+                        RegionScheduler.throwWorkerFailureIfAny();
+                        preparedSeal = CrossDimArrivals.prepareSeal(island.domain);
+                        RegionScheduler.throwWorkerFailureIfAny();
+                        preparedSuccessor = globalSprintRequest == null
+                                ? completion.prepareSuccessor()
+                                : PreparedSuccessor.NONE;
+                        RegionScheduler.throwWorkerFailureIfAny();
+                        CrossDimArrivals.PreparedSeal sealCommit = preparedSeal;
+                        PreparedSuccessor successorCommit = preparedSuccessor;
+                        if (globalSprintRequest != null
+                                && (island.globalSprintRequest
+                                        != globalSprintRequest
+                                    || completion.nextLogicalTick()
+                                        != globalSprintRequest.toLogicalTick
+                                    || lAtStart
+                                        != globalSprintRequest.fromLogicalTick)) {
+                            throw new IllegalStateException(
+                                    "global sprint completion lost its exact L receipt");
+                        }
+                        receipt.requireUncommitted();
+                        // This is the unit's sole success linearization:
+                        // logical clock/metrics, arrival visibility and the
+                        // next cadence receipt all win before W, or none do.
+                        RegionScheduler.commitSuccessIfHealthy(() -> {
+                            completion.commit();
+                            sealCommit.commit();
+                            successorCommit.commit();
+                            receipt.commitOutcome(AttemptOutcome.ADVANCED,
+                                    lAtStart, completion.nextLogicalTick());
+                        });
+                    }
+                } catch (Throwable completionFailure) {
+                    unitFailure = FailStops.publishMergedFailure(unitFailure, completionFailure);
+                    if (preparedSuccessor != null) {
+                        unitFailure = preparedSuccessor.cancel(unitFailure);
+                    }
+                    if (preparedSeal != null) {
+                        unitFailure = preparedSeal.cancel(unitFailure);
+                    }
+                }
+            }
+            if (unitFailure != null) {
+                try {
+                    NetherPortalTransfers.abortDomain(island.domain, unitFailure);
+                } catch (Throwable cleanupFailure) {
+                    unitFailure = FailStops.publishMergedFailure(unitFailure, cleanupFailure);
+                }
+                island.domain.unitGameTime = island.logicalTick;
+            }
+            return unitFailure;
+        }
+
+        private Throwable finishAndRetire(Throwable failure) {
+            try {
+                if (retainedBarrier != null) retainedBarrier.stopPolling();
+                return finishAttempt(failure);
             } finally {
                 state.set(TERMINAL);
+                if (retained != null) retained.close();
             }
+        }
+
+        private Throwable finishAttempt(Throwable failure) {
+            if (bodyStarted) {
+                try {
+                    failure = completePhases(failure);
+                } catch (Throwable tailFailure) {
+                    failure = FailStops.publishMergedFailure(failure, tailFailure);
+                }
+            }
+            // This marker is assigned by the exact successful CAS before
+            // noteClaim or any other fallible work. It therefore remains the
+            // release authority even if ledger publication itself fails.
+            if (claimAcquired && containerClaims != null) {
+                try {
+                    containerClaims.close();
+                } catch (Throwable releaseFailure) {
+                    failure = FailStops.publishMergedFailure(failure, releaseFailure);
+                }
+            }
+            if (claimAcquired) {
+                try {
+                    island.clearClaim();
+                } catch (Throwable releaseFailure) {
+                    failure = FailStops.publishMergedFailure(failure, releaseFailure);
+                }
+                try {
+                    island.unitClaim.set(false);
+                } catch (Throwable releaseFailure) {
+                    failure = FailStops.publishMergedFailure(failure, releaseFailure);
+                }
+                claimAcquired = false;
+                // A pending MAIN_SYNC service request stopped this island at
+                // this boundary (no successor, see prepareCompletion): the
+                // claim is free now, so wake an idle Main to take it.
+                if (failure == null && island.mainServiceWanted()) {
+                    try {
+                        RegionScheduler.requestMainSyncService();
+                    } catch (Throwable wakeFailure) {
+                        failure = FailStops.publishMergedFailure(failure, wakeFailure);
+                    }
+                }
+            }
+            if (failure == null) failure = RegionScheduler.workerFailureOrNull();
+            if (failure == null) {
+                try {
+                    if (receipt.outcome() == null) {
+                        AttemptOutcome completionOutcome = terminalOutcome;
+                        RegionScheduler.commitSuccessIfHealthy(() -> {
+                            receipt.commitOutcome(completionOutcome,
+                                    submittedAtL, island.logicalTick);
+                            receipt.finishSuccessfully();
+                        });
+                    } else {
+                        // Claim/capture cleanup is part of the terminal result.
+                        // Publish no wake until that cleanup also wins before W.
+                        RegionScheduler.commitSuccessIfHealthy(
+                                receipt::finishSuccessfully);
+                    }
+                } catch (Throwable completionFailure) {
+                    failure = RegionScheduler.publishFatalAndSelectWinner(
+                            completionFailure);
+                }
+            }
+            if (failure != null) {
+                // The receipt is a waiter notification, never the generation's
+                // crash authority. Select W first, then make the poller terminal;
+                // no callback or successor body is invoked here.
+                failure = RegionScheduler.publishFatalAndSelectWinner(failure);
+                receipt.finishAfterFailure(failure);
+            }
+            return failure;
         }
     }
 
@@ -741,7 +1570,7 @@ public final class IslandTickUnit {
             RegionizedServer rs, IslandRegistry.PIsland island, long submittedAtL) {
         RegionScheduler.throwWorkerFailureIfAny();
         var server = RegionScheduler.getServer();
-        if (server != null && !server.tickRateManager().runsNormally()) {
+        if (TemporalControl.manuallyDriven(server) || server != null && !server.tickRateManager().runsNormally()) {
             return PreparedSuccessor.NONE;
         }
         synchronized (island.unitAdmissionLock) {
@@ -809,714 +1638,6 @@ public final class IslandTickUnit {
         debugFailTail = n;
     }
 
-    private static void runCoordinated(RegionizedServer rs, IslandRegistry.PIsland island,
-                                       AttemptReceipt receipt, long submittedAtL,
-                                       boolean frontierBound, long submittedDeadlineNanos,
-                                       long deadlineSlackNanos,
-                                       GlobalSprintRequest globalSprintRequest) {
-        Throwable failure = null;
-        AttemptOutcome terminalOutcome = AttemptOutcome.NO_BODY;
-        boolean claimAcquired = false;
-        try {
-            NetherPortalTransfers.beforeUnitAdmission();
-            try {
-                if (!rs.asyncActive || island.retired) {
-                    if (globalSprintRequest != null) {
-                        throw new IllegalStateException(
-                                "global sprint unit lost its live island before claim");
-                    }
-                    // Shutdown/ASYNC->SYNC may quiesce and collapse the island
-                    // after this unit was queued but before it acquired the claim.
-                    // Such a future-cadence unit has not started any vanilla phase;
-                    // retire the queue reservation instead of executing it against
-                    // the already-collapsed wall domain.
-                    terminalOutcome = AttemptOutcome.RETIRED;
-                    return;
-                }
-                if (globalSprintRequest != null) {
-                    long waitStarted = System.nanoTime();
-                    int stuckReports = 0;
-                    while (!(claimAcquired = globalSprintRequest.tryClaim())) {
-                        RegionScheduler.throwWorkerFailureIfAny();
-                        if (!rs.asyncActive || island.retired
-                                || island.globalSprintRequest != globalSprintRequest
-                                || !island.globalSprintFenced) {
-                            throw new IllegalStateException(
-                                    "global sprint unit lost its exact claim reservation");
-                        }
-                        if (!RegionScheduler.poolRunning()) {
-                            throw new IllegalStateException(
-                                    "global sprint unit lost its worker pool before claim");
-                        }
-                        if (System.nanoTime() - waitStarted > 5_000_000_000L) {
-                            waitStarted = System.nanoTime();
-                            if (++stuckReports >= 3) {
-                                throw new IllegalStateException(
-                                        "global sprint unit could not acquire island claim: "
-                                                + IslandCommands.claimForensics(island));
-                            }
-                        }
-                        LockSupport.parkNanos(20_000L);
-                    }
-                } else if (island.mainInterest() || rs.mainClaimsFenceActive()) {
-                    // Main announced interest (a claim waiter, entity-status
-                    // escalation, a MAIN_SYNC service request or a global fence
-                    // intent). A back-to-back chaining island would otherwise
-                    // win this claim on every pass; yield with NO_BODY so the
-                    // pacer (CLAIM_RETRY_NANOS) or the sprint/coherent Main
-                    // drive (submits on !unitClaim each wall tick) retries
-                    // afterwards. A service request is answered at Main's next
-                    // safe point: wake an idle Main.
-                    if (island.mainServiceWanted()) RegionScheduler.requestMainSyncService();
-                    return;
-                } else if (!(claimAcquired = island.tryClaimAutonomousWork())) {
-                    // Brief claim contention need not cost the island a tick.
-                    // A longer topology/save/Main hold defers to the next drive.
-                    long spinUntil = System.nanoTime() + 200_000L;
-                    boolean claimed = false;
-                    while (System.nanoTime() < spinUntil) {
-                        // Interest announced while we spin wins: Main may be
-                        // between its bucket release and the bucket's tails.
-                        if (island.mainInterest() || rs.mainClaimsFenceActive()) break;
-                        if ((claimAcquired = island.tryClaimAutonomousWork())) {
-                            claimed = true;
-                            break;
-                        }
-                        Thread.onSpinWait();
-                    }
-                    if (!claimed) {
-                        if (island.mainServiceWanted()) RegionScheduler.requestMainSyncService();
-                        return; // quiesced by topology/save/Main — the next drive retries
-                    }
-                }
-            } finally {
-                // CLAIM-ADMISSION HANDSHAKE (2026-08-22 c2me enhanced autosave):
-                // keep submitQueued=true while this task is queued AND while it is
-                // trying to claim. C2ME's main-idle incremental save checks the flag
-                // before/after its own claim CAS, closing the default main deadline
-                // queue→idle-save gap that could drop this unit after 200us and advance
-                // W while L stayed frozen. Once we own unitClaim, the claim itself excludes
-                // the save and the flag may reopen for the next submission. Finally
-                // makes every pre-claim Throwable/return release the reservation.
-                synchronized (island.unitAdmissionLock) {
-                    island.submitQueued.set(false);
-                }
-            }
-            // The pre-claim retired check can race a topology rebuild that
-            // acquires/releases this claim in between. Once we own the claim,
-            // revalidate the identity before touching its dead domain/cells.
-            if (island.retired) {
-                if (globalSprintRequest != null) {
-                    throw new IllegalStateException(
-                            "global sprint island retired after exact claim");
-                }
-                terminalOutcome = AttemptOutcome.RETIRED;
-                return;
-            }
-            // Async OFF races the pre-claim check: Main takes every island
-            // claim of the level and only then writes asyncActive=false
-            // (RegionizedServer.switchToWallUnderQuiesce). A unit that holds its
-            // claim before that runs its whole body under the ON latch and Main
-            // waits for its complete(); a unit claiming after Main's release
-            // reads false here (the claim CAS orders it after the write) and
-            // retires without a body.
-            if (globalSprintRequest == null && !rs.asyncActive) {
-                terminalOutcome = AttemptOutcome.RETIRED;
-                return;
-            }
-            if (globalSprintRequest != null
-                    && (island.globalSprintRequest != globalSprintRequest
-                        || !island.globalSprintFenced)) {
-                throw new IllegalStateException(
-                        "global sprint request identity changed after exact claim");
-            }
-            // STALE-FOLLOWER ADMISSION (2026-08-22 universal-crafter incident):
-            // submitQueued reopens after U acquires its claim, before U completes.
-            // While U still owns that claim, main can therefore enqueue follower F
-            // from U's still-due deadline. If the pool delays F until after U rolls L,
-            // the old code ran F without any deadline/L recheck: two complete island
-            // units back-to-back while main advanced once. Under a main/save stall that
-            // can phase-compress redstone machines and let cart banks surge together.
-            // Deliberate local-sprint/coherence chaining captures the post-complete L,
-            // so it remains fresh. Release this unrecorded claim and let the next real
-            // drive decide; no phase and no logical-clock increment has happened yet.
-            if (!IslandUnitAdmission.isFresh(submittedAtL, island.logicalTick)
-                    || (frontierBound
-                        && (!IslandUnitAdmission.isSameDeadline(submittedDeadlineNanos,
-                                    island.nextDeadlineNanos)
-                            || !IslandUnitAdmission.isDeadlineDue(island.nextDeadlineNanos,
-                                    System.nanoTime(), deadlineSlackNanos)))) {
-                // The explicit CAS marker owns release even though this claim
-                // has not reached noteClaim. A hostile diagnostic is caught by
-                // the outer envelope and cannot retain the island claim.
-                reportStaleFollower(island, submittedAtL);
-                if (globalSprintRequest != null) {
-                    throw new IllegalStateException(
-                            "global sprint unit did not start at its exact fromL="
-                                    + globalSprintRequest.fromLogicalTick
-                                    + " currentL=" + island.logicalTick);
-                }
-                return;
-            }
-            island.noteClaim("unit@" + Thread.currentThread().getName());
-            long start = System.nanoTime();
-            final long lAtStart = island.logicalTick;
-            boolean scheduledHold = false;
-            boolean bodyCompleted = false;
-            Throwable unitFailure = null;
-            try {
-                RegionScheduler.throwWorkerFailureIfAny();
-                EpochDomain d = island.domain;
-                // L-clock publication: everything executing under this domain
-                // reads island time L+1 from getGameTime for this unit's
-                // duration (vanilla's increment-at-head convention). Volatile
-                // write ordered before the barrier arm/seed in the dispatch.
-                d.unitGameTime = island.logicalTick + 1;
-
-                RegionWorkerThread me = (RegionWorkerThread) Thread.currentThread();
-                me.currentDomain = d;
-                try {
-                    {
-                    // The old due causal edge must be admitted before any
-                    // command/task/arrival producer can encounter vanilla's
-                    // unique (pos,type) entry. Pure terrain containers take
-                    // only the cold monotonic-hint rejection here.
-                    // A freshly populated halo without its write margin holds the
-                    // complete unit at this L until Main's pending rebuild closes
-                    // the frontier (audit X-03), as scheduled ticks already did.
-                    boolean frontierHold = globalSprintRequest == null
-                            && rs.topologyRebuildPending()
-                            && IslandScheduledTicks.hasOpenPopulatedFrontier(rs, d);
-                    boolean scheduledHeadAdmitted = !frontierHold
-                            && IslandScheduledTicks.preflightIslandScheduled(
-                                    rs, d, d.unitGameTime);
-                    RegionScheduler.throwWorkerFailureIfAny();
-                    if (!scheduledHeadAdmitted) {
-                        scheduledHold = true;
-                        if (globalSprintRequest != null) {
-                            throw new IllegalStateException(
-                                    "global sprint unit reached scheduled-tick head HOLD at L="
-                                            + d.unitGameTime);
-                        }
-                    } else {
-                    // Cadence-bound work applies before scheduled ticks.
-                    d.handlingTickPhase = true; // vanilla phases 0-6 window
-                    IslandBlockEvents.beginUnitCapture(island);
-                    RegionScheduler.throwWorkerFailureIfAny();
-                    // Unit-head work is stamped before execution. The stamp is
-                    // inherited across topology splits and keeps this cadence
-                    // point idempotent if another admission seam ever retries
-                    // the same candidate L.
-                    if (ScheduledTickIslandAdmission.shouldApplyUnitHead(
-                            island.unitHeadAppliedL, d.unitGameTime)) {
-                        island.unitHeadAppliedL = d.unitGameTime;
-                        RegionScheduler.throwWorkerFailureIfAny();
-                        CommandShards.serviceIslandTasks(island);
-                        RegionScheduler.throwWorkerFailureIfAny();
-                    }
-                    // Cross-dimension arrival cohorts: publish WHOLE batches
-                    // at the unit head, before scheduled ticks and the entity
-                    // phase — every member becomes tickable at this same
-                    // boundary (vanilla: arrivals precede the destination's
-                    // entire tick).
-                    RegionScheduler.throwWorkerFailureIfAny();
-                    CrossDimArrivals.publishIsland(island);
-                    RegionScheduler.throwWorkerFailureIfAny();
-                    // DATAPACK FUNCTION HEAD — armed per-tick roots
-                    // (#minecraft:tick, 1t self-rearming loops) for this
-                    // island's entities at its own cadence: after arrivals
-                    // (they precede the destination's whole tick), before
-                    // scheduled ticks and the entity phase. Vanilla runs
-                    // functions outside the level tick, so handlingTick is
-                    // off for the pass. Own stamp, unitHeadAppliedL discipline.
-                    if (ScheduledTickIslandAdmission.shouldApplyUnitHead(
-                            island.functionHeadAppliedL, d.unitGameTime)) {
-                        island.functionHeadAppliedL = d.unitGameTime;
-                        d.handlingTickPhase = false;
-                        try {
-                            IslandFunctionHead.runIslandHead(rs, island);
-                        } finally {
-                            d.handlingTickPhase = true;
-                        }
-                        RegionScheduler.throwWorkerFailureIfAny();
-                    }
-                    // Scheduled block/fluid ticks collected at THIS island's
-                    // time — a lagging island's repeaters keep its own cadence.
-                    // First segment: vanilla order [scheduled → events →
-                    // entities → BEs] island-relative.
-                    boolean scheduledAdmitted = IslandScheduledTicks.runIslandScheduled(
-                            rs, d, d.unitGameTime);
-                    RegionScheduler.throwWorkerFailureIfAny();
-                    if (!scheduledAdmitted) {
-                        scheduledHold = true;
-                        if (globalSprintRequest != null) {
-                            throw new IllegalStateException(
-                                    "global sprint unit reached scheduled-tick HOLD at L="
-                                            + d.unitGameTime);
-                        }
-                    } else {
-                    // RAIDS — vanilla's exact slot: after this island's
-                    // scheduled ticks, before its block events; unit-driven
-                    // (1:1 with the island's own cadence, main-rate-proof).
-                    RegionScheduler.throwWorkerFailureIfAny();
-                    RaidIslandDispatch.service(rs, island, rs.level);
-                    RegionScheduler.throwWorkerFailureIfAny();
-                    // CHUNK PASS — vanilla's exact slot (ServerLevel.tick:
-                    // raids → chunkSource.tick → runBlockEvents): natural
-                    // spawning for this island's spawnable chunks, then
-                    // random/fluid/thunder ticks for its entity-ticking
-                    // chunks, on this island's L, serially on the coordinator.
-                    // Main arms only regions with no island owner.
-                    ((IslandChunkPassAccess) rs.level.getChunkSource())
-                            .fabrolia$tickIslandChunks(rs, island, d.unitGameTime);
-                    RegionScheduler.throwWorkerFailureIfAny();
-                    // Block events routed to this island by the main slot's
-                    // partition — BEFORE the entity phase.
-                    IslandBlockEvents.runIslandEvents(rs, island, d);
-                    RegionScheduler.throwWorkerFailureIfAny();
-                    IslandBlockEvents.endUnitCapture(rs.level);
-                    RegionScheduler.throwWorkerFailureIfAny();
-                    // FIX11 c3 (C): this island's command phases of L ran; an observer island with
-                    // players waits here for the other observers' (PlayerTickOrder).
-                    PlayerTickOrder.beforeEntityPhase(rs, island);
-                    RegionScheduler.throwWorkerFailureIfAny();
-
-                    d.handlingTickPhase = false; // vanilla flips before entities
-                    d.epoch++;
-
-                    // Linearize this finite core+halo membership generation
-                    // against cold Region creation/replacement for THIS
-                    // domain. A creator already admitted through the domain
-                    // READ finishes and appears below; a later one waits,
-                    // observes cut=E, and cannot owe or contribute to this
-                    // barrier. Creators for other domains cannot become
-                    // members here, so other islands' cuts do not wait.
-                    ThreadedRegionizer regionizer = rs.regionizer();
-                    ArrayList<Region> coreAtCut =
-                            new ArrayList<>(island.cells.size());
-                    ArrayList<Region> haloAtCut =
-                            new ArrayList<>(island.haloCells.size());
-                    regionizer.lockDomainCreationCut(d);
-                    try {
-                        LongIterator it = island.cells.iterator();
-                        while (it.hasNext()) {
-                            RegionScheduler.throwWorkerFailureIfAny();
-                            Region r = regionizer.peekByGridKey(it.nextLong());
-                            if (r != null) coreAtCut.add(r);
-                        }
-                        LongIterator hstamp = island.haloCells.iterator();
-                        while (hstamp.hasNext()) {
-                            RegionScheduler.throwWorkerFailureIfAny();
-                            Region r = regionizer.peekByGridKey(hstamp.nextLong());
-                            if (r != null) haloAtCut.add(r);
-                        }
-                        d.entityDispatchCutEpoch = d.epoch;
-                    } finally {
-                        regionizer.unlockDomainCreationCut(d);
-                    }
-
-                    // Do domain-rebase waits and callbacks only after releasing
-                    // the domain cut WRITE: a drained callback may itself create a
-                    // destination Region. Every object below was already on the
-                    // captured side of the cut.
-                    ArrayList<Region> members =
-                            new ArrayList<>(coreAtCut.size() + haloAtCut.size());
-                    for (int ri = 0, rn = coreAtCut.size(); ri < rn; ri++) {
-                        RegionScheduler.throwWorkerFailureIfAny();
-                        Region r = coreAtCut.get(ri);
-                        long cellKey = r.gridKey;
-                        if (r.state() == RegionState.ACTIVE && r.domain == d) {
-                            members.add(r);
-                        } else if (r.domain == d) {
-                            // Same-domain but not dispatchable (state flipped
-                            // since rebuild): stamp done so same-domain
-                            // neighbors' color eligibility can't wait on it.
-                            r.doneEpoch = d.epoch;
-                        } else if (r.state() == RegionState.ACTIVE) {
-                            // STALE-DOMAIN HEAL (task #26 — reproduced portal-cart
-                            // inert arrival, 2026-07-23). This loop iterates THE
-                            // ISLAND'S OWN core cells: a mismatched (or null)
-                            // domain pointer on an ACTIVE region here is a
-                            // rebuild-race artifact, not foreign ownership — and
-                            // the old policy of "leave it to the global lane"
-                            // abandoned it to NOBODY (main's remainder lane
-                            // filters domain != global; the 2026-07-15 halo-parity
-                            // class, resurfacing for core cells). Every entity in
-                            // the region — including a freshly PUBLISHED cross-
-                            // dimension arrival — froze until the next topology
-                            // change: the production minecart stuck at the portal
-                            // boundary until a player visit. Heal the pointer
-                            // under the unit claim (rebuilds quiesce this unit;
-                            // core-cell ownership is exclusive) and dispatch
-                            // normally. Scheduled-tick clock tags self-heal at
-                            // consume via the task-#31 lane enforcement; entity
-                            // tick-token dedup is domain-prefix-unique, so no
-                            // cross-domain token collision is possible.
-                            FlightRecorder.record("STALE-DOMAIN-HEAL island#" + island.id
-                                    + "/g" + island.gen + " cell=" + Long.toHexString(cellKey)
-                                    + " oldDomain=" + (r.domain == null ? "null"
-                                            : (r.domain.owner == null ? "global"
-                                            : "island#" + r.domain.owner.id + "/g" + r.domain.owner.gen))
-                                    + " entities=" + r.entities.size());
-                            // Exact safe-point adoption: close stale claim
-                            // admission, reset every epoch gate to E-1, and
-                            // publish the new domain last. A delayed ready
-                            // claimant from the old timeline then sees one
-                            // coherent new-domain pre-dispatch baseline.
-                            RegionizedServer.rebaseDomainEpochAtSafePoint(r, d);
-                            members.add(r);
-                        }
-                    }
-                    // HALO PARTITION PARITY (2026-07-15, Folia V2 verdict —
-                    // "the partition function for entities must equal the
-                    // partition function for block events"): a halo-domain
-                    // region's entities were ticked by NOBODY (not island
-                    // membership, filtered out of main's remainder lane by
-                    // domain != global) — a rebuild that flickered a machine
-                    // cell to halo froze its falling blocks mid-air
-                    // (rig storm: 72 falls, 0 portal contacts). Halo regions
-                    // WITH work join the phase as members; empty ones keep
-                    // the done-stamp (FRONTIER HALO epoch discipline,
-                    // 2026-07-14 watchdogs: an unstamped same-domain halo
-                    // neighbor blocks every core edge region's ColorGate
-                    // eligibility forever).
-                    for (int ri = 0, rn = haloAtCut.size(); ri < rn; ri++) {
-                        RegionScheduler.throwWorkerFailureIfAny();
-                        Region hr = haloAtCut.get(ri);
-                        if (hr.domain != d) continue;
-                        if (hr.state() == RegionState.ACTIVE
-                                && RegionizedServer.hasEntityDispatchWork(hr, true)) {
-                            members.add(hr); // ticks in THIS island's phase
-                        } else {
-                            hr.doneEpoch = d.epoch;
-                        }
-                    }
-                    RegionScheduler.throwWorkerFailureIfAny();
-                    // Serial pass in Vanilla insertion order, or (opt-in) the
-                    // members' own entity phases in parallel under the
-                    // ColorGate. TNT and minecarts keep the serial pass in both modes.
-                    boolean regionParallel = com.axalotl.fabrolia.common.config.FabroliaConfig.islandEntityParallel
-                            && !RegionizedServer.holdsOrderSensitiveEntity(members);
-                    CompletableFuture<Void> barrier = rs.dispatchEntityPhase(d, members, regionParallel);
-
-                    awaitEntityBarrier(rs, island, d, members, barrier);
-                    if (!regionParallel) rs.tickIslandEntitiesInVanillaOrder(island);
-                    long debugCost = island.debugCostNanos;
-                    if (debugCost > 0) {
-                        // Diagnostics knob: park in a loop — pool wake permits
-                        // land on this worker thread and return parkNanos
-                        // early (the 2026-07-12 a2lagk run measured ~50ms of
-                        // an injected 120ms), which would understate the
-                        // simulated overload.
-                        long until = System.nanoTime() + debugCost;
-                        long left;
-                        while ((left = until - System.nanoTime()) > 0) {
-                            RegionScheduler.throwWorkerFailureIfAny();
-                            LockSupport.parkNanos(left);
-                        }
-                        RegionScheduler.throwWorkerFailureIfAny();
-                    }
-                    // FRONTIER HALO tail (2026-07-14): a halo carrying work at
-                    // the dispatch snapshot joined the ordinary queue->entity
-                    // phase above. A task admitted after an ungrouped halo's
-                    // dispatch cutoff, or after a grouped halo committed its
-                    // entity body, belongs to the NEXT unit and must remain in
-                    // FIFO; draining it here would run queue work after entities.
-                    // Keep the old claim/drain belt only for a pre-entity
-                    // participant which somehow still owns current-E work.
-                    LongIterator hit = island.haloCells.iterator();
-                    while (hit.hasNext()) {
-                        RegionScheduler.throwWorkerFailureIfAny();
-                        Region hr = rs.regionizer().peekByGridKey(hit.nextLong());
-                        if (hr == null || hr.state() != RegionState.ACTIVE || hr.domain != d) {
-                            continue;
-                        }
-                        if (hr.queue().isEmpty() && hr.helpQueue.isEmpty()) {
-                            continue;
-                        }
-                        EpochDomain haloDomain = hr.domain;
-                        long haloEpoch = haloDomain != null
-                                ? haloDomain.epoch : Long.MIN_VALUE;
-                        if (haloDomain != null
-                                && haloDomain.dispatchedEpoch == haloEpoch
-                                && (hr.groupedEpoch != haloEpoch
-                                    || hr.entityEpoch >= haloEpoch)) {
-                            continue; // retained, and re-seeded by the next dispatch
-                        }
-                        if (!hr.tryClaim(Thread.currentThread(), haloDomain, haloEpoch)) {
-                            continue; // helper mid-drain — it owns the queue
-                        }
-                        Region prevR = me.currentRegion;
-                        me.currentRegion = hr;
-                        Throwable haloFailure = null;
-                        try {
-                            while (runOneHaloTask(hr.queue())) {
-                                // One queued body per fatal-cut admission.
-                            }
-                            while (runOneHaloTask(hr.helpQueue)) {
-                                // One queued body per fatal-cut admission.
-                            }
-                        } catch (Throwable thrown) {
-                            haloFailure = RegionScheduler.publishFatalAndSelectWinner(thrown);
-                        }
-                        try {
-                            me.currentRegion = prevR;
-                            hr.release(Thread.currentThread());
-                        } catch (Throwable cleanupFailure) {
-                            haloFailure = FailStops.publishMergedFailure(haloFailure, cleanupFailure);
-                        }
-                        try {
-                            // This halo belt has no later ready/barrier receipt;
-                            // release is its complete claim-transaction tail.
-                            hr.finishClaimTransaction();
-                        } catch (Throwable cleanupFailure) {
-                            haloFailure = FailStops.publishMergedFailure(haloFailure, cleanupFailure);
-                        }
-                        if (haloFailure != null) {
-                            FailStops.<RuntimeException>rethrow(haloFailure);
-                        }
-                    }
-                    // Island-internal cross-region replay: single-threaded,
-                    // every member region quiescent, other islands unreachable
-                    // by the separation invariant.
-                    RegionScheduler.throwWorkerFailureIfAny();
-                    RegionizedServer.drainDeferredOps(d);
-                    RegionScheduler.throwWorkerFailureIfAny();
-                    // BE phase on the island's timeline.
-                    IslandBlockEntityTicks.tickIslandCells(rs.level, rs, island);
-                    RegionScheduler.throwWorkerFailureIfAny();
-                    // Successful block changes are accumulated by ChunkHolder.
-                    // Attempt this island's holder broadcasts before the real-
-                    // player listener tail. A holder demoted after blockChanged
-                    // is legitimately unavailable here; runLate's exact direct
-                    // actor correction remains the hard authority before its
-                    // ClientboundBlockChangedAckPacket while observers follow
-                    // holder/full-chunk lifecycle delivery.
-                    ((IslandBlockUpdateAccess) rs.level.getChunkSource())
-                            .fabrolia$flushIslandBlockUpdates(rs, island);
-                    RegionScheduler.throwWorkerFailureIfAny();
-                    // Pairing/membership remains globally coordinated, but
-                    // movement, metadata and velocity packets advance at the
-                    // same clock as the entities that produced them. This
-                    // general generation publishes non-player/READY state now;
-                    // exact real PendingLate self trackers are deferred until
-                    // runLate has applied listener.tick/doTick physics.
-                    IslandEntityTracking.flush(rs, island);
-                    RegionScheduler.throwWorkerFailureIfAny();
-                    // A5 real-player late half. The complete play-listener tick runs
-                    // exactly once here under the same island claim, after BEs and
-                    // entity publication but before the final coherent chunk snapshot.
-                    // Connection transport, disconnect and flush stay on physical
-                    // Main; Carpet fake players have a combined early body and never
-                    // enter this queue.
-                    AsyncIslandPlayerTicks.runLate(island);
-                    RegionScheduler.throwWorkerFailureIfAny();
-                    // FIX11 c4 (C): the players' doTick of this tick ran (PlayerTickOrder).
-                    PlayerTickOrder.afterPlayersLate(island);
-                    // Chunk-packet snapshots LAST: the tick's final coherent
-                    // state, still under the unit claim (sender redesign
-                    // 2026-07-14 — no per-packet claims anywhere).
-                    ChunkDelivery.sealPending(rs, island);
-                    RegionScheduler.throwWorkerFailureIfAny();
-                    bodyCompleted = true;
-                    }
-                    }
-                    }
-                } finally {
-                    me.currentDomain = null;
-                }
-            } catch (Throwable thrown) {
-                // Capture only to preserve the exact primary while every
-                // claim/domain/capture resource is released below.
-                unitFailure = RegionScheduler.publishFatalAndSelectWinner(thrown);
-            } finally {
-                // Design 12 p3: end this island's routed-command fence lease first, so that
-                // the completion below reads the fence state after Main released the frame.
-                try {
-                    IslandCommands.endLeaseAtUnitEnd(rs, island);
-                } catch (Throwable leaseFailure) {
-                    unitFailure = FailStops.publishMergedFailure(unitFailure, leaseFailure);
-                }
-                // Tail checks and state cleanup never convert a failed phase
-                // into success. Secondary cleanup failures are diagnostics on
-                // the exact primary; the island claim is released regardless.
-                try {
-                    // MACHINE INVARIANT: L may move only through this unit's
-                    // successful complete(). Any mid-unit write is fatal.
-                    if (island.logicalTick != lAtStart) {
-                        FlightRecorder.record("CLOCK-DISCONTINUITY island#" + island.id
-                                + " L " + lAtStart + " -> " + island.logicalTick + " mid-unit");
-                        FlightRecorder.dump("island#" + island.id + " logical clock changed mid-unit ("
-                                + lAtStart + " -> " + island.logicalTick + ")");
-                        throw new IllegalStateException("island logical clock changed mid-unit: "
-                                + lAtStart + " -> " + island.logicalTick);
-                    }
-                    if (debugFailTail > 0) {
-                        debugFailTail--;
-                        throw new IllegalStateException("debug: injected unit-tail failure");
-                    }
-                } catch (Throwable tailFailure) {
-                    unitFailure = FailStops.publishMergedFailure(unitFailure, tailFailure);
-                }
-
-                try {
-                    // A fatal body must not publish an open vanilla
-                    // phase/capture after the claim becomes visible.
-                    island.domain.handlingTickPhase = false;
-                    IslandBlockEvents.endUnitCapture(rs.level);
-                } catch (Throwable cleanupFailure) {
-                    unitFailure = FailStops.publishMergedFailure(unitFailure, cleanupFailure);
-                }
-
-                if (unitFailure == null) {
-                    unitFailure = RegionScheduler.workerFailureOrNull();
-                }
-                if (unitFailure == null) {
-                    CrossDimArrivals.PreparedSeal preparedSeal = null;
-                    PreparedSuccessor preparedSuccessor = null;
-                    try {
-                        if (scheduledHold) {
-                            // No scheduled handler or later vanilla phase ran.
-                            // Seal unit-head arrival publication, restore the
-                            // between-units clock view, and return the same L to
-                            // the pacer.  No completion metrics/deadline/L write
-                            // and no successor publication is permitted here.
-                            preparedSeal = CrossDimArrivals.prepareSeal(island.domain);
-                            RegionScheduler.throwWorkerFailureIfAny();
-                            CrossDimArrivals.PreparedSeal sealCommit = preparedSeal;
-                            receipt.requireUncommitted();
-                            RegionScheduler.commitSuccessIfHealthy(() -> {
-                                sealCommit.commit();
-                                island.domain.unitGameTime = island.logicalTick;
-                                receipt.commitOutcome(AttemptOutcome.HOLD,
-                                        lAtStart, lAtStart);
-                            });
-                        } else {
-                            // Commit output only for a phase-clean unit. A
-                            // throwing phase never seals partial cross-dimension
-                            // work and never advances L/deadline/completion metrics.
-                            if (!bodyCompleted) {
-                                throw new IllegalStateException(
-                                        "island unit reached completion without its full body");
-                            }
-                            // Prepare every fallible completion dependency, then
-                            // offer arrivals behind a receipt. Successor
-                            // publication still happens under this claim; only
-                            // after it succeeds do the raw completion fields and
-                            // the arrival receipt become visible.
-                            CompletionPlan completion = prepareCompletion(island, start);
-                            RegionScheduler.throwWorkerFailureIfAny();
-                            preparedSeal = CrossDimArrivals.prepareSeal(island.domain);
-                            RegionScheduler.throwWorkerFailureIfAny();
-                            preparedSuccessor = globalSprintRequest == null
-                                    ? completion.prepareSuccessor()
-                                    : PreparedSuccessor.NONE;
-                            RegionScheduler.throwWorkerFailureIfAny();
-                            CrossDimArrivals.PreparedSeal sealCommit = preparedSeal;
-                            PreparedSuccessor successorCommit = preparedSuccessor;
-                            if (globalSprintRequest != null
-                                    && (island.globalSprintRequest
-                                            != globalSprintRequest
-                                        || completion.nextLogicalTick()
-                                            != globalSprintRequest.toLogicalTick
-                                        || lAtStart
-                                            != globalSprintRequest.fromLogicalTick)) {
-                                throw new IllegalStateException(
-                                        "global sprint completion lost its exact L receipt");
-                            }
-                            receipt.requireUncommitted();
-                            // This is the unit's sole success linearization:
-                            // logical clock/metrics, arrival visibility and the
-                            // next cadence receipt all win before W, or none do.
-                            RegionScheduler.commitSuccessIfHealthy(() -> {
-                                completion.commit();
-                                sealCommit.commit();
-                                successorCommit.commit();
-                                receipt.commitOutcome(AttemptOutcome.ADVANCED,
-                                        lAtStart, completion.nextLogicalTick());
-                            });
-                        }
-                    } catch (Throwable completionFailure) {
-                        unitFailure = FailStops.publishMergedFailure(unitFailure, completionFailure);
-                        if (preparedSuccessor != null) {
-                            unitFailure = preparedSuccessor.cancel(unitFailure);
-                        }
-                        if (preparedSeal != null) {
-                            unitFailure = preparedSeal.cancel(unitFailure);
-                        }
-                    }
-                }
-                if (unitFailure != null) {
-                    NetherPortalTransfers.abortDomain(island.domain, unitFailure);
-                    try {
-                        island.domain.unitGameTime = island.logicalTick;
-                    } catch (Throwable cleanupFailure) {
-                        unitFailure = FailStops.publishMergedFailure(unitFailure, cleanupFailure);
-                    }
-                }
-            }
-            if (unitFailure != null) FailStops.<RuntimeException>rethrow(unitFailure);
-        } catch (Throwable thrown) {
-            failure = RegionScheduler.publishFatalAndSelectWinner(thrown);
-        } finally {
-            // The local marker is assigned by the exact successful CAS before
-            // noteClaim or any other fallible work. It therefore remains the
-            // release authority even if ledger publication itself fails.
-            if (claimAcquired) {
-                try {
-                    island.clearClaim();
-                } catch (Throwable releaseFailure) {
-                    failure = FailStops.publishMergedFailure(failure, releaseFailure);
-                }
-                try {
-                    island.unitClaim.set(false);
-                } catch (Throwable releaseFailure) {
-                    failure = FailStops.publishMergedFailure(failure, releaseFailure);
-                }
-                claimAcquired = false;
-                // A pending MAIN_SYNC service request stopped this island at
-                // this boundary (no successor, see prepareCompletion): the
-                // claim is free now, so wake an idle Main to take it.
-                if (failure == null && island.mainServiceWanted()) {
-                    try {
-                        RegionScheduler.requestMainSyncService();
-                    } catch (Throwable wakeFailure) {
-                        failure = FailStops.publishMergedFailure(failure, wakeFailure);
-                    }
-                }
-            }
-            if (failure == null) failure = RegionScheduler.workerFailureOrNull();
-            if (failure == null) {
-                try {
-                    if (receipt.outcome() == null) {
-                        AttemptOutcome completionOutcome = terminalOutcome;
-                        RegionScheduler.commitSuccessIfHealthy(() -> {
-                            receipt.commitOutcome(completionOutcome,
-                                    submittedAtL, island.logicalTick);
-                            receipt.finishSuccessfully();
-                        });
-                    } else {
-                        // Claim/capture cleanup is part of the terminal result.
-                        // Publish no wake until that cleanup also wins before W.
-                        RegionScheduler.commitSuccessIfHealthy(
-                                receipt::finishSuccessfully);
-                    }
-                } catch (Throwable completionFailure) {
-                    failure = RegionScheduler.publishFatalAndSelectWinner(
-                            completionFailure);
-                }
-            }
-            if (failure != null) {
-                // The receipt is a waiter notification, never the generation's
-                // crash authority. Select W first, then make the poller terminal;
-                // no callback or successor body is invoked here.
-                failure = RegionScheduler.publishFatalAndSelectWinner(failure);
-                receipt.finishAfterFailure(failure);
-                FailStops.<RuntimeException>rethrow(failure);
-            }
-        }
-    }
-
     private static void joinOriginal(CompletableFuture<?> future) {
         try {
             future.join();
@@ -1541,33 +1662,72 @@ public final class IslandTickUnit {
         // shutdown must not spin this coordinator forever (the
         // save-all quiesce means no unit is normally in flight by
         // pool stop; this is the belt for abnormal teardown).
-        EpochDomain.EntityDispatchPublication receiptPublication =
-                d.entityDispatchPublication;
-        EntityBarrierWatchdog barrierWatchdog =
-                new EntityBarrierWatchdog(
-                        d.entityPending.get(), System.nanoTime());
-        OwnBarrierCursor ownHelpCursor = new OwnBarrierCursor();
-        // The last contribution usually lands on another worker while this
-        // coordinator sleeps in the 20 us poll below (~70 us with Linux timer
-        // slack); wake it at completion instead. A stale permit only shortens
-        // one later park, and every park in the pool re-checks its condition.
-        if (!barrier.isDone()) {
-            Thread coordinator = Thread.currentThread();
-            barrier.whenComplete((ignored, failure) -> LockSupport.unpark(coordinator));
+        if (barrier.isDone()) {
+            joinOriginal(barrier);
+            RegionScheduler.throwWorkerFailureIfAny();
+            return;
         }
+        BarrierJoin join = new BarrierJoin(rs, island, d, members, barrier);
+        OwnBarrierCursor ownHelpCursor = new OwnBarrierCursor();
+        Thread coordinator = Thread.currentThread();
+        barrier.whenComplete((ignored, failure) -> LockSupport.unpark(coordinator));
         while (!barrier.isDone() && RegionScheduler.poolRunning()) {
             RegionScheduler.throwWorkerFailureIfAny();
             // The direct helper uses the ordinary ready transaction and leaves
             // its published entry as a benign duplicate. Queue-only lower-color
             // work also participates in closing this island's frontier.
             boolean helped = helpOwnBarrierOnce(
-                    rs, d, members, receiptPublication, ownHelpCursor);
+                    rs, d, members, join.receiptPublication, ownHelpCursor);
             if (!helped && !barrier.isDone()) {
                 // An own member can depend on these lanes even when every
                 // available worker is a coordinator. Never poll/requeue B's
                 // ready entry merely to find such a dependency.
                 helped = RegionScheduler.workerHelpBarrierDependenciesOnce();
             }
+            join.poll();
+            if (!helped) LockSupport.parkNanos(20_000L);
+        }
+        if (!barrier.isDone()) {
+            RegionScheduler.throwWorkerFailureIfAny();
+            throw new IllegalStateException(
+                    "entity barrier remained incomplete after region pool stop");
+        }
+        joinOriginal(barrier);
+        RegionScheduler.throwWorkerFailureIfAny();
+    }
+
+    /** One exact world/epoch cut, shared by the retained and physical wait paths. */
+    private static final class BarrierJoin {
+        private final RegionizedServer rs;
+        private final IslandRegistry.PIsland island;
+        private final EpochDomain domain;
+        private final ArrayList<Region> members;
+        private final CompletableFuture<Void> barrier;
+        private final EpochDomain.EntityDispatchPublication receiptPublication;
+        private final EntityBarrierWatchdog barrierWatchdog;
+        private boolean stopped;
+
+        BarrierJoin(RegionizedServer rs, IslandRegistry.PIsland island, EpochDomain domain,
+                    ArrayList<Region> members, CompletableFuture<Void> barrier) {
+            this.rs = rs;
+            this.island = island;
+            this.domain = domain;
+            this.members = members;
+            this.barrier = barrier;
+            receiptPublication = domain.entityDispatchPublication;
+            barrierWatchdog = new EntityBarrierWatchdog(domain.entityPending.get(), System.nanoTime());
+        }
+
+        /** Resume and abort arbitrate here; a recovery poll cannot overlap either slice. */
+        synchronized boolean stopPolling() {
+            if (stopped) return false;
+            stopped = true;
+            return true;
+        }
+
+        synchronized void poll() {
+            if (stopped || barrier.isDone()) return;
+            EpochDomain d = domain;
             long observedNow = System.nanoTime();
             int observedPending = d.entityPending.get();
             EntityBarrierWatchdog.Action watchdogAction =
@@ -1599,7 +1759,10 @@ public final class IslandTickUnit {
                         observedPending, acceptedRecoveries,
                         observedNow, exactWitness);
             }
-            if (watchdogAction == EntityBarrierWatchdog.Action.FAIL) {
+            // A real group receipt prevents a leak verdict, not healing: its
+            // pending FIFO may itself be waiting for a missing ColorGate stamp.
+            if (watchdogAction == EntityBarrierWatchdog.Action.FAIL
+                    && !receiptPublication.hasGroupReceipts() && !barrier.isDone()) {
                 // LEAKED-CONTRIBUTION FAILURE (2026-07-14 forensics
                 // 23:18: unit@worker held island#4 40s+, every worker
                 // idle, barrier pending — an ACTIVE member's phase task
@@ -1640,15 +1803,7 @@ public final class IslandTickUnit {
                 throw new IllegalStateException(
                         "entity barrier lost a contribution: " + fb);
             }
-            if (!helped) LockSupport.parkNanos(20_000L);
         }
-        if (!barrier.isDone()) {
-            RegionScheduler.throwWorkerFailureIfAny();
-            throw new IllegalStateException(
-                    "entity barrier remained incomplete after region pool stop");
-        }
-        joinOriginal(barrier);
-        RegionScheduler.throwWorkerFailureIfAny();
     }
 
     /** One allocation per unit, never one per barrier-pump iteration. */
@@ -1855,7 +2010,7 @@ public final class IslandTickUnit {
     static boolean catchUp(long behindNanos, long tickNanos) {
         // FIX11 c3 (A): with the Main clock a unit late on the wall clock is not a missed tick; the
         // deadline that follows comes from Main's tick grid (OrderIds.completionDeadline).
-        if (OrderIds.islandsOnMainClock()) return true;
+        if (tickNanos <= TemporalControl.globalIslandTargetNanos && OrderIds.islandsOnMainClock()) return true;
         return wallCatchUp(behindNanos, tickNanos);
     }
 
