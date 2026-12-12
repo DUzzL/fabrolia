@@ -374,6 +374,13 @@ public class MinecraftServerMixin {
     private boolean fabrolia$quiesceIslandsForServerSave(
             boolean silent, boolean flush, boolean force,
             Operation<Boolean> original) {
+        net.minecraft.server.MinecraftServer self = (net.minecraft.server.MinecraftServer) (Object) this;
+        if (com.axalotl.fabrolia.common.regions.ForeignThreadHandoff.isForeign(self)) {
+            // A mod's own thread (backup, chat bridge, saveEverything): the fence is the server
+            // thread's. Run the whole save there.
+            return com.axalotl.fabrolia.common.regions.ForeignThreadHandoff.callOnMain(self, "saveAllChunks",
+                    () -> self.saveAllChunks(silent, flush, force), false);
+        }
         boolean took = IslandCommands.quiesceAllExcept(null);
         boolean result = false;
         Throwable failure = null;

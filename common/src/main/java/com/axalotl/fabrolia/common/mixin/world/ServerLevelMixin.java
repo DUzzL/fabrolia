@@ -988,6 +988,13 @@ public abstract class ServerLevelMixin extends Level implements WorldGenLevel,
     private void fabrolia$quiesceIslandsForLevelSave(net.minecraft.util.ProgressListener listener,
                                                      boolean flush, boolean skipSave,
                                                      Operation<Void> original) {
+        net.minecraft.server.level.ServerLevel selfLevel = (net.minecraft.server.level.ServerLevel) (Object) this;
+        if (com.axalotl.fabrolia.common.regions.ForeignThreadHandoff.isForeign(selfLevel.getServer())) {
+            // A mod's own thread: the level quiesce and its routed-batch pump are the server thread's.
+            com.axalotl.fabrolia.common.regions.ForeignThreadHandoff.runOnMain(selfLevel.getServer(),
+                    "ServerLevel.save", () -> selfLevel.save(listener, flush, skipSave));
+            return;
+        }
         com.axalotl.fabrolia.common.regions.RegionizedServer rsq =
                 com.axalotl.fabrolia.common.regions.RegionScheduler.forLevel(this.getLevel());
         if (rsq == null || !rsq.asyncActive
