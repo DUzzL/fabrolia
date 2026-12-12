@@ -1,7 +1,11 @@
 package com.axalotl.fabrolia.common.regions;
 
+import net.minecraft.commands.CommandSource;
 import net.minecraft.core.BlockPos;
+import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.TickTask;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.world.level.BaseCommandBlock;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -301,26 +305,29 @@ public final class IslandCommands {
      * chain parks until the vanilla boolean result is known,
      * preserving conditional-chain and comparator semantics exactly.
      */
-    public static boolean routeCommandBlock(String command, ServerLevel level,
-                                            BlockPos sourcePos,
-                                            net.minecraft.commands.CommandSourceStack sourceStack,
-                                            BooleanSupplier original) {
+    public static boolean routeCommandBlock(BaseCommandBlock block, ServerLevel level, BooleanSupplier original) {
+        if (!(Thread.currentThread() instanceof RegionWorkerThread)) {
+            return RegionScheduler.callSuccessBooleanIfHealthy(original);
+        }
         RegionizedServer rs = RegionScheduler.publishedForLevel(level);
         if (rs == null || !requiresMainFence(rs)) {
             return RegionScheduler.callSuccessBooleanIfHealthy(original);
         }
-        EpochDomain d = null;
-        if (Thread.currentThread() instanceof RegionWorkerThread w) {
-            Region cur = w.currentRegion;
-            d = cur != null ? cur.domain : w.currentDomain;
+        // Even the local proof below covers a whole island, not one helper's region.
+        // Check before executing any part of the envelope or publishing a routed receipt.
+        IslandRegistry.PIsland owner = exclusiveCoordinatorIsland(level);
+        if (owner == null) {
+            throw new IllegalStateException("Command block requires its exclusive island coordinator; "
+                    + "submit the entire command-capable callback with RegionScheduler.enqueueGlobal "
+                    + "before it starts, not from a running region helper");
         }
-        IslandRegistry.PIsland owner = d != null ? d.owner : null;
-        if (owner == null || command == null || command.isEmpty()) {
-            // Main context (sync-lane minecarts, console triggers) or a
-            // non-island worker: vanilla body here; the nested dispatch is
-            // fenced by CommandsMixin.
+        var sourceStack = block.createCommandSourceStack(level, CommandSource.NULL);
+        BlockPos sourcePos = BlockPos.containing(sourceStack.getPosition());
+        String command = block.getCommand();
+        if (command == null || command.isEmpty()) {
             return RegionScheduler.callSuccessBooleanIfHealthy(original);
         }
+        EpochDomain d = owner.domain;
         if (isIslandLocal(command, sourcePos, rs, d)) {
             return RegionScheduler.callSuccessBooleanIfHealthy(() -> {
                 LOCAL_INLINE.increment();
@@ -339,9 +346,8 @@ public final class IslandCommands {
         // the owner — the whole compiled/interpreted body at island cadence on
         // island time. No metadata (Scope.UNKNOWN) or any dynamic-behavior
         // flag → the fenced routed path below (safe compatibility path).
-        EpochDomain exactFunctionDomain = d;
         String fnId = localFunctionId(command);
-        if (fnId != null && sourceStack != null) {
+        if (fnId != null) {
             net.minecraft.resources.Identifier ident =
                     net.minecraft.resources.Identifier.tryParse(fnId);
             if (ident != null) {
@@ -353,7 +359,7 @@ public final class IslandCommands {
                         (exactness, analysis) -> {
                             if (exactness != FunctionAnalyzer.Exactness.EXACT
                                     || !fnInlineEligible(
-                                            analysis, sourcePos, rs, exactFunctionDomain)) {
+                                            analysis, sourcePos, rs, d)) {
                                 return null;
                             }
                             return RegionScheduler.callSuccessBooleanIfHealthy(() -> {
@@ -376,6 +382,20 @@ public final class IslandCommands {
         return routeAndPark(rs, owner, inv, original, "routed command");
     }
 
+    /** Only this coordinator can stop all work under the source unit claim by parking.
+     * In particular a dependency pump may have no current region while groups still run. */
+    static IslandRegistry.PIsland exclusiveCoordinatorIsland(ServerLevel level) {
+        if (!(Thread.currentThread() instanceof RegionWorkerThread worker)
+                || worker.islandDispatchInFlight) return null;
+        EpochDomain domain = worker.currentDomain;
+        IslandRegistry.PIsland owner = domain == null ? null : domain.owner;
+        if (owner != null && !owner.retired && owner.domainLevel() == level && owner.domain == domain
+                && owner.unitClaim.get() && owner.claimHolder == worker
+                && (worker.currentRegion == null && domain.entityPending.get() == 0
+                    || IslandEntityPhaseScope.owns(worker.currentRegion))) return owner;
+        return null;
+    }
+
     /**
      * An island coordinator (holding its unit claim) hands one body to the
      * serialized Main routed batch and parks until it completed: exactly one
@@ -385,6 +405,9 @@ public final class IslandCommands {
      */
     static boolean routeFencedIslandBody(RegionizedServer rs, IslandRegistry.PIsland owner,
                                          String label, BooleanSupplier body) {
+        if (owner == null || exclusiveCoordinatorIsland(rs.level) != owner) {
+            throw new IllegalStateException(label + " requires its exclusive island coordinator");
+        }
         Invocation inv = new Invocation("function", null, owner.id, owner.logicalTick, label);
         return routeAndPark(rs, owner, inv, body, "routed function line");
     }
@@ -405,7 +428,7 @@ public final class IslandCommands {
      */
     static boolean routeEntityOrdinal(RegionizedServer rs, IslandRegistry.PIsland owner,
                                       BooleanSupplier body) {
-        if (owner == null || EnchantmentFunctionRouting.exclusiveCoordinatorIsland(rs.level) != owner) {
+        if (owner == null || exclusiveCoordinatorIsland(rs.level) != owner) {
             throw new IllegalStateException("routed entity tick requires its exclusive island coordinator");
         }
         Invocation inv = new Invocation("entity_tick", null, owner.id, owner.logicalTick, "ridden tree");
@@ -491,10 +514,8 @@ public final class IslandCommands {
                 // The routed receipt is already visible.  Publishing its Main
                 // successor is a separate success stage: a peer W selected after
                 // ROUTED.add must cancel the queued receipt, not enqueue new work.
-                RegionScheduler.runSuccessBodyIfHealthy(
-                        () -> sv.schedule(new net.minecraft.server.TickTask(sv.getTickCount(), () -> {
-                            if (!fut.isDone()) drainRoutedBatch(true);
-                        })));
+                // A plain Main boundary: this batch may keep its fence as the island's lease.
+                RegionScheduler.runSuccessBodyIfHealthy(() -> scheduleRoutedDrain(sv, fut, true));
             }
         });
         RegionScheduler.commitSuccessIfHealthy(ROUTED_GLOBAL::increment);
@@ -507,7 +528,7 @@ public final class IslandCommands {
         try {
             while (!fut.isDone() && RegionScheduler.poolRunning()) {
                 RegionScheduler.throwWorkerFailureIfAny();
-                if (!parkCommandWaiterForGlobalFence(rs, owner, fut)) {
+                if (!parkCommandWaiterForGlobalFence(rs, fut)) {
                     if (!fut.isDone()) {
                         LockSupport.parkNanos(50_000L);
                     }
@@ -536,41 +557,23 @@ public final class IslandCommands {
      * frame's intent; Main therefore has a real stable substitute for this
      * coordinator's already-held unit claim.
      */
-    private static boolean parkCommandWaiterForGlobalFence(
-            RegionizedServer rs, IslandRegistry.PIsland owner, RoutedResult fut) {
+    private static boolean parkCommandWaiterForGlobalFence(RegionizedServer rs, RoutedResult fut) {
         Object receipt = rs.globalFenceIntentReceipt();
         if (receipt == null) return false;
-        Object previous = GLOBAL_FENCE_PARK_ACKS.putIfAbsent(owner, receipt);
-        if (previous != null) {
-            publishAndPropagate(new IllegalStateException(
-                    "command waiter already has a global-fence park acknowledgement"));
-        }
-
-        Throwable failure = null;
+        var worker = (RegionWorkerThread) Thread.currentThread();
+        worker.parkedCommandFence = receipt;
         try {
+            // Even fatal unwind cannot return the lent claims while Main is still
+            // inside a started body. Its fence releases intent on both exits.
             // Second exit (Design 12 p3): Main completes a waiter's future inside the frame only
             // when it grants this island a fence lease. The island then resumes inside the held
-            // frame while every other island stays at its boundary; it removes this exact
+            // frame while every other island stays at its boundary; it withdraws this exact
             // acknowledgement below before it runs any body.
-            while (rs.globalFenceIntentMatches(receipt) && !fut.isDone()) {
-                RegionScheduler.throwWorkerFailureIfAny();
-                LockSupport.parkNanos(50_000L);
-            }
-            RegionScheduler.throwWorkerFailureIfAny();
-        } catch (Throwable primary) {
-            failure = publishFatalPreserving(primary);
+            while (rs.globalFenceIntentMatches(receipt) && !fut.isDone()) LockSupport.parkNanos(50_000L);
+        } finally {
+            worker.parkedCommandFence = null;
         }
-        try {
-            if (!GLOBAL_FENCE_PARK_ACKS.remove(owner, receipt)) {
-                throw new IllegalStateException(
-                        "command waiter lost its exact global-fence park acknowledgement");
-            }
-        } catch (Throwable cleanup) {
-            failure = publishFatalPreserving(FailStops.mergeFailure(failure, cleanup));
-        }
-        if (failure != null) {
-            FailStops.<RuntimeException>rethrow(failure);
-        }
+        RegionScheduler.throwWorkerFailureIfAny();
         return true;
     }
 
@@ -681,49 +684,53 @@ public final class IslandCommands {
                 LockSupport.parkNanos(ParkStalls.PARK_NANOS);
                 continue;
             }
-            Object previous = GLOBAL_FENCE_PARK_ACKS.putIfAbsent(owner, receipt);
-            if (previous != null) {
+            if (!(Thread.currentThread() instanceof RegionWorkerThread worker)
+                    || worker.parkedUnitFence != null || worker.parkedCommandFence != null) {
                 publishAndPropagate(new IllegalStateException(
-                        "unit waiter already has a global-fence park acknowledgement"));
+                        "unit waiter is no region worker or already has a global-fence park acknowledgement"));
+                return UnitPark.TIMEOUT; // unreachable
             }
+            worker.parkedUnitFence = receipt;
             frames.increment();
             long frame0 = System.nanoTime();
-            Throwable failure = null;
             try {
-                while (rs.globalFenceIntentMatches(receipt)) {
-                    RegionScheduler.throwWorkerFailureIfAny();
-                    LockSupport.parkNanos(50_000L);
-                }
-                RegionScheduler.throwWorkerFailureIfAny();
-                if (frameNanos != null) {
-                    long frame = System.nanoTime() - frame0;
-                    frameNanos[0] += frame;
-                    due += frame;
-                    // The frame's time is accounted here: not a stall.
-                    if (stalls != null) stalls.frame(frame, System.nanoTime());
-                }
-            } catch (Throwable primary) {
-                failure = publishFatalPreserving(primary);
+                // As for a command waiter: even a fatal unwind cannot return the lent claim while
+                // Main is still inside a started body; its fence releases the intent on both exits.
+                while (rs.globalFenceIntentMatches(receipt)) LockSupport.parkNanos(50_000L);
+            } finally {
+                worker.parkedUnitFence = null;
             }
-            try {
-                if (!GLOBAL_FENCE_PARK_ACKS.remove(owner, receipt)) {
-                    throw new IllegalStateException(
-                            "unit waiter lost its exact global-fence park acknowledgement");
-                }
-            } catch (Throwable cleanup) {
-                failure = publishFatalPreserving(FailStops.mergeFailure(failure, cleanup));
-            }
-            if (failure != null) {
-                FailStops.<RuntimeException>rethrow(failure);
+            RegionScheduler.throwWorkerFailureIfAny();
+            if (frameNanos != null) {
+                long frame = System.nanoTime() - frame0;
+                frameNanos[0] += frame;
+                due += frame;
+                // The frame's time is accounted here: not a stall.
+                if (stalls != null) stalls.frame(frame, System.nanoTime());
             }
         }
     }
 
+    /**
+     * Main, in a global fence's claim spin: the claim of {@code owner} is held by a coordinator
+     * that parked for exactly this frame, so its island (and every idle island its unit reserved
+     * for a copper container window) is as stable as a claimed one. A coordinator parked inside a
+     * phase for its routed body lends to that batch's own fence only: any other fenced Main body
+     * would run between two stages of the island tick. A unit parked at a phase boundary (the
+     * player order, before its entity phase: {@link #parkUnitUntil}) lends to every frame.
+     */
     private static boolean commandWaiterParkedForGlobalFence(
             RegionizedServer rs, IslandRegistry.PIsland owner,
             GlobalFenceFrame frame) {
-        return rs.globalFenceIntentMatches(frame)
-                && GLOBAL_FENCE_PARK_ACKS.get(owner) == frame;
+        IslandRegistry.PIsland source = owner.containerClaimSource;
+        if (source == null) source = owner;
+        if (!rs.globalFenceIntentMatches(frame)
+                || !(source.claimHolder instanceof RegionWorkerThread coordinator)
+                || coordinator.currentDomain != source.domain || owner.claimHolder != coordinator) {
+            return false;
+        }
+        return coordinator.parkedUnitFence == frame
+                || frame.routedBatch && coordinator.parkedCommandFence == frame;
     }
 
     /** Poll-only routed result. No completion callback or waiter is invoked from
@@ -995,7 +1002,14 @@ public final class IslandCommands {
         Throwable batchFailure = null;
         boolean took = false;
         try {
-            took = quiesceAllExcept(null, deadline - now);
+            // The routed batch's own fence: it may borrow the claims of the coordinators parked
+            // for these bodies.
+            routedBatchFenceRequest = true;
+            try {
+                took = quiesceAllExcept(null, deadline - now);
+            } finally {
+                routedBatchFenceRequest = false;
+            }
             if (!took) {
                 if (ACTIVE_FENCE != null) {
                     throw new IllegalStateException(
@@ -1119,9 +1133,7 @@ public final class IslandCommands {
                 }, receipt, tracked, -1L));
                 var server = RegionScheduler.getServer();
                 if (server != null) {
-                    server.schedule(new net.minecraft.server.TickTask(server.getTickCount(), () -> {
-                        if (!receipt.isDone()) drainRoutedBatch();
-                    }));
+                    scheduleRoutedDrain(server, receipt, false);
                 }
             }, body);
         } catch (Throwable failure) {
@@ -1129,6 +1141,12 @@ public final class IslandCommands {
         }
     }
 
+    /** {@code mayLease}: see {@link #drainRoutedBatch(boolean)}. */
+    private static void scheduleRoutedDrain(MinecraftServer server, RoutedResult receipt, boolean mayLease) {
+        server.schedule(new TickTask(server.getTickCount(), () -> {
+            if (!receipt.isDone()) drainRoutedBatch(mayLease);
+        }));
+    }
 
     /**
      * FIX11 item 4: Main runs the queued ridden-tree bodies ({@link Invocation#riddenLend}), each
@@ -1357,7 +1375,13 @@ public final class IslandCommands {
             }
             if (!fenced.isEmpty()) {
                 long q0 = System.nanoTime();
-                boolean took = quiesceAllExcept(null);
+                boolean took;
+                routedBatchFenceRequest = true;
+                try {
+                    took = quiesceAllExcept(null);
+                } finally {
+                    routedBatchFenceRequest = false;
+                }
                 if (!took && (ACTIVE_FENCE != null
                         || requiresMainFence())) {
                     // An existing global frame is not borrowable here: completing
@@ -1856,11 +1880,26 @@ public final class IslandCommands {
         long heldNanos;
         String ledgerCaller;
 
+        /** Only the routed batch's own fence may borrow a parked coordinator's claim. */
+        final boolean routedBatch;
+
         GlobalFenceFrame(Thread owner, IslandRegistry.PIsland except) {
+            this(owner, except, false);
+        }
+
+        GlobalFenceFrame(Thread owner, IslandRegistry.PIsland except, boolean routedBatch) {
             this.owner = owner;
             this.except = except;
+            this.routedBatch = routedBatch;
         }
     }
+
+    /** Physical Main only: the next global fence is the routed batch's own. */
+    private static boolean routedBatchFenceRequest;
+
+    /** Fences that met a coordinator parked for a routed body, drained it and retried. */
+    public static final java.util.concurrent.atomic.LongAdder FENCE_RETRIES_AFTER_ROUTED_PARK =
+            new java.util.concurrent.atomic.LongAdder();
 
     /** Volatile so a foreign callback can never borrow Main's frame.  Frame
      * lists themselves remain confined to the exact owner. */
@@ -1875,15 +1914,6 @@ public final class IslandCommands {
         GlobalFenceFrame frame = ACTIVE_FENCE;
         return frame != null && frame.phase == GlobalFencePhase.HELD;
     }
-
-    /** Worker-published rendezvous acknowledgements for command waiters. A
-     *  waiter writes the exact active frame while parked, then performs no
-     *  simulation work until that frame clears the level intent. Main may
-     *  treat an otherwise-held unit claim as stable only through this exact
-     *  token, never through the broader waitingOnRoutedCommand diagnostic bit. */
-    private static final java.util.concurrent.ConcurrentHashMap<
-            IslandRegistry.PIsland, Object> GLOBAL_FENCE_PARK_ACKS =
-            new java.util.concurrent.ConcurrentHashMap<>();
 
     /** Single-island claims MAIN currently holds (interaction handlers,
      *  entity-section/raid/fight/player-save wraps). Main-confined. A nested
@@ -2110,7 +2140,7 @@ public final class IslandCommands {
                     contended = true;
                     MAIN_CLAIMS_CONTENDED.increment();
                 }
-                if (owner.waitingOnRoutedCommand) {
+                if (owner.hasRoutedWaiter()) {
                     drainRoutedBatch();
                     continue;
                 }
@@ -2317,7 +2347,9 @@ public final class IslandCommands {
             }
             if (!anyAsync || !needsClaims) return false;
 
-            frame = new GlobalFenceFrame(Thread.currentThread(), except);
+            boolean routedBatch = routedBatchFenceRequest;
+            routedBatchFenceRequest = false;
+            frame = new GlobalFenceFrame(Thread.currentThread(), except, routedBatch);
             ACTIVE_FENCE = frame;
             for (RegionizedServer rs : levels) {
                 if (!requiresMainFence(rs) || rs.mainHoldsAllClaims()) continue;
@@ -2334,12 +2366,26 @@ public final class IslandCommands {
                                         + "/gen" + island.gen + ": " + claimForensics(island));
                     }
                     boolean claimed = false;
+                    boolean drainRoutedFirst = false;
                     island.announceClaimInterest();
                     try {
                         long spinStarted = System.nanoTime();
                         int stuck = 0;
                         while (!(claimed = island.unitClaim.compareAndSet(false, true))
                                 && !commandWaiterParkedForGlobalFence(rs, island, frame)) {
+                            if (!frame.routedBatch && island.hasRoutedWaiter()
+                                    && hasRoutedPending()) {
+                                // The coordinator parks in the middle of its unit for a
+                                // routed body. Its park is a claim substitute for that
+                                // body's own fence only: any other fenced Main body would
+                                // run between two stages of the island tick (players
+                                // between their early and late half), where vanilla runs
+                                // nothing. Leave the spin; the frame is given back below.
+                                // With no routed body left to run, the coordinator is
+                                // about to resume: the ordinary wait covers that.
+                                drainRoutedFirst = true;
+                                break;
+                            }
                             if (!RegionScheduler.poolRunning()) {
                                 RegionScheduler.throwWorkerFailureIfAny();
                                 throw new IllegalStateException(
@@ -2371,6 +2417,25 @@ public final class IslandCommands {
                         }
                     } finally {
                         island.withdrawClaimInterest();
+                    }
+                    if (drainRoutedFirst) {
+                        // Run the routed batch so the parked unit can finish, then
+                        // acquire again. The drain is unbounded by design and does not
+                        // count against a fence budget.
+                        long drainStarted = System.nanoTime();
+                        GlobalFenceFrame released = frame;
+                        frame = null;
+                        Throwable cleanup = releaseGlobalFenceFrame(released, null);
+                        if (cleanup != null) FailStops.<RuntimeException>rethrow(cleanup);
+                        RegionScheduler.commitSuccessIfHealthy(() -> {});
+                        drainRoutedBatch();
+                        FENCE_RETRIES_AFTER_ROUTED_PARK.increment();
+                        // Shown by /fabrolia regions debug fallbacks: how often a fence
+                        // met an island parked in the middle of its unit.
+                        MainFallbackStats.FENCES.increment("retry after a parked routed body");
+                        return quiesceAllExcept(except, deadline == Long.MAX_VALUE
+                                ? Long.MAX_VALUE
+                                : Math.max(0L, deadline - drainStarted));
                     }
                     if (claimed) {
                         try {

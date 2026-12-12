@@ -281,7 +281,7 @@ public final class RegionCommand {
                         })));
         // The live mode flip is the A/B control for "is this bug async-specific?":
         // it exists only with -Dfabrolia.debugCommands=true and is never saved.
-        // Normal servers start synchronous only through -Dfabrolia.syncMode=true.
+        // A server started with the synchronous diagnostic stays in that mode.
         if (DEBUG_COMMANDS) {
             asyncCmd.executes(ctx -> setAsyncIslands(ctx, !FabroliaConfig.asyncIslands))
                     .then(literal("on").executes(ctx -> setAsyncIslands(ctx, true)))
@@ -692,6 +692,16 @@ public final class RegionCommand {
                                     "[failunittail] armed for next {} units (debug injector)", n);
                             return 1;
                         })));
+        if (DEBUG_COMMANDS) dbg.then(literal("softcutlate").requires(PlatformPermission.require("command.regions", 2))
+                .then(Commands.argument("target", net.minecraft.commands.arguments.EntityArgument.player())
+                        // 2026-11-19 reproduction hook: a lifecycle mutation of an island
+                        // player between its early and late half (AsyncIslandPlayerTicks
+                        // .runLate): on the island worker, or on fenced Main while the
+                        // coordinator parks for a routed body.
+                        .executes(ctx -> armSoftCutLate(ctx, "worker"))
+                        .then(Commands.argument("mode", com.mojang.brigadier.arguments.StringArgumentType.word())
+                                .executes(ctx -> armSoftCutLate(ctx,
+                                        com.mojang.brigadier.arguments.StringArgumentType.getString(ctx, "mode"))))));
         if (DEBUG_COMMANDS) dbg.then(literal("offmainpkt").requires(PlatformPermission.require("command.regions", 2))
                         .executes(ctx -> {
                             // task #25 reproduction hook: dispatch a REAL
@@ -1025,6 +1035,19 @@ public final class RegionCommand {
         send(ctx, "spawnable chunks: ", sb.toString(), false);
         send(ctx, "measure with: ", "/fabrolia regions debug spawnrate (checks vs accepts per category;"
                 + " the first call starts recording)", false);
+    }
+
+    private static int armSoftCutLate(
+            com.mojang.brigadier.context.CommandContext<CommandSourceStack> ctx, String mode)
+            throws com.mojang.brigadier.exceptions.CommandSyntaxException {
+        net.minecraft.server.level.ServerPlayer target =
+                net.minecraft.commands.arguments.EntityArgument.getPlayer(ctx, "target");
+        com.axalotl.fabrolia.common.regions.AsyncIslandPlayerTicks
+                .armDebugSoftCutBeforeLate(target, mode);
+        send(ctx, "", "softcutlate " + mode + " armed for " + target.getScoreboardName(), false);
+        org.slf4j.LoggerFactory.getLogger("fabrolia").warn(
+                "[softcutlate] {} armed for {} (debug injector)", mode, target.getScoreboardName());
+        return 1;
     }
 
     private static void send(CommandContext<CommandSourceStack> ctx, String head, String highlight, boolean broadcast) {
@@ -1464,6 +1487,11 @@ public final class RegionCommand {
                     .withStyle(ChatFormatting.RED)));
             return;
         }
+        if (com.axalotl.fabrolia.common.ParallelProcessor.serverStopping(src.getServer())) {
+            src.sendFailure(prefix.copy().append(Component.literal(
+                    "Region threading cannot change during server shutdown").withStyle(ChatFormatting.RED)));
+            return;
+        }
         if (!com.axalotl.fabrolia.common.regions.RegionalPlayerEntityTicksV2
                 .schedulerLifecycleTransitionAllowed(src.getServer())) {
             src.sendFailure(prefix.copy().append(Component.literal(
@@ -1634,6 +1662,10 @@ public final class RegionCommand {
                 .isPhysicalServerThread(ctx.getSource().getServer())) {
             send(ctx, "async islands: ",
                     "REFUSED — scheduler modes may only change on the server thread", false);
+            return 0;
+        }
+        if (turningOn && !FabroliaConfig.ALLOW_INDEPENDENT_CLOCKS) {
+            send(ctx, "async islands: ", "REFUSED — this server started with a shared clock", false);
             return 0;
         }
         if (turningOn && (!FabroliaConfig.regionEventScheduler || !FabroliaConfig.useRegionColorGate())) {
@@ -1818,6 +1850,12 @@ public final class RegionCommand {
     }
 
     private static int applyRate(net.minecraft.commands.CommandSourceStack src, Object[] t, float tps) {
+        if (!FabroliaConfig.asyncIslands || t != null
+                && !((com.axalotl.fabrolia.common.regions.RegionizedServer) t[0]).asyncActive) {
+            src.sendFailure(net.minecraft.network.chat.Component.literal(
+                    "Island rate unavailable with a shared clock; /tick rate changes the whole server."));
+            return 0;
+        }
         if (t == null) { src.sendSystemMessage(net.minecraft.network.chat.Component.literal("island not found (id reused? use handle from island list)")); return 0; }
         var rs = (com.axalotl.fabrolia.common.regions.RegionizedServer) t[0];
         var isl = (com.axalotl.fabrolia.common.regions.IslandRegistry.PIsland) t[1];
@@ -1841,6 +1879,12 @@ public final class RegionCommand {
     }
 
     private static int applySprint(net.minecraft.commands.CommandSourceStack src, Object[] t, long ticks) {
+        if (!FabroliaConfig.asyncIslands || t != null
+                && !((com.axalotl.fabrolia.common.regions.RegionizedServer) t[0]).asyncActive) {
+            src.sendFailure(net.minecraft.network.chat.Component.literal(
+                    "Island sprint unavailable with a shared clock; /tick sprint advances the whole server."));
+            return 0;
+        }
         if (t == null) { src.sendSystemMessage(net.minecraft.network.chat.Component.literal("island not found (id reused? use handle from island list)")); return 0; }
         var rs = (com.axalotl.fabrolia.common.regions.RegionizedServer) t[0];
         var isl = (com.axalotl.fabrolia.common.regions.IslandRegistry.PIsland) t[1];
