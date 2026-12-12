@@ -699,9 +699,9 @@ public final class RegionCommand {
                         // .runLate): on the island worker, or on fenced Main while the
                         // coordinator parks for a routed body.
                         .executes(ctx -> armSoftCutLate(ctx, "worker"))
-                        .then(Commands.argument("mode", com.mojang.brigadier.arguments.StringArgumentType.word())
+                        .then(Commands.argument("mode", net.minecraft.commands.arguments.StringArgument.word())
                                 .executes(ctx -> armSoftCutLate(ctx,
-                                        com.mojang.brigadier.arguments.StringArgumentType.getString(ctx, "mode"))))));
+                                        net.minecraft.commands.arguments.StringArgument.getString(ctx, "mode"))))));
         if (DEBUG_COMMANDS) dbg.then(literal("offmainpkt").requires(PlatformPermission.require("command.regions", 2))
                         .executes(ctx -> {
                             // task #25 reproduction hook: dispatch a REAL
