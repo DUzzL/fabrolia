@@ -324,6 +324,12 @@ public abstract class ServerFunctionManagerMixin implements FunctionTickTagAcces
     private static void fabrolia$fenceFunction(CommandFunction<CommandSourceStack> function,
                                                CommandSourceStack source, Operation<Void> original) {
         MinecraftServer server = source.getServer();
+        if (com.axalotl.fabrolia.common.regions.ForeignThreadHandoff.isForeign(server)) {
+            // A mod's own thread: function fences and command-state claims are the server thread's.
+            com.axalotl.fabrolia.common.regions.ForeignThreadHandoff.runOnMain(server, "function " + function.id(),
+                    () -> net.minecraft.server.ServerFunctionManager.execute(function, source));
+            return;
+        }
         if (Thread.currentThread() instanceof RegionWorkerThread) {
             // C3 (also for C2 owner-local rewards): a worker runs only a body the
             // exact active plan proves owner-local, under the live-generation

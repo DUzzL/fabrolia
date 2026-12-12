@@ -1542,6 +1542,13 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
      *  is off (claims always free). */
     @WrapMethod(method = "save")
     private void fabrolia$quiesceIslandsForSave(boolean flush, Operation<Void> original) {
+        if (com.axalotl.fabrolia.common.regions.ForeignThreadHandoff.isForeign(this.level.getServer())) {
+            // A mod's own thread: the level quiesce and its routed-batch pump are the server thread's.
+            ServerChunkCache self = (ServerChunkCache) (Object) this;
+            com.axalotl.fabrolia.common.regions.ForeignThreadHandoff.runOnMain(this.level.getServer(),
+                    "ServerChunkCache.save", () -> self.save(flush));
+            return;
+        }
         RegionizedServer rsq = RegionScheduler.forLevel(this.level);
         if (rsq == null || !rsq.asyncActive) {
             // A different level can still own the active worker generation.
