@@ -39,23 +39,26 @@ class ChunkDeliveryCandidatesTest {
 
     @Test
     void movementAndTiesMatchStableFullMapSortWithoutTerminalRecords() {
-        ConcurrentHashMap<Long, Record> records = new ConcurrentHashMap<>();
+        ConcurrentHashMap<Long, Record> original = new ConcurrentHashMap<>();
+        ChunkDeliveryRecords<Record> records = new ChunkDeliveryRecords<>();
         for (int x = -8; x <= 8; x++) {
             for (int z = -8; z <= 8; z++) {
                 Record r = new Record(x, z);
                 if ((x + z) % 3 == 0) r.state = State.ACKNOWLEDGED;
-                records.put(r.key, r);
+                original.compute(r.key, (key, old) -> r);
+                records.compute(r.key, (key, old) -> r);
             }
         }
         ChunkDeliveryCandidates<Record> candidates = candidates(records.values());
         for (long position : new long[]{pack(0, 0), pack(3, -2), pack(-4, 3), pack(0, 0)}) {
-            assertEquals(oldCandidates(records.values(), position), candidates.prepare(position));
+            assertEquals(oldCandidates(original.values(), position), candidates.prepare(position));
         }
         Record replacement = new Record(1, 1);
-        records.get(replacement.key).state = State.REPLACED;
-        records.put(replacement.key, replacement);
+        original.get(replacement.key).state = State.REPLACED;
+        original.compute(replacement.key, (key, old) -> replacement);
+        records.compute(replacement.key, (key, old) -> replacement);
         candidates.changed();
-        assertEquals(oldCandidates(records.values(), pack(0, 0)), candidates.prepare(pack(0, 0)));
+        assertEquals(oldCandidates(original.values(), pack(0, 0)), candidates.prepare(pack(0, 0)));
     }
 
     @Test

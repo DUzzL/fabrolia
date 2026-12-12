@@ -9,7 +9,7 @@ import net.minecraft.world.level.block.entity.TickingBlockEntity;
  * {@code LevelChunk$RebindableTickingBlockEntityWrapper}. Its {@code LevelMixin} writes it inside
  * {@code Level.tickBlockEntities}: the level's {@code getGameTime()} read at the head of the pass,
  * stored on each wrapper right before its {@code tick()} call, sleeping or not. Its hopper mixin
- * copies it into a sleeping receiving hopper's {@code tickedGameTime} in {@code ejectItems}, which
+ * copies it into a receiving hopper's {@code tickedGameTime} in {@code ejectItems}, which
  * decides the receiver's cooldown ({@code 8 - k}, vanilla {@code tryMoveInItem}).
  *
  * <p>Fabrolia's partitioned and island block-entity passes call {@code tick()} directly, so that
@@ -48,8 +48,25 @@ public final class LithiumBlockEntityTickTime {
         }
     }
 
+    /** At the quiescent ownership cut, before the new owner can tick this hopper. */
+    static void clearHopperVisit(Object hopper) {
+        if (PRESENT) {
+            Lithium.clearHopperVisit(hopper);
+        }
+    }
+
     /** Loaded only when Lithium is present. */
     private static final class Lithium {
+        static void clearHopperVisit(Object hopper) {
+            if (hopper instanceof net.caffeinemc.mods.lithium.common.block.entity.SleepingBlockEntity sleeping) {
+                var wrapper = sleeping.lithium$getTickWrapper();
+                if (wrapper != null) {
+                    // An equal or later timestamp from the old owner is not a visit in the new pass.
+                    wrapper.lithium$setLastTickTime(NONE);
+                }
+            }
+        }
+
         static void stamp(TickingBlockEntity ticker, IslandBlockEntityTicks.ChunkTickGate gate) {
             if (ticker instanceof net.caffeinemc.mods.lithium.common.block.entity.TickingBlockEntityWrapper wrapper) {
                 long passTime = gate.passTime();

@@ -5,6 +5,7 @@ import net.minecraft.SharedConstants;
 import net.minecraft.network.protocol.Packet;
 import net.minecraft.network.protocol.game.ClientboundChunkBatchFinishedPacket;
 import net.minecraft.network.protocol.game.ClientboundChunkBatchStartPacket;
+import net.minecraft.network.protocol.game.ClientboundForgetLevelChunkPacket;
 import net.minecraft.network.protocol.game.ClientboundLevelChunkWithLightPacket;
 import net.minecraft.server.Bootstrap;
 import net.minecraft.server.level.ServerChunkCache;
@@ -136,6 +137,47 @@ class ChunkDeliveryPublicationProgressTest {
     }
 
     @Test
+    void pendingLookupFollowsAdmissionReplacementAndForgetReentry() throws Exception {
+        try (Fixture fixture = new Fixture()) {
+            long key = fixture.chunk.position.pack();
+            assertFalse(ChunkDelivery.isPending(fixture.player, key));
+            ChunkDelivery.Rec old = fixture.ready();
+            assertTrue(ChunkDelivery.isPending(fixture.player, key));
+
+            ChunkDelivery.sendNextChunks(fixture.player, fixture.level, 1);
+            assertFalse(ChunkDelivery.isPending(fixture.player, key),
+                    "admission opens the gate before the EventLoop sends the packet");
+            fixture.listener.release.countDown();
+            fixture.awaitReceipts();
+            assertEquals(1, ChunkDelivery.applyCompletedChunkBatch(fixture.player));
+            ChunkDelivery.onAck(fixture.player);
+            assertEquals(ChunkDelivery.St.ACKNOWLEDGED, old.st);
+
+            ChunkDelivery.track(fixture.player, fixture.chunk);
+            assertTrue(ChunkDelivery.isPending(fixture.player, key),
+                    "replacement is pending even at an already acknowledged key");
+
+            List<Boolean> pendingDuringForgetOffer = new ArrayList<>();
+            fixture.listener.onForgetOffer = () ->
+                    pendingDuringForgetOffer.add(ChunkDelivery.isPending(fixture.player, key));
+            assertTrue(ChunkDelivery.untrack(fixture.player, fixture.chunk.position),
+                    "replacement inherits the old client's exposure");
+            assertEquals(List.of(false), pendingDuringForgetOffer,
+                    "reentrant lookup sees the retirement before Forget is offered");
+            assertFalse(ChunkDelivery.isPending(fixture.player, key));
+            fixture.awaitReceipts();
+            assertEquals(4, fixture.listener.packets.size());
+            assertEquals(new ClientboundForgetLevelChunkPacket(fixture.chunk.position),
+                    fixture.listener.packets.getLast());
+
+            ChunkDelivery.track(fixture.player, fixture.chunk);
+            assertTrue(ChunkDelivery.isPending(fixture.player, key));
+            ChunkDelivery.quit(fixture.player);
+            assertFalse(ChunkDelivery.isPending(fixture.player, key));
+        }
+    }
+
+    @Test
     void mainDimensionTransitionPreservesOldAckAfterWorkerRefusal() throws Exception {
         try (Fixture fixture = new Fixture()) {
             ChunkDelivery.Rec old = fixture.ready();
@@ -143,6 +185,11 @@ class ChunkDeliveryPublicationProgressTest {
             ChunkDelivery.sendNextChunks(fixture.player, fixture.level, 1);
             fixture.awaitReceipts();
             assertEquals(1, ChunkDelivery.applyCompletedChunkBatch(fixture.player));
+            TestChunk unsent = fixture.allocate(TestChunk.class);
+            unsent.localLevel = fixture.level;
+            unsent.position = new ChunkPos(-3, 4);
+            ChunkDelivery.track(fixture.player, unsent);
+            assertTrue(ChunkDelivery.isPending(fixture.player, unsent.position.pack()));
 
             TestLevel destination = fixture.allocate(TestLevel.class);
             var server = fixture.allocate(com.axalotl.fabrolia.common.regions.TestDedicatedServer.class);
@@ -172,6 +219,9 @@ class ChunkDeliveryPublicationProgressTest {
             }
 
             ChunkDelivery.Rec successor = fixture.ready(destinationChunk);
+            assertFalse(ChunkDelivery.isPending(fixture.player, unsent.position.pack()),
+                    "old-world pending keys are gone");
+            assertTrue(ChunkDelivery.isPending(fixture.player, destinationChunk.position.pack()));
             net.minecraft.network.protocol.Packet<?> expected = successor.entry.packet;
             fixture.listener.packets.clear();
             ChunkDelivery.sendNextChunks(fixture.player, destination, 1);
@@ -459,14 +509,21 @@ class ChunkDeliveryPublicationProgressTest {
     }
 
     private static final class TestListener extends ServerGamePacketListenerImpl
-            implements FabroliaFullChunkPublisher {
+            implements FabroliaFullChunkPublisher, FabroliaChunkForgetPublisher {
         DefaultEventLoop eventLoop;
         CountDownLatch release;
         List<Packet<?>> packets;
         List<Future<?>> receipts;
         Runnable onOffer;
+        Runnable onForgetOffer;
 
         private TestListener() { super(null, null, null, null); }
+
+        @Override
+        public void fabrolia$enqueueChunkForget(ClientboundForgetLevelChunkPacket packet) {
+            if (onForgetOffer != null) onForgetOffer.run();
+            receipts.add(eventLoop.submit(() -> packets.add(packet)));
+        }
 
         @Override
         public void fabrolia$enqueueFullChunkBatch(FullChunkBatchPublication publication) {
@@ -489,6 +546,7 @@ class ChunkDeliveryPublicationProgressTest {
         ServerLevel localLevel;
         private TestPlayer() { super(null, null, null, null); }
         @Override public ServerLevel level() { return localLevel; }
+        @Override public boolean isAlive() { return true; }
     }
 
     private static final class TestLevel extends ServerLevel {

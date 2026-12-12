@@ -147,7 +147,7 @@ class PassiveConnectionLoopsTest {
         String scheduler = Files.readString(Path.of(
                 "src/main/java/com/axalotl/fabrolia/common/regions/RegionScheduler.java"));
         String pause = section(scheduler,
-                "private static boolean pauseExactPlayerTurn(boolean retainQueuedRegions)",
+                "private static boolean pauseExactPlayerTurn(boolean retainQueuedRegions, BooleanSupplier yieldWhileBusy)",
                 "public static void resumeExactPlayerTurn()");
         assertOrdered(pause, "PassiveConnectionLoops.runQueued();", "throwWorkerFailureIfAny();");
         String stop = section(scheduler, "Runnable drainProgress = () -> {",

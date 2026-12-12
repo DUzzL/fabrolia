@@ -157,9 +157,9 @@ class IslandBarrierWatchdogTest {
             throws Exception {
         String pool = source("common/regions/RegionWorkerPool.java");
         int offer = pool.indexOf("ReadyEntry entry = new ReadyEntry(");
-        int visible = pool.indexOf("ready.add(entry);", offer);
+        int visible = pool.indexOf("ready.offer(entry, producer);", offer);
         assertTrue(offer >= 0 && visible > offer,
-                "tag constructor must open its receipt before CLQ visibility");
+                "tag constructor must open its receipt before either lane exposes the signal");
 
         String worker = section(pool,
                 "private boolean workReadyEntry(RegionWorkerThread me",
@@ -190,7 +190,7 @@ class IslandBarrierWatchdogTest {
                 "the owner helper needs an exact receipt across deschedule/claim/tail");
         assertTrue(direct.contains("return workReadyEntry(me, direct);"),
                 "owner priority must reuse the normal fail-stop claim/commit/contribute path");
-        assertFalse(direct.contains("ready.poll()"),
+        assertFalse(direct.contains("ready.poll("),
                 "owner priority must not queue behind unrelated island entries again");
         assertEquals(4,
                 pool.split("detachHelpForLiveClaim\\(", -1).length - 1,

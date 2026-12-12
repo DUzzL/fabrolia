@@ -86,6 +86,9 @@ public abstract class ServerLevelNearestPlayerMixin implements HardColliderIndex
     @SuppressWarnings("unused")
     public @Nullable Player getNearestPlayer(double x, double y, double z, double maxDistance,
                                              @Nullable Predicate<Entity> predicate) {
+        // Unbounded queries need no chunk buckets. Take the live membership
+        // cut here, not at level HEAD (which precedes the wall-clock advance).
+        if (maxDistance < 0) return PlayerChunkIndex.nearestUnbounded(this.players(), x, y, z, predicate);
         ServerLevel self = (ServerLevel) (Object) this;
         PlayerChunkIndex idx = PlayerChunkIndex.usable(self);
         if (idx != null) {
@@ -97,7 +100,7 @@ public abstract class ServerLevelNearestPlayerMixin implements HardColliderIndex
         for (Player player : this.players()) {
             if (predicate == null || predicate.test(player)) {
                 double d = player.distanceToSqr(x, y, z);
-                if ((maxDistance < 0.0 || d < maxDistance * maxDistance) && (best == -1.0 || d < best)) {
+                if (d < maxDistance * maxDistance && (best == -1.0 || d < best)) {
                     best = d;
                     result = player;
                 }

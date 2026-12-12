@@ -405,10 +405,10 @@ public final class ChunkDelivery {
         final long connGen;
         /** Bumped by trackers (any thread under the concurrent model). */
         final AtomicLong trackingGen = new AtomicLong();
-        /** CONCURRENT (2026-07-20 redesign): structural mutation from any
-         *  thread; iteration/copies are weakly consistent and can never throw.
+        /** Structural mutation from any thread, with the original weakly
+         *  consistent CHM encounter order and a bounded pending lookup.
          *  Record lifecycle safety lives in the per-record CAS transitions. */
-        final ConcurrentHashMap<Long, Rec> records = new ConcurrentHashMap<>();
+        final ChunkDeliveryRecords<Rec> records = new ChunkDeliveryRecords<>();
         final ChunkDeliveryCandidates<Rec> candidates = new ChunkDeliveryCandidates<>(
                 records.values(), r -> r.chunkKey, Rec::isTerminal);
         /** Batch obligations stay physical-Main-owned: island ingress records
@@ -875,7 +875,7 @@ public final class ChunkDelivery {
 
     // ------------------------------------------------------------------
     // Concurrency model (2026-07-20 v2 — concurrent redesign): delivery state
-    // is mutated from ANY thread. PlayerState.records is a ConcurrentHashMap
+    // is mutated from ANY thread. PlayerState.records uses a ConcurrentHashMap
     // (weakly-consistent iteration — copying can never throw); every record
     // state edge is a CAS with edge-owned cleanup (see Rec.cas/retire); the
     // shared snapshot cache was already concurrent+refcounted. The batcher,
@@ -969,9 +969,8 @@ public final class ChunkDelivery {
         ps.level = lvl;
         long key = chunk.getPos().pack();
         long trackingGen = ps.trackingGen.get();
-        Rec[] installed = new Rec[1];
         boolean[] replacedLive = new boolean[1];
-        ps.records.compute(key, (ignored, old) -> {
+        Rec r = ps.records.compute(key, (ignored, old) -> {
             Rec next = new Rec(ps, key, trackingGen);
             if (old != null) {
                 // The CHM key transaction prevents drop from observing the
@@ -982,11 +981,9 @@ public final class ChunkDelivery {
                 replacedLive[0] = !old.isTerminal();
                 next.clientMayHaveChunk = retire(old, St.REPLACED);
             }
-            installed[0] = next;
             return next;
         });
         ps.candidates.changed();
-        Rec r = installed[0];
         if (replacedLive[0]) {
             ps.replaced.incrementAndGet();
         }

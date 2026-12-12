@@ -419,6 +419,15 @@ public final class Region {
         }
     }
 
+    /** Only for an authenticated coordinator after its queue join. An empty
+     * halo can be sealing for the first time, before sealedDoneEpoch is visible.
+     * A stale queue consumer cannot enter a body on the far side of the seal. */
+    boolean transientJoinedClaim(Thread coordinator, long epoch) {
+        Object holder = currentWorker.get();
+        return holder == null || holder == DONE_SEAL
+                || holder instanceof Thread && holder != coordinator && hasSealedDone(epoch);
+    }
+
     /** Open one attempt/transaction only on the pre-rebase side of the cut. */
     private boolean tryOpenClaimTransaction() {
         for (;;) {

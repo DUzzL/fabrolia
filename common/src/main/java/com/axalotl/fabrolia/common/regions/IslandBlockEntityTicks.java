@@ -446,7 +446,7 @@ public final class IslandBlockEntityTicks {
             int workerRunners = Math.min(slices.size(), Math.max(1, RegionScheduler.workerCount()));
             for (int i = 0; i < workerRunners && !gate.failed(); i++) {
                 try {
-                    RegionScheduler.enqueueGlobal(runner);
+                    RegionScheduler.enqueueOwnedGroup(runner);
                 } catch (Throwable submissionFailure) {
                     gate.failAndSelect(submissionFailure);
                     break;
@@ -542,18 +542,6 @@ public final class IslandBlockEntityTicks {
         }
     }
 
-    /**
-     * Tick all BEs in one cell list.
-     *
-     * <p>{@code getPos() == null} means Lithium's sleeping stub
-     * ({@code SLEEPING_BLOCK_ENTITY_TICKER}: isRemoved=false, getPos=null) —
-     * skip the tick but NEVER treat it as removed; the wrapper must survive
-     * (in the vanilla list AND in its cell) for {@code wakeUpNow()} to rebind
-     * it. Vanilla's removed shim ({@code NULL_TICKER}) reports isRemoved=true
-     * with pos=BlockPos.ZERO, so genuine removals always take the isRemoved
-     * branch.
-     */
-
     private static void tickSlice(java.util.List<TickingBlockEntity> slice,
                                   java.util.Queue<TickingBlockEntity> removed,
                                   ChunkTickGate tickable) {
@@ -582,11 +570,13 @@ public final class IslandBlockEntityTicks {
         }
         if (t.isRemoved()) { removed.add(t); return; }
         BlockPos pos = t.getPos();
-        if (pos == null) return; // Lithium sleeping stub — keep it, it wakes later
+        if (pos == null) return; // A positionless ticker cannot be admitted, but is not removed.
         if (tickable.ticks(ChunkPos.pack(pos))) {
-            // Lithium 0.27 stamps the wrapper right before tick() inside Level.tickBlockEntities.
-            LithiumBlockEntityTickTime.stamp(t, tickable);
-            RegionScheduler.runSuccessBodyIfHealthy(t::tick);
+            RegionScheduler.runSuccessBodyIfHealthy(() -> {
+                // Mirror Lithium's Level.tickBlockEntities hook, including sleeping wrappers.
+                LithiumBlockEntityTickTime.stamp(t, tickable);
+                t.tick();
+            });
         }
     }
 

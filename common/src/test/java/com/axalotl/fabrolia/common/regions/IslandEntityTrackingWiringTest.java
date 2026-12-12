@@ -48,7 +48,7 @@ class IslandEntityTrackingWiringTest {
     private static final String PAIRING_INTENT = PENDING_PAIRING + "$Intent";
     /** Identity-keyed, insertion-ordered: O(1) per-viewer coalescing with FIFO commit. */
     private static final String PENDING_QUEUE =
-            "it/unimi/dsi/fastutil/objects/Reference2ReferenceLinkedOpenHashMap";
+            "com/axalotl/fabrolia/common/regions/IslandPairingQueue";
     private static final String P_ISLAND =
             "com/axalotl/fabrolia/common/regions/IslandRegistry$PIsland";
     private static final String REGIONIZED_SERVER =
@@ -297,29 +297,21 @@ class IslandEntityTrackingWiringTest {
         assertEquals(0, typeCount(queueBulk, Opcodes.NEW, PENDING_PAIRING),
                 "bulk staging must never expand all players into per-session records");
 
-        assertEquals(1, callCount(queue, "java/util/Set", "contains"),
-                "seenBy selects ADD versus REVALIDATE for the exact listener");
         int queuedEntity = fieldReadIndex(queue, TRACKED_ENTITY_MIXIN, "entity");
         int queuedSelfReject = referenceCompareIndexAfter(queue, queuedEntity);
-        int queuedVisibility = callIndex(queue, "java/util/Set", "contains",
-                "(Ljava/lang/Object;)Z");
+        int queuedLookup = callIndex(queue, PENDING_QUEUE, "get",
+                "(Ljava/lang/Object;)Ljava/lang/Object;");
         assertTrue(queuedEntity >= 0 && queuedSelfReject > queuedEntity
-                        && queuedVisibility > queuedSelfReject,
+                        && queuedLookup > queuedSelfReject,
                 "the tracked ServerPlayer itself is never converted into pending seenBy "
                         + "membership; self publication is a persistent-clock concern");
         assertEquals(1, callCount(queue, PENDING_PAIRING, "matchesExactly"),
                 "pending deduplication must include the exact listener session");
-        assertEquals(2, typeCount(queue, Opcodes.NEW, PENDING_PAIRING),
-                "an intent change replaces the record while a new session appends one");
         assertEquals(1, callCount(queue, PENDING_QUEUE, "get"));
         assertEquals(1, callCount(queue, PENDING_QUEUE, "put"),
                 "an intent change keeps the session's queue position");
         assertEquals(1, callCount(queue, PENDING_QUEUE, "putAndMoveToLast"),
                 "a new identity, or a defensively tolerated rebound session, takes the tail");
-        assertEquals(1, fieldOpcodeCount(queue, Opcodes.GETSTATIC,
-                PAIRING_INTENT, "ADD"));
-        assertEquals(1, fieldOpcodeCount(queue, Opcodes.GETSTATIC,
-                PAIRING_INTENT, "REVALIDATE"));
 
         assertEquals(1, callCount(queueRemoval, PENDING_QUEUE, "remove"),
                 "desired-ABSENT first coalesces every obligation for the player identity");
@@ -1042,21 +1034,12 @@ class IslandEntityTrackingWiringTest {
                         + ";Ljava/lang/Runnable;)V");
         int lockProof = callIndex(admittedCommit, "java/lang/Thread", "holdsLock",
                 "(Ljava/lang/Object;)Z");
-        int enter = callIndex(admittedCommit, "java/lang/ThreadLocal", "set", null);
         int body = callIndex(admittedCommit, "java/lang/Runnable", "run", "()V");
-        // Cleared with set(null), not remove(): a removed entry is re-created by
-        // every later get() on the hot tracking path.
-        int leave = callIndexAfter(admittedCommit, "java/lang/ThreadLocal", "set", null, body);
-        assertTrue(lockProof >= 0 && enter > lockProof && body > enter && leave > body,
-                "PairingCommit must cover the transformed update/remove body under the exact "
-                        + "tracker lock");
+        assertTrue(lockProof >= 0 && body > lockProof,
+                "the transformed update/remove body requires the exact tracker lock");
         assertEquals(0, callCount(admittedCommit, REGION_SCHEDULER,
                 "runSuccessBodyIfHealthy"),
                 "an already-detached pairing body must not face a second refusal cut");
-        assertEquals(2, callCount(admittedCommit, "java/lang/ThreadLocal", "set"),
-                "the unified cleanup edge must clear PairingCommit after either outcome");
-        assertEquals(0, callCount(admittedCommit, "java/lang/ThreadLocal", "remove"),
-                "PairingCommit is cleared with set(null); remove() re-creates the entry");
 
         MethodNode mainOwned = method(tracking, "mainOwnedEntityType",
                 "(Lnet/minecraft/world/entity/Entity;)Z");
@@ -1139,7 +1122,7 @@ class IslandEntityTrackingWiringTest {
                 field(pending, "listener").desc);
         assertEquals("L" + PAIRING_INTENT + ";", field(pending, "intent").desc);
         ClassNode intent = readClass(PAIRING_INTENT);
-        for (String name : List.of("ADD", "REVALIDATE", "REMOVE")) {
+        for (String name : List.of("PRESENT", "REMOVE")) {
             FieldNode constant = field(intent, name);
             assertEquals("L" + PAIRING_INTENT + ";", constant.desc);
             assertTrue((constant.access & (Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC

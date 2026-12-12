@@ -371,6 +371,9 @@ public final class OrderIds {
     public static long completionDeadline(IslandRegistry.PIsland island, long completed, long next, long end,
                                           long tickNanos, boolean chain) {
         if (MainClock.ENABLED && !chain) {
+            // The published tick is an upper bound, not permission to accelerate
+            // a slower island (including a slower cross-dimension pair).
+            if (tickNanos > TemporalControl.globalIslandTargetNanos) return next;
             long kept = MainClock.deadlineAfter(completed, Long.MIN_VALUE);
             if (kept != Long.MIN_VALUE) return kept;
         }
@@ -554,7 +557,9 @@ public final class OrderIds {
     private static long sourceOrder(IslandState state) {
         if (state.phase != ENTITIES && state.phase != BLOCK_ENTITIES) return Long.MAX_VALUE;
         RegionWorkerThread worker = (RegionWorkerThread) Thread.currentThread();
-        EpochDomain domain = worker.currentDomain;
+        // currentIsland already authenticated this unit. A thief may be
+        // coordinating a different island outside the joined member body.
+        EpochDomain domain = worker.currentRegion == null ? worker.currentDomain : worker.currentRegion.domain;
         if (domain == null || domain.owner == null || state(domain.owner) != state) return Long.MAX_VALUE;
         return EXECUTION.get().source;
     }

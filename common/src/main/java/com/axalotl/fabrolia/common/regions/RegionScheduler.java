@@ -8,6 +8,7 @@ import net.minecraft.server.TickTask;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.level.ChunkPos;
+import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.entity.TickingBlockEntity;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -154,6 +155,7 @@ public final class RegionScheduler {
         // bodies of this tick here, before the next tick's #tick head.
         AsyncIslandPlayerTicks.landBeforeConnections(mcServer);
         drainReadyMainTracking();
+        FlatOwnerTasks.drainSharedAtTickBoundary(mcServer);
         while (true) {
             DeferredLifecycleTransition task;
             synchronized (DEFERRED_LIFECYCLE_LOCK) {
@@ -186,7 +188,7 @@ public final class RegionScheduler {
                 || !RegionalPlayerEntityTicksV2
                 .schedulerLifecycleTransitionAllowed(mcServer)
                 || RegionWorkerPool.currentThreadCausalOwnerOrNull() != null
-                || IslandCommands.fenceWindowHeld()) {
+                || IslandCommands.fenceWindowHeld() || IslandCommands.mainHoldsAnyClaim()) {
             throw new IllegalStateException(
                     "deferred region lifecycle drain lost its post-tick physical-Main boundary");
         }
@@ -248,8 +250,12 @@ public final class RegionScheduler {
     }
 
     public static boolean isActive() { return active; }
+    static boolean acceptsSharedOwnerTasks() { return accepting; }
     public static MinecraftServer getServer() { return server; }
-    public static int workerCount() { return pool == null ? 0 : pool.size(); }
+    public static int workerCount() {
+        RegionWorkerPool current = pool;
+        return current == null ? 0 : current.size();
+    }
     public static RegionGrid grid() { return grid; }
 
     /**
@@ -323,6 +329,9 @@ public final class RegionScheduler {
             throw new IllegalStateException(
                     "RegionScheduler.start requires physical main between server-tick phases");
         }
+        if (ParallelProcessor.serverStopping(mcServer)) {
+            throw new IllegalStateException("region scheduler cannot start during server shutdown");
+        }
         boolean regionThreadingEnabled = callSuccessBooleanIfHealthy(() -> {
             if (!FabroliaConfig.enableRegionThreading) {
                 LOGGER.debug("RegionScheduler: enableRegionThreading=false, scheduler dormant");
@@ -391,6 +400,7 @@ public final class RegionScheduler {
                     startedLevels.put(lvl, rs);
                     final int[] count = {0};
                     lvl.entityTickList.forEach(e -> { rs.indexAdd(e); count[0]++; });
+                    rs.seedTrackedCopper();
                     bootstrapped += count[0];
                     var rta = (RegionTickingAccess) lvl.getChunkSource().chunkMap;
                     for (net.minecraft.server.level.ChunkHolder h : rta.fabrolia$visibleHolders()) {
@@ -435,11 +445,12 @@ public final class RegionScheduler {
                 });
             }
             runSuccessBodyIfHealthy(() -> LOGGER.warn(
-                    "RegionScheduler: ACTIVE with {} workers, grid shift={} ({}x{} chunks/region) — "
+                    "RegionScheduler: ACTIVE with {} workers, grid shift={} ({}x{} chunks/region), clock={} — "
                             + "experimental Fabrolia region threading. Report issues at "
                             + "https://github.com/DUzzL/fabrolia/issues with [region] tag",
                     n, buildDraft.grid.shift,
-                    1 << buildDraft.grid.shift, 1 << buildDraft.grid.shift));
+                    1 << buildDraft.grid.shift, 1 << buildDraft.grid.shift,
+                    FabroliaConfig.asyncIslands ? "independent (experimental)" : "shared"));
             boolean playerTickPreferenceApplied = callSuccessBooleanIfHealthy(
                     () -> RegionalPlayerEntityTicksV2.applyConfiguredPreference(mcServer));
             runSuccessBodyIfHealthy(() -> {
@@ -469,6 +480,7 @@ public final class RegionScheduler {
         }
 
         accepting = false;
+        failure = FlatOwnerTasks.cancelFailedRegionCut(mcServer, failure);
         if (startedPool != null) {
             try {
                 startedPool.stop();
@@ -622,15 +634,17 @@ public final class RegionScheduler {
         // where the pacer is intentionally neither Main nor a pool worker.
         try {
             TemporalControl.drainPacer();
-        } catch (Throwable pacerStopFailure) {
-            stopFailure = FailStops.mergeFailureCapped(stopFailure, pacerStopFailure);
+            if (!failedGeneration && stoppingPool != null) FlatOwnerTasks.drainBeforeRegionStop(server);
+        } catch (Throwable retirementFailure) {
+            stopFailure = FailStops.mergeFailureCapped(stopFailure, retirementFailure);
             if (stoppingPool != null) {
-                stoppingPool.publishFatalFailure(pacerStopFailure);
+                stoppingPool.publishFatalFailure(retirementFailure);
                 stopFailure = FailStops.mergeFailureCapped(
                         stoppingPool.fatalFailureOrNull(), stopFailure);
             }
             failedGeneration = true;
         }
+        if (failedGeneration) stopFailure = FlatOwnerTasks.cancelFailedRegionCut(server, stopFailure);
 
         // The pacer join above is bounded by that daemon alone; it does not wait
         // for pool work. Any unrelated root which entered in this short interval
@@ -1164,15 +1178,15 @@ public final class RegionScheduler {
      * {@link #resumeExactPlayerTurn()}.
      */
     public static void pauseExactPlayerTurn() {
-        pauseExactPlayerTurn(false);
+        pauseExactPlayerTurn(false, null);
     }
 
     /** Retain next-unit FIFO; false defers preparation until routed Main work can finish. */
     static boolean pauseMainPreparationTurn() {
-        return pauseExactPlayerTurn(true);
+        return pauseExactPlayerTurn(true, null);
     }
 
-    private static boolean pauseExactPlayerTurn(boolean retainQueuedRegions) {
+    private static boolean pauseExactPlayerTurn(boolean retainQueuedRegions, BooleanSupplier yieldWhileBusy) {
         RegionWorkerPool current = pool;
         if (!active || current == null) {
             throw new IllegalStateException("exact player turn requires a live region pool");
@@ -1210,9 +1224,58 @@ public final class RegionScheduler {
                 IslandCommands.drainRoutedBatch();
             }
         };
-        if (retainQueuedRegions) return current.pauseMainPreparationAndAwait(progress);
+        if (retainQueuedRegions) return current.pauseMainPreparationAndAwait(progress, yieldWhileBusy);
         current.pauseExactTurnAndAwait(progress);
         return true;
+    }
+
+    /** Physical Main, outside a long-lived scheduler permit. Retain unpaid region entries;
+     * finish accepted routed bodies before retrying. Only release a fence acquired here. */
+    static void runSharedClockTurn(Runnable body) {
+        runExclusiveTurn(body, null);
+    }
+
+    /** Only a nonempty external cut asks for this turn. An already running two-island
+     * operation can finish at its own pace without holding back unrelated island units. */
+    static void runPostTickCallbackTurn(Runnable body) {
+        runExclusiveTurn(body, RegionScheduler::hasBorrowedContainerIsland);
+    }
+
+    private static boolean hasBorrowedContainerIsland() {
+        for (RegionizedServer rs : PER_LEVEL.values()) {
+            var islands = rs.islandRegistry.identitySnapshot();
+            for (int i = 0; i < islands.size(); i++) {
+                if (islands.get(i).containerClaimSource != null) return true;
+            }
+        }
+        return false;
+    }
+
+    private static void runExclusiveTurn(Runnable body, BooleanSupplier yieldWhileBusy) {
+        boolean acquired = false;
+        Throwable failure = null;
+        try {
+            if (!ownsExactExecutionTurn()) {
+                if (yieldWhileBusy != null && yieldWhileBusy.getAsBoolean()) return;
+                while (!pauseExactPlayerTurn(true, yieldWhileBusy)) {
+                    if (yieldWhileBusy != null && yieldWhileBusy.getAsBoolean()) return;
+                    IslandCommands.drainRoutedBatch();
+                }
+                acquired = true;
+            }
+            body.run();
+        } catch (Throwable thrown) {
+            failure = publishFatalAndSelectWinner(thrown);
+        } finally {
+            if (acquired) {
+                try {
+                    resumeExactPlayerTurn();
+                } catch (Throwable cleanup) {
+                    failure = publishFatalAndSelectWinner(FailStops.mergeFailureCapped(failure, cleanup));
+                }
+            }
+        }
+        if (failure != null) FailStops.<RuntimeException>rethrow(failure);
     }
 
     public static void resumeExactPlayerTurn() {
@@ -1253,6 +1316,9 @@ public final class RegionScheduler {
         RegionizedServer runtime = PER_LEVEL.get(level);
         if (ownsRuntimeGeneration(runtime)) {
             if (runtime.currentThreadHoldsAllClaims()) return true;
+            if (caller instanceof RegionWorkerThread worker && worker.exclusiveEntityPhase != null) {
+                return worker.exclusiveEntityPhase.ownsTarget(level, pos);
+            }
             long chunk = ChunkPos.pack(pos);
             Region target = runtime.regionizer().peekRegionForChunk(chunk);
             EpochDomain domain = null;
@@ -1277,7 +1343,7 @@ public final class RegionScheduler {
                     && owner.domainLevel() == level && !owner.retired) {
                 if (physicalMain && IslandCommands.mainHolds(owner)) return true;
                 if (caller instanceof RegionWorkerThread worker
-                        && worker.currentRegion == null
+                        && !worker.islandDispatchInFlight && worker.currentRegion == null
                         && worker.currentDomain == domain
                         && owner.unitClaim.get() && owner.claimHolder == caller
                         && domain.entityPending.get() == 0
@@ -1295,6 +1361,7 @@ public final class RegionScheduler {
             }
         }
         // Server-thread identity alone does not fence region workers.
+        if (physicalMain && pool == null && transitionPool == null && FlatOwnerTasks.ownsFinalCallback(level)) return true;
         if (physicalServer != null && physicalServer == server && physicalMain) {
             return ownsExactExecutionTurn();
         }
@@ -1398,6 +1465,24 @@ public final class RegionScheduler {
     // Region-owned entity index maintenance (EntityTickListMixin forwards here)
     // ---------------------------------------------------------------------
 
+    /** Internal mixin hook: prepare the canonical membership CAS before entering the list monitor. */
+    public static EntityTickLease canonicalTickListLease(Object tickList, Entity entity, Level level) {
+        return level instanceof ServerLevel serverLevel && tickList == serverLevel.entityTickList
+                ? ((ParallelProcessor.TickGuard) entity).fabrolia$tickLease() : null;
+    }
+
+    /** The exact source cut, never a guess based on a destination cell's current claimant. */
+    public static Object parallelEntityRootCut(Level level) {
+        if (Thread.currentThread() instanceof RegionWorkerThread worker) {
+            Region source = worker.parallelEntityBody;
+            if (source != null && source.level == level && worker.currentRegion == source
+                    && source.currentWorker() == worker && !CrossDimArrivals.PUBLISHING.get()) {
+                return worker.parallelEntityRootCut;
+            }
+        }
+        return null;
+    }
+
     public static void onEntityAdd(Entity e) {
         if (!active) return;
         if (!(e.level() instanceof ServerLevel sl)) return;
@@ -1477,10 +1562,17 @@ public final class RegionScheduler {
     private record MainSyncTask(Entity entity, Entity vehicle, RegionWorkerPool.ExternalPermit permit,
                                 BooleanSupplier admission, Runnable completion,
                                 boolean vanillaGuarded, boolean allIslandsFenced,
-                                long publishedNanos) implements Runnable {
+                                ServerLevel joinLevel, long publishedNanos) implements Runnable {
         MainSyncTask withAllIslandsFenced() {
             return new MainSyncTask(entity, vehicle, permit, admission, completion,
-                    vanillaGuarded, true, publishedNanos);
+                    vanillaGuarded, true, joinLevel, publishedNanos);
+        }
+
+        boolean awaitsGlobalJoin() {
+            if (joinLevel == null) return false;
+            if (!globalWorkJoined(joinLevel)) return true;
+            return entity.level() instanceof ServerLevel current && current != joinLevel
+                    && !globalWorkJoined(current);
         }
 
         @Override
@@ -1536,6 +1628,24 @@ public final class RegionScheduler {
         return true;
     }
 
+    /** A vehicle can acquire a rider after the root's original admission. Never restart
+     * the vehicle or tick an unprotected rider on its helper's authority. */
+    public static boolean deferUnclaimedCopperPassenger(Entity vehicle, Entity passenger) {
+        if (!(passenger.level() instanceof ServerLevel level)) return false;
+        if (Thread.currentThread() instanceof RegionWorkerThread worker) {
+            if (!ParallelProcessor.containsCopperGolemTree(passenger)) return false;
+            var runtime = publishedForLevel(level);
+            EpochDomain domain = worker.currentRegion != null ? worker.currentRegion.domain : worker.currentDomain;
+            if (runtime == null || !runtime.asyncActive || (domain != null
+                    && !CopperIslandClaims.treeNeedsMain(runtime, domain.owner, passenger))) return false;
+        } else if (!RegionalPlayerEntityTicksV2.isPhysicalServerThread(level.getServer())
+                || globalWorkJoined(level) || !ParallelProcessor.containsCopperGolemTree(passenger)) {
+            return false;
+        }
+        publishMainSync(passenger, vehicle, () -> true, null, false, true, level);
+        return true;
+    }
+
     /** A ServerPlayer in the subtree whose state the current thread may not mutate. */
     private static boolean containsForeignPlayer(Entity entity) {
         if (entity instanceof net.minecraft.server.level.ServerPlayer player
@@ -1569,6 +1679,17 @@ public final class RegionScheduler {
         queueMainSyncTick(e, null, admission, completion, false, true);
     }
 
+    /** An unproved copper footprint can include ownerless global cells as well as islands. */
+    static void queueMainSyncJoinedTick(Entity entity, BooleanSupplier admission, Runnable completion) {
+        publishMainSync(entity, null, admission, completion, false, true, (ServerLevel) entity.level());
+    }
+
+    /** Physical Main only: island claims alone do not join the level's global callbacks. */
+    static boolean globalWorkJoined(ServerLevel level) {
+        var runtime = publishedForLevel(level);
+        return runtime == null || !runtime.globalPreEntityWorkPending;
+    }
+
     /**
      * Publishes a Main-owned entity body with a completion edge which runs on
      * physical Main after the body but before its pool obligation is released.  A5 uses
@@ -1581,6 +1702,12 @@ public final class RegionScheduler {
     private static void queueMainSyncTick(Entity e, Entity vehicle, BooleanSupplier admission,
                                           Runnable completion, boolean vanillaGuarded,
                                           boolean allIslandsFenced) {
+        publishMainSync(e, vehicle, admission, completion, vanillaGuarded, allIslandsFenced, null);
+    }
+
+    private static void publishMainSync(Entity e, Entity vehicle, BooleanSupplier admission,
+                                        Runnable completion, boolean vanillaGuarded, boolean allIslandsFenced,
+                                        ServerLevel joinLevel) {
         if (admission == null) throw new NullPointerException("admission");
         RegionWorkerPool owner = pool;
         if (owner == null) {
@@ -1588,7 +1715,7 @@ public final class RegionScheduler {
         }
         if (!owner.publishExternalRoot(permit ->
                 MAIN_SYNC.add(new MainSyncTask(e, vehicle, permit, admission, completion,
-                        vanillaGuarded, allIslandsFenced, System.nanoTime())))) {
+                        vanillaGuarded, allIslandsFenced, joinLevel, System.nanoTime())))) {
             throw new IllegalStateException("MAIN_SYNC publication rejected by worker-pool lifecycle");
         }
     }
@@ -2001,6 +2128,17 @@ public final class RegionScheduler {
 
     private enum DrainMode { COMPLETE, READY, OVERDUE, OUT_OF_PHASE }
 
+    /** Wait for global work before reading a late rider's footprint. This is not an
+     * all-island claim: an ordinary Main-only golem acquires just its actual owners. */
+    private static MainSyncTask joinLateCopperTree(MainSyncTask task) {
+        if (task.joinLevel() == null && task.entity().level() instanceof ServerLevel level
+                && ParallelProcessor.containsCopperGolemTree(task.entity())) {
+            return new MainSyncTask(task.entity(), task.vehicle(), task.permit(), task.admission(),
+                    task.completion(), task.vanillaGuarded(), task.allIslandsFenced(), level, task.publishedNanos());
+        }
+        return task;
+    }
+
     /**
      * Decided on Main when the task is polled: a tree whose player still points into
      * another island ({@link PlayerRemoteState}) is served as a fenced task, in queue
@@ -2019,8 +2157,12 @@ public final class RegionScheduler {
 
     /** Main-confined nesting depth of MAIN_SYNC drains (a body may drain again). */
     private static int mainSyncDrainDepth;
+    // A fenced head is detached while earlier island buckets are serviced.
+    // A nested pump must not see the suffix without its FIFO barrier.
+    private static boolean flushingBeforeMainSyncFence;
 
     private static boolean drainMainSyncTicks(DrainMode mode) {
+        if (flushingBeforeMainSyncFence) return false;
         if (MAIN_SYNC.isEmpty()) {
             // Nothing queued and no outer drain holding detached tasks: no
             // standing service request may outlive the work it was raised for
@@ -2029,11 +2171,22 @@ public final class RegionScheduler {
             return false;
         }
         if (!MAIN_CLAIM_BATCHING) {
+            boolean ran = false;
             MainSyncTask queued;
             while ((queued = MAIN_SYNC.poll()) != null) {
+                try {
+                    queued = joinLateCopperTree(queued);
+                    if (queued.awaitsGlobalJoin()) {
+                        MAIN_SYNC.addFirst(queued);
+                        break;
+                    }
+                } catch (Throwable failure) {
+                    FailStops.<RuntimeException>rethrow(cancelQueuedMainSync(queued, publishFatalAndSelectWinner(failure)));
+                }
                 runOneMainSync(fenceRemotePlayerState(queued));
+                ran = true;
             }
-            return true;
+            return ran;
         }
         mainSyncDrainDepth++;
         try {
@@ -2059,24 +2212,32 @@ public final class RegionScheduler {
         boolean ran = false;
         MainSyncTask queued;
         while ((queued = MAIN_SYNC.poll()) != null) {
-            queued = fenceRemotePlayerState(queued);
-            if (queued.allIslandsFenced()) {
+            try {
+                queued = joinLateCopperTree(queued);
+                queued = fenceRemotePlayerState(queued);
+            } catch (Throwable failure) {
+                buckets.abort(cancelQueuedMainSync(queued, publishFatalAndSelectWinner(failure)));
+            }
+            if (queued.allIslandsFenced() || queued.awaitsGlobalJoin()) {
                 if (mode == DrainMode.OUT_OF_PHASE) {
                     // Serve only the islands queued before it; the fenced body
                     // and everything after it wait for an entity-phase drain.
-                    // It is republished only after those buckets ran, so a
-                    // nested drain from a body or tail cannot overtake them.
+                    // A nested drain must not overtake the detached copper barrier.
+                    flushingBeforeMainSyncFence = queued.joinLevel() != null;
                     try {
                         ran |= buckets.flushIdleIslands(true);
                     } finally {
+                        flushingBeforeMainSyncFence = false;
                         MAIN_SYNC.addFirst(queued);
                         requeueMainSync(buckets.drainRemaining());
                     }
                     return ran;
                 }
                 boolean blocked = false;
+                flushingBeforeMainSyncFence = queued.joinLevel() != null;
                 try {
                     if (mode == DrainMode.COMPLETE) {
+                        ran |= !buckets.isEmpty();
                         buckets.flush();
                     } else {
                         // The ready and tail drains never wait. A busy earlier
@@ -2087,19 +2248,28 @@ public final class RegionScheduler {
                                 : buckets.flushReady();
                         blocked = !buckets.isEmpty();
                     }
+                    blocked |= queued.awaitsGlobalJoin();
                 } catch (Throwable thrown) {
                     // The fenced task is already out of the queue: cancel its
                     // permit here, or the fail-stop sweep never sees it.
                     FailStops.<RuntimeException>rethrow(publishFatalAndSelectWinner(
                             cancelQueuedMainSync(queued, thrown)));
+                } finally {
+                    flushingBeforeMainSyncFence = false;
                 }
                 if (blocked) {
                     MAIN_SYNC.addFirst(queued);
                     requeueMainSync(buckets.drainRemaining());
                     return ran;
                 }
-                runOneMainSync(queued);
-                ran = true;
+                if (queued.allIslandsFenced()) {
+                    runOneMainSync(queued);
+                    ran = true;
+                } else {
+                    // A nested prefix drain completed the join. Preserve normal source
+                    // bucket admission rather than blocking READY on unrelated claims.
+                    buckets.add(mainClaimOwnerOf(queued.entity()), queued);
+                }
                 continue;
             }
             buckets.add(mainClaimOwnerOf(queued.entity()), queued);
@@ -2660,7 +2830,7 @@ public final class RegionScheduler {
                         boolean routed = IslandCommands.hasRoutedPending();
                         if (!routed) {
                             for (IslandRegistry.PIsland owner : buckets.keySet()) {
-                                if (owner.waitingOnRoutedCommand) { routed = true; break; }
+                                if (owner.hasRoutedWaiter()) { routed = true; break; }
                             }
                         }
                         if (routed) {
@@ -2669,7 +2839,8 @@ public final class RegionScheduler {
                         }
                         IslandRegistry.PIsland parked = null;
                         for (IslandRegistry.PIsland owner : buckets.keySet()) {
-                            if (owner.playerOrderParked) { parked = owner; break; }
+                            parked = owner.playerOrderWaiter();
+                            if (parked != null) break;
                         }
                         if (parked != null) {
                             // FIX11 c4: an island parked for the player order waits for
@@ -2913,20 +3084,24 @@ public final class RegionScheduler {
 
     /** Generic submit at (level, chunk). Inline under authenticated existing ownership. */
     public static void executeAt(ServerLevel level, ChunkPos pos, Runnable task) {
-        boolean exactRoot = ownsExactRootExecution(task);
+        executeAt(level, pos, null, task);
+    }
+
+    private static void executeAt(ServerLevel level, ChunkPos pos, Entity entity, Runnable task) {
         if (!active) {
-            MinecraftServer current = server;
-            if (current != null && !current.isSameThread()) {
-                throw new IllegalStateException(
-                        "region task submitted from a worker after scheduler admission closed");
-            }
-            runRootInlineIfHealthy(task);
+            FlatOwnerTasks.execute(level, pos, entity, task);
             return;
         }
+        boolean exactRoot = ownsExactRootExecution(task);
         RegionizedServer rs = forLevel(level);
         if (rs == null) {
             throw new IllegalStateException(
                     "region task targeted a level outside the active scheduler generation");
+        }
+        if (!FabroliaConfig.ALLOW_INDEPENDENT_CLOCKS && !rs.asyncActive && !exactRoot) {
+            if (ownsCurrentContext(level, pos.getWorldPosition())) runRootInlineIfHealthy(task);
+            else FlatOwnerTasks.postShared(level, pos, entity, task);
+            return;
         }
         // An idle eviction can retire the Region after lookup but before the pool's
         // in-lock ownsRuntime check. A fresh replacement starts with idleStreak=0, so one
@@ -3009,12 +3184,24 @@ public final class RegionScheduler {
     }
 
     public static void executeForEntity(Entity entity, Runnable task) {
-        if (!active) { runRootInlineIfHealthy(task); return; }
-        if (!(entity.level() instanceof ServerLevel sl)) {
+        java.util.Objects.requireNonNull(entity, "entity");
+        net.minecraft.world.level.Level level;
+        try {
+            level = entity.level();
+        } catch (Throwable unexpected) {
+            Throwable winner = publishFatalAndSelectWinner(unexpected);
+            FailStops.<RuntimeException>rethrow(cancelRejectedRoot(null, task, winner));
+            return;
+        }
+        if (!(level instanceof ServerLevel sl)) {
             runRootInlineIfHealthy(task);
             return;
         }
-        executeAt(sl, entity.chunkPosition(), task);
+        if (!active) {
+            FlatOwnerTasks.execute(sl, null, entity, task);
+            return;
+        }
+        executeAt(sl, entity.chunkPosition(), entity, task);
     }
 
     public static void wakeWorkers() {
@@ -3026,6 +3213,35 @@ public final class RegionScheduler {
     public static void wakeWorkers(int k) {
         RegionWorkerPool p = pool;
         if (p != null) p.wake(k);
+    }
+
+    /** Approximate diagnostic snapshot from a single pool generation. */
+    public static String workerActivity() {
+        RegionWorkerPool current;
+        synchronized (LIFECYCLE_LOCK) {
+            current = active ? pool : null;
+        }
+        return current == null ? "readySteals=0, unitResumes=0, remoteCalculations=0, "
+                + "sensorSorts=0, remoteSensorRuns=0"
+                : current.workerActivity();
+    }
+
+    @FunctionalInterface
+    public interface IntRangeTask {
+        void run(int fromInclusive, int toExclusive);
+    }
+
+    /**
+     * Run disjoint parts of a pure calculation on this same pool. False means
+     * nothing was published or executed. If accepted, all entered parts have
+     * physically returned before success or failure escapes to the caller.
+     * Bodies must use captured inputs and disjoint outputs, never world state.
+     */
+    public static boolean tryRunEntityCalculation(int size, int minimumBatch, IntRangeTask body) {
+        if (size < 0 || minimumBatch <= 0) throw new IllegalArgumentException("invalid calculation size");
+        java.util.Objects.requireNonNull(body);
+        RegionWorkerPool current = pool;
+        return active && current != null && current.tryRunEntityCalculation(size, minimumBatch, body);
     }
 
     /** Push a region onto the worker pool's ready-queue (O(1) claim path). */
@@ -3051,13 +3267,17 @@ public final class RegionScheduler {
      * rejection and stays loud.
      */
     static boolean tryEnqueueReady(Region r) {
+        return tryRearmReady(r, null, -1L);
+    }
+
+    static boolean tryRearmReady(Region r, EpochDomain source, long sourceEpoch) {
         RegionizedServer owner = PER_LEVEL.get(r.level);
         if (owner == null) {
             throw new IllegalStateException("stale region ready task crossed scheduler generation");
         }
         if (r.state() != RegionState.ACTIVE || !owner.ownsRegion(r)) return false;
         RegionWorkerPool p = pool;
-        if (p != null && p.enqueueReady(r)) return true;
+        if (p != null && p.rearmReady(r, source, sourceEpoch)) return true;
         if (r.state() != RegionState.ACTIVE || !owner.ownsRegion(r)) return false;
         throw new IllegalStateException("region ready task rejected by worker-pool lifecycle");
     }
@@ -3191,8 +3411,7 @@ public final class RegionScheduler {
         }
     }
 
-    private static Throwable cancelRejectedRoot(RegionWorkerPool owner, Runnable task,
-                                                Throwable primary) {
+    static Throwable cancelRejectedRoot(RegionWorkerPool owner, Runnable task, Throwable primary) {
         if (owner != null) return owner.cancelQueuedEntry(task, primary);
         Throwable failure = primary;
         if (task instanceof RegionTaskFanIn.CancellableQueueEntry cancellable) {
@@ -3206,7 +3425,7 @@ public final class RegionScheduler {
     }
 
     /** Inline roots still need the same atomic W-vs-entry cut as queued roots. */
-    private static void runRootInlineIfHealthy(Runnable task) {
+    static void runRootInlineIfHealthy(Runnable task) {
         try {
             runSuccessBodyIfHealthy(task);
         } catch (Throwable failure) {
@@ -3273,8 +3492,17 @@ public final class RegionScheduler {
         }
     }
 
-    /** Submit a pool-level region-group work unit (dispatch coalescing). */
+    /**
+     * Submit an unaddressed callback for a later exclusive physical-Main turn.
+     * Publication is not execution: even the Main owner of an in-progress operation
+     * must return before this callback enters. Use {@link #executeAt} for spatial work.
+     */
     public static void enqueueGlobal(Runnable task) {
+        FlatOwnerTasks.postUnaddressed(task);
+    }
+
+    /** Internal dispatch groups manage their own regions/slices and join within the phase. */
+    static void enqueueOwnedGroup(Runnable task) {
         if (ownsExactRootExecution(task)) {
             runRootInlineIfHealthy(task);
             return;
@@ -3372,10 +3600,7 @@ public final class RegionScheduler {
             return true;
         }
         RegionWorkerPool p = pool;
-        if (p != null && p.enqueueUnit(task)) {
-            p.wake(1);
-            return true;
-        }
+        if (p != null && p.enqueueUnit(task)) return true;
         Throwable fatal = p == null ? workerFailureOrNull() : p.fatalFailureOrNull();
         if (fatal != null) {
             FailStops.<RuntimeException>rethrow(
@@ -3408,10 +3633,7 @@ public final class RegionScheduler {
         synchronized (LIFECYCLE_LOCK) {
             if (!acceptsUnitForLocked(expected)) return false;
             RegionWorkerPool expectedPool = pool;
-            if (expectedPool.enqueueUnit(task)) {
-                expectedPool.wake(1);
-                return true;
-            }
+            if (expectedPool.enqueueUnit(task)) return true;
             Throwable failure = expectedPool.fatalFailureOrNull();
             if (failure == null) {
                 failure = new IllegalStateException(
@@ -3421,6 +3643,17 @@ public final class RegionScheduler {
             FailStops.<RuntimeException>rethrow(
                     cancelRejectedRoot(expectedPool, task, failure));
             return false;
+        }
+    }
+
+    static RegionWorkerPool.RetainedUnit retainUnit(
+            RegionizedServer expected, Runnable poll, Consumer<Throwable> abort) {
+        synchronized (LIFECYCLE_LOCK) {
+            RegionWorkerPool current = pool;
+            if (current == null || PER_LEVEL.get(expected.level) != expected) {
+                throw new IllegalStateException("retained island continuation crossed scheduler generation");
+            }
+            return current.retainUnit(poll, abort);
         }
     }
 
@@ -3445,7 +3678,7 @@ public final class RegionScheduler {
      * same wall tick. Live-runtime and wall-phase state are separate cuts.
      */
     static boolean asyncModeWantedAtLevelHead() {
-        return FabroliaConfig.asyncIslands
+        return FabroliaConfig.ALLOW_INDEPENDENT_CLOCKS && FabroliaConfig.asyncIslands
                 && !FabroliaConfig.asyncFailClosedTripped
                 && FabroliaConfig.regionEventScheduler
                 && FabroliaConfig.useRegionColorGate()

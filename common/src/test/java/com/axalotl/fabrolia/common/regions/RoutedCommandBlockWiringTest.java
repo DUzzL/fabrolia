@@ -25,7 +25,7 @@ class RoutedCommandBlockWiringTest {
                 "the routed batch has no fenceless lane");
         String drain = section(commands, "private static void fabrolia$drainRoutedBatchEntered",
                 "private static void execute");
-        int fence = drain.indexOf("quiesceAllExcept(null)");
+        int fence = drain.indexOf("acquireRoutedFence(Long.MAX_VALUE)");
         int firstExecute = drain.indexOf("execute(");
         assertTrue(fence > 0, "the routed batch takes the all-island fence");
         assertTrue(firstExecute > fence,
@@ -41,10 +41,16 @@ class RoutedCommandBlockWiringTest {
         String commands = source("common/regions/IslandCommands.java");
         String park = section(commands, "private static boolean routeAndPark",
                 "private static boolean parkCommandWaiterForGlobalFence");
-        assertTrue(park.contains("sv.schedule(new net.minecraft.server.TickTask(sv.getTickCount(), () -> {")
-                        && park.contains("if (!fut.isDone()) drainRoutedBatch(true);"),
-                "the routed drain nudge is a tick task skipped once its receipt is done");
+        assertTrue(park.contains("scheduleRoutedDrain(sv, fut, true)"),
+                "a routed command's self-nudge may lease at the tick-task boundary");
         assertFalse(park.contains("sv.execute("), "never execute the routed drain inline");
+
+        String helper = section(commands, "private static void scheduleRoutedDrain(",
+                "private static void fabrolia$drainRoutedBatchEntered(");
+        assertTrue(helper.contains("server.schedule(new TickTask(server.getTickCount(), () -> {")
+                        && helper.contains("if (!receipt.isDone()) drainRoutedBatch(mayLease);"),
+                "the routed drain nudge is a tick task skipped once its receipt is done");
+        assertFalse(helper.contains("server.execute("), "never execute the routed drain inline");
     }
 
     @Test

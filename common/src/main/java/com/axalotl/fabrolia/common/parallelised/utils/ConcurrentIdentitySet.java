@@ -24,7 +24,7 @@ public final class ConcurrentIdentitySet<E> extends AbstractSet<E> {
     @Override
     public boolean add(E element) {
         if (element == null) throw new NullPointerException("element");
-        return entries.putIfAbsent(new IdentityKey<>(element), Boolean.TRUE) == null;
+        return entries.putIfAbsent(IdentityKey.lookup(element), Boolean.TRUE) == null;
     }
 
     @Override
@@ -75,18 +75,27 @@ public final class ConcurrentIdentitySet<E> extends AbstractSet<E> {
         entries.clear();
     }
 
-    private static final class IdentityKey<E> {
+    /** Optional for frequently queried members. The immutable key belongs to
+     * the member, never to a particular set or to its current island. */
+    public interface Keyed {
+        IdentityKey<?> fabrolia$identityKey();
+    }
+
+    public static final class IdentityKey<E> {
         private final E referent;
         private final int hash;
 
-        private IdentityKey(E referent) {
+        public IdentityKey(E referent) {
             this.referent = referent;
             this.hash = System.identityHashCode(referent);
         }
 
-        @SuppressWarnings({"rawtypes", "unchecked"})
-        private static IdentityKey lookup(Object referent) {
-            return new IdentityKey(referent);
+        @SuppressWarnings("unchecked")
+        private static <E> IdentityKey<E> lookup(E referent) {
+            if (!(referent instanceof Keyed keyed)) return new IdentityKey<>(referent);
+            IdentityKey<?> key = keyed.fabrolia$identityKey();
+            if (key.referent != referent) throw new IllegalArgumentException("foreign identity key");
+            return (IdentityKey<E>) key;
         }
 
         @Override

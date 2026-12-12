@@ -46,7 +46,7 @@ public final class IslandEntityTracking {
     private static final ThreadLocal<IslandTrackedEntityAccess>
             POST_PHYSICS_CROSSING_PUBLISHING = new ThreadLocal<>();
     private static final ThreadLocal<PairingCommit> PAIRING_COMMIT =
-            new ThreadLocal<>();
+            ThreadLocal.withInitial(PairingCommit::new);
     private static final ThreadLocal<IslandTrackedEntityAccess> BULK_PAIRING_COMMIT =
             new ThreadLocal<>();
     /** Exact live ChunkMap tracker for a player's self-recipient publication. */
@@ -78,8 +78,12 @@ public final class IslandEntityTracking {
         }
     }
 
-    private record PairingCommit(IslandTrackedEntityAccess tracker,
-                                 IslandPendingPairing pending) {}
+    /** One non-nestable, synchronous scope per thread. Neither field may
+     * outlive the transformed update/remove callback, even on failure. */
+    private static final class PairingCommit {
+        IslandTrackedEntityAccess tracker;
+        IslandPendingPairing pending;
+    }
 
     private IslandEntityTracking() {}
 
@@ -100,10 +104,9 @@ public final class IslandEntityTracking {
         // A staged updatePlayer commit runs only after the exact tracker cache
         // was refreshed above. Installed VMP invokes sendChanges once more
         // before seenBy.add; suppress only that exact redundant call.
-        if (PAIRING_COMMIT.get() instanceof PairingCommit commit
-                && commit.tracker() == tracker
-                && commit.pending().intent()
-                != IslandPendingPairing.Intent.REMOVE) return Route.DROP;
+        PairingCommit commit = PAIRING_COMMIT.get();
+        if (commit.tracker == tracker
+                && commit.pending.intent() != IslandPendingPairing.Intent.REMOVE) return Route.DROP;
         if (BULK_PAIRING_COMMIT.get() == tracker) return Route.DROP;
         if (entity == null || entity.isRemoved()) return Route.DROP;
         if (deferPendingArrival(tracker, entity)) return Route.DROP;
@@ -394,7 +397,7 @@ public final class IslandEntityTracking {
             throw new IllegalStateException(
                     "bulk pairing commit without exact tracker authority");
         }
-        if (BULK_PAIRING_COMMIT.get() != null || PAIRING_COMMIT.get() != null) {
+        if (BULK_PAIRING_COMMIT.get() != null || PAIRING_COMMIT.get().tracker != null) {
             throw new IllegalStateException("nested bulk island pairing commit");
         }
         BULK_PAIRING_COMMIT.set(tracker);
@@ -443,7 +446,8 @@ public final class IslandEntityTracking {
                 scheduleMainPublication(tracker);
                 return;
             }
-            runtime.enterTrackingTopologyRouting();
+            boolean needsGate = !runtime.unitPinsTrackingTopology();
+            if (needsGate) runtime.enterTrackingTopologyRouting();
             try {
                 // Preserve staged membership on a live tracker already owned by the
                 // exact A5 session.  Its attached island-tail entry is the structural
@@ -478,7 +482,7 @@ public final class IslandEntityTracking {
                     scheduleMainPublication(tracker);
                 }
             } finally {
-                runtime.exitTrackingTopologyRouting();
+                if (needsGate) runtime.exitTrackingTopologyRouting();
             }
         }
     }
@@ -487,26 +491,26 @@ public final class IslandEntityTracking {
     public static boolean isPairingCommit(
             IslandTrackedEntityAccess tracker, ServerPlayer player) {
         PairingCommit commit = PAIRING_COMMIT.get();
-        return commit != null && commit.tracker() == tracker
-                && commit.pending().intent() != IslandPendingPairing.Intent.REMOVE
-                && commit.pending().player() == player;
+        return tracker != null && commit.tracker == tracker
+                && commit.pending.intent() != IslandPendingPairing.Intent.REMOVE
+                && commit.pending.player() == player;
     }
 
     /** Rechecks the captured listener immediately before vanilla/VMP re-entry. */
     public static boolean pairingCommitStillCurrent(
             IslandTrackedEntityAccess tracker, ServerPlayer player) {
         PairingCommit commit = PAIRING_COMMIT.get();
-        return commit != null && commit.tracker() == tracker
-                && commit.pending().intent() != IslandPendingPairing.Intent.REMOVE
-                && commit.pending().matchesExactly(player);
+        return tracker != null && commit.tracker == tracker
+                && commit.pending.intent() != IslandPendingPairing.Intent.REMOVE
+                && commit.pending.matchesExactly(player);
     }
 
     public static boolean isRemovalCommit(
             IslandTrackedEntityAccess tracker, ServerPlayer player) {
         PairingCommit commit = PAIRING_COMMIT.get();
-        return commit != null && commit.tracker() == tracker
-                && commit.pending().intent() == IslandPendingPairing.Intent.REMOVE
-                && commit.pending().matchesRemovalPlayer(player);
+        return tracker != null && commit.tracker == tracker
+                && commit.pending.intent() == IslandPendingPairing.Intent.REMOVE
+                && commit.pending.matchesRemovalPlayer(player);
     }
 
     /** Caller owns the exact tracker monitor and has refreshed its cache. */
@@ -532,23 +536,20 @@ public final class IslandEntityTracking {
             throw new IllegalStateException(
                     "pairing commit without exact tracker authority");
         }
-        if (PAIRING_COMMIT.get() != null) {
+        PairingCommit commit = PAIRING_COMMIT.get();
+        if (commit.tracker != null) {
             throw new IllegalStateException("nested island pairing commit");
         }
-        PAIRING_COMMIT.set(new PairingCommit(tracker, pending));
-        Throwable failure = null;
+        commit.pending = pending;
+        commit.tracker = tracker;
         try {
             body.run();
         } catch (Throwable thrown) {
-            failure = RegionScheduler.publishFatalAndSelectWinner(thrown);
+            FailStops.<RuntimeException>rethrow(RegionScheduler.publishFatalAndSelectWinner(thrown));
+        } finally {
+            commit.tracker = null;
+            commit.pending = null;
         }
-        try {
-            PAIRING_COMMIT.set(null);
-        } catch (Throwable cleanup) {
-            failure = RegionScheduler.publishFatalAndSelectWinner(
-                    FailStops.mergeFailure(failure, cleanup));
-        }
-        if (failure != null) FailStops.<RuntimeException>rethrow(failure);
     }
 
     /** Pure-vanilla first pairing does not call ServerEntity.sendChanges. */
@@ -561,7 +562,8 @@ public final class IslandEntityTracking {
         if (runtime == null || !runtime.asyncActive
                 || requiresPersistentMainPublisher(entity)) return;
         synchronized (tracker) {
-            runtime.enterTrackingTopologyRouting();
+            boolean needsGate = !runtime.unitPinsTrackingTopology();
+            if (needsGate) runtime.enterTrackingTopologyRouting();
             try {
                 if (tracker.fabrolia$islandTrackingState()
                         != IslandTrackedEntityAccess.TRACKING_ACTIVE
@@ -581,13 +583,18 @@ public final class IslandEntityTracking {
                     }
                     return;
                 }
-                if ((!tracker.fabrolia$hasIslandTrackingViewers()
-                        && !tracker.fabrolia$hasPendingIslandPairings())) return;
+                // After a real updatePlayer, the non-player branch only ever
+                // attaches; it never detaches. Recheck the live spatial owner
+                // and membership after the callback, under topology admission.
+                if (island != null && !island.retired && tracker.fabrolia$islandTrackingOwner() == island
+                        && island.pendingEntityUpdates.contains(tracker)) return;
+                if (!tracker.fabrolia$hasIslandTrackingViewers()
+                        && !tracker.fabrolia$hasPendingIslandPairings()) return;
                 if (eligibleNonPlayer(entity, island)) {
                     attach(tracker, island);
                 }
             } finally {
-                runtime.exitTrackingTopologyRouting();
+                if (needsGate) runtime.exitTrackingTopologyRouting();
             }
         }
     }
@@ -754,14 +761,13 @@ public final class IslandEntityTracking {
         // must first consume the replayed impulse and apply vanilla physics;
         // runLate publishes each exact tracker while its LATE_RUNNING permit is
         // still live. The identity snapshot also excludes a weak-set duplicate.
-        IslandTrackedEntityAccess[] deferredPlayers =
-                snapshotPendingRealPlayerTrackers(island);
+        var deferredPlayers = snapshotPendingRealPlayerTrackers(island);
         OwnedCells owned = new OwnedCells(runtime, island);
         for (IslandTrackedEntityAccess tracker : island.pendingEntityUpdates) {
             // Only real-player self trackers are ever deferred.
             if (deferredPlayers == null
                     || !(tracker.fabrolia$trackedEntity() instanceof ServerPlayer)
-                    || !containsIdentity(deferredPlayers, tracker)) {
+                    || !deferredPlayers.containsKey(tracker)) {
                 publishCurrent(runtime, island, tracker, owned);
             }
         }
@@ -1033,14 +1039,10 @@ public final class IslandEntityTracking {
         }
     }
 
-    /**
-     * Bounded deferral snapshot; one entry per exact current tracker identity,
-     * {@code null}-terminated. {@code null} when no tracker is deferred.
-     */
-    private static IslandTrackedEntityAccess[] snapshotPendingRealPlayerTrackers(
+    /** Membership only. Publication order still comes from the island, not the index. */
+    private static IdentityHashMap<IslandTrackedEntityAccess, Boolean> snapshotPendingRealPlayerTrackers(
             IslandRegistry.PIsland island) {
-        IslandTrackedEntityAccess[] snapshot = null;
-        int size = 0;
+        IdentityHashMap<IslandTrackedEntityAccess, Boolean> snapshot = null;
         for (AsyncIslandPlayerTicks.PendingLate pending : island.pendingPlayerLate) {
             boolean current;
             synchronized (pending.state) {
@@ -1062,27 +1064,12 @@ public final class IslandEntityTracking {
                                 RegionScheduler.publishFatalAndSelectWinner(new IllegalStateException(
                                         "real-player late publication lost its admitted cadence")));
                     }
-                    if (snapshot == null) {
-                        snapshot = new IslandTrackedEntityAccess[4];
-                    } else if (containsIdentity(snapshot, tracker)) {
-                        continue;
-                    } else if (size == snapshot.length) {
-                        snapshot = java.util.Arrays.copyOf(snapshot, size * 2);
-                    }
-                    snapshot[size++] = tracker;
+                    if (snapshot == null) snapshot = new IdentityHashMap<>();
+                    snapshot.put(tracker, Boolean.TRUE);
                 }
             }
         }
         return snapshot;
-    }
-
-    private static boolean containsIdentity(IslandTrackedEntityAccess[] snapshot,
-                                            IslandTrackedEntityAccess tracker) {
-        for (IslandTrackedEntityAccess entry : snapshot) {
-            if (entry == tracker) return true;
-            if (entry == null) return false;
-        }
-        return false;
     }
 
     /** True only for the exact queued EARLY_DONE token; caller owns its tracker. */
@@ -1263,13 +1250,15 @@ public final class IslandEntityTracking {
         return PostPhysicsResult.HANDOFF;
     }
 
-    /** Exact queued EARLY_DONE proof; caller owns pending.state. */
+    /**
+     * Both callers iterate pendingPlayerLate under the unit claim after the early
+     * producers joined and before runLate (its sole consumer). Queue membership
+     * is stable for this flush; the session and permit still need a locked recheck.
+     */
     private static boolean pendingRealPlayerBeforeLateCurrentLocked(
             AsyncIslandPlayerTicks.PendingLate pending,
             IslandRegistry.PIsland island) {
-        return AsyncIslandPlayerTicks.pendingRealPlayerBeforeLateInvariantLocked(
-                pending, island)
-                && island.pendingPlayerLate.contains(pending);
+        return AsyncIslandPlayerTicks.pendingRealPlayerBeforeLateInvariantLocked(pending, island);
     }
 
     /** Exact active LATE_RUNNING proof after listener.tick; caller owns pending.state. */
@@ -1287,6 +1276,17 @@ public final class IslandEntityTracking {
         return pendingRealPlayerAfterPhysicsPublicationIdentityCurrentLocked(
                 pending, island)
                 && pending.state.session.isRunningRealLate(pending.permit);
+    }
+
+    /**
+     * The same live proof before the late listener tick: a soft cut published between
+     * the early and the late half may enter the listener tick only when the
+     * post-physics publication will accept it afterwards. Caller owns pending.state.
+     */
+    static boolean pendingRealPlayerSoftLateLiveLocked(
+            AsyncIslandPlayerTicks.PendingLate pending,
+            IslandRegistry.PIsland island) {
+        return pendingRealPlayerAfterPhysicsPublicationIdentityCurrentLocked(pending, island);
     }
 
     /** Mutable live proof for a generic handoff or an authenticated soft mutation. */
@@ -1314,14 +1314,7 @@ public final class IslandEntityTracking {
         if (pending == null || island == null || !Thread.holdsLock(pending.state)
                 || pending.player == null || pending.listener == null
                 || pending.state.listenerGate != pending.listener
-                || pending.owner.playerIdentity() != pending.player
-                || pending.owner.listenerIdentity() != pending.listener
-                || pending.owner.islandIdentity() != island
-                || pending.owner.islandId() != island.id
-                || pending.owner.islandGeneration() != island.gen
-                || pending.owner.domainIdentity() != island.domain
-                || pending.owner.kind() != IslandPlayerTurnSession.PlayerKind.REAL
-                || !pending.permit.owner().matchesExactly(pending.owner)
+                || !pending.matchesSourceOwnerLocked(island)
                 || !pending.state.session.isRunningRealLate(pending.permit)) {
             return false;
         }
@@ -1376,15 +1369,7 @@ public final class IslandEntityTracking {
                 || !pending.state.eligible
                 || !allowHandoffRequest && pending.state.lifecycleInvalidated
                 || pending.state.mainDisconnectPending
-                || pending.owner.playerIdentity() != pending.player
-                || pending.owner.listenerIdentity() != pending.listener
-                || pending.owner.islandIdentity() != island
-                || pending.owner.islandId() != island.id
-                || pending.owner.islandGeneration() != island.gen
-                || pending.owner.domainIdentity() != island.domain
-                || pending.owner.kind()
-                != IslandPlayerTurnSession.PlayerKind.REAL
-                || !pending.permit.owner().matchesExactly(pending.owner)) return false;
+                || !pending.matchesSourceOwnerLocked(island)) return false;
         if (!(pending.listener instanceof AsyncIslandListenerAccess listenerAccess)
                 || listenerAccess.fabrolia$asyncIslandPlayerState()
                 != pending.state) return false;
@@ -2089,13 +2074,13 @@ public final class IslandEntityTracking {
                 || !AsyncIslandPlayerTicks.supportsIslandPlayerType(player)) return false;
         AsyncIslandPlayerTicks.PlayerState state = AsyncIslandPlayerTicks.state(player);
         synchronized (state) {
-            if (AsyncIslandPlayerTicks.ownsTrackingTopologyGap(player, tracker)) return true;
-            IslandPlayerTurnSession.View view = state.session.view();
-            IslandPlayerTurnSession.OwnerStamp owner = view.owner();
+            if (state.trackingTopologyGap != null
+                    && AsyncIslandPlayerTicks.ownsTrackingTopologyGap(player, tracker)) return true;
+            IslandPlayerTurnSession.OwnerStamp owner = state.session.ownerInPhase(
+                    AsyncIslandPlayerTicks::isIslandListenerOwnedPhase);
             if (owner == null || owner.playerIdentity() != player
                     || owner.listenerIdentity() != player.connection
                     || owner.kind() != AsyncIslandPlayerTicks.classifyPlayer(player)
-                    || !AsyncIslandPlayerTicks.isIslandListenerOwnedPhase(view.phase())
                     || state.mainDisconnectPending) return false;
             // Orderly retirement retains only an admission receipt, not a live
             // self-publication binding. The successor follows ordinary admission.

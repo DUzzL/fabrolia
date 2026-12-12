@@ -349,8 +349,7 @@ class ChunkBatchAckOwnershipTest {
         int physical = callIndex(track,
                 "com/axalotl/fabrolia/common/regions/RegionalPlayerEntityTicksV2",
                 "isPhysicalServerThread");
-        int retireSweep = callIndex(track, "java/util/concurrent/ConcurrentHashMap",
-                "clear");
+        int retireSweep = callIndex(track, DELIVERY + "Records", "clear");
         assertTrue(physical >= 0 && physical < retireSweep,
                 "cross-level epoch mutation must assert physical Main before its sweep");
         assertEquals(0, callCount(track, "java/util/ArrayDeque", "clear"),

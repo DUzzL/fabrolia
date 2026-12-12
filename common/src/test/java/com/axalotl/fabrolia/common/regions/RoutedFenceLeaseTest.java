@@ -80,7 +80,7 @@ class RoutedFenceLeaseTest {
         String commands = source("common/regions/IslandCommands.java");
         String drain = section(commands, "private static void fabrolia$drainRoutedBatchEntered",
                 "private static void execute");
-        int fence = drain.indexOf("boolean took = quiesceAllExcept(null);");
+        int fence = drain.indexOf("boolean took = acquireRoutedFence(Long.MAX_VALUE);");
         int bodies = drain.indexOf("() -> execute(command));");
         int grant = drain.indexOf("IslandRegistry.PIsland lessee = mayLease && took ? leaseCandidate(fenced) : null;");
         int run = drain.indexOf("runLease(lessee, done);");
@@ -94,8 +94,9 @@ class RoutedFenceLeaseTest {
 
         // Plain boundaries only: the self-nudge task, the level drive head, the block-entity slot
         // and the post-tick drain. Main holds no island claim at any of them.
-        assertEquals(1, count(commands, "drainRoutedBatch(true)"),
-                "the routed self-nudge is the only lease-capable drain in IslandCommands");
+        assertTrue(commands.contains("scheduleRoutedDrain(sv, fut, true)")
+                        && commands.contains("scheduleRoutedDrain(server, receipt, false)"),
+                "command self-nudges may lease; retired-task nudges may not");
         String scheduler = source("common/regions/RegionScheduler.java");
         assertEquals(2, count(scheduler, "IslandCommands.drainRoutedBatch(true)"),
                 "the two post-tick drains may grant a lease");
@@ -160,22 +161,26 @@ class RoutedFenceLeaseTest {
         String commands = source("common/regions/IslandCommands.java");
         String park = section(commands, "private static boolean parkCommandWaiterForGlobalFence(",
                 "private static boolean commandWaiterParkedForGlobalFence(");
-        assertTrue(park.contains("while (rs.globalFenceIntentMatches(receipt) && !fut.isDone())"),
-                "the second exit is the waiter's own future");
-        assertTrue(park.indexOf("GLOBAL_FENCE_PARK_ACKS.remove(owner, receipt)")
-                        > park.indexOf("while (rs.globalFenceIntentMatches(receipt) && !fut.isDone())"),
+        int wait = park.indexOf("while (rs.globalFenceIntentMatches(frame) && !completedInLease(frame, owner, fut))");
+        assertTrue(wait > 0 && park.contains("if (fut == null || !fut.succeeded()) return false;")
+                        && park.contains("lease.frame == frame && lease.owner == owner"),
+                "only successful completion for this claimant in this exact lease permits early resume");
+        assertTrue(park.indexOf("worker.parkedCommandFence = null;", wait) > wait,
                 "the acknowledgement is removed before the waiter returns to its unit");
     }
 
     @Test
     void theLeaseEndsBeforeTheUnitTailAndCompletion() throws Exception {
         String unit = source("common/regions/IslandTickUnit.java");
-        int end = unit.indexOf("IslandCommands.endLeaseAtUnitEnd(rs, island);");
-        int tail = unit.indexOf("island logical clock changed mid-unit: ");
-        int completion = unit.indexOf("CompletionPlan completion = prepareCompletion(island, start);");
-        int release = unit.indexOf("island.unitClaim.set(false);", completion);
-        assertTrue(end > 0 && tail > end && completion > end && release > completion,
-                "close the lease and wait for the frame release before the tail and completion");
+        String phases = section(unit, "private Throwable completePhases(", "private Throwable finishAndRetire(");
+        int end = phases.indexOf("IslandCommands.endLeaseAtUnitEnd(rs, island);");
+        int tail = phases.indexOf("island logical clock changed mid-unit: ");
+        int completion = phases.indexOf("CompletionPlan completion = prepareCompletion(island, start);");
+        String finish = section(unit, "private Throwable finishAttempt(", "island.clearClaim();");
+        assertTrue(end > 0 && tail > end && completion > tail
+                        && finish.indexOf("completePhases(failure)") < finish.indexOf("containerClaims.close();")
+                        && finish.contains("completePhases(failure)"),
+                "close the lease before committing the logical unit or returning its claims");
         assertEquals(1, count(unit, "IslandCommands.endLeaseAtUnitEnd("));
     }
 
