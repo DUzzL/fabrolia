@@ -50,8 +50,20 @@ class FunctionPartitionListingWiringTest {
                         && select.indexOf("if (!stillOwned(e)) continue;") < select.indexOf("if (predicate.test(e)) out.add(e);"),
                 "the ownership check comes before the selector's own predicate");
         String still = partition.substring(partition.indexOf("private boolean stillOwned(Entity e) {"));
-        assertTrue(still.startsWith("private boolean stillOwned(Entity e) {\n            if (partition.owns(e)) return true;"),
-                "the check is the guard's own rule");
+        String body = still.substring(0, still.indexOf("LOST_MEMBERS.increment();"));
+        assertTrue(body.contains("if (partition.owns(e) && (!(e.level() instanceof ServerLevel level)")
+                        && body.contains("partition.ownsChunk(level, e.chunkPosition().x(), e.chunkPosition().z())"),
+                "the checks are the guards' own rules: the entity and the chunk it stands in");
+    }
+
+    @Test
+    void theFencedMainRemainderPassesTheOwnerLocalGuards() throws Exception {
+        String scope = Files.readString(Path.of(
+                "src/main/java/com/axalotl/fabrolia/common/regions/IslandFunctionScope.java"));
+        assertTrue(scope.contains("return p instanceof FunctionPartition.MainPartition && IslandCommands.fenceWindowHeld();"));
+        assertTrue(scope.contains("if (p != null && !p.owns(entity) && !fencedMain(p)) {")
+                        && scope.contains("if (p != null && !p.ownsChunk(level, cx, cz) && !fencedMain(p)) {"),
+                "the entity and the chunk guard both let a fenced Main line through");
     }
 
     private static int count(String text, String needle) {
