@@ -66,6 +66,7 @@ import com.axalotl.fabrolia.common.regions.NaturalSpawnChunks;
 import com.axalotl.fabrolia.common.regions.RegionalHolderLookup;
 import com.axalotl.fabrolia.common.regions.SpawnCapLanes;
 import com.axalotl.fabrolia.common.parallelised.utils.ParallelSpawnHelper;
+import com.axalotl.fabrolia.common.parallelised.utils.SpawnCensus;
 import com.axalotl.fabrolia.common.regions.FailStops;
 import com.axalotl.fabrolia.api.spawn.FabroliaSpawnStateView;
 import java.util.concurrent.atomic.AtomicIntegerArray;
@@ -1285,15 +1286,13 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
         int stateChunkCount = spawnableChunkCount;
         int laneChunkCount = spawnableChunkCount;
         int[] islandSlots = null;
+        // Observers still read the ledger when both island lanes and Main's
+        // incremental spawn path are off. Keep exactly one audit on Main.
+        if ((lanes || SpawnCensus.hasObservers()) && !ParallelSpawnHelper.incrementalCensusActive()
+                && (this.level.getGameTime() & 255) == 0) {
+            ParallelSpawnHelper.auditLedgerForIslandLanes(this.level);
+        }
         if (lanes) {
-            // The islands always census from the incremental ledger. Its
-            // 256-gt ground-truth audit normally rides Main's incremental
-            // createState; when Main takes the vanilla scan instead,
-            // keep the audit on Main's single-entry cadence here.
-            if (!ParallelSpawnHelper.incrementalCensusActive()
-                    && (this.level.getGameTime() & 255) == 0) {
-                ParallelSpawnHelper.auditLedgerForIslandLanes(this.level);
-            }
             getter = (key, output) -> {
                 if (rs.islandOwnerOfChunk(key) == null) chunkGetter.query(key, output);
             };
