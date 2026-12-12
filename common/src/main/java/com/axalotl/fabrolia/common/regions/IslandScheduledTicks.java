@@ -776,7 +776,7 @@ public final class IslandScheduledTicks {
         if (due == null) return;
         PreparedIslandLane lane = new PreparedIslandLane(
                 access, tickerRaw, budget, blockLane, due);
-        runSlice(access, due, unitTime, budget, tickerRaw, lane);
+        runSlice(access, due, unitTime, budget, tickerRaw, lane, NewlyTickingChunks.ofOrNull(rs.level));
         RegionScheduler.runSuccessBodyIfHealthy(
                 () -> applyLaneDiagnosticsSafely(rs, d, unitTime, lane));
     }
@@ -1015,6 +1015,7 @@ public final class IslandScheduledTicks {
         LevelTicksIslandAccess<T> access = lane.access;
         Long2ObjectMap<LevelChunkTicks<T>> containers = access.fabrolia$allContainers();
         LongPredicate tickCheck = access.fabrolia$tickCheck();
+        NewlyTickingChunks stamps = NewlyTickingChunks.ofOrNull(level);
         long checkedCell = 0;
         boolean checkedFrontier = false;
         boolean frontierClosed = false;
@@ -1052,6 +1053,13 @@ public final class IslandScheduledTicks {
             // unit holds until it heals (a stall is reported, not degraded).
             boolean entityDmBefore = inEntityTickingRange(level, chunkPos);
             boolean exact = tickCheck.test(chunkPos);
+            if (exact && stamps != null && !stamps.schedTicksAt(chunkPos, gameTime)) {
+                // FIX11 26.4 step 6: the chunk started ticking after Main's scheduled-tick slot of a tick before
+                // this one (NewlyTickingChunks); vanilla's collection of this tick refused it. The same
+                // per-container refusal, never a HOLD: this L can never reach the stamp.
+                lane.prepared.add(new PreparedChunk<>(chunkPos, container, peek, false));
+                continue;
+            }
             if (exact) {
                 lane.prepared.add(new PreparedChunk<>(chunkPos, container, peek, true));
                 long overdue = gameTime - peek.triggerTick();
@@ -1380,14 +1388,16 @@ public final class IslandScheduledTicks {
     private static <T> void runSlice(LevelTicksIslandAccess<T> access, LongArrayList dueChunks,
                                      long gameTime, AtomicInteger budget,
                                      BiConsumer<BlockPos, T> ticker) {
-        runSlice(access, dueChunks, gameTime, budget, ticker, null);
+        runSlice(access, dueChunks, gameTime, budget, ticker, null, null);
     }
 
-    /** Ordinary slice with optional post-safe-state island diagnostics. */
+    /** Ordinary slice with optional post-safe-state island diagnostics. {@code stamps} (island lanes only; null on
+     *  Main) refuses a chunk below its scheduled-tick stamp as vanilla's tick check does (FIX11 26.4 step 6). */
     private static <T> void runSlice(LevelTicksIslandAccess<T> access, LongArrayList dueChunks,
                                      long gameTime, AtomicInteger budget,
                                      BiConsumer<BlockPos, T> ticker,
-                                     PreparedIslandLane<T> diagnostics) {
+                                     PreparedIslandLane<T> diagnostics,
+                                     NewlyTickingChunks stamps) {
         RegionScheduler.throwWorkerFailureIfAny();
         SliceRegistry registry = access.fabrolia$sliceRegistry();
         Long2ObjectMap<LevelChunkTicks<T>> containers = access.fabrolia$allContainers();
@@ -1409,7 +1419,8 @@ public final class IslandScheduledTicks {
             if (peek == null || peek.triggerTick() > gameTime) {
                 prepared.add(new PreparedChunk<>(chunkPos, container, peek, false));
             } else {
-                boolean exact = tickCheck.test(chunkPos);
+                boolean exact = tickCheck.test(chunkPos)
+                        && (stamps == null || stamps.schedTicksAt(chunkPos, gameTime));
                 if (exact) {
                     prepared.add(new PreparedChunk<>(chunkPos, container, peek, true));
                     if (diagnostics != null) {

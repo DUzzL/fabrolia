@@ -686,6 +686,20 @@ public final class ParallelProcessor {
         return false;
     }
 
+    /**
+     * FIX11 26.4: {@link #requiresMainThread} without its ServerPlayer clause. True when the tree
+     * needs Main for a node other than a player (a wither, a dragon, an unsupported API contract).
+     */
+    public static boolean requiresMainThreadBesidesPlayers(Entity entity) {
+        if (entity instanceof WitherBoss || entity instanceof EnderDragon
+                || (!(entity instanceof ServerPlayer)
+                    && (immutableTypeFlags(entity) & SYNC_API_UNSUPPORTED) != 0)) return true;
+        for (Entity passenger : entity.getPassengers()) {
+            if (requiresMainThreadBesidesPlayers(passenger)) return true;
+        }
+        return false;
+    }
+
     /** Hard-Main simulation state may also be reached through passenger recursion. */
     private static boolean containsMainOwnedTrackingEntity(Entity entity) {
         if (entity instanceof WitherBoss || entity instanceof EnderDragon) return true;

@@ -329,8 +329,19 @@ class PlayerTickOrderTest {
         int skipEnd = late.indexOf("\n    }\n", skip);
         int handoffs = late.indexOf("private static boolean landSkipHandoffs(");
         int handoffsEnd = late.indexOf("\n    }\n", handoffs);
+        // Owner question 13: Main's wait for a closed player's island turn, before its connection loop.
+        int closed = late.indexOf("public static void awaitClosedPlayerTurns(MinecraftServer server) {");
+        int closedEnd = late.indexOf("private static boolean closedTurnPending(", closed);
         int refs = 0;
+        int closedRefs = 0;
         for (int i = late.indexOf("PlayerTickOrder."); i >= 0; i = late.indexOf("PlayerTickOrder.", i + 1)) {
+            if (closed > 0 && i > closed && i < closedEnd) {
+                assertTrue(late.startsWith("PlayerTickOrder.WAIT_NANOS", i)
+                                || late.startsWith("PlayerTickOrder.ACTIVE_TICKS", i),
+                        "the closed-turn wait reads only the shared bound and the lag rule");
+                closedRefs++;
+                continue;
+            }
             assertTrue((i > land && i < landEnd || i > skip && i < skipEnd || i > handoffs && i < handoffsEnd)
                             && late.startsWith("PlayerTickOrder.WAIT_NANOS", i),
                     "no wait between a player's early half and its late turn (only Main's landing is bounded)");
@@ -339,6 +350,7 @@ class PlayerTickOrderTest {
         assertEquals(6, refs,
                 "the landing's bound: the cut-turn handoff, the skipped turns, the skip handoffs, the owed bodies,"
                         + " and the routed drains of the last two within it (FIX11 c5)");
+        assertEquals(2, closedRefs, "the closed-turn wait: its lag rule and its bound");
         int skipCall = late.indexOf("waitForSkippedTurns(skipped, skippedVenues, t);");
         assertTrue(skip > 0 && skipCall > land && skipCall < landEnd
                         && late.indexOf("waitForSkippedTurns(", skipCall + 1) == skip + "private static void ".length(),

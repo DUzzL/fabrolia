@@ -1515,6 +1515,92 @@ public final class RegionScheduler {
     }
 
     /**
+     * FIX11 26.4 (diagnosis from GitHub pull request #4): which root visits keep their place in
+     * the island's serial entity pass when the tree carries a Main-owned player. {@code all} (the
+     * default): every non-player root; {@code cart}: the pull request's scope, a plain minecart with
+     * exactly one plain player rider; {@code off}: c1's MAIN_SYNC tick after the island's unit.
+     */
+    static final String RIDDEN_ORDER = System.getProperty("fabrolia.riddenOrder", "all");
+    static final java.util.concurrent.atomic.LongAdder RIDDEN_ORDERED = new java.util.concurrent.atomic.LongAdder();
+    static final java.util.concurrent.atomic.LongAdder RIDDEN_SKIPPED = new java.util.concurrent.atomic.LongAdder();
+    static final java.util.concurrent.atomic.LongAdder RIDDEN_DECLINED = new java.util.concurrent.atomic.LongAdder();
+    static final java.util.concurrent.atomic.LongAdder RIDDEN_NOT_SERIAL = new java.util.concurrent.atomic.LongAdder();
+
+    static String riddenDiagnostics() {
+        return " riddenOrder=" + RIDDEN_ORDER
+                + " riddenOrdered=" + RIDDEN_ORDERED.sum()
+                + " riddenSkipped=" + RIDDEN_SKIPPED.sum()
+                + " riddenDeclined=" + RIDDEN_DECLINED.sum()
+                + " riddenNotSerial=" + RIDDEN_NOT_SERIAL.sum();
+    }
+
+    /** The root visits {@link #RIDDEN_ORDER} keeps in order (the caller checked that the tree carries a player). */
+    static boolean riddenOrderCovers(Entity root) {
+        if (root instanceof net.minecraft.server.level.ServerPlayer || root.getVehicle() != null) return false;
+        return switch (RIDDEN_ORDER) {
+            case "all" -> true;
+            case "cart" -> {
+                var riders = root.getPassengers();
+                yield root.getClass() == net.minecraft.world.entity.vehicle.minecart.Minecart.class
+                        && riders.size() == 1
+                        && riders.getFirst().getClass() == net.minecraft.server.level.ServerPlayer.class;
+            }
+            default -> false;
+        };
+    }
+
+    /**
+     * A root visit in the island's serial entity pass whose tree carries a Main-owned player.
+     * Vanilla ticks the tree at this place, before the island's later entities and its block
+     * entities (a moving piston pushes the vehicle in its own tick). c1 queued it to MAIN_SYNC,
+     * which runs after the island's unit. Instead the coordinator parks here and Main runs the
+     * same MAIN_SYNC body ({@link IslandCommands#routeEntityOrdinal}).
+     *
+     * @return true when the tree's tick of this visit is done (ticked, or no longer due); false
+     *         when the caller keeps the MAIN_SYNC path
+     */
+    static boolean tryTickRiddenTreeInOrder(RegionizedServer runtime, Region region, Entity root) {
+        if (!runtime.asyncActive || !riddenOrderCovers(root)) return false;
+        IslandRegistry.PIsland owner = region.domain.owner;
+        if (owner == null || !IslandEntityPhaseScope.owns(region)
+                || EnchantmentFunctionRouting.exclusiveCoordinatorIsland(runtime.level) != owner) {
+            RIDDEN_NOT_SERIAL.increment();
+            return false;
+        }
+        var riders = java.util.List.copyOf(root.getPassengers());
+        return IslandCommands.routeEntityOrdinal(runtime, owner, () -> {
+            // Another body of the same fenced batch may have moved, dismounted or removed it.
+            if (root.isRemoved() || root.level() != runtime.level || root.getVehicle() != null
+                    || ((ParallelProcessor.TickGuard) root).fabrolia$tickLease().isArrivalPending()) {
+                RIDDEN_SKIPPED.increment();
+                return true;
+            }
+            if (mainClaimOwnerOf(root) != owner || !root.getPassengers().equals(riders)) {
+                RIDDEN_DECLINED.increment();
+                return false;
+            }
+            ServerLevel previous = mainCurrentLevel;
+            mainCurrentLevel = runtime.level;
+            try {
+                // c1's MAIN_SYNC root body (MainSyncTask.run) under the same claim helper. Main
+                // already holds this island: lent by the parked coordinator (FIX11 item 4,
+                // mainHolds(owner)), or as part of the routed batch's fence frame or lease. So it
+                // takes no further claim; a tree whose open menu or block break points into
+                // another island still nests the all-island fence (PlayerRemoteState).
+                runPlayerTickWithMainClaim(root, () -> {
+                    IslandFunctionHead.runMainSyncEntityPass(root, owner, runtime.level.getServer());
+                    root.checkDespawn();
+                    if (!root.isRemoved()) ParallelProcessor.tickEntity(runtime.level, root, false);
+                }, null, PlayerRemoteState.FENCE_ENTITY_TICK);
+            } finally {
+                mainCurrentLevel = previous;
+            }
+            RIDDEN_ORDERED.increment();
+            return true;
+        });
+    }
+
+    /**
      * A region worker reached vanilla's passenger loop for a subtree that carries
      * a player this thread does not own (2026-10-18 production crash: a minecart
      * picked up a horse with its rider during its own island tick, and the loop

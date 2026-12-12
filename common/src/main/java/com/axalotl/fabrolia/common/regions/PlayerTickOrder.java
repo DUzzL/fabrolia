@@ -956,6 +956,22 @@ public final class PlayerTickOrder {
                 + " d12HandoffSkipQueued=" + AsyncIslandPlayerTicks.HANDOFF_SKIP_QUEUED.sum()
                 + " d12LandedSkipHandoffs=" + AsyncIslandPlayerTicks.LANDED_SKIP_HANDOFFS.sum()
                 + " d12SkipHandoffMisses=" + AsyncIslandPlayerTicks.SKIP_HANDOFF_MISSES.sum()
+                + " d12ClosedListenerSkips=" + AsyncIslandPlayerTicks.CLOSED_LISTENER_SKIPS.sum()
+                + " d12ClosedListenerDeferrals=" + AsyncIslandPlayerTicks.CLOSED_LISTENER_DEFERRALS.sum()
+                + " d12DisconnectsAfterIslandListener="
+                + AsyncIslandPlayerTicks.DISCONNECTS_AFTER_ISLAND_LISTENER.sum()
+                + " d12ClosedTurnWaits=" + AsyncIslandPlayerTicks.CLOSED_TURN_WAITS.sum()
+                + " d12ClosedTurnWaitUs=" + AsyncIslandPlayerTicks.CLOSED_TURN_WAIT_NANOS.sum() / 1_000
+                + " d12ClosedTurnWaitMaxUs=" + AsyncIslandPlayerTicks.CLOSED_TURN_WAIT_MAX_NANOS.get() / 1_000
+                + " d12ClosedTurnTimeouts=" + AsyncIslandPlayerTicks.CLOSED_TURN_TIMEOUTS.sum()
+                + " d12ClosedTurnLagging=" + AsyncIslandPlayerTicks.CLOSED_TURN_LAGGING.sum()
+                + " d12ClosedTurnSkips=" + AsyncIslandPlayerTicks.CLOSED_TURN_SKIPS.sum()
+                + " d12ClosedListenerClosedDuring=" + AsyncIslandPlayerTicks.CLOSED_LISTENER_CLOSED_DURING.sum()
+                + " d12ClosedListenerAfterLoop=" + AsyncIslandPlayerTicks.CLOSED_LISTENER_AFTER_LOOP.sum()
+                + " d12ClosedLoopDropsNoIsland=" + AsyncIslandPlayerTicks.CLOSED_LOOP_DROPS_NO_ISLAND.sum()
+                + " d12ClosedLoopDropsTurnDone=" + AsyncIslandPlayerTicks.CLOSED_LOOP_DROPS_TURN_DONE.sum()
+                + " d12ClosedLoopDropsUnitDone=" + AsyncIslandPlayerTicks.CLOSED_LOOP_DROPS_UNIT_DONE.sum()
+                + " d12ClosedLoopDropsUnitOpen=" + AsyncIslandPlayerTicks.CLOSED_LOOP_DROPS_UNIT_OPEN.sum()
                 + " d12PlayerParkFrames=" + FRAMES.sum()
                 + " d12PlayerParkChargedUs=" + PARK_CHARGED_NANOS.sum() / 1_000
                 + " d12PlayerParkChargedMaxUs=" + PARK_CHARGED_MAX_NANOS.get() / 1_000

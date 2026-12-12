@@ -93,6 +93,90 @@ final class NewlyTickingChunksTest {
         assertTrue(chunks.ticksAt(CHUNK, 5_000));
     }
 
+    /**
+     * FIX11 26.4 step 6, probe run c (report 4.7): a chunk reloaded from disk into an existing island attached at
+     * 703; its entities became loaded in the entity management of 704, after the level's scheduled-tick phase of
+     * 704, and vanilla ran its first scheduled tick at 705 (+2).
+     */
+    @Test
+    void scheduledTicksSeeAChangeAfterTheirSlotFromTheNextTick() {
+        NewlyTickingChunks chunks = new NewlyTickingChunks(null);
+        chunks.schedSlot(704);
+        chunks.mainSlot(704, Long.MAX_VALUE);
+        chunks.entered(CHUNK, 704);                 // entity management of 704
+        long held = NewlyTickingChunks.SCHED_HELD.sum();
+        assertFalse(chunks.schedTicksAt(CHUNK, 704), "the island's lane of 704, run after Main's tail of 704, refuses");
+        assertEquals(held + 1, NewlyTickingChunks.SCHED_HELD.sum());
+        assertTrue(chunks.schedTicksAt(CHUNK, 705), "vanilla's scheduled-tick phase of 705 collects it");
+        assertTrue(chunks.schedTicksAt(OTHER, 704), "another chunk is not refused");
+    }
+
+    @Test
+    void theChunkSourceTickComesAfterTheScheduledSlotAndBeforeTheBlockEntitySlot() {
+        NewlyTickingChunks chunks = new NewlyTickingChunks(null);
+        chunks.mainSlot(705, Long.MAX_VALUE);       // block-entity slot of 705 done
+        chunks.schedSlot(706);                      // scheduled-tick slot of 706 done
+        chunks.entered(CHUNK, 706);                 // simulation level in the chunk source tick of 706
+        assertTrue(chunks.ticksAt(CHUNK, 706), "the block-entity phase of 706 sees it");
+        assertFalse(chunks.schedTicksAt(CHUNK, 706), "the scheduled-tick phase of 706 ran before it");
+        assertTrue(chunks.schedTicksAt(CHUNK, 707));
+    }
+
+    @Test
+    void aChangeBeforeTheScheduledSlotIsSeenInThatTick() {
+        NewlyTickingChunks chunks = new NewlyTickingChunks(null);
+        chunks.schedSlot(705);
+        chunks.entered(CHUNK, 706);                 // another level's tick of 706, before this level's slot
+        assertTrue(chunks.schedTicksAt(CHUNK, 706));
+        assertFalse(chunks.schedTicksAt(CHUNK, 705));
+        assertTrue(new NewlyTickingChunks(null).schedTicksAt(CHUNK, 1), "no stamps at all");
+    }
+
+    @Test
+    void scheduledStampsArePrunedWithTheBlockEntityStamps() {
+        NewlyTickingChunks chunks = new NewlyTickingChunks(null);
+        chunks.schedSlot(706);
+        chunks.mainSlot(706, Long.MAX_VALUE);
+        chunks.entered(CHUNK, 706);                 // both 707
+        long pruned = NewlyTickingChunks.SCHED_PRUNED.sum();
+        chunks.mainSlot(708, 706);                  // an island still has to run its unit of 706
+        assertEquals(1, chunks.schedSize());
+        chunks.mainSlot(709, 707);
+        assertEquals(0, chunks.schedSize());
+        assertEquals(0, chunks.size());
+        assertEquals(pruned + 1, NewlyTickingChunks.SCHED_PRUNED.sum());
+    }
+
+    @Test
+    void theScheduledLanesRefuseAStampedChunkLikeVanillaAndNeverHold() throws Exception {
+        String level = source("mixin/world/ServerLevelMixin.java");
+        int wrap = level.indexOf("private <T> void fabrolia$islandScheduledTicks(");
+        int mark = level.indexOf("com.axalotl.fabrolia.common.regions.NewlyTickingChunks.atSchedSlot(this.getLevel());", wrap);
+        int slot = level.indexOf(".slotPartitionedAsync(", wrap);
+        assertTrue(wrap > 0 && mark > wrap && slot > mark, "Main marks its scheduled-tick slot before the lanes run");
+
+        String ticks = source("regions/IslandScheduledTicks.java");
+        int prepare = ticks.indexOf("private static <T> void prepareBlockSlice(");
+        int exact = ticks.indexOf("boolean exact = tickCheck.test(chunkPos);", prepare);
+        int refuse = ticks.indexOf("if (exact && stamps != null && !stamps.schedTicksAt(chunkPos, gameTime)) {", exact);
+        int refused = ticks.indexOf("lane.prepared.add(new PreparedChunk<>(chunkPos, container, peek, false));\n"
+                + "                continue;", refuse);
+        int admit = ticks.indexOf("if (exact) {", refuse);
+        assertTrue(prepare > 0 && exact > prepare && refuse > exact && refused > refuse && admit > refused,
+                "block lane: a stamped chunk is refused before it can be admitted");
+        assertFalse(ticks.substring(refuse, admit).contains("markHold"), "the refusal never holds the unit");
+
+        int slice = ticks.indexOf("PreparedIslandLane<T> diagnostics,\n"
+                + "                                     NewlyTickingChunks stamps) {");
+        int sliceCheck = ticks.indexOf("boolean exact = tickCheck.test(chunkPos)\n"
+                + "                        && (stamps == null || stamps.schedTicksAt(chunkPos, gameTime));", slice);
+        assertTrue(slice > 0 && sliceCheck > slice, "fluid lane: the stamp joins vanilla's refusal");
+        assertTrue(ticks.contains("runSlice(access, due, unitTime, budget, tickerRaw, lane, NewlyTickingChunks.ofOrNull(rs.level));"),
+                "the island's vanilla lane reads its level's stamps");
+        assertTrue(ticks.contains("runSlice(access, dueChunks, gameTime, budget, ticker, null, null);"),
+                "Main's ownerless lane reads vanilla's inputs only");
+    }
+
     @Test
     void thePublishedViewReportsOnlyChunksThatEnterTheLevelSet() {
         CompletedChunkLevels.Builder builder = new CompletedChunkLevels.Builder((byte) 33);
