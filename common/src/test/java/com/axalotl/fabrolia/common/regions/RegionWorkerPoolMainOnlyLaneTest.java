@@ -149,20 +149,19 @@ class RegionWorkerPoolMainOnlyLaneTest {
             AtomicInteger regionBodies = new AtomicInteger();
             autonomous.queue().submit(regionBodies::incrementAndGet);
             publishReady(pool, autonomous);
-            Object exactReadyWitness = readyHead(pool);
-            assertTrue(exactReadyWitness != null);
+            assertEquals(1, readyCount(pool));
             AtomicInteger mainLaneBodies = new AtomicInteger();
             assertTrue(pool.enqueueGlobalMainSafe(mainLaneBodies::incrementAndGet));
 
             assertTrue(pool.stealOne(true),
                     "physical Main did not service its explicit Main-safe lane");
             assertEquals(1, mainLaneBodies.get());
-            assertSame(exactReadyWitness, readyHead(pool),
+            assertEquals(1, readyCount(pool),
                     "Main-lane execution fell through into the autonomous ready lane");
 
             assertFalse(pool.stealOne(true),
                     "physical Main consumed an autonomous ready/help witness");
-            assertSame(exactReadyWitness, readyHead(pool),
+            assertEquals(1, readyCount(pool),
                     "physical Main detached the workers' exact progress witness");
             assertEquals(0, regionBodies.get(),
                     "physical Main entered autonomous region work");
@@ -173,7 +172,7 @@ class RegionWorkerPoolMainOnlyLaneTest {
             // region is intentionally NEW and therefore declines execution,
             // but it must detach the exact witness Main left in place.
             assertFalse(pool.stealOne(false));
-            assertNull(readyHead(pool));
+            assertEquals(0, readyCount(pool));
             assertEquals(1, autonomous.queue().size(),
                     "ready-lane ownership confused a hint with completed work");
             assertEquals(1, autonomous.queue().drain(Integer.MAX_VALUE));
@@ -270,7 +269,7 @@ class RegionWorkerPoolMainOnlyLaneTest {
         }
     }
 
-    private static void publishReady(RegionWorkerPool pool, Region region) {
+    static void publishReady(RegionWorkerPool pool, Region region) {
         try {
             var method = RegionWorkerPool.class.getDeclaredMethod(
                     "publishReady", Region.class);
@@ -281,11 +280,11 @@ class RegionWorkerPoolMainOnlyLaneTest {
         }
     }
 
-    private static Object readyHead(RegionWorkerPool pool) {
+    static int readyCount(RegionWorkerPool pool) {
         try {
             var field = RegionWorkerPool.class.getDeclaredField("ready");
             field.setAccessible(true);
-            return ((java.util.Queue<?>) field.get(pool)).peek();
+            return ((com.axalotl.fabrolia.scheduler.ReadyQueue<?>) field.get(pool)).size();
         } catch (ReflectiveOperationException reflectionFailure) {
             throw new AssertionError(reflectionFailure);
         }

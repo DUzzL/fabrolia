@@ -13,6 +13,8 @@ public final class EntityTickLease extends AtomicReference<Object> {
 
     private static final long serialVersionUID = 1L;
     private static final VarHandle ARRIVAL_PENDING;
+    private static final VarHandle TICK_LIST_REGISTRATION;
+    private static final Object SEEN = new Object();
     /**
      * Upper bound of leases whose flag is set: incremented before a flag turns
      * true and decremented only after it turned false, so a zero read proves
@@ -25,6 +27,8 @@ public final class EntityTickLease extends AtomicReference<Object> {
         try {
             ARRIVAL_PENDING = MethodHandles.lookup().findVarHandle(
                     EntityTickLease.class, "arrivalPending", boolean.class);
+            TICK_LIST_REGISTRATION = MethodHandles.lookup().findVarHandle(
+                    EntityTickLease.class, "tickListRegistration", Object.class);
         } catch (ReflectiveOperationException e) {
             throw new ExceptionInInitializerError(e);
         }
@@ -33,6 +37,21 @@ public final class EntityTickLease extends AtomicReference<Object> {
     // Readiness is not a tick owner: an arrival must not look like a running
     // tick, nor like a removed source entity.
     private volatile boolean arrivalPending;
+
+    // Independent of the transferable tick/arrival state. A non-SEEN value is
+    // an empty identity for one parallel dispatch, never a reference to its world.
+    private transient volatile Object tickListRegistration;
+
+    /** Publish the first canonical membership before any notifier can expose it in the index. */
+    public void markFirstTickListRegistration(Object sourceCut) {
+        if (tickListRegistration == null) {
+            TICK_LIST_REGISTRATION.compareAndSet(this, null, sourceCut == null ? SEEN : sourceCut);
+        }
+    }
+
+    boolean isRootVisitDeferred(Object dispatch) {
+        return dispatch != null && tickListRegistration == dispatch;
+    }
 
     public boolean isArrivalPending() {
         return arrivalPending;

@@ -34,7 +34,7 @@ class RiddenTreeOrdinalWiringTest {
         int start = scheduler.indexOf("static boolean tryTickRiddenTreeInOrder(");
         String route = scheduler.substring(start, scheduler.indexOf("public static boolean deferForeignPlayerPassenger", start));
         int serial = route.indexOf("!IslandEntityPhaseScope.owns(region)");
-        int coordinator = route.indexOf("EnchantmentFunctionRouting.exclusiveCoordinatorIsland(runtime.level) != owner", serial);
+        int coordinator = route.indexOf("IslandCommands.exclusiveCoordinatorIsland(runtime.level) != owner", serial);
         int park = route.indexOf("return IslandCommands.routeEntityOrdinal(", coordinator);
         int removed = route.indexOf("root.isRemoved() || root.level() != runtime.level || root.getVehicle() != null", park);
         int owner = route.indexOf("mainClaimOwnerOf(root) != owner || !root.getPassengers().equals(riders)", removed);
@@ -48,7 +48,7 @@ class RiddenTreeOrdinalWiringTest {
     void routedBodyIsClassedOutsideThePlayerOrderAndUsesTheSharedPark() throws Exception {
         String commands = source("IslandCommands.java");
         int start = commands.indexOf("static boolean routeEntityOrdinal(");
-        int auth = commands.indexOf("EnchantmentFunctionRouting.exclusiveCoordinatorIsland(rs.level) != owner", start);
+        int auth = commands.indexOf("exclusiveCoordinatorIsland(rs.level) != owner", start);
         int observes = commands.indexOf("inv.observesPlayers = 2;", auth);
         int moves = commands.indexOf("inv.movesPlayers = 2;", observes);
         int park = commands.indexOf("return routeAndPark(rs, owner, inv,", moves);

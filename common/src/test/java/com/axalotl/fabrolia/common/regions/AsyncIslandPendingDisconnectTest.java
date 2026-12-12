@@ -1,5 +1,6 @@
 package com.axalotl.fabrolia.common.regions;
 
+import com.axalotl.fabrolia.common.mixin.network.ServerCommonPacketListenerAccessor;
 import io.netty.channel.embedded.EmbeddedChannel;
 import net.minecraft.SharedConstants;
 import net.minecraft.network.Connection;
@@ -41,6 +42,98 @@ class AsyncIslandPendingDisconnectTest {
     static void bootstrapMinecraft() {
         SharedConstants.tryDetectVersion();
         Bootstrap.bootStrap();
+    }
+
+    @Test
+    void anOpenLoopReceiptCannotBeReusedAfterAnEarlierLateSlotRan() throws Exception {
+        try (Fixture f = new Fixture()) {
+            var channel = new EmbeddedChannel();
+            Object previousClock = get(MainClock.class, null, "published");
+            try {
+                MainClock.resetForTest(); // independent island clock: several slots can share G
+                Connection wire = f.bindWire(channel);
+                assertTrue(AsyncIslandPlayerTicks.connectedForConnectionTick(wire, wire.isConnected(), true));
+                assertTrue(f.runListenerSlot(100L, () -> f.bodies.add("L100")));
+
+                wire.disconnect(new DisconnectionDetails(Component.literal("closed after L100")));
+                assertFalse(f.runListenerSlot(101L, () -> f.bodies.add("L101")));
+                assertTrue(AsyncIslandPlayerTicks.connectedForConnectionTick(wire, wire.isConnected(), true),
+                        "the open-after-L100 latch still covers its own connection loop");
+                set(MinecraftServer.class, f.server, "tickCount", 1);
+                assertFalse(AsyncIslandPlayerTicks.connectedForConnectionTick(wire, wire.isConnected(), true));
+                assertEquals(List.of("L100"), f.bodies);
+            } finally {
+                set(MainClock.class, null, "published", previousClock);
+                channel.finishAndReleaseAll();
+            }
+        }
+    }
+
+    @Test
+    void aCloseDuringANewerListenerSlotSupersedesThePreviousOpenReceipt() throws Exception {
+        try (Fixture f = new Fixture()) {
+            var channel = new EmbeddedChannel();
+            Object previousClock = get(MainClock.class, null, "published");
+            try {
+                MainClock.resetForTest();
+                Connection wire = f.bindWire(channel);
+                assertTrue(f.runListenerSlot(100L, () -> f.bodies.add("L100")));
+                assertTrue(f.runListenerSlot(101L, () -> {
+                    f.bodies.add("L101");
+                    wire.disconnect(new DisconnectionDetails(Component.literal("closed during L101")));
+                }));
+                assertFalse(AsyncIslandPlayerTicks.connectedForConnectionTick(wire, wire.isConnected(), true));
+                assertEquals(List.of("L100", "L101"), f.bodies);
+            } finally {
+                set(MainClock.class, null, "published", previousClock);
+                channel.finishAndReleaseAll();
+            }
+        }
+    }
+
+    @Test
+    void theMainLoopCannotPublishAStaleOpenObservationAfterTheIslandSkipped() throws Exception {
+        try (Fixture f = new Fixture()) {
+            var channel = new EmbeddedChannel();
+            try {
+                Connection wire = f.bindWire(channel);
+                boolean preliminary = wire.isConnected();
+                assertTrue(preliminary);
+                wire.disconnect(new DisconnectionDetails(Component.literal("closed during the loop check")));
+                assertFalse(f.runListenerSlot(100L, () -> f.bodies.add("L")));
+                assertFalse(AsyncIslandPlayerTicks.connectedForConnectionTick(wire, preliminary, true),
+                        "the effective Main check cannot use an open observation before the skipped slot");
+                assertTrue(f.bodies.isEmpty());
+            } finally {
+                channel.finishAndReleaseAll();
+            }
+        }
+    }
+
+    @Test
+    void aListenerBodySpanningMainTicksCannotMaskCloseInTheNewTick() throws Exception {
+        try (Fixture f = new Fixture()) {
+            var channel = new EmbeddedChannel();
+            Object previousClock = get(MainClock.class, null, "published");
+            try {
+                MainClock.resetForTest();
+                Connection wire = f.bindWire(channel);
+                assertTrue(f.runListenerSlot(100L, () -> {
+                    f.bodies.add("L");
+                    try {
+                        set(MinecraftServer.class, f.server, "tickCount", 1);
+                    } catch (Exception failure) {
+                        throw new AssertionError(failure);
+                    }
+                }));
+                wire.disconnect(new DisconnectionDetails(Component.literal("closed in the new tick")));
+                assertFalse(AsyncIslandPlayerTicks.connectedForConnectionTick(wire, wire.isConnected(), true));
+                assertEquals(List.of("L"), f.bodies);
+            } finally {
+                set(MainClock.class, null, "published", previousClock);
+                channel.finishAndReleaseAll();
+            }
+        }
     }
 
     @Test
@@ -345,6 +438,22 @@ class AsyncIslandPendingDisconnectTest {
             return type.cast(unsafe.allocateInstance(type));
         }
 
+        Connection bindWire(EmbeddedChannel channel) throws Exception {
+            Connection wire = new Connection(PacketFlow.SERVERBOUND);
+            set(Connection.class, wire, "channel", channel);
+            set(Connection.class, wire, "packetListener", listener);
+            listener.server = server;
+            listener.wire = wire;
+            return wire;
+        }
+
+        boolean runListenerSlot(long l, Runnable tick) throws Exception {
+            return (boolean) invoke("tickListenerAsConnectionLoop",
+                    new Class<?>[]{AsyncIslandPlayerTicks.PlayerState.class,
+                            ServerGamePacketListenerImpl.class, int.class, long.class, Runnable.class},
+                    state, listener, server.getTickCount(), l, tick);
+        }
+
         void deferFromLate(boolean complete) throws Exception {
             deferFromLate(complete, () ->
                     AsyncIslandPlayerTicks.runPhysicalMainDisconnect(listener, server,
@@ -422,9 +531,14 @@ class AsyncIslandPendingDisconnectTest {
     }
 
     private static final class TestListener extends ServerGamePacketListenerImpl
-            implements AsyncIslandListenerAccess {
+            implements AsyncIslandListenerAccess, ServerCommonPacketListenerAccessor {
         AtomicReference<AsyncIslandPlayerTicks.PlayerState> binding;
         Runnable physicalDisconnect;
+        MinecraftServer server;
+        Connection wire;
+
+        @Override public MinecraftServer fabrolia$getServer() { return server; }
+        @Override public Connection fabrolia$getConnection() { return wire; }
 
         private TestListener() { super(null, null, null, null); }
 

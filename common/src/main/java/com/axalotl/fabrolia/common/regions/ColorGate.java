@@ -141,7 +141,7 @@ public final class ColorGate {
         boolean published = publishDoneIfQuiescent(r, d, epoch, true,
                 rs.isQueueOnlyEntityEpoch(d, epoch));
         if (published) {
-            rearmDependents(r, rs, wakeOnPush);
+            rearmDependents(r, rs, d, epoch, wakeOnPush);
         }
         return r.hasSealedDone(epoch);
     }
@@ -215,7 +215,7 @@ public final class ColorGate {
         long epoch = d.epoch;
         if (!publishDoneIfQuiescent(r, d, epoch, false,
                 rs.isQueueOnlyEntityEpoch(d, epoch))) return;
-        rearmDependents(r, rs, wakeOnPush);
+        rearmDependents(r, rs, d, epoch, wakeOnPush);
     }
 
     /**
@@ -321,7 +321,7 @@ public final class ColorGate {
     }
 
     private static void rearmDependents(
-            Region r, RegionizedServer rs, boolean wakeOnPush) {
+            Region r, RegionizedServer rs, EpochDomain source, long epoch, boolean wakeOnPush) {
         // Re-arm below is domain-agnostic on purpose: every check on the
         // neighbor (owesEntityPhase, eligible, queue emptiness) evaluates in
         // the NEIGHBOR's own domain, so a global gap region completing may
@@ -351,7 +351,7 @@ public final class ColorGate {
                 }
                 EpochDomain neighborDomain = n.domain;
                 if (!n.queue().isEmpty() || !n.helpQueue.isEmpty()) {
-                    if (RegionScheduler.tryEnqueueReady(n) && wakeOnPush) RegionScheduler.wakeWorkers(1);
+                    if (RegionScheduler.tryRearmReady(n, source, epoch) && wakeOnPush) RegionScheduler.wakeWorkers(1);
                 } else if (neighborDomain.isEventEntityEpoch(neighborDomain.epoch)
                         && rs.owesEntityPhase(n) && eligible(n, rs)) {
                     // R5 event push: this completion may have been n's LAST lower-color
@@ -363,7 +363,7 @@ public final class ColorGate {
                     // Duplicate ready entries are benign; avoiding a separate
                     // entityEnqueuedEpoch CAS keeps the successor publication
                     // wholly behind enqueueReady's global receipt cut.
-                    if (RegionScheduler.tryEnqueueReady(n) && wakeOnPush) RegionScheduler.wakeWorkers(1);
+                    if (RegionScheduler.tryRearmReady(n, source, epoch) && wakeOnPush) RegionScheduler.wakeWorkers(1);
                 }
             }
         }

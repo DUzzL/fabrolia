@@ -77,6 +77,55 @@ class RoutedDrainUntilTest {
     }
 
     @Test
+    void nestedDrainCanCompleteTheNextRiddenReceiptBeforeTheOuterIteratorReturnsIt() throws Exception {
+        List<String> ran = new ArrayList<>();
+        var first = new IslandRegistry.PIsland(601, 0);
+        var second = new IslandRegistry.PIsland(602, 0);
+        var ready = new java.util.concurrent.CountDownLatch(1);
+        var release = new java.util.concurrent.CountDownLatch(1);
+        Thread waiter = Thread.ofPlatform().start(() -> {
+            for (var island : List.of(first, second)) {
+                island.unitClaim.set(true);
+                island.noteClaim("nested drain");
+            }
+            ready.countDown();
+            try {
+                release.await();
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+            } finally {
+                for (var island : List.of(first, second)) {
+                    island.clearClaim();
+                    island.unitClaim.set(false);
+                }
+            }
+        });
+        try {
+            assertTrue(ready.await(2, java.util.concurrent.TimeUnit.SECONDS));
+            for (var island : List.of(first, second)) {
+                var inv = new IslandCommands.Invocation("entity_tick", null, island.id, 0, "ridden tree");
+                inv.riddenLend = true;
+                inv.observesPlayers = 2;
+                inv.movesPlayers = 2;
+                BooleanSupplier body = () -> {
+                    ran.add("run " + island.id);
+                    if (island == first) IslandCommands.drainRoutedBatch();
+                    ran.add("done " + island.id);
+                    return true;
+                };
+                routed.add(routedCmd.newInstance(inv, body, routedResult.newInstance(), null, 0L, island, waiter));
+            }
+            IslandCommands.drainRoutedBatch();
+            assertEquals(List.of("run 601", "run 602", "done 602", "done 601"), ran);
+            assertTrue(routed.isEmpty());
+        } finally {
+            release.countDown();
+            waiter.join(2000);
+            assertFalse(waiter.isAlive());
+        }
+    }
+
+    @Test
     void aStepWhoseDeadlinePassedRunsNothing() throws Exception {
         List<String> ran = new ArrayList<>();
         Object a = enqueue("a", ran, 0);

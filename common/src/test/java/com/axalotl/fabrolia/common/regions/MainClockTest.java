@@ -124,6 +124,18 @@ class MainClockTest {
     }
 
     @Test
+    void independentRatesKeepTheirOwnDeadlinesEvenWhenMainIsAhead() {
+        MainClock.publishForTest(100, DUE_101, P);
+        var slow = island(50);
+        var fast = island(100);
+        assertEquals(DUE_101 + P, OrderIds.completionDeadline(slow, 50, DUE_101 + P, DUE_101, 2 * P, false));
+        assertFalse(IslandTickUnit.catchUp(60_000 * MS, 2 * P), "a long freeze is not a backlog on a slower grid");
+        assertFalse(MainClock.open(fast), "a shorter period must not run a tick before Main publishes it");
+        assertEquals(DUE_101, OrderIds.completionDeadline(fast, 100, DUE_101 + P / 2, DUE_101, P / 2, false));
+        assertEquals(DUE_101, OrderIds.completionDeadline(island(100), 100, DUE_101 + P, DUE_101, P, false));
+    }
+
+    @Test
     void wiring() throws Exception {
         String gate = Files.readString(Path.of(
                 "src/main/java/com/axalotl/fabrolia/common/regions/LandingGate.java"));

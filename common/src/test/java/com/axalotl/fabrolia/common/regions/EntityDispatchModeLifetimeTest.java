@@ -12,7 +12,6 @@ import net.minecraft.world.level.Level;
 import org.junit.jupiter.api.Test;
 
 import java.lang.reflect.Field;
-import java.lang.reflect.Method;
 import java.util.AbstractList;
 import java.util.ArrayList;
 import java.util.List;
@@ -34,7 +33,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * a command/config reload caused any particular production watchdog incident.
  */
 final class EntityDispatchModeLifetimeTest {
-    private enum Step { QUEUE, PRE, POST }
+    private enum Step { QUEUE, HELP, PRE, POST }
 
     @Test
     void stableEventDispatchExecutesItsQueueAndEntityPhaseOnce() throws Exception {
@@ -138,14 +137,7 @@ final class EntityDispatchModeLifetimeTest {
         try (Fixture fixture = new Fixture()) {
             FabroliaConfig.regionEventScheduler = false;
             fixture.enqueueQueueBody();
-            // The exact-player prepass uses this overload with tickEntities=false;
-            // it still prepares/publishes the real queue-only group and result.
-            Method dispatch = RegionizedServer.class.getDeclaredMethod(
-                    "dispatchEntityPhase", EpochDomain.class, List.class, boolean.class);
-            dispatch.setAccessible(true);
-            List<Region> members = fixture.regionizer.snapshotAtEntityDispatchCut(fixture.domain);
-            CompletableFuture<?> queueOnly = (CompletableFuture<?>) dispatch.invoke(
-                    fixture.runtime, fixture.domain, members, false);
+            CompletableFuture<Void> queueOnly = fixture.dispatch(false);
             FabroliaConfig.regionEventScheduler = true;
             fixture.drainWorker();
             fixture.healAndDrain();
@@ -157,6 +149,42 @@ final class EntityDispatchModeLifetimeTest {
             assertTrue(fixture.region.hasSealedDone(fixture.domain.epoch));
             assertNull(fixture.domain.entityBarrier);
             assertEquals(0, fixture.domain.entityPending.get());
+            fixture.assertNoLeakedWork();
+        }
+    }
+
+    @Test
+    void queueOnlyGroupRequeuesWhenItsNormalTaskAdmitsALateHelper() throws Exception {
+        try (Fixture fixture = new Fixture()) {
+            long epoch = fixture.domain.epoch;
+            fixture.enqueueQueueBody(() -> assertTrue(RegionScheduler.enqueueHelpTask(
+                    fixture.region, () -> {
+                        assertFalse(fixture.region.hasSealedDone(epoch),
+                                "the late helper ran after the dispatch sealed");
+                        fixture.entered.add(Step.HELP);
+                    })));
+            CompletableFuture<Void> queueJoin = fixture.dispatch(false);
+            CompletableFuture<Void> observed = queueJoin.thenRun(() -> {
+                assertEquals(List.of(Step.QUEUE, Step.HELP), fixture.entered,
+                        "the queue join did not wait for both bodies");
+                assertTrue(fixture.region.hasSealedDone(epoch),
+                        "the queue join completed without its region seal");
+            });
+
+            fixture.runWorker(() -> {
+                // Pick the accepted group before any READY consumer can drain its FIFO.
+                assertTrue(RegionScheduler.workerHelpBarrierDependenciesOnce());
+                // The helper arrived after the group's help drain. Even if the
+                // retry path has already helped READY, the first pass could not seal.
+                assertFalse(queueJoin.isDone(), "the first group pass dropped its unsealed member");
+                assertTrue(RegionScheduler.workerHelpBarrierDependenciesOnce(),
+                        "the unsealed member's group was not re-queued");
+            });
+
+            assertTrue(observed.isDone(), "the retried group did not complete its queue join");
+            observed.join();
+            fixture.drainWorker();
+            assertEquals(List.of(Step.QUEUE, Step.HELP), fixture.entered);
             fixture.assertNoLeakedWork();
         }
     }
@@ -322,8 +350,12 @@ final class EntityDispatchModeLifetimeTest {
         }
 
         CompletableFuture<Void> dispatch() {
+            return dispatch(true);
+        }
+
+        CompletableFuture<Void> dispatch(boolean tickEntities) {
             List<Region> members = regionizer.snapshotAtEntityDispatchCut(domain);
-            CompletableFuture<Void> result = runtime.dispatchEntityPhase(domain, members, true);
+            CompletableFuture<Void> result = runtime.dispatchEntityPhase(domain, members, tickEntities);
             assertTrue(domain.entityDispatchPublication.isAccepted());
             return result;
         }

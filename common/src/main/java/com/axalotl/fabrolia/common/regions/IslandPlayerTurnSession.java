@@ -175,6 +175,9 @@ public final class IslandPlayerTurnSession<P> {
         private final AtomicBoolean suffixRestored = new AtomicBoolean();
         private boolean packetBodyEntered;
         private List<PacketEnvelope<P>> takenPackets;
+        // Guarded by the player's monitor. The permit spans both the entered body
+        // and its late publication; a cancelled reservation takes its receipt with it.
+        boolean openedAtMainLoop;
 
         private EarlyPermit(IslandPlayerTurnSession<P> session,
                             OwnerStamp owner,
@@ -352,6 +355,12 @@ public final class IslandPlayerTurnSession<P> {
                 new LedgerSnapshot(observed.hasEarly, observed.lastEarly,
                         observed.hasLate, observed.lastLate,
                         observed.hasTerminal, observed.lastTerminal));
+    }
+
+    /** Sample the owner and phase atomically without materialising a diagnostic ledger. */
+    OwnerStamp ownerInPhase(java.util.function.Predicate<Phase> accepted) {
+        Frame<P> observed = frame.get();
+        return accepted.test(observed.phase) ? observed.owner : null;
     }
 
     /** Allocation-free phase probe for failure cleanup and invariant reporting. */
@@ -545,6 +554,13 @@ public final class IslandPlayerTurnSession<P> {
             return isClaim(observed, Phase.EARLY_RUNNING, permit)
                     && frame.compareAndSet(observed, observed.earlyDone(permit));
         }
+    }
+
+    /** The late-slot record doesn't exist yet while the early body is running. */
+    EarlyPermit<?> unpublishedEarlyPermit() {
+        Frame<P> current = frame.get();
+        return (current.phase == Phase.EARLY_RESERVED || current.phase == Phase.EARLY_RUNNING)
+                && current.claim instanceof EarlyPermit<?> permit ? permit : null;
     }
 
     /** Exact, non-mutating proof that this real-player token owns the late slot. */

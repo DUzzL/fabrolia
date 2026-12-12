@@ -1,0 +1,122 @@
+package com.axalotl.fabrolia.common.regions;
+
+import it.unimi.dsi.fastutil.longs.LongSet;
+import it.unimi.dsi.fastutil.shorts.ShortOpenHashSet;
+import it.unimi.dsi.fastutil.shorts.ShortSet;
+import net.minecraft.core.SectionPos;
+import net.minecraft.core.BlockPos;
+import org.junit.jupiter.api.Test;
+
+import java.util.ArrayList;
+import java.util.List;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+/**
+ * A packet body Main runs under an island's claim reports exactly the blocks it changed, so its
+ * actor can be corrected before the ACK without publishing the island's other pending holders.
+ */
+class MainPacketBlockCorrectionsTest {
+
+    private static final BlockPos A = new BlockPos(27, 89, 26);
+    private static final BlockPos B = new BlockPos(30, 89, 23);
+    private static final BlockPos C = new BlockPos(-5, 64, 300);
+
+    private static List<Long> ordered(LongSet set) {
+        List<Long> out = new ArrayList<>();
+        set.forEach((long value) -> out.add(value));
+        return out;
+    }
+
+    private static LongSet capture(Runnable body) {
+        return MainPacketBlockCorrections.capture(null, null, body).changes.keySet();
+    }
+
+    private static void record(BlockPos pos) {
+        MainPacketBlockCorrections.record(null, pos);
+    }
+
+    @Test
+    void drainingAPacketDoesNotConsumeAPistonOrAReplacementGeneration() {
+        short piston = SectionPos.sectionRelativePos(A);
+        short packet = SectionPos.sectionRelativePos(B);
+        ShortSet initial = new ShortOpenHashSet(new short[]{piston, packet});
+        ShortSet[] sections = {initial, new ShortOpenHashSet(new short[]{packet})};
+        assertTrue(MainPacketBlockCorrections.take(sections, 0, B, initial));
+        assertEquals(1, initial.size());
+        assertTrue(initial.contains(piston));
+        assertFalse(MainPacketBlockCorrections.take(sections, 0, B, initial));
+        assertTrue(sections[1].contains(packet));
+        ShortSet next = new ShortOpenHashSet(new short[]{packet});
+        sections[0] = next;
+        assertFalse(MainPacketBlockCorrections.take(sections, 0, B, initial));
+        assertTrue(MainPacketBlockCorrections.take(sections, 0, B, next));
+        assertNull(sections[0]);
+    }
+
+    @Test
+    void aRoutedCommandPumpedByMainDoesNotBelongToTheActingPlayer() {
+        LongSet changed = capture(() -> {
+            record(A);
+            var actor = MainPacketBlockCorrections.suspend();
+            try {
+                record(B);
+            } finally {
+                MainPacketBlockCorrections.restore(actor);
+            }
+            record(C);
+        });
+        assertEquals(List.of(A.asLong(), C.asLong()), ordered(changed));
+    }
+
+    @Test
+    void aBodyReportsEachChangedBlockOnceInChangeOrder() {
+        LongSet changed = capture(() -> {
+            record(B);
+            record(A);
+            record(B);
+        });
+
+        assertEquals(List.of(B.asLong(), A.asLong()), ordered(changed));
+    }
+
+    @Test
+    void changesOutsideABodyAreNotCollected() {
+        record(A); // an island unit, a tick phase: not a Main packet body
+
+        LongSet changed = capture(() -> {});
+
+        assertTrue(changed.isEmpty());
+        record(C);
+        assertTrue(capture(() -> {}).isEmpty(),
+                "a finished body leaves no capture behind on the thread");
+    }
+
+    @Test
+    void aNestedBodyAlsoReportsToTheEnclosingOne() {
+        List<Long> inner = new ArrayList<>();
+        LongSet outer = capture(() -> {
+            record(A);
+            inner.addAll(ordered(capture(() -> record(B))));
+            record(C);
+        });
+
+        assertEquals(List.of(B.asLong()), inner);
+        assertEquals(List.of(A.asLong(), B.asLong(), C.asLong()), ordered(outer));
+    }
+
+    @Test
+    void aFailedBodyEndsItsCapture() {
+        assertThrows(IllegalStateException.class, () -> capture(() -> {
+            record(A);
+            throw new IllegalStateException("body failed");
+        }));
+
+        record(B);
+        assertTrue(capture(() -> {}).isEmpty());
+    }
+}

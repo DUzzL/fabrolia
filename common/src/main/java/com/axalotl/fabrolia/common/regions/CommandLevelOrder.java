@@ -172,7 +172,7 @@ final class CommandLevelOrder {
                 LAGGING.increment();
                 continue;
             }
-            if (other.waitingOnRoutedCommand || other.mainInterest() || island.mainInterest()) {
+            if (other.hasRoutedWaiter() || other.mainInterest() || island.mainInterest()) {
                 SKIPS.increment();
                 continue;
             }
@@ -184,7 +184,7 @@ final class CommandLevelOrder {
             int stallsBefore = wait.stalls;
             Outcome outcome = wait.await(
                     () -> mustWait(self, l, otherOrder, other.logicalTick),
-                    () -> other.retired || other.waitingOnRoutedCommand || other.mainInterest()
+                    () -> other.retired || other.hasRoutedWaiter() || other.mainInterest()
                             || island.mainInterest());
             if (outcome == Outcome.SKIPPED) {
                 SKIPS.increment();

@@ -545,7 +545,8 @@ class PlayerTickV2WiringTest {
         assertGenerationLockedPublication(method(pool, "enqueueReady",
                         "(Lcom/axalotl/fabrolia/common/regions/Region;"
                                 + "Lcom/axalotl/fabrolia/common/regions/"
-                                + "EpochDomain$EntityDispatchPublication;J)Z"),
+                                + "EpochDomain$EntityDispatchPublication;J"
+                                + "Lcom/axalotl/fabrolia/common/regions/EpochDomain;J)Z"),
                 internal(RegionWorkerPool.class), "offerReady");
         assertGenerationLockedPublication(method(pool, "enqueueRegionTask",
                         "(Lcom/axalotl/fabrolia/common/regions/Region;Ljava/lang/Runnable;)Z"),
