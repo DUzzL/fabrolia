@@ -514,6 +514,29 @@ public abstract class ChunkMapMixin extends SimpleRegionStorage implements Chunk
     @Unique
     private volatile VisibleChunkReadSnapshot<ChunkHolder> fabrolia$visibleRead;
 
+    /**
+     * Another mod owns the holder lookup. C2ME's chunk system (c2me-rewrites-chunk-system)
+     * overwrites {@code getVisibleChunkIfPresent} with its own lookup and never publishes
+     * {@code visibleChunkMap}, which stays empty: a copy of that field would answer every key
+     * with "no holder" (the server then stops at its first chunk load, "No chunk holder after
+     * ticket has been added"). No copy is kept then, and the lookup is the other mod's.
+     */
+    @Unique
+    private boolean fabrolia$holderMapReplaced;
+
+    @Unique
+    private static boolean fabrolia$implementsForeignHolderLookup(Class<?> type) {
+        for (Class<?> c = type; c != null; c = c.getSuperclass()) {
+            for (Class<?> implemented : c.getInterfaces()) {
+                if ("com.ishland.c2me.rewrites.chunksystem.common.ducks.IChunkSystemAccess"
+                        .equals(implemented.getName())) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
     @Shadow
     @Final
     private Long2ObjectLinkedOpenHashMap<ChunkHolder> pendingUnloads;
@@ -537,7 +560,8 @@ public abstract class ChunkMapMixin extends SimpleRegionStorage implements Chunk
         entityMap = new Int2ObjectConcurrentHashMap<>();
         pendingGenerationTasks = new ConcurrentList<>();
         fabrolia$deferredOwnerUnloads = new ConcurrentLinkedQueue<>();
-        fabrolia$visibleRead = VisibleChunkReadSnapshot.of(this.visibleChunkMap);
+        fabrolia$holderMapReplaced = fabrolia$implementsForeignHolderLookup(((Object) this).getClass());
+        fabrolia$visibleRead = fabrolia$holderMapReplaced ? null : VisibleChunkReadSnapshot.of(this.visibleChunkMap);
         // Island workers add (LevelChunk#markUnsaved) while Main iterates in
         // saveChunksEagerly: the iterator itself must be race-free.
         chunksToEagerlySave = new com.axalotl.fabrolia.common.utils.EagerSaveChunkSet();
@@ -571,7 +595,8 @@ public abstract class ChunkMapMixin extends SimpleRegionStorage implements Chunk
             ChunkMap instance,
             Long2ObjectLinkedOpenHashMap<ChunkHolder> nextVisible,
             Operation<Void> original) {
-        VisibleChunkReadSnapshot<ChunkHolder> read = VisibleChunkReadSnapshot.of(nextVisible);
+        VisibleChunkReadSnapshot<ChunkHolder> read =
+                this.fabrolia$holderMapReplaced ? null : VisibleChunkReadSnapshot.of(nextVisible);
         original.call(instance, nextVisible);
         this.fabrolia$visibleRead = read;
     }
@@ -579,7 +604,8 @@ public abstract class ChunkMapMixin extends SimpleRegionStorage implements Chunk
     /**
      * Monitor-free lookup of a visible chunk holder. The copy answers only while the field still
      * holds the map it copies; between a promotion's field write and its copy's publication (or
-     * after any foreign write of the field) the read is vanilla's.
+     * after any foreign write of the field) the read is vanilla's. With a replaced holder lookup
+     * ({@link #fabrolia$holderMapReplaced}) there is no copy and every read is that lookup's.
      */
     @WrapMethod(method = "getVisibleChunkIfPresent")
     private ChunkHolder fabrolia$lockFreeVisibleChunk(long pos, Operation<ChunkHolder> original) {
