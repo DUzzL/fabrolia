@@ -1,6 +1,7 @@
 package com.axalotl.fabrolia.common.mixin.server;
 
 import com.axalotl.fabrolia.common.parallelised.advancement.AdvancementCacheContext;
+import com.axalotl.fabrolia.common.parallelised.utils.ConcurrentIdentitySet;
 import com.axalotl.fabrolia.common.regions.FailStops;
 import com.axalotl.fabrolia.common.regions.IslandPendingPairing;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
@@ -19,9 +20,22 @@ public abstract class ServerPlayerMixin extends Player implements
         com.axalotl.fabrolia.common.regions.PlayerTickPhaseStamp,
         com.axalotl.fabrolia.common.regions.AsyncIslandPlayerAccess,
         IslandPendingPairing.Source,
+        ConcurrentIdentitySet.Keyed,
         com.axalotl.fabrolia.common.regions.PlayerRemoteState.Access {
     public ServerPlayerMixin(Level level, GameProfile gameProfile) {
         super(level, gameProfile);
+    }
+
+    @org.spongepowered.asm.mixin.Unique
+    private volatile ConcurrentIdentitySet.IdentityKey<?> fabrolia$trackingKey;
+
+    @Override
+    public ConcurrentIdentitySet.IdentityKey<?> fabrolia$identityKey() {
+        // A respawned player can keep its id and listener, never the object's key.
+        // Racing first lookups construct equivalent immutable keys.
+        var key = fabrolia$trackingKey;
+        if (key == null) fabrolia$trackingKey = key = new ConcurrentIdentitySet.IdentityKey<>(this);
+        return key;
     }
 
     @org.spongepowered.asm.mixin.Unique

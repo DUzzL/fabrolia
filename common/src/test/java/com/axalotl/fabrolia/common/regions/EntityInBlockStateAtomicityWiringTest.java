@@ -1,6 +1,16 @@
 package com.axalotl.fabrolia.common.regions;
 
+import com.axalotl.fabrolia.common.mixin.entity.EntityInBlockStateMixin;
 import com.axalotl.fabrolia.common.mixin.utils.MixinCanceller;
+import net.minecraft.SharedConstants;
+import net.minecraft.core.BlockPos;
+import net.minecraft.server.Bootstrap;
+import net.minecraft.server.level.ServerLevel;
+import net.minecraft.world.entity.Entity;
+import net.minecraft.world.level.Level;
+import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.state.BlockState;
+import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.objectweb.asm.ClassReader;
 import org.objectweb.asm.Opcodes;
@@ -12,12 +22,17 @@ import org.objectweb.asm.tree.MethodInsnNode;
 import org.objectweb.asm.tree.MethodNode;
 
 import java.io.InputStream;
+import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.function.Function;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 
@@ -29,6 +44,74 @@ class EntityInBlockStateAtomicityWiringTest {
             "com/axalotl/fabrolia/common/mixin/lithium/FabroliaLithiumInBlockStateMixin";
     private static final String LITHIUM_UPSTREAM_MIXIN =
             "net.caffeinemc.mods.lithium.mixin.entity.collisions.unpushable_cramming.EntityMixin";
+
+    @BeforeAll
+    static void bootstrapMinecraft() {
+        SharedConstants.tryDetectVersion();
+        Bootstrap.bootStrap();
+    }
+
+    @Test
+    void warmHitDoesNotWaitForThePublicationMonitor() throws Exception {
+        TestCache cache = new TestCache();
+        BlockState stone = Blocks.STONE.defaultBlockState();
+        rebind(cache, "fabrolia$publishLevelAndInvalidate", Level.class, level(pos -> stone));
+        rebind(cache, "fabrolia$publishBlockPositionAndInvalidate", BlockPos.class, BlockPos.ZERO);
+        assertSame(stone, cache.getInBlockState());
+
+        Field monitor = EntityInBlockStateMixin.class.getDeclaredField("fabrolia$inBlockStateLock");
+        monitor.setAccessible(true);
+        try (var executor = Executors.newSingleThreadExecutor()) {
+            synchronized (monitor.get(cache)) {
+                assertSame(stone, executor.submit(cache::getInBlockState).get(5, TimeUnit.SECONDS));
+            }
+        }
+    }
+
+    @Test
+    void moveLevelChangeAndBaseTickInvalidateWarmHits() throws Exception {
+        TestCache cache = new TestCache();
+        BlockPos oldPos = new BlockPos(-17, 64, -1);
+        BlockPos newPos = oldPos.east();
+        BlockState stone = Blocks.STONE.defaultBlockState();
+        BlockState dirt = Blocks.DIRT.defaultBlockState();
+        BlockState sand = Blocks.SAND.defaultBlockState();
+        BlockState gravel = Blocks.GRAVEL.defaultBlockState();
+        TestLevel first = level(pos -> pos.equals(oldPos) ? stone : dirt);
+        rebind(cache, "fabrolia$publishLevelAndInvalidate", Level.class, first);
+        rebind(cache, "fabrolia$publishBlockPositionAndInvalidate", BlockPos.class, oldPos);
+        assertSame(stone, cache.getInBlockState());
+
+        rebind(cache, "fabrolia$publishBlockPositionAndInvalidate", BlockPos.class, newPos);
+        assertSame(dirt, cache.getInBlockState());
+        rebind(cache, "fabrolia$consumeRelocatedSetPosInvalidation", BlockState.class, null);
+        first.stateAt = pos -> sand;
+        assertSame(dirt, cache.getInBlockState(), "trailing vanilla null store consumes no new hit");
+
+        TestLevel second = level(pos -> pos.equals(newPos) ? sand : stone);
+        rebind(cache, "fabrolia$publishLevelAndInvalidate", Level.class, second);
+        assertSame(sand, cache.getInBlockState());
+        second.stateAt = pos -> gravel;
+        rebind(cache, "fabrolia$serializeBaseTickInBlockStateInvalidation", BlockState.class, null);
+        assertSame(gravel, cache.getInBlockState());
+    }
+
+    @Test
+    void inFlightLookupCannotPublishIntoAReboundLevel() throws Exception {
+        TestCache cache = new TestCache();
+        BlockState oldState = Blocks.STONE.defaultBlockState();
+        BlockState newState = Blocks.DIRT.defaultBlockState();
+        TestLevel next = level(pos -> newState);
+        TestLevel previous = level(pos -> {
+            rebind(cache, "fabrolia$publishLevelAndInvalidate", Level.class, next);
+            return oldState;
+        });
+        rebind(cache, "fabrolia$publishLevelAndInvalidate", Level.class, previous);
+        rebind(cache, "fabrolia$publishBlockPositionAndInvalidate", BlockPos.class, BlockPos.ZERO);
+        assertSame(newState, cache.getInBlockState());
+        next.stateAt = pos -> oldState;
+        assertSame(newState, cache.getInBlockState(), "the accepted level owns the published hit");
+    }
 
     @Test
     void cacheMissLookupRunsBetweenCriticalSectionsAndPublicationIsRevisionGuarded()
@@ -50,7 +133,7 @@ class EntityInBlockStateAtomicityWiringTest {
                         .anyMatch(index -> monitorEnters.get(0) < index && index < lookup),
                 "snapshot monitor must be released before the world lookup");
         assertTrue(monitorEnters.get(0) < hitRead && hitRead < monitorExits.get(0),
-                "cache-hit read must remain inside the snapshot monitor");
+                "a miss must recheck the guarded cache before starting another lookup");
         assertTrue(publish > monitorEnters.get(1),
                 "publication must occur under the second monitor");
         assertTrue(monitorExits.stream().anyMatch(index -> publish < index),
@@ -170,6 +253,39 @@ class EntityInBlockStateAtomicityWiringTest {
         MixinCanceller withLithium = new MixinCanceller();
         assertFalse(withLithium.shouldCancel(List.of(), LITHIUM_UPSTREAM_MIXIN));
         assertFalse(withLithium.shouldCancel(List.of(), compatibilityClass));
+    }
+
+    private static final class TestCache extends EntityInBlockStateMixin {}
+
+    private static final class TestLevel extends ServerLevel {
+        private Function<BlockPos, BlockState> stateAt;
+
+        private TestLevel() {
+            super(null, null, null, null, null, null, List.of(), false);
+        }
+
+        @Override
+        public BlockState getBlockState(BlockPos pos) {
+            return stateAt.apply(pos);
+        }
+    }
+
+    private static TestLevel level(Function<BlockPos, BlockState> stateAt) throws Exception {
+        Field field = sun.misc.Unsafe.class.getDeclaredField("theUnsafe");
+        field.setAccessible(true);
+        TestLevel level = (TestLevel) ((sun.misc.Unsafe) field.get(null)).allocateInstance(TestLevel.class);
+        level.stateAt = stateAt;
+        return level;
+    }
+
+    private static void rebind(TestCache cache, String name, Class<?> type, Object value) {
+        try {
+            var handler = EntityInBlockStateMixin.class.getDeclaredMethod(name, Entity.class, type);
+            handler.setAccessible(true);
+            handler.invoke(cache, null, value);
+        } catch (ReflectiveOperationException e) {
+            throw new AssertionError(e);
+        }
     }
 
     private static ClassNode readClass(String internalName) throws Exception {

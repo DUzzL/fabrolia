@@ -534,7 +534,8 @@ public abstract class ChunkMapMixin extends SimpleRegionStorage implements Chunk
     @Inject(method = "<init>", at = @At("TAIL"))
     private void replaceConVars(CallbackInfo ci) {
         fabrolia$newlyTicking = new com.axalotl.fabrolia.common.regions.NewlyTickingChunks(this.level);
-        entityMap = new Int2ObjectConcurrentHashMap<>();
+        entityMap = Int2ObjectConcurrentHashMap.withSharedSnapshots(
+                com.axalotl.fabrolia.common.regions.RegionWorkerThread::prepareTrackerPages);
         pendingGenerationTasks = new ConcurrentList<>();
         fabrolia$deferredOwnerUnloads = new ConcurrentLinkedQueue<>();
         fabrolia$visibleRead = VisibleChunkReadSnapshot.of(this.visibleChunkMap);
@@ -600,7 +601,7 @@ public abstract class ChunkMapMixin extends SimpleRegionStorage implements Chunk
     //     atomic; same-ID add would be a vanilla bug (and vanilla throws ISE on it)
     //   - newTracker.updatePlayers iterates SnapshotList players (concurrent reads)
     //   - per-tracker updatePlayer is synchronized via ChunkMapTrackedEntityMixin
-    //   - seenBy set is ConcurrentCollections.newHashSet (concurrent add/remove)
+    //   - seenBy is a concurrent key set (concurrent add/remove)
     //   - VMP NET addEntityTracker has its own fabrolia$lock for internal serialisation
     // Spawn-worker throughput was throttled by N (workers) sharing the ChunkMap
     // monitor on every addFreshEntity, especially under multi-player load.

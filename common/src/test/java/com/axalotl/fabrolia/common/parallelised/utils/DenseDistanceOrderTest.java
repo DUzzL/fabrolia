@@ -8,7 +8,6 @@ import java.util.Comparator;
 import java.util.List;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
-import java.util.stream.IntStream;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -48,7 +47,7 @@ class DenseDistanceOrderTest {
             keys[i] = DenseDistanceOrder.squaredBits(p.x() - tx, p.y() - ty, p.z() - tz);
         }
         for (int count : List.of(2, 3, 4, 5)) {
-            var runs = new DenseDistanceOrder(keys, IntStream.range(0, size).toArray(), size, count, new long[size]);
+            var runs = ranking(keys, new long[size], new long[size], size, count);
             var tasks = new ArrayList<FutureTask<Void>>(count);
             for (int i = count - 1; i >= 0; i--) {
                 int run = i;
@@ -60,7 +59,7 @@ class DenseDistanceOrderTest {
             Object[] result = Arrays.copyOf(points.toArray(), size + 1);
             Object tail = new Object();
             result[size] = tail;
-            DenseDistanceOrder.apply(result, size, runs.merge(new int[size]));
+            runs.apply(result);
             assertArrayEquals(vanilla.toArray(), Arrays.copyOf(result, size), "stable order for " + count + " ranges");
             assertSame(tail, result[size]);
         }
@@ -72,10 +71,10 @@ class DenseDistanceOrderTest {
         int size = candidates.length;
         var keys = new long[size];
         for (int i = 0; i < size; i++) keys[i] = DenseDistanceOrder.squaredBits(i % 2 == 0 ? 1 : -1, 0, 0);
-        var runs = new DenseDistanceOrder(keys, IntStream.range(0, size).toArray(), size, 3, new long[size]);
+        var runs = ranking(keys, new long[size], new long[size], size, 3);
         runs.rankRuns(2, 3);
         runs.rankRuns(0, 2);
-        DenseDistanceOrder.apply(candidates, size, runs.merge(new int[size]));
+        runs.apply(candidates);
         assertEquals(List.of("a", "b", "c", "d", "e", "f", "g"), Arrays.asList(candidates));
     }
 
@@ -94,8 +93,7 @@ class DenseDistanceOrderTest {
         };
         int capacity = 257;
         int runCount = 5;
-        long[] keys = new long[capacity], packed = new long[capacity];
-        int[] order = new int[capacity], scratch = new int[capacity];
+        long[] keys = new long[capacity], packed = new long[capacity], paired = new long[capacity];
         Point[] result = new Point[capacity];
         // The smaller pass leaves stale data in the inactive suffix of the reused buffers.
         for (int size : new int[]{capacity, 83}) {
@@ -103,17 +101,71 @@ class DenseDistanceOrderTest {
                 double x = interleaved[(i + size) % interleaved.length];
                 result[i] = new Point(i, x, 0, 0);
                 keys[i] = DenseDistanceOrder.squaredBits(x, 0, 0);
-                order[i] = i;
             }
             Point[] vanilla = result.clone();
             Arrays.sort(vanilla, 0, size, Comparator.comparingDouble(p -> p.squaredDistance(0, 0, 0)));
 
-            var runs = new DenseDistanceOrder(keys, order, size, runCount, packed);
+            var runs = ranking(keys, packed, paired, size, runCount);
             runs.rankRuns(3, runCount);
             runs.rankRuns(0, 3);
-            DenseDistanceOrder.apply(result, size, runs.merge(scratch));
+            runs.apply(result);
 
             assertArrayEquals(vanilla, result, "stable order and unchanged inactive suffix for size " + size);
         }
+    }
+
+    @Test
+    void descendingFiniteKeysInTheLastPrefixOfEachRunAreRefinedBeforeMerging() {
+        double base = 4.0, next = Math.nextUp(base), far = Math.nextUp(next);
+        // Zero makes the high key bits vary; the three near-16 squares differ
+        // only in the bottom three bits occupied by ordinals.
+        double[] x = {0, far, next, base, 3, far, next, base};
+        int size = x.length;
+        var points = new Point[size];
+        var keys = new long[size];
+        for (int i = 0; i < size; i++) {
+            points[i] = new Point(i, x[i], 0, 0);
+            keys[i] = DenseDistanceOrder.squaredBits(x[i], 0, 0);
+        }
+        Point[] vanilla = points.clone();
+        Arrays.sort(vanilla, Comparator.comparingDouble(p -> p.squaredDistance(0, 0, 0)));
+
+        var runs = ranking(keys, new long[size], new long[size], size, 2);
+        runs.rankRuns(1, 2);
+        runs.rankRuns(0, 1);
+        runs.apply(points);
+
+        assertArrayEquals(vanilla, points);
+    }
+
+    @Test
+    void exactKeysWithACommonPrefixMergeStablyRegardlessOfWhichRunFinishesFirst() {
+        int size = 2051;
+        var points = new Point[size];
+        var keys = new long[size];
+        for (int i = 0; i < size; i++) {
+            // Squared distances all lie in [16, 32); shifting the common bits
+            // can set the sign on every packed word without changing their order.
+            int y = i % 4, z = (i / 3) % 2;
+            points[i] = new Point(i, 4, y, z);
+            keys[i] = DenseDistanceOrder.squaredBits(4, y, z);
+        }
+        Point[] vanilla = points.clone();
+        Arrays.sort(vanilla, Comparator.comparingDouble(p -> p.squaredDistance(0, 0, 0)));
+
+        var runs = ranking(keys, new long[size], new long[size], size, 4);
+        runs.rankRuns(1, 2);
+        runs.rankRuns(2, 3);
+        runs.rankRuns(0, 1);
+        runs.rankRuns(3, 4);
+        runs.apply(points);
+
+        assertArrayEquals(vanilla, points);
+    }
+
+    private static DenseDistanceOrder ranking(long[] keys, long[] packed, long[] paired, int size, int runs) {
+        long variation = 0;
+        for (int i = 1; i < size; i++) variation |= keys[0] ^ keys[i];
+        return new DenseDistanceOrder(keys, packed, paired, size, runs, variation);
     }
 }

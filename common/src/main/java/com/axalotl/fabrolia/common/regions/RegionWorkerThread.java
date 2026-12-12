@@ -23,6 +23,9 @@ public final class RegionWorkerThread extends Thread {
      *  getGameTime redirect. */
     volatile EpochDomain currentDomain;
 
+    /** Carrier-local level lookup only. Never grants a spatial or session claim. */
+    RegionizedServer unitRuntime;
+
     /** Coordinator-confined: a member group can execute from dispatch until the exact join.
      * Queue-only groups do not contribute to EpochDomain.entityPending. */
     boolean islandDispatchInFlight;
@@ -45,6 +48,20 @@ public final class RegionWorkerThread extends Thread {
      * no world access. Admission and physical join are tied to this worker's own pool generation. */
     boolean tryPrepareHolderRanges(int ranges, RegionScheduler.IntRangeTask probes) {
         return readyOwner != null && readyOwner.tryRunEntityCalculation(ranges, 1, probes);
+    }
+
+    /** A tracker page contains opaque references. Workers never call into the
+     * level, the tracker, or a viewer, and cannot block on a stripe writer. */
+    public static void prepareTrackerPages(int entries, int stripes, java.util.function.IntConsumer prepare) {
+        // Below 32k dirty entries the join cost outweighs a cold stripe copy.
+        if (entries < 32_768 || !(Thread.currentThread() instanceof RegionWorkerThread owner)
+                || owner.readyOwner == null) return;
+        int runs = Math.min(4, stripes);
+        owner.readyOwner.tryRunEntityCalculation(runs, 1, (from, to) -> {
+            for (int i = from * stripes / runs; i < to * stripes / runs; i++) prepare.accept(i);
+            RegionWorkerThread worker = (RegionWorkerThread) Thread.currentThread();
+            if (worker != owner) worker.remoteTrackerRuns += to - from;
+        });
     }
 
     /** Same-generation calculation only. Helpers never encounter a live entity. */
@@ -111,6 +128,7 @@ public final class RegionWorkerThread extends Thread {
     volatile long remoteCalculations;
     volatile long sensorSorts;
     volatile long remoteSensorRuns;
+    volatile long remoteTrackerRuns;
 
     /** Exclusive entropy stripes of the currently attached worker step or island unit. */
     public Object randomStripes;

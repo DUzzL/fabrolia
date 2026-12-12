@@ -178,6 +178,30 @@ class ChunkDeliveryPublicationProgressTest {
     }
 
     @Test
+    void retirementAndRollbackCannotHideAnotherPendingChunk() throws Exception {
+        try (Fixture fixture = new Fixture()) {
+            var player = fixture.player;
+            var first = fixture.ready();
+            var reservation = first.tryReserve();
+            TestChunk second = fixture.allocate(TestChunk.class);
+            second.localLevel = fixture.level;
+            second.position = new ChunkPos(-3, 4);
+            ChunkDelivery.track(player, second);
+            reservation.rollback();
+            assertTrue(ChunkDelivery.isPending(player, first.chunkKey));
+
+            ChunkDelivery.track(player, fixture.chunk);
+            assertEquals(ChunkDelivery.St.REPLACED, first.st);
+            ChunkDelivery.untrack(player, second.position);
+            assertFalse(ChunkDelivery.isPending(player, second.position.pack()));
+            assertTrue(ChunkDelivery.isPending(player, first.chunkKey),
+                    "replacing the first record must leave its successor pending");
+            ChunkDelivery.untrack(player, fixture.chunk.position);
+            assertFalse(ChunkDelivery.isPending(player, first.chunkKey));
+        }
+    }
+
+    @Test
     void mainDimensionTransitionPreservesOldAckAfterWorkerRefusal() throws Exception {
         try (Fixture fixture = new Fixture()) {
             ChunkDelivery.Rec old = fixture.ready();

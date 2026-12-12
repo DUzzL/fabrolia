@@ -1442,18 +1442,20 @@ public final class RegionWorkerPool {
     String workerActivity() {
         long unitResumes = 0L;
         long remoteCalculations = 0L;
-        long sensorSorts = 0, remoteSensorRuns = 0;
+        long sensorSorts = 0, remoteSensorRuns = 0, remoteTrackerRuns = 0;
         for (Thread thread : workers) {
             if (thread instanceof RegionWorkerThread worker) {
                 unitResumes += worker.unitResumes;
                 remoteCalculations += worker.remoteCalculations;
                 sensorSorts += worker.sensorSorts;
                 remoteSensorRuns += worker.remoteSensorRuns;
+                remoteTrackerRuns += worker.remoteTrackerRuns;
             }
         }
         return "readySteals=" + ready.steals() + ", unitResumes=" + unitResumes
                 + ", remoteCalculations=" + remoteCalculations
-                + ", sensorSorts=" + sensorSorts + ", remoteSensorRuns=" + remoteSensorRuns;
+                + ", sensorSorts=" + sensorSorts + ", remoteSensorRuns=" + remoteSensorRuns
+                + ", remoteTrackerRuns=" + remoteTrackerRuns;
     }
 
     /** Unpark all workers. Called when work lands in a region queue. */

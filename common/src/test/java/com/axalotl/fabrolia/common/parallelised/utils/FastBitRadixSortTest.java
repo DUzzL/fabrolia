@@ -13,6 +13,7 @@ import java.util.Arrays;
 import java.util.Comparator;
 
 import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
 class FastBitRadixSortTest {
     private static sun.misc.Unsafe unsafe;
@@ -55,6 +56,50 @@ class FastBitRadixSortTest {
         Object[] encounter = candidates.clone();
         new FastBitRadixSort().sort(candidates, candidates.length, Vec3.ZERO);
         assertOrder(encounter, candidates);
+    }
+
+    @Test
+    void largeMixedTieGroupsAndSmallerReusedPrefixMatchVanillaWhenSortingLocally() throws ReflectiveOperationException {
+        var sort = new FastBitRadixSort();
+        Object[] candidates = new Object[2052];
+        for (int size : new int[]{2051, 127}) {
+            for (int i = 0; i < size; i++) {
+                candidates[i] = at(switch (i % 5) {
+                    case 0 -> 9;
+                    case 1 -> Math.nextUp(1.0);
+                    case 2 -> -1;
+                    case 3 -> 3;
+                    default -> 1;
+                });
+            }
+            candidates[size] = new Object();
+            Object[] expected = candidates.clone();
+            Arrays.sort(expected, 0, size, Comparator.comparingDouble(
+                    candidate -> ((Entity) candidate).distanceToSqr(Vec3.ZERO)));
+
+            sort.sort(candidates, size, Vec3.ZERO);
+
+            assertOrder(expected, candidates);
+        }
+    }
+
+    @Test
+    void failureWhileReadingCandidateCoordinatesLeavesEncounterOrderAndAllowsAnotherSort()
+            throws ReflectiveOperationException {
+        var sort = new FastBitRadixSort();
+        Entity far = at(7), middle = at(3), close = at(1);
+        // The constructor-free candidate has no position until the test supplies it.
+        Entity broken = (ItemEntity) unsafe.allocateInstance(ItemEntity.class);
+        Object tail = new Object();
+        Object[] candidates = {far, middle, broken, close, tail};
+        Object[] encounter = candidates.clone();
+
+        assertThrows(NullPointerException.class, () -> sort.sort(candidates, 4, Vec3.ZERO));
+        assertOrder(encounter, candidates);
+
+        position.set(broken, new Vec3(-1, 0, 0));
+        sort.sort(candidates, 4, Vec3.ZERO);
+        assertOrder(new Object[]{broken, close, middle, far, tail}, candidates);
     }
 
     private static void assertOrder(Object[] expected, Object[] actual) {

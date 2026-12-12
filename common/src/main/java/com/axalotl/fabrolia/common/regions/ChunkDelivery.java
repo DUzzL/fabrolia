@@ -140,6 +140,8 @@ public final class ChunkDelivery {
             this.chunkKey = chunkKey;
             this.connGen = ps.connGen;
             this.trackingGen = trackingGen;
+            // Count before publication, including before retiring a replaced record.
+            ps.awaitingAdmission.incrementAndGet();
         }
 
         /**
@@ -156,6 +158,11 @@ public final class ChunkDelivery {
          */
         boolean cas(St from, St next) {
             if (ST.compareAndSet(this, from, next)) {
+                // No edge crosses back over ADMITTED. In particular rollback
+                // RESERVED -> READY stays on the pending side of the cut.
+                if (from.ordinal() < St.ADMITTED.ordinal() && next.ordinal() >= St.ADMITTED.ordinal()) {
+                    owner.awaitingAdmission.decrementAndGet();
+                }
                 stateNanos = System.nanoTime();
                 return true;
             }
@@ -405,6 +412,9 @@ public final class ChunkDelivery {
         final long connGen;
         /** Bumped by trackers (any thread under the concurrent model). */
         final AtomicLong trackingGen = new AtomicLong();
+        /** Conservative upper bound, not a lifecycle authority. A concurrent
+         * clear may overcount, so never reset it or infer presence from it. */
+        private final AtomicLong awaitingAdmission = new AtomicLong();
         /** Structural mutation from any thread, with the original weakly
          *  consistent CHM encounter order and a bounded pending lookup.
          *  Record lifecycle safety lives in the per-record CAS transitions. */
@@ -1056,7 +1066,7 @@ public final class ChunkDelivery {
      *  generation fence make that hand-off lossless). */
     public static boolean isPending(ServerPlayer p, long chunkKey) {
         PlayerState ps = PLAYERS.get(p.getUUID());
-        if (ps == null) return false;
+        if (ps == null || ps.awaitingAdmission.get() == 0) return false;
         Rec r = ps.records.get(chunkKey);
         return r != null && r.st.ordinal() < St.ADMITTED.ordinal();
     }

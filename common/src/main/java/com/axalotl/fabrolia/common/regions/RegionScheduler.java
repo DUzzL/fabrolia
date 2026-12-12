@@ -3222,7 +3222,7 @@ public final class RegionScheduler {
             current = active ? pool : null;
         }
         return current == null ? "readySteals=0, unitResumes=0, remoteCalculations=0, "
-                + "sensorSorts=0, remoteSensorRuns=0"
+                + "sensorSorts=0, remoteSensorRuns=0, remoteTrackerRuns=0"
                 : current.workerActivity();
     }
 

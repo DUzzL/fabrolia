@@ -18,10 +18,12 @@ import java.lang.invoke.VarHandle;
 import java.util.NoSuchElementException;
 import java.util.Map;
 import java.util.Objects;
+import java.util.concurrent.atomic.AtomicReferenceArray;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.concurrent.locks.StampedLock;
 import java.util.function.BiConsumer;
 import java.util.function.BiFunction;
+import java.util.function.IntConsumer;
 import java.util.function.IntFunction;
 
 /**
@@ -63,6 +65,7 @@ public final class Int2ObjectConcurrentHashMap<V> extends Int2ObjectOpenHashMap<
     /** Published with release under the {@code segments} monitor; read with acquire. */
     private final StampedLock[] locks;
     private final LongAdder totalSize = new LongAdder();
+    private final transient SharedSnapshots shared;
 
     public Int2ObjectConcurrentHashMap() { this(DEFAULT_STRIPE_SIZE * DEFAULT_SEGMENTS, DEFAULT_SEGMENTS); }
     public Int2ObjectConcurrentHashMap(int expectedSize) { this(expectedSize, DEFAULT_SEGMENTS); }
@@ -76,8 +79,29 @@ public final class Int2ObjectConcurrentHashMap<V> extends Int2ObjectOpenHashMap<
         for (Int2ObjectMap.Entry<V> e : m.int2ObjectEntrySet()) put(e.getIntKey(), e.getValue());
     }
 
-    @SuppressWarnings("unchecked")
     public Int2ObjectConcurrentHashMap(int expectedSize, int concurrencyLevel) {
+        this(expectedSize, concurrencyLevel, null);
+    }
+
+    /**
+     * Prepares immutable pages for a dense traversal. May decline or run stripes
+     * concurrently, but must join all started work before returning or throwing.
+     * The indices [0, stripes) refer only to pages missing at dispatch;
+     * size estimates their entries, not the size of the full map.
+     */
+    @FunctionalInterface
+    public interface SnapshotExecutor {
+        void prepare(int size, int stripes, IntConsumer prepare);
+    }
+
+    /** For read-mostly maps with many full traversals between writes. */
+    public static <V> Int2ObjectConcurrentHashMap<V> withSharedSnapshots(SnapshotExecutor executor) {
+        return new Int2ObjectConcurrentHashMap<>(DEFAULT_STRIPE_SIZE * DEFAULT_SEGMENTS,
+                DEFAULT_SEGMENTS, Objects.requireNonNull(executor));
+    }
+
+    @SuppressWarnings("unchecked")
+    private Int2ObjectConcurrentHashMap(int expectedSize, int concurrencyLevel, SnapshotExecutor executor) {
         // The parent's own tables are never used: keep them minimal.
         super(0, DEFAULT_LOAD_FACTOR);
         this.segmentCount = nextPowerOf2(Math.max(16, concurrencyLevel));
@@ -85,6 +109,14 @@ public final class Int2ObjectConcurrentHashMap<V> extends Int2ObjectOpenHashMap<
         this.perSegment = Math.max(DEFAULT_STRIPE_SIZE, expectedSize / segmentCount);
         segments = new Int2ObjectOpenHashMap[segmentCount];
         locks = new StampedLock[segmentCount];
+        shared = executor == null ? null : new SharedSnapshots(executor);
+    }
+
+    private void endWrite(int index, StampedLock lock, long stamp) {
+        // Includes replacements, failed callbacks and rehashes: neither size
+        // nor the set of keys alone proves that encounter order is unchanged.
+        if (shared != null) shared.pages.set(index, null);
+        lock.unlockWrite(stamp);
     }
 
     /** The stripe's lock, or null while the stripe was never created (no mapping there). */
@@ -202,7 +234,7 @@ public final class Int2ObjectConcurrentHashMap<V> extends Int2ObjectOpenHashMap<
             V prev = segments[seg].put(key, value);
             if (segments[seg].size() > sb) totalSize.increment();
             return prev;
-        } finally { lock.unlockWrite(stamp); }
+        } finally { endWrite(seg, lock, stamp); }
     }
 
     @Override public V put(Integer k, V v) {
@@ -214,7 +246,7 @@ public final class Int2ObjectConcurrentHashMap<V> extends Int2ObjectOpenHashMap<
             V previous = segments[seg].put(k.intValue(), v);
             if (!present) totalSize.increment();
             return present ? previous : null;
-        } finally { lock.unlockWrite(stamp); }
+        } finally { endWrite(seg, lock, stamp); }
     }
 
     @Override
@@ -227,7 +259,7 @@ public final class Int2ObjectConcurrentHashMap<V> extends Int2ObjectOpenHashMap<
             V previous = segments[seg].putIfAbsent(key, value);
             totalSize.add(segments[seg].size() - before);
             return previous;
-        } finally { lock.unlockWrite(stamp); }
+        } finally { endWrite(seg, lock, stamp); }
     }
 
     @Override
@@ -240,7 +272,7 @@ public final class Int2ObjectConcurrentHashMap<V> extends Int2ObjectOpenHashMap<
             V prev = segments[seg].remove(key);
             if (segments[seg].size() < sb) totalSize.decrement();
             return prev;
-        } finally { lock.unlockWrite(stamp); }
+        } finally { endWrite(seg, lock, stamp); }
     }
 
     @Override public V remove(Object k) {
@@ -253,7 +285,7 @@ public final class Int2ObjectConcurrentHashMap<V> extends Int2ObjectOpenHashMap<
             V previous = segments[seg].remove(k);
             totalSize.add(segments[seg].size() - before);
             return previous;
-        } finally { lock.unlockWrite(stamp); }
+        } finally { endWrite(seg, lock, stamp); }
     }
 
     @Override
@@ -265,7 +297,7 @@ public final class Int2ObjectConcurrentHashMap<V> extends Int2ObjectOpenHashMap<
             boolean removed = segments[seg].remove(key, value);
             if (removed) totalSize.decrement();
             return removed;
-        } finally { lock.unlockWrite(stamp); }
+        } finally { endWrite(seg, lock, stamp); }
     }
 
     @Override
@@ -276,7 +308,7 @@ public final class Int2ObjectConcurrentHashMap<V> extends Int2ObjectOpenHashMap<
         try {
             if (segments[seg].containsKey(key)) return segments[seg].put(key, value);
             return defaultReturnValue();
-        } finally { lock.unlockWrite(stamp); }
+        } finally { endWrite(seg, lock, stamp); }
     }
 
     @Override
@@ -286,7 +318,7 @@ public final class Int2ObjectConcurrentHashMap<V> extends Int2ObjectOpenHashMap<
         long stamp = lock.writeLock();
         try {
             return segments[seg].replace(key, oldValue, newValue);
-        } finally { lock.unlockWrite(stamp); }
+        } finally { endWrite(seg, lock, stamp); }
     }
 
     @Override
@@ -306,7 +338,7 @@ public final class Int2ObjectConcurrentHashMap<V> extends Int2ObjectOpenHashMap<
             V computed = segments[seg].computeIfAbsent(key, mappingFunction);
             totalSize.add(segments[seg].size() - before);
             return computed;
-        } finally { lock.unlockWrite(stamp); }
+        } finally { endWrite(seg, lock, stamp); }
     }
 
     @Override
@@ -324,7 +356,7 @@ public final class Int2ObjectConcurrentHashMap<V> extends Int2ObjectOpenHashMap<
             V computed = segments[seg].computeIfAbsent(key, mappingFunction);
             totalSize.add(segments[seg].size() - before);
             return computed;
-        } finally { lock.unlockWrite(stamp); }
+        } finally { endWrite(seg, lock, stamp); }
     }
 
     @Override
@@ -337,7 +369,7 @@ public final class Int2ObjectConcurrentHashMap<V> extends Int2ObjectOpenHashMap<
             V result = segments[seg].computeIfPresent(key, remappingFunction);
             totalSize.add(segments[seg].size() - before);
             return result;
-        } finally { lock.unlockWrite(stamp); }
+        } finally { endWrite(seg, lock, stamp); }
     }
 
     @Override
@@ -350,7 +382,7 @@ public final class Int2ObjectConcurrentHashMap<V> extends Int2ObjectOpenHashMap<
             V result = segments[seg].compute(key, remappingFunction);
             totalSize.add(segments[seg].size() - before);
             return result;
-        } finally { lock.unlockWrite(stamp); }
+        } finally { endWrite(seg, lock, stamp); }
     }
 
     @Override
@@ -363,7 +395,7 @@ public final class Int2ObjectConcurrentHashMap<V> extends Int2ObjectOpenHashMap<
             V result = segments[seg].merge(key, value, remappingFunction);
             totalSize.add(segments[seg].size() - before);
             return result;
-        } finally { lock.unlockWrite(stamp); }
+        } finally { endWrite(seg, lock, stamp); }
     }
 
     @Override
@@ -382,7 +414,7 @@ public final class Int2ObjectConcurrentHashMap<V> extends Int2ObjectOpenHashMap<
                 segments[i].clear();
                 totalSize.add(-removed);
             }
-            finally { lock.unlockWrite(stamp); }
+            finally { endWrite(i, lock, stamp); }
         }
     }
 
@@ -399,7 +431,7 @@ public final class Int2ObjectConcurrentHashMap<V> extends Int2ObjectOpenHashMap<
             if (lock == null) continue;
             long stamp = lock.writeLock();
             try { segments[i].defaultReturnValue(rv); }
-            finally { lock.unlockWrite(stamp); }
+            finally { endWrite(i, lock, stamp); }
         }
     }
 
@@ -445,7 +477,7 @@ public final class Int2ObjectConcurrentHashMap<V> extends Int2ObjectOpenHashMap<
             values = new AbstractObjectCollection<>() {
                 @Override
                 public ObjectIterator<V> iterator() {
-                    return new ValuesIterator();
+                    return shared == null ? new ValuesIterator() : shared.iterator();
                 }
 
                 @Override public int size() {
@@ -466,6 +498,123 @@ public final class Int2ObjectConcurrentHashMap<V> extends Int2ObjectOpenHashMap<
             };
         }
         return values;
+    }
+
+    private record Page<V>(int[] keys, V[] values) {}
+
+    /** One immutable traversal page per populated stripe. Shared readers may
+     * publish equivalent pages; a writer invalidates before releasing its lock. */
+    private final class SharedSnapshots {
+        private final AtomicReferenceArray<Page<V>> pages = new AtomicReferenceArray<>(segmentCount);
+        private final SnapshotExecutor executor;
+
+        SharedSnapshots(SnapshotExecutor executor) {
+            this.executor = executor;
+        }
+
+        @SuppressWarnings("unchecked")
+        ObjectIterator<V> iterator() {
+            int entries = size();
+            if (entries >= 4096) {
+                int[] missing = null;
+                int dirty = 0;
+                for (int i = 0; i < segmentCount; i++) {
+                    if (pages.get(i) != null || existingLock(i) == null) continue;
+                    if (missing == null) missing = new int[segmentCount];
+                    missing[dirty++] = i;
+                }
+                if (dirty >= segmentCount / 2) {
+                    int[] indices = missing;
+                    int estimated = (int) ((long) entries * dirty / segmentCount);
+                    executor.prepare(estimated, dirty, i -> warm(indices[i]));
+                }
+            }
+            // Only the owner captures the cut, in the same order as ValuesIterator.
+            // A writer may have invalidated any number of pages during preparation.
+            Page<V>[] cut = new Page[segmentCount];
+            int count = 0;
+            for (int i = 0; i < segmentCount; i++) {
+                StampedLock lock = existingLock(i);
+                if (lock == null) continue;
+                long stamp = lock.tryOptimisticRead();
+                Page<V> page = pages.get(i);
+                if (page == null || !lock.validate(stamp)) {
+                    stamp = lock.readLock();
+                    try {
+                        page = capture(i);
+                    } finally {
+                        lock.unlockRead(stamp);
+                    }
+                }
+                if (page.keys.length != 0) cut[count++] = page;
+            }
+            return new PageIterator(cut, count);
+        }
+
+        private void warm(int index) {
+            if (pages.get(index) != null) return;
+            StampedLock lock = existingLock(index);
+            if (lock == null) return;
+            // Never make a joining owner depend on a contended stripe.
+            long stamp = lock.tryReadLock();
+            if (stamp == 0L) return;
+            try {
+                capture(index);
+            } finally {
+                lock.unlockRead(stamp);
+            }
+        }
+
+        /** Read lock held. No method is invoked on a value, including by helpers. */
+        @SuppressWarnings("unchecked")
+        private Page<V> capture(int index) {
+            Page<V> page = pages.get(index);
+            if (page != null) return page;
+            Int2ObjectOpenHashMap<V> stripe = segments[index];
+            int[] keys = new int[stripe.size()];
+            V[] values = (V[]) new Object[keys.length];
+            var entries = stripe.int2ObjectEntrySet().fastIterator();
+            for (int i = 0; i < keys.length; i++) {
+                var entry = entries.next();
+                keys[i] = entry.getIntKey();
+                values[i] = entry.getValue();
+            }
+            page = new Page<>(keys, values);
+            pages.set(index, page);
+            return page;
+        }
+    }
+
+    private final class PageIterator implements ObjectIterator<V> {
+        private final Page<V>[] cut;
+        private final int count;
+        private int index, offset;
+        private Page<V> last;
+        private int lastOffset;
+
+        PageIterator(Page<V>[] cut, int count) {
+            this.cut = cut;
+            this.count = count;
+        }
+
+        @Override public boolean hasNext() { return index < count; }
+
+        @Override public V next() {
+            if (!hasNext()) throw new NoSuchElementException();
+            last = cut[index];
+            lastOffset = offset++;
+            if (offset == last.keys.length) {
+                index++;
+                offset = 0;
+            }
+            return last.values[lastOffset];
+        }
+
+        @Override public void remove() {
+            if (last == null) throw new IllegalStateException();
+            removeSnapshotMapping(last.keys[lastOffset], last.values[lastOffset]);
+            last = null;
+        }
     }
 
     /**
@@ -544,7 +693,7 @@ public final class Int2ObjectConcurrentHashMap<V> extends Int2ObjectOpenHashMap<
             totalSize.decrement();
             return true;
         } finally {
-            lock.unlockWrite(stamp);
+            endWrite(seg, lock, stamp);
         }
     }
 
@@ -632,7 +781,7 @@ public final class Int2ObjectConcurrentHashMap<V> extends Int2ObjectOpenHashMap<
             try {
                 int localN = n <= 0 ? segments[i].size() : Math.max(n / segmentCount, segments[i].size());
                 all &= segments[i].trim(localN);
-            } finally { lock.unlockWrite(stamp); }
+            } finally { endWrite(i, lock, stamp); }
         }
         return all;
     }

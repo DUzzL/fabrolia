@@ -835,11 +835,14 @@ public final class IslandTickUnit {
                     contextWorker = me;
                 }
                 EpochDomain previous = me.currentDomain;
+                RegionizedServer previousRuntime = me.unitRuntime;
+                me.unitRuntime = rs;
                 me.currentDomain = d;
                 try {
                     suspended = runHead(me, d, movable);
                 } finally {
                     me.currentDomain = previous;
+                    me.unitRuntime = previousRuntime;
                 }
             } catch (Throwable thrown) {
                 failure = RegionScheduler.publishFatalAndSelectWinner(thrown);
@@ -1134,18 +1137,21 @@ public final class IslandTickUnit {
             Throwable failure = null;
             RegionWorkerThread me = (RegionWorkerThread) Thread.currentThread();
             EpochDomain previous = me.currentDomain;
+            RegionizedServer previousRuntime = me.unitRuntime;
             try {
                 joinOriginal(join.barrier); // The only enqueue edge is a terminal dependency.
                 RegionScheduler.throwWorkerFailureIfAny();
                 island.resumeClaimHolder();
                 island.executionContext.resume(me);
                 contextWorker = me;
+                me.unitRuntime = rs;
                 me.currentDomain = join.domain;
                 runAfterBarrier(me, join.domain, parallelCalculations);
             } catch (Throwable thrown) {
                 failure = RegionScheduler.publishFatalAndSelectWinner(thrown);
             } finally {
                 me.currentDomain = previous;
+                me.unitRuntime = previousRuntime;
                 failure = finishAndRetire(failure);
             }
             if (failure != null) FailStops.<RuntimeException>rethrow(failure);
