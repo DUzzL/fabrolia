@@ -234,7 +234,8 @@ public final class RegionCommand {
                     return 1;
                 })));
 
-        // Both modes visit the same ordered cut. Changes apply at the next dispatch.
+        // Each island reads this setting once before draining its region queues.
+        // Both modes keep insertion order even if another worker resumes the tick.
         regionsCmd.then(literal("islandentities").requires(PlatformPermission.require("command.regions.toggle", 4))
                 .executes(ctx -> {
                     send(ctx, "island entity phase: ", FabroliaConfig.islandEntityParallel
@@ -254,7 +255,8 @@ public final class RegionCommand {
                     FabroliaConfig.islandEntityParallel = true;
                     PlatformUtils.saveConfig();
                     send(ctx, "island entity phase: ",
-                            "parallel — split dense calculations, keep vanilla tick order (from the next unit)", true);
+                            "parallel — split dense calculations, keep vanilla tick order "
+                            + "(from the next unit)", true);
                     return 1;
                 })));
 
@@ -670,6 +672,7 @@ public final class RegionCommand {
                             // marks, reentrancy-ledger sizes, full forensics
                             // (holder identity/aliveness/live stack, site, age)
                             // for every island whose flag is set.
+                            // The dump prints this frame, including its line number (OrderIdWiringTest).
                             String out = com.axalotl.fabrolia.common.regions.IslandCommands.claimsDump();
                             send(ctx, "", out, false);
                             org.slf4j.LoggerFactory.getLogger("fabrolia").info("[claims]\n{}", out);
