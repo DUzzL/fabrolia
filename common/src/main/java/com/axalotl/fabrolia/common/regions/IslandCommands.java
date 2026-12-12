@@ -2164,7 +2164,7 @@ public final class IslandCommands {
                     drainRoutedBatch();
                     continue;
                 }
-                if (owner.playerOrderParked && hasRoutedPending()) {
+                if (owner.playerOrderPark() != null && hasRoutedPending()) {
                     // FIX11 c4: parked for the player order, the unit waits for other islands'
                     // routed commands; run them, then keep servicing chunks below.
                     drainRoutedBatch();

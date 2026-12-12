@@ -2903,7 +2903,8 @@ public final class RegionScheduler {
                         }
                         IslandRegistry.PIsland parked = null;
                         for (IslandRegistry.PIsland owner : buckets.keySet()) {
-                            if (owner.playerOrderParked) { parked = owner; break; }
+                            parked = owner.playerOrderPark();
+                            if (parked != null) break;
                         }
                         if (parked != null) {
                             // FIX11 c4: an island parked for the player order waits for
