@@ -594,6 +594,17 @@ public final class IslandRegistry {
             PIsland source = containerClaimSource;
             return waitingOnRoutedCommand || source != null && source.waitingOnRoutedCommand;
         }
+
+        /**
+         * The island whose player-order park ({@link #playerOrderParked}) holds this island's
+         * claim: the island itself, or the unit that reserved it for a copper container window
+         * (as {@link #hasRoutedWaiter} follows the window for a routed park). Null when none.
+         */
+        PIsland playerOrderPark() {
+            if (playerOrderParked) return this;
+            PIsland source = containerClaimSource;
+            return source != null && source.playerOrderParked ? source : null;
+        }
         /** Diagnostics ONLY: artificial per-unit cost injected after the
          *  entity barrier (/fabrolia regions islanddebug <id> <ms>) — a
          *  deterministic overload for scheduler differentials (TPS slip,

@@ -1111,8 +1111,9 @@ public final class RegionizedServer {
                                                 + IslandCommands.claimForensics(p));
                             }
                         }
+                        IslandRegistry.PIsland orderPark = p.playerOrderPark();
                         if (p.hasRoutedWaiter()
-                                || (p.playerOrderParked && IslandCommands.hasRoutedPending())) {
+                                || (orderPark != null && IslandCommands.hasRoutedPending())) {
                             Throwable retryFailure =
                                     clearAllIslandClaimIntents(intentIslands, null);
                             intentIslands = null;
@@ -1125,7 +1126,7 @@ public final class RegionizedServer {
                             IslandCommands.drainRoutedBatch();
                             continue retry;
                         }
-                        if (p.playerOrderParked) {
+                        if (orderPark != null) {
                             // FIX11 c4: parked for the player order, the unit waits for observers
                             // that have not routed their commands yet; this quiesce's intents
                             // keep them from starting, so only the park's bound would end the
@@ -1140,7 +1141,7 @@ public final class RegionizedServer {
                                         RegionScheduler.publishFatalAndSelectWinner(
                                                 retryFailure));
                             }
-                            PlayerTickOrder.awaitParkForMain(p, true);
+                            PlayerTickOrder.awaitParkForMain(orderPark, true);
                             continue retry;
                         }
                         IslandCommands.drainMainChunkServices();

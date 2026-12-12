@@ -429,17 +429,21 @@ class PlayerTickOrderTest {
         String quiesce = Files.readString(Path.of(
                 "src/main/java/com/axalotl/fabrolia/common/regions/RegionizedServer.java"));
         int q = quiesce.indexOf("private boolean quiesceAllIslandsInner(Object receipt)");
-        int parkedBranch = quiesce.indexOf("if (p.playerOrderParked) {", q);
+        // The park is read through a copper container window (PIsland.playerOrderPark): the parked
+        // island is the one waited for, also when the claim Main wants is its window's.
+        int parkedBranch = quiesce.indexOf("if (orderPark != null) {", q);
+        assertTrue(quiesce.indexOf("IslandRegistry.PIsland orderPark = p.playerOrderPark();", q) > q
+                && quiesce.indexOf("IslandRegistry.PIsland orderPark = p.playerOrderPark();", q) < parkedBranch);
         assertTrue(q > 0 && parkedBranch > q
                         && quiesce.indexOf("clearAllIslandClaimIntents(intentIslands, null);", parkedBranch)
-                        < quiesce.indexOf("PlayerTickOrder.awaitParkForMain(p, true);", parkedBranch)
-                        && quiesce.indexOf("PlayerTickOrder.awaitParkForMain(p, true);", parkedBranch)
+                        < quiesce.indexOf("PlayerTickOrder.awaitParkForMain(orderPark, true);", parkedBranch)
+                        && quiesce.indexOf("PlayerTickOrder.awaitParkForMain(orderPark, true);", parkedBranch)
                         < quiesce.indexOf("continue retry;", parkedBranch),
                 "the per-level quiesce withdraws its intents while an island is parked for the player order");
         String scheduler = Files.readString(Path.of(
                 "src/main/java/com/axalotl/fabrolia/common/regions/RegionScheduler.java"));
         int w = scheduler.indexOf("private void waitForRemaining(boolean heal)");
-        int wParked = scheduler.indexOf("if (owner.playerOrderParked) { parked = owner; break; }", w);
+        int wParked = scheduler.indexOf("parked = owner.playerOrderPark();", w);
         assertTrue(w > 0 && wParked > w
                         && scheduler.indexOf("owner.withdrawClaimInterest();", wParked)
                         < scheduler.indexOf("PlayerTickOrder.awaitParkForMain(parked, false);", wParked),
