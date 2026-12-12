@@ -434,7 +434,14 @@ public final class IslandCommands {
         Invocation inv = new Invocation("entity_tick", null, owner.id, owner.logicalTick, "ridden tree");
         inv.observesPlayers = 2;
         inv.movesPlayers = 2;
-        inv.riddenLend = RIDDEN_LEND;
+        // A unit that reserved other islands for a copper container window keeps their claims on
+        // this coordinator. A lend names Main as this island's claim holder, so a fence or claim
+        // Main nests inside the body could not see those islands as parked with it. Such a unit
+        // takes the routed batch's fence, which borrows the whole window from the parked
+        // coordinator.
+        boolean window = RIDDEN_LEND && holdsContainerWindow(rs, owner);
+        if (window) RIDDEN_LEND_WINDOW.increment();
+        inv.riddenLend = RIDDEN_LEND && !window;
         return routeAndPark(rs, owner, inv, () -> {
             noteRiddenFrame(owner);
             return body.getAsBoolean();
@@ -455,6 +462,18 @@ public final class IslandCommands {
     static final LongAdder RIDDEN_LEND_FENCED = new LongAdder();
     static final LongAdder RIDDEN_LEND_LEASED = new LongAdder();
     static final LongAdder RIDDEN_LEND_HELD = new LongAdder();
+    /** Ridden-tree bodies left to the fence because their unit held a copper container window. */
+    static final LongAdder RIDDEN_LEND_WINDOW = new LongAdder();
+
+    /** The running unit of {@code source} reserved another island for a copper container window. */
+    private static boolean holdsContainerWindow(RegionizedServer rs, IslandRegistry.PIsland source) {
+        var islands = rs.islandRegistry.identitySnapshot();
+        for (int i = 0, n = islands.size(); i < n; i++) {
+            if (islands.get(i).containerClaimSource == source) return true;
+        }
+        return false;
+    }
+
     /** FIX11 item 4: coordinators that waited for Main's hand-back of a lent claim while unwinding. */
     static final LongAdder RIDDEN_LEND_UNWIND_WAITS = new LongAdder();
     /** FIX11 item 4: Main's time in lent bodies (claim hand-over to hand-back). */
@@ -1845,6 +1864,7 @@ public final class IslandCommands {
                 + " riddenLendFenced=" + RIDDEN_LEND_FENCED.sum()
                 + " riddenLendLeased=" + RIDDEN_LEND_LEASED.sum()
                 + " riddenLendHeld=" + RIDDEN_LEND_HELD.sum()
+                + " riddenLendWindow=" + RIDDEN_LEND_WINDOW.sum()
                 + " riddenLendUnwindWaits=" + RIDDEN_LEND_UNWIND_WAITS.sum()
                 + " riddenLendUs=" + RIDDEN_LEND_NANOS.sum() / 1_000;
     }
