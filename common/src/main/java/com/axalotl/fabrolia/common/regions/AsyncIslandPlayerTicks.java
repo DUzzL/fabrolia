@@ -2298,6 +2298,13 @@ public final class AsyncIslandPlayerTicks {
      * Main's ownership.
      */
     static final LongAdder LATE_RELEASED_SUCCESSORS_ON_SOURCE = new LongAdder();
+    /**
+     * Pre-5 (review finding 1, diagnosis): Main-side tracking calls that found a physical
+     * disconnect retained behind the island's entered late slot and left the self tracker
+     * on that island (before the fix they detached it and published on Main). Counts calls,
+     * not distinct disconnects.
+     */
+    static final LongAdder RETAINED_DISCONNECT_ISLAND_KEEPS = new LongAdder();
 
     /**
      * Pre-5 (crash "real-player late publication lost its admitted cadence", run

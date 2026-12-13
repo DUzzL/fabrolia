@@ -2181,10 +2181,9 @@ public final class IslandEntityTracking {
                     || owner.kind() != AsyncIslandPlayerTicks.classifyPlayer(player)) return false;
             // A disconnect teardown takes the player from its island; a disconnect
             // retained behind the island's own entered late slot has not started one.
-            if (state.mainDisconnectPending
-                    && !AsyncIslandPlayerTicks.disconnectRetainedBehindIslandLateLocked(state)) {
-                return false;
-            }
+            boolean retainedDisconnect = state.mainDisconnectPending
+                    && AsyncIslandPlayerTicks.disconnectRetainedBehindIslandLateLocked(state);
+            if (state.mainDisconnectPending && !retainedDisconnect) return false;
             // Orderly retirement retains only an admission receipt, not a live
             // self-publication binding. The successor follows ordinary admission.
             if (state.trackingPublication.retiredGeneration(owner)
@@ -2201,7 +2200,11 @@ public final class IslandEntityTracking {
                     throw new IllegalStateException(
                             "active A5 owner has no live tracker publication handoff");
                 }
-                return state.trackingPublication.publicationCadence(cadence, cadence != null && !cadence.retired, cadence != null && cadence.pendingEntityUpdates.contains(tracker), transition == null ? null : transition.cadences) != null;
+                boolean kept = state.trackingPublication.publicationCadence(cadence, cadence != null && !cadence.retired, cadence != null && cadence.pendingEntityUpdates.contains(tracker), transition == null ? null : transition.cadences) != null;
+                if (kept && retainedDisconnect) {
+                    AsyncIslandPlayerTicks.RETAINED_DISCONNECT_ISLAND_KEEPS.increment();
+                }
+                return kept;
             } catch (Throwable failure) {
                 FailStops.<RuntimeException>rethrow(
                         RegionScheduler.publishFatalAndSelectWinner(failure));
