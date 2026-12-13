@@ -1800,7 +1800,7 @@ public final class RegionScheduler {
      */
     public static void runWithMainEntityClaim(Entity entity, Runnable body,
                                               java.util.function.BooleanSupplier finishWithoutBody) {
-        runWithMainEntityClaim(entity, body, finishWithoutBody, null);
+        runWithMainEntityClaim(entity, body, finishWithoutBody, null, false);
     }
 
     /**
@@ -1815,7 +1815,28 @@ public final class RegionScheduler {
                                                   java.util.function.BooleanSupplier finishWithoutBody,
                                                   String fenceOperation) {
         if (fenceOperation == null) throw new NullPointerException("fenceOperation");
-        runWithMainEntityClaim(entity, body, finishWithoutBody, fenceOperation);
+        runWithMainEntityClaim(entity, body, finishWithoutBody, fenceOperation, false);
+    }
+
+    /** Listener ticks whose claim followed the player into another level ({@code d12ListenerLevelFollows}). */
+    static final java.util.concurrent.atomic.LongAdder LISTENER_LEVEL_FOLLOWS =
+            new java.util.concurrent.atomic.LongAdder();
+
+    /**
+     * {@link #runPlayerTickWithMainClaim} for a player's listener tick (Main's connection tick of a
+     * Main-owned player, or one deferred into its Main ingress). Vanilla runs the listener tick of
+     * every connection in the level the player is in at that moment. Main's claim wait pumps routed
+     * bodies and lent ridden-tree ticks, and a worker can complete a Nether transfer of the player
+     * meanwhile, so the player may stand in another level once the claim is won. Instead of failing,
+     * the next attempt resolves the player's current level and island again and claims that island
+     * (owner crash 2026-12-12 20:40:06, "MAIN_SYNC entity changed level/runtime before claim").
+     * {@code finishWithoutBody} still runs first on every attempt; a caller that must order the tick
+     * behind a pending transfer queues it there.
+     */
+    public static void runListenerTickWithMainClaim(Entity player, Runnable body,
+                                                    java.util.function.BooleanSupplier finishWithoutBody) {
+        runWithMainEntityClaim(player, body, finishWithoutBody,
+                PlayerRemoteState.FENCE_LISTENER_TICK, true);
     }
 
     private static void runClaimedEntityBody(Entity entity, Runnable body,
@@ -1829,9 +1850,9 @@ public final class RegionScheduler {
 
     private static void runWithMainEntityClaim(Entity entity, Runnable body,
                                                java.util.function.BooleanSupplier finishWithoutBody,
-                                               String remoteStateFence) {
+                                               String remoteStateFence, boolean followLevel) {
         if (entity == null || body == null) throw new NullPointerException();
-        if (!(entity.level() instanceof ServerLevel level)) {
+        if (!(entity.level() instanceof ServerLevel startLevel)) {
             Throwable failure = null;
             try {
                 runSuccessBodyIfHealthy(body);
@@ -1844,34 +1865,53 @@ public final class RegionScheduler {
             }
             return;
         }
-        MinecraftServer minecraftServer = level.getServer();
+        MinecraftServer minecraftServer = startLevel.getServer();
         if (minecraftServer != null
                 && !RegionalPlayerEntityTicksV2
                         .isPhysicalServerThread(minecraftServer)) {
             throw new IllegalStateException(
                     "MAIN_SYNC entity claim entered off physical Main");
         }
+        ServerLevel level = startLevel;
         RegionizedServer runtime = publishedForLevel(level);
-        if (runtime == null || !IslandCommands.requiresMainFence(runtime)
-                || runtime.currentThreadHoldsAllClaims()) {
-            if (entity.level() != level) {
-                if (finishWithoutBody != null && callSuccessBooleanIfHealthy(finishWithoutBody)) return;
-                throw new IllegalStateException(
-                        "MAIN_SYNC entity changed level before unclaimed body");
-            }
-            Throwable failure = null;
-            try {
-                runSuccessBodyIfHealthy(body);
-            } catch (Throwable primary) {
-                failure = publishFatalAndSelectWinner(primary);
-            }
-            if (failure != null) {
-                FailStops.<RuntimeException>rethrow(
-                        publishFatalAndSelectWinner(failure));
-            }
-            return;
-        }
+        boolean resolved = true;
         for (int attempt = 0; attempt < 3; attempt++) {
+            if (followLevel && attempt > 0
+                    && (entity.level() != level || publishedForLevel(level) != runtime)) {
+                // A listener tick follows its player (runListenerTickWithMainClaim): the claim
+                // wait of the previous attempt let the player change level. The caller's
+                // cancellation still decides first.
+                if (finishWithoutBody != null && callSuccessBooleanIfHealthy(finishWithoutBody)) return;
+                if (!(entity.level() instanceof ServerLevel moved)) {
+                    throw new IllegalStateException("MAIN_SYNC listener tick lost its server level");
+                }
+                level = moved;
+                runtime = publishedForLevel(level);
+                resolved = true;
+                LISTENER_LEVEL_FOLLOWS.increment();
+            }
+            if (resolved) {
+                resolved = false;
+                if (runtime == null || !IslandCommands.requiresMainFence(runtime)
+                        || runtime.currentThreadHoldsAllClaims()) {
+                    if (entity.level() != level) {
+                        if (finishWithoutBody != null && callSuccessBooleanIfHealthy(finishWithoutBody)) return;
+                        throw new IllegalStateException(
+                                "MAIN_SYNC entity changed level before unclaimed body");
+                    }
+                    Throwable failure = null;
+                    try {
+                        runSuccessBodyIfHealthy(body);
+                    } catch (Throwable primary) {
+                        failure = publishFatalAndSelectWinner(primary);
+                    }
+                    if (failure != null) {
+                        FailStops.<RuntimeException>rethrow(
+                                publishFatalAndSelectWinner(failure));
+                    }
+                    return;
+                }
+            }
             if (finishWithoutBody != null && callSuccessBooleanIfHealthy(finishWithoutBody)) return;
             if (entity.level() != level || publishedForLevel(level) != runtime) {
                 if (finishWithoutBody != null && callSuccessBooleanIfHealthy(finishWithoutBody)) return;

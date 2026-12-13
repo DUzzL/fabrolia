@@ -175,6 +175,8 @@ public final class AsyncIslandPlayerTicks {
      * ({@link #venueListenerSkipLocked}).
      */
     static final LongAdder VENUE_MAIN_BODY_LISTENERS = new LongAdder();
+    /** Direct Main listener ticks queued behind a Nether transfer captured during their claim wait. */
+    static final LongAdder DIRECT_LISTENER_NETHER_QUEUED = new LongAdder();
     /**
      * FIX11 26.4 (owner question 12): the cut skip queued the listener tick on Main instead of leaving
      * it to the island, because Main had already run or queued the player's entity body of the tick
@@ -2887,19 +2889,26 @@ public final class AsyncIslandPlayerTicks {
             ServerPlayer player = listener.player;
             long lifecycle = player instanceof PlayerTickPhaseStamp stamp
                     ? stamp.fabrolia$playerLifecycleEpoch() : 0L;
-            // doTick closes a menu left in another island: PlayerRemoteState.
-            RegionScheduler.runPlayerTickWithMainClaim(player, () -> {
+            // doTick closes a menu left in another island: PlayerRemoteState. The claim
+            // follows the player into another level (runListenerTickWithMainClaim).
+            RegionScheduler.runListenerTickWithMainClaim(player, () -> {
                 if (!cancelDirectMainListenerTick(
-                        lease.state, listener, player, lifecycle)) body.run();
-            }, () -> cancelDirectMainListenerTick(lease.state, listener, player, lifecycle),
-                    PlayerRemoteState.FENCE_LISTENER_TICK);
+                        lease.state, listener, player, lifecycle, body)) body.run();
+            }, () -> cancelDirectMainListenerTick(lease.state, listener, player, lifecycle, body));
         });
     }
 
-    /** A claim wait may pump a lifecycle command before this direct L enters. */
+    /**
+     * A claim wait may pump a lifecycle command before this direct L enters. It may also let a
+     * Nether transfer capture the player (a lent ridden-tree tick through a portal); the transfer's
+     * marker then heads the player's Main ingress, and a worker moves the player to the other level
+     * before the transfer's Main tail runs. The listener tick is queued behind that marker, as
+     * {@link #beginMainListenerTick} queues it for a player already captured at the connection tick:
+     * it runs once the tail ran, in the player's new level, and never against a half-moved player.
+     */
     private static boolean cancelDirectMainListenerTick(
             PlayerState state, ServerGamePacketListenerImpl listener,
-            ServerPlayer player, long lifecycle) {
+            ServerPlayer player, long lifecycle, Runnable body) {
         if (state == null) {
             return listener.player != player || player.connection != listener
                     || !listener.isAcceptingMessages()
@@ -2928,6 +2937,13 @@ public final class AsyncIslandPlayerTicks {
             if (state.session.view().phase() != IslandPlayerTurnSession.Phase.MAIN
                     || state.mainDisconnectPending) {
                 throw new IllegalStateException("A5 direct listener changed ownership during claim");
+            }
+            NetherPortalPlayerAccess.PlayerReservation nether = state.netherReservation;
+            if (nether != null && nether.player == player && nether.listener == listener) {
+                enqueueMainIngressLocked(state, listener, InboundPacket.listenerTick(listener, body));
+                DIRECT_LISTENER_NETHER_QUEUED.increment();
+                if (ClockTrace.ENABLED) ClockTrace.listener(player, "netherQueuedInClaim", "MAIN");
+                return true;
             }
             return false;
         }
@@ -3215,8 +3231,9 @@ public final class AsyncIslandPlayerTicks {
             state.mainExecutionLeases++;
         }
         // Respawn retains the listener but replaces its player. Claim the current
-        // receiver, never the predecessor sampled when this L was enqueued.
-        lease.execute(() -> RegionScheduler.runPlayerTickWithMainClaim(player, () -> {
+        // receiver, never the predecessor sampled when this L was enqueued. The claim
+        // follows the player into another level (runListenerTickWithMainClaim).
+        lease.execute(() -> RegionScheduler.runListenerTickWithMainClaim(player, () -> {
             synchronized (state) {
                 // Main claim waits may pump a routed disconnect. The queue clear
                 // cannot cancel this already-polled, still-unentered L itself.
@@ -3229,7 +3246,7 @@ public final class AsyncIslandPlayerTicks {
                 }
             }
             body.run();
-        }, null, PlayerRemoteState.FENCE_LISTENER_TICK));
+        }, null));
     }
 
     /**
