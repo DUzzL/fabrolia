@@ -122,7 +122,7 @@ public abstract class ServerGamePacketListenerDeferredContinuationMixin {
                             () -> RegionScheduler.runSuccessBodyIfHealthy(commandTask)));
                 }
             } else {
-                owned = AsyncIslandPacketContinuations.enqueueMain(
+                owned = AsyncIslandPacketContinuations.enqueueMainChatStageTwo(
                         owner, "chat-stage-one", handler);
             }
             if (!owned) {

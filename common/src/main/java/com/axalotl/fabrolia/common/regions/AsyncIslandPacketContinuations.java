@@ -211,6 +211,25 @@ public final class AsyncIslandPacketContinuations {
     }
 
     /**
+     * {@link #enqueueMain} for the second stage of a chat message ({@code tryHandleChat}): placed
+     * like vanilla's {@code server.execute} at the packet's arrival, ahead of the packets that
+     * arrived after it ({@link AsyncIslandPlayerTicks#enqueueChatStageTwo}).
+     */
+    public static boolean enqueueMainChatStageTwo(ContinuationOwner owner, String operation,
+                                                  Runnable continuation) {
+        Objects.requireNonNull(continuation, "continuation");
+        if (owner == null) return false;
+        if (!isCurrent(owner, owner.listener)) return true;
+        if (disconnected(owner)) return true;
+        if (!venueActive(owner)) return false;
+        boolean accepted = AsyncIslandPlayerTicks.enqueueChatStageTwo(
+                new MainContinuationPacket(owner, normalized(operation), continuation),
+                owner.listener);
+        if (accepted) return true;
+        return rejectedPublication(owner, "Main");
+    }
+
+    /**
      * Publishes the exact command marker in the listener FIFO before returning the
      * tagged task which must occupy vanilla's original global executor slot.
      *
@@ -234,7 +253,8 @@ public final class AsyncIslandPacketContinuations {
                         owner, normalized(operation), continuation);
         MainCommandTask task = new MainCommandTask(owner, packet);
         packet.bindTask(task);
-        boolean accepted = AsyncIslandPlayerTicks.enqueuePacket(
+        // The chat command's second stage: ahead of the packets that arrived after the command.
+        boolean accepted = AsyncIslandPlayerTicks.enqueueChatStageTwo(
                 packet, owner.listener);
         if (!accepted) {
             rejectedPublication(owner, "Main command");
