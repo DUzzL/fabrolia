@@ -1043,7 +1043,23 @@ public final class IslandEntityTracking {
             if (!current) continue;
             IslandTrackedEntityAccess tracker = PLAYER_TRACKERS.get(
                     IdentityKey.lookup(pending.player));
-            if (tracker == null) continue;
+            if (tracker == null) {
+                // No self tracker at all: the bound generation was retired and no level
+                // registered a successor (End credits remove the player without adding
+                // it anywhere). Legitimate only under the same release as a replaced
+                // tracker; otherwise the late slot would run its listener tick before
+                // the post-physics publication found the loss.
+                synchronized (pending.state) {
+                    if (!pendingRealPlayerBeforeLateCurrentLocked(pending, island)) continue;
+                    if (!AsyncIslandPlayerTicks.releaseTrackingToMainLateLocked(pending, island)) {
+                        FailStops.<RuntimeException>rethrow(
+                                RegionScheduler.publishFatalAndSelectWinner(new IllegalStateException(
+                                        "real-player late publication lost its admitted cadence: "
+                                                + admittedCadenceLegsLocked(pending, null, island))));
+                    }
+                }
+                continue;
+            }
             synchronized (tracker) {
                 synchronized (pending.state) {
                     if (!pendingRealPlayerBeforeLateCurrentLocked(pending, island)) continue;
@@ -1073,25 +1089,29 @@ public final class IslandEntityTracking {
 
     /**
      * Names every leg of the snapshot's admitted-cadence proof and the lifecycle flags of the
-     * player; constant work, diagnosis only. Caller owns the tracker and the player state.
+     * player; constant work, diagnosis only. Caller owns the tracker (if any) and the
+     * player state. A null tracker means the player has no registered self tracker.
      */
     private static String admittedCadenceLegsLocked(
             AsyncIslandPlayerTicks.PendingLate pending,
             IslandTrackedEntityAccess tracker, IslandRegistry.PIsland island) {
         var binding = pending.state.trackingPublication;
         IslandRegistry.PIsland cadence = binding.cadenceOwner();
-        IslandRegistry.PIsland trackerOwner = tracker.fabrolia$islandTrackingOwner();
+        IslandRegistry.PIsland trackerOwner = tracker == null
+                ? null : tracker.fabrolia$islandTrackingOwner();
         return "player=" + pending.player.getScoreboardName()
                 + " phase=" + pending.state.session.view().phase()
-                + " liveTracker=" + currentLivePlayerTrackerLocked(tracker, pending.player)
-                + " trackerState=" + tracker.fabrolia$islandTrackingState()
-                + " binding=" + binding.matches(tracker, pending.owner)
+                + " liveTracker=" + (tracker != null
+                && currentLivePlayerTrackerLocked(tracker, pending.player))
+                + " trackerState=" + (tracker == null
+                ? "none" : String.valueOf(tracker.fabrolia$islandTrackingState()))
+                + " binding=" + (tracker != null && binding.matches(tracker, pending.owner))
                 + " boundTracker=" + (binding.tracker() == null ? "none"
                 : binding.tracker() == tracker ? "this" : "other")
                 + " cadence=" + (cadence == null ? "none" : cadence == island ? "this" : "other")
                 + " trackerOwner=" + (trackerOwner == null ? "none"
                 : trackerOwner == island ? "this" : "other")
-                + " member=" + island.pendingEntityUpdates.contains(tracker)
+                + " member=" + (tracker != null && island.pendingEntityUpdates.contains(tracker))
                 + " invalidated=" + pending.state.lifecycleInvalidated
                 + " audited=" + pending.state.auditedLifecycleMutationPending
                 + " hard=" + pending.state.hardLifecycleExitPending
