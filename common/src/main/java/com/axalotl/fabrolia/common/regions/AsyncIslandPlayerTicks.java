@@ -821,6 +821,8 @@ public final class AsyncIslandPlayerTicks {
         final long mainL;
         /** Under state: either source execution was selected, or a Main marker may reserve the slot. */
         boolean sourceListenerSelected;
+        /** Under state: the tracking snapshot released this turn's self tracker to a Main late transfer. */
+        boolean trackingReleasedToMainLate;
         InboundPacket mainListenerMarker;
         ListenerTurnAdmission mainListenerAdmission;
         int mainListenerServerTick;
@@ -1926,6 +1928,7 @@ public final class AsyncIslandPlayerTicks {
             boolean softLateAuthority;
             boolean softLateEpochAdvance;
             boolean mainLateTransfer;
+            boolean trackingReleased;
             String softCutLegs = null;
             synchronized (pending.state) {
                 if (pending.state.lateSkips != null && !pending.state.lateSkips.isEmpty()) {
@@ -1940,47 +1943,34 @@ public final class AsyncIslandPlayerTicks {
                         if (main != Long.MIN_VALUE) SKIP_LATE_MAX_TICKS.accumulateAndGet(main - ran, Math::max);
                     }
                 }
-                immutableLateAuthority = pending.state.pendingRealLate == pending
-                        && pendingRealPlayerBeforeLateInvariantLocked(pending, island);
-                // A retained physical callback has not started teardown. It closes new
-                // ordinals, not this already-entered turn's vanilla listener slot.
-                boolean disconnectWithoutLate = pending.state.mainDisconnectPending
-                        && pending.state.deferredPhysicalDisconnect == null;
-                lifecycleCut = pending.state.lifecycleInvalidated
-                        || pending.state.auditedLifecycleMutationPending
-                        || pending.state.hardLifecycleExitPending
-                        || disconnectWithoutLate;
-                hardLifecycleCut = pending.state.hardLifecycleExitPending || disconnectWithoutLate;
-                deathLateAuthority = immutableLateAuthority
-                        && hardLifecycleCut
-                        && pendingDeathLateAuthorityLocked(pending, island);
-                deathLateLifecycleEpoch = pending.state.deathLateLifecycleEpoch;
-                // Another body of this island unit (or this player's own early body)
-                // may run a same-level teleport, mount or dismount of this player after
-                // its early half. That cut is soft: the listener tick it owes still runs
-                // here, and the post-physics publication hands the player to Main.
-                softLateEpochAdvance = pending.state.auditedLifecycleMutationPending
-                        && !pending.state.hardLifecycleExitPending;
-                boolean softCut = lifecycleCut && !hardLifecycleCut;
-                boolean softLive = softCut
-                        && IslandEntityTracking.pendingRealPlayerSoftLateLiveLocked(
-                        pending, island);
-                boolean onSourceIsland = softCut && onSourceIslandForLate(pending.player, island);
-                softLateAuthority = softLateAuthority(immutableLateAuthority, lifecycleCut,
-                        hardLifecycleCut, softLive, onSourceIsland, pending.player.isRemoved());
-                mainLateTransfer = pending.mainListenerMarker != null
-                        || mainLateTransfer(immutableLateAuthority, lifecycleCut,
-                        deathLateAuthority, softLateAuthority, disconnectWithoutLate);
+                LateSlotRoute route = lateSlotRouteLocked(pending, island);
+                immutableLateAuthority = route.immutableLateAuthority();
+                lifecycleCut = route.lifecycleCut();
+                hardLifecycleCut = route.hardLifecycleCut();
+                deathLateAuthority = route.deathLateAuthority();
+                deathLateLifecycleEpoch = route.deathLateLifecycleEpoch();
+                softLateEpochAdvance = route.softLateEpochAdvance();
+                softLateAuthority = route.softLateAuthority();
+                mainLateTransfer = route.mainLateTransfer();
+                trackingReleased = pending.trackingReleasedToMainLate;
                 pending.sourceListenerSelected = !mainLateTransfer;
                 if (mainLateTransfer) {
                     softCutLegs = softLateCutLegsLocked(pending, island, immutableLateAuthority,
-                            softLive, onSourceIsland);
+                            route.softLive(), route.onSourceIsland());
                 }
             }
             if (!immutableLateAuthority) {
                 throw failPendingLateBeforeListener(pending,
                         "A5 late entry violated immutable PendingLate authority",
                         "A5 invalid PendingLate containment rejected its exact permit");
+            }
+            if (trackingReleased && !mainLateTransfer) {
+                // The tracking snapshot let this turn's self tracker leave its admitted
+                // cadence only because this slot was a Main transfer. A slot that would now
+                // run the listener tick here has lost the proof its publication needs.
+                throw failPendingLateBeforeListener(pending,
+                        "A5 late slot left the Main transfer its tracking snapshot released",
+                        "A5 released PendingLate containment rejected its exact permit");
             }
             if (lifecycleCut && !deathLateAuthority && !softLateAuthority
                     && !mainLateTransfer) {
@@ -2222,6 +2212,85 @@ public final class AsyncIslandPlayerTicks {
             disconnect = state.deferredPhysicalDisconnect;
         }
         if (disconnect != null) disconnect.publish();
+    }
+
+    /**
+     * The late slot's decision for one queued PendingLate, read under its state lock.
+     * {@link #runOneLateBody} takes it; the tracking snapshot that runs before the late
+     * slot ({@code IslandEntityTracking.snapshotPendingRealPlayerTrackers}) asks the same
+     * method, so the two cannot answer differently for the same state.
+     */
+    record LateSlotRoute(boolean immutableLateAuthority, boolean lifecycleCut,
+                         boolean hardLifecycleCut, boolean deathLateAuthority,
+                         long deathLateLifecycleEpoch, boolean softLateEpochAdvance,
+                         boolean softLive, boolean onSourceIsland,
+                         boolean softLateAuthority, boolean mainLateTransfer) {
+    }
+
+    /** Caller owns pending.state. Reads only; the late slot and the snapshot share it. */
+    static LateSlotRoute lateSlotRouteLocked(PendingLate pending, IslandRegistry.PIsland island) {
+        if (!Thread.holdsLock(pending.state)) {
+            throw new IllegalStateException("A5 late-slot route without state lock");
+        }
+        boolean immutableLateAuthority = pending.state.pendingRealLate == pending
+                && pendingRealPlayerBeforeLateInvariantLocked(pending, island);
+        // A retained physical callback has not started teardown. It closes new
+        // ordinals, not this already-entered turn's vanilla listener slot.
+        boolean disconnectWithoutLate = pending.state.mainDisconnectPending
+                && pending.state.deferredPhysicalDisconnect == null;
+        boolean lifecycleCut = pending.state.lifecycleInvalidated
+                || pending.state.auditedLifecycleMutationPending
+                || pending.state.hardLifecycleExitPending
+                || disconnectWithoutLate;
+        boolean hardLifecycleCut = pending.state.hardLifecycleExitPending || disconnectWithoutLate;
+        boolean deathLateAuthority = immutableLateAuthority
+                && hardLifecycleCut
+                && pendingDeathLateAuthorityLocked(pending, island);
+        // Another body of this island unit (or this player's own early body)
+        // may run a same-level teleport, mount or dismount of this player after
+        // its early half. That cut is soft: the listener tick it owes still runs
+        // here, and the post-physics publication hands the player to Main.
+        boolean softLateEpochAdvance = pending.state.auditedLifecycleMutationPending
+                && !pending.state.hardLifecycleExitPending;
+        boolean softCut = lifecycleCut && !hardLifecycleCut;
+        boolean softLive = softCut
+                && IslandEntityTracking.pendingRealPlayerSoftLateLiveLocked(pending, island);
+        boolean onSourceIsland = softCut && onSourceIslandForLate(pending.player, island);
+        boolean softLateAuthority = softLateAuthority(immutableLateAuthority, lifecycleCut,
+                hardLifecycleCut, softLive, onSourceIsland, pending.player.isRemoved());
+        boolean mainLateTransfer = pending.mainListenerMarker != null
+                || mainLateTransfer(immutableLateAuthority, lifecycleCut,
+                deathLateAuthority, softLateAuthority, disconnectWithoutLate);
+        return new LateSlotRoute(immutableLateAuthority, lifecycleCut, hardLifecycleCut,
+                deathLateAuthority, pending.state.deathLateLifecycleEpoch, softLateEpochAdvance,
+                softLive, onSourceIsland, softLateAuthority, mainLateTransfer);
+    }
+
+    /** Pre-5: tracking snapshots that released a cut self tracker to a Main late transfer. */
+    static final LongAdder LATE_TRACKING_RELEASES = new LongAdder();
+
+    /**
+     * Pre-5 (crash "real-player late publication lost its admitted cadence", run
+     * f264-p4kick-dimnone-1): the tracking snapshot before the late slot found this turn's
+     * self tracker outside its admitted cadence. That is consistent only when this
+     * island's late slot will not publish the tracker: a lifecycle cut between the halves
+     * that the slot hands to Main. A cross-dimension teleport by a Main body between the
+     * halves (a command-block minecart's routed command) is one: removing the player from
+     * the old level retires the bound tracker, and the new level registers its successor.
+     * The release is recorded on the PendingLate; the late slot fail-stops if it would
+     * then decide anything but the Main transfer. Caller owns the tracker and the state.
+     */
+    static boolean releaseTrackingToMainLateLocked(PendingLate pending,
+                                                   IslandRegistry.PIsland island) {
+        if (!Thread.holdsLock(pending.state)) {
+            throw new IllegalStateException("A5 late tracking release without state lock");
+        }
+        if (!lateSlotRouteLocked(pending, island).mainLateTransfer()) return false;
+        if (!pending.trackingReleasedToMainLate) {
+            pending.trackingReleasedToMainLate = true;
+            LATE_TRACKING_RELEASES.increment();
+        }
+        return true;
     }
 
     /**
