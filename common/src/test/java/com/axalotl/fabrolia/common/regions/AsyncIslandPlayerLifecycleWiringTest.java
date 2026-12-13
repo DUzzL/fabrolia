@@ -1255,6 +1255,76 @@ final class AsyncIslandPlayerLifecycleWiringTest {
     }
 
     /**
+     * Pre-5 review finding 2 (known deviation, counted): a round trip Overworld -> Nether -> back
+     * onto the source island between the halves. Both legs are hard exits; the successor of the
+     * return leg lands in the source island's chunks while that island still owns the session,
+     * so the routing that stages its viewer pairings defers it to that island
+     * ({@code shouldDeferTrackingPublication}). The snapshot releases it with the turn's Main
+     * transfer and counts it as a released successor on the source island; the flush skips it,
+     * so its first publication waits for Main's ownership of the player.
+     */
+    @Test
+    void aRoundTripBackOntoTheSourceIslandReleasesAndCountsItsSuccessor() throws Exception {
+        try (Fixture f = new Fixture()) {
+            var channel = new EmbeddedChannel();
+            try {
+                f.withIngressMain(() -> withTestClock(() -> {
+                    long source = 100L;
+                    MainClock.publishForTest(source, 0L, 50_000_000L);
+                    f.bindWire(channel);
+                    var effects = new ArrayList<String>();
+                    ((TestListener) f.player.connection).tickBody = () -> effects.add("source L");
+                    TestPlayerTracker overworld = f.admittedTracker(effects);
+                    TestPlayerTracker nether = new TestPlayerTracker(f.player, null);
+                    TestPlayerTracker back = new TestPlayerTracker(f.player, null);
+                    back.onSend = () -> effects.add("successor publication");
+                    long releases = AsyncIslandPlayerTicks.LATE_TRACKING_RELEASES.sum();
+                    long successors = AsyncIslandPlayerTicks.LATE_RELEASED_SUCCESSORS_ON_SOURCE.sum();
+                    try {
+                        f.onWorker(worker -> f.withCoordinatorClaim(worker, () -> {
+                            f.publishEarly(source);
+                            f.teleportToAnotherLevel(overworld, nether);
+                            // The return leg: another hard exit, the Nether generation retired, the
+                            // player back in the source level, its successor registered there.
+                            AsyncIslandPlayerTicks.invalidateForLifecycleMutation(f.player,
+                                    RegionalPlayerEntityTicksV2.LifecycleMutationKind.HARD_EXIT);
+                            f.player.fabrolia$bumpPlayerLifecycleEpoch();
+                            f.player.localLevel = f.level;
+                            f.replaceTrackerInSameLevel(nether, back);
+                            assertTrue(AsyncIslandPlayerTicks.shouldDeferTrackingPublication(f.player, f.island),
+                                    "the source island still owns the session, so routing defers the successor");
+                            synchronized (back) {
+                                back.fabrolia$setIslandTrackingOwner(f.island);
+                                f.island.pendingEntityUpdates.add(back);
+                            }
+                        }));
+                        f.onWorker(worker -> f.withCoordinatorClaim(worker,
+                                () -> IslandEntityTracking.flush(f.runtime, f.island)));
+                        assertEquals(releases + 1, AsyncIslandPlayerTicks.LATE_TRACKING_RELEASES.sum());
+                        assertEquals(successors + 1, AsyncIslandPlayerTicks.LATE_RELEASED_SUCCESSORS_ON_SOURCE.sum(),
+                                "the release of a successor attached to the source island is counted");
+                        assertSame(f.island, back.fabrolia$islandTrackingOwner(),
+                                "the flush skipped the successor; it stays on the source island's cadence");
+                        f.onWorker(worker -> f.withCoordinatorClaim(worker,
+                                () -> AsyncIslandPlayerTicks.runLate(f.island)));
+                        f.drainPlayerWork();
+                        assertEquals(1, effects.stream().filter("source L"::equals).count(),
+                                "the owed listener tick ran exactly once, on Main");
+                        assertEquals(0, overworld.publications);
+                        assertEquals(0, nether.publications);
+                    } finally {
+                        IslandEntityTracking.unregisterPlayerTracker(back);
+                        IslandEntityTracking.unregisterPlayerTracker(nether);
+                        IslandEntityTracking.unregisterPlayerTracker(overworld);
+                    }
+                }));
+            } finally {
+                channel.finishAndReleaseAll();
+            }
+        }
+    }
+
+    /**
      * A test that drove a fail-stop leaves W selected in its fixture pool, so the pool stops
      * through its failed-generation cleanup and rethrows that W. Accept exactly that failure.
      */
