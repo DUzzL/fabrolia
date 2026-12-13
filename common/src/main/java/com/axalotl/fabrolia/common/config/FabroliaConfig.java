@@ -94,16 +94,9 @@ public class FabroliaConfig {
     public static final boolean ALLOW_INDEPENDENT_CLOCKS =
             !Boolean.getBoolean(SYNC_MODE_PROPERTY);
     public static volatile boolean asyncIslands = ALLOW_INDEPENDENT_CLOCKS;
-    /** Entity phase of an async island unit. false (default): one serial pass
-     *  over the island in Vanilla EntityTickList insertion order (3.0.0 TNT
-     *  fix). true: the member regions tick their entities in parallel under the
-     *  ColorGate, as up to 0.2.38; entity order across region borders then
-     *  follows the colour waves instead of insertion order, and block writes
-     *  outside the ticking region are replayed after the phase. A unit whose
-     *  members hold primed TNT or any minecart keeps the serial pass, so TNT
-     *  mechanics and cart pushes stay exact in both modes. Read once per unit; runtime:
-     *  /fabrolia regions islandentities vanilla|parallel. */
-    public static volatile boolean islandEntityParallel = false;
+    /** Split dense entity calculations on the shared workers. Both modes commit in
+     *  EntityTickList order. Sampled once per island unit, before its queue join. */
+    public static volatile boolean islandEntityParallel = true;
     /** Task #43 — cross-dimension deadline-anchor cadence coupling: linked
      *  Overworld↔Nether islands (populated-cell projections intersect, per
      *  CrossDimProjection) share one deadline anchor and one lower-TPS-wins

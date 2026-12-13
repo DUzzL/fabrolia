@@ -48,7 +48,7 @@ public abstract class ConnectionIslandPlayerMixin
     }
 
     /** Every off-loop transport operation of this connection, in issue order. */
-    @Unique private final ConnectionOutbox fabrolia$outbox = new ConnectionOutbox();
+    @Unique private final ConnectionOutbox fabrolia$outbox = new ConnectionOutbox(this::doSendPacket);
 
     /**
      * The exact publication primitive used by the full-chunk enqueue fence.
@@ -105,8 +105,7 @@ public abstract class ConnectionIslandPlayerMixin
             allow = 1)
     private void fabrolia$orderedOffLoopSend(Packet<?> packet, ChannelFutureListener listener,
                                              boolean flush, CallbackInfo ci) {
-        fabrolia$outbox.offer(channel.eventLoop(),
-                () -> doSendPacket(packet, listener, flush), flush, listener == null);
+        fabrolia$outbox.offerSend(channel.eventLoop(), packet, listener, flush);
         ci.cancel();
     }
 

@@ -22,6 +22,7 @@ dependencies {
     implementation "maven.modrinth:lithium:${lithium_version}-neoforge"
     compileOnly("maven.modrinth:vmp-fabric:${vmp_version}") { transitive = false }
     implementation project(":api")
+    implementation project(":scheduler")
 
     // task #26: unit coverage for the MC-free concurrency primitives (the
     // transfer-visibility barrier). Everything that touches Minecraft types
@@ -51,6 +52,13 @@ def sharedClockTest = tasks.register('sharedClockTest', Test) {
 tasks.named('test') {
     dependsOn sharedClockTest
     useJUnitPlatform { excludeTags 'shared-clock' }
+    def carpetJar = providers.gradleProperty('fabrolia.carpetArtifact')
+            .orElse(providers.systemProperty('fabrolia.carpetArtifact'))
+    if (carpetJar.isPresent()) {
+        def artifact = rootProject.file(carpetJar.get())
+        inputs.file(artifact).withPathSensitivity(PathSensitivity.NONE)
+        systemProperty 'fabrolia.carpetArtifact', artifact.absolutePath
+    }
     // DocumentationReferencesTest reads these; rerun when they change.
     inputs.files(rootProject.file('docs/CODEMAP.md'), rootProject.file('AGENTS.md'))
             .withPathSensitivity(PathSensitivity.RELATIVE)

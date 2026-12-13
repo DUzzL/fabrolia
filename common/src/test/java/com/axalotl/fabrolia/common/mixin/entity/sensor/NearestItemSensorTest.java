@@ -66,7 +66,8 @@ class NearestItemSensorTest {
         f.level.items = new ArrayList<>(order);
         f.run();
         assertSame(winner, f.mob.memory.value.orElseThrow());
-        assertEquals(order, f.level.items);
+        assertEquals(order.size(), f.level.items.size());
+        for (int i = 0; i < order.size(); i++) assertSame(order.get(i), f.level.items.get(i));
         assertEquals(List.of("brain", "query", "position", "get reject", "want reject", "get range", "want range",
                 "near range", "get hidden", "want hidden", "near hidden", "see hidden", "get tie-A", "want tie-A",
                 "near tie-A", "see tie-A", "publish"), f.trace);
@@ -118,8 +119,8 @@ class NearestItemSensorTest {
     void nestedSensorAndWorldListMutationCannotReplaceOuterSnapshot() throws ReflectiveOperationException {
         Fixture outer = new Fixture(), inner = new Fixture();
         Item reject = outer.item("reject", 1), winner = outer.item("outer", 2);
-        Item nested = inner.item("inner", 0);
-        inner.level.items = new ArrayList<>(List.of(nested));
+        Item nested = inner.item("inner", 0), farther = inner.item("farther", 8);
+        inner.level.items = new ArrayList<>(List.of(farther, nested));
         outer.level.items = new ArrayList<>(List.of(winner, reject));
         reject.near = false;
         reject.onRange = () -> {
@@ -156,7 +157,7 @@ class NearestItemSensorTest {
     }
 
     @Test
-    void nestedHookFailurePropagatesByIdentityAndReleasesTheOuterBorrow() throws ReflectiveOperationException {
+    void nestedHookFailurePropagatesWithoutPublishingEitherResult() throws ReflectiveOperationException {
         Fixture outer = new Fixture(), inner = new Fixture();
         Item a = outer.item("outer", 1), b = inner.item("inner", 0);
         outer.level.items = new ArrayList<>(List.of(a, a));
@@ -179,8 +180,8 @@ class NearestItemSensorTest {
     void otherWorkerFinishingInsideOuterHookHasItsOwnStorage() throws ReflectiveOperationException {
         Fixture outer = new Fixture(), other = new Fixture();
         Item reject = outer.item("reject", 1), winner = outer.item("outer", 2);
-        Item remote = other.item("worker", 0);
-        other.level.items = new ArrayList<>(List.of(remote));
+        Item remote = other.item("worker", 0), farther = other.item("farther", 8);
+        other.level.items = new ArrayList<>(List.of(farther, remote));
         outer.level.items = new ArrayList<>(List.of(reject, winner));
         outer.run();
         reject.near = false;
@@ -200,7 +201,8 @@ class NearestItemSensorTest {
 
     // Inspect only idle storage: deterministic checks for leaks, without forcing a GC.
     private static Object[] cachedCandidates() throws ReflectiveOperationException {
-        Field idle = NearestItemSensorMixin.class.getDeclaredField("fabrolia$idleCandidates");
+        Field idle = com.axalotl.fabrolia.common.parallelised.utils.SensorCandidateScratch.class
+                .getDeclaredField("IDLE");
         idle.setAccessible(true);
         return (Object[]) ((ThreadLocal<?>) idle.get(null)).get();
     }

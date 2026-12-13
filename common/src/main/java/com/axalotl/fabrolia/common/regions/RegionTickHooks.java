@@ -12,8 +12,8 @@ import org.slf4j.LoggerFactory;
  * <ul>
  *   <li>{@link Hook#preEntityTick} runs on the coordinating worker, region
  *       claim held, BEFORE any entity of this region ticks this server tick —
- *       including before the dense fan-out publishes helper sub-batches, so
- *       anything the hook publishes is happens-before-visible to helpers.</li>
+ *       after the island's ordered membership cut, before distance preparation.
+ *       Helpers receive only captured calculation inputs, not region authority.</li>
  *   <li>{@link Hook#postEntityTick} runs on the same worker, claim still held,
  *       after the region's entity tick fully completed (dense fan-in
  *       included).</li>

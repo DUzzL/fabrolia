@@ -11,7 +11,7 @@ import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 /**
- * Exact optional adapter for fabric-carpet {@code 26.2+v260616}'s ATTACK action.
+ * Exact optional adapter for fabric-carpet {@code 26.4+v261209}'s ATTACK action.
  *
  * <p>The target is Carpet's anonymous {@code ActionType.ATTACK} implementation.  Its
  * entity-hit arm reads {@code Action.isContinuous} immediately before choosing whether

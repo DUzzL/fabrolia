@@ -25,6 +25,8 @@ public final class IslandEntityPhaseScope implements AutoCloseable {
     private final Region previousRegion;
     private boolean closed;
     private Region selectedRegion;
+    /** The unit's mode at queue dispatch, carried over even if its tail changes workers. */
+    boolean parallelCalculations;
 
     private IslandEntityPhaseScope(RegionWorkerThread worker, RegionizedServer runtime,
                                    IslandRegistry.PIsland island,

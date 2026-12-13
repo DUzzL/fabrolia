@@ -1,19 +1,28 @@
 package com.axalotl.fabrolia.common.mixin.entity;
 
-import com.axalotl.fabrolia.api.utils.ConcurrentCollections;
 import com.axalotl.fabrolia.common.config.FabroliaConfig;
+import net.minecraft.world.entity.ai.goal.Goal;
+import net.minecraft.world.entity.ai.goal.GoalSelector;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
-import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.parallel.Isolated;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.util.ArrayList;
+import java.util.EnumSet;
+import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertNotNull;
-import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
-/** Vanilla's insertion-ordered goal set stays in place unless the flat path without regions is active. */
+@Isolated
 class GoalSelectorGoalSetTest {
     private boolean disabled;
     private boolean regions;
@@ -30,39 +39,70 @@ class GoalSelectorGoalSetTest {
         FabroliaConfig.enableRegionThreading = regions;
     }
 
-    @Test
-    void regionThreadingLeavesVanillasSetUntouched() throws Exception {
-        FabroliaConfig.disabled = false;
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void flatModeKeepsGoalOrderAndPeerTraversalSafe(boolean startsDisabled) throws Exception {
+        FabroliaConfig.disabled = startsDisabled;
         FabroliaConfig.enableRegionThreading = true;
-        assertNull(goalsAfterConstructorTail());
-    }
+        GoalSelector selector = mixedSelector();
+        List<Goal> started = new ArrayList<>();
+        Goal first = movementGoal(started);
+        Goal second = movementGoal(started);
+        Goal replacement = movementGoal(started);
+        selector.addGoal(1, first);
+        selector.addGoal(1, second);
 
-    @Test
-    void aDisabledModLeavesVanillasSetUntouched() throws Exception {
-        FabroliaConfig.disabled = true;
         FabroliaConfig.enableRegionThreading = false;
-        assertNull(goalsAfterConstructorTail());
-    }
-
-    @Test
-    void theFlatPathWithoutRegionsKeepsTheConcurrentSet() throws Exception {
         FabroliaConfig.disabled = false;
-        FabroliaConfig.enableRegionThreading = false;
-        Object goals = goalsAfterConstructorTail();
-        assertNotNull(goals);
-        // The set the flat path used before: ConcurrentCollections.newHashSet().
-        assertEquals(ConcurrentCollections.newHashSet().getClass(), goals.getClass());
+        selector.tick();
+        assertEquals(List.of(first), started, "the first equal-priority goal wins the shared flag");
+
+        var cutReady = new CountDownLatch(1);
+        var changed = new CountDownLatch(1);
+        var peer = new FutureTask<>(() -> {
+            var goals = selector.getAvailableGoals().iterator();
+            cutReady.countDown();
+            assertTrue(changed.await(3, TimeUnit.SECONDS));
+            List<Goal> encountered = new ArrayList<>();
+            goals.forEachRemaining(goal -> encountered.add(goal.getGoal()));
+            return encountered;
+        });
+        Thread.ofVirtual().start(peer);
+        try {
+            assertTrue(cutReady.await(3, TimeUnit.SECONDS));
+            selector.removeAllGoals(goal -> true);
+            selector.addGoal(1, replacement);
+        } finally {
+            changed.countDown();
+        }
+        assertEquals(List.of(first, second), peer.get(3, TimeUnit.SECONDS));
+        selector.tick();
+        assertEquals(List.of(first, replacement), started);
     }
 
-    /** The mixin's field after its constructor-tail handler; null means "vanilla's own set was kept". */
-    private static Object goalsAfterConstructorTail() throws Exception {
-        GoalSelectorMixin mixin = new GoalSelectorMixin();
-        Method tail = GoalSelectorMixin.class.getDeclaredMethod("fabrolia$concurrentGoalsOnlyWithoutRegions",
-                org.spongepowered.asm.mixin.injection.callback.CallbackInfo.class);
+    private static Goal movementGoal(List<Goal> started) {
+        Goal goal = new Goal() {
+            @Override public boolean canUse() { return true; }
+            @Override public void start() { started.add(this); }
+        };
+        goal.setFlags(EnumSet.of(Goal.Flag.MOVE));
+        return goal;
+    }
+
+    /** Apply the constructor injection to a vanilla selector in the non-Mixin test JVM. */
+    private static GoalSelector mixedSelector() throws Exception {
+        var selector = new GoalSelector();
+        var mixin = new GoalSelectorMixin();
+        Field mixinGoals = GoalSelectorMixin.class.getDeclaredField("availableGoals");
+        mixinGoals.setAccessible(true);
+        mixinGoals.set(mixin, selector.getAvailableGoals());
+        Method tail = GoalSelectorMixin.class.getDeclaredMethod("fabrolia$orderedConcurrentGoals", CallbackInfo.class);
         tail.setAccessible(true);
         tail.invoke(mixin, (Object) null);
-        Field goals = GoalSelectorMixin.class.getDeclaredField("availableGoals");
-        goals.setAccessible(true);
-        return goals.get(mixin);
+
+        Field vanillaGoals = GoalSelector.class.getDeclaredField("availableGoals");
+        vanillaGoals.setAccessible(true);
+        vanillaGoals.set(selector, mixinGoals.get(mixin));
+        return selector;
     }
 }

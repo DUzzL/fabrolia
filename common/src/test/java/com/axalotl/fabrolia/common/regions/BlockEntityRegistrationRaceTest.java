@@ -240,7 +240,57 @@ class BlockEntityRegistrationRaceTest {
         }
     }
 
-    private static final class CounterTicker implements TickingBlockEntity {
+    @Test
+    void receivingHopperSeesOnlyWrappersAlreadyVisitedInThisPass() throws Exception {
+        try (Fixture f = new Fixture()) {
+            class ClockTicker extends CounterTicker implements net.caffeinemc.mods.lithium.common.block.entity.TickingBlockEntityWrapper {
+                long lastVisit;
+                boolean asleep;
+                ClockTicker(int x) { super(new BlockPos(x, 64, 1), f.level.lock); }
+                public void lithium$setLastTickTime(long time) { lastVisit = time; }
+                public long lithium$getLastTickTime() { return lastVisit; }
+                public void lithium$startSleeping() { asleep = true; }
+                public boolean lithium$isSleeping() { return asleep; }
+                public void lithium$stopSleeping() { asleep = false; }
+                @Override public void tick() { if (!asleep) super.tick(); }
+            }
+            ClockTicker before = new ClockTicker(1), after = new ClockTicker(2), border = new ClockTicker(16);
+            CounterTicker sender = new CounterTicker(new BlockPos(3, 64, 1), f.level.lock);
+            before.lithium$startSleeping();
+            after.lithium$startSleeping();
+            f.level.blockTicking = key -> key == 0;
+            f.level.gameTime = 27;
+            sender.body = () -> {
+                assertEquals(27, before.lastVisit);
+                assertEquals(0, after.lastVisit);
+            };
+            for (CounterTicker ticker : new CounterTicker[]{before, sender, after, border}) f.register(ticker);
+            IslandBlockEntityTicks.preUnitMaintenance(f.level, f.runtime);
+            IslandBlockEntityTicks.tickIslandCells(f.level, f.runtime, f.island);
+            assertEquals(1, sender.ticks);
+            assertEquals(27, after.lastVisit);
+            assertEquals(0, before.ticks + after.ticks);
+            assertEquals(0, border.lastVisit);
+
+            var receiver = new net.caffeinemc.mods.lithium.common.block.entity.SleepingBlockEntity() {
+                public net.caffeinemc.mods.lithium.common.block.entity.TickingBlockEntityWrapper lithium$getTickWrapper() { return after; }
+                public void lithium$setTickWrapper(net.caffeinemc.mods.lithium.common.block.entity.TickingBlockEntityWrapper unused) { throw new AssertionError(); }
+            };
+            for (long newTime : new long[]{27, 11}) {
+                LithiumBlockEntityTickTime.clearHopperVisit(receiver);
+                f.level.gameTime = newTime;
+                sender.body = () -> {
+                    assertEquals(newTime, before.lastVisit);
+                    assertTrue(after.lastVisit < newTime, "old owner must not count as a visit in the new pass");
+                };
+                IslandBlockEntityTicks.tickIslandCells(f.level, f.runtime, f.island);
+                assertEquals(newTime, after.lastVisit);
+                assertTrue(after.asleep);
+            }
+        }
+    }
+
+    private static class CounterTicker implements TickingBlockEntity {
         final BlockPos pos;
         final Object registryLock;
         final CountDownLatch rebuilding = new CountDownLatch(1);
@@ -275,6 +325,7 @@ class BlockEntityRegistrationRaceTest {
             implements BlockEntityTickerAccess, BlockTickingPassAccess {
         Object lock;
         ServerTickRateManager rate;
+        long gameTime;
         /** Pass snapshot answer; null = every chunk block-ticking. */
         java.util.function.LongPredicate blockTicking;
         private TestLevel() {
@@ -284,6 +335,7 @@ class BlockEntityRegistrationRaceTest {
         @Override public Object fabrolia$blockEntityTickerLock() { return lock; }
         @Override public ResourceKey<Level> dimension() { return Level.OVERWORLD; }
         @Override public ServerTickRateManager tickRateManager() { return rate; }
+        @Override public long getGameTime() { return gameTime; }
         @Override public boolean shouldTickBlocksAt(BlockPos pos) { return true; }
         @Override public java.util.function.LongPredicate fabrolia$blockTickingPass() {
             java.util.function.LongPredicate pass = blockTicking;

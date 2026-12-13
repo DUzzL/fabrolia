@@ -1,9 +1,12 @@
 package com.axalotl.fabrolia.common.regions;
 
+import io.netty.channel.ChannelFutureListener;
+import io.netty.channel.embedded.EmbeddedChannel;
 import io.netty.util.concurrent.AbstractEventExecutor;
 import io.netty.util.concurrent.DefaultEventExecutor;
 import io.netty.util.concurrent.Future;
 import io.netty.util.concurrent.ImmediateEventExecutor;
+import net.minecraft.network.protocol.common.ClientboundKeepAlivePacket;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
@@ -32,6 +35,28 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * sent by Main, enqueued as an ordered task, or is a Channel operation posted directly.
  */
 class ConnectionOutboxTest {
+
+    @Test
+    @Timeout(5)
+    void repeatedLoopRejectionStillPublishesOtherConnections() throws Exception {
+        var rejected = new IllegalStateException("loop stopped");
+        java.util.concurrent.Executor closed = ignored -> { throw rejected; };
+        var wire = new ArrayList<Integer>();
+        try (WorkerDriver worker = new WorkerDriver()) {
+            worker.call(() -> {
+                for (boolean aborting : new boolean[]{false, true}) {
+                    worker.scope().open();
+                    new ConnectionOutbox().offer(closed, () -> wire.add(-1), true, true);
+                    new ConnectionOutbox().offer(closed, () -> wire.add(-2), true, true);
+                    new ConnectionOutbox().offer(Runnable::run, () -> wire.add(1), true, true);
+                    if (aborting) worker.scope().closeAfter(rejected);
+                    else org.junit.jupiter.api.Assertions.assertSame(rejected,
+                            assertThrows(IllegalStateException.class, () -> worker.scope().close()));
+                }
+            });
+        }
+        assertEquals(List.of(1, 1), wire);
+    }
 
     @Test
     @Timeout(30)
@@ -168,40 +193,117 @@ class ConnectionOutboxTest {
 
     @Test
     @Timeout(30)
-    void listenerBearingSendIsNeverHeld() throws Exception {
+    void listenerBearingSendPublishesBehindHeldPacketsBeforeTheStepEnds() throws Exception {
         ManualLoop loop = new ManualLoop();
-        ConnectionOutbox outbox = new ConnectionOutbox();
-        List<String> wire = new ArrayList<>();
+        EmbeddedChannel channel = new EmbeddedChannel();
+        ConnectionOutbox outbox = new ConnectionOutbox((packet, listener, flush) -> {
+            var promise = listener == null ? channel.voidPromise() : channel.newPromise();
+            var future = flush ? channel.writeAndFlush(packet, promise) : channel.write(packet, promise);
+            if (listener != null) future.addListener(listener);
+        });
+        List<Long> receivedByListener = new ArrayList<>();
+        ChannelFutureListener listener = future -> {
+            if (future.isSuccess()) {
+                ClientboundKeepAlivePacket packet;
+                while ((packet = channel.readOutbound()) != null) {
+                    receivedByListener.add(packet.getId());
+                }
+            }
+        };
         try (WorkerDriver worker = new WorkerDriver()) {
             worker.call(() -> {
                 worker.scope().open();
-                outbox.offer(loop, () -> wire.add("held"), true, true);
-                outbox.offer(loop, () -> wire.add("with-listener"), true, false);
+                outbox.offerSend(loop, new ClientboundKeepAlivePacket(1), null, true);
+                outbox.offerSend(loop, new ClientboundKeepAlivePacket(2), null, false);
             });
-            assertEquals(1, loop.posted(), "the listener-bearing send publishes now");
+            assertEquals(0, loop.posted(), "the worker still holds the listener-free sends");
+            worker.call(() -> outbox.offerSend(loop, new ClientboundKeepAlivePacket(3), listener, true));
             loop.runAll();
-            assertEquals(List.of("held", "with-listener"), wire);
+            assertEquals(List.of(1L, 2L, 3L), receivedByListener);
             worker.call(() -> worker.scope().close());
+        } finally {
+            channel.finishAndReleaseAll();
         }
     }
 
     @Test
-    @Timeout(30)
-    void failingOperationBehavesLikeAFailedLoopTask() {
+    void packetThatImplementsRunnableCanBeSentOrRunAsAnOrderedTask() {
         ManualLoop loop = new ManualLoop();
-        ConnectionOutbox outbox = new ConnectionOutbox();
         List<String> wire = new ArrayList<>();
-        outbox.offer(loop, () -> {
-            throw new IllegalStateException("encoder blew up");
-        }, true, false);
-        outbox.offer(loop, () -> wire.add("next"), true, false);
-        loop.runAll();
-        assertEquals(List.of("next"), wire);
+        class RunnablePacket extends ClientboundKeepAlivePacket implements Runnable {
+            RunnablePacket() {
+                super(42);
+            }
 
-        outbox.offer(loop, () -> wire.add("after"), true, false);
-        assertEquals(2, loop.posted(), "the drain retired; a new operation posts a new one");
+            @Override
+            public void run() {
+                wire.add("task");
+            }
+        }
+        var packet = new RunnablePacket();
+        ConnectionOutbox outbox = new ConnectionOutbox(
+                (sent, listener, flush) -> wire.add("packet " + ((ClientboundKeepAlivePacket) sent).getId()));
+        outbox.offerSend(loop, packet, null, true);
+        outbox.execute(loop, packet);
         loop.runAll();
-        assertEquals(List.of("next", "after"), wire);
+        assertEquals(List.of("packet 42", "task"), wire);
+    }
+
+    @Test
+    @Timeout(30)
+    void failingPacketSendBehavesLikeAFailedLoopTask() {
+        ManualLoop loop = new ManualLoop();
+        var failed = new ClientboundKeepAlivePacket(1);
+        List<Long> wire = new ArrayList<>();
+        ConnectionOutbox outbox = new ConnectionOutbox((packet, listener, flush) -> {
+            if (packet == failed) throw new IllegalStateException("encoder blew up");
+            wire.add(((ClientboundKeepAlivePacket) packet).getId());
+        });
+        outbox.offerSend(loop, failed, null, true);
+        outbox.execute(loop, () -> wire.add(2L));
+        loop.runAll();
+        assertEquals(List.of(2L), wire);
+
+        outbox.offerSend(loop, new ClientboundKeepAlivePacket(3), null, true);
+        loop.runAll();
+        assertEquals(List.of(2L, 3L), wire);
+    }
+
+    @Test
+    @Timeout(10)
+    void acceptedExternalTaskCannotBeStrandedBehindARejectedConcurrentWakeup() throws Exception {
+        var posting = new java.util.concurrent.CountDownLatch(1);
+        var reject = new java.util.concurrent.CountDownLatch(1);
+        var first = new java.util.concurrent.atomic.AtomicBoolean(true);
+        var loop = new ManualLoop() {
+            @Override public void execute(Runnable task) {
+                if (first.getAndSet(false)) {
+                    posting.countDown();
+                    try {
+                        reject.await();
+                    } catch (InterruptedException interrupted) {
+                        throw new AssertionError(interrupted);
+                    }
+                    throw new java.util.concurrent.RejectedExecutionException();
+                }
+                super.execute(task);
+            }
+        };
+        var outbox = new ConnectionOutbox();
+        var wire = new ArrayList<Integer>();
+        var producer = new java.util.concurrent.FutureTask<>(() ->
+                assertThrows(java.util.concurrent.RejectedExecutionException.class,
+                        () -> outbox.offer(loop, () -> wire.add(1), true, false)));
+        Thread.startVirtualThread(producer);
+        try {
+            assertTrue(posting.await(3, TimeUnit.SECONDS));
+            outbox.execute(loop, () -> wire.add(2));
+        } finally {
+            reject.countDown();
+        }
+        producer.get(3, TimeUnit.SECONDS);
+        loop.runAll();
+        assertEquals(List.of(1, 2), wire);
     }
 
     @Test

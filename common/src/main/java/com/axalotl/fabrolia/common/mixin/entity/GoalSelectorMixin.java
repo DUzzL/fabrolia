@@ -1,7 +1,5 @@
 package com.axalotl.fabrolia.common.mixin.entity;
 
-import com.axalotl.fabrolia.api.utils.ConcurrentCollections;
-import com.axalotl.fabrolia.common.config.FabroliaConfig;
 import net.minecraft.world.entity.ai.goal.GoalSelector;
 import net.minecraft.world.entity.ai.goal.WrappedGoal;
 import org.spongepowered.asm.mixin.Final;
@@ -13,24 +11,16 @@ import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 import java.util.Set;
+import java.util.concurrent.CopyOnWriteArraySet;
 
 /**
- * Keeps vanilla's goal set wherever one thread reaches a mob's goals.
+ * Preserve insertion order: equal-priority goals compete in that order, and
+ * each {@code canUse} call can draw from the mob's random.
  *
- * <p>Vanilla holds {@code availableGoals} in an insertion-ordered set, and
- * {@code GoalSelector.tick} depends on that order: of two goals with the same
- * priority the one iterated first takes the flag, and the order of the
- * {@code canUse} calls is the order in which the mob's random is drawn. A
- * concurrent hash set iterates by the goals' identity hash, so that order
- * changed from mob to mob and from run to run (audit 2026-10-25, A-05).
- *
- * <p>Under region threading a mob and everything that reaches its goals run on
- * one thread at a time: the serial island pass, sync mode, and neighbouring
- * regions under the ColorGate. Only the flat path without regions ticks
- * neighbouring mobs on several threads, where {@code PathfinderMob.isPanicking}
- * reads a partner's goals; it keeps the concurrent set. A mob keeps the set it
- * was built with, so a mob built under region threading has vanilla's set also
- * after a later {@code /fabrolia regions off}.
+ * <p>Without regions, {@code PathfinderMob.isPanicking} can traverse a peer's
+ * goals while their owner edits membership. Use the same ordered snapshot set
+ * for the selector's lifetime, since runtime toggles can take an existing mob
+ * into flat parallel ticking.
  */
 @Mixin(GoalSelector.class)
 public class GoalSelectorMixin {
@@ -41,9 +31,9 @@ public class GoalSelectorMixin {
     private Set<WrappedGoal> availableGoals;
 
     @Inject(method = "<init>", at = @At("TAIL"))
-    private void fabrolia$concurrentGoalsOnlyWithoutRegions(CallbackInfo ci) {
-        if (!FabroliaConfig.disabled && !FabroliaConfig.enableRegionThreading) {
-            this.availableGoals = ConcurrentCollections.newHashSet();
-        }
+    private void fabrolia$orderedConcurrentGoals(CallbackInfo ci) {
+        this.availableGoals = this.availableGoals.isEmpty()
+                ? new CopyOnWriteArraySet<>()
+                : new CopyOnWriteArraySet<>(this.availableGoals);
     }
 }

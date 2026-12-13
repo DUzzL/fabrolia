@@ -55,6 +55,7 @@ dependencies {
     implementation "maven.modrinth:lithium:${lithium_version}-neoforge"
     compileOnly("maven.modrinth:vmp-fabric:${vmp_version}") { transitive = false }
     implementation(jarJar(project(':api')))
+    implementation(jarJar(project(':scheduler')))
 }
 
 sourceSets.main.resources { srcDir 'src/generated/resources' }

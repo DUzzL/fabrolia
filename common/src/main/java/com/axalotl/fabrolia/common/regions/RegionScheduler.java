@@ -8,6 +8,7 @@ import net.minecraft.server.TickTask;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.level.ChunkPos;
+import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.entity.TickingBlockEntity;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -251,7 +252,10 @@ public final class RegionScheduler {
     public static boolean isActive() { return active; }
     static boolean acceptsSharedOwnerTasks() { return accepting; }
     public static MinecraftServer getServer() { return server; }
-    public static int workerCount() { return pool == null ? 0 : pool.size(); }
+    public static int workerCount() {
+        RegionWorkerPool current = pool;
+        return current == null ? 0 : current.size();
+    }
     public static RegionGrid grid() { return grid; }
 
     /**
@@ -1460,6 +1464,24 @@ public final class RegionScheduler {
     // ---------------------------------------------------------------------
     // Region-owned entity index maintenance (EntityTickListMixin forwards here)
     // ---------------------------------------------------------------------
+
+    /** Internal mixin hook: prepare the canonical membership CAS before entering the list monitor. */
+    public static EntityTickLease canonicalTickListLease(Object tickList, Entity entity, Level level) {
+        return level instanceof ServerLevel serverLevel && tickList == serverLevel.entityTickList
+                ? ((ParallelProcessor.TickGuard) entity).fabrolia$tickLease() : null;
+    }
+
+    /** The exact source cut, never a guess based on a destination cell's current claimant. */
+    public static Object parallelEntityRootCut(Level level) {
+        if (Thread.currentThread() instanceof RegionWorkerThread worker) {
+            Region source = worker.parallelEntityBody;
+            if (source != null && source.level == level && worker.currentRegion == source
+                    && source.currentWorker() == worker && !CrossDimArrivals.PUBLISHING.get()) {
+                return worker.parallelEntityRootCut;
+            }
+        }
+        return null;
+    }
 
     public static void onEntityAdd(Entity e) {
         if (!active) return;
@@ -3319,6 +3341,35 @@ public final class RegionScheduler {
         if (p != null) p.wake(k);
     }
 
+    /** Approximate diagnostic snapshot from a single pool generation. */
+    public static String workerActivity() {
+        RegionWorkerPool current;
+        synchronized (LIFECYCLE_LOCK) {
+            current = active ? pool : null;
+        }
+        return current == null ? "readySteals=0, unitResumes=0, remoteCalculations=0, "
+                + "sensorSorts=0, remoteSensorRuns=0, remoteTrackerRuns=0"
+                : current.workerActivity();
+    }
+
+    @FunctionalInterface
+    public interface IntRangeTask {
+        void run(int fromInclusive, int toExclusive);
+    }
+
+    /**
+     * Run disjoint parts of a pure calculation on this same pool. False means
+     * nothing was published or executed. If accepted, all entered parts have
+     * physically returned before success or failure escapes to the caller.
+     * Bodies must use captured inputs and disjoint outputs, never world state.
+     */
+    public static boolean tryRunEntityCalculation(int size, int minimumBatch, IntRangeTask body) {
+        if (size < 0 || minimumBatch <= 0) throw new IllegalArgumentException("invalid calculation size");
+        java.util.Objects.requireNonNull(body);
+        RegionWorkerPool current = pool;
+        return active && current != null && current.tryRunEntityCalculation(size, minimumBatch, body);
+    }
+
     /** Push a region onto the worker pool's ready-queue (O(1) claim path). */
     public static void enqueueReady(Region r) {
         RegionizedServer owner = PER_LEVEL.get(r.level);
@@ -3342,13 +3393,17 @@ public final class RegionScheduler {
      * rejection and stays loud.
      */
     static boolean tryEnqueueReady(Region r) {
+        return tryRearmReady(r, null, -1L);
+    }
+
+    static boolean tryRearmReady(Region r, EpochDomain source, long sourceEpoch) {
         RegionizedServer owner = PER_LEVEL.get(r.level);
         if (owner == null) {
             throw new IllegalStateException("stale region ready task crossed scheduler generation");
         }
         if (r.state() != RegionState.ACTIVE || !owner.ownsRegion(r)) return false;
         RegionWorkerPool p = pool;
-        if (p != null && p.enqueueReady(r)) return true;
+        if (p != null && p.rearmReady(r, source, sourceEpoch)) return true;
         if (r.state() != RegionState.ACTIVE || !owner.ownsRegion(r)) return false;
         throw new IllegalStateException("region ready task rejected by worker-pool lifecycle");
     }
@@ -3671,10 +3726,7 @@ public final class RegionScheduler {
             return true;
         }
         RegionWorkerPool p = pool;
-        if (p != null && p.enqueueUnit(task)) {
-            p.wake(1);
-            return true;
-        }
+        if (p != null && p.enqueueUnit(task)) return true;
         Throwable fatal = p == null ? workerFailureOrNull() : p.fatalFailureOrNull();
         if (fatal != null) {
             FailStops.<RuntimeException>rethrow(
@@ -3707,10 +3759,7 @@ public final class RegionScheduler {
         synchronized (LIFECYCLE_LOCK) {
             if (!acceptsUnitForLocked(expected)) return false;
             RegionWorkerPool expectedPool = pool;
-            if (expectedPool.enqueueUnit(task)) {
-                expectedPool.wake(1);
-                return true;
-            }
+            if (expectedPool.enqueueUnit(task)) return true;
             Throwable failure = expectedPool.fatalFailureOrNull();
             if (failure == null) {
                 failure = new IllegalStateException(
@@ -3720,6 +3769,17 @@ public final class RegionScheduler {
             FailStops.<RuntimeException>rethrow(
                     cancelRejectedRoot(expectedPool, task, failure));
             return false;
+        }
+    }
+
+    static RegionWorkerPool.RetainedUnit retainUnit(
+            RegionizedServer expected, Runnable poll, Consumer<Throwable> abort) {
+        synchronized (LIFECYCLE_LOCK) {
+            RegionWorkerPool current = pool;
+            if (current == null || PER_LEVEL.get(expected.level) != expected) {
+                throw new IllegalStateException("retained island continuation crossed scheduler generation");
+            }
+            return current.retainUnit(poll, abort);
         }
     }
 

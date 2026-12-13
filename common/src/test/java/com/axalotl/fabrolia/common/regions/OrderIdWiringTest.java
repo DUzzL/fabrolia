@@ -257,10 +257,7 @@ class OrderIdWiringTest {
         }
     }
 
-    // The order mixins address the mod's own classes by details a refactor can move without a
-    // compile error: a compiler-generated lambda name, the ordinals of a field write and a local
-    // captured by name. This pins them, so such a refactor fails here and not at server start
-    // (or, for a shifted ordinal, not at all).
+    // The scheduled order mixin targets a compiler-generated lambda.
     @Test
     void orderMixinTargetsInTheModsOwnClassesStillExist() throws Exception {
         var scheduled = compiled(IslandScheduledTicks.class);
@@ -273,43 +270,83 @@ class OrderIdWiringTest {
         }
         assertEquals(1, accepts, "one BiConsumer.accept runs the collected tick");
 
-        var unit = compiled(IslandTickUnit.class);
-        var coordinated = unit.methods.stream().filter(method -> method.name.equals("runCoordinated")).toList();
-        assertEquals(1, coordinated.size());
-        var code = coordinated.get(0).instructions;
-        var domainWrites = new java.util.ArrayList<org.objectweb.asm.tree.FieldInsnNode>();
-        for (var instruction : code) {
-            if (instruction instanceof org.objectweb.asm.tree.FieldInsnNode field
-                    && field.getOpcode() == org.objectweb.asm.Opcodes.PUTFIELD && field.name.equals("currentDomain")
-                    && field.owner.equals("com/axalotl/fabrolia/common/regions/RegionWorkerThread")) domainWrites.add(field);
-        }
-        // IslandUnitOrderMixin ends the unit body at writes 1 and 2 (the two restores after write 0).
-        assertEquals(3, domainWrites.size(), "currentDomain writes in runCoordinated");
-        // The unit takes its claim inside the copper container admission (CopperIslandClaims.tryUnit).
-        int claim = firstCall(code, "tryUnit");
-        int capture = firstCall(code, "beginUnitCapture");
-        int lastWork = firstCall(code, "sealPending");
-        int acquire = code.indexOf(domainWrites.get(0));
-        int normalRestore = code.indexOf(domainWrites.get(1));
-        int exceptionalRestore = code.indexOf(domainWrites.get(2));
-        assertTrue(claim < acquire && acquire < capture && capture < lastWork);
-        assertTrue(lastWork < normalRestore && normalRestore < exceptionalRestore);
-        assertEquals(org.objectweb.asm.Opcodes.ALOAD, domainWrites.get(0).getPrevious().getOpcode());
-        for (var restore : domainWrites.subList(1, 3)) {
-            assertEquals(org.objectweb.asm.Opcodes.ACONST_NULL, restore.getPrevious().getOpcode());
-        }
-        assertTrue(coordinated.get(0).tryCatchBlocks.stream().anyMatch(block -> {
-            int handler = code.indexOf(block.handler);
-            return block.type == null && code.indexOf(block.start) <= capture
-                    && lastWork < code.indexOf(block.end) && normalRestore < handler && handler < exceptionalRestore;
-        }), "exceptional restore is in the body cleanup handler");
-        assertTrue(coordinated.get(0).localVariables.stream()
-                .anyMatch(local -> local.name.equals("start") && local.desc.equals("J")), "local long start");
-        String mixin = Files.readString(mixinSource("IslandUnitOrderMixin.java"));
-        assertTrue(mixin.contains("opcode = Opcodes.PUTFIELD, ordinal = 1,") && mixin.contains("opcode = Opcodes.PUTFIELD, ordinal = 2,")
-                && mixin.contains("require = 2, allow = 2") && mixin.contains("@Local(name = \"start\") long startNanos"));
         assertTrue(Files.readString(mixinSource("IslandScheduledOrderMixin.java"))
                 .contains("@WrapOperation(method = \"lambda$runOneCollectedTick$0\","));
+    }
+
+    // IslandUnitOrderMixin addresses the unit publication by method names, shadowed fields and
+    // call targets that a refactor can move without a compile error. Its injectors use the
+    // config's defaultRequire = 1, so a lost target fails only at a server start with order IDs
+    // on, and a second call site would open an order phase twice. This pins them.
+    @Test
+    void unitOrderMixinTargetsOfThePublicationStillExist() throws Exception {
+        var unit = compiled(IslandTickUnit.UnitPublication.class);
+        var island = unit.fields.stream().filter(field -> field.name.equals("island")).toList();
+        assertEquals(1, island.size(), "@Shadow island");
+        assertEquals("Lcom/axalotl/fabrolia/common/regions/IslandRegistry$PIsland;", island.get(0).desc);
+        assertNotEquals(0, island.get(0).access & org.objectweb.asm.Opcodes.ACC_FINAL, "@Shadow @Final island");
+        var start = unit.fields.stream().filter(field -> field.name.equals("start")).toList();
+        assertEquals(1, start.size(), "@Shadow start");
+        assertEquals("J", start.get(0).desc);
+        assertEquals(0, start.get(0).access & (org.objectweb.asm.Opcodes.ACC_FINAL | org.objectweb.asm.Opcodes.ACC_STATIC),
+                "start is a mutable instance field");
+
+        var head = method(unit, "runHead");
+        var tail = method(unit, "runAfterBarrier");
+        var phases = method(unit, "completePhases");
+        assertTrue(head.desc.endsWith(")Z"), "runHead returns the Boolean its handlers expect");
+        assertTrue(tail.desc.endsWith(")V"), "runAfterBarrier returns void");
+        assertTrue(phases.desc.endsWith(")Ljava/lang/Throwable;"), "completePhases returns the Throwable its handler expects");
+        for (var target : java.util.List.of(head, tail, phases)) {
+            assertEquals(0, target.access & org.objectweb.asm.Opcodes.ACC_STATIC, target.name + " is an instance method");
+        }
+
+        int capture = onlyCall(head, "IslandBlockEvents", "beginUnitCapture");
+        int chunks = onlyCall(head, "RaidIslandDispatch", "service");
+        int events = onlyCall(head, "IslandBlockEvents", "runIslandEvents");
+        int entities = onlyCall(head, "RegionizedServer", "dispatchEntityPhase");
+        assertTrue(capture < chunks && chunks < events && events < entities, "the head opens its order phases in tick order");
+        int blockEntities = onlyCall(tail, "IslandBlockEntityTicks", "tickIslandCells");
+        int late = onlyCall(tail, "AsyncIslandPlayerTicks", "runLate");
+        assertTrue(blockEntities < late, "the tail opens its order phases in tick order");
+
+        // The unit window opens with the start time the claim recorded, and closes once per started body.
+        var coordinated = method(unit, "runCoordinated");
+        int startWrite = -1;
+        for (var instruction : coordinated.instructions) {
+            if (instruction instanceof org.objectweb.asm.tree.FieldInsnNode field
+                    && field.getOpcode() == org.objectweb.asm.Opcodes.PUTFIELD && field.name.equals("start")) {
+                startWrite = coordinated.instructions.indexOf(field);
+                break;
+            }
+        }
+        int headCall = onlyCall(coordinated, "IslandTickUnit$UnitPublication", "runHead");
+        assertTrue(startWrite >= 0 && startWrite < headCall, "start is recorded before the head runs");
+        var completers = new java.util.ArrayList<String>();
+        for (var candidate : unit.methods) {
+            for (var instruction : candidate.instructions) {
+                if (instruction instanceof org.objectweb.asm.tree.MethodInsnNode call
+                        && call.owner.equals(unit.name) && call.name.equals("completePhases")) completers.add(candidate.name);
+            }
+        }
+        assertEquals(java.util.List.of("finishAttempt"), completers, "one completePhases call, behind bodyStarted");
+
+        String mixin = Files.readString(mixinSource("IslandUnitOrderMixin.java"));
+        assertTrue(mixin.contains(
+                "@Mixin(targets = \"com.axalotl.fabrolia.common.regions.IslandTickUnit$UnitPublication\", remap = false)"));
+    }
+
+    private static int onlyCall(org.objectweb.asm.tree.MethodNode method, String owner, String name) {
+        int found = -1;
+        int calls = 0;
+        for (var instruction : method.instructions) {
+            if (instruction instanceof org.objectweb.asm.tree.MethodInsnNode call && call.name.equals(name)
+                    && call.owner.endsWith("/" + owner)) {
+                if (calls++ == 0) found = method.instructions.indexOf(call);
+            }
+        }
+        assertEquals(1, calls, method.name + " calls " + owner + "." + name);
+        return found;
     }
 
     @Test

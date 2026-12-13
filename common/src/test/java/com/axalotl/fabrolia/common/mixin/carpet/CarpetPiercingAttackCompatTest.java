@@ -1,6 +1,5 @@
 package com.axalotl.fabrolia.common.mixin.carpet;
 
-import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
 import org.objectweb.asm.ClassReader;
 import org.objectweb.asm.Opcodes;
@@ -13,10 +12,6 @@ import org.objectweb.asm.tree.MethodNode;
 
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
-import java.nio.file.Path;
-import java.security.MessageDigest;
-import java.util.HexFormat;
 import java.util.List;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
@@ -38,8 +33,6 @@ class CarpetPiercingAttackCompatTest {
             "net/minecraft/world/item/component/PiercingWeapon";
     private static final String CALLBACK =
             "org/spongepowered/asm/mixin/injection/callback/CallbackInfoReturnable";
-    private static final String EXPECTED_CARPET_SHA256 =
-            "f6ada912af65c91536d4b0d80adf26cc438253252ddaf259f2c6617ae471311c";
 
     @Test
     void pseudoMixinCancelsAtTheOnePreBranchCarpetFieldRead() throws Exception {
@@ -111,13 +104,7 @@ class CarpetPiercingAttackCompatTest {
 
     @Test
     void exactCarpetArtifactStillHasTheAuditedBrokenEntityArm() throws Exception {
-        Path artifact = carpetArtifact();
-        Assumptions.assumeTrue(artifact != null,
-                "exact Carpet artifact is optional outside the full-modpack workspace");
-        assertEquals(EXPECTED_CARPET_SHA256, sha256(artifact),
-                "a new Carpet artifact requires a fresh piercing-action audit");
-
-        try (ZipFile zip = new ZipFile(artifact.toFile())) {
+        try (ZipFile zip = AuditedCarpet.open()) {
             ClassNode action = readJarClass(zip,
                     "carpet/helpers/EntityPlayerActionPack$ActionType$2");
             MethodNode execute = method(action, "execute",
@@ -151,7 +138,7 @@ class CarpetPiercingAttackCompatTest {
         assertEquals(new Outcome(5, 0, 20), simulate(Mode.INTERVAL, true, 100, 5));
         assertEquals(new Outcome(6, 0, 100), simulate(Mode.CONTINUOUS, true, 100, 5));
 
-        // Non-piercing behavior remains Carpet's exact 26.2 behavior, including its
+        // Non-piercing behavior remains Carpet's exact 26.4 behavior, including its
         // deliberate continuous-entity skip.
         assertEquals(new Outcome(0, 1, 1), simulate(Mode.ONCE, false, 100, 5));
         assertEquals(new Outcome(0, 20, 20), simulate(Mode.INTERVAL, false, 100, 5));
@@ -193,33 +180,6 @@ class CarpetPiercingAttackCompatTest {
     private enum Mode { ONCE, INTERVAL, CONTINUOUS }
 
     private record Outcome(int piercingAttacks, int playerAttacks, int attempts) {
-    }
-
-    private static Path carpetArtifact() {
-        String configured = System.getProperty("fabrolia.carpetArtifact");
-        if (configured != null && !configured.isBlank()) {
-            Path path = Path.of(configured).toAbsolutePath().normalize();
-            return Files.isRegularFile(path) ? path : null;
-        }
-        List<Path> candidates = List.of(
-                Path.of("runtime-smoke.NTEH8H/server/mods/fabric-carpet-26.2+v260616.jar"),
-                Path.of("../runtime-smoke.NTEH8H/server/mods/fabric-carpet-26.2+v260616.jar"),
-                Path.of("/home/furrymileon/.local/share/atlauncher/servers/"
-                        + "Minecraft262withFabric/mods/fabric-carpet-26.2+v260616.jar"));
-        return candidates.stream().map(path -> path.toAbsolutePath().normalize())
-                .filter(Files::isRegularFile).findFirst().orElse(null);
-    }
-
-    private static String sha256(Path path) throws Exception {
-        MessageDigest digest = MessageDigest.getInstance("SHA-256");
-        try (InputStream in = Files.newInputStream(path)) {
-            byte[] buffer = new byte[64 * 1024];
-            int read;
-            while ((read = in.read(buffer)) >= 0) {
-                digest.update(buffer, 0, read);
-            }
-        }
-        return HexFormat.of().formatHex(digest.digest());
     }
 
     private static ClassNode readJarClass(ZipFile zip, String internalName) throws Exception {

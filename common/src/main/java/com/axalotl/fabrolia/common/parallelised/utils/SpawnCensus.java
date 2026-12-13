@@ -4,7 +4,10 @@ import com.axalotl.fabrolia.common.ParallelProcessor;
 import com.axalotl.fabrolia.common.regions.RegionScheduler;
 import com.axalotl.fabrolia.common.regions.FailStops;
 import com.axalotl.fabrolia.api.fastutil.Long2IntConcurrentHashMap;
+import it.unimi.dsi.fastutil.HashCommon;
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
+import it.unimi.dsi.fastutil.longs.LongArrays;
+import it.unimi.dsi.fastutil.longs.LongList;
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import it.unimi.dsi.fastutil.objects.Object2IntOpenHashMap;
 import net.minecraft.server.level.ServerLevel;
@@ -69,10 +72,9 @@ public final class SpawnCensus {
 
     private static final MobCategory[] CATEGORIES = MobCategory.values();
     private static final int C = CATEGORIES.length;
-    /** Grid of the per-cell key index: the region grid every island lane is cut on. */
+    /** Fixed 8×8 grid of the per-cell occupancy words used by island censuses. */
     static final com.axalotl.fabrolia.common.regions.RegionGrid CELL_GRID =
-            new com.axalotl.fabrolia.common.regions.RegionGrid(
-                    com.axalotl.fabrolia.common.regions.RegionGrid.DEFAULT_SHIFT);
+            new com.axalotl.fabrolia.common.regions.RegionGrid(CellIndex.SHIFT);
     static final int REDUCE_GRAIN = 512;
 
 
@@ -94,7 +96,7 @@ public final class SpawnCensus {
     // ---- per-level state ----------------------------------------------
 
     static final class LevelCensus {
-        /** chunkKey → int[2C]: [cat] entity count, [C+cat] Mob-only count. */
+        /** Reversibly mixed packed chunk key → [category counts, Mob-only counts]. */
         // Updates (including both category/cap slots) and zero eviction share
         // the map's per-key compute lock. Readers remain weakly consistent.
         final ConcurrentHashMap<Long, AtomicIntegerArray> live = new ConcurrentHashMap<>();
@@ -115,45 +117,74 @@ public final class SpawnCensus {
         volatile long costTypesBuiltAt = Long.MIN_VALUE;
     }
 
+    // Long.hashCode folds packed X and Z with XOR, putting every chunk on
+    // x == z in the same CHM tree bin. Keep the full key, but spread its hash.
+    static long fabrolia$mapKey(long packedPosition) {
+        return HashCommon.mix(packedPosition);
+    }
+
+    static long fabrolia$position(long mapKey) {
+        return HashCommon.invMix(mapKey);
+    }
+
     /**
-     * Cell → occupied chunk keys of ONE ledger map. A key enters inside the
-     * map compute that creates its vector and leaves inside the sweep
-     * computeIfPresent that drops it, i.e. under that key's bin lock: the
-     * index mirrors the map's key set exactly. Each cell's set is mutated and
-     * copied only under the cell's bin lock here (never the reverse lock
-     * order: this map never calls back into a ledger map).
+     * One 64-bit occupancy word per 8×8 cell of ONE ledger map. Writers
+     * update it under the cell's CHM remap, nested inside the owning ledger
+     * key's remap; this index never calls back into the ledger. Readers take
+     * one word without locking a bin or coordinating with other readers.
      */
     static final class CellIndex {
-        private final ConcurrentHashMap<Long, LongOpenHashSet> byCell = new ConcurrentHashMap<>();
+        private static final int SHIFT = 3;
+        private static final int LOCAL_MASK = (1 << SHIFT) - 1;
+        private final ConcurrentHashMap<Long, Cell> byCell = new ConcurrentHashMap<>();
+
+        private static final class Cell {
+            volatile long occupied;
+
+            Cell(long occupied) {
+                this.occupied = occupied;
+            }
+        }
+
+        private static long bit(long chunkKey) {
+            int x = ChunkPos.getX(chunkKey) & LOCAL_MASK;
+            int z = ChunkPos.getZ(chunkKey) & LOCAL_MASK;
+            return 1L << ((z << SHIFT) | x);
+        }
         /** Sweep remapping for the owning ledger map: drop a zero vector and its index key. */
         final BiFunction<Long, AtomicIntegerArray, AtomicIntegerArray> retainNonZero = (key, vector) -> {
             for (int i = 0; i < 2 * C; i++) {
                 if (vector.get(i) != 0) return vector;
             }
-            remove(key);
+            remove(fabrolia$position(key));
             return null;
         };
 
         void add(long chunkKey) {
-            byCell.compute(CELL_GRID.keyFor(chunkKey), (cell, keys) -> {
-                if (keys == null) keys = new LongOpenHashSet(4);
-                keys.add(chunkKey);
-                return keys;
+            long bit = bit(chunkKey);
+            byCell.compute(fabrolia$mapKey(CELL_GRID.keyFor(chunkKey)), (ignored, cell) -> {
+                if (cell == null) return new Cell(bit);
+                cell.occupied |= bit;
+                return cell;
             });
         }
 
         void remove(long chunkKey) {
-            byCell.computeIfPresent(CELL_GRID.keyFor(chunkKey), (cell, keys) -> {
-                keys.remove(chunkKey);
-                return keys.isEmpty() ? null : keys;
+            long bit = bit(chunkKey);
+            byCell.computeIfPresent(fabrolia$mapKey(CELL_GRID.keyFor(chunkKey)), (ignored, cell) -> {
+                long remaining = cell.occupied & ~bit;
+                // Keep the detached holder sealed: a reader that fetched it
+                // can still observe the word from before the deletion. Any
+                // later insertion creates a different holder.
+                if (remaining == 0) return null;
+                cell.occupied = remaining;
+                return cell;
             });
         }
 
-        void copyInto(long cell, LongOpenHashSet into) {
-            byCell.computeIfPresent(cell, (c, keys) -> {
-                into.addAll(keys);
-                return keys;
-            });
+        long mask(Long mixedCellKey) {
+            Cell cell = byCell.get(mixedCellKey);
+            return cell == null ? 0L : cell.occupied;
         }
     }
 
@@ -217,7 +248,7 @@ public final class SpawnCensus {
         boolean corpse = (state & 3) == 2;
         var map = corpse ? c.corpse : c.live;
         var updates = corpse ? c.corpseUpdates : c.liveUpdates;
-        map.compute(chunkKey, updates[((state >>> 2) << 1) | (sign > 0 ? 1 : 0)]);
+        map.compute(fabrolia$mapKey(chunkKey), updates[((state >>> 2) << 1) | (sign > 0 ? 1 : 0)]);
     }
 
     /** Cache the finite update operations instead of capturing state on every event. */
@@ -251,7 +282,7 @@ public final class SpawnCensus {
         public AtomicIntegerArray apply(Long key, AtomicIntegerArray vector) {
             if (vector == null) {
                 vector = new AtomicIntegerArray(2 * C);
-                index.add(key);
+                index.add(fabrolia$position(key));
             }
             vector.addAndGet(category, sign);
             if (mob) vector.addAndGet(C + category, sign);
@@ -395,7 +426,7 @@ public final class SpawnCensus {
      *  rest of the level ledger. {@code chunkGetter} remains the
      *  authoritative per-key membership and spawnability rule inside the body. */
     public static Reduced reduceSerialCells(ServerLevel level, NaturalSpawner.ChunkGetter chunkGetter,
-                                            long[] cells, int cellShift) {
+                                            LongList cells, int cellShift) {
         if (cellShift != CELL_GRID.shift) {
             throw new IllegalStateException("island lane grid shift " + cellShift
                     + " does not match the census cell index shift " + CELL_GRID.shift);
@@ -453,38 +484,130 @@ public final class SpawnCensus {
         return fabrolia$mergeParts(keys, new CensusPart[] {part});
     }
 
-    private static long[] fabrolia$snapshotKeys(LevelCensus census) {
+    static long[] fabrolia$snapshotKeys(LevelCensus census) {
         long[][] snapshot = new long[1][];
         RegionScheduler.runSuccessBodyIfHealthy(
                 () -> {
                     LongOpenHashSet union = new LongOpenHashSet();
                     union.addAll(census.live.keySet());
                     union.addAll(census.corpse.keySet());
-                    snapshot[0] = fabrolia$sortedKeys(union);
+                    long[] keys = union.toLongArray();
+                    for (int i = 0; i < keys.length; i++) keys[i] = fabrolia$position(keys[i]);
+                    Arrays.sort(keys);
+                    snapshot[0] = keys;
                 });
         return snapshot[0];
     }
 
-    static long[] fabrolia$snapshotCellKeys(LevelCensus census, long[] cells) {
+    static long[] fabrolia$snapshotCellKeys(LevelCensus census, LongList cells) {
         long[][] snapshot = new long[1][];
         RegionScheduler.runSuccessBodyIfHealthy(
                 () -> {
-                    LongOpenHashSet union = new LongOpenHashSet();
-                    for (long cell : cells) {
-                        census.liveCells.copyInto(cell, union);
-                        census.corpseCells.copyInto(cell, union);
+                    long[] cellKeys = LongArrays.EMPTY_ARRAY;
+                    long[] masks = LongArrays.EMPTY_ARRAY;
+                    int observed = 0;
+                    long population = 0;
+                    for (int i = 0, n = cells.size(); i < n; i++) {
+                        long cell = cells.getLong(i);
+                        Long mixedCellKey = fabrolia$mapKey(cell);
+                        // Independent cuts in the original live-then-corpse
+                        // order, not an atomic snapshot of the two ledgers.
+                        long mask = census.liveCells.mask(mixedCellKey) | census.corpseCells.mask(mixedCellKey);
+                        if (mask == 0L) continue;
+                        if (observed == cellKeys.length) {
+                            cellKeys = LongArrays.grow(cellKeys, observed + 1);
+                            masks = Arrays.copyOf(masks, cellKeys.length);
+                        }
+                        cellKeys[observed] = cell;
+                        masks[observed++] = mask;
+                        population += Long.bitCount(mask);
                     }
-                    snapshot[0] = fabrolia$sortedKeys(union);
+                    if (observed == 0) {
+                        snapshot[0] = LongArrays.EMPTY_ARRAY;
+                        return;
+                    }
+                    // At one/two keys per observed cell, sorting chunk keys
+                    // directly is cheaper than sorting cell/mask pairs and
+                    // scanning their mostly empty rows.
+                    if (population <= 2L * observed && population <= it.unimi.dsi.fastutil.Arrays.MAX_ARRAY_SIZE) {
+                        snapshot[0] = fabrolia$expandSparseCells(cellKeys, masks, observed, (int) population);
+                        return;
+                    }
+                    // Sort only the observed cells and OR repeated visits
+                    // after capturing them, without reading either ledger again.
+                    LongArrays.quickSort(cellKeys, masks, 0, observed);
+                    int unique = 0;
+                    long keyCount = 0;
+                    for (int i = 0; i < observed;) {
+                        long cell = cellKeys[i];
+                        long mask = masks[i++];
+                        while (i < observed && cellKeys[i] == cell) mask |= masks[i++];
+                        cellKeys[unique] = cell;
+                        masks[unique++] = mask;
+                        keyCount += Long.bitCount(mask);
+                    }
+                    long[] keys = new long[Math.toIntExact(keyCount)];
+                    fabrolia$expandCellBands(cellKeys, masks, unique, keys);
+                    snapshot[0] = keys;
                 });
         return snapshot[0];
     }
 
-    /** Set iteration order is deliberately unspecified. Sorting gives stable
-     *  ranges and a stable serial merge order. */
-    private static long[] fabrolia$sortedKeys(LongOpenHashSet union) {
-        long[] keys = union.toLongArray();
+    private static long[] fabrolia$expandSparseCells(long[] cellKeys, long[] masks,
+                                                     int count, int population) {
+        long[] keys = new long[population];
+        int offset = 0;
+        for (int i = 0; i < count; i++) {
+            long cell = cellKeys[i];
+            long base = ChunkPos.pack(CELL_GRID.regionX(cell) << CellIndex.SHIFT,
+                    CELL_GRID.regionZ(cell) << CellIndex.SHIFT);
+            long mask = masks[i];
+            do {
+                int bit = Long.numberOfTrailingZeros(mask);
+                keys[offset++] = base | ((long) (bit >>> CellIndex.SHIFT) << 32)
+                        | (bit & CellIndex.LOCAL_MASK);
+                mask &= mask - 1L;
+            } while (mask != 0L);
+        }
         Arrays.sort(keys);
-        return keys;
+        int unique = 1;
+        for (int i = 1; i < keys.length; i++) {
+            if (keys[i] == keys[unique - 1]) continue;
+            if (unique != i) keys[unique] = keys[i];
+            unique++;
+        }
+        return LongArrays.trim(keys, unique);
+    }
+
+    /** Packed long sort is signed Z, then unsigned X. Walk rows in that
+     *  order, so the result needs no per-chunk sort. */
+    private static void fabrolia$expandCellBands(long[] cellKeys, long[] masks, int count, long[] out) {
+        final int side = 1 << CellIndex.SHIFT;
+        final long rowMask = (1L << side) - 1L;
+        int offset = 0;
+        for (int first = 0; first < count;) {
+            int cellZ = CELL_GRID.regionZ(cellKeys[first]);
+            int end = first + 1;
+            long rows = masks[first];
+            while (end < count && CELL_GRID.regionZ(cellKeys[end]) == cellZ) {
+                rows |= masks[end++];
+            }
+            do {
+                int shift = Long.numberOfTrailingZeros(rows) & -side;
+                int z = (cellZ << CellIndex.SHIFT) | (shift >>> CellIndex.SHIFT);
+                for (int i = first; i < end; i++) {
+                    int row = (int) ((masks[i] >>> shift) & rowMask);
+                    if (row == 0) continue;
+                    long base = ChunkPos.pack(CELL_GRID.regionX(cellKeys[i]) << CellIndex.SHIFT, z);
+                    do {
+                        out[offset++] = base | Integer.numberOfTrailingZeros(row);
+                        row &= row - 1;
+                    } while (row != 0);
+                }
+                rows &= ~(rowMask << shift);
+            } while (rows != 0L);
+            first = end;
+        }
     }
 
     static void fabrolia$reduceRange(
@@ -510,9 +633,10 @@ public final class SpawnCensus {
                 chunkGetter.query(key, accepted);
                 if (!queryAccepted[0]) return;
 
-                AtomicIntegerArray live = census.live.get(key);
+                Long mixedKey = fabrolia$mapKey(key);
+                AtomicIntegerArray live = census.live.get(mixedKey);
                 AtomicIntegerArray corpse = ticking.get(key) != 0
-                        ? census.corpse.get(key) : null;
+                        ? census.corpse.get(mixedKey) : null;
                 int[] mobs = null;
                 for (int cat = 0; cat < C; cat++) {
                     int n = (live != null ? live.get(cat) : 0)
@@ -737,8 +861,7 @@ public final class SpawnCensus {
             }
         });
         c.corpse.forEach((key, vec) -> {
-            long k = key; // primitive overload: get(Object) returns null for absent
-            if (ticking.get(k) == 0) {
+            if (ticking.get(fabrolia$position(key)) == 0) {
                 return;
             }
             for (int cat = 0; cat < C; cat++) {
@@ -772,7 +895,7 @@ public final class SpawnCensus {
             }
             if (one != null && one.length() > 0) {
                 samples++;
-                sb.append(" L").append(Long.toHexString(e.getKey()))
+                sb.append(" L").append(Long.toHexString(fabrolia$position(e.getKey())))
                   .append('[').append(one.toString().trim()).append(']');
             }
         }

@@ -280,8 +280,7 @@ public class MinecraftServerMixin {
         RegionScheduler.runSuccessBodyIfHealthy(() -> {
             if (instance instanceof net.minecraft.server.dedicated.DedicatedServer) {
                 com.axalotl.fabrolia.common.regions.ConsoleCommandFenceScope
-                        .runDedicatedTickConnection(
-                                instance, connectionBody);
+                        .runDedicatedTickConnection(instance, connectionBody);
             } else {
                 connectionBody.run();
             }

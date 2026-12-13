@@ -138,9 +138,24 @@ public final class ProximityRosterTransform implements IExtension {
         return i instanceof VarInsnNode v && v.getOpcode() == opcode && v.var == slot;
     }
 
-    private static void fuseRead(ClassNode chunkMap) {
+    private static boolean proximityLoop(MethodNode m) {
+        return switch (m.desc) {
+            case "(Lnet/minecraft/core/BlockPos;I)Z" -> m.name.equals("anyPlayerCloseEnoughTo");
+            case "(Lnet/minecraft/world/level/ChunkPos;)Z" -> m.name.equals("anyPlayerCloseEnoughForSpawningInternal");
+            // MixinExtras has already moved the native loop out of the public
+            // getPlayersCloseForSpawning wrapper by the time this extension runs.
+            case "(Lnet/minecraft/world/level/ChunkPos;)Ljava/util/List;" ->
+                    m.name.equals("getPlayersCloseForSpawning")
+                            || ((m.access & Opcodes.ACC_PRIVATE) != 0
+                            && m.name.startsWith("getPlayersCloseForSpawning$mixinextras$wrapped$"));
+            case "(Ljava/util/function/ObjLongConsumer;)V" -> m.name.equals("fabrolia$forEachSpawnCountedPlayer");
+            default -> false;
+        };
+    }
+
+    static void fuseRead(ClassNode chunkMap) {
         for (MethodNode m : chunkMap.methods) {
-            if (!m.name.equals("anyPlayerCloseEnoughTo") || !m.desc.equals("(Lnet/minecraft/core/BlockPos;I)Z")) continue;
+            if (!proximityLoop(m)) continue;
             for (AbstractInsnNode n : m.instructions) {
                 if (!call(n, Opcodes.INVOKEVIRTUAL, OWNER, "getAllPlayers", "()Ljava/util/Set;")) continue;
                 // Raw adjacency: no alternate entry, saved Set or hook on the returned Set.
@@ -151,7 +166,7 @@ public final class ProximityRosterTransform implements IExtension {
                 m.instructions.set(n, new MethodInsnNode(Opcodes.INVOKESTATIC, ROSTER, "iterator",
                         "(L" + OWNER + ";)Ljava/util/Iterator;", true));
                 m.instructions.remove(iterator);
-                return;
+                break;
             }
         }
     }

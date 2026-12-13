@@ -27,7 +27,7 @@ class RoutedCommandBlockWiringTest {
         // claim (runLentRiddenBodies, pinned by RiddenTreeLendWiringTest); this pins the batch's own.
         String drain = section(commands, "private static void fabrolia$drainRoutedBatchEntered",
                 "private static void execute");
-        int fence = drain.indexOf("quiesceAllExcept(null)");
+        int fence = drain.indexOf("acquireRoutedFence(Long.MAX_VALUE)");
         int firstExecute = drain.indexOf("execute(");
         assertTrue(fence > 0, "the routed batch takes the all-island fence");
         assertTrue(firstExecute > fence,

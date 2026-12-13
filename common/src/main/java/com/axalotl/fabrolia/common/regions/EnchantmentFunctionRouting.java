@@ -38,7 +38,7 @@ import java.util.Map;
  * </ul>
  * Without that route the worker branch of the function fence fail-stopped on the
  * first island tick (no save). A worker that is not its island's exclusive
- * coordinator (an {@code islandEntityParallel} helper, a global-lane region) cannot
+ * coordinator (for example, a global-lane region) cannot
  * park for Main and keeps the fail-stop, with its venue named.
  */
 public final class EnchantmentFunctionRouting {

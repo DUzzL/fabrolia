@@ -1,5 +1,6 @@
 package com.axalotl.fabrolia.common.parallelised.utils;
 
+import com.axalotl.fabrolia.common.regions.RegionWorkerThread;
 import net.minecraft.world.entity.Entity;
 
 import java.lang.ref.WeakReference;
@@ -8,6 +9,8 @@ import java.lang.ref.WeakReference;
  * Distance sort for the sensor mixins: squared distances as raw long bits
  * (order-preserving for non-negative doubles), MSB radix partitioning, SIMD
  * batch distance when the Vector API is available.
+ * Dense Java sorts rank and merge pairs of runs on regional workers. The owner
+ * reads each position once and applies the resulting order after the join.
  *
  * <p><b>Stability:</b> vanilla sorts these lists with TimSort, which is
  * STABLE — equal distances keep encounter order, and ties are routine
@@ -18,6 +21,9 @@ import java.lang.ref.WeakReference;
  */
 public final class FastBitRadixSort {
     private static final int SMALL_ARRAY_THRESHOLD = 6;
+    // Below this size publishing and joining runs costs more than sorting locally.
+    private static final int MIN_DENSE_SORT = 2048;
+    private static final int MAX_DENSE_RUNS = 4;
 
     // A coordinate hook can synchronously sort another sensor's candidates on this thread.
     private static final int MAX_RETAINED = 4096;
@@ -54,18 +60,30 @@ public final class FastBitRadixSort {
         boolean inUse;
         long[] bits;
         int[] idx;
+        long[] packed, mergeScratch;
         double[] x, y, z;
         NativeBufs nativeBufs;
 
-        void ensureJava(int size) {
-            if (bits != null && bits.length >= size) return;
-            int capacity = capacityFor(size);
-            idx = new int[capacity];
-            x = new double[capacity];
-            y = new double[capacity];
-            z = new double[capacity];
-            // Set the capacity marker last, so even an interrupted allocation leaves it safe.
-            bits = new long[capacity];
+        void ensureJava(int size, boolean capturePositions) {
+            if (bits == null || bits.length < size) bits = new long[capacityFor(size)];
+            if (capturePositions && (x == null || x.length < size)) {
+                int capacity = bits.length;
+                y = new double[capacity];
+                z = new double[capacity];
+                x = new double[capacity];
+            }
+        }
+
+        int[] ensureOrdinals(int size) {
+            if (idx == null || idx.length < size) idx = new int[bits.length];
+            return idx;
+        }
+
+        void ensureDense(int size) {
+            if (packed == null || packed.length < size) {
+                mergeScratch = new long[bits.length];
+                packed = new long[bits.length];
+            }
         }
     }
 
@@ -129,46 +147,79 @@ public final class FastBitRadixSort {
             }
         }
 
-        workspace.ensureJava(size);
+        RegionWorkerThread worker = size >= MIN_DENSE_SORT
+                && Thread.currentThread() instanceof RegionWorkerThread current
+                && current.allowsParallelCalculations() ? current : null;
+        workspace.ensureJava(size, VectorOpsBootstrap.AVAILABLE);
         long[] bits = workspace.bits;
-        int[] idx = workspace.idx;
-        double[] ex = workspace.x, ey = workspace.y, ez = workspace.z;
-
-        for (int i = 0; i < size; i++) {
-            Entity e = (Entity) entities[i];
-            ex[i] = e.getX();
-            ey[i] = e.getY();
-            ez[i] = e.getZ();
-            idx[i] = i;
-        }
-
+        int[] idx = worker == null ? workspace.ensureOrdinals(size) : null;
+        long any = 0, all = -1L;
         if (VectorOpsBootstrap.AVAILABLE) {
+            double[] ex = workspace.x, ey = workspace.y, ez = workspace.z;
+            for (int i = 0; i < size; i++) {
+                Entity e = (Entity) entities[i];
+                ex[i] = e.getX();
+                ey[i] = e.getY();
+                ez[i] = e.getZ();
+                if (idx != null) idx[i] = i;
+            }
             VectorOps.batchDistanceSquaredBits(ex, ey, ez, tx, ty, tz, bits, size);
+            for (int i = 0; i < size; i++) {
+                any |= bits[i];
+                all &= bits[i];
+            }
         } else {
             for (int i = 0; i < size; i++) {
-                double dx = ex[i] - tx;
-                double dy = ey[i] - ty;
-                double dz = ez[i] - tz;
-                bits[i] = Double.doubleToLongBits(dx * dx + dy * dy + dz * dz);
+                Entity e = (Entity) entities[i];
+                long key = DenseDistanceOrder.squaredBits(e.getX() - tx, e.getY() - ty, e.getZ() - tz);
+                bits[i] = key;
+                if (idx != null) idx[i] = i;
+                any |= key;
+                all &= key;
             }
         }
 
-        fastRadixSort(entities, bits, idx, 0, size - 1, 62);
+        // A pile of identical keys is already stable; don't publish any work.
+        long variation = any ^ all;
+        if (variation == 0) return;
+        if (worker != null) {
+            workspace.ensureDense(size);
+            var ranking = new DenseDistanceOrder(bits, workspace.packed, workspace.mergeScratch,
+                    size, MAX_DENSE_RUNS, variation);
+            if (worker.tryRankSensor(MAX_DENSE_RUNS, ranking::rankRuns)) {
+                ranking.apply(entities);
+                return;
+            }
+            idx = workspace.ensureOrdinals(size);
+            for (int i = 0; i < size; i++) idx[i] = i;
+        }
+
+        int varyingBit = Long.SIZE - 1 - Long.numberOfLeadingZeros(variation);
+        fastRadixSort(entities, bits, idx, 0, size - 1, varyingBit);
     }
 
     private static void fastRadixSort(Object[] ents, long[] bits, int[] idx, int low, int high, int bit) {
         if (low >= high) {
             return;
         }
-        if (bit < 0) {
-            // Whole block has identical distance bits — restore encounter
-            // order (the stable tie-break).
-            insertionSort(ents, bits, idx, low, high);
-            return;
-        }
         if (high - low <= SMALL_ARRAY_THRESHOLD) {
             insertionSort(ents, bits, idx, low, high);
             return;
+        }
+        if (bit < 0) {
+            // This block's distances are identical. Reuse its retired keys to
+            // radix-sort the ordinals instead of insertion-sorting a large tie.
+            int first = idx[low], previous = first, variation = 0;
+            boolean ordered = true;
+            for (int k = low; k <= high; k++) {
+                int ordinal = idx[k];
+                ordered &= previous <= ordinal;
+                previous = ordinal;
+                variation |= first ^ ordinal;
+                bits[k] = ordinal;
+            }
+            if (ordered) return;
+            bit = Integer.SIZE - 1 - Integer.numberOfLeadingZeros(variation);
         }
 
         int i = low;

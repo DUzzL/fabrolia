@@ -213,9 +213,12 @@ class ChunkFullSnapshotEnqueueFenceWiringTest {
         MethodNode track = method(delivery, "track",
                 "(Lnet/minecraft/server/level/ServerPlayer;"
                         + "Lnet/minecraft/world/level/chunk/LevelChunk;)V");
-        assertEquals(1, callCount(track,
-                "java/util/concurrent/ConcurrentHashMap", "compute"),
-                "same-key replacement must be one CHM key transaction");
+        assertEquals(1, callCount(track, DELIVERY + "Records", "compute"),
+                "same-key replacement must be one key transaction");
+        var transaction = method(readClass(DELIVERY + "Records"), "compute",
+                "(JLjava/util/function/BiFunction;)Ljava/lang/Object;");
+        assertEquals(1, callCount(transaction, "java/util/concurrent/ConcurrentHashMap", "compute"),
+                "the cache must not split same-key replacement or Forget publication");
         assertEquals(0, callCount(track,
                 "java/util/concurrent/ConcurrentHashMap", "put"));
         MethodNode trackTransaction = delivery.methods.stream()
@@ -231,8 +234,7 @@ class ChunkFullSnapshotEnqueueFenceWiringTest {
         MethodNode untrack = method(delivery, "untrack",
                 "(Lnet/minecraft/server/level/ServerPlayer;J"
                         + "Lnet/minecraft/world/level/ChunkPos;)Z");
-        assertEquals(1, callCount(untrack,
-                "java/util/concurrent/ConcurrentHashMap", "compute"),
+        assertEquals(1, callCount(untrack, DELIVERY + "Records", "compute"),
                 "drop retirement and Forget offer must occupy one key transaction");
         assertEquals(0, callCount(untrack,
                 "java/util/concurrent/ConcurrentHashMap", "remove"));

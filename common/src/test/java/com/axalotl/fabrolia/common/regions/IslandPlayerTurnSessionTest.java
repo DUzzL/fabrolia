@@ -236,8 +236,8 @@ final class IslandPlayerTurnSessionTest {
     @Test
     void softCutBetweenEarlyAndLateKeepsTheListenerTickOnlyWithFullSourceProof() {
         // 2026-11-19 production fail-stop: a same-level teleport/mount/dismount of a
-        // player waiting for its late half. The owed listener tick runs on the source
-        // island only when every leg holds; every other combination keeps the fail-stop.
+        // player waiting for its late half. The owed listener tick stays on the
+        // source island only when every leg of the live proof holds.
         assertTrue(AsyncIslandPlayerTicks.softLateAuthority(
                 true, true, false, true, true, false));
         for (int bits = 0; bits < 64; bits++) {

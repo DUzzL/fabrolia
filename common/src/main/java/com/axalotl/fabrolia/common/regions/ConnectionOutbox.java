@@ -1,9 +1,11 @@
 package com.axalotl.fabrolia.common.regions;
 
+import io.netty.channel.ChannelFutureListener;
 import io.netty.util.concurrent.AbstractEventExecutor;
 import io.netty.util.internal.PlatformDependent;
 import io.netty.util.internal.logging.InternalLogger;
 import io.netty.util.internal.logging.InternalLoggerFactory;
+import net.minecraft.network.protocol.Packet;
 
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;
@@ -62,13 +64,40 @@ public final class ConnectionOutbox {
         }
     }
 
-    /** Netty's own MPSC task-queue type: any thread appends, only the loop thread polls. */
-    private final Queue<Runnable> operations =
+    /** Netty's own MPSC task queue: entries are Runnables or bare listener-free flushing packets. */
+    private final Queue<Object> operations =
             PlatformDependent.newMpscQueue(OPERATION_CHUNK, OPERATION_CAPACITY);
     private final Runnable drain = this::drain;
+    private final PacketSender packetSender;
     private volatile int state;
     /** Step token of the last worker step that registered this outbox; see {@link WorkerScope}. */
     private Object heldBy;
+
+    @FunctionalInterface
+    public interface PacketSender {
+        void send(Packet<?> packet, ChannelFutureListener listener, boolean flush);
+    }
+
+    /** Outbox for Runnable operations only. */
+    public ConnectionOutbox() {
+        this(null);
+    }
+
+    /** Binds a connection's loop-thread send method once, instead of capturing it for every packet. */
+    public ConnectionOutbox(PacketSender packetSender) {
+        this.packetSender = packetSender;
+    }
+
+    /** Appends an off-loop packet send to an outbox with a bound sender. */
+    public void offerSend(Executor loop, Packet<?> packet, ChannelFutureListener listener, boolean flush) {
+        // Store the common send directly in the same FIFO. Keep Runnable packets distinguishable
+        // from tasks, and keep a null packet's failure on the loop, not in Queue.offer.
+        if (listener == null && flush && packet != null && !(packet instanceof Runnable)) {
+            offerOperation(loop, packet, true, true);
+        } else {
+            offer(loop, () -> packetSender.send(packet, listener, flush), flush, listener == null);
+        }
+    }
 
     /**
      * Appends one off-loop transport operation. {@code wake} is the operation's need to
@@ -79,6 +108,10 @@ public final class ConnectionOutbox {
      * appended and may or may not still run.
      */
     public void offer(Executor loop, Runnable operation, boolean wake, boolean holdable) {
+        offerOperation(loop, operation, wake, holdable);
+    }
+
+    private void offerOperation(Executor loop, Object operation, boolean wake, boolean holdable) {
         append(operation);
         WorkerScope scope = holdable ? WorkerScope.current() : null;
         if (scope != null) {
@@ -88,13 +121,16 @@ public final class ConnectionOutbox {
         }
     }
 
-    /** Ordered task (Fabrolia transport publication): visible to the loop now. */
+    /** An accepted external task owns a scheduler permit until its body or cancellation.
+     * Another producer's EAGER may mean only that it is trying to post. Its executor
+     * can still reject it, so give this task its own confirmed wakeup before returning.
+     * The shared FIFO (not the identity of the drain) still orders all operations. */
     public void execute(Executor loop, Runnable task) {
         append(task);
-        schedule(loop, true);
+        loop.execute(drain);
     }
 
-    private void append(Runnable operation) {
+    private void append(Object operation) {
         // Like Netty's own task queue: a full queue rejects, it never drops silently.
         if (!operations.offer(operation)) {
             throw new java.util.concurrent.RejectedExecutionException(
@@ -156,14 +192,19 @@ public final class ConnectionOutbox {
         boolean retired = false;
         try {
             while (true) {
-                Runnable operation;
+                Object operation;
                 while ((operation = operations.poll()) != null) {
                     try {
-                        operation.run();
+                        if (operation instanceof Runnable task) {
+                            task.run();
+                        } else {
+                            packetSender.send((Packet<?>) operation, null, true);
+                        }
                     } catch (Throwable failure) {
-                        // Exactly what the loop does for a failing task (safeExecute): the
-                        // following operations of the connection still run in order.
-                        TASK_LOGGER.warn("A task raised an exception. Task: {}", operation, failure);
+                        // Like Netty's safeExecute: a failed operation does not stop the drain.
+                        // Do not call a packet's toString() where we used to log its send task.
+                        Object task = operation instanceof Runnable ? operation : operation.getClass().getName();
+                        TASK_LOGGER.warn("A task raised an exception. Task: {}", task, failure);
                     }
                 }
                 // Dekker pair with offer(): append, then read state / write IDLE, then
@@ -183,8 +224,8 @@ public final class ConnectionOutbox {
     }
 
     /**
-     * The holding window of one region worker thread: opened around each worker step by
-     * {@link RegionWorkerPool}, thread-confined.
+     * A holding window has one writer at a time. An ordinary step owns its carrier's
+     * window; a suspended island transfers its window to the next carrier.
      */
     public static final class WorkerScope {
         private final ArrayList<ConnectionOutbox> held = new ArrayList<>();
@@ -213,8 +254,7 @@ public final class ConnectionOutbox {
         /** Step failed: still publish what it held (already-sent packets), after {@code primary}. */
         void closeAfter(Throwable primary) {
             open = false;
-            Throwable failure = publishHeld();
-            if (failure != null && failure != primary) primary.addSuppressed(failure);
+            FailStops.mergeFailureCapped(primary, publishHeld());
         }
 
         private void hold(ConnectionOutbox outbox, Executor loop, boolean wake) {
@@ -238,8 +278,7 @@ public final class ConnectionOutbox {
                 try {
                     outbox.schedule(loops.get(i), wake);
                 } catch (Throwable thrown) {
-                    if (failure == null) failure = thrown;
-                    else failure.addSuppressed(thrown);
+                    failure = FailStops.mergeFailureCapped(failure, thrown);
                 }
             }
             held.clear();

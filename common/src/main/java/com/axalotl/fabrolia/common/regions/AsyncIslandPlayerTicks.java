@@ -2,6 +2,7 @@ package com.axalotl.fabrolia.common.regions;
 
 import com.axalotl.fabrolia.common.ParallelProcessor;
 import com.axalotl.fabrolia.common.config.FabroliaConfig;
+import com.axalotl.fabrolia.common.mixin.network.ServerCommonPacketListenerAccessor;
 import net.minecraft.core.BlockPos;
 import net.minecraft.network.Connection;
 import net.minecraft.network.PacketListener;
@@ -331,6 +332,10 @@ public final class AsyncIslandPlayerTicks {
          */
         volatile boolean mainDisconnectPending;
         MainDisconnectOrigin mainDisconnectOrigin;
+        /** State lock: the exact teardown callback retained behind a real player's late slot. */
+        DeferredPhysicalDisconnect deferredPhysicalDisconnect;
+        /** State lock: from early completion through the late slot (including any Main replay). */
+        PendingLate pendingRealLate;
         int mainExecutionLeases;
         int routedIngressCount;
         long nextRoutedSequence = 1L;
@@ -349,12 +354,16 @@ public final class AsyncIslandPlayerTicks {
          * connection loop (run or skipped), under this monitor.
          */
         int listenerTurnTick = Integer.MIN_VALUE;
+        long listenerTurnL = NO_UNIT_TICK;
+        ServerPlayer listenerTurnPlayer;
         /**
          * Owner question 13: the server tick whose connection loop found this player's channel open (vanilla
          * then runs its listener tick); a listener turn of that tick outside the loop that comes after it runs
          * once even if the channel closed since. Under this monitor; consumed by that turn.
          */
         int loopOpenTick = Integer.MIN_VALUE;
+        long loopOpenL = NO_UNIT_TICK;
+        ServerPlayer loopOpenPlayer;
         volatile IslandRegistry.PIsland listedIsland;
         volatile boolean eligible;
         /** Exact self-tracker generation and authorized cadence, under this monitor. */
@@ -379,8 +388,11 @@ public final class AsyncIslandPlayerTicks {
         Throwable lifecycleMutationFailure;
         MainHandoffContinuation pendingLifecycleHandoff;
         volatile boolean fallbackEntityAfterHandoff;
-        /** FIX11 c3: the game tick of this player's last island late turn (its doTick there). */
+        /** FIX11 c3: the game tick of this player's last island late turn. */
         volatile long lastIslandTurnL = Long.MIN_VALUE;
+        /** State lock: the source's served ordinal and the Main tick in which it entered. */
+        long handoffSourceL = Long.MIN_VALUE;
+        long handoffSourceMainL = Long.MIN_VALUE;
         /**
          * FIX11 c4 (item 2), state lock: the Main handoff an island published in its unit
          * {@link #cutTurnL} instead of the player's turn of that tick (a packet prefix that must run
@@ -442,14 +454,13 @@ public final class AsyncIslandPlayerTicks {
     }
 
     /**
-     * FIX11 c4: the Main ingress task of one player. It runs once: from the server task queue, or
-     * earlier from {@link #landBeforeConnections} (then the queued copy returns at once). Both run
-     * on physical Main.
+     * A queued decision is not yet a Main body. The task identity under PlayerState
+     * arbitrates between the server queue, early landing, and island admission.
+     * Once Main takes it, mainIngressScheduled stays closed throughout the drain.
      */
     private static final class MainIngressTask implements Runnable {
         private final PlayerState state;
         private final ServerGamePacketListenerImpl listener;
-        private boolean taken;
 
         private MainIngressTask(PlayerState state, ServerGamePacketListenerImpl listener) {
             this.state = state;
@@ -458,10 +469,9 @@ public final class AsyncIslandPlayerTicks {
 
         @Override
         public void run() {
-            if (taken) return;
-            taken = true;
             synchronized (state) {
-                if (state.queuedIngressTask == this) state.queuedIngressTask = null;
+                if (state.queuedIngressTask != this) return;
+                state.queuedIngressTask = null;
             }
             runFailStopMainTask(() -> drainMainIngress(state, listener));
         }
@@ -734,12 +744,13 @@ public final class AsyncIslandPlayerTicks {
 
     }
 
-    /** Physical-Main disconnect publication spanning vanilla executeBlocking. */
+    /** Ownership of the complete physical-Main disconnect callback. */
     public static final class MainDisconnectScope implements AutoCloseable {
         private final PlayerState state;
         private final ServerGamePacketListenerImpl listener;
         private boolean releaseGlobalFence;
         private boolean terminalizationArmed;
+        private boolean skipBody;
         private boolean closed;
 
         private MainDisconnectScope(PlayerState state,
@@ -753,7 +764,7 @@ public final class AsyncIslandPlayerTicks {
             Objects.requireNonNull(body, "body");
             Throwable failure = null;
             try {
-                RegionScheduler.runSuccessBodyIfHealthy(body);
+                if (!skipBody) RegionScheduler.runSuccessBodyIfHealthy(body);
             } catch (Throwable thrown) {
                 failure = state == null ? thrown : publishFatalFailure(thrown);
             }
@@ -806,6 +817,13 @@ public final class AsyncIslandPlayerTicks {
         final ServerGamePacketListenerImpl listener;
         final IslandPlayerTurnSession.OwnerStamp owner;
         final IslandPlayerTurnSession.EarlyPermit<InboundPacket> permit;
+        final long unitL;
+        final long mainL;
+        /** Under state: either source execution was selected, or a Main marker may reserve the slot. */
+        boolean sourceListenerSelected;
+        InboundPacket mainListenerMarker;
+        ListenerTurnAdmission mainListenerAdmission;
+        int mainListenerServerTick;
 
         PendingLate(PlayerState state, ServerPlayer player,
                     ServerGamePacketListenerImpl listener,
@@ -816,6 +834,8 @@ public final class AsyncIslandPlayerTicks {
             this.listener = listener;
             this.owner = owner;
             this.permit = permit;
+            this.unitL = ((EpochDomain) owner.domainIdentity()).unitGameTime;
+            this.mainL = MainClock.tick();
         }
 
         /** Caller holds state. Recheck the source on each use; the session phase is a separate proof. */
@@ -928,14 +948,12 @@ public final class AsyncIslandPlayerTicks {
         if (!(player instanceof AsyncIslandPlayerAccess) || kind == null) return false;
         PlayerState state = state(player);
         synchronized (state) {
-            IslandPlayerTurnSession.View view = state.session.view();
-            IslandPlayerTurnSession.OwnerStamp owner = view.owner();
+            var owner = state.session.ownerInPhase(phase -> phase != IslandPlayerTurnSession.Phase.MAIN
+                    && phase != IslandPlayerTurnSession.Phase.DISCONNECTED);
             return owner != null
                     && owner.playerIdentity() == player
                     && owner.listenerIdentity() == player.connection
-                    && owner.kind() == kind
-                    && view.phase() != IslandPlayerTurnSession.Phase.MAIN
-                    && view.phase() != IslandPlayerTurnSession.Phase.DISCONNECTED;
+                    && owner.kind() == kind;
         }
     }
 
@@ -1491,6 +1509,7 @@ public final class AsyncIslandPlayerTicks {
             if (IslandEntityTracking.currentLivePlayerTrackerLocked(
                     playerTracker, player)) {
                 synchronized (state) {
+                    if (sourceServedCurrentOrdinalLocked(state)) return true;
                     // Recheck the identity registry inside both ownership edges. A
                     // replaced/retired tracker declines this turn before owner CAS.
                     if (IslandEntityTracking.currentLivePlayerTrackerLocked(
@@ -1655,15 +1674,8 @@ public final class AsyncIslandPlayerTicks {
                 if (kind == IslandPlayerTurnSession.PlayerKind.CARPET) {
                     completeCarpetCombinedSuccess(state, player, permit);
                 } else {
-                    PendingLate pendingPublication = new PendingLate(
-                            state, player, player.connection, owner, permit);
-                    RegionScheduler.commitSuccessIfHealthy(() -> {
-                        if (!state.session.completeRealEarly(permit)) {
-                            throw new IllegalStateException("real-player A5 early half did not publish");
-                        }
-                        island.pendingPlayerLate.add(pendingPublication);
-                        REAL_EARLY.increment();
-                    });
+                    publishRealEarlySuccess(new PendingLate(
+                            state, player, player.connection, owner, permit), island);
                 }
             } catch (Throwable completionFailure) {
                 failure = publishFatalFailure(completionFailure);
@@ -1707,6 +1719,20 @@ public final class AsyncIslandPlayerTicks {
             FailStops.rethrow(publishFatalFailure(failure));
         }
         return true;
+    }
+
+    private static void publishRealEarlySuccess(PendingLate pending, IslandRegistry.PIsland island) {
+        synchronized (pending.state) {
+            RegionScheduler.commitSuccessIfHealthy(() -> {
+                if (pending.state.pendingRealLate != null
+                        || !pending.state.session.completeRealEarly(pending.permit)) {
+                    throw new IllegalStateException("real-player A5 early half did not publish");
+                }
+                pending.state.pendingRealLate = pending;
+                island.pendingPlayerLate.add(pending);
+                REAL_EARLY.increment();
+            });
+        }
     }
 
     /**
@@ -1878,14 +1904,17 @@ public final class AsyncIslandPlayerTicks {
                         if (main != Long.MIN_VALUE) SKIP_LATE_MAX_TICKS.accumulateAndGet(main - ran, Math::max);
                     }
                 }
-                immutableLateAuthority =
-                        pendingRealPlayerBeforeLateInvariantLocked(pending, island);
+                immutableLateAuthority = pending.state.pendingRealLate == pending
+                        && pendingRealPlayerBeforeLateInvariantLocked(pending, island);
+                // A retained physical callback has not started teardown. It closes new
+                // ordinals, not this already-entered turn's vanilla listener slot.
+                boolean disconnectWithoutLate = pending.state.mainDisconnectPending
+                        && pending.state.deferredPhysicalDisconnect == null;
                 lifecycleCut = pending.state.lifecycleInvalidated
                         || pending.state.auditedLifecycleMutationPending
                         || pending.state.hardLifecycleExitPending
-                        || pending.state.mainDisconnectPending;
-                hardLifecycleCut = pending.state.hardLifecycleExitPending
-                        || pending.state.mainDisconnectPending;
+                        || disconnectWithoutLate;
+                hardLifecycleCut = pending.state.hardLifecycleExitPending || disconnectWithoutLate;
                 deathLateAuthority = immutableLateAuthority
                         && hardLifecycleCut
                         && pendingDeathLateAuthorityLocked(pending, island);
@@ -1903,9 +1932,10 @@ public final class AsyncIslandPlayerTicks {
                 boolean onSourceIsland = softCut && onSourceIslandForLate(pending.player, island);
                 softLateAuthority = softLateAuthority(immutableLateAuthority, lifecycleCut,
                         hardLifecycleCut, softLive, onSourceIsland, pending.player.isRemoved());
-                mainLateTransfer = mainLateTransfer(immutableLateAuthority, lifecycleCut,
-                        deathLateAuthority, softLateAuthority,
-                        pending.state.mainDisconnectPending);
+                mainLateTransfer = pending.mainListenerMarker != null
+                        || mainLateTransfer(immutableLateAuthority, lifecycleCut,
+                        deathLateAuthority, softLateAuthority, disconnectWithoutLate);
+                pending.sourceListenerSelected = !mainLateTransfer;
                 if (mainLateTransfer) {
                     softCutLegs = softLateCutLegsLocked(pending, island, immutableLateAuthority,
                             softLive, onSourceIsland);
@@ -1918,8 +1948,7 @@ public final class AsyncIslandPlayerTicks {
             }
             if (lifecycleCut && !deathLateAuthority && !softLateAuthority
                     && !mainLateTransfer) {
-                // A disconnect owns this session's close; it never meets an entered
-                // turn (beginPhysicalMainDisconnect), so this state is unexplained.
+                // Only the retained physical callback may wait behind an entered late slot.
                 throw failPendingLateBeforeListener(pending,
                         "A5 lifecycle transition with a pending disconnect could not "
                                 + "preserve the required listener tick",
@@ -1940,7 +1969,8 @@ public final class AsyncIslandPlayerTicks {
                         "A5 late entry targeted the wrong island/player kind",
                         "A5 wrong-owner PendingLate containment rejected its exact permit");
             }
-            RegionizedServer rs = RegionScheduler.forLevel(pending.player.level());
+            RegionizedServer rs = mainLateTransfer ? null
+                    : RegionScheduler.forLevel(pending.player.level());
             boolean currentForLate = mainLateTransfer
                     // The live player may be anywhere; the immutable proof above is
                     // the whole authority this island still needs to close its turn.
@@ -1959,8 +1989,8 @@ public final class AsyncIslandPlayerTicks {
                         "A5 real-player session changed before late listener",
                         "A5 stale PendingLate containment rejected its exact permit");
             }
-            TurnContext context = new TurnContext(pending.state, pending.player,
-                    island, pending.owner, pending.permit, true);
+            TurnContext context = mainLateTransfer ? null
+                    : new TurnContext(pending.state, pending.player, island, pending.owner, pending.permit, true);
             Throwable failure = null;
             boolean postPhysicsHandoff = deathLateAuthority || mainLateTransfer;
             try {
@@ -1984,13 +2014,14 @@ public final class AsyncIslandPlayerTicks {
                     if (server == null) {
                         throw new IllegalStateException("A5 late listener lost its server");
                     }
+                    int turnTick = server.getTickCount();
                     synchronized (pending.state) {
-                        pending.state.lastIslandListenerServerTick = server.getTickCount();
+                        pending.state.lastIslandListenerServerTick = turnTick;
                         pending.state.lastIslandListenerPlayer = pending.player;
                     }
                     // Owner question 13: the connection loop's checks around the listener tick. The
                     // obligation of this tick is consumed either way.
-                    tickListenerAsConnectionLoop(pending.state, pending.listener, server, () -> {
+                    tickListenerAsConnectionLoop(pending.state, pending.listener, turnTick, pending.unitL, () -> {
                         sendPredictedBlockCorrections(pending);
                         pending.listener.tick();
                     });
@@ -2080,31 +2111,81 @@ public final class AsyncIslandPlayerTicks {
      * before it did to the player. When this island can no longer serve it, the tick
      * joins the listener's ordered Main ingress: it runs on Main after the handoff this
      * turn publishes, behind Main packets accepted earlier and with the Main claim of
-     * wherever the player is then. Deviation from vanilla: that is later than the
-     * island's late slot, and a Main entity tick of the same wall tick may precede it.
-     * A listener that is disconnecting or no longer bound to a player owes no tick.
+     * wherever the player is then. The channel admission is still decided at the
+     * source slot, and any distinct destination entity ordinals must follow the
+     * old listener slot in the FIFO.
      */
     private static void handOwedListenerTickToMain(PendingLate pending) {
         ServerGamePacketListenerImpl listener = pending.listener;
+        MinecraftServer server = listenerConnectionAccess(listener).fabrolia$getServer();
+        int turnTick = server.getTickCount();
+        ListenerTurnAdmission admission = beginListenerOutsideLoop(
+                pending.state, listener, turnTick, pending.unitL);
+        if (admission != ListenerTurnAdmission.SKIP) {
+            // The actor's ACK moves to Main, not the right to read the source
+            // island's blocks. Finish the journal before making the marker runnable.
+            sendPredictedBlockCorrections(pending);
+        }
         synchronized (pending.state) {
+            PlayerState state = pending.state;
             ServerPlayer current = listener.player;
-            if (transferredListenerTickOwed(pending.state.listenerGate == listener,
-                    pending.state.mainDisconnectPending,
+            if (transferredListenerTickOwed(state.listenerGate == listener,
+                    state.mainDisconnectPending && state.deferredPhysicalDisconnect == null,
                     current != null && current.connection == listener)) {
-                enqueueMainIngressLocked(pending.state, listener,
-                        InboundPacket.listenerTick(listener, () -> {
-                            MAIN_LATE_REPLAYS.increment();
-                            if (DEBUG_LATE_TRANSFER_LOG) {
-                                LOGGER.warn("[softcutlate] owed listener tick of {} runs on {}",
-                                        listener.player.getScoreboardName(),
-                                        Thread.currentThread().getName());
-                            }
-                            listener.tick();
-                        }));
+                state.lastIslandListenerServerTick = turnTick;
+                state.lastIslandListenerPlayer = current;
+                if (admission != ListenerTurnAdmission.SKIP) {
+                    queueTransferredLateLocked(pending);
+                    pending.mainListenerAdmission = admission;
+                    pending.mainListenerServerTick = turnTick;
+                }
+            }
+            if (pending.mainListenerAdmission == null && pending.mainListenerMarker != null) {
+                if (!state.mainIngress.removeFirstOccurrence(pending.mainListenerMarker)) {
+                    throw new IllegalStateException("A5 unentered transferred listener lost its FIFO marker");
+                }
+                pending.mainListenerMarker = null;
             }
         }
         MAIN_LATE_TRANSFERS.increment();
         MainFallbackStats.HANDOFFS.increment("lifecycle cut between halves");
+    }
+
+    /** Reserve the old late slot ahead of any newly visited destination ordinals. */
+    private static void queueTransferredLateLocked(PendingLate pending) {
+        if (pending.mainListenerMarker != null) return;
+        InboundPacket marker = InboundPacket.listenerTick(pending.listener,
+                () -> replayTransferredLate(pending));
+        enqueueMainIngressLocked(pending.state, pending.listener, marker);
+        pending.mainListenerMarker = marker;
+    }
+
+    private static void replayTransferredLate(PendingLate pending) {
+        PlayerState state = pending.state;
+        ListenerTurnAdmission admission;
+        synchronized (state) {
+            admission = pending.mainListenerAdmission;
+            if (state.pendingRealLate != pending || pending.mainListenerMarker == null
+                    || admission == null) {
+                throw new IllegalStateException("A5 transferred listener lost its exact late slot");
+            }
+        }
+        MAIN_LATE_REPLAYS.increment();
+        if (DEBUG_LATE_TRANSFER_LOG) {
+            LOGGER.warn("[softcutlate] owed listener tick of {} runs on {}",
+                    pending.listener.player.getScoreboardName(), Thread.currentThread().getName());
+        }
+        pending.listener.tick();
+        finishListenerOutsideLoop(state, pending.listener, pending.mainListenerServerTick,
+                pending.unitL, admission);
+
+        DeferredPhysicalDisconnect disconnect;
+        synchronized (state) {
+            state.pendingRealLate = null;
+            pending.mainListenerMarker = null;
+            disconnect = state.deferredPhysicalDisconnect;
+        }
+        if (disconnect != null) disconnect.publish();
     }
 
     /**
@@ -2126,6 +2207,13 @@ public final class AsyncIslandPlayerTicks {
         return listenerGateCurrent && !disconnectPending && listenerPlayerBound;
     }
 
+    private enum ListenerTurnAdmission { UNCHECKED, OPEN, OPEN_AT_LOOP, SKIP }
+
+    private static ServerCommonPacketListenerAccessor listenerConnectionAccess(
+            ServerGamePacketListenerImpl listener) {
+        return (ServerCommonPacketListenerAccessor) listener;
+    }
+
     /**
      * Owner question 13: a listener tick outside vanilla's connection loop, with that loop's two
      * checks. A closed channel skips it (counted), as {@code ServerConnectionListener.tick} drops a
@@ -2140,45 +2228,65 @@ public final class AsyncIslandPlayerTicks {
      */
     private static boolean tickListenerAsConnectionLoop(PlayerState state,
                                                         ServerGamePacketListenerImpl listener,
-                                                        MinecraftServer server, Runnable tick) {
-        if (!CLOSED_LISTENER_SKIP) {
-            tick.run();
-            return true;
-        }
-        Connection connection = ((com.axalotl.fabrolia.common.mixin.network
-                .ServerCommonPacketListenerAccessor) listener).fabrolia$getConnection();
-        int turnTick = server.getTickCount();
-        synchronized (state) {
-            state.listenerTurnTick = turnTick;
-        }
-        if (!connection.isConnected()) {
-            // The loop of this tick may already have passed this connection as open (the island's late half
-            // runs after Main's connection loop): vanilla ran the listener tick there, so it runs here once.
-            // Main records the open check right after reading it, so only a close inside that gap of a few
-            // instructions is still taken as closed before the loop.
-            boolean loopSawOpen;
-            synchronized (state) {
-                loopSawOpen = state.loopOpenTick == turnTick;
-                if (loopSawOpen) state.loopOpenTick = Integer.MIN_VALUE;
-            }
-            if (!loopSawOpen) {
-                CLOSED_LISTENER_SKIPS.increment();
-                return false;
-            }
-            CLOSED_LISTENER_AFTER_LOOP.increment();
-            tick.run();
-            return true;
-        }
+                                                        int turnTick, long unitL, Runnable tick) {
+        ListenerTurnAdmission admission = beginListenerOutsideLoop(state, listener, turnTick, unitL);
+        if (admission == ListenerTurnAdmission.SKIP) return false;
         tick.run();
-        if (connection.isConnected()) {
-            synchronized (state) {
-                state.connectedThroughTick = server.getTickCount();
+        finishListenerOutsideLoop(state, listener, turnTick, unitL, admission);
+        return true;
+    }
+
+    private static ListenerTurnAdmission beginListenerOutsideLoop(PlayerState state,
+            ServerGamePacketListenerImpl listener, int turnTick, long unitL) {
+        if (!CLOSED_LISTENER_SKIP) return ListenerTurnAdmission.UNCHECKED;
+        Connection connection = listenerConnectionAccess(listener).fabrolia$getConnection();
+        synchronized (state) {
+            ServerPlayer player = listener.player;
+            state.listenerTurnTick = turnTick;
+            state.listenerTurnL = unitL;
+            state.listenerTurnPlayer = player;
+            boolean anchored = OrderIds.islandsOnMainClock();
+            boolean latestOpen = state.loopOpenPlayer == player
+                    && (anchored ? state.loopOpenL == unitL : state.loopOpenTick == turnTick);
+            PendingLate pending = state.pendingRealLate;
+            boolean retainedOpen = pending != null && pending.player == player
+                    && pending.listener == listener && pending.unitL == unitL && pending.permit.openedAtMainLoop;
+            // Consume either exact receipt even if the channel is still open. Do
+            // not clear a newer Main observation while consuming a lagging turn.
+            if (latestOpen) state.loopOpenPlayer = null;
+            if (retainedOpen) pending.permit.openedAtMainLoop = false;
+            if (connection.isConnected()) {
+                // This turn supersedes an earlier open-after receipt, even if
+                // both independent island turns fall within the same Main tick.
+                state.connectedThroughPlayer = null;
+                return ListenerTurnAdmission.OPEN;
+            }
+            if (latestOpen || retainedOpen) {
+                CLOSED_LISTENER_AFTER_LOOP.increment();
+                return ListenerTurnAdmission.OPEN_AT_LOOP;
+            }
+            CLOSED_LISTENER_SKIPS.increment();
+            return ListenerTurnAdmission.SKIP;
+        }
+    }
+
+    private static void finishListenerOutsideLoop(PlayerState state,
+            ServerGamePacketListenerImpl listener, int turnTick, long unitL,
+            ListenerTurnAdmission admission) {
+        if (admission != ListenerTurnAdmission.OPEN) return;
+        Connection connection = listenerConnectionAccess(listener).fabrolia$getConnection();
+        synchronized (state) {
+            if (!connection.isConnected()) {
+                CLOSED_LISTENER_CLOSED_DURING.increment();
+                return;
+            }
+            if (state.listenerTurnPlayer == listener.player
+                    && (!OrderIds.islandsOnMainClock() || unitL == MainClock.tick())) {
+                // The listener can span Main ticks; never mark the later tick open.
+                state.connectedThroughTick = turnTick;
                 state.connectedThroughPlayer = listener.player;
             }
-        } else {
-            CLOSED_LISTENER_CLOSED_DURING.increment();
         }
-        return true;
     }
 
     /**
@@ -2253,46 +2361,51 @@ public final class AsyncIslandPlayerTicks {
      * @param loop the loop's check (counted), not {@code Connection.tick}'s after the listener tick
      */
     public static boolean connectedForConnectionTick(Connection connection, boolean connected, boolean loop) {
-        if (!CLOSED_LISTENER_SKIP) return connected;
-        if (connected) {
-            if (loop) noteLoopOpen(connection);
-            return true;
-        }
-        if (!(connection.getPacketListener() instanceof ServerGamePacketListenerImpl game)) return false;
-        ServerPlayer player = game.player;
+        if (!CLOSED_LISTENER_SKIP || connected && !loop) return connected;
+        if (!(connection.getPacketListener() instanceof ServerGamePacketListenerImpl game)) return connected;
         PlayerState state = ((AsyncIslandListenerAccess) game).fabrolia$asyncIslandPlayerState();
-        if (player == null || state == null || player.hasDisconnected()) return false;
-        MinecraftServer server = ((com.axalotl.fabrolia.common.mixin.network
-                .ServerCommonPacketListenerAccessor) game).fabrolia$getServer();
-        if (server == null || !RegionalPlayerEntityTicksV2.isPhysicalServerThread(server)) return false;
-        int turnTick;
+        if (state == null) return connected;
+        MinecraftServer server = listenerConnectionAccess(game).fabrolia$getServer();
+        if (server == null || !RegionalPlayerEntityTicksV2.isPhysicalServerThread(server)) return connected;
         synchronized (state) {
-            turnTick = state.listenerTurnTick;
+            ServerPlayer player = game.player;
+            int tick = server.getTickCount();
+            // The caller's wrapped check stays outside the monitor. Revalidate
+            // only a positive loop check with the same non-blocking read as the
+            // island: the effective Main check and its receipt then cannot
+            // straddle an island decision to skip on a closed channel.
+            if (connected && connection.isConnected()) {
+                long l = MainClock.tick();
+                boolean anchored = OrderIds.islandsOnMainClock();
+                if (state.listenerTurnPlayer != player
+                        || (anchored ? state.listenerTurnL != l : state.listenerTurnTick != tick)) {
+                    if (anchored && state.loopOpenPlayer == player && state.loopOpenL != l) {
+                        // Main may advance during E, before PendingLate exists. The same
+                        // permit reaches L. Never authorize intervening unobserved ticks.
+                        PendingLate pending = state.pendingRealLate;
+                        var early = pending == null ? state.session.unpublishedEarlyPermit() : pending.permit;
+                        if (early != null && early.owner().playerIdentity() == player
+                                && early.owner().listenerIdentity() == game
+                                && early.owner().domainIdentity() instanceof EpochDomain domain
+                                && (pending == null ? domain.unitGameTime : pending.unitL) == state.loopOpenL) {
+                            early.openedAtMainLoop = true;
+                        }
+                    }
+                    state.loopOpenTick = tick;
+                    state.loopOpenL = l;
+                    state.loopOpenPlayer = player;
+                }
+                return true;
+            }
+            if (player == null || player.hasDisconnected()) return false;
             if (state.mainDisconnectPending || state.connectedThroughPlayer != player
-                    || state.connectedThroughTick != server.getTickCount()) {
-                if (loop) countLoopDrop(state, turnTick == server.getTickCount());
+                    || state.connectedThroughTick != tick) {
+                if (loop) countLoopDrop(state, state.listenerTurnTick == tick);
                 return false;
             }
         }
         if (loop) CLOSED_LISTENER_DEFERRALS.increment();
         return true;
-    }
-
-    /**
-     * Owner question 13, physical Main, the connection loop's check found the channel open: vanilla runs this
-     * connection's listener tick now, so a listener turn of this tick outside the loop that comes later runs
-     * even if the channel closed in between ({@link #tickListenerAsConnectionLoop}).
-     */
-    private static void noteLoopOpen(Connection connection) {
-        if (!(connection.getPacketListener() instanceof ServerGamePacketListenerImpl game)) return;
-        PlayerState state = ((AsyncIslandListenerAccess) game).fabrolia$asyncIslandPlayerState();
-        if (state == null) return;
-        MinecraftServer server = ((com.axalotl.fabrolia.common.mixin.network
-                .ServerCommonPacketListenerAccessor) game).fabrolia$getServer();
-        if (server == null) return;
-        synchronized (state) {
-            state.loopOpenTick = server.getTickCount();
-        }
     }
 
     /** Owner question 13 (diagnostic): classifies a closed connection Main's loop drops. */
@@ -2378,6 +2491,7 @@ public final class AsyncIslandPlayerTicks {
     private static void completeRealLateSuccess(
             PendingLate pending, boolean postPhysicsHandoff) {
         TurnHandoffReceipt receipt = null;
+        DeferredPhysicalDisconnect disconnect = null;
         Throwable failure = null;
         synchronized (pending.state) {
             try {
@@ -2389,10 +2503,12 @@ public final class AsyncIslandPlayerTicks {
                 }
                 TurnHandoffReceipt accepted = receipt;
                 RegionScheduler.commitSuccessIfHealthy(() -> {
-                    if (!pending.state.session.completeRealLate(pending.permit)) {
+                    if (pending.state.pendingRealLate != pending
+                            || !pending.state.session.completeRealLate(pending.permit)) {
                         throw new IllegalStateException(
                                 "A5 real-player late half did not terminalize");
                     }
+                    if (pending.mainListenerMarker == null) pending.state.pendingRealLate = null;
                     REAL_LATE.increment();
                     if (postPhysicsHandoff) {
                         // This admission cut must become visible with the terminal
@@ -2401,8 +2517,15 @@ public final class AsyncIslandPlayerTicks {
                         pending.state.lifecycleInvalidated = true;
                         POST_PHYSICS_HANDOFFS.increment();
                     }
-                    if (accepted != null) accepted.acceptPublication();
+                    if (accepted != null) {
+                        if (pending.mainL != Long.MIN_VALUE) {
+                            pending.state.handoffSourceL = pending.unitL;
+                            pending.state.handoffSourceMainL = pending.mainL;
+                        }
+                        accepted.acceptPublication();
+                    }
                 });
+                if (pending.mainListenerMarker == null) disconnect = pending.state.deferredPhysicalDisconnect;
             } catch (Throwable completionFailure) {
                 failure = publishFatalFailure(completionFailure);
                 if (receipt != null) failure = receipt.cancelPublication(failure);
@@ -2413,6 +2536,7 @@ public final class AsyncIslandPlayerTicks {
                     publishFatalFailure(failure));
         }
         if (receipt != null) receipt.runInlineIfNeeded();
+        if (disconnect != null) disconnect.publish();
     }
 
     /** Caller holds the same monitor used by Netty ingress and owner admission. */
@@ -2429,7 +2553,10 @@ public final class AsyncIslandPlayerTicks {
             throw new IllegalStateException(
                     "A5 terminal handoff lost its exact player/listener owner");
         }
-        if (state.mainDisconnectPending) return false;
+        if (state.mainDisconnectPending) {
+            return state.deferredPhysicalDisconnect != null && state.pendingRealLate != null
+                    && state.pendingRealLate.mainListenerMarker != null;
+        }
         if (!forcedPostPhysics && netherOwnsQuarantinedSuffixLocked(state, player)) return false;
         return forcedPostPhysics || !state.mainIngress.isEmpty()
                 || state.lifecycleInvalidated;
@@ -2503,9 +2630,8 @@ public final class AsyncIslandPlayerTicks {
      * Whether a soft lifecycle cut published between this player's early and late half
      * keeps the owed listener tick on the source island. Vanilla runs that listener tick
      * once per server tick whatever the entity bodies before it did to the player; the
-     * post-physics publication then hands the player to Main. Hard exits, disconnects,
-     * a removed player, a player moved off the source island and anything the
-     * post-physics proof would reject keep the fail-stop.
+     * post-physics publication then hands the player to Main. A hard exit or a
+     * player no longer on the source island needs a separate late transfer proof.
      *
      * @param softLive {@link IslandEntityTracking#pendingRealPlayerSoftLateLiveLocked}:
      *        live session on the source island; a strict lifecycle-epoch advance only
@@ -2581,14 +2707,15 @@ public final class AsyncIslandPlayerTicks {
     /**
      * Contains a post-physics topology/tracker loss after the exact late body has
      * terminalized.  A concurrent packet-policy handoff or disconnect may already
-     * own the close; otherwise this publishes the sole ordered Main closer.  No Main
-     * entity fallback is requested because both player halves ran on the island.
+     * own the close; otherwise this publishes the sole ordered Main closer. No Main
+     * entity fallback is requested: the early half ran on the island, and the late
+     * half ran there or already owns a listener-only marker in Main ingress.
      */
     private static void schedulePostPhysicsMainHandoff(PendingLate pending) {
         synchronized (pending.state) {
             pending.state.eligible = false;
             pending.state.lifecycleInvalidated = true;
-            if (pending.state.mainDisconnectPending) return;
+            if (pending.state.mainDisconnectPending && pending.mainListenerMarker == null) return;
 
             IslandPlayerTurnSession.View view = pending.state.session.view();
             if (view.phase() == IslandPlayerTurnSession.Phase.DISCONNECTED
@@ -2600,7 +2727,13 @@ public final class AsyncIslandPlayerTicks {
                 if (view.phase() == IslandPlayerTurnSession.Phase.ISLAND_READY) {
                     MainFallbackStats.HANDOFFS.increment("post-physics topology loss");
                 }
-                scheduleMainHandoffLocked(pending.state, pending.player, false);
+                if (scheduleMainHandoffLocked(pending.state, pending.player, false)
+                        && pending.mainListenerMarker != null
+                        && OrderIds.islandsOnMainClock()) {
+                    // This listener tick already has its entity half. Land its closer
+                    // through the existing queued-listener path, not the owed-E path.
+                    pending.state.handoffQueuedL = Math.max(pending.state.handoffQueuedL, pending.unitL);
+                }
                 return;
             }
             // A later already-entered turn owns the same serial session.  Its own
@@ -2621,6 +2754,10 @@ public final class AsyncIslandPlayerTicks {
         PredictedBlockChange correction;
         while ((correction = pending.state.predictedBlockChanges.poll()) != null) {
             if (!correction.owner.matchesExactly(pending.owner)) continue;
+            if (pending.listener.player != pending.player || pending.player.connection != pending.listener
+                    || pending.player.level() != ((IslandRegistry.PIsland) pending.owner.islandIdentity()).level) {
+                continue; // never send the old coordinates in a successor's world
+            }
             if (sent == null) sent = new HashSet<>();
             if (!sent.add(correction.position)) continue;
             BlockPos pos = BlockPos.of(correction.position);
@@ -2930,8 +3067,12 @@ public final class AsyncIslandPlayerTicks {
             // doTick closes a menu left in another island: PlayerRemoteState. The claim
             // follows the player into another level (runListenerTickWithMainClaim).
             RegionScheduler.runListenerTickWithMainClaim(player, () -> {
-                if (!cancelDirectMainListenerTick(
-                        lease.state, listener, player, lifecycle, body)) body.run();
+                if (cancelDirectMainListenerTick(
+                        lease.state, listener, player, lifecycle, body)) return;
+                body.run();
+                if (listener.player == player && (player.isPassenger() || player.isVehicle())) {
+                    RideConnectionWindow.afterListener(player);
+                }
             }, () -> cancelDirectMainListenerTick(lease.state, listener, player, lifecycle, body));
         });
     }
@@ -3057,6 +3198,18 @@ public final class AsyncIslandPlayerTicks {
                                     + " lastTurnL=" + state.lastIslandTurnL, String.valueOf(phase));
                         }
                     }
+                } else if (!state.mainDisconnectPending && state.lifecycleInvalidated
+                        && state.pendingRealLate != null && OrderIds.islandsOnMainClock()
+                        && state.pendingRealLate.unitL != MainClock.tick()) {
+                    // The source's retained late slot is for another tick. The
+                    // destination's fallback E still needs this loop's listener.
+                    long t = MainClock.tick();
+                    if (state.owedMainEntityOrdinals > 0 && state.lastEntityOrdinalL == t) {
+                        enqueueMainIngressLocked(state, listener, InboundPacket.listenerTick(listener, body));
+                        state.handoffQueuedL = t;
+                    } else {
+                        noteConnSkipLocked(state, listener, body, phase);
+                    }
                 } else if (ClockTrace.ENABLED) {
                     ClockTrace.listener(player, "islandOwned", String.valueOf(phase));
                 }
@@ -3072,7 +3225,8 @@ public final class AsyncIslandPlayerTicks {
             }
             MinecraftServer server = player.level().getServer();
             if (server != null && state.lastIslandListenerPlayer == player
-                    && state.lastIslandListenerServerTick == server.getTickCount()) {
+                    && state.lastIslandListenerServerTick == server.getTickCount()
+                    && (!OrderIds.islandsOnMainClock() || state.lastIslandTurnL == MainClock.tick())) {
                 // The island late slot may complete and hand ownership back before
                 // this physical tick reaches Connection.tick.  The phase is MAIN at
                 // that point, but running the complete listener again would duplicate
@@ -3346,31 +3500,42 @@ public final class AsyncIslandPlayerTicks {
         }
     }
 
+    private record DeferredPhysicalDisconnect(PlayerState state, ServerGamePacketListenerImpl listener,
+                                               MinecraftServer server, Runnable body) {
+        void publish() {
+            RegionScheduler.runSuccessBodyIfHealthy(() -> server.schedule(new TickTask(
+                    server.getTickCount(), () -> runFailStopMainTask(
+                    () -> runPhysicalMainDisconnect(listener, server, body, this)))));
+        }
+    }
+
     /**
      * Marks a vanilla physical-Main disconnect before its blocking teardown runs.
      * The lifecycle wrappers then quiesce an attached island without publishing a
      * competing handoff; {@link MainDisconnectScope#close()} performs the one terminal
      * state transition after vanilla has removed/replaced the player.
      */
-    public static MainDisconnectScope beginPhysicalMainDisconnect(
-            ServerGamePacketListenerImpl listener, MinecraftServer server) {
+    private static MainDisconnectScope beginPhysicalMainDisconnect(
+            ServerGamePacketListenerImpl listener, MinecraftServer server, Runnable disconnect,
+            DeferredPhysicalDisconnect deferred) {
         if (listener == null || server == null
                 || !RegionalPlayerEntityTicksV2.isPhysicalServerThread(server)
                 || !(listener instanceof AsyncIslandListenerAccess access)) {
+            if (deferred != null) throw new IllegalStateException("A5 retained disconnect lost physical Main");
             return new MainDisconnectScope(null, null);
         }
         PlayerState state = access.fabrolia$asyncIslandPlayerState();
+        if (deferred != null && deferred.state != state) {
+            throw new IllegalStateException("A5 retained disconnect lost its listener state");
+        }
         if (state == null) return new MainDisconnectScope(null, null);
         MainDisconnectScope scope = new MainDisconnectScope(state, listener);
 
         // Vanilla serializes the complete disconnect body against entity ticking.
         // Establish that same cut before publishing mainDisconnectPending: publishing
         // first would let a worker enter the gap before PlayerList.remove takes its
-        // later lifecycle fence. Quiescence waits an entered island unit through
-        // runLate before returning, so no accepted PendingLate token can survive
-        // this cut and observe the subsequently removed player. A borrowed outer
-        // command/lifecycle fence is retained by its owner; only this exact scope
-        // releases a frame it acquired itself.
+        // later lifecycle fence. An ordinary claim waits through runLate; a routed
+        // fence may instead own a parked unit with an outstanding late slot.
         boolean asyncLive = IslandCommands.requiresMainFence();
         boolean tookFence = asyncLive && IslandCommands.quiesceAllExcept(null);
         // Diagnostics only: count the all-island fence this disconnect took.
@@ -3391,7 +3556,8 @@ public final class AsyncIslandPlayerTicks {
                             "A5 physical-Main disconnect crossed listener identity");
                 }
                 state.listenerGate = listener;
-                IslandPlayerTurnSession.Phase phase = state.session.view().phase();
+                IslandPlayerTurnSession.View view = state.session.view();
+                IslandPlayerTurnSession.Phase phase = view.phase();
                 if (phase == IslandPlayerTurnSession.Phase.DISCONNECTED) {
                     if (!isExactCleanTerminalDisconnectLocked(
                             state, player, listener)) {
@@ -3399,9 +3565,52 @@ public final class AsyncIslandPlayerTicks {
                                 "A5 physical-Main disconnect observed an unauthenticated "
                                         + "terminal session");
                     }
+                    scope.skipBody = true;
                     return scope;
                 }
-                if (isEnteredPlayerBodyPhase(phase)) {
+                PendingLate pending = state.pendingRealLate;
+                boolean entered = isEnteredPlayerBodyPhase(phase);
+                if (deferred != null) {
+                    if (state.deferredPhysicalDisconnect != deferred || pending != null || entered
+                            || !state.mainDisconnectPending
+                            || state.mainDisconnectOrigin != MainDisconnectOrigin.PHYSICAL_MAIN) {
+                        throw new IllegalStateException("A5 retained disconnect lost its completed late slot");
+                    }
+                    state.deferredPhysicalDisconnect = null;
+                } else if (state.deferredPhysicalDisconnect != null) {
+                    // Vanilla's connection shell will not invoke onDisconnect a
+                    // second time, even when we retained the first invocation.
+                    // A direct/modded duplicate cannot enter ahead of that receipt.
+                    scope.skipBody = true;
+                    return scope;
+                } else if (pending != null) {
+                    IslandRegistry.PIsland source = (IslandRegistry.PIsland) pending.owner.islandIdentity();
+                    boolean parked = entered && pending.matchesSourceOwnerLocked(source)
+                            && (state.session.isAwaitingRealLate(pending.permit)
+                                || state.session.isRunningRealLate(pending.permit))
+                            && (source.claimHolder instanceof RegionWorkerThread
+                                && IslandCommands.mainFenceOwns(source)
+                                || source.riddenLend instanceof java.util.concurrent.atomic.AtomicInteger lend
+                                && lend.get() == IslandCommands.LEND_LENT && IslandCommands.mainHolds(source));
+                    boolean transferred = !entered && pending.mainListenerMarker != null
+                            && pending.mainListenerAdmission != null
+                            && (phase == IslandPlayerTurnSession.Phase.MAIN
+                                || view.owner() != null && view.owner().matchesExactly(pending.owner))
+                            && (state.mainIngressHandlerActive
+                                || state.mainIngress.contains(pending.mainListenerMarker));
+                    if (pending.listener != listener || !parked && !transferred
+                            || state.mainDisconnectPending || state.mainDisconnectOrigin != null) {
+                        throw new IllegalStateException("A5 physical disconnect crossed an unauthenticated late slot");
+                    }
+                    state.deferredPhysicalDisconnect =
+                            new DeferredPhysicalDisconnect(state, listener, server, disconnect);
+                    state.mainDisconnectOrigin = MainDisconnectOrigin.PHYSICAL_MAIN;
+                    state.mainDisconnectPending = true;
+                    state.eligible = false;
+                    scope.skipBody = true;
+                    return scope;
+                }
+                if (entered) {
                     throw new IllegalStateException(
                             "A5 physical-Main disconnect crossed entered player phase "
                                     + phase);
@@ -3412,7 +3621,7 @@ public final class AsyncIslandPlayerTicks {
                             "A5 live listener retained a terminal disconnect receipt");
                 }
                 if (state.mainDisconnectPending) {
-                    if (state.mainDisconnectOrigin
+                    if (deferred == null && state.mainDisconnectOrigin
                             != MainDisconnectOrigin.DEFERRED_OWNER) {
                         throw new IllegalStateException(
                                 "A5 physical-Main disconnect was armed twice");
@@ -3448,6 +3657,11 @@ public final class AsyncIslandPlayerTicks {
     public static void runPhysicalMainDisconnect(
             ServerGamePacketListenerImpl listener, MinecraftServer server,
             Runnable disconnect) {
+        runPhysicalMainDisconnect(listener, server, disconnect, null);
+    }
+
+    private static void runPhysicalMainDisconnect(ServerGamePacketListenerImpl listener,
+            MinecraftServer server, Runnable disconnect, DeferredPhysicalDisconnect deferred) {
         Objects.requireNonNull(disconnect, "disconnect");
         if (server == null
                 || !RegionalPlayerEntityTicksV2.isPhysicalServerThread(server)) {
@@ -3455,9 +3669,9 @@ public final class AsyncIslandPlayerTicks {
                     "A5 physical disconnect body missed physical Main");
         }
         if (NetherPortalPlayerAccess.deferDisconnect(listener,
-                () -> runPhysicalMainDisconnect(listener, server, disconnect))) return;
-        noteDisconnectAfterIslandListener(listener, server);
-        MainDisconnectScope scope = beginPhysicalMainDisconnect(listener, server);
+                () -> runPhysicalMainDisconnect(listener, server, disconnect, deferred))) return;
+        if (deferred == null) noteDisconnectAfterIslandListener(listener, server);
+        MainDisconnectScope scope = beginPhysicalMainDisconnect(listener, server, disconnect, deferred);
         scope.execute(disconnect);
     }
 
@@ -3538,10 +3752,10 @@ public final class AsyncIslandPlayerTicks {
                     "A5 listener terminalization observed an unauthenticated terminal session");
         }
         if (isMainHandoffPhase(view.phase())) return false;
-        if (state.terminalDisconnectListener != null
-                || state.terminalDisconnectPlayer != null) {
+        if (state.terminalDisconnectListener != null || state.terminalDisconnectPlayer != null
+                || state.pendingRealLate != null || state.deferredPhysicalDisconnect != null) {
             throw new IllegalStateException(
-                    "A5 non-terminal listener retained a disconnect receipt");
+                    "A5 physical disconnect terminalized before retiring its receipts");
         }
         IslandPlayerTurnSession.OwnerStamp owner = view.owner();
         boolean disconnected = owner == null
@@ -3587,6 +3801,7 @@ public final class AsyncIslandPlayerTicks {
         }
         state.routedIngressCount = 0;
         state.causalRoutedCutoff = 0L;
+        state.queuedIngressTask = null;
         state.mainIngressScheduled = false;
         state.mainEntityFallbackPending = false;
         state.mainEntityFallbackAdmitted = false;
@@ -3599,6 +3814,8 @@ public final class AsyncIslandPlayerTicks {
         state.hardLifecycleExitPending = false;
         state.deathLateLifecycleEpoch = -1L;
         state.lastIslandListenerPlayer = null;
+        state.handoffSourceL = Long.MIN_VALUE;
+        state.handoffSourceMainL = Long.MIN_VALUE;
         state.trackingTopologyGap = null;
         clearTrackingPublicationBindingLocked(state);
         IslandRegistry.PIsland listed = state.listedIsland;
@@ -3650,6 +3867,8 @@ public final class AsyncIslandPlayerTicks {
         }
         return !state.mainDisconnectPending
                 && state.mainDisconnectOrigin == null
+                && state.deferredPhysicalDisconnect == null
+                && state.pendingRealLate == null
                 && state.mainIngress.isEmpty()
                 && !state.mainIngressScheduled
                 && !state.mainEntityFallbackPending
@@ -3786,6 +4005,17 @@ public final class AsyncIslandPlayerTicks {
                     "A5 pending disconnect receipt checked without state lock");
         }
         IslandPlayerTurnSession.OwnerStamp owner = view.owner();
+        DeferredPhysicalDisconnect deferred = state.deferredPhysicalDisconnect;
+        if (deferred != null) {
+            return state.mainDisconnectOrigin == MainDisconnectOrigin.PHYSICAL_MAIN
+                    && state.mainDisconnectPending && !state.eligible
+                    && deferred.listener == listener && state.listenerGate == listener
+                    && listener instanceof AsyncIslandListenerAccess access
+                    && access.fabrolia$asyncIslandPlayerState() == state
+                    && player != null && listener.player == player && player.connection == listener
+                    && (owner == null || owner.listenerIdentity() == listener)
+                    && !state.mainEntityFallbackAdmitted;
+        }
         boolean preBody = state.mainDisconnectOrigin == MainDisconnectOrigin.DEFERRED_OWNER
                 ? view.phase() == IslandPlayerTurnSession.Phase.ISLAND_READY
                 || view.phase() == IslandPlayerTurnSession.Phase.EARLY_RESERVED
@@ -4918,6 +5148,17 @@ public final class AsyncIslandPlayerTicks {
                         .orElseThrow(() -> new IllegalStateException(
                                 "A5 packet cutoff was already consumed"));
         if (packets.isEmpty()) return ReplayDisposition.CONTINUE_ENTITY;
+        // These are already accepted FIFO commands, not effects of the player's next entity body.
+        Region previousEntityBody = RegionWorkerThread.suspendParallelEntityBody();
+        try {
+            return replayReservedPackets(context, packets);
+        } finally {
+            RegionWorkerThread.restoreParallelEntityBody(previousEntityBody);
+        }
+    }
+
+    private static ReplayDisposition replayReservedPackets(TurnContext context,
+            List<IslandPlayerTurnSession.PacketEnvelope<InboundPacket>> packets) {
         // The exact turn is also the replay capability. Reusing it distinguishes
         // an entered envelope from an untouched suffix without allocating after
         // the session has detached the reserved FIFO prefix.
@@ -5261,6 +5502,10 @@ public final class AsyncIslandPlayerTicks {
         state.listenerGate = listener;
         if (state.mainExecutionLeases != 0) return null;
         if (state.netherReservation != null) return null;
+        // The handoff can have completed its entity body before this island
+        // reaches the same ordinal. Leave that tick to markMainFallback's
+        // deduplication even when only safe movement remains in the queue.
+        if (handoffOwnsCurrentEntityOrdinalLocked(state)) return null;
 
         IslandPlayerTurnSession.View view = state.session.view();
         // A completed Main prefix may leave an island-safe suffix at the head of
@@ -5320,8 +5565,21 @@ public final class AsyncIslandPlayerTicks {
         if (!Thread.holdsLock(state)) {
             throw new IllegalStateException("A5 island-prefix admission without state lock");
         }
-        return !state.mainIngressScheduled
+        return mayTakeIngressTaskLocked(state, listener)
                 && islandPrefixHeadMayResumeLocked(state, listener, player, view);
+    }
+
+    /**
+     * Netty cannot inspect the live venue, so it schedules a decision even for
+     * movement. Refusing an otherwise safe attach just because that task is
+     * queued would append a Main entity ordinal behind the very same movement.
+     * A claimed drain, including an inline or tagged command, has no queued ticket.
+     */
+    static boolean mayTakeIngressTaskLocked(PlayerState state, ServerGamePacketListenerImpl listener) {
+        MainIngressTask task = state.queuedIngressTask;
+        return state.listenerGate == listener && state.mainExecutionLeases == 0
+                && state.lifecycleMutationBodyDepth == 0 && state.netherReservation == null
+                && (!state.mainIngressScheduled || task != null && task.listener == listener);
     }
 
     /**
@@ -5333,6 +5591,11 @@ public final class AsyncIslandPlayerTicks {
     private static boolean islandPrefixHeadMayResumeLocked(
             PlayerState state, ServerGamePacketListenerImpl listener,
             ServerPlayer player, IslandPlayerTurnSession.View view) {
+        return islandOnlyIngressLocked(state, listener, player, view) && islandVenueAvailable(player);
+    }
+
+    static boolean islandOnlyIngressLocked(PlayerState state, ServerGamePacketListenerImpl listener,
+                                            ServerPlayer player, IslandPlayerTurnSession.View view) {
         if (!Thread.holdsLock(state)) {
             throw new IllegalStateException("A5 island-prefix decision without state lock");
         }
@@ -5345,6 +5608,7 @@ public final class AsyncIslandPlayerTicks {
                 || state.lifecycleInvalidated
                 || state.fallbackEntityAfterHandoff
                 || state.causalRoutedCutoff != 0L
+                || state.owedMainEntityOrdinals != 0 || state.routedIngressCount != 0
                 || listener.player != player
                 || state.mainIngress.isEmpty()) {
             return false;
@@ -5358,7 +5622,7 @@ public final class AsyncIslandPlayerTicks {
                 return false;
             }
         }
-        return islandVenueAvailable(player);
+        return true;
     }
 
     /** Moves the complete island-safe retained FIFO into the newly attached owner. */
@@ -5368,6 +5632,11 @@ public final class AsyncIslandPlayerTicks {
         if (!Thread.holdsLock(state)) {
             throw new IllegalStateException("A5 island-prefix transfer without state lock");
         }
+        // The new session is installed. Disarm only its still-unentered decision
+        // under the same lock as MainIngressTask.run; old queued copies stay inert
+        // even if the listener has already armed a new task when they execute.
+        state.queuedIngressTask = null;
+        state.mainIngressScheduled = false;
         while (true) {
             InboundPacket inbound = state.mainIngress.peekFirst();
             if (inbound == null) return;
@@ -5599,10 +5868,9 @@ public final class AsyncIslandPlayerTicks {
     }
 
     /**
-     * Main's global entity pass reached a player whose session an island still owns or
-     * whose handoff to Main has not closed: a lifecycle cut moved the player into a
-     * global-lane cell and the closer is still queued. Its entity body then joins the
-     * ordered Main ingress behind that handoff instead of running here.
+     * Main's global entity pass reached a player whose source or Main FIFO still
+     * owns an earlier turn. A completed handoff grants Main ownership, but it
+     * does not let a new global entity body overtake its queued listener or E.
      *
      * @return true when the pass must not run the body itself
      */
@@ -5612,16 +5880,18 @@ public final class AsyncIslandPlayerTicks {
         if (listener == null || listener.player != player) return false;
         PlayerState state = state(player);
         synchronized (state) {
+            if (!state.mainDisconnectPending && (sourceServedCurrentOrdinalLocked(state)
+                    || handoffOwnsCurrentEntityOrdinalLocked(state)
+                    || mainHasEntityBodyOfTickLocked(state, MainClock.tick()))) return true;
             IslandPlayerTurnSession.View view = state.session.view();
-            if (view.owner() == null && !isMainHandoffPhase(view.phase())) return false;
+            if (view.owner() == null && !isMainHandoffPhase(view.phase())
+                    && !state.mainDisconnectPending && !state.mainIngressHandlerActive
+                    && state.owedMainEntityOrdinals == 0
+                    && (state.mainIngress.isEmpty() || !listenerTickQueuedLocked(state))) return false;
         }
         return markMainFallback(player, true, "global pass before handoff");
     }
 
-    /**
-     * @return true when an ordered ISLAND->MAIN handoff owns this ordinal or an
-     * authenticated disconnect cancels it before entry; neither may reach MAIN_SYNC.
-     */
     /**
      * FIX11 c4 (item 2), physical Main at its connection tick of T, state lock: the listener tick
      * of T is left to the player's island, which has not run the player's turn of T yet. Kept
@@ -5654,6 +5924,28 @@ public final class AsyncIslandPlayerTicks {
     static long unitOrMainTick() {
         long l = IslandClock.contextTime();
         return l != NO_UNIT_TICK ? l : MainClock.tick();
+    }
+
+    /** A lifecycle debt replaces an ordinal of its own Main tick, not a later lagging
+     * island's unrelated visit to the same number. Retain it for all visits to that ordinal. */
+    private static boolean handoffOwnsCurrentEntityOrdinalLocked(PlayerState state) {
+        long t = state.owedHandoffEntityL;
+        if (t == Long.MIN_VALUE) return false;
+        long main = MainClock.tick();
+        if (main > t) state.owedHandoffEntityL = Long.MIN_VALUE;
+        return t == main && t == unitOrMainTick();
+    }
+
+    /** Caller holds state. Crossing to Main did not erase the source's already-served E. */
+    private static boolean sourceServedCurrentOrdinalLocked(PlayerState state) {
+        long main = state.handoffSourceMainL;
+        if (main == Long.MIN_VALUE) return false;
+        long t = MainClock.tick();
+        if (t > main) {
+            state.handoffSourceL = Long.MIN_VALUE;
+            state.handoffSourceMainL = Long.MIN_VALUE;
+        }
+        return main == t && state.handoffSourceL == unitOrMainTick();
     }
 
     /** FIX11 c5 (item 7): the paths that queue a player's Main entity body and append its listener tick. */
@@ -5714,7 +6006,9 @@ public final class AsyncIslandPlayerTicks {
         enqueueMainIngressLocked(state, listener, InboundPacket.listenerTick(listener, body));
         // Behind a Main handoff the body runs once the handoff completes: Main lands it at its
         // post-tick boundary of l (landBeforeConnections).
-        if (isMainHandoffPhase(state.session.view().phase())) state.handoffQueuedL = l;
+        if (isMainHandoffPhase(state.session.view().phase()) || state.pendingRealLate != null) {
+            state.handoffQueuedL = l;
+        }
         SKIP_RECOVERED.increment();
         if (ClockTrace.ENABLED) ClockTrace.listener(listener.player, "skipRecovered L=" + l, "-");
     }
@@ -5798,6 +6092,10 @@ public final class AsyncIslandPlayerTicks {
                 + (venue.retired ? "R" : ""));
     }
 
+    /**
+     * @return true when the ordinal was already served, an ordered ISLAND->MAIN
+     * handoff owns it, or an authenticated disconnect cancels it before entry
+     */
     private static boolean markMainFallback(ServerPlayer player, boolean scheduleEntityTick,
                                             String cause) {
         MAIN_FALLBACKS.increment();
@@ -5810,12 +6108,10 @@ public final class AsyncIslandPlayerTicks {
         if (bound != null) state = bound;
         synchronized (state) {
             IslandPlayerTurnSession.View view = state.session.view();
-            if (scheduleEntityTick && state.owedHandoffEntityL != Long.MIN_VALUE
-                    && state.owedHandoffEntityL == IslandClock.contextTime()
+            if (scheduleEntityTick && handoffOwnsCurrentEntityOrdinalLocked(state)
                     && !state.mainDisconnectPending
                     && view.phase() != IslandPlayerTurnSession.Phase.DISCONNECTED) {
                 // FIX11 c3: the lifecycle handoff already queued this tick's E body.
-                state.owedHandoffEntityL = Long.MIN_VALUE;
                 HANDOFF_OWED_DEDUPES.increment();
                 return true;
             }
@@ -5840,6 +6136,7 @@ public final class AsyncIslandPlayerTicks {
                 throw new IllegalStateException(
                         "A5 entity ordinal overlapped an unauthenticated pending player disconnect");
             }
+            if (sourceServedCurrentOrdinalLocked(state)) return true;
             if (view.owner() == null) {
                 state.eligible = false;
                 if (!scheduleEntityTick) return false;
@@ -5876,18 +6173,32 @@ public final class AsyncIslandPlayerTicks {
                 return true;
             }
 
-            // A lifecycle cut between the halves moved this player out of its island
-            // while that island still owes the late close of the turn (runLate hands
-            // the listener tick to Main). The player had this tick's entity body
-            // there; another pass reaching it in that window owes no second one.
-            if (view.phase() == IslandPlayerTurnSession.Phase.EARLY_DONE
-                    && state.lifecycleInvalidated) {
-                ORDINALS_SKIPPED_BEFORE_LATE_CLOSE.increment();
-                if (DEBUG_LATE_TRANSFER_LOG) {
-                    LOGGER.warn("[softcutlate] {} skipped the entity ordinal of {} before "
-                                    + "its old island closed the turn ({})",
-                            Thread.currentThread().getName(), player.getScoreboardName(), cause);
+            // A lifecycle cut moved the player while its source still owes the late
+            // close. Suppress only the source's ordinal. A different destination
+            // ordinal is new work and follows the old listener slot in order.
+            if (state.lifecycleInvalidated && (view.phase() == IslandPlayerTurnSession.Phase.EARLY_DONE
+                    || view.phase() == IslandPlayerTurnSession.Phase.LATE_RUNNING)) {
+                PendingLate pending = state.pendingRealLate;
+                if (pending == null || pending.listener != listener
+                        || !view.owner().matchesExactly(pending.owner)
+                        || !state.session.isAwaitingRealLate(pending.permit)
+                        && !state.session.isRunningRealLate(pending.permit)) {
+                    throw new IllegalStateException("A5 destination ordinal lost the source late slot");
                 }
+                if (OrderIds.islandsOnMainClock() && pending.mainL == MainClock.tick()
+                        && pending.unitL == unitOrMainTick()) {
+                    ORDINALS_SKIPPED_BEFORE_LATE_CLOSE.increment();
+                    if (DEBUG_LATE_TRANSFER_LOG) {
+                        LOGGER.warn("[softcutlate] {} skipped the entity ordinal of {} before "
+                                        + "its old island closed the turn ({})",
+                                Thread.currentThread().getName(), player.getScoreboardName(), cause);
+                    }
+                    return true;
+                }
+                if (!pending.sourceListenerSelected) queueTransferredLateLocked(pending);
+                enqueueMainIngressLocked(state, listener,
+                        newMainEntityOrdinalLocked(state, listener, player));
+                appendSkippedListenerLocked(state, listener, APPEND_IN_HANDOFF);
                 return true;
             }
 
@@ -7293,6 +7604,9 @@ public final class AsyncIslandPlayerTicks {
             if (queued) retainExactMainCommandDrainLocked(state, listener);
             blocked = queued
                     && exactMainCommandMustWaitLocked(state, listener, packet);
+            // The unblocked tagged task is itself the drain owner. A blocked
+            // command still needs the older decision to process its prefix.
+            if (queued && !blocked) state.queuedIngressTask = null;
         }
 
         if (corrupt) {
@@ -7480,7 +7794,8 @@ public final class AsyncIslandPlayerTicks {
             InboundPacket inbound;
             boolean ownVenueHead;
             synchronized (state) {
-                if (state.netherReservation != null
+                if ((state.deferredPhysicalDisconnect != null && state.pendingRealLate == null)
+                        || state.netherReservation != null
                         && state.mainIngress.peekFirst() == state.netherReservation.marker) {
                     state.mainIngressScheduled = false;
                     break;
@@ -8073,8 +8388,8 @@ public final class AsyncIslandPlayerTicks {
             }
 
             boolean terminalDisconnect = false;
-            if (failure == null && publishedMain
-                    && state.mainDisconnectPending && listener != null) {
+            if (failure == null && publishedMain && state.mainDisconnectPending
+                    && state.deferredPhysicalDisconnect == null && listener != null) {
                 try {
                     if (!terminalizeMainListenerLocked(state, listener)) {
                         throw new IllegalStateException(
