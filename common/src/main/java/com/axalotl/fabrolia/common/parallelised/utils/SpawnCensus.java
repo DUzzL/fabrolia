@@ -255,6 +255,9 @@ public final class SpawnCensus {
             // Live -> corpse changes the vanilla bucket, not the addon's
             // visible population. No observer runs after the ledger receipt:
             // commit both projections under the entity lock, or fail-stop.
+            // Deliberate difference from Per Player Spawns 3.2.2 (within one tick):
+            // every tracked entity, passengers and jockeys included, is charged here
+            // at once. The stock addon charges only the root until its next-tick recount.
             if (level instanceof AreaCapsSource source
                     && (oldChunk != newChunk || oldState == 0 || newState == 0 || (oldState >>> 3) != (newState >>> 3))) {
                 try {

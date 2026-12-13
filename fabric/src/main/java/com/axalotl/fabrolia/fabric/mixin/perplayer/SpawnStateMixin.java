@@ -33,7 +33,7 @@ abstract class SpawnStateMixin implements SpawnStateAccess {
     // Neither the pre-filter probe nor island states visit Main's tickChunks assignment.
     @Inject(method = "<init>", at = @At("RETURN"))
     private void fabrolia$bindCounts(CallbackInfo ci) {
-        var map = ((LocalCapAccess) localMobCapCalculator).perplayerspawns$chunkMap();
+        var map = ((LocalCapAccess) localMobCapCalculator).fabrolia$chunkMap();
         fabrolia$playerCounts = PerPlayerCounts.of(((LevelAccess) map).fabrolia$level());
     }
 

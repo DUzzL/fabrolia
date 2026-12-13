@@ -12,7 +12,10 @@ import net.minecraft.world.level.NaturalSpawner;
 import net.minecraft.world.level.chunk.ChunkAccess;
 
 /** A synchronous pack can nest via a mod callback. Each natural candidate
- * competes for a slot even if its caller supplied a non-vanilla predicate. */
+ * competes for a slot even if its caller supplied a non-vanilla predicate.
+ * That last point is a deliberate difference from Per Player Spawns 3.2.2, which
+ * gates only through vanilla's own predicate. Mods that spawn with a custom
+ * predicate therefore see fewer spawns than with the addon alone. */
 public final class SpawnAttempt implements AutoCloseable {
     private static final ThreadLocal<SpawnAttempt> CURRENT = new ThreadLocal<>();
     private final SpawnAttempt outer;
@@ -66,6 +69,9 @@ public final class SpawnAttempt implements AutoCloseable {
     public boolean admit(Mob mob) {
         if (counts == null) return true;
         MobCategory category = mob.getType().getCategory();
+        // Deliberate difference from Per Player Spawns 3.2.2 (within one tick): the
+        // slot is charged at the mob's own chunk. Stock afterSpawn charges the players
+        // covering the ticked chunk. The difference ends at the addon's next-tick recount.
         long key = ChunkPos.pack(mob.blockPosition());
         boolean reserved = view == null
                 ? counts.caps.reserve(mob, key, category.ordinal(), category.getMaxInstancesPerChunk())
@@ -74,6 +80,9 @@ public final class SpawnAttempt implements AutoCloseable {
         return reserved;
     }
 
+    /** Deliberate difference from Per Player Spawns 3.2.2 (within one tick): a spawn
+     * that is persistent at insertion is not countable, so its slot is released at
+     * once. The stock addon counts it until its next-tick recount. */
     public void inserted(Entity entity) {
         if (booked == entity) release();
     }
