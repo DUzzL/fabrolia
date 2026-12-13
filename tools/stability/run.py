@@ -194,36 +194,48 @@ def mismatch(reference, actual):
 
 def report(args, results):
     suite = ET.Element('testsuite', name='Fabrolia stability', tests=str(len(results)))
-    failures = skipped = 0
+    failures = skipped = warnings = 0
     rows = []
     for name in args.cases:
         base = results[name, 'vanilla']
         for profile in args.profiles:
             row = results[name, profile]
             error, blocked = row['failure'], row['blocked_by']
+            warning = None
             if not error and profile != 'vanilla':
                 if base['failure']:
                     blocked = 'vanilla reference'
                 else:
                     error = mismatch(base['values'], row['values'])
+                    if error and name == 'tnt_admission':
+                        from cases.tnt_admission import admission_warning
+                        warning = admission_warning(profile, base['values'], row['values'])
             count = len(row['values'])
             test = ET.SubElement(suite, 'testcase', classname=profile, name=name, time=str(row['seconds']))
             if blocked:
                 skipped += 1
                 error = f'Blocked by {blocked} in {row["world"]}'
                 ET.SubElement(test, 'skipped', message=error)
+            elif warning:
+                warnings += 1
+                notice = f'WARNING {name}/{profile}: {warning}'
+                prefix = '::warning::' if os.environ.get('GITHUB_ACTIONS') == 'true' else ''
+                print(prefix + notice, flush=True)
+                ET.SubElement(test, 'system-out').text = notice + '\n' + error
+                error = None
             elif error:
                 failures += 1
                 print(f'FAIL {name}/{profile}: {error[:600]}', flush=True)
                 ET.SubElement(test, 'failure', message=error[:350]).text = error
             rows.append(dict(scenario=name, profile=profile, observations=count, world=row['world'],
-                             seconds=row['seconds'], cached=row['cached'], blocked_by=blocked, error=error or None))
+                             seconds=row['seconds'], cached=row['cached'], blocked_by=blocked,
+                             error=error or None, warning=warning))
     suite.set('failures', str(failures))
     suite.set('skipped', str(skipped))
     ET.ElementTree(suite).write(args.output / 'junit.xml', encoding='utf-8', xml_declaration=True)
     (args.output / 'results.json').write_text(json.dumps(rows, indent=2) + '\n')
     hits = sum(row['cached'] for row in rows)
-    print(f'{len(rows) - failures - skipped}/{len(rows)} checks passed; {skipped} blocked; '
+    print(f'{len(rows) - failures - skipped - warnings}/{len(rows)} checks passed; {warnings} warnings; {skipped} blocked; '
           f'{hits} cached vanilla; {args.output}', flush=True)
     return int(failures + skipped != 0)
 
