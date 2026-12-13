@@ -2278,14 +2278,26 @@ public final class AsyncIslandPlayerTicks {
      * halves (a command-block minecart's routed command) is one: removing the player from
      * the old level retires the bound tracker, and the new level registers its successor.
      * The release is recorded on the PendingLate; the late slot fail-stops if it would
-     * then decide anything but the Main transfer. Caller owns the tracker and the state.
+     * then decide anything but the Main transfer.
+     *
+     * A Main transfer alone is not enough: a same-level soft handoff off the island is
+     * also one, yet its tracker generation lives on and stays in its admitted cadence
+     * until the transfer hands it on. So the
+     * release also needs proof that the bound generation ended: a hard lifecycle cut, or
+     * the binding's own retirement receipt for this owner. A broken cadence without that
+     * proof stays a fail-stop. Caller owns the state (and the tracker, if there is one).
      */
     static boolean releaseTrackingToMainLateLocked(PendingLate pending,
                                                    IslandRegistry.PIsland island) {
         if (!Thread.holdsLock(pending.state)) {
             throw new IllegalStateException("A5 late tracking release without state lock");
         }
-        if (!lateSlotRouteLocked(pending, island).mainLateTransfer()) return false;
+        LateSlotRoute route = lateSlotRouteLocked(pending, island);
+        if (!route.mainLateTransfer()) return false;
+        if (!route.hardLifecycleCut()
+                && !pending.state.trackingPublication.retiredGeneration(pending.owner)) {
+            return false;
+        }
         if (!pending.trackingReleasedToMainLate) {
             pending.trackingReleasedToMainLate = true;
             LATE_TRACKING_RELEASES.increment();
