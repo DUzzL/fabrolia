@@ -955,6 +955,7 @@ public final class PlayerTickOrder {
                 + " d12LateTrackingReleases=" + AsyncIslandPlayerTicks.LATE_TRACKING_RELEASES.sum()
                 + " d12ChatStageTwoAtHead=" + AsyncIslandPlayerTicks.CHAT_STAGE_TWO_AT_HEAD.sum()
                 + " d12NestedCommandDeferrals=" + AsyncIslandPlayerTicks.NESTED_COMMAND_DEFERRALS.sum()
+                + " d12NestedCommandTasks=" + AsyncIslandPacketContinuations.NESTED_COMMAND_TASKS.sum()
                 + " d12SkipIslandRan=" + AsyncIslandPlayerTicks.SKIP_ISLAND_RAN.sum()
                 + " d12SkipRecovered=" + AsyncIslandPlayerTicks.SKIP_RECOVERED.sum()
                 + " d12SkipLost=" + AsyncIslandPlayerTicks.SKIP_LOST.sum()
