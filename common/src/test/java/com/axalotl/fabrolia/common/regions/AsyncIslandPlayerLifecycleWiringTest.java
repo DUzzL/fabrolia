@@ -581,6 +581,138 @@ final class AsyncIslandPlayerLifecycleWiringTest {
         }
     }
 
+    /**
+     * Pre-4 (P2 crash, run f264-p4h5-cutdc-2) end to end: a far same-level move on fenced Main
+     * between the halves (moveOffSource: the real soft lifecycle mutation, then the player in a
+     * chunk with no island owner), the island's real late close of the transferred slot with its
+     * listener marker, then, before Main polls any task, the topology rebuild's reroute of the
+     * player's self-tracker under the all-island quiesce. The old close left ISLAND_READY with the
+     * mutation pending, and the guard threw "A5 topology-gap handoff lost its exact player/session
+     * binding: auditedLifecycleMutationPending lifecycleInvalidated". Now the close is already in
+     * MAIN_HANDOFF: the tracker joins that handoff, Main's queue closes it and runs the owed
+     * listener tick once.
+     */
+    @Test
+    void aTopologyRebuildBeforeMainPollsHandsTheTrackerToTheTransferredLateClose() throws Exception {
+        try (Fixture f = new Fixture()) {
+            var channel = new EmbeddedChannel();
+            try {
+                f.withIngressMain(() -> withTestClock(() -> {
+                    long source = 100L;
+                    MainClock.publishForTest(source, 0L, 50_000_000L);
+                    f.bindWire(channel);
+                    TestListener listener = (TestListener) f.player.connection;
+                    var effects = new ArrayList<String>();
+                    listener.tickBody = () -> effects.add("source L");
+                    TestPlayerTracker tracker = new TestPlayerTracker(f.player, f.island);
+                    tracker.onSend = () -> effects.add("publication");
+                    IslandEntityTracking.registerPlayerTracker(tracker);
+                    synchronized (f.player.state) {
+                        f.player.state.trackingPublication.admit(tracker, null, f.owner, f.island);
+                    }
+                    try {
+                        f.onWorker(worker -> f.withCoordinatorClaim(worker, () -> {
+                            f.publishEarly(source);
+                            effects.add("source E");
+                            f.moveOffSource();
+                        }));
+                        f.onWorker(worker -> f.withCoordinatorClaim(worker,
+                                () -> AsyncIslandPlayerTicks.runLate(f.island)));
+                        assertNull(f.runtime.islandOwnerOfChunk(f.player.chunkPosition().pack()),
+                                "the player stands in a chunk without an island owner");
+                        assertFalse(f.mainTasks.isEmpty(), "Main has not polled the close's task");
+                        assertEquals(List.of("source E"), effects);
+
+                        // IslandEntityTracking.reroute's ownerless-chunk branch: detach, then hand
+                        // the tracker to the session. reroute classifies the player first, and this
+                        // fixture's player subclass is not the exact ServerPlayer class.
+                        boolean took = f.runtime.quiesceAllIslands();
+                        Throwable release = null;
+                        try {
+                            synchronized (tracker) {
+                                tracker.fabrolia$setIslandTrackingOwner(null);
+                                assertTrue(AsyncIslandPlayerTicks.handoffTrackingTopologyGapLocked(
+                                        f.player, tracker, IslandPlayerTurnSession.PlayerKind.REAL));
+                            }
+                        } finally {
+                            if (took) release = f.runtime.releaseAllIslands(null);
+                        }
+                        assertNull(release);
+                        synchronized (tracker) {
+                            assertTrue(AsyncIslandPlayerTicks.ownsTrackingTopologyGap(f.player, tracker),
+                                    "the tracker joined the in-flight handoff");
+                        }
+                        assertEquals(IslandPlayerTurnSession.Phase.MAIN_HANDOFF,
+                                f.player.state.session.view().phase());
+
+                        f.drainPlayerWork();
+                        assertEquals(IslandPlayerTurnSession.Phase.MAIN,
+                                f.player.state.session.view().phase());
+                        assertEquals(1, effects.stream().filter("source L"::equals).count(),
+                                "the owed listener tick ran exactly once, on Main");
+                        assertEquals("source E", effects.get(0));
+                        assertNull(f.player.state.pendingRealLate);
+                        assertEquals(List.of("source E", "source L", "publication"), effects,
+                                "the owed listener tick, then the tracker's publication");
+                        assertNull(f.player.state.trackingTopologyGap, "the gap receipt settled");
+                    } finally {
+                        IslandEntityTracking.unregisterPlayerTracker(tracker);
+                    }
+                }));
+            } finally {
+                channel.finishAndReleaseAll();
+            }
+        }
+    }
+
+    /**
+     * Pre-4: the death-late close is the other post-physics close that owes a Main handoff. A
+     * death between the halves keeps the listener tick on the source island (vanilla runs it
+     * for the dying player), and the close then enters MAIN_HANDOFF in its own cut, with no
+     * receipt in Main's queue, as the transferred slot does.
+     */
+    @Test
+    void aDeathBetweenTheHalvesClosesTheLateHalfIntoItsMainHandoff() throws Exception {
+        try (Fixture f = new Fixture()) {
+            var channel = new EmbeddedChannel();
+            try {
+                f.withIngressMain(() -> withTestClock(() -> {
+                    long source = 100L;
+                    MainClock.publishForTest(source, 0L, 50_000_000L);
+                    f.bindWire(channel);
+                    TestListener listener = (TestListener) f.player.connection;
+                    var effects = new ArrayList<String>();
+                    listener.tickBody = () -> effects.add("source L");
+                    long closes = AsyncIslandPlayerTicks.LATE_CLOSE_HANDOFFS.sum();
+                    f.onWorker(worker -> f.withCoordinatorClaim(worker, () -> {
+                        f.publishEarly(source);
+                        effects.add("source E");
+                        // ServerPlayer.die between the halves: the death lifecycle edge, then
+                        // the epoch bump of its lease; the player stays in its level.
+                        f.player.dead = true;
+                        AsyncIslandPlayerTicks.invalidateForLifecycleMutation(
+                                f.player, RegionalPlayerEntityTicksV2.LifecycleMutationKind.DEATH);
+                        f.player.fabrolia$bumpPlayerLifecycleEpoch();
+                    }));
+                    f.onWorker(worker -> f.withCoordinatorClaim(worker,
+                            () -> AsyncIslandPlayerTicks.runLate(f.island)));
+                    assertEquals(List.of("source E", "source L"), effects,
+                            "the dying player's listener tick ran on its source island");
+                    assertEquals(closes + 1, AsyncIslandPlayerTicks.LATE_CLOSE_HANDOFFS.sum());
+                    assertEquals(IslandPlayerTurnSession.Phase.MAIN_HANDOFF,
+                            f.player.state.session.view().phase(),
+                            "the close entered its handoff before Main polled anything");
+                    f.drainPlayerWork();
+                    assertEquals(IslandPlayerTurnSession.Phase.MAIN,
+                            f.player.state.session.view().phase());
+                    assertEquals(List.of("source E", "source L"), effects);
+                }));
+            } finally {
+                channel.finishAndReleaseAll();
+            }
+        }
+    }
+
     private static void withTestClock(CheckedBody body) throws Exception {
         Object previous = get(MainClock.class, null, "published");
         try {
@@ -1137,7 +1269,9 @@ final class AsyncIslandPlayerLifecycleWiringTest {
         long lifecycle;
         volatile boolean pending;
         EntityTickLease lease;
+        boolean dead;
         private TestPlayer() { super(null, null, null, null); }
+        @Override public boolean isDeadOrDying() { return dead; }
         @Override public ServerLevel level() { return localLevel; }
         @Override public String getScoreboardName() { return "test player"; }
         @Override public Entity getCamera() { return cameraTarget == null ? this : cameraTarget; }
