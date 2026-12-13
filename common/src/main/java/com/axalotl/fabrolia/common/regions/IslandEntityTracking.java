@@ -1079,6 +1079,11 @@ public final class IslandEntityTracking {
                                         "real-player late publication lost its admitted cadence: "
                                                 + admittedCadenceLegsLocked(pending, tracker, island))));
                     }
+                    if (pending.trackingReleasedToMainLate
+                            && tracker.fabrolia$islandTrackingOwner() == island
+                            && !pending.state.trackingPublication.matches(tracker, pending.owner)) {
+                        AsyncIslandPlayerTicks.LATE_RELEASED_SUCCESSORS_ON_SOURCE.increment();
+                    }
                     if (snapshot == null) snapshot = new IdentityHashMap<>();
                     snapshot.put(tracker, Boolean.TRUE);
                 }
