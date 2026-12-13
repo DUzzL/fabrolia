@@ -25,12 +25,12 @@ class RiddenTreeLendWiringTest {
         String batch = section(commands, "private static void fabrolia$drainRoutedBatchEntered(",
                 "private static void execute(");
         int lend = batch.indexOf("runLentRiddenBodies(Long.MAX_VALUE);");
-        int fence = batch.indexOf("took = quiesceAllExcept(null);");
+        int fence = batch.indexOf("boolean took = acquireRoutedFence(Long.MAX_VALUE);");
         assertTrue(lend > 0 && fence > lend, "the unbounded drain lends before its fence");
         String bounded = section(commands, "private static void fabrolia$drainRoutedBatchBounded(",
                 "private static boolean inBatch;");
         int boundedLend = bounded.indexOf("runLentRiddenBodies(deadline);");
-        int boundedFence = bounded.indexOf("took = quiesceAllExcept(null, deadline - now);");
+        int boundedFence = bounded.indexOf("took = acquireRoutedFence(deadline);");
         assertTrue(boundedLend > 0 && boundedFence > boundedLend, "the bounded drain lends before its fence");
         assertEquals(2, count(commands, "runLentRiddenBodies(") - 1, "two callers and the definition");
     }

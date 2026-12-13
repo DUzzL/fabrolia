@@ -108,7 +108,7 @@ public final class TemporalControl {
     public static final Pacer PACER = new Pacer();
 
     public static final class Pacer implements Runnable {
-        private static final long CLAIM_RETRY_NANOS = 2_000_000L;
+        static final long CLAIM_RETRY_NANOS = 2_000_000L;
         private static final long READINESS_RETRY_NANOS = 50_000_000L;
         private static final long CONTROL_RETRY_NANOS = 25_000_000L;
         private final java.util.concurrent.DelayQueue<Entry> queue = new java.util.concurrent.DelayQueue<>();
@@ -934,6 +934,13 @@ public final class TemporalControl {
                 return IslandTickUnit.submitUnit(e.rs, e.island);
             }
             long now = System.nanoTime();
+            // Only before ordinary admission, never after gate.admit publishes
+            // a start. Already accepted units, exact steps and claims are untouched.
+            long delay = RideConnectionWindow.remaining(e.island, now);
+            if (delay > 0) {
+                finishAndReseed(e, delay);
+                return null;
+            }
             long deadline = e.island.nextDeadlineNanos;
             if (deadline != 0 && deadline > now) {
                 finishAndReseed(e, deadline - now);
@@ -1153,7 +1160,8 @@ public final class TemporalControl {
             // FIX11 c3 (A): no unit of a tick Main has not published (MainClock). The retry ticket
             // is registered for Main's publish wake; the re-check after the registration closes the
             // race with a publish in between.
-            if (MainClock.ENABLED && pacedNormally(e.rs, e.island)) {
+            boolean ordinary = pacedNormally(e.rs, e.island);
+            if (MainClock.ENABLED && ordinary) {
                 long wait = MainClock.gate(e.island, now);
                 if (wait > 0) {
                     TicketState.Ticket retry = finishAndReseed(e, wait);
@@ -1169,7 +1177,7 @@ public final class TemporalControl {
             }
             // FIX11 c3 (C): an island with players starts its unit after the observer islands ran
             // their command phases of the tick (PlayerTickOrder), at most for the order's bound.
-            if (PlayerTickOrder.ENABLED && pacedNormally(e.rs, e.island)) {
+            if (PlayerTickOrder.ENABLED && ordinary) {
                 long wait = PlayerTickOrder.gate(e.island, now);
                 if (wait > 0) {
                     TicketState.Ticket retry = finishAndReseed(e, wait);

@@ -236,7 +236,7 @@ class FullModpackMixinExportVerifierTest {
             "com/axalotl/fabrolia/common/regions/IslandTrackedEntityAccess";
     /** Identity-keyed, insertion-ordered staging queue of ChunkMapTrackedEntityMixin. */
     private static final String PENDING_PAIRING_QUEUE =
-            "it/unimi/dsi/fastutil/objects/Reference2ReferenceLinkedOpenHashMap";
+            "com/axalotl/fabrolia/common/regions/IslandPairingQueue";
     private static final String REGIONIZED_SERVER =
             "com/axalotl/fabrolia/common/regions/RegionizedServer";
     private static final String P_ISLAND =
@@ -3546,8 +3546,7 @@ class FullModpackMixinExportVerifierTest {
                         + "Lnet/minecraft/world/level/chunk/LevelChunk;)V");
         int physicalMain = callIndexByName(track, PLAYER_TICKS,
                 "isPhysicalServerThread");
-        int oldRecordSweep = callIndexByName(track,
-                "java/util/concurrent/ConcurrentHashMap", "clear");
+        int oldRecordSweep = callIndexByName(track, CHUNK_DELIVERY + "Records", "clear");
         assertTrue(physicalMain >= 0 && physicalMain < oldRecordSweep,
                 "level epoch cut must assert physical Main before retiring old records");
         assertEquals(1, callCountByName(track, PLAYER_TICKS,
@@ -3576,7 +3575,7 @@ class FullModpackMixinExportVerifierTest {
         assertEquals(1, callCountByName(onAck, CHUNK_DELIVERY_REC, "cas"));
         assertEquals(0, fieldCount(onAck, Opcodes.GETFIELD,
                 CHUNK_DELIVERY + "$PlayerState", "records",
-                "Ljava/util/concurrent/ConcurrentHashMap;"),
+                "L" + CHUNK_DELIVERY + "Records;"),
                 "ACK must CAS the pinned Rec, never resolve a current same-key record");
 
         MethodNode deliverySend = method(delivery, "sendNextChunks",
@@ -3938,7 +3937,7 @@ class FullModpackMixinExportVerifierTest {
                 "(Lnet/minecraft/server/level/ServerPlayer;"
                         + "Lnet/minecraft/world/level/chunk/LevelChunk;)V");
         assertEquals(1, callCountByName(track,
-                "java/util/concurrent/ConcurrentHashMap", "compute"));
+                CHUNK_DELIVERY + "Records", "compute"));
         assertEquals(0, callCountByName(track,
                 "java/util/concurrent/ConcurrentHashMap", "put"));
         MethodNode trackTransaction = uniqueMethod(delivery,
@@ -3955,7 +3954,7 @@ class FullModpackMixinExportVerifierTest {
                 "(Lnet/minecraft/server/level/ServerPlayer;J"
                         + "Lnet/minecraft/world/level/ChunkPos;)Z");
         assertEquals(1, callCountByName(untrack,
-                "java/util/concurrent/ConcurrentHashMap", "compute"));
+                CHUNK_DELIVERY + "Records", "compute"));
         assertEquals(0, callCountByName(untrack,
                 "java/util/concurrent/ConcurrentHashMap", "remove"));
         MethodNode dropTransaction = uniqueMethod(delivery,

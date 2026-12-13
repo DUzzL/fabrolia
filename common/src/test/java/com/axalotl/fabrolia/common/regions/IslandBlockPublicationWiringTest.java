@@ -121,23 +121,11 @@ class IslandBlockPublicationWiringTest {
         assertTrue(vanillaChunks >= 0 && vanillaEvents > vanillaChunks,
                 "vanilla broadcasts changed chunks before the tick's block events");
 
-        ClassNode tickUnit = readClass(
-                "com/axalotl/fabrolia/common/regions/IslandTickUnit");
-        List<MethodNode> matching = tickUnit.methods.stream()
-                .filter(method -> callIndex(method,
-                        "com/axalotl/fabrolia/common/regions/IslandBlockEntityTicks",
-                        "tickIslandCells", null) >= 0)
-                .filter(method -> callIndex(method,
-                        "com/axalotl/fabrolia/common/regions/IslandBlockUpdateAccess",
-                        "fabrolia$flushIslandBlockUpdates", null) >= 0)
-                .filter(method -> callIndex(method,
-                        "com/axalotl/fabrolia/common/regions/AsyncIslandPlayerTicks",
-                        "runLate", null) >= 0)
-                .toList();
-        assertEquals(1, matching.size(),
-                "the chunk slot, the block events and the tail must remain in one claimed "
-                        + "island-unit body");
-        MethodNode body = matching.getFirst();
+        String publication = "com/axalotl/fabrolia/common/regions/IslandTickUnit$UnitPublication";
+        ClassNode tickUnit = readClass(publication);
+        MethodNode body = method(tickUnit, "runHead");
+        MethodNode tail = method(tickUnit, "runAfterBarrier");
+        MethodNode resume = method(tickUnit, "resumeAfterBarrier");
         int chunkPass = callIndex(body,
                 "com/axalotl/fabrolia/common/regions/IslandChunkPassAccess",
                 "fabrolia$tickIslandChunks", null);
@@ -147,17 +135,25 @@ class IslandBlockPublicationWiringTest {
         int events = callIndex(body,
                 "com/axalotl/fabrolia/common/regions/IslandBlockEvents",
                 "runIslandEvents", null);
-        int blockEntities = callIndex(body,
+        int blockEntities = callIndex(tail,
                 "com/axalotl/fabrolia/common/regions/IslandBlockEntityTicks",
                 "tickIslandCells", null);
-        int late = callIndex(body,
+        int late = callIndex(tail,
                 "com/axalotl/fabrolia/common/regions/AsyncIslandPlayerTicks",
                 "runLate", null);
         assertTrue(chunkPass >= 0 && chunkPass < flush && flush < events,
                 "block updates are published after the chunk pass and before this unit's "
                         + "block events");
-        assertTrue(events < blockEntities && blockEntities < late,
-                "a unit's event and block-entity changes wait for the next unit's slot");
+        int dispatch = callIndex(body, "com/axalotl/fabrolia/common/regions/RegionizedServer", "dispatchEntityPhase", null);
+        int inlineTail = callIndex(body, publication, "runAfterBarrier", null);
+        int suspend = callIndex(body, publication, "suspendAtBarrier", null);
+        int resumeJoin = callIndex(resume, "com/axalotl/fabrolia/common/regions/IslandTickUnit", "joinOriginal", null);
+        assertTrue(events < dispatch && dispatch < suspend && suspend < inlineTail,
+                "neither the synchronous nor the suspended path can start before this unit's block events");
+        assertTrue(resumeJoin >= 0 && resumeJoin < callIndex(resume, publication, "runAfterBarrier", null),
+                "a suspended tail must observe the original barrier before the block-entity pass");
+        assertTrue(blockEntities >= 0 && blockEntities < late,
+                "block-entity changes wait for the next unit's slot on both paths");
 
         long flushCalls = tickUnit.methods.stream()
                 .flatMap(method -> calls(method).stream())
@@ -182,13 +178,15 @@ class IslandBlockPublicationWiringTest {
     private static MethodNode tickUnitLateBody() throws Exception {
         ClassNode players = readClass(
                 "com/axalotl/fabrolia/common/regions/AsyncIslandPlayerTicks");
-        List<MethodNode> bodies = players.methods.stream()
+        // A transfer corrects the source before handing the listener back to Main.
+        // Here we want the path that also runs the listener on the island.
+        return players.methods.stream()
                 .filter(method -> callIndex(method,
                         "com/axalotl/fabrolia/common/regions/AsyncIslandPlayerTicks",
                         "sendPredictedBlockCorrections", null) >= 0)
-                .toList();
-        assertEquals(1, bodies.size(), "one late body sends the actor's corrections");
-        return bodies.getFirst();
+                .filter(method -> callIndex(method,
+                        "net/minecraft/server/network/ServerGamePacketListenerImpl", "tick", "()V") >= 0)
+                .findFirst().orElseThrow(() -> new AssertionError("missing island listener correction"));
     }
 
     @Test

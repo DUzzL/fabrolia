@@ -1,7 +1,9 @@
 package com.axalotl.fabrolia.common.mixin.server;
 
 import com.axalotl.fabrolia.common.parallelised.advancement.AdvancementCacheContext;
+import com.axalotl.fabrolia.common.parallelised.utils.ConcurrentIdentitySet;
 import com.axalotl.fabrolia.common.regions.FailStops;
+import com.axalotl.fabrolia.common.regions.IslandPendingPairing;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.mojang.authlib.GameProfile;
@@ -17,9 +19,40 @@ public abstract class ServerPlayerMixin extends Player implements
         com.axalotl.fabrolia.common.parallelised.utils.PearlOwnerSessionAccess,
         com.axalotl.fabrolia.common.regions.PlayerTickPhaseStamp,
         com.axalotl.fabrolia.common.regions.AsyncIslandPlayerAccess,
+        IslandPendingPairing.Source,
+        ConcurrentIdentitySet.Keyed,
         com.axalotl.fabrolia.common.regions.PlayerRemoteState.Access {
     public ServerPlayerMixin(Level level, GameProfile gameProfile) {
         super(level, gameProfile);
+    }
+
+    @org.spongepowered.asm.mixin.Unique
+    private volatile ConcurrentIdentitySet.IdentityKey<?> fabrolia$trackingKey;
+
+    @Override
+    public ConcurrentIdentitySet.IdentityKey<?> fabrolia$identityKey() {
+        // A respawned player can keep its id and listener, never the object's key.
+        // Racing first lookups construct equivalent immutable keys.
+        var key = fabrolia$trackingKey;
+        if (key == null) fabrolia$trackingKey = key = new ConcurrentIdentitySet.IdentityKey<>(this);
+        return key;
+    }
+
+    @org.spongepowered.asm.mixin.Unique
+    private volatile IslandPendingPairing fabrolia$present;
+
+    @Override
+    public IslandPendingPairing fabrolia$presentPairing() {
+        var player = (ServerPlayer) (Object) this;
+        var listener = player.connection;
+        var intent = this.fabrolia$present;
+        // First misses may race: queue position, admission and retries live on
+        // each tracker. The shared object describes only this immutable pair.
+        if (intent == null || intent.listener() != listener) {
+            this.fabrolia$present = intent = new IslandPendingPairing(
+                    player, listener, IslandPendingPairing.Intent.PRESENT);
+        }
+        return intent;
     }
 
     @org.spongepowered.asm.mixin.Shadow

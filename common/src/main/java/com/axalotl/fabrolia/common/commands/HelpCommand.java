@@ -37,7 +37,7 @@ final class HelpCommand {
 
     private static final List<Entry> ADMINISTER = List.of(
             new Entry("/fabrolia regions top verbose", "raw island rows for diagnosis", ADMIN),
-            new Entry("/fabrolia regions islandentities", "entity order on islands (vanilla/parallel)", ADMIN),
+            new Entry("/fabrolia regions islandentities", "entity calculations (vanilla/parallel, same tick order)", ADMIN),
             new Entry("/fabrolia regions playerticks", "players tick on their island (on/off)", ADMIN),
             new Entry("/fabrolia regions rate here ", "set your island's target TPS (independent clocks)", ADMIN),
             new Entry("/fabrolia regions sprint here ", "advance your island by a tick count (independent clocks)", ADMIN),

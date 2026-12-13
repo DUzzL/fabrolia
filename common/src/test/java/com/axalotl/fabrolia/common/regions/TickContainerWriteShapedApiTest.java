@@ -291,15 +291,11 @@ class TickContainerWriteShapedApiTest {
         assertTrue(text.contains("TickDomains.packUnderMonitor"), "pack wrap must delegate here");
         assertFalse(text.contains("recoverFromBucketInvariantViolation"),
                 "a partially-mutated Lithium poll must never be repaired and retried");
-        assertTrue(text.contains("TickDomains.COMPACT_ONLY"),
-                "the removeIf wrap must forward the compaction sentinel to the underlying "
-                        + "implementation — on Lithium it is the only public operation that "
-                        + "evicts stale-empty buckets and re-derives nextTickQueue.");
     }
 
     /**
      * The blanket monitor is the actual fix for both hazards; the wraps only
-     * cover only getAll/pack/removeIf of the container's methods. {@code schedule}, {@code peek},
+     * cover getAll/pack of the container's methods. {@code schedule}, {@code peek}, {@code removeIf},
      * {@code hasScheduledTick} and {@code unpack} — the other half of every
      * invariant Lithium's cached head pointer depends on — have no guard but
      * this entry.

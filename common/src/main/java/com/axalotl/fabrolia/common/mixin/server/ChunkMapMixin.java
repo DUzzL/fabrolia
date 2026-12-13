@@ -557,7 +557,8 @@ public abstract class ChunkMapMixin extends SimpleRegionStorage implements Chunk
     @Inject(method = "<init>", at = @At("TAIL"))
     private void replaceConVars(CallbackInfo ci) {
         fabrolia$newlyTicking = new com.axalotl.fabrolia.common.regions.NewlyTickingChunks(this.level);
-        entityMap = new Int2ObjectConcurrentHashMap<>();
+        entityMap = Int2ObjectConcurrentHashMap.withSharedSnapshots(
+                com.axalotl.fabrolia.common.regions.RegionWorkerThread::prepareTrackerPages);
         pendingGenerationTasks = new ConcurrentList<>();
         fabrolia$deferredOwnerUnloads = new ConcurrentLinkedQueue<>();
         fabrolia$holderMapReplaced = fabrolia$implementsForeignHolderLookup(((Object) this).getClass());
@@ -626,7 +627,7 @@ public abstract class ChunkMapMixin extends SimpleRegionStorage implements Chunk
     //     atomic; same-ID add would be a vanilla bug (and vanilla throws ISE on it)
     //   - newTracker.updatePlayers iterates SnapshotList players (concurrent reads)
     //   - per-tracker updatePlayer is synchronized via ChunkMapTrackedEntityMixin
-    //   - seenBy set is ConcurrentCollections.newHashSet (concurrent add/remove)
+    //   - seenBy is a concurrent key set (concurrent add/remove)
     //   - VMP NET addEntityTracker has its own fabrolia$lock for internal serialisation
     // Spawn-worker throughput was throttled by N (workers) sharing the ChunkMap
     // monitor on every addFreshEntity, especially under multi-player load.
@@ -800,7 +801,10 @@ public abstract class ChunkMapMixin extends SimpleRegionStorage implements Chunk
         // Same lock-order rule as getPlayers. Vanilla consumes PlayerMap's detached
         // getAllPlayers snapshot and builds an ImmutableList; VMP's component index has
         // its own shared snapshot lease. ChunkMap must never be a viewer-read lock.
-        return List.copyOf(original.call(pos));
+        List<ServerPlayer> players = original.call(pos);
+        // Vanilla's builder already detached the result. List.copyOf on Guava's
+        // immutable list otherwise materialises and copies the full roster again.
+        return players instanceof com.google.common.collect.ImmutableList<?> ? players : List.copyOf(players);
     }
 
     /**

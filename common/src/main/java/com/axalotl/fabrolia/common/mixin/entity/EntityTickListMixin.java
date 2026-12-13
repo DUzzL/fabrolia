@@ -27,33 +27,25 @@ public class EntityTickListMixin implements EntityTickListSnapshotAccess, FlatEn
     @Unique
     private long fabrolia$membershipVersion;
 
-    /** Last immutable snapshot and the membership version it was taken at.
-     *  No initializers: the defaults (null, 0) mean "no snapshot yet". */
+    /** Writers invalidate under the membership lock. A hit reads one fully published
+     * insertion-order cut; no reader outside that lock touches the live map. */
     @Unique
-    private List<Entity> fabrolia$snapshot;
-
-    @Unique
-    private long fabrolia$snapshotVersion;
+    private volatile List<Entity> fabrolia$snapshot;
 
     @Override
     public List<Entity> fabrolia$snapshotEntities() {
+        List<Entity> cached = this.fabrolia$snapshot;
+        if (cached != null) return cached;
         synchronized (this) {
-            // Independent island cuts must not enter vanilla's single-iterator
-            // slot. Copy under the same monitor used by add/remove so births
-            // after this cut cannot enter its finite pass.
-            //
-            // Every island unit takes this whole-level cut, so islands that run
-            // between two membership changes share one immutable copy instead of
-            // copying ~10k references each. Identical content and order: the
-            // list can only change through add/remove, which bump the version.
-            List<Entity> cached = this.fabrolia$snapshot;
-            if (cached != null && this.fabrolia$snapshotVersion == this.fabrolia$membershipVersion) {
-                return cached;
+            cached = this.fabrolia$snapshot;
+            if (cached == null) {
+                // The array never escapes its read-only wrapper. List.copyOf would
+                // copy the array returned by the fastutil values view a second time.
+                Entity[] members = this.active.values().toArray(new Entity[this.active.size()]);
+                cached = java.util.Collections.unmodifiableList(java.util.Arrays.asList(members));
+                this.fabrolia$snapshot = cached;
             }
-            List<Entity> fresh = List.copyOf(this.active.values());
-            this.fabrolia$snapshot = fresh;
-            this.fabrolia$snapshotVersion = this.fabrolia$membershipVersion;
-            return fresh;
+            return cached;
         }
     }
 
@@ -77,9 +69,15 @@ public class EntityTickListMixin implements EntityTickListSnapshotAccess, FlatEn
 
     @WrapMethod(method = "add")
     private void add(Entity entity, Operation<Void> original) {
+        var level = entity.level();
+        var lease = RegionScheduler.canonicalTickListLease(this, entity, level);
+        Object sourceCut = lease == null ? null : RegionScheduler.parallelEntityRootCut(level);
         synchronized (this) {
             fabrolia$ensureMutableActive();
-            fabrolia$putActive(entity);
+            if (fabrolia$putActive(entity) != entity) {
+                this.fabrolia$snapshot = null;
+                if (lease != null) lease.markFirstTickListRegistration(sourceCut);
+            }
         }
         // Region-owned entity index mirrors EntityTickList membership (no-op when the
         // region scheduler is dormant).
@@ -90,7 +88,6 @@ public class EntityTickListMixin implements EntityTickListSnapshotAccess, FlatEn
     private Entity fabrolia$putActive(Entity entity) {
         Entity previous = this.active.put(entity.getId(), entity);
         this.fabrolia$membershipVersion++;
-        this.fabrolia$snapshot = null;
         return previous;
     }
 
@@ -98,9 +95,8 @@ public class EntityTickListMixin implements EntityTickListSnapshotAccess, FlatEn
     private void remove(Entity entity, Operation<Void> original) {
         synchronized (this) {
             fabrolia$ensureMutableActive();
-            this.active.remove(entity.getId());
+            if (this.active.remove(entity.getId()) != null) this.fabrolia$snapshot = null;
             this.fabrolia$membershipVersion++;
-            this.fabrolia$snapshot = null;
         }
         RegionScheduler.onEntityRemove(entity);
     }

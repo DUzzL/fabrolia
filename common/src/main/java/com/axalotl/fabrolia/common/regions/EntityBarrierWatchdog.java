@@ -13,7 +13,7 @@ package com.axalotl.fabrolia.common.regions;
  */
 final class EntityBarrierWatchdog {
     static final long DEADLINE_NANOS = 3_000_000_000L;
-    static final int UNWITNESSED_POLLS_BEFORE_HEAL = 4;
+    private static final long UNWITNESSED_HEAL_NANOS = 80_000L;
 
     enum Action {
         WAIT,
@@ -23,7 +23,8 @@ final class EntityBarrierWatchdog {
 
     private int observedPending;
     private long windowStartedNanos;
-    private int consecutiveUnwitnessedPolls;
+    private long unwitnessedSinceNanos;
+    private boolean unwitnessed;
     private boolean healAttemptedForVersion;
 
     EntityBarrierWatchdog(int pending, long nowNanos) {
@@ -35,30 +36,34 @@ final class EntityBarrierWatchdog {
     Action observe(int pending, long nowNanos, boolean exactWitness) {
         observeOwnProgress(pending, nowNanos);
         if (exactWitness) {
-            consecutiveUnwitnessedPolls = 0;
+            unwitnessed = false;
             return Action.WAIT;
         }
         if (healAttemptedForVersion) {
             return nowNanos - windowStartedNanos > DEADLINE_NANOS
                     ? Action.FAIL : Action.WAIT;
         }
-        return ++consecutiveUnwitnessedPolls
-                >= UNWITNESSED_POLLS_BEFORE_HEAL
+        // Physical joins may help work in a tight loop; detached joins poll
+        // only when a carrier is available. Neither poll count measures a stall.
+        if (!unwitnessed) {
+            unwitnessed = true;
+            unwitnessedSinceNanos = nowNanos;
+            return Action.WAIT;
+        }
+        return nowNanos - unwitnessedSinceNanos >= UNWITNESSED_HEAL_NANOS
                 ? Action.HEAL : Action.WAIT;
     }
 
     /**
-     * Complete the HEAL action.  Only a recovery which actually published at
-     * least one exact receipt consumes this version's one heal and renews its
-     * window.  A no-op heal at an already-expired, unwitnessed version proves
-     * no recovery exists and therefore fails immediately.
+     * Complete this version's one HEAL action. Only an accepted recovery
+     * renews the deadline. A no-op heal at an already-expired, unwitnessed
+     * version proves no recovery exists and therefore fails immediately.
      */
     Action afterHeal(int pending, int acceptedRecoveries, long nowNanos,
                      boolean exactWitness) {
         boolean progressed = observeOwnProgress(pending, nowNanos);
         if (progressed) return Action.WAIT;
         healAttemptedForVersion = true;
-        consecutiveUnwitnessedPolls = 0;
         if (acceptedRecoveries > 0) {
             windowStartedNanos = nowNanos;
             return Action.WAIT;
@@ -67,14 +72,6 @@ final class EntityBarrierWatchdog {
             return Action.WAIT;
         }
         return Action.FAIL;
-    }
-
-    int observedPending() {
-        return observedPending;
-    }
-
-    long windowStartedNanos() {
-        return windowStartedNanos;
     }
 
     private boolean observeOwnProgress(int pending, long nowNanos) {
@@ -89,7 +86,7 @@ final class EntityBarrierWatchdog {
         if (pending == observedPending) return false;
         observedPending = pending;
         windowStartedNanos = nowNanos;
-        consecutiveUnwitnessedPolls = 0;
+        unwitnessed = false;
         healAttemptedForVersion = false;
         return true;
     }

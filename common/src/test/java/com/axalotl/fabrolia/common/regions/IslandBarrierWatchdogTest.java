@@ -23,14 +23,12 @@ class IslandBarrierWatchdogTest {
     void aNineteenSecondBlockingHealGetsOneFreshObservationWindow() {
         long t0 = 1_000L;
         EntityBarrierWatchdog watchdog = new EntityBarrierWatchdog(5, t0);
-        assertEquals(EntityBarrierWatchdog.Action.HEAL,
-                reachFirstHeal(watchdog, 5, t0));
+        assertEquals(EntityBarrierWatchdog.Action.WAIT, watchdog.observe(5, t0, false));
+        assertEquals(EntityBarrierWatchdog.Action.HEAL, watchdog.observe(5, t0 + 100_000L, false));
 
         long healReturned = t0 + 19_000_000_000L;
         assertEquals(EntityBarrierWatchdog.Action.WAIT,
                 watchdog.afterHeal(5, 1, healReturned, true));
-        assertEquals(healReturned, watchdog.windowStartedNanos(),
-                "time blocked before the accepted enqueue is not charged to its receipt");
         assertEquals(EntityBarrierWatchdog.Action.WAIT,
                 watchdog.observe(5,
                         healReturned + EntityBarrierWatchdog.DEADLINE_NANOS,
@@ -48,21 +46,36 @@ class IslandBarrierWatchdogTest {
 
         // Every call models a successful workerHelpOnce for another island.
         // There is deliberately no "worked" input: foreign work cannot reset
-        // either the own-witness poll count or the own pending deadline.
-        assertEquals(EntityBarrierWatchdog.Action.HEAL,
-                reachFirstHeal(watchdog, 3, t0));
+        // either the unwitnessed interval or the own pending deadline.
+        assertEquals(EntityBarrierWatchdog.Action.WAIT, watchdog.observe(3, t0, false));
+        long healedAt = t0 + 100_000L;
+        assertEquals(EntityBarrierWatchdog.Action.HEAL, watchdog.observe(3, healedAt, false));
         assertEquals(EntityBarrierWatchdog.Action.WAIT,
-                watchdog.afterHeal(3, 1, t0, true));
+                watchdog.afterHeal(3, 1, healedAt, true));
 
         for (int i = 1; i <= 1_000; i++) {
-            long now = t0 + (EntityBarrierWatchdog.DEADLINE_NANOS * i / 1_000);
+            long now = healedAt + (EntityBarrierWatchdog.DEADLINE_NANOS * i / 1_000);
             assertEquals(EntityBarrierWatchdog.Action.WAIT,
                     watchdog.observe(3, now, false));
         }
         assertEquals(EntityBarrierWatchdog.Action.FAIL,
                 watchdog.observe(3,
-                        t0 + EntityBarrierWatchdog.DEADLINE_NANOS + 1,
+                        healedAt + EntityBarrierWatchdog.DEADLINE_NANOS + 1,
                         false));
+    }
+
+    @Test
+    void recoveryWaitsForSustainedLackOfWitnessRatherThanCountingPolls() {
+        var watchdog = new EntityBarrierWatchdog(1, 0L);
+        for (long now = 0L; now < 10_000L; now += 100L) {
+            assertEquals(EntityBarrierWatchdog.Action.WAIT, watchdog.observe(1, now, false));
+        }
+        // A witness appeared before the first quiet period lasted long enough.
+        assertEquals(EntityBarrierWatchdog.Action.WAIT, watchdog.observe(1, 70_000L, true));
+        assertEquals(EntityBarrierWatchdog.Action.WAIT, watchdog.observe(1, 100_000L, false));
+        // A sparse poll after a new quiet period should heal now, not wait
+        // for two more carrier turns just to reach a poll-count threshold.
+        assertEquals(EntityBarrierWatchdog.Action.HEAL, watchdog.observe(1, 200_000L, false));
     }
 
     @Test
@@ -112,26 +125,16 @@ class IslandBarrierWatchdogTest {
     }
 
     @Test
-    void oneHealAndOnePendingAdvancePerVersionAreBoundedByTwoN() {
-        int n = 37;
-        int transitions = 0;
-        long now = 0L;
-        EntityBarrierWatchdog watchdog = new EntityBarrierWatchdog(n, now);
+    void onlyAContributionOpensAnotherRecoveryForTheSameDispatch() {
+        var watchdog = new EntityBarrierWatchdog(2, 0L);
+        assertEquals(EntityBarrierWatchdog.Action.WAIT, watchdog.observe(2, 0L, false));
+        assertEquals(EntityBarrierWatchdog.Action.HEAL, watchdog.observe(2, 100_000L, false));
+        assertEquals(EntityBarrierWatchdog.Action.WAIT, watchdog.afterHeal(2, 1, 100_000L, true));
+        assertEquals(EntityBarrierWatchdog.Action.WAIT, watchdog.observe(2, 200_000L, false));
+        assertEquals(EntityBarrierWatchdog.Action.WAIT, watchdog.observe(2, 400_000L, false));
 
-        for (int pending = n; pending > 0; pending--) {
-            assertEquals(EntityBarrierWatchdog.Action.HEAL,
-                    reachFirstHeal(watchdog, pending, now));
-            transitions++; // one accepted recovery for this pending value
-            assertEquals(EntityBarrierWatchdog.Action.WAIT,
-                    watchdog.afterHeal(pending, 1, now, true));
-
-            now++;
-            assertEquals(EntityBarrierWatchdog.Action.WAIT,
-                    watchdog.observe(pending - 1, now, false));
-            transitions++; // this domain's own pending version advanced
-        }
-        assertEquals(2 * n, transitions);
-        assertEquals(0, watchdog.observedPending());
+        assertEquals(EntityBarrierWatchdog.Action.WAIT, watchdog.observe(1, 500_000L, false));
+        assertEquals(EntityBarrierWatchdog.Action.HEAL, watchdog.observe(1, 600_000L, false));
     }
 
     @Test
@@ -157,9 +160,9 @@ class IslandBarrierWatchdogTest {
             throws Exception {
         String pool = source("common/regions/RegionWorkerPool.java");
         int offer = pool.indexOf("ReadyEntry entry = new ReadyEntry(");
-        int visible = pool.indexOf("ready.add(entry);", offer);
+        int visible = pool.indexOf("ready.offer(entry, producer);", offer);
         assertTrue(offer >= 0 && visible > offer,
-                "tag constructor must open its receipt before CLQ visibility");
+                "tag constructor must open its receipt before either lane exposes the signal");
 
         String worker = section(pool,
                 "private boolean workReadyEntry(RegionWorkerThread me",
@@ -190,7 +193,7 @@ class IslandBarrierWatchdogTest {
                 "the owner helper needs an exact receipt across deschedule/claim/tail");
         assertTrue(direct.contains("return workReadyEntry(me, direct);"),
                 "owner priority must reuse the normal fail-stop claim/commit/contribute path");
-        assertFalse(direct.contains("ready.poll()"),
+        assertFalse(direct.contains("ready.poll("),
                 "owner priority must not queue behind unrelated island entries again");
         assertEquals(4,
                 pool.split("detachHelpForLiveClaim\\(", -1).length - 1,
@@ -248,17 +251,6 @@ class IslandBarrierWatchdogTest {
         assertTrue(groupClaim.contains("r.domain != claimDomain")
                         && groupClaim.contains("staleGeneration = true"),
                 "the group spin must terminate when its fixed claim token becomes stale");
-    }
-
-    private static EntityBarrierWatchdog.Action reachFirstHeal(
-            EntityBarrierWatchdog watchdog, int pending, long now) {
-        EntityBarrierWatchdog.Action action = EntityBarrierWatchdog.Action.WAIT;
-        for (int i = 0;
-             i < EntityBarrierWatchdog.UNWITNESSED_POLLS_BEFORE_HEAL;
-             i++) {
-            action = watchdog.observe(pending, now, false);
-        }
-        return action;
     }
 
     private static String source(String relative) throws Exception {

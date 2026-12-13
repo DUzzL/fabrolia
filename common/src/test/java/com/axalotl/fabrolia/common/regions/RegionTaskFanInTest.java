@@ -86,6 +86,22 @@ class RegionTaskFanInTest {
     }
 
     @Test
+    void fatalSignalInsideReturningHelperCannotPublishAHealthyBatch() {
+        assertTimeoutPreemptively(Duration.ofSeconds(3), () -> {
+            var batch = new RegionTaskFanIn();
+            var primary = new IllegalStateException("generation failed while helper was running");
+            var helper = batch.register(() -> RegionScheduler.publishFatalFailure(primary));
+            AtomicInteger entries = new AtomicInteger();
+            var sibling = batch.register(entries::incrementAndGet);
+
+            helper.run();
+            sibling.run();
+            assertSame(primary, assertThrows(IllegalStateException.class, batch::awaitAndRethrow));
+            assertEquals(0, entries.get());
+        });
+    }
+
+    @Test
     void throwingDrainedHelperCancelsQueuedBodiesAndAwaitsOnlyAlreadyStartedWork() {
         assertTimeoutPreemptively(Duration.ofSeconds(3), () -> {
             RegionTaskFanIn fanIn = new RegionTaskFanIn();

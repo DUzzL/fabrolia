@@ -234,13 +234,13 @@ public final class RegionCommand {
                     return 1;
                 })));
 
-        // Entity phase of async island units: serial Vanilla insertion order or
-        // ColorGate-parallel regions. Each unit reads the mode once at dispatch.
+        // Each island reads this setting once before draining its region queues.
+        // Both modes keep insertion order even if another worker resumes the tick.
         regionsCmd.then(literal("islandentities").requires(PlatformPermission.require("command.regions.toggle", 4))
                 .executes(ctx -> {
                     send(ctx, "island entity phase: ", FabroliaConfig.islandEntityParallel
-                            ? "parallel (ColorGate regions; islands with TNT or minecarts stay serial)"
-                            : "vanilla (one serial pass per island in insertion order)", false);
+                            ? "parallel (adaptive calculations, vanilla tick order)"
+                            : "vanilla (serial calculations, vanilla tick order)", false);
                     return 1;
                 })
                 .then(literal("vanilla").executes(ctx -> {
@@ -255,9 +255,8 @@ public final class RegionCommand {
                     FabroliaConfig.islandEntityParallel = true;
                     PlatformUtils.saveConfig();
                     send(ctx, "island entity phase: ",
-                            "parallel — island regions tick their entities in parallel under the "
-                            + "ColorGate; islands holding primed TNT or any minecart stay serial "
-                            + "(from their next unit)", true);
+                            "parallel — split dense calculations, keep vanilla tick order "
+                            + "(from the next unit)", true);
                     return 1;
                 })));
 
@@ -673,6 +672,7 @@ public final class RegionCommand {
                             // marks, reentrancy-ledger sizes, full forensics
                             // (holder identity/aliveness/live stack, site, age)
                             // for every island whose flag is set.
+                            // The dump prints this frame, including its line number (OrderIdWiringTest).
                             String out = com.axalotl.fabrolia.common.regions.IslandCommands.claimsDump();
                             send(ctx, "", out, false);
                             org.slf4j.LoggerFactory.getLogger("fabrolia").info("[claims]\n{}", out);
@@ -1197,7 +1197,7 @@ public final class RegionCommand {
         out.line("Async islands", InfoText.onOff(active && RegionScheduler.anyAsyncActive()));
         out.line("Players tick on their island", InfoText.onOff(FabroliaConfig.enablePlayerTickActor));
         out.line("Island entities", InfoText.text(FabroliaConfig.islandEntityParallel
-                ? "parallel" : "vanilla order (serial)", ChatFormatting.WHITE));
+                ? "parallel calculations (vanilla order)" : "vanilla order (serial)", ChatFormatting.WHITE));
         out.line("Main thread", mainTick(server));
         if (!active) {
             out.note("Region threading is off: the whole server ticks on the main thread.");
@@ -1205,6 +1205,7 @@ public final class RegionCommand {
             src.sendSystemMessage(out.build());
             return;
         }
+        out.line("Scheduler", InfoText.text(RegionScheduler.workerActivity(), ChatFormatting.WHITE));
 
         int islands = 0, lagging = 0, stalled = 0;
         RegionizedServer slowestLevel = null;

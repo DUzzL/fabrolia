@@ -487,6 +487,8 @@ public final class TimerClocks {
             return 0;
         }
         IslandRegistry.PIsland target = d.owner;
+        boolean resetHopperVisits = LithiumBlockEntityTickTime.PRESENT
+                && (r.domain == null ? null : r.domain.owner) != target;
         long wall = IslandClock.wallTime(level);
         var em = ema.fabrolia$entityManager();
         var storage = ((com.axalotl.fabrolia.common.parallelised.utils.TickingChunksAccess) em)
@@ -509,6 +511,9 @@ public final class TimerClocks {
                     net.minecraft.world.level.ChunkPos.getZ(chunkKey));
             if (chunk == null) continue;
             for (var be : chunk.getBlockEntities().values()) {
+                if (resetHopperVisits && be instanceof net.minecraft.world.level.block.entity.HopperBlockEntity) {
+                    LithiumBlockEntityTickTime.clearHopperVisit(be);
+                }
                 if (be instanceof net.minecraft.world.level.block.entity.TrialSpawnerBlockEntity t
                         && (Object) t.getTrialSpawner() instanceof Stamped s
                         && s.fabrolia$timerBasis() != target) {

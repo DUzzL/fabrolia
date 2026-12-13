@@ -158,6 +158,23 @@ class EntityPhaseMembershipParityTest {
     }
 
     @Test
+    void publishedCutIsReadableWhileAnotherIslandHoldsTheMembershipMonitor() throws Exception {
+        Fixture candidate = new Fixture();
+        Entity first = entity(1), other = entity(2);
+        candidate.add(first);
+        List<Entity> cut = candidate.snapshot();
+        FutureTask<List<Entity>> read = new FutureTask<>(candidate::snapshot);
+        synchronized (candidate.list) {
+            Thread.ofPlatform().start(read);
+            assertSame(cut, read.get(3, TimeUnit.SECONDS));
+        }
+        candidate.add(other);
+        assertEquals(List.of(first, other), candidate.snapshot());
+        assertEquals(List.of(first), cut);
+        assertThrows(UnsupportedOperationException.class, () -> cut.set(0, other));
+    }
+
+    @Test
     void snapshotDoesNotReserveOrCorruptVanillasSingleIterationSlot() throws Exception {
         Fixture candidate = new Fixture();
         Entity first = entity(10), birth = entity(20);

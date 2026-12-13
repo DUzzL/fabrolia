@@ -30,6 +30,11 @@ import java.util.Objects;
  * publishes only if every input is still current. Position changes, level changes and
  * periodic invalidations all advance the same revision, so stale results retry.
  *
+ * <p>Hits, including every nearby mob's pushability check, read the volatile publication
+ * without taking the monitor. Writers clear it before changing the position or level;
+ * a reader that sees null then rechecks under the monitor. The vanilla field still receives
+ * the guarded writes at the original mixin hooks.
+ *
  * <p>{@code setPosRaw} originally publishes {@code blockPosition} and clears the cache in two
  * field writes. Its first redirect performs both writes and advances the revision atomically;
  * its old null write is then consumed rather than replayed after another thread may already
@@ -57,14 +62,18 @@ public abstract class EntityInBlockStateMixin {
     private final Object fabrolia$inBlockStateLock = new Object();
     @Unique
     private long fabrolia$inBlockStateRevision;
-
+    @Unique
+    private volatile BlockState fabrolia$publishedInBlockState;
 
     /**
      * @author Fabrolia
-     * @reason Keep lookup outside the publication monitor and reject stale results.
+     * @reason Read cache hits without locking; keep miss lookups outside the monitor.
      */
     @Overwrite
     public BlockState getInBlockState() {
+        BlockState hit = this.fabrolia$publishedInBlockState;
+        if (hit != null) return hit;
+
         while (true) {
             BlockPos position;
             Level level;
@@ -91,6 +100,7 @@ public abstract class EntityInBlockStateMixin {
                 BlockState state = this.inBlockState;
                 if (state == null) {
                     this.inBlockState = computed;
+                    this.fabrolia$publishedInBlockState = computed;
                     state = computed;
                 }
                 return state;
@@ -111,6 +121,7 @@ public abstract class EntityInBlockStateMixin {
     private void fabrolia$publishLevelAndInvalidate(
             Entity instance, Level newLevel) {
         synchronized (fabrolia$inBlockStateLock) {
+            this.fabrolia$publishedInBlockState = null;
             this.level = newLevel;
             this.inBlockState = null;
             this.fabrolia$inBlockStateRevision++;
@@ -130,6 +141,7 @@ public abstract class EntityInBlockStateMixin {
     private void fabrolia$publishBlockPositionAndInvalidate(
             Entity instance, BlockPos position) {
         synchronized (fabrolia$inBlockStateLock) {
+            this.fabrolia$publishedInBlockState = null;
             this.blockPosition = position;
             this.inBlockState = null;
             this.fabrolia$inBlockStateRevision++;
@@ -171,6 +183,7 @@ public abstract class EntityInBlockStateMixin {
     private void fabrolia$serializeBaseTickInBlockStateInvalidation(
             Entity instance, BlockState value) {
         synchronized (fabrolia$inBlockStateLock) {
+            this.fabrolia$publishedInBlockState = value;
             this.inBlockState = value;
             this.fabrolia$inBlockStateRevision++;
         }

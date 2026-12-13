@@ -33,12 +33,16 @@ class FenceParkLendWiringTest {
         assertFalse(commands.contains("GLOBAL_FENCE_PARK_ACKS"), "no per-island acknowledgement map is left");
         String waiter = section(commands, "private static boolean parkCommandWaiterForGlobalFence(",
                 "/** Outcome of {@link #parkUnitUntil}. */");
-        int set = waiter.indexOf("worker.parkedCommandFence = receipt;");
-        int loop = waiter.indexOf("while (rs.globalFenceIntentMatches(receipt) && !fut.isDone()) LockSupport.parkNanos(50_000L);");
+        assertTrue(waiter.contains("|| !frame.routedBatch) return false;"),
+                "a routed waiter acknowledges only the routed batch's own frame");
+        int set = waiter.indexOf("worker.parkedCommandFence = frame;");
+        int loop = waiter.indexOf("while (rs.globalFenceIntentMatches(frame) && !completedInLease(frame, owner, fut)) {");
         int clear = waiter.indexOf("worker.parkedCommandFence = null;");
         int fatal = waiter.indexOf("RegionScheduler.throwWorkerFailureIfAny();");
         assertTrue(set > 0 && loop > set && clear > loop && fatal > clear,
                 "set, park without a fatal exit, clear in finally, then surface a worker failure");
+        assertTrue(waiter.contains("return lease != null && lease.frame == frame && lease.owner == owner;"),
+                "a finished body leaves the park early only into this frame's own lease");
         String unit = section(commands, "boolean yieldToMainClaim, boolean[] mainClaimSeen, ParkStalls stalls) {",
                 "private static boolean commandWaiterParkedForGlobalFence(");
         int unitSet = unit.indexOf("worker.parkedUnitFence = receipt;");
@@ -48,7 +52,11 @@ class FenceParkLendWiringTest {
         assertTrue(unitSet > 0 && unitLoop > unitSet && unitClear > unitLoop && unitFatal > unitClear,
                 "the unit park acknowledges with its own field and never leaves a frame it acknowledged");
         assertEquals(1, count(commands, "worker.parkedUnitFence = receipt;"));
-        assertEquals(1, count(commands, "worker.parkedCommandFence = receipt;"));
+        assertEquals(1, count(commands, "worker.parkedCommandFence = frame;"));
+        // The lessee of a routed batch's lease acknowledges that lease's frame (a routed-batch
+        // frame), from whichever worker carries its unit at that moment.
+        assertEquals(1, count(commands, "worker.parkedCommandFence = lease.frame;"));
+        assertEquals(4, count(commands, "worker.parkedCommandFence = "), "two acknowledgements, two clears");
     }
 
     @Test
@@ -67,7 +75,14 @@ class FenceParkLendWiringTest {
                 "public static boolean globalFenceTransitionInProgress()");
         assertTrue(fence.contains("&& !commandWaiterParkedForGlobalFence(rs, island, frame)) {"),
                 "the claim spin asks the one predicate, which holds the rule");
-        assertEquals(2, count(commands, "commandWaiterParkedForGlobalFence("), "one caller and the definition");
+        assertEquals(3, count(commands, "commandWaiterParkedForGlobalFence("),
+                "the definition, the claim spin and parkedForFrame");
+        String owns = section(commands, "public static boolean mainFenceOwns(IslandRegistry.PIsland owner) {",
+                "public static void mainRelease(");
+        assertTrue(owns.contains("|| parkedForFrame(owner, frame));") && !owns.contains("frame.routedBatch"),
+                "the fence's authority over a parked island is the predicate's, with no outer routed-batch guard");
+        assertEquals(4, count(commands, "parkedForFrame("),
+                "the definition, mainFenceOwns and the lease's open and check");
     }
 
     @Test
@@ -77,13 +92,23 @@ class FenceParkLendWiringTest {
                 "private static void execute(");
         String bounded = section(commands, "private static void fabrolia$drainRoutedBatchBounded(",
                 "private static boolean inBatch;");
-        for (String drain : new String[] {batch, bounded}) {
-            int mark = drain.indexOf("routedBatchFenceRequest = true;");
-            int take = drain.indexOf("took = quiesceAllExcept(null", mark);
-            int unmark = drain.indexOf("routedBatchFenceRequest = false;", take);
-            assertTrue(mark > 0 && take > mark && unmark > take, "mark, take the fence, unmark in finally");
-        }
-        assertEquals(2, count(commands, "routedBatchFenceRequest = true;"));
+        assertTrue(batch.contains("boolean took = acquireRoutedFence(Long.MAX_VALUE);"), "the unbounded batch");
+        assertTrue(bounded.contains("took = acquireRoutedFence(deadline);"),
+                "the bounded drain, with its absolute deadline");
+        String acquire = section(commands, "private static boolean acquireRoutedFence(long deadline) {",
+                "/** Fences that met a coordinator parked");
+        int mark = acquire.indexOf("routedBatchFenceRequest = true;");
+        int take = acquire.indexOf("return quiesceAllExcept(null, deadline);", mark);
+        int unmark = acquire.indexOf("routedBatchFenceRequest = false;", take);
+        assertTrue(mark > 0 && take > mark && unmark > take, "mark, take the fence, unmark in finally");
+        assertEquals(1, count(commands, "routedBatchFenceRequest = true;"));
+        String fence = section(commands, "public static boolean quiesceAllExcept(IslandRegistry.PIsland except, long spinBudgetNanos) {",
+                "public static boolean globalFenceTransitionInProgress()");
+        int consume = fence.indexOf("boolean routedBatch = routedBatchFenceRequest;");
+        int reset = fence.indexOf("routedBatchFenceRequest = false;", consume);
+        int frame = fence.indexOf("frame = new GlobalFenceFrame(Thread.currentThread(), except, routedBatch);", reset);
+        assertTrue(consume > 0 && reset > consume && frame > reset,
+                "the fence consumes the one-shot request before anything can pump a nested drain");
     }
 
     @Test
@@ -96,7 +121,7 @@ class FenceParkLendWiringTest {
         int drain = fence.indexOf("drainRoutedBatch();", release);
         int wait = fence.indexOf("while (island.hasRoutedWaiter() && hasRoutedPending()", drain);
         int again = fence.indexOf("drainRoutedBatch();", wait);
-        int retry = fence.indexOf("return quiesceAllExcept(except, deadline == Long.MAX_VALUE", again);
+        int retry = fence.indexOf("continue retry;", again);
         assertTrue(leave > 0 && release > leave && drain > release && wait > drain && again > wait && retry > again,
                 "leave the spin, give the frame back, drain, wait out a deferred body, then acquire again");
     }
@@ -111,6 +136,9 @@ class FenceParkLendWiringTest {
         assertEquals(1, count(commands, "inv.riddenLend = "), "routeEntityOrdinal alone marks a body lendable");
         String holds = section(commands, "private static boolean holdsContainerWindow(", "/** FIX11 item 4: coordinators that waited");
         assertTrue(holds.contains("if (islands.get(i).containerClaimSource == source) return true;"));
+        String mainHolds = section(commands, "public static boolean mainHolds(IslandRegistry.PIsland owner) {",
+                "public static boolean mainFenceOwns(");
+        assertFalse(mainHolds.contains("owner.containerClaimSource"), "a lend never covers a window island's claim");
     }
 
     @Test
@@ -139,7 +167,7 @@ class FenceParkLendWiringTest {
         String commands = source("IslandCommands.java");
         String claim = section(commands, "public static void mainClaim(IslandRegistry.PIsland owner)",
                 "public static boolean tryMainClaim(IslandRegistry.PIsland owner)");
-        assertTrue(claim.contains("if (owner.playerOrderPark() != null && hasRoutedPending()) {"));
+        assertTrue(claim.contains("if (hasRoutedPending() && (owner.hasRoutedWaiter() || owner.playerOrderPark() != null)"));
         assertFalse(commands.contains(".playerOrderParked"), "IslandCommands reads the park through the window");
         assertFalse(source("RegionizedServer.java").contains(".playerOrderParked"));
         assertFalse(source("RegionScheduler.java").contains(".playerOrderParked"));

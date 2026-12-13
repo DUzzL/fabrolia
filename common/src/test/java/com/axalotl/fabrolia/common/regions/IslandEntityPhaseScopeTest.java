@@ -1,16 +1,24 @@
 package com.axalotl.fabrolia.common.regions;
 
+import com.axalotl.fabrolia.api.fastutil.Int2ObjectConcurrentHashMap;
+import com.axalotl.fabrolia.common.ParallelProcessor;
 import com.axalotl.fabrolia.common.config.FabroliaConfig;
+import com.google.common.collect.ImmutableList;
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 import net.minecraft.core.BlockPos;
 import net.minecraft.resources.ResourceKey;
+import net.minecraft.server.level.ChunkHolder;
 import net.minecraft.server.level.ChunkMap;
+import net.minecraft.server.level.DistanceManager;
 import net.minecraft.server.level.ServerChunkCache;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.util.RandomSource;
 import net.minecraft.world.TickRateManager;
 import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.EntityType;
+import net.minecraft.world.entity.EntityTypes;
 import net.minecraft.world.entity.LivingEntity;
+import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.entity.item.PrimedTnt;
 import net.minecraft.world.flag.FeatureFlags;
 import net.minecraft.world.level.ChunkPos;
@@ -18,6 +26,9 @@ import net.minecraft.world.level.Explosion;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.chunk.ChunkAccess;
+import net.minecraft.world.level.chunk.LevelChunk;
+import net.minecraft.world.level.chunk.status.ChunkStatus;
 import net.minecraft.world.level.entity.EntityTickList;
 import net.minecraft.world.level.gamerules.GameRules;
 import net.minecraft.world.phys.Vec3;
@@ -25,14 +36,20 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.parallel.Isolated;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.lang.reflect.Field;
 import java.util.ArrayList;
+import java.util.BitSet;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicIntegerArray;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -49,6 +66,124 @@ class IslandEntityPhaseScopeTest {
     static void bootstrapMinecraft() {
         net.minecraft.SharedConstants.tryDetectVersion();
         net.minecraft.server.Bootstrap.bootStrap();
+    }
+
+    @Test
+    void trackingCanBorrowOnlyTheClaimOfItsOwnLiveLevelCoordinator() throws Exception {
+        try (Fixture fixture = new Fixture()) {
+            onWorker(() -> {
+                var worker = (RegionWorkerThread) Thread.currentThread();
+                fixture.claimUnit(worker);
+                try {
+                    assertTrue(fixture.runtime.unitPinsTrackingTopology());
+                    assertFalse(fixture.otherRuntime.unitPinsTrackingTopology());
+                    onWorker(() -> {
+                        var helper = (RegionWorkerThread) Thread.currentThread();
+                        helper.currentDomain = fixture.own.domain;
+                        assertFalse(fixture.runtime.unitPinsTrackingTopology());
+                    });
+                    fixture.own.clearClaim();
+                    assertFalse(fixture.runtime.unitPinsTrackingTopology());
+                    fixture.own.noteClaim("resumed");
+                    assertTrue(fixture.runtime.unitPinsTrackingTopology());
+                    fixture.own.retired = true;
+                    assertFalse(fixture.runtime.unitPinsTrackingTopology());
+                } finally {
+                    fixture.releaseUnit(worker);
+                }
+            });
+        }
+    }
+
+    @Test
+    void trackerPagesUseTheSampledIslandModeAndFallBackOnTheOwner() throws Exception {
+        try (Fixture fixture = new Fixture()) {
+            var pool = new RegionWorkerPool(2);
+            var done = new FutureTask<Void>(() -> {
+                var owner = (RegionWorkerThread) Thread.currentThread();
+                fixture.claimUnit(owner);
+                try {
+                    FabroliaConfig.islandEntityParallel = true;
+                    try (var scope = IslandEntityPhaseScope.enter(fixture.runtime, fixture.own)) {
+                        scope.parallelCalculations = false; // The already-admitted unit sampled off.
+                        assertTrackerSnapshotFallsBackToOwner(owner);
+                    }
+
+                    FabroliaConfig.islandEntityParallel = false;
+                    assertNoDenseFanOut(owner);
+                    try (var scope = IslandEntityPhaseScope.enter(fixture.runtime, fixture.own)) {
+                        scope.parallelCalculations = true; // The already-admitted unit sampled on.
+                        assertTrackerPreparationFansOut(owner);
+
+                        FabroliaConfig.enableRegionThreading = false;
+                        assertNoDenseFanOut(owner);
+                        FabroliaConfig.enableRegionThreading = true;
+                        FabroliaConfig.disabled = true;
+                        assertNoDenseFanOut(owner);
+                    }
+                } finally {
+                    fixture.releaseUnit(owner);
+                }
+                return null;
+            });
+            pool.start();
+            try {
+                assertTrue(pool.enqueueUnit(done));
+                done.get(6, TimeUnit.SECONDS);
+            } finally {
+                pool.stop();
+            }
+        }
+    }
+
+    private static void assertTrackerSnapshotFallsBackToOwner(Thread owner) {
+        int entries = 32_768;
+        boolean[] offered = {false};
+        var tracker = Int2ObjectConcurrentHashMap.<Integer>withSharedSnapshots((size, stripes, prepare) -> {
+            assertSame(owner, Thread.currentThread());
+            offered[0] = true;
+            RegionWorkerThread.prepareTrackerPages(size, stripes,
+                    i -> fail("a serial island pass prepared a tracker stripe on the helper lane"));
+        });
+        for (int i = 0; i < entries; i++) tracker.put(i, Integer.valueOf(i));
+
+        var missing = new BitSet(entries);
+        missing.set(0, entries);
+        for (int entity : tracker.values()) {
+            assertTrue(missing.get(entity), "duplicate or unexpected tracker entity");
+            missing.clear(entity);
+        }
+        assertTrue(offered[0], "the cold snapshot must reach the production preparation seam");
+        assertTrue(missing.isEmpty(), "the owner must still capture every cold page");
+    }
+
+    private static void assertNoDenseFanOut(RegionWorkerThread owner) {
+        RegionWorkerThread.prepareTrackerPages(32_768, 7,
+                i -> fail("off mode still prepared tracker pages on the helper lane"));
+        assertFalse(owner.tryRankSensor(4, (from, to) -> fail("off mode still ranked sensor runs")));
+    }
+
+    private static void assertTrackerPreparationFansOut(Thread owner) {
+        int stripes = 7;
+        var visits = new AtomicIntegerArray(stripes);
+        var preparers = ConcurrentHashMap.<Thread>newKeySet();
+        var entered = new CountDownLatch(2);
+        RegionWorkerThread.prepareTrackerPages(32_768, stripes, i -> {
+            if (preparers.add(Thread.currentThread())) {
+                entered.countDown();
+                try {
+                    assertTrue(entered.await(3, TimeUnit.SECONDS),
+                            "the owner started preparing, but no helper entered");
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw new AssertionError(interrupted);
+                }
+            }
+            assertEquals(1, visits.incrementAndGet(i), "tracker stripe prepared twice");
+        });
+        assertTrue(preparers.stream().anyMatch(thread -> thread != owner),
+                "eligible dense preparation must reach a second worker");
+        for (int i = 0; i < stripes; i++) assertEquals(1, visits.get(i), "tracker stripe not joined");
     }
 
     @Test
@@ -420,8 +555,9 @@ class IslandEntityPhaseScopeTest {
         }
     }
 
-    @Test
-    void oversizedCutVisitsEveryEntityAndUnwindsBothClaimsOnPostFailure() throws Exception {
+    @ParameterizedTest(name = "parallel entity calculations: {0}")
+    @ValueSource(booleans = {false, true})
+    void oversizedCutVisitsEveryEntityAndUnwindsBothClaimsOnPostFailure(boolean parallel) throws Exception {
         try (Fixture f = new Fixture()) {
             PassCut cut = installCut(f);
             List<Object> trace = new ArrayList<>();
@@ -449,7 +585,7 @@ class IslandEntityPhaseScopeTest {
                         }
                     });
                     assertSame(primary, assertThrows(AssertionError.class,
-                            () -> f.runtime.tickIslandEntitiesInVanillaOrder(f.own)));
+                            () -> f.runtime.tickIslandEntitiesInVanillaOrder(f.own, parallel)));
                     assertSame(primary, assertThrows(AssertionError.class, RegionScheduler::throwWorkerFailureIfAny));
                     int n = members.size();
                     assertEquals(n + 4, trace.size());
@@ -473,8 +609,9 @@ class IslandEntityPhaseScopeTest {
         }
     }
 
-    @Test
-    void nestedPreHookCannotReplaceOuterVisitsOrReassignTheirCapturedPhases() throws Exception {
+    @ParameterizedTest(name = "parallel entity calculations: {0}")
+    @ValueSource(booleans = {false, true})
+    void nestedPreHookCannotReplaceOuterVisitsOrReassignTheirCapturedPhases(boolean parallel) throws Exception {
         try (Fixture f = new Fixture()) {
             PassCut cut = installCut(f);
             List<Object> trace = new ArrayList<>();
@@ -494,10 +631,10 @@ class IslandEntityPhaseScopeTest {
                             assertSame(r, worker.currentRegion);
                             trace.add(r == f.source ? "pre source" : "pre target");
                             if (r == f.source) {
-                                // The target hasn't been claimed by the outer pass yet.
-                                second.key = f.foreign.gridKey;
+                                // The unclaimed target is still the visit's captured phase after a same-island rekey.
+                                second.fabrolia$setRegionKey(f.source.gridKey);
                                 cut.entities = List.of(nested);
-                                f.runtime.tickIslandEntitiesInVanillaOrder(f.own);
+                                f.runtime.tickIslandEntitiesInVanillaOrder(f.own, parallel);
                             }
                         }
 
@@ -507,7 +644,7 @@ class IslandEntityPhaseScopeTest {
                             trace.add(r == f.source ? "post source" : "post target");
                         }
                     });
-                    f.runtime.tickIslandEntitiesInVanillaOrder(f.own);
+                    f.runtime.tickIslandEntitiesInVanillaOrder(f.own, parallel);
                     assertEquals(List.of("pre source", "pre target", 40, "post target",
                             "pre target", 30, 20, 10, "post source", "post target"), trace);
                     assertNull(worker.currentRegion);
@@ -515,7 +652,7 @@ class IslandEntityPhaseScopeTest {
                     assertEquals(0, f.target.activeClaimTransactions());
                     assertIdleVisitsReleased(worker);
                     trace.clear();
-                    f.runtime.tickIslandEntitiesInVanillaOrder(f.own);
+                    f.runtime.tickIslandEntitiesInVanillaOrder(f.own, parallel);
                     assertEquals(List.of("pre target", 40, "post target"), trace);
                     assertIdleVisitsReleased(worker);
                 } finally {
@@ -523,6 +660,115 @@ class IslandEntityPhaseScopeTest {
                     f.releaseUnit(worker);
                 }
             });
+        }
+    }
+
+    @ParameterizedTest(name = "parallel entity calculations: {0}")
+    @ValueSource(booleans = {false, true})
+    void reindexedForeignEntityKeepsItsTickForTheDestinationIsland(boolean parallel) throws Exception {
+        try (Fixture f = new Fixture()) {
+            PassCut cut = installCut(f, TickingChunkMap.create());
+            TransferProbe first = TransferProbe.indexed(f, 1, SOURCE);
+            TransferProbe moved = TransferProbe.indexed(f, 2, TARGET);
+            first.bodyOwner = f.source;
+            first.afterTick = () -> {
+                moved.chunk = ChunkPos.containing(FOREIGN);
+                f.runtime.reindexTeleportedTree(moved);
+                moved.bodyOwner = f.foreign;
+            };
+            cut.entities = List.of(first, moved);
+            markQueueJoined(f.other.domain, f.own.domain.epoch);
+
+            onWorker(() -> {
+                var worker = (RegionWorkerThread) Thread.currentThread();
+                f.claimUnit(worker);
+                try {
+                    f.runtime.tickIslandEntitiesInVanillaOrder(f.own, parallel);
+                } finally {
+                    f.releaseUnit(worker);
+                }
+                assertEquals(1, first.ticks, "the earlier body performed the transfer");
+                assertEquals(f.foreign.gridKey, moved.fabrolia$getRegionKey());
+                assertFalse(f.target.entities.contains(moved));
+                assertTrue(f.foreign.entities.contains(moved));
+                assertEquals(0, moved.ticks, "the old cut cannot run the transferred body");
+                assertEquals(Long.MIN_VALUE, moved.marked, "the old cut cannot spend a tick token");
+
+                f.claimUnit(worker, f.other);
+                try {
+                    f.runtime.tickIslandEntitiesInVanillaOrder(f.other, parallel);
+                } finally {
+                    f.releaseUnit(worker, f.other);
+                }
+                assertEquals(1, moved.ticks, "the destination island still owes this body a tick");
+                assertEquals(f.other.domain.tickToken(), moved.marked);
+            });
+        }
+    }
+
+    @ParameterizedTest(name = "parallel entity calculations: {0}")
+    @ValueSource(booleans = {false, true})
+    void initialEntityClaimWaitsForAnUngroupedHaloDoneSeal(boolean parallel) throws Exception {
+        try (Fixture f = new Fixture()) {
+            PassCut cut = installCut(f);
+            List<Object> trace = new ArrayList<>();
+            cut.entities = List.of(VisitProbe.at(1, f.target, 8, trace));
+            EpochDomain domain = f.own.domain;
+            long epoch = domain.epoch;
+            f.target.groupedEpoch = epoch - 1;
+            f.target.doneEpoch = epoch;
+            CountDownLatch retryReached = new CountDownLatch(1);
+            var joined = new CompletableFuture<Void>() {
+                private int checks;
+
+                @Override public boolean isDone() {
+                    // Scope entry and the first claim each authenticate against this join.
+                    // Keep the actual seal held until the retry authenticates too.
+                    if (++checks == 3) retryReached.countDown();
+                    return super.isDone();
+                }
+            };
+            joined.complete(null);
+            domain.islandEntityQueueBarrier = joined;
+
+            FutureTask<Void> pass = new FutureTask<>(() -> {
+                var worker = (RegionWorkerThread) Thread.currentThread();
+                f.claimUnit(worker);
+                try {
+                    f.runtime.tickIslandEntitiesInVanillaOrder(f.own, parallel);
+                } finally {
+                    f.releaseUnit(worker);
+                }
+                return null;
+            });
+            Thread coordinator = new RegionWorkerThread(pass, "island-entity-seal-regression");
+            coordinator.setDaemon(true);
+            try {
+                assertAll(
+                        () -> {
+                            synchronized (f.target.admissionLock) {
+                                assertTrue(f.target.tryBeginDoneSeal(epoch));
+                                try {
+                                    coordinator.start();
+                                    assertTrue(retryReached.await(5, TimeUnit.SECONDS),
+                                            "the first entity claim did not retry the in-flight seal");
+                                    f.target.commitDoneSeal(domain, epoch);
+                                } finally {
+                                    f.target.releaseDoneSeal();
+                                }
+                            }
+                        },
+                        () -> pass.get(5, TimeUnit.SECONDS));
+            } finally {
+                coordinator.interrupt();
+                coordinator.join(5_000L);
+            }
+            assertFalse(coordinator.isAlive());
+            assertEquals(List.of(1), trace);
+            assertEquals(epoch, f.target.entityEpoch);
+            assertTrue(f.target.hasSealedDone(epoch));
+            assertNull(f.target.currentWorker());
+            assertEquals(0, f.target.activeClaimTransactions());
         }
     }
 
@@ -536,11 +782,21 @@ class IslandEntityPhaseScopeTest {
         }
     }
 
+    private static void markQueueJoined(EpochDomain domain, long epoch) {
+        domain.epoch = domain.dispatchedEpoch = domain.entityDispatchCutEpoch = epoch;
+        domain.queueOnlyEntityEpoch = domain.islandEntityQueueEpoch = epoch;
+        domain.islandEntityQueueBarrier = CompletableFuture.completedFuture(null);
+    }
+
     private static PassCut installCut(Fixture f) throws Exception {
+        return installCut(f, (ChunkMap) unsafe().allocateInstance(ChunkMap.class));
+    }
+
+    private static PassCut installCut(Fixture f, ChunkMap map) throws Exception {
         PassCut cut = new PassCut();
         set(ServerLevel.class, f.level, "entityTickList", cut);
         var chunks = (ServerChunkCache) unsafe().allocateInstance(ServerChunkCache.class);
-        set(ServerChunkCache.class, chunks, "chunkMap", unsafe().allocateInstance(ChunkMap.class));
+        set(ServerChunkCache.class, chunks, "chunkMap", map);
         set(ServerLevel.class, f.level, "chunkSource", chunks);
         f.level.rate = new TickRateManager();
         return cut;
@@ -573,12 +829,113 @@ class IslandEntityPhaseScopeTest {
         @Override public long fabrolia$getRegionKey() { return key; }
         @Override public void fabrolia$setRegionKey(long key) { this.key = key; }
         @Override public boolean fabrolia$tryMarkRegionTick(long token) {
-            assertSame(capturedRegion, ((RegionWorkerThread) Thread.currentThread()).currentRegion);
+            var worker = (RegionWorkerThread) Thread.currentThread();
+            assertSame(capturedRegion, worker.currentRegion);
+            assertSame(worker, capturedRegion.currentWorker());
             trace.add(getId());
             return false;
         }
         @Override public boolean fabrolia$carryRegionTickMark(long from, long to) {
             throw new AssertionError("unexpected carry");
+        }
+    }
+
+    private static final class TransferProbe extends ItemEntity implements RegionKeyed, ParallelProcessor.TickGuard {
+        private TestLevel world;
+        private ChunkPos chunk;
+        private Region bodyOwner;
+        private EntityTickLease lease;
+        private Runnable afterTick;
+        private long key;
+        private long marked;
+        private byte syncCache;
+        private int ticks;
+
+        private TransferProbe() { super(null, null); }
+
+        static TransferProbe indexed(Fixture f, int id, BlockPos pos) throws Exception {
+            var probe = (TransferProbe) unsafe().allocateInstance(TransferProbe.class);
+            set(Entity.class, probe, "passengers", ImmutableList.of());
+            probe.setId(id);
+            probe.world = f.level;
+            probe.chunk = ChunkPos.containing(pos);
+            probe.lease = new EntityTickLease();
+            probe.key = NO_REGION;
+            probe.marked = Long.MIN_VALUE;
+            probe.syncCache = -1;
+            f.runtime.indexAdd(probe);
+            return probe;
+        }
+
+        @Override public ChunkPos chunkPosition() {
+            if (bodyOwner != null) {
+                assertSame(bodyOwner, ((RegionWorkerThread) Thread.currentThread()).currentRegion,
+                        "the former owner touched the transferred body's chunk");
+            }
+            return chunk;
+        }
+
+        @Override public void tick() {
+            var worker = (RegionWorkerThread) Thread.currentThread();
+            assertSame(bodyOwner, worker.currentRegion);
+            assertSame(worker, bodyOwner.currentWorker());
+            ticks++;
+            if (afterTick != null) afterTick.run();
+        }
+
+        @Override public Level level() { return world; }
+        @Override public EntityType<? extends ItemEntity> getType() { return EntityTypes.ITEM; }
+        @Override public EntityTickLease fabrolia$tickLease() { return lease; }
+        @Override public byte fabrolia$getSyncCache() { return syncCache; }
+        @Override public void fabrolia$setSyncCache(byte value) { syncCache = value; }
+        @Override public long fabrolia$getRegionKey() { return key; }
+        @Override public void fabrolia$setRegionKey(long key) { this.key = key; }
+        @Override public boolean fabrolia$tryMarkRegionTick(long token) {
+            if (marked == token) return false;
+            marked = token;
+            return true;
+        }
+        @Override public boolean fabrolia$carryRegionTickMark(long from, long to) {
+            if (marked != from) return false;
+            marked = to;
+            return true;
+        }
+    }
+
+    private static final class TickingChunkMap extends ChunkMap {
+        private TickingDistance distance;
+        private ChunkHolder holder;
+
+        private TickingChunkMap() { super(null, null, null, null, null, null, null, null, null, null, 0, false); }
+
+        static TickingChunkMap create() throws InstantiationException {
+            var map = (TickingChunkMap) unsafe().allocateInstance(TickingChunkMap.class);
+            map.distance = (TickingDistance) unsafe().allocateInstance(TickingDistance.class);
+            var holder = (FullHolder) unsafe().allocateInstance(FullHolder.class);
+            holder.chunk = (LevelChunk) unsafe().allocateInstance(LevelChunk.class);
+            map.holder = holder;
+            return map;
+        }
+
+        @Override public net.minecraft.server.level.DistanceManager getDistanceManager() { return distance; }
+        @Override protected ChunkHolder getVisibleChunkIfPresent(long key) { return holder; }
+    }
+
+    private static final class TickingDistance extends DistanceManager {
+        private TickingDistance() { super(null, Runnable::run, Runnable::run); }
+        @Override public boolean inEntityTickingRange(long key) { return true; }
+        @Override protected boolean isChunkToRemove(long key) { throw new AssertionError(); }
+        @Override protected ChunkHolder getChunk(long key) { throw new AssertionError(); }
+        @Override protected ChunkHolder updateChunkScheduling(long key, int level, ChunkHolder chunk, int oldLevel) {
+            throw new AssertionError();
+        }
+    }
+
+    private static final class FullHolder extends ChunkHolder {
+        private LevelChunk chunk;
+        private FullHolder() { super(null, 0, null, null, null, null); }
+        @Override public ChunkAccess getChunkIfPresent(ChunkStatus status) {
+            return status == ChunkStatus.FULL ? chunk : null;
         }
     }
 
@@ -679,8 +1036,10 @@ class IslandEntityPhaseScopeTest {
         final Map<ServerLevel, RegionizedServer> levels;
         final Object previousActive = get(RegionScheduler.class, null, "active");
         final Object previousGrid = get(RegionScheduler.class, null, "grid");
+        final Object previousFailure = get(RegionScheduler.class, null, "orphanFatalFailure");
         final boolean previousDisabled = FabroliaConfig.disabled;
         final boolean previousThreading = FabroliaConfig.enableRegionThreading;
+        final boolean previousParallel = FabroliaConfig.islandEntityParallel;
         final boolean previousGuard = FabroliaConfig.fabroliaRedstoneCrossRegionGuard;
 
         @SuppressWarnings("unchecked")
@@ -696,11 +1055,8 @@ class IslandEntityPhaseScopeTest {
             source = runtime.regionizer().regionForGridKey(runtime.regionizer().grid.keyFor(0, 0));
             target = runtime.regionizer().regionForGridKey(runtime.regionizer().grid.keyFor(8, 0));
             foreign = runtime.regionizer().regionForGridKey(runtime.regionizer().grid.keyFor(24, 0));
-            EpochDomain domain = own.domain;
-            domain.epoch = domain.dispatchedEpoch = domain.entityDispatchCutEpoch = 8;
-            domain.queueOnlyEntityEpoch = domain.islandEntityQueueEpoch = 8;
-            domain.islandEntityQueueBarrier = CompletableFuture.completedFuture(null);
-            runtime.asyncActive = true;
+            markQueueJoined(own.domain, 8);
+            set(RegionScheduler.class, null, "orphanFatalFailure", null);
             levels.put(level, runtime);
             levels.put(otherLevel, otherRuntime);
             set(RegionScheduler.class, null, "active", true);
@@ -710,18 +1066,22 @@ class IslandEntityPhaseScopeTest {
             FabroliaConfig.fabroliaRedstoneCrossRegionGuard = true;
         }
 
-        void claimUnit(RegionWorkerThread worker) {
-            worker.currentDomain = own.domain;
-            assertTrue(own.unitClaim.compareAndSet(false, true));
-            own.noteClaim("exclusive-entity-scope-regression");
+        void claimUnit(RegionWorkerThread worker) { claimUnit(worker, own); }
+
+        void claimUnit(RegionWorkerThread worker, IslandRegistry.PIsland island) {
+            worker.currentDomain = island.domain;
+            assertTrue(island.unitClaim.compareAndSet(false, true));
+            island.noteClaim("exclusive-entity-scope-regression");
         }
 
-        void releaseUnit(RegionWorkerThread worker) {
+        void releaseUnit(RegionWorkerThread worker) { releaseUnit(worker, own); }
+
+        void releaseUnit(RegionWorkerThread worker, IslandRegistry.PIsland island) {
             assertNull(worker.exclusiveEntityPhase, "scope leaked after its entity pass");
             worker.currentRegion = null;
             worker.currentDomain = null;
-            own.clearClaim();
-            own.unitClaim.set(false);
+            island.clearClaim();
+            island.unitClaim.set(false);
         }
 
         @Override
@@ -730,8 +1090,10 @@ class IslandEntityPhaseScopeTest {
             levels.remove(otherLevel, otherRuntime);
             set(RegionScheduler.class, null, "active", previousActive);
             set(RegionScheduler.class, null, "grid", previousGrid);
+            set(RegionScheduler.class, null, "orphanFatalFailure", previousFailure);
             FabroliaConfig.disabled = previousDisabled;
             FabroliaConfig.enableRegionThreading = previousThreading;
+            FabroliaConfig.islandEntityParallel = previousParallel;
             FabroliaConfig.fabroliaRedstoneCrossRegionGuard = previousGuard;
         }
     }
@@ -767,6 +1129,7 @@ class IslandEntityPhaseScopeTest {
         @Override public GameRules getGameRules() { return rules; }
         @Override public RandomSource getRandom() { return random; }
         @Override public int getNextEntityId() { return ++ids; }
+        @Override public void tickNonPassenger(Entity entity) { entity.tick(); }
         @Override public BlockState getBlockState(BlockPos pos) { return block; }
         @Override public boolean addFreshEntity(Entity entity) { entities.add(entity); return true; }
         @Override public boolean setBlock(BlockPos pos, BlockState state, int flags, int recursion) {

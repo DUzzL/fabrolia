@@ -195,6 +195,12 @@ public final class CopperIslandClaims {
             return !missed;
         }
 
+        /** Only real extra claims are bound to the admitting thread. An empty
+         * preflight window has no other holders to rebind or lend to Main. */
+        boolean requiresPhysicalOwner() {
+            return !owners.isEmpty();
+        }
+
         @Override public void close() {
             Throwable failure = null;
             for (int i = owners.size() - 1; i >= 0; i--) {

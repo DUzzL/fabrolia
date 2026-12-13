@@ -130,6 +130,23 @@ class ListenerSkipExecutionTest {
     }
 
     @Test
+    void theGlobalPassDoesNotDuplicateTheEntityBodyAlreadyOwedByAHandoff() throws Exception {
+        try (AsyncFixture f = new AsyncFixture()) {
+            assertTrue(f.state.session.attach(f.owner));
+            assertTrue(f.state.session.beginMainHandoff(f.owner).isPresent());
+            f.noteSkip();
+            synchronized (f.state) {
+                call("oweHandoffTickLocked", new Class<?>[]{
+                        AsyncIslandPlayerTicks.PlayerState.class, ServerPlayer.class}, f.state, f.player);
+            }
+
+            assertTrue(AsyncIslandPlayerTicks.deferGlobalPassPlayerTick(f.player));
+            f.assertEntityBodyThenListenerTick();
+            assertEquals(2, f.state.mainIngress.size(), "there is one entity body and one listener tick of T");
+        }
+    }
+
+    @Test
     void pathE_aDeferredFallbackQueuesTheSkippedListenerTickBehindItsEntityBody() throws Exception {
         assertTrue(state.session.attach(owner));
         noteSkip();

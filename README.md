@@ -15,8 +15,17 @@ in different places is limited by a single core. Fabrolia splits every dimension
 into regions of 8×8 chunks. Loaded regions that touch form an **island**, for
 example a player's base and everything around it. By default each island ticks
 on its own clock. Different islands can tick entities, block entities and
-scheduled ticks at the same time. Within one island the default entity pass
-follows vanilla insertion order.
+scheduled ticks at the same time. Within one island both entity modes follow
+vanilla insertion order. The island drains the region queues before taking the
+entity list, so an entity added during the pass cannot tick out of turn.
+
+Islands share a bounded set of workers. If an island is waiting for its regions,
+its worker can run ready work from another region. At most one island tick per
+worker is admitted across the pool, including ticks waiting for regions. That
+leaves capacity to finish those ticks even when other islands are waiting for
+a command on the main thread. Large nearest-entity searches use the same workers
+to rank positions; the entity's owner still chooses the target. No extra JVM
+arguments are needed.
 
 A copper golem can remember a chest after a teleport to another island. When its
 next turn needs both islands, the worker reserves the chest's island before it
@@ -79,7 +88,7 @@ Everyone:
 | `/fabrolia` | Lists the commands you may use. |
 | `/fabrolia regions here` | TPS of the island you stand on. |
 | `/fabrolia regions tps` | Shows main thread and island TPS above the hotbar (toggle). |
-| `/fabrolia regions` | Overview: main thread TPS, islands, regions and entities per dimension. |
+| `/fabrolia regions` | Main thread TPS, islands, regions, entities, and scheduler activity since the regional pool started. |
 | `/fabrolia regions list` | Every island on one line. |
 | `/fabrolia regions top [count] [mspt\|maxmspt\|lag\|tps]` | The slowest islands. |
 | `/fabrolia stats` | Mod status and enabled features. |
@@ -91,7 +100,7 @@ Operators:
 | --- | --- | --- |
 | `/fabrolia regions player <player>` | 2 | TPS where another player is. |
 | `/fabrolia regions playerticks [on\|off]` | 4 | Select the player venue for independent-clock mode. |
-| `/fabrolia regions islandentities [vanilla\|parallel]` | 4 | Choose entity order inside an autonomous island; does not change the shared-clock pass. |
+| `/fabrolia regions islandentities [vanilla\|parallel]` | 4 | Use serial or adaptive parallel calculations from the next island tick. Neither mode changes tick order. |
 | `/fabrolia regions on\|off\|toggle` | 4 | Region threading on or off. |
 | `/fabrolia regions rate here <tps>` | 4 | Change an autonomous island's rate. With a shared clock use vanilla `/tick rate`. |
 | `/fabrolia regions sprint here <ticks>` | 4 | Advance an autonomous island by a tick count. With a shared clock use vanilla `/tick sprint`. |
@@ -119,7 +128,7 @@ With Carpet, `/log tps` shows the main thread and the island you are on.
 | `enableRegionThreading` | `true` | Enable regional workers; does not select the clock. |
 | `enablePlayerTickActor` | `true` | Tick eligible players on their own island in independent-clock mode. |
 | `regionWorkerCount` | `-1` | Worker threads; `-1` uses the core count minus two. |
-| `islandEntityParallel` | `false` | Parallel entity ticking inside one island. |
+| `islandEntityParallel` | `true` | Allow workers to share Java AI sensor sorts (2,048+ candidates), tracker page preparation and C2ME holder probes. The island owner runs entity ticks and callbacks in tick-list order. `false` keeps these calculations on the calling thread. |
 | `fabroliaCrossDimCoupling` | `true` | Overworld and Nether islands that overlap share one clock anchor. |
 | `synchronizedEntities` | TNT, item, XP orb | Entity types ticked serially; used only with `enableRegionThreading = false`. |
 | `maxThreads` | `-1` | Threads of the helper pool; `-1` uses the core count. |
@@ -322,6 +331,8 @@ their ID gap from 1 to 2. Measured rates are in the release notes.
    detectors refresh one slot after Main's frame, while Main's own detectors
    refresh inside it. The relation of world time to the slot grid also drifts
    with missed or slow Main frames.
+
+### Flat ticks and owner callbacks
 
 With Fabrolia enabled and region threading off, the entity list is taken after the flat spawn jobs finish.
 If that list contains a copper golem (including a passenger), its entire pass runs in

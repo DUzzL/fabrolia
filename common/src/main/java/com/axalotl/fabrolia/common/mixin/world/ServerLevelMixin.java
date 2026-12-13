@@ -3,7 +3,6 @@ package com.axalotl.fabrolia.common.mixin.world;
 import com.axalotl.fabrolia.common.ParallelProcessor;
 import com.axalotl.fabrolia.common.config.FabroliaConfig;
 import com.axalotl.fabrolia.common.parallelised.utils.FabroliaNavigationBatch;
-import com.axalotl.fabrolia.common.regions.FlatEntityTickListAccess;
 import com.axalotl.fabrolia.common.regions.RegionScheduler;
 import com.axalotl.fabrolia.api.utils.ConcurrentCollections;
 import com.axalotl.fabrolia.api.utils.SnapshotList;
@@ -62,6 +61,7 @@ import net.minecraft.world.TickRateManager;
 import com.axalotl.fabrolia.common.utils.SpawnFutureTaker;
 import com.axalotl.fabrolia.common.regions.FabroliaLocks;
 import com.axalotl.fabrolia.common.regions.FailStops;
+import com.axalotl.fabrolia.common.regions.FlatEntityTickListAccess;
 
 @SuppressWarnings("all")
 @Mixin(value = ServerLevel.class, priority = 1500)

@@ -97,6 +97,64 @@ class RegionPreparationRoutedCommandTest {
     }
 
     @Test
+    void signCommandCorrectsForeignPositionBeforeReturningTheNestedFence() throws Exception {
+        try (Fixture f = new Fixture(PacketLevel.class, 1, new long[]{3L})) {
+            var unsafe = (sun.misc.Unsafe) get(sun.misc.Unsafe.class, null, "theUnsafe");
+            var actor = (net.minecraft.server.level.ServerPlayer) unsafe.allocateInstance(
+                    net.minecraft.server.level.ServerPlayer.class);
+            var listener = (PacketListener) unsafe.allocateInstance(PacketListener.class);
+            listener.received = new java.util.ArrayList<>();
+            listener.player = actor;
+            actor.connection = listener;
+            set(Entity.class, actor, "level", f.level);
+            BlockPos local = new BlockPos(1, 70, 1);
+            BlockPos remote = new BlockPos(384, 70, 1);
+            var committed = new it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<EpochDomain>();
+            committed.put(f.runtime.regionizer().grid.keyFor(ChunkPos.pack(local)), f.island.domain);
+            committed.put(f.runtime.regionizer().grid.keyFor(ChunkPos.pack(remote)), f.extra.getFirst().domain);
+            set(RegionizedServer.class, f.runtime, "cellDomainSnapshot", committed);
+            f.pool.start();
+            IslandCommands.mainClaim(f.island);
+            try {
+                MainPacketBlockCorrections.run(actor, f.level, () -> {
+                    MainPacketBlockCorrections.record(f.level, local);
+                    assertTrue(IslandCommands.quiesceAllExcept(null));
+                    try {
+                        MainPacketBlockCorrections.record(f.level, remote);
+                    } finally {
+                        IslandCommands.releaseAllExcept();
+                    }
+                    assertFalse(f.extra.getFirst().unitClaim.get());
+                    assertEquals(List.of(remote), listener.received);
+                });
+                assertEquals(List.of(remote, local), listener.received);
+            } finally {
+                IslandCommands.mainRelease(f.island);
+            }
+        }
+    }
+
+    private static final class PacketLevel extends ServerLevel {
+        private PacketLevel() { super(null, null, null, null, null, null, List.of(), false); }
+
+        @Override public net.minecraft.world.level.block.state.BlockState getBlockState(BlockPos pos) {
+            var runtime = RegionScheduler.forLevel(this);
+            assertTrue(runtime.currentThreadHoldsAllClaims()
+                    || IslandCommands.mainHolds(runtime.islandOwnerOfChunk(ChunkPos.pack(pos))));
+            return net.minecraft.world.level.block.Blocks.STONE.defaultBlockState();
+        }
+    }
+
+    private static final class PacketListener extends net.minecraft.server.network.ServerGamePacketListenerImpl {
+        List<BlockPos> received;
+        private PacketListener() { super(null, null, null, null); }
+
+        @Override public void send(net.minecraft.network.protocol.Packet<?> packet) {
+            received.add(((net.minecraft.network.protocol.game.ClientboundBlockUpdatePacket) packet).getPos());
+        }
+    }
+
+    @Test
     void offIntentCannotRemovePublishedOwnershipFromTheCommandFence() throws Exception {
         try (Fixture f = new Fixture()) {
             f.pool.start();
@@ -127,6 +185,141 @@ class RegionPreparationRoutedCommandTest {
                 IslandCommands.releaseAllExcept();
                 f.pool.stop();
             }
+        }
+    }
+
+    @Test
+    void boundedFenceBorrowsAUnitParkedForThePlayerOrderWithItsWindow() throws Throwable {
+        // A unit parked before its entity phase for the player order stands at a phase
+        // boundary: it acknowledges every frame (parkedUnitFence), so a bounded fence that is
+        // not the routed batch's own borrows its claim and its copper window instead of
+        // waiting for the park to end.
+        try (Fixture f = new Fixture(ServerLevel.class, 1, new long[]{3L})) {
+            var chest = f.extra.getFirst();
+            CountDownLatch parked = new CountDownLatch(1);
+            CountDownLatch done = new CountDownLatch(1);
+            AtomicBoolean resume = new AtomicBoolean();
+            AtomicReference<Throwable> failure = new AtomicReference<>();
+            AtomicReference<IslandCommands.UnitPark> outcome = new AtomicReference<>();
+            var frames = new java.util.concurrent.atomic.LongAdder();
+            f.pool.start();
+            assertTrue(f.pool.enqueueUnit(() -> {
+                RegionWorkerThread worker = (RegionWorkerThread) Thread.currentThread();
+                try (var window = new CopperIslandClaims.Window(f.island, false)) {
+                    assertTrue(f.island.tryClaimAutonomousWork());
+                    f.island.noteClaim("player order");
+                    worker.currentDomain = f.island.domain;
+                    assertTrue(window.test(chest));
+                    f.island.playerOrderParked = true;
+                    parked.countDown();
+                    outcome.set(IslandCommands.parkUnitUntil(f.runtime, f.island, resume::get,
+                            System.nanoTime() + TimeUnit.SECONDS.toNanos(2), frames, null, false, null, null));
+                } catch (Throwable thrown) {
+                    failure.set(thrown);
+                } finally {
+                    f.island.playerOrderParked = false;
+                    worker.currentDomain = null;
+                    f.island.clearClaim();
+                    f.island.unitClaim.set(false);
+                    done.countDown();
+                }
+            }));
+            await(parked, "missing parked unit");
+            withPoolDeadline(f, () -> {
+                assertTrue(IslandCommands.quiesceAllExcept(null, TimeUnit.SECONDS.toNanos(1)));
+                try {
+                    assertTrue(f.runtime.currentThreadHoldsAllClaims());
+                    assertTrue(IslandCommands.mainFenceOwns(f.island));
+                    assertTrue(IslandCommands.mainFenceOwns(chest));
+                    assertTrue(f.island.unitClaim.get());
+                    assertTrue(chest.unitClaim.get());
+                } finally {
+                    IslandCommands.releaseAllExcept();
+                }
+                resume.set(true);
+                await(done, "player order never resumed");
+            });
+            assertNull(failure.get(), () -> String.valueOf(failure.get()));
+            assertEquals(IslandCommands.UnitPark.DONE, outcome.get());
+            assertEquals(1, frames.sum(), "the park acknowledged the bounded fence's one frame");
+            assertFalse(f.runtime.mainClaimsFenceActive());
+            assertFalse(chest.unitClaim.get());
+            assertFalse(f.island.unitClaim.get());
+        }
+    }
+
+    @Test
+    void boundedFenceStillReturnsAMissForRunningWork() throws Exception {
+        try (Fixture f = new Fixture()) {
+            f.pool.start();
+            assertTrue(f.island.tryClaimAutonomousWork());
+            try {
+                assertFalse(IslandCommands.quiesceAllExcept(null, 0L));
+                assertTrue(f.island.unitClaim.get());
+                assertFalse(f.runtime.mainClaimsFenceActive());
+                assertFalse(f.island.mainInterest());
+            } finally {
+                f.island.unitClaim.set(false);
+            }
+        }
+    }
+
+    @Test
+    void riddenBodyOfAWindowUnitRunsUnderTheRoutedBatchFenceInsteadOfALend() throws Throwable {
+        try (Fixture f = new Fixture(ServerLevel.class, 1, new long[]{3L, 6L})) {
+            var chest = f.extra.getFirst();
+            var third = f.extra.getLast();
+            var done = new CountDownLatch(1);
+            var failure = new AtomicReference<Throwable>();
+            var visits = new java.util.concurrent.atomic.AtomicInteger();
+            long windowBodies = IslandCommands.RIDDEN_LEND_WINDOW.sum();
+            long lent = IslandCommands.RIDDEN_LENT.sum();
+            f.pool.start();
+            assertTrue(f.pool.enqueueUnit(() -> {
+                RegionWorkerThread worker = (RegionWorkerThread) Thread.currentThread();
+                try (var window = new CopperIslandClaims.Window(f.island, false)) {
+                    assertTrue(f.island.tryClaimAutonomousWork());
+                    f.island.noteClaim("ridden root");
+                    worker.currentDomain = f.island.domain;
+                    assertTrue(window.test(chest));
+                    assertTrue(IslandCommands.routeEntityOrdinal(f.runtime, f.island, () -> {
+                        visits.incrementAndGet();
+                        assertSame(f.main, Thread.currentThread());
+                        // No lend: the window's claims stay on the parked coordinator and the
+                        // routed batch's own fence borrows all of them.
+                        assertNull(f.island.riddenLend);
+                        assertFalse(IslandCommands.mainHolds(f.island));
+                        assertFalse(IslandCommands.mainHolds(chest));
+                        assertSame(worker, f.island.claimHolder);
+                        assertSame(worker, chest.claimHolder);
+                        assertTrue(IslandCommands.mainFenceOwns(f.island));
+                        assertTrue(IslandCommands.mainFenceOwns(chest));
+                        assertTrue(IslandCommands.mainFenceOwns(third));
+                        return true;
+                    }));
+                    assertTrue(CopperIslandClaims.ownsExtra(chest, f.island));
+                    assertSame(worker, f.island.claimHolder);
+                    assertNull(f.island.riddenLend);
+                } catch (Throwable thrown) {
+                    failure.set(thrown);
+                } finally {
+                    worker.currentDomain = null;
+                    f.island.clearClaim();
+                    f.island.unitClaim.set(false);
+                    done.countDown();
+                }
+            }));
+            withPoolDeadline(f, () -> {
+                await(f.published, "ridden body not routed");
+                IslandCommands.drainRoutedBatch();
+                await(done, "ridden body did not return to its coordinator");
+            });
+            assertNull(failure.get(), () -> String.valueOf(failure.get()));
+            assertEquals(1, visits.get());
+            assertEquals(windowBodies + 1, IslandCommands.RIDDEN_LEND_WINDOW.sum());
+            assertEquals(lent, IslandCommands.RIDDEN_LENT.sum());
+            assertFalse(chest.unitClaim.get());
+            assertFalse(third.unitClaim.get());
         }
     }
 
