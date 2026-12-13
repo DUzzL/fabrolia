@@ -515,6 +515,30 @@ public final class NetherPortalPlayerAccess {
         return current.deferMetadata(operation);
     }
 
+    /**
+     * Capture a ChunkMap status change (leave or join a map) of {@code player} like
+     * {@link #deferMetadata}, and mark the player: its later section moves in the same body must
+     * follow the status change into the ordered tail ({@link #deferPlayerMove}).
+     */
+    public static boolean deferPlayerStatus(ServerPlayer player, Runnable operation) {
+        Reservation current = CURRENT.get();
+        if (current == null || current.metadata || current.inline) return false;
+        return current.deferPlayerStatus(player, operation);
+    }
+
+    /**
+     * Capture a ChunkMap section move of {@code player} only behind a status change of the same
+     * player already waiting in this transfer's tail. A move made before any such change (a
+     * dismount on the source side, ahead of the dimension change) still sees the map membership
+     * vanilla sees at that point and runs inline, at its vanilla position; replayed on Main after
+     * the worker's teleport it would read the destination position against the source map.
+     */
+    public static boolean deferPlayerMove(ServerPlayer player, Runnable operation) {
+        Reservation current = CURRENT.get();
+        if (current == null || current.metadata || current.inline) return false;
+        return current.deferPlayerMove(player, operation);
+    }
+
     /** The source list is a structural snapshot; only captured identities may be queried by vanilla. */
     public static List<ServerPlayer> spectatorCandidates(List<ServerPlayer> sourceSnapshot) {
         Reservation current = CURRENT.get();
@@ -585,6 +609,8 @@ public final class NetherPortalPlayerAccess {
         private List<SourceReference> sourceLocations;
         private final ArrayList<PlayerReservation> players = new ArrayList<>();
         private final ArrayList<Runnable> outbox = new ArrayList<>();
+        /** Players with a ChunkMap status change in {@link #outbox}; guarded by this monitor, cleared with it. */
+        private final IdentityHashMap<ServerPlayer, Boolean> statusDeferred = new IdentityHashMap<>();
         private final ArrayList<Entity> metadataArrivals = new ArrayList<>();
         private boolean metadataClosed;
         /** Closed with arrival readiness, independently of metadata drain and terminal cleanup. */
@@ -775,6 +801,20 @@ public final class NetherPortalPlayerAccess {
             return true;
         }
 
+        /** {@link #deferMetadata} for a ChunkMap status change; marks the player for its later moves. */
+        public synchronized boolean deferPlayerStatus(ServerPlayer player, Runnable operation) {
+            Objects.requireNonNull(player);
+            if (!deferMetadata(operation)) return false;
+            statusDeferred.put(player, Boolean.TRUE);
+            return true;
+        }
+
+        /** {@link #deferMetadata} for a section move, only behind a deferred status change of the same player. */
+        public synchronized boolean deferPlayerMove(ServerPlayer player, Runnable operation) {
+            if (!statusDeferred.containsKey(Objects.requireNonNull(player))) return false;
+            return deferMetadata(operation);
+        }
+
         private void drainOutbox() {
             for (int index = 0;; index++) {
                 Runnable operation;
@@ -937,6 +977,7 @@ public final class NetherPortalPlayerAccess {
             release.run();
             unregisterCaptured();
             outbox.clear();
+            statusDeferred.clear();
         }
 
         public void cancel(Throwable problem) {
@@ -958,6 +999,7 @@ public final class NetherPortalPlayerAccess {
                         if (failure == null && !disconnects.isEmpty()) {
                             unregisterCaptured();
                             outbox.clear();
+                            statusDeferred.clear();
                             if (!cancellationQueued) {
                                 cancellationQueued = true;
                                 publishDisconnect = true;
@@ -968,6 +1010,7 @@ public final class NetherPortalPlayerAccess {
                                 releaseMarkers(failure == null);
                             } finally {
                                 outbox.clear();
+                                statusDeferred.clear();
                                 disconnects.clear();
                                 disconnectOrder.clear();
                                 terminal = true;
