@@ -1047,11 +1047,17 @@ public final class IslandEntityTracking {
             synchronized (tracker) {
                 synchronized (pending.state) {
                     if (!pendingRealPlayerBeforeLateCurrentLocked(pending, island)) continue;
-                    if (!currentLivePlayerTrackerLocked(tracker, pending.player)
+                    if ((!currentLivePlayerTrackerLocked(tracker, pending.player)
                             || !pending.state.trackingPublication.matches(tracker, pending.owner)
                             || pending.state.trackingPublication.cadenceOwner() != island
                             || tracker.fabrolia$islandTrackingOwner() != island
-                            || !island.pendingEntityUpdates.contains(tracker)) {
+                            || !island.pendingEntityUpdates.contains(tracker))
+                            // The cadence proof is the precondition of runLate's
+                            // post-physics publication. A slot that hands its turn to
+                            // Main publishes nothing here; it decides that from the same
+                            // state, and the release binds it to that decision.
+                            && !AsyncIslandPlayerTicks.releaseTrackingToMainLateLocked(
+                            pending, island)) {
                         FailStops.<RuntimeException>rethrow(
                                 RegionScheduler.publishFatalAndSelectWinner(new IllegalStateException(
                                         "real-player late publication lost its admitted cadence: "

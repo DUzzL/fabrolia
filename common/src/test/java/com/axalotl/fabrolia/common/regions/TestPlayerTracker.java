@@ -15,6 +15,8 @@ final class TestPlayerTracker implements IslandTrackedEntityAccess {
     int pairingCommits;
     int lastMainTick = Integer.MIN_VALUE;
     Runnable onSend;
+    /** A test may retire this generation as ChunkMap's broadcastRemoved does. */
+    int trackingState = TRACKING_ACTIVE;
 
     TestPlayerTracker(ServerPlayer player, IslandRegistry.PIsland owner) {
         this.player = player;
@@ -22,7 +24,7 @@ final class TestPlayerTracker implements IslandTrackedEntityAccess {
     }
 
     @Override public Entity fabrolia$trackedEntity() { return player; }
-    @Override public int fabrolia$islandTrackingState() { return TRACKING_ACTIVE; }
+    @Override public int fabrolia$islandTrackingState() { return trackingState; }
     @Override public boolean fabrolia$hasIslandTrackingViewers() { return false; }
     @Override public boolean fabrolia$hasPendingIslandPairings() { return pairingsPending; }
     @Override public boolean fabrolia$queueIslandBulkPairingRefresh() { throw new AssertionError(); }

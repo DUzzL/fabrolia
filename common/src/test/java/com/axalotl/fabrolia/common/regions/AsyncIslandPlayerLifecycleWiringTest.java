@@ -713,6 +713,281 @@ final class AsyncIslandPlayerLifecycleWiringTest {
         }
     }
 
+    /**
+     * Pre-5 (runs f264-p4kick-dimnone-1, f264-p5cart-diag-1): a command-block minecart ticked
+     * after the player runs {@code execute in minecraft:the_nether run tp <player> ...}; Main runs
+     * the routed command between the player's halves. The Nether teleport retires the bound
+     * self tracker and registers a successor that no island cadence owns. The tracking snapshot
+     * before the late slot failed stop on it with "real-player late publication lost its
+     * admitted cadence", although that slot hands the turn to Main and publishes nothing on the
+     * island. Now the snapshot releases the tracker to that transfer, and Main runs the owed
+     * listener tick once.
+     */
+    @Test
+    void aCrossDimensionTeleportBetweenTheHalvesReleasesTheTrackerToTheMainLateTransfer()
+            throws Exception {
+        try (Fixture f = new Fixture()) {
+            var channel = new EmbeddedChannel();
+            try {
+                f.withIngressMain(() -> withTestClock(() -> {
+                    long source = 100L;
+                    MainClock.publishForTest(source, 0L, 50_000_000L);
+                    f.bindWire(channel);
+                    TestListener listener = (TestListener) f.player.connection;
+                    var effects = new ArrayList<String>();
+                    listener.tickBody = () -> effects.add("source L");
+                    TestPlayerTracker overworld = f.admittedTracker(effects);
+                    TestPlayerTracker nether = new TestPlayerTracker(f.player, null);
+                    nether.onSend = () -> effects.add("successor publication");
+                    long releases = AsyncIslandPlayerTicks.LATE_TRACKING_RELEASES.sum();
+                    long transfers = AsyncIslandPlayerTicks.MAIN_LATE_TRANSFERS.sum();
+                    long closes = AsyncIslandPlayerTicks.LATE_CLOSE_HANDOFFS.sum();
+                    try {
+                        f.onWorker(worker -> f.withCoordinatorClaim(worker, () -> {
+                            f.publishEarly(source);
+                            effects.add("source E");
+                            f.teleportToAnotherLevel(overworld, nether);
+                        }));
+                        // IslandTickUnit's barrier publication: the general flush, then runLate.
+                        f.onWorker(worker -> f.withCoordinatorClaim(worker,
+                                () -> IslandEntityTracking.flush(f.runtime, f.island)));
+                        assertEquals(releases + 1, AsyncIslandPlayerTicks.LATE_TRACKING_RELEASES.sum(),
+                                "the snapshot released the replaced tracker to the late slot's transfer");
+                        AsyncIslandPlayerTicks.PendingLate pending = f.player.state.pendingRealLate;
+                        assertNotNull(pending);
+                        assertTrue(pending.trackingReleasedToMainLate);
+                        f.onWorker(worker -> f.withCoordinatorClaim(worker,
+                                () -> AsyncIslandPlayerTicks.runLate(f.island)));
+                        assertEquals(transfers + 1, AsyncIslandPlayerTicks.MAIN_LATE_TRANSFERS.sum(),
+                                "the late slot handed the owed listener tick to Main");
+                        assertEquals(closes + 1, AsyncIslandPlayerTicks.LATE_CLOSE_HANDOFFS.sum());
+                        assertEquals(IslandPlayerTurnSession.Phase.MAIN_HANDOFF,
+                                f.player.state.session.view().phase());
+                        assertEquals(List.of("source E"), effects,
+                                "no listener tick and no publication ran on the source island");
+
+                        f.drainPlayerWork();
+                        assertEquals(IslandPlayerTurnSession.Phase.MAIN,
+                                f.player.state.session.view().phase());
+                        assertEquals(1, effects.stream().filter("source L"::equals).count(),
+                                "the owed listener tick ran exactly once, on Main");
+                        assertEquals("source E", effects.get(0));
+                        assertNull(f.player.state.pendingRealLate);
+                        assertEquals(0, overworld.publications, "the retired generation never published");
+                    } finally {
+                        IslandEntityTracking.unregisterPlayerTracker(nether);
+                        IslandEntityTracking.unregisterPlayerTracker(overworld);
+                    }
+                }));
+            } finally {
+                channel.finishAndReleaseAll();
+            }
+        }
+    }
+
+    /**
+     * Pre-5 guard: a same-level move off the island between the halves is also a Main
+     * transfer, but its tracker keeps the admitted cadence. The snapshot keeps it out of the
+     * general flush exactly as before, and nothing is released.
+     */
+    @Test
+    void aSameLevelMoveOffTheIslandKeepsItsAdmittedTrackerOutOfTheGeneralFlush() throws Exception {
+        try (Fixture f = new Fixture()) {
+            var channel = new EmbeddedChannel();
+            try {
+                f.withIngressMain(() -> withTestClock(() -> {
+                    long source = 100L;
+                    MainClock.publishForTest(source, 0L, 50_000_000L);
+                    f.bindWire(channel);
+                    TestListener listener = (TestListener) f.player.connection;
+                    var effects = new ArrayList<String>();
+                    listener.tickBody = () -> effects.add("source L");
+                    TestPlayerTracker tracker = f.admittedTracker(effects);
+                    long releases = AsyncIslandPlayerTicks.LATE_TRACKING_RELEASES.sum();
+                    long transfers = AsyncIslandPlayerTicks.MAIN_LATE_TRANSFERS.sum();
+                    try {
+                        f.onWorker(worker -> f.withCoordinatorClaim(worker, () -> {
+                            f.publishEarly(source);
+                            effects.add("source E");
+                            f.moveOffSource();
+                        }));
+                        f.onWorker(worker -> f.withCoordinatorClaim(worker,
+                                () -> IslandEntityTracking.flush(f.runtime, f.island)));
+                        assertEquals(List.of("source E"), effects,
+                                "the general flush did not publish the queued player's tracker");
+                        assertSame(f.island, tracker.fabrolia$islandTrackingOwner());
+                        assertTrue(f.island.pendingEntityUpdates.contains(tracker));
+                        assertEquals(releases, AsyncIslandPlayerTicks.LATE_TRACKING_RELEASES.sum());
+                        assertFalse(f.player.state.pendingRealLate.trackingReleasedToMainLate);
+                        f.onWorker(worker -> f.withCoordinatorClaim(worker,
+                                () -> AsyncIslandPlayerTicks.runLate(f.island)));
+                        assertEquals(transfers + 1, AsyncIslandPlayerTicks.MAIN_LATE_TRANSFERS.sum());
+                        assertEquals(IslandPlayerTurnSession.Phase.MAIN_HANDOFF,
+                                f.player.state.session.view().phase());
+                        f.drainPlayerWork();
+                        assertEquals(IslandPlayerTurnSession.Phase.MAIN,
+                                f.player.state.session.view().phase());
+                        assertEquals(1, effects.stream().filter("source L"::equals).count());
+                    } finally {
+                        IslandEntityTracking.unregisterPlayerTracker(tracker);
+                    }
+                }));
+            } finally {
+                channel.finishAndReleaseAll();
+            }
+        }
+    }
+
+    /**
+     * Pre-5 guard: the same replaced tracker without any recorded lifecycle cut is not a
+     * transfer. The late slot would run here and publish, so the snapshot still fails stop
+     * and names the legs that broke.
+     */
+    @Test
+    void aReplacedTrackerWithoutALifecycleCutStillFailsStop() throws Exception {
+        Fixture f = new Fixture();
+        Throwable[] selected = new Throwable[1];
+        try {
+            var channel = new EmbeddedChannel();
+            try {
+                f.withIngressMain(() -> withTestClock(() -> {
+                    long source = 100L;
+                    MainClock.publishForTest(source, 0L, 50_000_000L);
+                    f.bindWire(channel);
+                    var effects = new ArrayList<String>();
+                    ((TestListener) f.player.connection).tickBody = () -> effects.add("source L");
+                    TestPlayerTracker overworld = f.admittedTracker(effects);
+                    TestPlayerTracker nether = new TestPlayerTracker(f.player, null);
+                    long releases = AsyncIslandPlayerTicks.LATE_TRACKING_RELEASES.sum();
+                    try {
+                        f.onWorker(worker -> f.withCoordinatorClaim(worker, () -> {
+                            f.publishEarly(source);
+                            f.replaceTrackerInAnotherLevel(overworld, nether);
+                        }));
+                        var failure = assertThrows(java.util.concurrent.ExecutionException.class,
+                                () -> f.onWorker(worker -> f.withCoordinatorClaim(worker,
+                                        () -> IslandEntityTracking.flush(f.runtime, f.island))));
+                        selected[0] = failure.getCause();
+                        assertInstanceOf(IllegalStateException.class, failure.getCause());
+                        String message = failure.getCause().getMessage();
+                        assertTrue(message.startsWith(
+                                "real-player late publication lost its admitted cadence: "
+                                        + "player=test player phase=EARLY_DONE liveTracker=true"), message);
+                        assertTrue(message.contains(" binding=false boundTracker=none cadence=none "
+                                + "trackerOwner=none member=false invalidated=false audited=false "
+                                + "hard=false"), message);
+                        assertEquals(releases, AsyncIslandPlayerTicks.LATE_TRACKING_RELEASES.sum());
+                        assertFalse(f.player.state.pendingRealLate.trackingReleasedToMainLate);
+                        assertEquals(List.of(), effects);
+                    } finally {
+                        IslandEntityTracking.unregisterPlayerTracker(nether);
+                        IslandEntityTracking.unregisterPlayerTracker(overworld);
+                    }
+                }));
+            } finally {
+                channel.finishAndReleaseAll();
+            }
+        } finally {
+            closeAfterSelectedFailStop(f, selected[0]);
+        }
+    }
+
+    /**
+     * Pre-5 guard: the late slot enforces the snapshot's release. A released PendingLate whose
+     * slot would no longer transfer to Main (no lifecycle cut here) fails stop before any
+     * listener tick.
+     */
+    @Test
+    void aLateSlotThatWouldLeaveTheReleasedMainTransferFailsStop() throws Exception {
+        Fixture f = new Fixture();
+        Throwable[] selected = new Throwable[1];
+        try {
+            var channel = new EmbeddedChannel();
+            try {
+                f.withIngressMain(() -> withTestClock(() -> {
+                    long source = 100L;
+                    MainClock.publishForTest(source, 0L, 50_000_000L);
+                    f.bindWire(channel);
+                    var effects = new ArrayList<String>();
+                    ((TestListener) f.player.connection).tickBody = () -> effects.add("source L");
+                    long transfers = AsyncIslandPlayerTicks.MAIN_LATE_TRANSFERS.sum();
+                    f.onWorker(worker -> f.withCoordinatorClaim(worker, () -> {
+                        f.publishEarly(source);
+                        synchronized (f.player.state) {
+                            f.player.state.pendingRealLate.trackingReleasedToMainLate = true;
+                        }
+                    }));
+                    var failure = assertThrows(java.util.concurrent.ExecutionException.class,
+                            () -> f.onWorker(worker -> f.withCoordinatorClaim(worker,
+                                    () -> AsyncIslandPlayerTicks.runLate(f.island))));
+                    selected[0] = failure.getCause();
+                    assertEquals("A5 late slot left the Main transfer its tracking snapshot released",
+                            rootCause(failure).getMessage());
+                    assertEquals(List.of(), effects, "no listener tick ran");
+                    assertEquals(transfers, AsyncIslandPlayerTicks.MAIN_LATE_TRANSFERS.sum());
+                }));
+            } finally {
+                channel.finishAndReleaseAll();
+            }
+        } finally {
+            closeAfterSelectedFailStop(f, selected[0]);
+        }
+    }
+
+    /**
+     * A test that drove a fail-stop leaves W selected in its fixture pool, so the pool stops
+     * through its failed-generation cleanup and rethrows that W. Accept exactly that failure.
+     */
+    private static void closeAfterSelectedFailStop(Fixture f, Throwable selected) throws Exception {
+        try {
+            f.close();
+        } catch (Throwable thrown) {
+            boolean same = false;
+            for (Throwable cause = thrown; cause != null && !same; cause = cause.getCause()) {
+                same = cause == selected;
+            }
+            if (selected == null || !same) throw thrown;
+        }
+    }
+
+    /** Source pin: the late slot and the tracking snapshot take one shared route decision. */
+    @Test
+    void theTrackingSnapshotAndTheLateSlotShareOneRouteDecision() throws Exception {
+        String a5 = java.nio.file.Files.readString(java.nio.file.Path.of(
+                "src/main/java/com/axalotl/fabrolia/common/regions/AsyncIslandPlayerTicks.java"));
+        String tracking = java.nio.file.Files.readString(java.nio.file.Path.of(
+                "src/main/java/com/axalotl/fabrolia/common/regions/IslandEntityTracking.java"));
+        int late = a5.indexOf("private static boolean runOneLateBody(IslandRegistry.PIsland island)");
+        int route = a5.indexOf("LateSlotRoute route = lateSlotRouteLocked(pending, island);", late);
+        int released = a5.indexOf("if (trackingReleased && !mainLateTransfer) {", route);
+        int listener = a5.indexOf("pending.listener.tick();", released);
+        assertTrue(late > 0 && route > late && released > route && listener > released,
+                "the late slot decides through the shared route and enforces a release first");
+        int release = a5.indexOf("static boolean releaseTrackingToMainLateLocked(");
+        assertTrue(a5.indexOf("if (!lateSlotRouteLocked(pending, island).mainLateTransfer()) return false;",
+                release) > release, "a release is granted only for the slot's own Main transfer");
+        int snapshot = tracking.indexOf("snapshotPendingRealPlayerTrackers(\n");
+        int legs = tracking.indexOf("|| !island.pendingEntityUpdates.contains(tracker))", snapshot);
+        int ask = tracking.indexOf("&& !AsyncIslandPlayerTicks.releaseTrackingToMainLateLocked(", legs);
+        int fail = tracking.indexOf("\"real-player late publication lost its admitted cadence: \"", ask);
+        assertTrue(snapshot > 0 && legs > snapshot && ask > legs && fail > ask,
+                "the snapshot asks for a release only after the cadence legs failed, else fails stop");
+        assertEquals(2, countOf(a5, "lateSlotRouteLocked(pending, island)"),
+                "exactly the late slot and the release call the route");
+    }
+
+    private static int countOf(String text, String needle) {
+        int count = 0;
+        for (int at = text.indexOf(needle); at >= 0; at = text.indexOf(needle, at + 1)) count++;
+        return count;
+    }
+
+    private static Throwable rootCause(Throwable failure) {
+        Throwable cause = failure;
+        while (cause.getCause() != null && cause.getCause() != cause) cause = cause.getCause();
+        return cause;
+    }
+
     private static void withTestClock(CheckedBody body) throws Exception {
         Object previous = get(MainClock.class, null, "published");
         try {
@@ -1195,6 +1470,52 @@ final class AsyncIslandPlayerLifecycleWiringTest {
             position(128, 0, source.gridKey);
         }
 
+        /** The source turn's self tracker as admission leaves it: registered, bound, in the cadence. */
+        TestPlayerTracker admittedTracker(List<String> effects) {
+            TestPlayerTracker tracker = new TestPlayerTracker(player, island);
+            tracker.onSend = () -> effects.add("publication");
+            IslandEntityTracking.registerPlayerTracker(tracker);
+            synchronized (player.state) {
+                player.state.trackingPublication.admit(tracker, null, owner, island);
+            }
+            island.pendingEntityUpdates.add(tracker);
+            return tracker;
+        }
+
+        /**
+         * The old level's ChunkMap drops the player (broadcastRemoved retires the bound
+         * tracker generation), and the new level's TrackedEntity constructor registers its
+         * successor. Unlike a real teleport this records no lifecycle cut by itself.
+         */
+        void replaceTrackerInAnotherLevel(TestPlayerTracker old, TestPlayerTracker successor)
+                throws Exception {
+            synchronized (old) {
+                old.trackingState = IslandTrackedEntityAccess.TRACKING_RETIRED;
+                IslandEntityTracking.retire(old);
+            }
+            TestLevel nether = (TestLevel) unsafe().allocateInstance(TestLevel.class);
+            nether.server = level.getServer();
+            nether.dimensionKey = Level.NETHER;
+            player.localLevel = nether;
+            IslandEntityTracking.registerPlayerTracker(successor);
+        }
+
+        /**
+         * ServerPlayer.teleport to another level, run by a Main body between the halves: the
+         * teleport's hard lifecycle lease, the soft lease of its nested removeVehicle (the one
+         * the between-halves log names), then the tracker generation change.
+         */
+        void teleportToAnotherLevel(TestPlayerTracker old, TestPlayerTracker successor)
+                throws Exception {
+            AsyncIslandPlayerTicks.invalidateForLifecycleMutation(
+                    player, RegionalPlayerEntityTicksV2.LifecycleMutationKind.HARD_EXIT);
+            player.fabrolia$bumpPlayerLifecycleEpoch();
+            AsyncIslandPlayerTicks.invalidateForLifecycleMutation(
+                    player, RegionalPlayerEntityTicksV2.LifecycleMutationKind.SOFT_HANDOFF);
+            player.fabrolia$bumpPlayerLifecycleEpoch();
+            replaceTrackerInAnotherLevel(old, successor);
+        }
+
         Connection bindWire(EmbeddedChannel channel) throws Exception {
             Connection wire = new Connection(PacketFlow.SERVERBOUND);
             TestListener listener = (TestListener) player.connection;
@@ -1253,9 +1574,10 @@ final class AsyncIslandPlayerLifecycleWiringTest {
     private static final class TestLevel extends ServerLevel {
         MinecraftServer server;
         java.util.function.Consumer<Entity> tickProbe;
+        ResourceKey<Level> dimensionKey = Level.OVERWORLD;
         private TestLevel() { super(null, null, null, null, null, null, null, false); }
         @Override public MinecraftServer getServer() { return server; }
-        @Override public ResourceKey<Level> dimension() { return Level.OVERWORLD; }
+        @Override public ResourceKey<Level> dimension() { return dimensionKey == null ? Level.OVERWORLD : dimensionKey; }
         @Override public void tickNonPassenger(Entity entity) { tickProbe.accept(entity); }
     }
 
