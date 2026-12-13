@@ -4578,7 +4578,17 @@ public final class AsyncIslandPlayerTicks {
         // A listener tick of t queued behind an entity body of a player still in a Main handoff.
         if (landSkipHandoffs(server, t, false)) blocking = true;
         java.util.ArrayList<PlayerState> landed = null;
-        for (ServerPlayer player : server.getPlayerList().getPlayers()) {
+        // A landed ingress task runs vanilla and mod code that edits PlayerList.players: a respawn
+        // packet removes its player and appends the successor, a command kicks, bans or spawns
+        // players. A walk over the live list then fails with ConcurrentModificationException
+        // (owner crash 2026-12-12 20:19:19, pre1). Walk the players listed on entry. Once a task
+        // ran, skip a player that has left the list, as vanilla runs no packet of a removed
+        // player. A player that joined waits for the next landing; a respawn successor keeps the
+        // listener's PlayerState, which this walk has already visited.
+        List<ServerPlayer> listed = server.getPlayerList().getPlayers();
+        boolean ranIngress = false;
+        for (ServerPlayer player : listed.toArray(new ServerPlayer[0])) {
+            if (ranIngress && !listed.contains(player)) continue;
             if (!(player instanceof AsyncIslandPlayerAccess)) continue;
             PlayerState state = state(player);
             MainIngressTask task;
@@ -4596,6 +4606,7 @@ public final class AsyncIslandPlayerTicks {
                 if (owed || listenerQueued || player.isDeadOrDying()) blocking = true;
             }
             if (task != null) {
+                ranIngress = true;
                 task.run();
                 LANDED_INGRESS.increment();
             }
