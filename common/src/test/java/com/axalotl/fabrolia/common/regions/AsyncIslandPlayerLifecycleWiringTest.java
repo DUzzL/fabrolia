@@ -1160,6 +1160,101 @@ final class AsyncIslandPlayerLifecycleWiringTest {
     }
 
     /**
+     * Pre-5 review finding 1 (run f264-p5cf-dpdhop250-p5m2-1): a synchronous disconnect inside a
+     * fenced Main body between the halves is retained behind the island's entered late slot.
+     * Main's entity tracking, reaching the player's self tracker before the island's flush, took
+     * the retained disconnect for a teardown, detached the tracker, and the flush failed stop
+     * with "real-player late publication lost its admitted cadence". Main's active-owner handoff
+     * now asks {@code disconnectRetainedBehindIslandLateLocked}: true from the retention until the
+     * island closes its late slot, false once that slot left the island. This fixture's player
+     * is not an exact ServerPlayer: its late slot can close only through the Main transfer (a
+     * soft move off the island here), and Main's tracking route itself is checked live.
+     */
+    @Test
+    void aRetainedDisconnectLeavesTheTurnToItsIslandUntilItsLateSlotLeaves() throws Exception {
+        try (Fixture f = new Fixture()) {
+            var channel = new EmbeddedChannel();
+            try {
+                f.withIngressMain(() -> withTestClock(() -> {
+                    long t = 100L;
+                    MainClock.publishForTest(t, 0L, 50_000_000L);
+                    Connection wire = f.bindWire(channel);
+                    TestListener listener = (TestListener) f.player.connection;
+                    var effects = new ArrayList<String>();
+                    listener.tickBody = () -> effects.add("L");
+                    listener.disconnectBody = () -> effects.add("disconnect");
+                    TestPlayerTracker tracker = f.admittedTracker(effects);
+                    var state = f.player.state;
+                    var unparked = new java.util.concurrent.CountDownLatch(1);
+                    var mainChecked = new java.util.concurrent.CountDownLatch(1);
+                    try {
+                        var worker = f.submitWorker(owner -> f.withCoordinatorClaim(owner, () -> {
+                            var early = f.publishEarly(t);
+                            effects.add("E");
+                            f.moveOffSource();
+                            synchronized (state) {
+                                assertFalse(AsyncIslandPlayerTicks.disconnectRetainedBehindIslandLateLocked(state));
+                            }
+                            assertTrue(IslandCommands.routeFencedIslandBody(f.runtime, f.island,
+                                    "retained disconnect test", () -> {
+                                        wire.disconnect(new DisconnectionDetails(Component.literal("kicked")));
+                                        wire.handleDisconnection();
+                                        synchronized (state) {
+                                            assertTrue(state.mainDisconnectPending);
+                                            assertTrue(state.session.isAwaitingRealLate(early));
+                                            assertTrue(AsyncIslandPlayerTicks
+                                                    .disconnectRetainedBehindIslandLateLocked(state),
+                                                    "the disconnect waits behind the island's late slot");
+                                        }
+                                        return true;
+                                    }));
+                            // The rest of the unit (its block entities) runs before the flush.
+                            unparked.countDown();
+                            assertTrue(mainChecked.await(5, TimeUnit.SECONDS));
+                            IslandEntityTracking.flush(f.runtime, f.island);
+                            assertSame(f.island, tracker.fabrolia$islandTrackingOwner(),
+                                    "the island kept the tracker on its cadence through the flush");
+                            AsyncIslandPlayerTicks.runLate(f.island);
+                            assertEquals(early.turnToken(), state.session.view().ledger().lastTerminalToken());
+                            synchronized (state) {
+                                assertFalse(AsyncIslandPlayerTicks.disconnectRetainedBehindIslandLateLocked(state),
+                                        "the late slot left the island; the island no longer owns the turn");
+                            }
+                        }));
+                        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                        while (!IslandCommands.hasRoutedPending() && !worker.isDone()
+                                && System.nanoTime() < deadline) {
+                            Thread.onSpinWait();
+                        }
+                        if (worker.isDone()) worker.get(5, TimeUnit.SECONDS);
+                        IslandCommands.drainRoutedBatch();
+                        assertTrue(unparked.await(5, TimeUnit.SECONDS));
+                        synchronized (state) {
+                            // Main's view between the island's unpark and its flush.
+                            assertTrue(AsyncIslandPlayerTicks.disconnectRetainedBehindIslandLateLocked(state));
+                        }
+                        mainChecked.countDown();
+                        worker.get(5, TimeUnit.SECONDS);
+
+                        f.drainPlayerWork();
+                        assertEquals(List.of("E", "disconnect"), effects,
+                                "the closed channel skipped the owed listener tick; teardown ran once after it");
+                        assertEquals(IslandPlayerTurnSession.Phase.DISCONNECTED, state.session.view().phase());
+                        synchronized (state) {
+                            assertFalse(AsyncIslandPlayerTicks.disconnectRetainedBehindIslandLateLocked(state));
+                        }
+                    } finally {
+                        mainChecked.countDown();
+                        IslandEntityTracking.unregisterPlayerTracker(tracker);
+                    }
+                }));
+            } finally {
+                channel.finishAndReleaseAll();
+            }
+        }
+    }
+
+    /**
      * A test that drove a fail-stop leaves W selected in its fixture pool, so the pool stops
      * through its failed-generation cleanup and rethrows that W. Accept exactly that failure.
      */
