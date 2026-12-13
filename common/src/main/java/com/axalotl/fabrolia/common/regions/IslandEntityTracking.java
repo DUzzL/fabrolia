@@ -1054,7 +1054,8 @@ public final class IslandEntityTracking {
                             || !island.pendingEntityUpdates.contains(tracker)) {
                         FailStops.<RuntimeException>rethrow(
                                 RegionScheduler.publishFatalAndSelectWinner(new IllegalStateException(
-                                        "real-player late publication lost its admitted cadence")));
+                                        "real-player late publication lost its admitted cadence: "
+                                                + admittedCadenceLegsLocked(pending, tracker, island))));
                     }
                     if (snapshot == null) snapshot = new IdentityHashMap<>();
                     snapshot.put(tracker, Boolean.TRUE);
@@ -1062,6 +1063,35 @@ public final class IslandEntityTracking {
             }
         }
         return snapshot;
+    }
+
+    /**
+     * Names every leg of the snapshot's admitted-cadence proof and the lifecycle flags of the
+     * player; constant work, diagnosis only. Caller owns the tracker and the player state.
+     */
+    private static String admittedCadenceLegsLocked(
+            AsyncIslandPlayerTicks.PendingLate pending,
+            IslandTrackedEntityAccess tracker, IslandRegistry.PIsland island) {
+        var binding = pending.state.trackingPublication;
+        IslandRegistry.PIsland cadence = binding.cadenceOwner();
+        IslandRegistry.PIsland trackerOwner = tracker.fabrolia$islandTrackingOwner();
+        return "player=" + pending.player.getScoreboardName()
+                + " phase=" + pending.state.session.view().phase()
+                + " liveTracker=" + currentLivePlayerTrackerLocked(tracker, pending.player)
+                + " trackerState=" + tracker.fabrolia$islandTrackingState()
+                + " binding=" + binding.matches(tracker, pending.owner)
+                + " boundTracker=" + (binding.tracker() == null ? "none"
+                : binding.tracker() == tracker ? "this" : "other")
+                + " cadence=" + (cadence == null ? "none" : cadence == island ? "this" : "other")
+                + " trackerOwner=" + (trackerOwner == null ? "none"
+                : trackerOwner == island ? "this" : "other")
+                + " member=" + island.pendingEntityUpdates.contains(tracker)
+                + " invalidated=" + pending.state.lifecycleInvalidated
+                + " audited=" + pending.state.auditedLifecycleMutationPending
+                + " hard=" + pending.state.hardLifecycleExitPending
+                + " disconnect=" + pending.state.mainDisconnectPending
+                + " sameLevel=" + (pending.player.level() == island.domainLevel())
+                + " island=" + island.id;
     }
 
     /** True only for the exact queued EARLY_DONE token; caller owns its tracker. */
