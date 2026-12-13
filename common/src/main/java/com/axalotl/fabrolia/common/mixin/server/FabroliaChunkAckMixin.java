@@ -18,7 +18,8 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
  * <p>The ACK venue split itself lives around PlayerChunkSender's vanilla ACK
  * method so physical-Main execution composes with every other transformation
  * of that method (notably C2ME's TAIL). This listener mixin only binds the
- * sender and tears its bounded mailbox down with the connection.</p>
+ * sender and tears its bounded mailbox down with the connection or when the
+ * connection leaves the world for reconfiguration.</p>
  */
 @Mixin(ServerGamePacketListenerImpl.class)
 public abstract class FabroliaChunkAckMixin {
@@ -40,5 +41,23 @@ public abstract class FabroliaChunkAckMixin {
         PlayerChunkSender sender = ((ServerGamePacketListenerImpl) (Object) this).chunkSender;
         ((FabroliaSenderPlayer) (Object) sender).fabrolia$discardChunkBatchAcks();
         ChunkDelivery.quit(player);
+    }
+
+    /**
+     * Reconfiguration removes the player from the world without onDisconnect; the
+     * connection re-enters later with a new player, listener and sender. Retire this
+     * listener's session right after the removal (its drops already ran against it)
+     * and before StartConfiguration is queued, with the disconnect's ACK discipline:
+     * vanilla stops handling this listener's batch ACKs from here on.
+     */
+    @Inject(method = "switchToConfig",
+            at = @At(value = "INVOKE",
+                    target = "Lnet/minecraft/server/network/ServerGamePacketListenerImpl;removePlayerFromWorld()V",
+                    shift = At.Shift.AFTER),
+            require = 1, allow = 1)
+    private void fabrolia$leaveForConfiguration(CallbackInfo ci) {
+        PlayerChunkSender sender = ((ServerGamePacketListenerImpl) (Object) this).chunkSender;
+        ((FabroliaSenderPlayer) (Object) sender).fabrolia$discardChunkBatchAcks();
+        ChunkDelivery.leaveForConfiguration(player);
     }
 }

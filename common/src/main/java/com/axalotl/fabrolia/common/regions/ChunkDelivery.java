@@ -7,6 +7,7 @@ import net.minecraft.network.protocol.game.ClientboundForgetLevelChunkPacket;
 import net.minecraft.network.protocol.game.ClientboundLevelChunkWithLightPacket;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.server.network.ServerGamePacketListenerImpl;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.chunk.LevelChunk;
 import org.slf4j.Logger;
@@ -409,6 +410,10 @@ public final class ChunkDelivery {
         /** The listener's current player: a respawn replaces the ServerPlayer
          *  but keeps its connection and therefore this delivery state. */
         volatile ServerPlayer player;
+        /** The one play listener (and so the one chunk sender) this session
+         *  belongs to. Reconfiguration re-enters with a new listener, which
+         *  must never inherit this state. */
+        final ServerGamePacketListenerImpl listener;
         final long connGen;
         /** Bumped by trackers (any thread under the concurrent model). */
         final AtomicLong trackingGen = new AtomicLong();
@@ -445,7 +450,10 @@ public final class ChunkDelivery {
 
         PlayerState(ServerPlayer p, long gen) {
             this.player = p;
+            this.listener = p.connection;
             this.connGen = gen;
+            // Born in the player's level: two first marks never race into changeLevel.
+            this.level = p.level();
         }
     }
 
@@ -909,15 +917,40 @@ public final class ChunkDelivery {
     // ------------------------------------------------------------------
     // Stage 1: tracking decisions (main thread, from the sender mixin)
     // ------------------------------------------------------------------
+    /**
+     * The listener's session, created atomically on first use. Main's ready
+     * callback and an island's move can both be first for a fresh login; a
+     * plain get-then-put would let the later put discard the earlier marks.
+     * A state registered by another listener is never adopted: that session
+     * left the world without retirement, so fail instead of starving this one.
+     */
     public static PlayerState join(ServerPlayer p) {
-        PlayerState ps = new PlayerState(p, CONN_GENS.incrementAndGet());
-        PLAYERS.put(p.getUUID(), ps);
+        PlayerState ps = PLAYERS.computeIfAbsent(p.getUUID(),
+                ignored -> new PlayerState(p, CONN_GENS.incrementAndGet()));
+        if (ps.listener != p.connection) {
+            throw new IllegalStateException("chunk-delivery state of another connection is still registered for "
+                    + p.getUUID() + " (connGen=" + ps.connGen
+                    + "): a session left the world without retirement");
+        }
         return ps;
     }
 
+    /**
+     * switchToConfig: vanilla removed the player from the world without
+     * onDisconnect, and the connection returns later with a new ServerPlayer,
+     * listener and chunk sender. Retire this session now, as a disconnect would.
+     */
+    public static void leaveForConfiguration(ServerPlayer p) {
+        if (!RegionalPlayerEntityTicksV2.isPhysicalServerThread(p.level().getServer())) {
+            throw new IllegalStateException("chunk-delivery reconfiguration retirement entered off physical Main");
+        }
+        quit(p);
+    }
+
     public static void quit(ServerPlayer p) {
-        PlayerState ps = PLAYERS.remove(p.getUUID());
-        if (ps == null) return;
+        PlayerState ps = PLAYERS.get(p.getUUID());
+        // Only this listener's own session: a successor under the same UUID is not ours.
+        if (ps == null || ps.listener != p.connection || !PLAYERS.remove(p.getUUID(), ps)) return;
         ps.closed = true;
         BatchPublication publication = ps.activePublication;
         if (publication != null) {
@@ -936,9 +969,12 @@ public final class ChunkDelivery {
         ps.outstanding.clear(); // connection gone: obligations die with it
     }
 
+    /** null only for a late callback of a session that already left the world
+     *  (disconnect or reconfiguration); such a player must not create a state. */
     private static PlayerState ps(ServerPlayer p) {
         PlayerState ps = PLAYERS.get(p.getUUID());
-        return ps == null ? join(p) : ps;
+        if (ps != null && ps.listener == p.connection) return ps;
+        return p.hasDisconnected() ? null : join(p);
     }
 
     /**
@@ -948,11 +984,10 @@ public final class ChunkDelivery {
      */
     public static void beginTrackingLevel(ServerPlayer player, ServerLevel level) {
         if (player.level() != level) return;
-        PlayerState ps = PLAYERS.get(player.getUUID());
-        if (ps != null && !ps.closed && ps.player.connection == player.connection) {
-            if (ps.level != level) changeLevel(ps, level);
-            ps.player = player;
-        }
+        // Membership is the session's first Main edge: create it here, before any mark.
+        PlayerState ps = join(player);
+        if (ps.level != level) changeLevel(ps, level);
+        ps.player = player;
         if (player.connection != null && (Object) player.connection.chunkSender instanceof FabroliaSenderPlayer sender) {
             sender.fabrolia$setPlayer(player);
         }
@@ -988,7 +1023,8 @@ public final class ChunkDelivery {
     /** Same-level marks are per-key transactions; only physical Main may switch levels. */
     public static void track(ServerPlayer p, LevelChunk chunk) {
         PlayerState ps = ps(p);
-        if (ps.closed || ps.player != p) return;
+        // Stale only: a retired session, or a respawned player's predecessor.
+        if (ps == null || ps.closed || ps.player != p) return;
         ServerLevel lvl = (ServerLevel) chunk.getLevel();
         if (ps.level != lvl) {
             // A late ready notification from the previous map cannot switch the epoch back.
