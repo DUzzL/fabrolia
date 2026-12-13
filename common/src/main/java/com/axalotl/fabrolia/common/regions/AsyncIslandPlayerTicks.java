@@ -7597,14 +7597,16 @@ public final class AsyncIslandPlayerTicks {
      * The command waits for its FIFO predecessors ({@link #exactMainCommandBlockedLocked}), and also
      * while a handler body of this listener runs further up the stack: a vanilla managed block inside
      * that handler (a respawn's wait for its spawn chunk) pumps the server's task queue, and the
-     * command task must not open a second handler body under it. The deferred task is scheduled again
-     * when that drain ends ({@link #scheduleFirstDeferredMainCommand}).
+     * command task must not open a second handler body under it. The same holds for a command task of
+     * this listener further up the stack (its body's managed block pumped this one). The deferred task
+     * is scheduled again when that drain ends ({@link #scheduleFirstDeferredMainCommand}).
      */
     private static boolean exactMainCommandMustWaitLocked(
             PlayerState state, ServerGamePacketListenerImpl listener,
             Packet<?> packet) {
         boolean blocked = exactMainCommandBlockedLocked(state, listener, packet);
-        return blocked || state.mainIngressHandlerActive;
+        return blocked || state.mainIngressHandlerActive
+                || AsyncIslandPacketContinuations.exactMainCommandListenerTaskBelow(packet, listener);
     }
 
     /** The original/deferred tagged TickTask itself is the retained drain owner. */
@@ -7697,7 +7699,11 @@ public final class AsyncIslandPlayerTicks {
                         "A5 terminal Main command lost its retained order receipt");
                 return;
             }
-            if (state.terminalMainCommands.peekFirst() != packet) {
+            // An older retained command first; or this listener's command task runs further up the
+            // stack (its body's managed block pumped this task): wait until it ended.
+            if (state.terminalMainCommands.peekFirst() != packet
+                    || AsyncIslandPacketContinuations.exactMainCommandListenerTaskBelow(
+                    packet, listener)) {
                 AsyncIslandPacketContinuations.deferExactMainCommandTask(
                         packet, listener);
                 return;

@@ -15,6 +15,7 @@ import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.atomic.LongAdder;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 
@@ -54,8 +55,15 @@ public final class AsyncIslandPacketContinuations {
             new PacketType<>(PacketFlow.SERVERBOUND,
                     Identifier.fromNamespaceAndPath(
                             "fabrolia", "a5_chat_session_publication"));
+    /**
+     * The innermost running command task of this thread. Frames form a stack through
+     * {@link MainCommandTaskFrame#outer}: a vanilla managed block below a running task pumps the
+     * server queue and may run another command task ({@link MainCommandTask#run}).
+     */
     private static final ThreadLocal<MainCommandTaskFrame> MAIN_COMMAND_TASK =
             new ThreadLocal<>();
+    /** Command tasks that started while another command task ran further up the stack. */
+    static final LongAdder NESTED_COMMAND_TASKS = new LongAdder();
 
     private AsyncIslandPacketContinuations() {}
 
@@ -422,6 +430,21 @@ public final class AsyncIslandPacketContinuations {
         return frame.task.bodyEntered;
     }
 
+    /**
+     * Whether a command task of the same listener runs further up the stack than the exact running
+     * task of {@code packet}: a managed block inside that task's body pumped this one. Such a task
+     * waits until the outer one ended, like a task under a handler body of its listener.
+     */
+    static boolean exactMainCommandListenerTaskBelow(
+            Packet<?> packet, ServerGamePacketListenerImpl listener) {
+        MainCommandTaskFrame frame = MAIN_COMMAND_TASK.get();
+        if (frame == null || frame.packet != packet || frame.listener != listener) {
+            throw new IllegalStateException(
+                    "A5 Main command stack read lost its exact running task");
+        }
+        return frame.listenerTaskBelow();
+    }
+
     /** True only for a body which an earlier FIFO boundary has already deferred. */
     static boolean deferredExactMainCommand(Packet<?> packet,
                                             ServerGamePacketListenerImpl listener) {
@@ -592,15 +615,33 @@ public final class AsyncIslandPacketContinuations {
                     owner.level.getServer(), "command server");
         }
 
+        /**
+         * Vanilla runs this task in its {@code server.execute} slot, and a managed block on Main
+         * (a respawn waiting for its spawn chunk, {@code /reload}) runs any queued server task,
+         * another player's command included, also inside a running command or inside a packet
+         * handler. Such a task may therefore start while another command task runs further up
+         * the stack: its frame is pushed over the outer one and the outer frame is current again
+         * once it returns. Every frame reader is bound to its own packet and listener, so an
+         * outer task never reads this task's frame and this task never reads an outer one. A
+         * nested task is never a clean root ({@code cleanFence}); a command of the same listener
+         * only waits ({@link AsyncIslandPlayerTicks#drainExactMainCommand}) and runs after the
+         * outer task, in its listener's order.
+         */
         @Override
         public void run() {
-            if (MAIN_COMMAND_TASK.get() != null) {
-                throw new IllegalStateException("nested A5 Main command task");
+            MainCommandTaskFrame outer = MAIN_COMMAND_TASK.get();
+            for (MainCommandTaskFrame below = outer; below != null; below = below.outer) {
+                if (below.task == this) {
+                    throw new IllegalStateException("A5 Main command task re-entered itself");
+                }
             }
             baton.beginRun();
+            if (outer != null) NESTED_COMMAND_TASKS.increment();
             MainCommandTaskFrame frame =
                     new MainCommandTaskFrame(packet, owner.listener, this,
-                            RconCommandFenceScope.exactMonitorFreeMainTask(server));
+                            outer == null
+                                    && RconCommandFenceScope.exactMonitorFreeMainTask(server),
+                            outer);
             MAIN_COMMAND_TASK.set(frame);
             try {
                 AsyncIslandPlayerTicks.drainExactMainCommand(
@@ -609,8 +650,13 @@ public final class AsyncIslandPacketContinuations {
                     throw new IllegalStateException(
                             "A5 Main command task returned without completing or deferring");
                 }
+                if (frame.listenerTaskBelow() && !baton.deferred()) {
+                    throw new IllegalStateException(
+                            "A5 Main command task ran inside a command task of its listener");
+                }
             } finally {
-                MAIN_COMMAND_TASK.remove();
+                if (outer == null) MAIN_COMMAND_TASK.remove();
+                else MAIN_COMMAND_TASK.set(outer);
             }
         }
 
@@ -629,9 +675,19 @@ public final class AsyncIslandPacketContinuations {
         }
     }
 
+    /** {@code outer}: the frame of the command task this one runs inside, or null. */
     private record MainCommandTaskFrame(
             MainCommandContinuationPacket packet,
             ServerGamePacketListenerImpl listener,
             MainCommandTask task,
-            boolean cleanFence) {}
+            boolean cleanFence,
+            MainCommandTaskFrame outer) {
+
+        boolean listenerTaskBelow() {
+            for (MainCommandTaskFrame below = outer; below != null; below = below.outer) {
+                if (below.listener == listener) return true;
+            }
+            return false;
+        }
+    }
 }
