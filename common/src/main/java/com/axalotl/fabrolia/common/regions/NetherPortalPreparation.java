@@ -375,7 +375,7 @@ public final class NetherPortalPreparation {
         private final Entity root;
         private final ServerLevel source;
         private final ServerLevel destination;
-        private final BlockPos entry;
+        final BlockPos entry;
         private final Vec3 sourcePosition;
         private final EntityDimensions sourceDimensions;
         private final LinkedHashSet<ChunkRef> chunks = new LinkedHashSet<>();

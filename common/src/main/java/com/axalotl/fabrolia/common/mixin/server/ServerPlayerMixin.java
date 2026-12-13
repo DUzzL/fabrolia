@@ -4,6 +4,7 @@ import com.axalotl.fabrolia.common.parallelised.advancement.AdvancementCacheCont
 import com.axalotl.fabrolia.common.parallelised.utils.ConcurrentIdentitySet;
 import com.axalotl.fabrolia.common.regions.FailStops;
 import com.axalotl.fabrolia.common.regions.IslandPendingPairing;
+import com.axalotl.fabrolia.common.regions.NetherPortalTransfers;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.mojang.authlib.GameProfile;
@@ -343,6 +344,7 @@ public abstract class ServerPlayerMixin extends Player implements
             net.minecraft.world.entity.EntityProcessor processor,
             Operation<net.minecraft.world.entity.Entity> original) {
         net.minecraft.world.entity.EntityProcessor guarded = candidate -> {
+            NetherPortalTransfers.restorePearlDeparture(candidate, input);
             net.minecraft.world.entity.Entity accepted = processor.process(candidate);
             if (accepted == null && level instanceof net.minecraft.server.level.ServerLevel serverLevel) {
                 com.axalotl.fabrolia.common.parallelised.utils.PearlLoadRecovery
@@ -566,7 +568,7 @@ public abstract class ServerPlayerMixin extends Player implements
             child.store("ender_pearl_dimension", net.minecraft.world.level.Level.RESOURCE_KEY_CODEC,
                     savedDimension);
             com.axalotl.fabrolia.common.parallelised.utils.PearlLogoutSaveCapture
-                    .record((ServerPlayer) (Object) this, pearl);
+                    .record((ServerPlayer) (Object) this, pearl, child);
         }
 
         if (healed == 0) return;

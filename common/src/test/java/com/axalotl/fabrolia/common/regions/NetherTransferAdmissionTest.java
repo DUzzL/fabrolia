@@ -1,7 +1,8 @@
 package com.axalotl.fabrolia.common.regions;
 
-import com.axalotl.fabrolia.common.api.FabroliaIslandApi;
 import com.axalotl.fabrolia.api.utils.SyncItemPickup;
+import com.axalotl.fabrolia.common.ParallelProcessor;
+import com.axalotl.fabrolia.common.api.FabroliaIslandApi;
 import com.google.common.collect.ImmutableList;
 import it.unimi.dsi.fastutil.longs.LongArrayList;
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
@@ -13,8 +14,11 @@ import net.minecraft.server.MinecraftServer;
 
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.Pose;
 import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.level.Level;
+import net.minecraft.world.level.entity.EntityInLevelCallback;
+import net.minecraft.world.phys.Vec3;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.parallel.Isolated;
@@ -24,7 +28,9 @@ import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
@@ -138,6 +144,71 @@ class NetherTransferAdmissionTest {
     }
 
     @Test
+    void mainUnloadsTheExactSourceBeforeTheWorkerAcquiresClaims() throws Exception {
+        try (Fixture fixture = new Fixture()) {
+            TestEntity source = fixture.entity;
+            Object transfer = fixture.newTransfer();
+            Method beginAttempt = fixture.transferMethod("beginAttempt");
+            Method endAttempt = fixture.transferMethod("endAttempt");
+            Method cancel = fixture.transferMethod("cancel", Throwable.class);
+
+            assertTrue(RegionalPlayerEntityTicksV2.isPhysicalServerThread(fixture.level.getServer()));
+            assertTrue(IslandCommands.tryMainClaim(fixture.owner));
+            try (AutoCloseable releaseClaim = () -> IslandCommands.mainRelease(fixture.owner);
+                 AutoCloseable releaseCapture = () -> cancel.invoke(transfer, (Object) null)) {
+                assertTrue(RegionScheduler.ownsCurrentContext(fixture.level, source.blockPosition()));
+                assertTrue((boolean) fixture.transferMethod("captureTree", Entity.class).invoke(transfer, source));
+                Field players = field(fixture.transferType, "players");
+                var reservation = NetherPortalPlayerAccess.reserve(source, transfer);
+                assertNotNull(reservation);
+                players.set(transfer, reservation);
+
+                TestEntity clone = fixture.newEntity(source.getUUID());
+                assertFalse(NetherPortalTransfers.cancelForUnload(clone), "a matching UUID is not source identity");
+
+                var attempting = new CountDownLatch(1);
+                var tryClaims = new CountDownLatch(1);
+                var attempt = new FutureTask<Void>(() -> {
+                    assertThrows(IllegalStateException.class, () -> NetherPortalTransfers.cancelForUnload(source));
+                    assertTrue((boolean) beginAttempt.invoke(transfer), "refused unloads must not cancel the source");
+                    try {
+                        attempting.countDown();
+                        assertTrue(tryClaims.await(5, TimeUnit.SECONDS), "Main waited for the unfinished attempt");
+                        try (var claims = fixture.tryClaims()) {
+                            assertNull(claims, "Main still owns the source claim");
+                        }
+                    } finally {
+                        endAttempt.invoke(transfer);
+                    }
+                    return null;
+                });
+                Thread.ofPlatform().daemon().start(attempt);
+                try (AutoCloseable finishAttempt = () -> {
+                    tryClaims.countDown();
+                    attempt.get(5, TimeUnit.SECONDS);
+                }) {
+                    assertTrue(attempting.await(5, TimeUnit.SECONDS), "worker did not reach the pre-claim window");
+                    assertTrue(NetherPortalTransfers.cancelForUnload(source), "Main can unload before the attempt ends");
+                    assertTrue(NetherPortalTransfers.cancelForUnload(source), "the cancellation still authorizes unload");
+                    assertTrue(source.fabrolia$isPortalPending(), "the unfinished attempt still holds source protection");
+                    assertSame(transfer, NetherPortalPlayerAccess.requestForLifecycle(source));
+
+                    var contender = new FutureTask<>(() -> (boolean) beginAttempt.invoke(transfer));
+                    Thread.ofPlatform().daemon().start(contender);
+                    assertFalse(contender.get(5, TimeUnit.SECONDS), "no other worker may start a cancelled transfer");
+
+                    source.setRemoved(Entity.RemovalReason.UNLOADED_TO_CHUNK);
+                    assertEquals(Entity.RemovalReason.UNLOADED_TO_CHUNK, source.getRemovalReason());
+                }
+
+                assertFalse(source.fabrolia$isPortalPending());
+                assertNull(NetherPortalPlayerAccess.requestForLifecycle(source));
+                NetherPortalTransfers.forEachPendingSourceChunk(fixture.level, chunk -> fail("stale source chunk " + chunk));
+            }
+        }
+    }
+
+    @Test
     void aPassengerOutsideTheHeldFootprintStillFailsClosed() throws Exception {
         try (Fixture fixture = new Fixture()) {
             sun.misc.Unsafe unsafe = (sun.misc.Unsafe) field(sun.misc.Unsafe.class, "theUnsafe").get(null);
@@ -213,6 +284,7 @@ class NetherTransferAdmissionTest {
     }
 
     private static final class Fixture implements AutoCloseable {
+        final sun.misc.Unsafe unsafe = (sun.misc.Unsafe) field(sun.misc.Unsafe.class, "theUnsafe").get(null);
         final MinecraftServer server;
         final TestLevel level;
         final RegionizedServer runtime;
@@ -233,7 +305,6 @@ class NetherTransferAdmissionTest {
         @SuppressWarnings("unchecked")
         Fixture() throws Exception {
             assertNull(previousPool, "requires no live scheduler generation");
-            sun.misc.Unsafe unsafe = (sun.misc.Unsafe) field(sun.misc.Unsafe.class, "theUnsafe").get(null);
             server = (MinecraftServer) unsafe.allocateInstance(com.axalotl.fabrolia.common.regions.TestDedicatedServer.class);
             field(MinecraftServer.class, "serverThread").set(server, Thread.currentThread());
             field(MinecraftServer.class, "levels").set(server, Map.of());
@@ -256,11 +327,7 @@ class NetherTransferAdmissionTest {
             domains.put(4L, arrival.domain);
             domains.put(8L, other.domain);
             field(RegionizedServer.class, "cellDomainSnapshot").set(runtime, domains);
-            entity = (TestEntity) unsafe.allocateInstance(TestEntity.class);
-            entity.guard = new SyncItemPickup.Guard();
-            entity.location = BlockPos.ZERO;
-            field(Entity.class, "level").set(entity, level);
-            field(Entity.class, "passengers").set(entity, ImmutableList.of());
+            entity = newEntity(UUID.randomUUID());
             levels = (Map<ServerLevel, RegionizedServer>) field(RegionScheduler.class, "PER_LEVEL").get(null);
             active = (ThreadLocal<Object>) field(NetherPortalTransfers.class, "ACTIVE").get(null);
             levels.put(level, runtime);
@@ -268,6 +335,17 @@ class NetherTransferAdmissionTest {
             field(RegionScheduler.class, "server").set(null, server);
             field(RegionScheduler.class, "pool").set(null, new RegionWorkerPool(1));
             field(RegionScheduler.class, "orphanFatalFailure").set(null, null);
+        }
+
+        TestEntity newEntity(UUID uuid) throws Exception {
+            TestEntity source = (TestEntity) unsafe.allocateInstance(TestEntity.class);
+            source.guard = new SyncItemPickup.Guard();
+            source.location = BlockPos.ZERO;
+            source.setUUID(uuid);
+            source.setLevelCallback(EntityInLevelCallback.NULL);
+            field(Entity.class, "level").set(source, level);
+            field(Entity.class, "passengers").set(source, ImmutableList.of());
+            return source;
         }
 
         AutoCloseable tryClaims() throws Exception {
@@ -288,12 +366,22 @@ class NetherTransferAdmissionTest {
             return attach(tryClaims());
         }
 
-        Claim attach(AutoCloseable claims) throws Exception {
-            assertNotNull(claims);
+        Object newTransfer() throws Exception {
             Constructor<?> transferConstructor = transferType.getDeclaredConstructor(
                     Entity.class, ServerLevel.class, EpochDomain.class, long.class);
             transferConstructor.setAccessible(true);
-            Object transfer = transferConstructor.newInstance(entity, level, owner.domain, 0L);
+            return transferConstructor.newInstance(entity, level, owner.domain, 0L);
+        }
+
+        Method transferMethod(String name, Class<?>... parameters) throws ReflectiveOperationException {
+            Method method = transferType.getDeclaredMethod(name, parameters);
+            method.setAccessible(true);
+            return method;
+        }
+
+        Claim attach(AutoCloseable claims) throws Exception {
+            assertNotNull(claims);
+            Object transfer = newTransfer();
             NetherPortalPlayerAccess.Reservation reservation = NetherPortalPlayerAccess.reserve(entity, transfer);
             assertNotNull(reservation);
             field(transferType, "players").set(transfer, reservation);
@@ -331,7 +419,7 @@ class NetherTransferAdmissionTest {
         }
     }
 
-    private static final class TestEntity extends ItemEntity implements SyncItemPickup.Guarded {
+    private static final class TestEntity extends ItemEntity implements SyncItemPickup.Guarded, ParallelProcessor.TickGuard {
         Runnable beforeSecondPositionRead;
         RuntimeException levelFailure;
         @Override public Level level() {
@@ -341,7 +429,16 @@ class NetherTransferAdmissionTest {
         BlockPos location;
         int positionReads;
         SyncItemPickup.Guard guard;
+        volatile boolean pending;
         @Override public SyncItemPickup.Guard fabrolia$consumptionGuard() { return guard; }
+        @Override public Vec3 position() { return Vec3.atLowerCornerOf(location); }
+        @Override public Vec3 getDeltaMovement() { return Vec3.ZERO; }
+        @Override public Pose getPose() { return Pose.STANDING; }
+        @Override public boolean fabrolia$isPortalPending() { return pending; }
+        @Override public void fabrolia$setPortalPending(boolean value) { pending = value; }
+        @Override public EntityTickLease fabrolia$tickLease() { throw new AssertionError("not ticking"); }
+        @Override public byte fabrolia$getSyncCache() { return 0; }
+        @Override public void fabrolia$setSyncCache(byte value) {}
         private TestEntity() { super(null, 0, 0, 0, null); }
         @Override public BlockPos blockPosition() {
             if (++positionReads == 2 && beforeSecondPositionRead != null) beforeSecondPositionRead.run();
