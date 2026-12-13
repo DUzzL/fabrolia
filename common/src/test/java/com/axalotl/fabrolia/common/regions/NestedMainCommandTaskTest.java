@@ -158,6 +158,52 @@ final class NestedMainCommandTaskTest {
         }
     }
 
+    /**
+     * The same as above after A disconnected: both command markers are retained terminally and the
+     * first command runs its body directly (no FIFO handler is active). The second command task is
+     * pumped inside the first one while it is already the head of the retained FIFO; it still waits
+     * and runs once, after the first command, rescheduled when the first one completes.
+     */
+    @Test
+    void aRetainedSecondCommandWaitsForTheCommandRunningAboveItAfterADisconnect() throws Exception {
+        try (Fixture f = new Fixture()) {
+            f.withIngressMain(() -> {
+                List<String> effects = new ArrayList<>();
+                List<Throwable> pumped = new ArrayList<>();
+                // A FIFO entry ahead of both markers; the disconnect drops it, as vanilla drops the
+                // packets of a closed connection.
+                f.enqueue(f.a, new InboundPacket(new InProcess(() -> effects.add("A packet")),
+                        f.a.connection));
+                Runnable first = f.publishCommand(f.a, () -> {
+                    effects.add("A first begins");
+                    f.pump(pumped);
+                    effects.add("A first ends");
+                });
+                Runnable second = f.publishCommand(f.a, () -> effects.add("A second"));
+                AsyncIslandPlayerTicks.runPhysicalMainDisconnect(f.a.connection, f.level.getServer(),
+                        () -> effects.add("A disconnect"));
+                synchronized (f.a.state) {
+                    assertEquals(IslandPlayerTurnSession.Phase.DISCONNECTED, f.a.state.session.view().phase());
+                    assertEquals(2, f.a.state.terminalMainCommands.size(), "both markers retained");
+                    assertTrue(f.a.state.mainIngress.isEmpty());
+                }
+                f.schedule(first);
+                f.schedule(second);
+
+                f.runAll(pumped);
+
+                assertEquals(List.of("A disconnect", "A first begins", "A first ends", "A second"), effects,
+                        "the retained second command runs once, after the first");
+                assertEquals(List.of(), pumped);
+                assertDoesNotThrow(RegionScheduler::throwWorkerFailureIfAny);
+                assertTrue(f.mainTasks.isEmpty());
+                synchronized (f.a.state) {
+                    assertTrue(f.a.state.terminalMainCommands.isEmpty(), "both retained commands consumed");
+                }
+            });
+        }
+    }
+
     /** An A5 listener-lane entry whose handler runs {@code body} (a chat first stage, a respawn). */
     private record InProcess(Runnable body)
             implements Packet<ServerGamePacketListenerImpl>, InProcessListenerPacket {
