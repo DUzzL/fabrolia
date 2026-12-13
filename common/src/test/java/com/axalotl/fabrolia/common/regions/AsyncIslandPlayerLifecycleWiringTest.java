@@ -541,9 +541,11 @@ final class AsyncIslandPlayerLifecycleWiringTest {
                     f.onWorker(worker -> f.withCoordinatorClaim(worker,
                             () -> AsyncIslandPlayerTicks.runLate(f.island)));
                     if (advanceMain) {
-                        // Run the real publication and closer, then stop before Main
-                        // ingress. The next global pass visits a now-MAIN player.
-                        f.mainTasks.remove().run();
+                        // Run the real closer, then stop before Main ingress. The next
+                        // global pass visits a now-MAIN player. Pre-4: the late close
+                        // entered MAIN_HANDOFF itself, so its closer is the one Main task.
+                        assertEquals(IslandPlayerTurnSession.Phase.MAIN_HANDOFF,
+                                f.player.state.session.view().phase());
                         f.mainTasks.remove().run();
                         assertEquals(IslandPlayerTurnSession.Phase.MAIN, f.player.state.session.view().phase());
                         assertEquals(List.of("source E"), effects);
