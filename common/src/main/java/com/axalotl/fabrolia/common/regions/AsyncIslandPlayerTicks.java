@@ -177,6 +177,10 @@ public final class AsyncIslandPlayerTicks {
     static final LongAdder VENUE_MAIN_BODY_LISTENERS = new LongAdder();
     /** Direct Main listener ticks queued behind a Nether transfer captured during their claim wait. */
     static final LongAdder DIRECT_LISTENER_NETHER_QUEUED = new LongAdder();
+    /** Chat second stages published at the head of a Main ingress FIFO ({@link #enqueueChatStageTwo}). */
+    static final LongAdder CHAT_STAGE_TWO_AT_HEAD = new LongAdder();
+    /** Command tasks that a handler body of the same listener pumped, deferred until it ended. */
+    static final LongAdder NESTED_COMMAND_DEFERRALS = new LongAdder();
     /**
      * FIX11 26.4 (owner question 12): the cut skip queued the listener tick on Main instead of leaving
      * it to the island, because Main had already run or queued the player's entity body of the tick
@@ -2824,6 +2828,37 @@ public final class AsyncIslandPlayerTicks {
             PACKETS_QUEUED.increment();
             return true;
         }
+    }
+
+    /**
+     * {@link #enqueuePacket} for the second stage of a chat message or chat command
+     * ({@code tryHandleChat}). Vanilla runs the first stage when the packet arrives and queues the
+     * second on Main right then, ahead of every later packet of the connection. For a Main-owned
+     * player the first stage runs on Main inside this listener's ingress handler, while the packets
+     * that arrived after it already wait in the FIFO; appended, the second stage ran after them. A
+     * dead player's command followed by its respawn then ran the respawn first, and the respawn's
+     * wait for its spawn chunk pumped the command task into a second handler body ("A5 Main ingress
+     * entered two handler bodies concurrently"). The second stage goes to the FIFO head instead, right
+     * behind the packet being handled. Anywhere else this is {@link #enqueuePacket}.
+     */
+    public static boolean enqueueChatStageTwo(Packet<?> packet, PacketListener listener) {
+        if (packet != null && listener instanceof ServerGamePacketListenerImpl game
+                && game.player != null && physicalMain(game.player) == MinecraftThreadCheck.YES) {
+            PlayerState state = ((AsyncIslandListenerAccess) game).fabrolia$asyncIslandPlayerState();
+            if (state != null) {
+                synchronized (state) {
+                    if (state.mainIngressHandlerActive && state.mainIngressScheduled
+                            && state.listenerGate == game && !state.mainDisconnectPending
+                            && state.session.view().phase() == IslandPlayerTurnSession.Phase.MAIN) {
+                        state.mainIngress.addFirst(new InboundPacket(packet, listener));
+                        PACKETS_QUEUED.increment();
+                        CHAT_STAGE_TWO_AT_HEAD.increment();
+                        return true;
+                    }
+                }
+            }
+        }
+        return enqueuePacket(packet, listener);
     }
 
     /**
@@ -7098,6 +7133,20 @@ public final class AsyncIslandPlayerTicks {
                 "A5 exact Main command blocker scan missed its target marker");
     }
 
+    /**
+     * The command waits for its FIFO predecessors ({@link #exactMainCommandBlockedLocked}), and also
+     * while a handler body of this listener runs further up the stack: a vanilla managed block inside
+     * that handler (a respawn's wait for its spawn chunk) pumps the server's task queue, and the
+     * command task must not open a second handler body under it. The deferred task is scheduled again
+     * when that drain ends ({@link #scheduleFirstDeferredMainCommand}).
+     */
+    private static boolean exactMainCommandMustWaitLocked(
+            PlayerState state, ServerGamePacketListenerImpl listener,
+            Packet<?> packet) {
+        boolean blocked = exactMainCommandBlockedLocked(state, listener, packet);
+        return blocked || state.mainIngressHandlerActive;
+    }
+
     /** The original/deferred tagged TickTask itself is the retained drain owner. */
     private static void retainExactMainCommandDrainLocked(
             PlayerState state, ServerGamePacketListenerImpl listener) {
@@ -7240,7 +7289,7 @@ public final class AsyncIslandPlayerTicks {
             corrupt = ownership < 0 || terminalOwnership < 0;
             if (queued) retainExactMainCommandDrainLocked(state, listener);
             blocked = queued
-                    && exactMainCommandBlockedLocked(state, listener, packet);
+                    && exactMainCommandMustWaitLocked(state, listener, packet);
         }
 
         if (corrupt) {
@@ -7255,12 +7304,13 @@ public final class AsyncIslandPlayerTicks {
         if (blocked) {
             synchronized (state) {
                 if (queuedMainCommandOwnershipLocked(state, listener, packet) != 1
-                        || !exactMainCommandBlockedLocked(
+                        || !exactMainCommandMustWaitLocked(
                         state, listener, packet)) {
                     failExactMainCommand(
                             "A5 exact Main command blocker changed before deferral");
                     return;
                 }
+                if (state.mainIngressHandlerActive) NESTED_COMMAND_DEFERRALS.increment();
                 AsyncIslandPacketContinuations.deferExactMainCommandTask(
                         packet, listener);
             }
@@ -7284,7 +7334,7 @@ public final class AsyncIslandPlayerTicks {
                 }
                 markerRemains = ownership > 0;
                 nowBlocked = markerRemains
-                        && exactMainCommandBlockedLocked(state, listener, packet);
+                        && exactMainCommandMustWaitLocked(state, listener, packet);
                 terminalRetained = terminalOwnership > 0;
             }
             if (markerRemains) {
@@ -7295,7 +7345,7 @@ public final class AsyncIslandPlayerTicks {
                 }
                 synchronized (state) {
                     if (queuedMainCommandOwnershipLocked(state, listener, packet) != 1
-                            || !exactMainCommandBlockedLocked(
+                            || !exactMainCommandMustWaitLocked(
                             state, listener, packet)) {
                         failExactMainCommand(
                                 "A5 exact Main command blocker changed before late deferral");
