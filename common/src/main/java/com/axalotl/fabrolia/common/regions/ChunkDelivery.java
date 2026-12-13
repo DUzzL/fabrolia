@@ -938,22 +938,28 @@ public final class ChunkDelivery {
 
     private static PlayerState ps(ServerPlayer p) {
         PlayerState ps = PLAYERS.get(p.getUUID());
-        if (ps == null) return join(p);
-        // Respawn: release the dead predecessor (diagnostics resolve by identity).
-        if (ps.player != p) ps.player = p;
-        return ps;
+        return ps == null ? join(p) : ps;
     }
 
-    /** markChunkPendingToSend: the chunk is desired and server-ready.
-     *  Same-level record mutation is callable from any thread: the per-key
-     *  CHM transaction is linearizable, and replacement retires the displaced
-     *  record exactly once. A level transition is a connection-wide epoch cut
-     *  and therefore requires physical Main before retiring the old map; its
-     *  outstanding ACK skeletons remain in Main-owned FIFO order. */
-    public static void track(ServerPlayer p, LevelChunk chunk) {
-        PlayerState ps = ps(p);
-        ServerLevel lvl = (ServerLevel) chunk.getLevel();
-        if (ps.level != null && ps.level != lvl) {
+    /**
+     * Publish the destination before releasing the player's ordered handoff. The join's
+     * view update can be deferred or find no ready chunks; the first mark may then be
+     * a teleport acknowledgement replayed by the island. Respawn keeps the sender.
+     */
+    public static void beginTrackingLevel(ServerPlayer player, ServerLevel level) {
+        if (player.level() != level) return;
+        PlayerState ps = PLAYERS.get(player.getUUID());
+        if (ps != null && !ps.closed && ps.player.connection == player.connection) {
+            if (ps.level != level) changeLevel(ps, level);
+            ps.player = player;
+        }
+        if (player.connection != null && (Object) player.connection.chunkSender instanceof FabroliaSenderPlayer sender) {
+            sender.fabrolia$setPlayer(player);
+        }
+    }
+
+    private static void changeLevel(PlayerState ps, ServerLevel lvl) {
+        if (ps.level != null) {
             if (!RegionalPlayerEntityTicksV2.isPhysicalServerThread(lvl.getServer())) {
                 throw new IllegalStateException(
                         "chunk-delivery level transition entered off physical Main");
@@ -977,6 +983,18 @@ public final class ChunkDelivery {
             ps.lastFullSendNanos = System.nanoTime();
         }
         ps.level = lvl;
+    }
+
+    /** Same-level marks are per-key transactions; only physical Main may switch levels. */
+    public static void track(ServerPlayer p, LevelChunk chunk) {
+        PlayerState ps = ps(p);
+        if (ps.closed || ps.player != p) return;
+        ServerLevel lvl = (ServerLevel) chunk.getLevel();
+        if (ps.level != lvl) {
+            // A late ready notification from the previous map cannot switch the epoch back.
+            if (p.level() != lvl) return;
+            changeLevel(ps, lvl);
+        }
         long key = chunk.getPos().pack();
         long trackingGen = ps.trackingGen.get();
         boolean[] replacedLive = new boolean[1];

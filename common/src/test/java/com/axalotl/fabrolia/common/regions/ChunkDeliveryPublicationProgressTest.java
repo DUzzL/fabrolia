@@ -202,6 +202,24 @@ class ChunkDeliveryPublicationProgressTest {
     }
 
     @Test
+    void respawnRebindsTheSenderBeforeTheFirstMarkAndRejectsTheOldPlayer() throws Exception {
+        try (Fixture fixture = new Fixture()) {
+            TestPlayer replacement = fixture.allocate(TestPlayer.class);
+            replacement.localLevel = fixture.level;
+            replacement.connection = fixture.listener;
+            field(Entity.class, "uuid").set(replacement, fixture.player.getUUID());
+            // PlayerList adds the replacement before the packet listener swaps its player field.
+            ChunkDelivery.beginTrackingLevel(replacement, fixture.level);
+            ChunkDelivery.track(replacement, fixture.chunk);
+            ChunkDelivery.Rec live = fixture.state.records.get(fixture.chunk.position.pack());
+            assertNotNull(live);
+            ChunkDelivery.track(fixture.player, fixture.chunk);
+            assertSame(live, fixture.state.records.get(fixture.chunk.position.pack()));
+            assertTrue(ChunkDelivery.isPending(replacement, fixture.chunk.position.pack()));
+        }
+    }
+
+    @Test
     void mainDimensionTransitionPreservesOldAckAfterWorkerRefusal() throws Exception {
         try (Fixture fixture = new Fixture()) {
             ChunkDelivery.Rec old = fixture.ready();
@@ -228,6 +246,8 @@ class ChunkDeliveryPublicationProgressTest {
             destination.source.chunk = destinationChunk;
             fixture.player.localLevel = destination;
             FutureTask<Void> transition = new FutureTask<>(() -> {
+                assertThrows(IllegalStateException.class,
+                        () -> ChunkDelivery.beginTrackingLevel(fixture.player, destination));
                 ChunkDelivery.track(fixture.player, destinationChunk);
                 return null;
             });
@@ -242,9 +262,26 @@ class ChunkDeliveryPublicationProgressTest {
                 assertFalse(worker.isAlive());
             }
 
-            ChunkDelivery.Rec successor = fixture.ready(destinationChunk);
+            assertEquals(ChunkDelivery.St.ENQUEUED, old.st, "a refused worker must not start the sweep");
+            assertTrue(ChunkDelivery.isPending(fixture.player, unsent.position.pack()));
+            ChunkDelivery.beginTrackingLevel(fixture.player, destination);
+            assertEquals(1, fixture.state.outstanding.size(), "the old world's ACK is still owed");
             assertFalse(ChunkDelivery.isPending(fixture.player, unsent.position.pack()),
-                    "old-world pending keys are gone");
+                    "membership must retire old-world keys even with an empty destination view");
+
+            FutureTask<Void> firstMark = new FutureTask<>(() -> {
+                ChunkDelivery.track(fixture.player, destinationChunk);
+                return null;
+            });
+            Thread.ofPlatform().daemon().start(firstMark);
+            firstMark.get(5, TimeUnit.SECONDS);
+            ChunkDelivery.Rec tracked = fixture.state.records.get(destinationChunk.position.pack());
+            assertNotNull(tracked);
+            ChunkDelivery.beginTrackingLevel(fixture.player, destination);
+            ChunkDelivery.track(fixture.player, fixture.chunk);
+            assertSame(tracked, fixture.state.records.get(destinationChunk.position.pack()),
+                    "duplicate join or a stale ready callback from the source must not replace this chunk");
+            ChunkDelivery.Rec successor = fixture.sealTracked(destinationChunk);
             assertTrue(ChunkDelivery.isPending(fixture.player, destinationChunk.position.pack()));
             net.minecraft.network.protocol.Packet<?> expected = successor.entry.packet;
             fixture.listener.packets.clear();
@@ -450,6 +487,10 @@ class ChunkDeliveryPublicationProgressTest {
 
         ChunkDelivery.Rec ready(TestChunk chunk) throws Exception {
             ChunkDelivery.track(player, chunk);
+            return sealTracked(chunk);
+        }
+
+        ChunkDelivery.Rec sealTracked(TestChunk chunk) throws Exception {
             ChunkDelivery.Rec record = state.records.get(chunk.position.pack());
             ChunkDelivery.Entry entry = new ChunkDelivery.Entry(chunk, chunk.fabrolia$writeGen(),
                     allocate(ClientboundLevelChunkWithLightPacket.class), 1L, null);
