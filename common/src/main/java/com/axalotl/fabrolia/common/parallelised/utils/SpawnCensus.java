@@ -8,6 +8,7 @@ import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import it.unimi.dsi.fastutil.objects.Object2IntOpenHashMap;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.Mob;
@@ -65,6 +66,11 @@ import java.util.function.BiFunction;
 public final class SpawnCensus {
 
     private SpawnCensus() {}
+
+    /** Present only on levels with the Fabric per-player cap integration. */
+    public interface AreaCapsSource {
+        AreaCaps<ServerPlayer, Entity> fabrolia$areaCaps();
+    }
 
     private static final MobCategory[] CATEGORIES = MobCategory.values();
     private static final int C = CATEGORIES.length;
@@ -214,6 +220,18 @@ public final class SpawnCensus {
             }
             if (newState != 0) {
                 fabrolia$apply(c, newChunk, newState, +1);
+            }
+            // Live -> corpse changes the vanilla bucket, not the addon's
+            // visible population. No observer runs after the ledger receipt:
+            // commit both projections under the entity lock, or fail-stop.
+            if (level instanceof AreaCapsSource source
+                    && (oldChunk != newChunk || oldState == 0 || newState == 0 || (oldState >>> 3) != (newState >>> 3))) {
+                try {
+                    source.fabrolia$areaCaps().change(e, oldChunk, oldState == 0 ? -1 : oldState >>> 3,
+                            newChunk, newState == 0 ? -1 : newState >>> 3);
+                } catch (Throwable failure) {
+                    FailStops.<RuntimeException>rethrow(RegionScheduler.publishFatalAndSelectWinner(failure));
+                }
             }
             led.fabrolia$setCensusChunk(newChunk);
             led.fabrolia$setCensusState(newState);

@@ -20,7 +20,8 @@
       "com.axalotl.fabrolia.fabric.FabroliaFabric"
     ],
     "mixinsquared": [
-      "com.axalotl.fabrolia.common.mixin.utils.MixinCanceller"
+      "com.axalotl.fabrolia.common.mixin.utils.MixinCanceller",
+      "com.axalotl.fabrolia.fabric.spawn.PerPlayerPlugin"
     ]
   },
   "mixins": [
@@ -37,7 +38,8 @@
   "breaks": {
     "moonrise": "*",
     "openpartiesandclaims": "*",
-    "c2me": "<0.4.2-alpha.0.88"
+    "c2me": "<0.4.2-alpha.0.88",
+    "perplayerspawns": ["<3.2.2", ">3.2.2"]
   },
   "custom": {
     "lithium:options": {
