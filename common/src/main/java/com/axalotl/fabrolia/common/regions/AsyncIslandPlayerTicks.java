@@ -2290,6 +2290,14 @@ public final class AsyncIslandPlayerTicks {
 
     /** Pre-5: tracking snapshots that released a cut self tracker to a Main late transfer. */
     static final LongAdder LATE_TRACKING_RELEASES = new LongAdder();
+    /**
+     * Pre-5 (review finding 2, diagnosis): of those releases, the ones whose current self
+     * tracker is a successor generation already attached to the releasing island's cadence
+     * (a round trip back onto the source island between the halves). The island's flush skips
+     * it and the transferred turn publishes nothing here, so its first publication waits for
+     * Main's ownership.
+     */
+    static final LongAdder LATE_RELEASED_SUCCESSORS_ON_SOURCE = new LongAdder();
 
     /**
      * Pre-5 (crash "real-player late publication lost its admitted cadence", run

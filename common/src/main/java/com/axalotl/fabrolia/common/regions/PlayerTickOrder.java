@@ -953,6 +953,8 @@ public final class PlayerTickOrder {
                 + " d12TopologyGapLevelSettles=" + IslandEntityTracking.TOPOLOGY_GAP_LEVEL_SETTLES.sum()
                 + " d12LateCloseHandoffs=" + AsyncIslandPlayerTicks.LATE_CLOSE_HANDOFFS.sum()
                 + " d12LateTrackingReleases=" + AsyncIslandPlayerTicks.LATE_TRACKING_RELEASES.sum()
+                + " d12LateReleasedSuccessorsOnSource="
+                + AsyncIslandPlayerTicks.LATE_RELEASED_SUCCESSORS_ON_SOURCE.sum()
                 + " d12ChatStageTwoAtHead=" + AsyncIslandPlayerTicks.CHAT_STAGE_TWO_AT_HEAD.sum()
                 + " d12NestedCommandDeferrals=" + AsyncIslandPlayerTicks.NESTED_COMMAND_DEFERRALS.sum()
                 + " d12NestedCommandTasks=" + AsyncIslandPacketContinuations.NESTED_COMMAND_TASKS.sum()
