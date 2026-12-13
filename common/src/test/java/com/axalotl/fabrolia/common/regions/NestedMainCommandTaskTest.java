@@ -204,6 +204,38 @@ final class NestedMainCommandTaskTest {
         }
     }
 
+    /**
+     * A broken frame stack (here: the body drops the running task's frame, as a nested task that
+     * left without restoring the frame it found would) fails the command task loud. The task still
+     * restores the frame it found, so the thread does not keep a stale frame. The failure is the
+     * generation's fatal: stopping the fixture's pool rethrows it.
+     */
+    @Test
+    void aCommandTaskThatReturnsOverAFrameItDidNotPushFailsStop() throws Exception {
+        Fixture f = new Fixture();
+        Throwable[] thrown = new Throwable[1];
+        try {
+            f.withIngressMain(() -> {
+                ThreadLocal<?> frames = (ThreadLocal<?>) get(AsyncIslandPacketContinuations.class, null,
+                        "MAIN_COMMAND_TASK");
+                f.enqueue(f.a, f.stageOne(f.a, frames::remove));
+                f.runNext(); // A's ingress: the first stage queues the command task
+
+                thrown[0] = assertThrows(Throwable.class, f::runNext);
+
+                List<String> messages = new ArrayList<>();
+                messages.add(thrown[0].getMessage());
+                for (Throwable suppressed : thrown[0].getSuppressed()) messages.add(suppressed.getMessage());
+                assertTrue(messages.contains("A5 Main command task returned over a frame it did not push"),
+                        messages.toString());
+                assertNull(frames.get(), "the frame the task found is current again");
+            });
+        } finally {
+            Throwable stopped = assertThrows(Throwable.class, f::close);
+            if (thrown[0] != null) assertSame(thrown[0], stopped, "the pool stop rethrows the task's fatal");
+        }
+    }
+
     /** An A5 listener-lane entry whose handler runs {@code body} (a chat first stage, a respawn). */
     private record InProcess(Runnable body)
             implements Packet<ServerGamePacketListenerImpl>, InProcessListenerPacket {
