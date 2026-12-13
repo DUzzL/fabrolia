@@ -4,6 +4,7 @@ import com.axalotl.fabrolia.api.utils.SyncItemPickup;
 import com.google.common.collect.ImmutableList;
 import net.minecraft.SharedConstants;
 import net.minecraft.server.Bootstrap;
+import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.item.ItemEntity;
 import org.junit.jupiter.api.BeforeAll;
@@ -11,6 +12,8 @@ import org.junit.jupiter.api.Test;
 
 import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -49,6 +52,35 @@ class NetherMetadataOrderingTest {
         }
     }
 
+    /**
+     * Carpet's fake player moves twice during a ridden portal crossing: the dismount on the source
+     * side, before the dimension change, and the remount on the destination side, after it. Only
+     * the second may follow the deferred status changes; the first must keep its vanilla position
+     * against the map the player is still in.
+     */
+    @Test
+    void aPlayersMoveFollowsOnlyItsOwnDeferredStatusChange() throws Exception {
+        try (Fixture fixture = new Fixture()) {
+            ServerPlayer mover = fixture.player();
+            ServerPlayer other = fixture.player();
+            List<String> order = new ArrayList<>();
+            assertFalse(fixture.reservation.deferPlayerMove(mover, () -> order.add("dismount move")),
+                    "a move ahead of the player's status change runs inline");
+            assertTrue(fixture.reservation.deferPlayerStatus(mover, () -> order.add("leave source")));
+            assertFalse(fixture.reservation.deferPlayerMove(other, () -> order.add("other move")),
+                    "another player's status change does not pull this move into the tail");
+            assertTrue(fixture.reservation.deferPlayerStatus(mover, () -> order.add("join destination")));
+            assertTrue(fixture.reservation.deferPlayerMove(mover, () -> order.add("remount move")));
+
+            fixture.drain();
+            assertEquals(List.of("leave source", "join destination", "remount move"), order);
+            assertFalse(fixture.reservation.deferPlayerMove(mover, () -> order.add("late move")),
+                    "a drained tail takes no later move");
+            assertFalse(fixture.reservation.deferPlayerStatus(mover, () -> order.add("late status")),
+                    "a drained tail takes no later status change");
+        }
+    }
+
     @Test
     void failedMetadataNeverFallsBackIntoAnotherSuccessBody() throws Exception {
         try (Fixture fixture = new Fixture()) {
@@ -71,15 +103,21 @@ class NetherMetadataOrderingTest {
     private static final class Fixture implements AutoCloseable {
         final Object previousOrphan = field(RegionScheduler.class, "orphanFatalFailure").get(null);
         final NetherPortalPlayerAccess.Reservation reservation;
+        final sun.misc.Unsafe unsafe;
 
         Fixture() throws Exception {
-            sun.misc.Unsafe unsafe = (sun.misc.Unsafe) field(sun.misc.Unsafe.class, "theUnsafe").get(null);
+            unsafe = (sun.misc.Unsafe) field(sun.misc.Unsafe.class, "theUnsafe").get(null);
             GuardedItem root = (GuardedItem) unsafe.allocateInstance(GuardedItem.class);
             root.guard = new SyncItemPickup.Guard();
             field(Entity.class, "passengers").set(root, ImmutableList.of());
             var constructor = NetherPortalPlayerAccess.Reservation.class.getDeclaredConstructor(Entity.class, Object.class);
             constructor.setAccessible(true);
             reservation = constructor.newInstance(root, new Object());
+        }
+
+        /** An identity only: the reservation keys players by reference and never reads them. */
+        ServerPlayer player() throws InstantiationException {
+            return (ServerPlayer) unsafe.allocateInstance(ServerPlayer.class);
         }
 
         void drain() throws Exception {
