@@ -5,6 +5,7 @@ import com.axalotl.fabrolia.common.ParallelProcessor;
 import com.axalotl.fabrolia.common.commands.FabroliaCommand;
 import com.axalotl.fabrolia.common.config.FabroliaConfig;
 import com.axalotl.fabrolia.common.regions.RegionScheduler;
+import com.axalotl.fabrolia.fabric.spawn.PerPlayerPlugin;
 import net.fabricmc.api.ModInitializer;
 import net.fabricmc.fabric.api.command.v2.CommandRegistrationCallback;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerChunkEvents;
@@ -20,6 +21,7 @@ public class FabroliaFabric extends FabroliaCommon implements ModInitializer {
         LOGGER.info("Initializing Fabrolia...");
         this.initialize();
         com.axalotl.fabrolia.fabric.config.FabroliaConfig.init();
+        PerPlayerPlugin.requireSelection();
 
         ServerLifecycleEvents.SERVER_STARTING.register(server -> {
             LOGGER.info("Fabrolia Setting up thread-pool...");
