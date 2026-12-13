@@ -343,17 +343,8 @@ class ChunkBatchAckOwnershipTest {
         String batch = DELIVERY + "$Batch";
         String rec = DELIVERY + "$Rec";
         ClassNode delivery = readClass(DELIVERY);
-        MethodNode track = method(delivery, "track",
-                "(Lnet/minecraft/server/level/ServerPlayer;"
-                        + "Lnet/minecraft/world/level/chunk/LevelChunk;)V");
-        int physical = callIndex(track,
-                "com/axalotl/fabrolia/common/regions/RegionalPlayerEntityTicksV2",
-                "isPhysicalServerThread");
-        int retireSweep = callIndex(track, DELIVERY + "Records", "clear");
-        assertTrue(physical >= 0 && physical < retireSweep,
-                "cross-level epoch mutation must assert physical Main before its sweep");
-        assertEquals(0, callCount(track, "java/util/ArrayDeque", "clear"),
-                "dimension change must retain old ACK skeletons in connection FIFO");
+        // Worker refusal and FIFO retention across a real level change are exercised
+        // by ChunkDeliveryPublicationProgressTest, independent of where the cut lives.
 
         MethodNode quit = method(delivery, "quit",
                 "(Lnet/minecraft/server/level/ServerPlayer;)V");
