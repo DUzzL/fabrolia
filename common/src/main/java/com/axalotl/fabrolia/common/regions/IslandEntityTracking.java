@@ -1096,6 +1096,9 @@ public final class IslandEntityTracking {
                 + " audited=" + pending.state.auditedLifecycleMutationPending
                 + " hard=" + pending.state.hardLifecycleExitPending
                 + " disconnect=" + pending.state.mainDisconnectPending
+                + " deferredDisconnect=" + (pending.state.deferredPhysicalDisconnect != null)
+                + " mainListenerMarker=" + (pending.mainListenerMarker != null)
+                + " retiredGeneration=" + binding.retiredGeneration(pending.owner)
                 + " sameLevel=" + (pending.player.level() == island.domainLevel())
                 + " island=" + island.id;
     }
