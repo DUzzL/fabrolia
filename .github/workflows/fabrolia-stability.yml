@@ -1,0 +1,141 @@
+name: Fabrolia stability (26.4)
+
+on:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      suite:
+        type: choice
+        options: [stability, machines, parity, canary, all]
+        default: all
+        description: 'Canary includes known open issues and fails on a real regression'
+      rounds:
+        type: choice
+        options: ['1', '2', '4']
+        default: '1'
+        description: 'Repetitions of race-sensitive actions in each world'
+      compatibility:
+        type: boolean
+        default: false
+        description: 'Also run C2ME, C2ME + Lithium and the full mod stack'
+
+permissions:
+  contents: read
+
+jobs:
+  candidate:
+    if: github.event_name == 'workflow_dispatch' || vars.MC_EULA == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check operator acceptance of Minecraft EULA
+        env:
+          MC_EULA: ${{ vars.MC_EULA }}
+        run: |
+          if [[ "$MC_EULA" != true ]]; then
+            echo '::error::Review https://aka.ms/MinecraftEULA before setting repository variable MC_EULA=true'
+            exit 1
+          fi
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Build the Fabric candidate once for all shards
+        run: |
+          ./gradlew :fabric:jar --stacktrace
+          cp fabric/build/libs/fabrolia-alpha_*.jar candidate.jar
+      - name: Keep each shared world on one runner
+        id: plan
+        env:
+          SUITE: ${{ inputs.suite || 'all' }}
+        run: |
+          set -eo pipefail
+          count=$(python3 -B tools/stability/run.py --list-worlds --suite "$SUITE" | wc -l)
+          shards=$((count < 4 ? count : 4))
+          test "$shards" -gt 0
+          echo "matrix=$(jq -cn --argjson n "$shards" '[range(1; $n+1) | "\(.)/\($n)"]')" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stability-candidate
+          path: candidate.jar
+          if-no-files-found: error
+          retention-days: 2
+
+  worlds:
+    needs: candidate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.candidate.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        id: java
+        with:
+          distribution: temurin
+          java-version: '25'
+      - uses: actions/download-artifact@v4
+        with:
+          name: stability-candidate
+      - name: Restore vanilla observations, never server directories
+        id: oracle
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/vanilla-observations
+          key: mc26.4-${{ steps.java.outputs.version }}-${{ inputs.suite || 'all' }}-${{ inputs.rounds || '1' }}-${{ matrix.shard }}-${{ hashFiles('tools/stability/**') }}
+          restore-keys: |
+            mc26.4-${{ steps.java.outputs.version }}-${{ inputs.suite || 'all' }}-${{ inputs.rounds || '1' }}-${{ matrix.shard }}-
+      - name: Compare fresh candidates to verified vanilla observations
+        env:
+          SUITE: ${{ inputs.suite || 'all' }}
+          ROUNDS: ${{ inputs.rounds || '1' }}
+          SHARD: ${{ matrix.shard }}
+          MC_EULA: ${{ vars.MC_EULA }}
+          COMPATIBILITY: ${{ inputs.compatibility || false }}
+        run: |
+          profiles=(fabric ppps)
+          if [[ "$COMPATIBILITY" == true ]]; then
+            profiles+=(c2me lithium stack)
+          fi
+          python3 -B tools/stability/run.py --jar candidate.jar --profiles "${profiles[@]}" \
+            --suite "$SUITE" --shard "$SHARD" --rounds "$ROUNDS" --output results \
+            --oracle-dir "$RUNNER_TEMP/vanilla-observations"
+      - name: Check reference completeness independently of candidate failures
+        id: references
+        if: ${{ !cancelled() && steps.oracle.outputs.cache-hit != 'true' }}
+        run: |
+          if [[ -f results/results.json ]] && jq -e '[.[] | select(.profile=="vanilla")] | length>0 and all(.error==null)' results/results.json; then
+            echo "complete=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Publish completed reference groups
+        if: ${{ !cancelled() && steps.references.outputs.complete == 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/vanilla-observations
+          key: ${{ steps.oracle.outputs.cache-primary-key }}
+      - name: Preserve comparison evidence, never server directories
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: stability-${{ strategy.job-index }}
+          path: |
+            results/manifest.json
+            results/results.json
+            results/junit.xml
+            results/*/*/*.log
+            results/*/*/crash-*.txt
+            results/*/*/timeline.jsonl
+            results/*/*/observations.json
+          if-no-files-found: warn
+          retention-days: 7
+          compression-level: 6
