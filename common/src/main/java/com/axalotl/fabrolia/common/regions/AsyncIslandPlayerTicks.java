@@ -1041,11 +1041,18 @@ public final class AsyncIslandPlayerTicks {
      */
     static boolean handoffTrackingTopologyGapLocked(
             ServerPlayer player, IslandTrackedEntityAccess tracker) {
+        return handoffTrackingTopologyGapLocked(
+                player, tracker, player == null ? null : classifyPlayer(player));
+    }
+
+    /** {@code kind} is {@link #classifyPlayer}'s answer; a test player subclass passes its own. */
+    static boolean handoffTrackingTopologyGapLocked(
+            ServerPlayer player, IslandTrackedEntityAccess tracker,
+            IslandPlayerTurnSession.PlayerKind kind) {
         if (player == null || tracker == null || !Thread.holdsLock(tracker)) {
             throw new IllegalStateException(
                     "A5 topology-gap tracker handoff without tracker lock");
         }
-        IslandPlayerTurnSession.PlayerKind kind = classifyPlayer(player);
         if (!(player instanceof AsyncIslandPlayerAccess) || kind == null) return false;
         if (!IslandEntityTracking.currentLivePlayerTrackerLocked(tracker, player)
                 || tracker.fabrolia$islandTrackingOwner() != null) {
