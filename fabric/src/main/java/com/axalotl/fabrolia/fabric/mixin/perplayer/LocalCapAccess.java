@@ -7,5 +7,5 @@ import org.spongepowered.asm.mixin.gen.Accessor;
 
 @Mixin(LocalMobCapCalculator.class)
 public interface LocalCapAccess {
-    @Accessor("chunkMap") ChunkMap perplayerspawns$chunkMap();
+    @Accessor("chunkMap") ChunkMap fabrolia$chunkMap();
 }

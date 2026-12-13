@@ -62,6 +62,8 @@ abstract class SpawnAdmissionMixin {
             "Lnet/minecraft/world/level/NaturalSpawner;isValidPositionForMob("
                     + "Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/world/entity/Mob;D)Z"), require = 1, allow = 1)
     private static boolean fabrolia$admit(ServerLevel level, Mob mob, double distance, Operation<Boolean> original) {
+        // Deliberate difference from Per Player Spawns 3.2.2: this gates every natural
+        // candidate, including callers that pass a custom predicate (stock does not).
         return original.call(level, mob, distance) && SpawnAttempt.current().admit(mob);
     }
 
