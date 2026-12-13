@@ -1478,6 +1478,28 @@ public final class AsyncIslandPlayerTicks {
                 && !state.mainDisconnectPending;
     }
 
+    /**
+     * A physical disconnect retained behind an entered late slot that the source island
+     * still owns (EARLY_DONE or LATE_RUNNING, no Main marker): Main has not started any
+     * teardown, the island will run the owed listener tick and close the turn, and the
+     * retained callback runs only after that. Until then the island keeps the self
+     * tracker's cadence; a Main publication would detach it under the running turn.
+     * Caller owns the state.
+     */
+    static boolean disconnectRetainedBehindIslandLateLocked(PlayerState state) {
+        if (!Thread.holdsLock(state)) {
+            throw new IllegalStateException("A5 retained-disconnect proof without state lock");
+        }
+        PendingLate pending = state.pendingRealLate;
+        return state.mainDisconnectPending
+                && state.deferredPhysicalDisconnect != null
+                && state.mainDisconnectOrigin == MainDisconnectOrigin.PHYSICAL_MAIN
+                && pending != null
+                && pending.mainListenerMarker == null
+                && (state.session.isAwaitingRealLate(pending.permit)
+                || state.session.isRunningRealLate(pending.permit));
+    }
+
     /** Main must not enter the same tracker while an island/handoff owns it. */
     static boolean shouldDeferTrackingPublication(ServerPlayer player,
                                                    IslandRegistry.PIsland island) {
