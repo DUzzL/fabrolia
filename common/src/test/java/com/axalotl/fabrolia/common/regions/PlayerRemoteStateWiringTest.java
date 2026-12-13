@@ -90,12 +90,28 @@ final class PlayerRemoteStateWiringTest {
         String a5 = source("common/regions/AsyncIslandPlayerTicks.java");
         String direct = section(a5, "public static void runMainListenerTick(",
                 "private static boolean cancelDirectMainListenerTick(");
-        assertTrue(direct.contains("RegionScheduler.runPlayerTickWithMainClaim(player, () -> {"));
-        assertTrue(direct.contains("PlayerRemoteState.FENCE_LISTENER_TICK);"));
+        assertTrue(direct.contains("RegionScheduler.runListenerTickWithMainClaim(player, () -> {"));
         assertTrue(!direct.contains("runWithMainEntityClaim("));
-        String deferred = section(a5, "lease.execute(() -> RegionScheduler.runPlayerTickWithMainClaim(player, () -> {",
+        String deferred = section(a5, "lease.execute(() -> RegionScheduler.runListenerTickWithMainClaim(player, () -> {",
                 "public static boolean deferBlockingDisconnect(");
-        assertTrue(deferred.contains("}, null, PlayerRemoteState.FENCE_LISTENER_TICK));"));
+        assertTrue(deferred.contains("}, null));"));
+        // Both listener ticks take the player-tick claim with the listener fence and follow the
+        // player into another level (owner crash 2026-12-12 20:40:06).
+        String scheduler = source("common/regions/RegionScheduler.java");
+        assertTrue(section(scheduler, "public static void runListenerTickWithMainClaim(",
+                "private static void runClaimedEntityBody(")
+                .contains("PlayerRemoteState.FENCE_LISTENER_TICK, true);"));
+        // A Nether transfer captured during the direct tick's claim wait: the tick is queued behind
+        // the transfer's marker, never run against a player the worker is moving.
+        String cancel = section(a5, "private static boolean cancelDirectMainListenerTick(",
+                "private static MainExecutionLease beginMainListenerTick(");
+        int ownership = cancel.indexOf("A5 direct listener changed ownership during claim");
+        int nether = cancel.indexOf("NetherPortalPlayerAccess.PlayerReservation nether = state.netherReservation;",
+                ownership);
+        int queued = cancel.indexOf(
+                "enqueueMainIngressLocked(state, listener, InboundPacket.listenerTick(listener, body));", nether);
+        int finished = cancel.indexOf("return true;", queued);
+        assertTrue(ownership > 0 && nether > ownership && queued > nether && finished > queued);
     }
 
     @Test

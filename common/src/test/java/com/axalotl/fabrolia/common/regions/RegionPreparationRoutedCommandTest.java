@@ -162,6 +162,95 @@ class RegionPreparationRoutedCommandTest {
         }
     }
 
+    /**
+     * Owner crash 2026-12-12 20:40:06 (3.3.0 pre-release 1): Main's listener tick of a Main-owned
+     * player waited for the claim of the player's island while a worker moved the player to another
+     * level (a Nether transfer). The claim was won, the body was skipped, and the next attempt threw
+     * "MAIN_SYNC entity changed level/runtime before claim". A listener tick now follows the player
+     * and runs exactly once, in the new level; an entity tick keeps the old fail-stop.
+     */
+    @Test
+    void aListenerTickFollowsItsEntityIntoTheLevelItReachedDuringTheClaimWait() throws Exception {
+        try (Fixture f = new Fixture()) {
+            f.pool.start();
+            try {
+                // The island owns chunk (0, 0): Main must take its claim for the body.
+                var committed = new it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<EpochDomain>();
+                committed.put(0L, f.island.domain);
+                set(RegionizedServer.class, f.runtime, "cellDomainSnapshot", committed);
+                assertSame(f.island, f.runtime.islandOwnerOfChunk(new ChunkPos(0, 0).pack()));
+                sun.misc.Unsafe unsafe = (sun.misc.Unsafe) get(sun.misc.Unsafe.class, null, "theUnsafe");
+                ServerLevel nether = (ServerLevel) unsafe.allocateInstance(ServerLevel.class);
+                set(ServerLevel.class, nether, "server", f.server);
+
+                Entity listenerEntity = movableEntity(unsafe, f.level);
+                List<Object> ranIn = new CopyOnWriteArrayList<>();
+                AtomicBoolean mainWaited = new AtomicBoolean();
+                Thread mover = moveDuringMainClaimWait(f, listenerEntity, nether, mainWaited);
+                RegionScheduler.runListenerTickWithMainClaim(listenerEntity,
+                        () -> ranIn.add(listenerEntity.level() == nether ? "new level" : "old level"), null);
+                mover.join(2_000);
+                assertFalse(mover.isAlive());
+                assertTrue(mainWaited.get(), "Main waited for the island's claim while the entity moved");
+                assertEquals(List.of("new level"), ranIn,
+                        "the listener tick runs once, in the level its player reached");
+                assertFalse(f.island.unitClaim.get(), "the claim of the old island was released");
+
+                Entity tickedEntity = movableEntity(unsafe, f.level);
+                AtomicBoolean entityTickRan = new AtomicBoolean();
+                AtomicBoolean secondWaited = new AtomicBoolean();
+                Thread secondMover = moveDuringMainClaimWait(f, tickedEntity, nether, secondWaited);
+                IllegalStateException entityTick = assertThrows(IllegalStateException.class,
+                        () -> RegionScheduler.runPlayerTickWithMainClaim(tickedEntity,
+                                () -> entityTickRan.set(true), null, PlayerRemoteState.FENCE_ENTITY_TICK));
+                secondMover.join(2_000);
+                assertTrue(secondWaited.get());
+                assertEquals("MAIN_SYNC entity changed level/runtime before claim", entityTick.getMessage());
+                assertFalse(entityTickRan.get());
+                assertFalse(f.island.unitClaim.get());
+            } finally {
+                f.pool.stop();
+            }
+        }
+    }
+
+    private static Entity movableEntity(sun.misc.Unsafe unsafe, ServerLevel level) throws Exception {
+        Entity entity = (Entity) unsafe.allocateInstance(ArmorStand.class);
+        set(Entity.class, entity, "level", level);
+        set(Entity.class, entity, "chunkPosition", new ChunkPos(0, 0));
+        set(Entity.class, entity, "passengers", com.google.common.collect.ImmutableList.of());
+        return entity;
+    }
+
+    /**
+     * A worker that holds the island's claim, waits until Main announced its claim interest, moves
+     * {@code entity} to {@code target} and only then releases the claim.
+     */
+    private static Thread moveDuringMainClaimWait(Fixture f, Entity entity, ServerLevel target,
+                                                 AtomicBoolean mainWaited)
+            throws InterruptedException {
+        CountDownLatch held = new CountDownLatch(1);
+        Thread worker = new Thread(() -> {
+            if (!f.island.tryClaimAutonomousWork()) throw new AssertionError("worker could not claim the island");
+            held.countDown();
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+            while (!f.island.claimInterestAnnounced() && System.nanoTime() < deadline) {
+                java.util.concurrent.locks.LockSupport.parkNanos(100_000L);
+            }
+            mainWaited.set(f.island.claimInterestAnnounced());
+            try {
+                set(Entity.class, entity, "level", target);
+            } catch (Exception e) {
+                throw new AssertionError(e);
+            } finally {
+                f.island.unitClaim.set(false);
+            }
+        }, "level-change-worker");
+        worker.start();
+        assertTrue(held.await(2, TimeUnit.SECONDS));
+        return worker;
+    }
+
     @Test
     void scopedMainClaimInheritsTheWriterWithoutWaitingOrReleasingItsIsland() throws Throwable {
         try (Fixture f = new Fixture()) {

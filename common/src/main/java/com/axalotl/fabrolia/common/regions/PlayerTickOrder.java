@@ -946,6 +946,8 @@ public final class PlayerTickOrder {
                 + " d12VenueListenerSkips=" + AsyncIslandPlayerTicks.VENUE_LISTENER_SKIPS.sum()
                 + " d12VenueMainBodyListeners=" + AsyncIslandPlayerTicks.VENUE_MAIN_BODY_LISTENERS.sum()
                 + " d12CutMainBodyListeners=" + AsyncIslandPlayerTicks.CUT_MAIN_BODY_LISTENERS.sum()
+                + " d12ListenerNetherQueued=" + AsyncIslandPlayerTicks.DIRECT_LISTENER_NETHER_QUEUED.sum()
+                + " d12ListenerLevelFollows=" + RegionScheduler.LISTENER_LEVEL_FOLLOWS.sum()
                 + " d12SkipIslandRan=" + AsyncIslandPlayerTicks.SKIP_ISLAND_RAN.sum()
                 + " d12SkipRecovered=" + AsyncIslandPlayerTicks.SKIP_RECOVERED.sum()
                 + " d12SkipLost=" + AsyncIslandPlayerTicks.SKIP_LOST.sum()
