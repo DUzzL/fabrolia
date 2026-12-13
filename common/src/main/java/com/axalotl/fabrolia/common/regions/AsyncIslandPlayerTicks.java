@@ -1071,17 +1071,8 @@ public final class AsyncIslandPlayerTicks {
             IslandPlayerTurnSession.Phase phase = view.phase();
             ServerGamePacketListenerImpl listener = player.connection;
             if (owner == null) return false;
-            String broken = topologyGapBindingFailuresLocked(
+            requireTopologyGapBindingLocked(
                     state, player, listener, owner, kind, tracker, phase);
-            if (broken != null) {
-                // Name every broken leg: the 3.0.1 stand crash with this message
-                // could not be attributed because eleven conditions shared it.
-                throw new IllegalStateException(
-                        "A5 topology-gap handoff lost its exact player/session binding: "
-                                + broken + " (player=" + player.getScoreboardName()
-                                + " phase=" + phase + " sessionEpoch="
-                                + owner.sessionEpoch() + ")");
-            }
             if (phase != IslandPlayerTurnSession.Phase.ISLAND_READY
                     && phase != IslandPlayerTurnSession.Phase.MAIN_HANDOFF) {
                 throw new IllegalStateException(
@@ -1119,6 +1110,24 @@ public final class AsyncIslandPlayerTicks {
                         "A5 topology-gap tracker could not enter its exact Main handoff");
             }
             return true;
+        }
+    }
+
+    /** Caller holds {@code state}. Fails stop unless the exact binding holds. */
+    private static void requireTopologyGapBindingLocked(
+            PlayerState state, ServerPlayer player, ServerGamePacketListenerImpl listener,
+            IslandPlayerTurnSession.OwnerStamp owner, IslandPlayerTurnSession.PlayerKind kind,
+            IslandTrackedEntityAccess tracker, IslandPlayerTurnSession.Phase phase) {
+        String broken = topologyGapBindingFailuresLocked(
+                state, player, listener, owner, kind, tracker, phase);
+        if (broken != null) {
+            // Name every broken leg: the 3.0.1 stand crash with this message
+            // could not be attributed because eleven conditions shared it.
+            throw new IllegalStateException(
+                    "A5 topology-gap handoff lost its exact player/session binding: "
+                            + broken + " (player=" + player.getScoreboardName()
+                            + " phase=" + phase + " sessionEpoch="
+                            + owner.sessionEpoch() + ")");
         }
     }
 
@@ -2484,7 +2493,7 @@ public final class AsyncIslandPlayerTicks {
         synchronized (state) {
             try {
                 if (terminalHandoffRequiredLocked(state, player, false)) {
-                    receipt = prepareTurnHandoffLocked(state, player, null);
+                    receipt = prepareTurnHandoffLocked(state, player);
                 }
                 TurnHandoffReceipt accepted = receipt;
                 RegionScheduler.commitSuccessIfHealthy(() -> {
@@ -2507,7 +2516,12 @@ public final class AsyncIslandPlayerTicks {
         if (receipt != null) receipt.runInlineIfNeeded();
     }
 
-    /** Same receipt cut for the real-player terminal plus its optional Main closer. */
+    /**
+     * Same receipt cut for the real-player terminal plus its optional Main closer. A
+     * post-physics close enters its Main handoff in this cut itself
+     * ({@link #closeRealLateIntoMainHandoffLocked}); only the pending-ingress close
+     * still offers a receipt that decides on Main.
+     */
     private static void completeRealLateSuccess(
             PendingLate pending, boolean postPhysicsHandoff) {
         TurnHandoffReceipt receipt = null;
@@ -2515,36 +2529,28 @@ public final class AsyncIslandPlayerTicks {
         Throwable failure = null;
         synchronized (pending.state) {
             try {
-                if (terminalHandoffRequiredLocked(
-                        pending.state, pending.player, postPhysicsHandoff)) {
-                    receipt = prepareTurnHandoffLocked(
-                            pending.state, pending.player,
-                            postPhysicsHandoff ? pending : null);
-                }
-                TurnHandoffReceipt accepted = receipt;
-                RegionScheduler.commitSuccessIfHealthy(() -> {
-                    if (pending.state.pendingRealLate != pending
-                            || !pending.state.session.completeRealLate(pending.permit)) {
-                        throw new IllegalStateException(
-                                "A5 real-player late half did not terminalize");
+                boolean handoffRequired = terminalHandoffRequiredLocked(
+                        pending.state, pending.player, postPhysicsHandoff);
+                if (handoffRequired && postPhysicsHandoff) {
+                    closeRealLateIntoMainHandoffLocked(pending);
+                } else {
+                    if (handoffRequired) {
+                        receipt = prepareTurnHandoffLocked(pending.state, pending.player);
                     }
-                    if (pending.mainListenerMarker == null) pending.state.pendingRealLate = null;
-                    REAL_LATE.increment();
-                    if (postPhysicsHandoff) {
-                        // This admission cut must become visible with the terminal
-                        // token, before the accepted Main receipt is allowed to run.
-                        pending.state.eligible = false;
-                        pending.state.lifecycleInvalidated = true;
-                        POST_PHYSICS_HANDOFFS.increment();
-                    }
-                    if (accepted != null) {
-                        if (pending.mainL != Long.MIN_VALUE) {
-                            pending.state.handoffSourceL = pending.unitL;
-                            pending.state.handoffSourceMainL = pending.mainL;
+                    TurnHandoffReceipt accepted = receipt;
+                    RegionScheduler.commitSuccessIfHealthy(() -> {
+                        if (pending.state.pendingRealLate != pending
+                                || !pending.state.session.completeRealLate(pending.permit)) {
+                            throw new IllegalStateException(
+                                    "A5 real-player late half did not terminalize");
                         }
-                        accepted.acceptPublication();
-                    }
-                });
+                        recordRealLateTerminalLocked(pending, postPhysicsHandoff);
+                        if (accepted != null) {
+                            recordHandoffSourceLocked(pending);
+                            accepted.acceptPublication();
+                        }
+                    });
+                }
                 if (pending.mainListenerMarker == null) disconnect = pending.state.deferredPhysicalDisconnect;
             } catch (Throwable completionFailure) {
                 failure = publishFatalFailure(completionFailure);
@@ -2557,6 +2563,73 @@ public final class AsyncIslandPlayerTicks {
         }
         if (receipt != null) receipt.runInlineIfNeeded();
         if (disconnect != null) disconnect.publish();
+    }
+
+    static final LongAdder LATE_CLOSE_HANDOFFS = new LongAdder();
+
+    /**
+     * Pre-4 (P2 crash, run f264-p4h5-cutdc-2): the post-physics close of a real late
+     * half (a transferred late slot, a death late slot, or a publication that lost its
+     * owner) and the Main handoff it owes are one cut: one session CAS from the exact
+     * LATE_RUNNING claim to MAIN_HANDOFF. The close used to terminalize to ISLAND_READY
+     * with lifecycleInvalidated and leave MAIN_HANDOFF to a receipt in Main's task
+     * queue. A topology rebuild runs inside Main's tick and its quiesce waits for this
+     * very close (in the crash it had also run the routed teleport between the halves),
+     * so it met that in-between state with no task poll in between, and the
+     * topology-gap guard, which accepts a pending lifecycle mutation only together with
+     * its Main handoff, failed stop. Every other path already publishes MAIN_HANDOFF in
+     * the step that invalidates a quiescent session. The closer is offered before the
+     * cut and runs on Main as every handoff closer does. Caller holds the state lock,
+     * has the running late permit, and needs a handoff (terminalHandoffRequiredLocked):
+     * with a pending Main disconnect that is only a retained physical disconnect behind
+     * a transferred listener marker.
+     */
+    private static void closeRealLateIntoMainHandoffLocked(PendingLate pending) {
+        PlayerState state = pending.state;
+        if (!Thread.holdsLock(state)) {
+            throw new IllegalStateException(
+                    "A5 late-close handoff without PlayerState lock");
+        }
+        if (state.pendingRealLate != pending) {
+            throw new IllegalStateException(
+                    "A5 real-player late half did not terminalize");
+        }
+        IslandPlayerTurnSession.MainHandoff<InboundPacket> handoff =
+                state.session.prepareRealLateMainHandoff(pending.permit).orElseThrow(() ->
+                        new IllegalStateException(
+                                "A5 real-player late half did not terminalize"));
+        publishPreparedMainHandoffLocked(state, pending.player, handoff, false, () -> {
+            recordRealLateTerminalLocked(pending, true);
+            recordHandoffSourceLocked(pending);
+        });
+        LATE_CLOSE_HANDOFFS.increment();
+        MainFallbackStats.HANDOFFS.increment("post-physics topology loss");
+        if (pending.mainListenerMarker != null && OrderIds.islandsOnMainClock()) {
+            // This listener tick already has its entity half. Land its closer
+            // through the existing queued-listener path, not the owed-E path.
+            state.handoffQueuedL = Math.max(state.handoffQueuedL, pending.unitL);
+        }
+    }
+
+    /** Fixed terminal writes of a real late close; part of its success cut. */
+    private static void recordRealLateTerminalLocked(
+            PendingLate pending, boolean postPhysicsHandoff) {
+        if (pending.mainListenerMarker == null) pending.state.pendingRealLate = null;
+        REAL_LATE.increment();
+        if (postPhysicsHandoff) {
+            // This admission cut must become visible with the terminal
+            // token, before the accepted Main closer is allowed to run.
+            pending.state.eligible = false;
+            pending.state.lifecycleInvalidated = true;
+            POST_PHYSICS_HANDOFFS.increment();
+        }
+    }
+
+    private static void recordHandoffSourceLocked(PendingLate pending) {
+        if (pending.mainL != Long.MIN_VALUE) {
+            pending.state.handoffSourceL = pending.unitL;
+            pending.state.handoffSourceMainL = pending.mainL;
+        }
     }
 
     /** Caller holds the same monitor used by Netty ingress and owner admission. */
@@ -2584,7 +2657,7 @@ public final class AsyncIslandPlayerTicks {
 
     /** Offer the current-tick task before entering the scheduler success cut. */
     private static TurnHandoffReceipt prepareTurnHandoffLocked(
-            PlayerState state, ServerPlayer player, PendingLate postPhysics) {
+            PlayerState state, ServerPlayer player) {
         if (!Thread.holdsLock(state)) {
             throw new IllegalStateException(
                     "A5 terminal handoff offer without PlayerState lock");
@@ -2593,8 +2666,7 @@ public final class AsyncIslandPlayerTicks {
         if (server == null) {
             throw new IllegalStateException("A5 terminal handoff lost its server");
         }
-        TurnHandoffReceipt receipt =
-                new TurnHandoffReceipt(server, state, player, postPhysics);
+        TurnHandoffReceipt receipt = new TurnHandoffReceipt(server, state, player);
         receipt.preparePublication();
         return receipt;
     }
@@ -2722,44 +2794,6 @@ public final class AsyncIslandPlayerTicks {
                 && !player.hasDisconnected()
                 && player.connection == listener
                 && listener.player == player;
-    }
-
-    /**
-     * Contains a post-physics topology/tracker loss after the exact late body has
-     * terminalized.  A concurrent packet-policy handoff or disconnect may already
-     * own the close; otherwise this publishes the sole ordered Main closer. No Main
-     * entity fallback is requested: the early half ran on the island, and the late
-     * half ran there or already owns a listener-only marker in Main ingress.
-     */
-    private static void schedulePostPhysicsMainHandoff(PendingLate pending) {
-        synchronized (pending.state) {
-            pending.state.eligible = false;
-            pending.state.lifecycleInvalidated = true;
-            if (pending.state.mainDisconnectPending && pending.mainListenerMarker == null) return;
-
-            IslandPlayerTurnSession.View view = pending.state.session.view();
-            if (view.phase() == IslandPlayerTurnSession.Phase.DISCONNECTED
-                    || view.phase() == IslandPlayerTurnSession.Phase.MAIN) {
-                return;
-            }
-            if (view.phase() == IslandPlayerTurnSession.Phase.ISLAND_READY
-                    || isMainHandoffPhase(view.phase())) {
-                if (view.phase() == IslandPlayerTurnSession.Phase.ISLAND_READY) {
-                    MainFallbackStats.HANDOFFS.increment("post-physics topology loss");
-                }
-                if (scheduleMainHandoffLocked(pending.state, pending.player, false)
-                        && pending.mainListenerMarker != null
-                        && OrderIds.islandsOnMainClock()) {
-                    // This listener tick already has its entity half. Land its closer
-                    // through the existing queued-listener path, not the owed-E path.
-                    pending.state.handoffQueuedL = Math.max(pending.state.handoffQueuedL, pending.unitL);
-                }
-                return;
-            }
-            // A later already-entered turn owns the same serial session.  Its own
-            // terminal tail observes lifecycleInvalidated and publishes the handoff;
-            // stealing or retrying that body here would violate exact-once.
-        }
     }
 
     /**
@@ -6456,6 +6490,19 @@ public final class AsyncIslandPlayerTicks {
             PlayerState state, ServerPlayer player,
             IslandPlayerTurnSession.MainHandoff<InboundPacket> handoff,
             boolean scheduleEntityTick) {
+        return publishPreparedMainHandoffLocked(
+                state, player, handoff, scheduleEntityTick, null);
+    }
+
+    /**
+     * {@code afterAccept}: fixed writes that belong to the same cut as the session's
+     * MAIN_HANDOFF CAS (the late close's terminal bookkeeping); they run only if that
+     * CAS succeeded and before the closer can enter.
+     */
+    private static boolean publishPreparedMainHandoffLocked(
+            PlayerState state, ServerPlayer player,
+            IslandPlayerTurnSession.MainHandoff<InboundPacket> handoff,
+            boolean scheduleEntityTick, Runnable afterAccept) {
         if (!Thread.holdsLock(state)) {
             throw new IllegalStateException(
                     "A5 prepared Main handoff publication without state lock");
@@ -6481,11 +6528,12 @@ public final class AsyncIslandPlayerTicks {
                 MainHandoffContinuation staged = closer;
                 RegionScheduler.commitSuccessIfHealthy(() -> {
                     acceptPreparedMainHandoffLocked(state, handoff);
+                    if (afterAccept != null) afterAccept.run();
                     state.pendingLifecycleHandoff = staged;
                 });
                 return true;
             }
-            closer.publishOnce();
+            closer.publishOnce(afterAccept);
             state.publishedCloser = closer;
             return true;
         } catch (Throwable publicationFailure) {
@@ -6530,8 +6578,6 @@ public final class AsyncIslandPlayerTicks {
         private final MinecraftServer server;
         private final PlayerState state;
         private final ServerPlayer player;
-        /** Non-null selects the post-physics close; null selects pending ingress. */
-        private final PendingLate postPhysics;
         private volatile int executionState;
         private Throwable cancellationFailure;
         private Thread publisherThread;
@@ -6545,12 +6591,10 @@ public final class AsyncIslandPlayerTicks {
         private static final int CANCELLED = 5;
 
         private TurnHandoffReceipt(
-                MinecraftServer server, PlayerState state,
-                ServerPlayer player, PendingLate postPhysics) {
+                MinecraftServer server, PlayerState state, ServerPlayer player) {
             this.server = Objects.requireNonNull(server, "server");
             this.state = Objects.requireNonNull(state, "state");
             this.player = Objects.requireNonNull(player, "player");
-            this.postPhysics = postPhysics;
         }
 
         /** Fallible queue offer; caller still owns PlayerState and the running permit. */
@@ -6633,13 +6677,10 @@ public final class AsyncIslandPlayerTicks {
 
             if (failure == null) {
                 try {
-                    RegionScheduler.runSuccessBodyIfHealthy(() -> {
-                        if (postPhysics != null) {
-                            schedulePostPhysicsMainHandoff(postPhysics);
-                        } else {
-                            schedulePendingMainIngressHandoff(state, player);
-                        }
-                    });
+                    // A post-physics close never offers a receipt: it entered its
+                    // Main handoff in its own cut (closeRealLateIntoMainHandoffLocked).
+                    RegionScheduler.runSuccessBodyIfHealthy(() ->
+                            schedulePendingMainIngressHandoff(state, player));
                 } catch (Throwable thrown) {
                     failure = publishFatalFailure(thrown);
                 }
@@ -6938,6 +6979,14 @@ public final class AsyncIslandPlayerTicks {
          * the caller can select exact W, cancel, and roll back without replay.
          */
         private void publishOnce() {
+            publishOnce(null);
+        }
+
+        /**
+         * {@code afterAccept}: fixed writes of the caller's own terminal edge. They run in
+         * the same cut, after the session CAS and before ACCEPTED lets the task enter.
+         */
+        private void publishOnce(Runnable afterAccept) {
             synchronized (this) {
                 if (executionState != NEW) {
                     throw new IllegalStateException(
@@ -6955,16 +7004,17 @@ public final class AsyncIslandPlayerTicks {
                             "A5 Main handoff ran before receipt acceptance");
                 }
             }
-            RegionScheduler.commitSuccessIfHealthy(this::acceptPublication);
+            RegionScheduler.commitSuccessIfHealthy(() -> acceptPublication(afterAccept));
         }
 
         /** Fixed receipt write, deliberately last in the shared healthy cut. */
-        private synchronized void acceptPublication() {
+        private synchronized void acceptPublication(Runnable afterAccept) {
             if (executionState != OFFERING) {
                 throw new IllegalStateException(
                         "A5 Main handoff lost its OFFERING receipt");
             }
             acceptPreparedMainHandoffLocked(state, handoff);
+            if (afterAccept != null) afterAccept.run();
             executionState = ACCEPTED;
         }
 

@@ -3313,21 +3313,35 @@ class FullModpackMixinExportVerifierTest {
         assertEquals(1, callCountByName(record,
                 "java/util/concurrent/ConcurrentLinkedQueue", "add"));
 
+        // Pre-4 (P2): the post-physics late close enters MAIN_HANDOFF in its own cut;
+        // no receipt in Main's task queue schedules it later.
         MethodNode topologyHandoffBody = method(a5,
-                "schedulePostPhysicsMainHandoff", "(L" + A5_PLAYER_TICKS
+                "closeRealLateIntoMainHandoffLocked", "(L" + A5_PLAYER_TICKS
                         + "$PendingLate;)V");
-        int orderedClose = callIndexByName(topologyHandoffBody, A5_PLAYER_TICKS,
-                "scheduleMainHandoffLocked");
-        assertEquals(1, fieldCount(topologyHandoffBody, Opcodes.PUTFIELD,
-                A5_PLAYER_STATE, "eligible", "Z"));
-        assertEquals(1, fieldCount(topologyHandoffBody, Opcodes.PUTFIELD,
-                A5_PLAYER_STATE, "lifecycleInvalidated", "Z"));
-        assertEquals(1, fieldCount(topologyHandoffBody, Opcodes.GETFIELD,
-                A5_PLAYER_STATE, "mainDisconnectPending", "Z"));
+        int orderedClose = callIndex(topologyHandoffBody, A5_PLAYER_TICKS,
+                "publishPreparedMainHandoffLocked", "(L" + A5_PLAYER_STATE
+                        + ";Lnet/minecraft/server/level/ServerPlayer;"
+                        + "Lcom/axalotl/fabrolia/common/regions/IslandPlayerTurnSession$MainHandoff;"
+                        + "ZLjava/lang/Runnable;)Z");
+        assertEquals(1, callCountByName(topologyHandoffBody,
+                "com/axalotl/fabrolia/common/regions/IslandPlayerTurnSession",
+                "prepareRealLateMainHandoff"));
+        assertEquals(0, callCountByName(topologyHandoffBody, A5_PLAYER_TICKS,
+                "scheduleMainHandoffLocked"), "no second Main hop for the late close");
+        int terminalWrites = previousRealIndex(topologyHandoffBody, orderedClose);
+        int capturedLate = previousRealIndex(topologyHandoffBody, terminalWrites);
         assertTrue(orderedClose >= 0
-                        && previousRealOpcode(topologyHandoffBody, orderedClose)
+                        && topologyHandoffBody.instructions.get(terminalWrites).getOpcode()
+                        == Opcodes.INVOKEDYNAMIC
+                        && previousRealOpcode(topologyHandoffBody, capturedLate)
                         == Opcodes.ICONST_0,
                 "packaged contained late turn must hand off with scheduleEntityTick=false");
+        MethodNode lateTerminal = method(a5, "recordRealLateTerminalLocked",
+                "(L" + A5_PLAYER_TICKS + "$PendingLate;Z)V");
+        assertEquals(1, fieldCount(lateTerminal, Opcodes.PUTFIELD,
+                A5_PLAYER_STATE, "eligible", "Z"));
+        assertEquals(1, fieldCount(lateTerminal, Opcodes.PUTFIELD,
+                A5_PLAYER_STATE, "lifecycleInvalidated", "Z"));
         assertEquals(0, callCountByName(topologyHandoffBody,
                 "com/axalotl/fabrolia/common/ParallelProcessor",
                 "tickEntityVanillaGuarded"));
@@ -5284,6 +5298,13 @@ class FullModpackMixinExportVerifierTest {
             index++;
         }
         return found;
+    }
+
+    private static int previousRealIndex(MethodNode method, int before) {
+        for (int index = before - 1; index >= 0; index--) {
+            if (method.instructions.get(index).getOpcode() >= 0) return index;
+        }
+        return -1;
     }
 
     private static int previousRealOpcode(MethodNode method, int before) {

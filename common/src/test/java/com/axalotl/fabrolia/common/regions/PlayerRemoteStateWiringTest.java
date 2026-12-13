@@ -197,6 +197,71 @@ final class PlayerRemoteStateWiringTest {
                 "\" d12TopologyGapLevelSettles=\" + IslandEntityTracking.TOPOLOGY_GAP_LEVEL_SETTLES.sum()"));
     }
 
+    /**
+     * Pre-4 (P2 crash, run f264-p4h5-cutdc-2): the post-physics late close enters its Main
+     * handoff in the cut that terminalizes the late half, by one CAS from the exact LATE_RUNNING
+     * claim. No receipt in Main's task queue schedules it later, so a topology rebuild (whose
+     * quiesce waits for this close) never sees the closed turn in ISLAND_READY with its
+     * lifecycle mutation pending. The pending-ingress close keeps its receipt; the topology-gap
+     * guard keeps accepting the pending mutation only in MAIN_HANDOFF.
+     */
+    @Test
+    void postPhysicsLateCloseEntersItsMainHandoffInItsOwnCut() throws Exception {
+        String a5 = source("common/regions/AsyncIslandPlayerTicks.java");
+        String close = section(a5, "private static void completeRealLateSuccess(",
+                "static final LongAdder LATE_CLOSE_HANDOFFS = new LongAdder();");
+        int required = close.indexOf("boolean handoffRequired = terminalHandoffRequiredLocked(");
+        int branch = close.indexOf("if (handoffRequired && postPhysicsHandoff) {", required);
+        int into = close.indexOf("closeRealLateIntoMainHandoffLocked(pending);", branch);
+        int receipt = close.indexOf(
+                "receipt = prepareTurnHandoffLocked(pending.state, pending.player);", into);
+        assertTrue(required > 0 && branch > required && into > branch && receipt > into);
+        assertEquals(1, count(close, "completeRealLate(pending.permit)"),
+                "only the receipt branch terminalizes to ISLAND_READY");
+
+        String handoff = section(a5, "private static void closeRealLateIntoMainHandoffLocked(",
+                "private static void recordRealLateTerminalLocked(");
+        int lock = handoff.indexOf("if (!Thread.holdsLock(state)) {");
+        int prepare = handoff.indexOf(
+                "state.session.prepareRealLateMainHandoff(pending.permit).orElseThrow(", lock);
+        int publish = handoff.indexOf(
+                "publishPreparedMainHandoffLocked(state, pending.player, handoff, false, () -> {",
+                prepare);
+        int terminal = handoff.indexOf("recordRealLateTerminalLocked(pending, true);", publish);
+        int counted = handoff.indexOf("LATE_CLOSE_HANDOFFS.increment();", terminal);
+        assertTrue(lock > 0 && prepare > lock && publish > prepare && terminal > publish
+                && counted > terminal);
+
+        String closer = section(a5, "private static final class MainHandoffContinuation",
+                "private boolean landEarly(long boundNanos) {");
+        int cas = closer.indexOf("acceptPreparedMainHandoffLocked(state, handoff);");
+        int writes = closer.indexOf("if (afterAccept != null) afterAccept.run();", cas);
+        int accepted = closer.indexOf("executionState = ACCEPTED;", writes);
+        assertTrue(cas > 0 && writes > cas && accepted > writes,
+                "the late close's writes follow the session CAS and precede ACCEPTED");
+
+        assertTrue(!a5.contains("schedulePostPhysicsMainHandoff"),
+                "no Main task moves a closed late half into its handoff");
+        String turnReceipt = section(a5, "private static final class TurnHandoffReceipt",
+                "private static final class LifecycleHandoffBatch");
+        assertTrue(!turnReceipt.contains("PendingLate"));
+
+        String session = source("common/regions/IslandPlayerTurnSession.java");
+        String prepareLate = section(session,
+                "public Optional<MainHandoff<P>> prepareRealLateMainHandoff(EarlyPermit<P> permit) {",
+                "public boolean acceptMainHandoff(MainHandoff<P> handoff) {");
+        assertTrue(prepareLate.contains("permit.owner.kind != PlayerKind.REAL"));
+        assertTrue(prepareLate.contains("isClaim(observed, Phase.LATE_RUNNING, permit)"));
+        assertTrue(prepareLate.contains("new MainHandoff<>(this, observed, observed.terminal())"));
+
+        String guard = section(a5, "private static String topologyGapBindingFailuresLocked(",
+                "static void handoffPostPhysicsTrackingGapLocked(");
+        assertEquals(2, count(guard, "phase != IslandPlayerTurnSession.Phase.MAIN_HANDOFF"),
+                "the guard stays strict outside MAIN_HANDOFF");
+        assertTrue(source("common/regions/PlayerTickOrder.java").contains(
+                "\" d12LateCloseHandoffs=\" + AsyncIslandPlayerTicks.LATE_CLOSE_HANDOFFS.sum()"));
+    }
+
     private static int count(String text, String needle) {
         int n = 0;
         for (int i = text.indexOf(needle); i >= 0; i = text.indexOf(needle, i + 1)) n++;

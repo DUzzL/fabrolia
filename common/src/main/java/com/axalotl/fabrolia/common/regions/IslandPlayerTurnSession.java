@@ -650,6 +650,22 @@ public final class IslandPlayerTurnSession<P> {
         }
     }
 
+    /**
+     * Prepare the close of a running real late half that owes a Main handoff (the
+     * post-physics close). Its accept is the one CAS from this exact LATE_RUNNING
+     * claim to MAIN_HANDOFF and carries the terminal ledger, so the closed turn is
+     * never observable as ISLAND_READY while its handoff is still owed. Rollback
+     * lands on the same ISLAND_READY frame {@link #completeRealLate} would publish.
+     */
+    public Optional<MainHandoff<P>> prepareRealLateMainHandoff(EarlyPermit<P> permit) {
+        if (!belongsHere(permit) || permit.owner.kind != PlayerKind.REAL) return Optional.empty();
+        synchronized (packetLock) {
+            Frame<P> observed = frame.get();
+            if (!isClaim(observed, Phase.LATE_RUNNING, permit)) return Optional.empty();
+            return Optional.of(new MainHandoff<>(this, observed, observed.terminal()));
+        }
+    }
+
     /** Allocation-free publication of one previously prepared exact transaction. */
     public boolean acceptMainHandoff(MainHandoff<P> handoff) {
         if (!belongsHere(handoff)) return false;
