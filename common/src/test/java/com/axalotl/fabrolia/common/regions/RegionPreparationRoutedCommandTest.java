@@ -417,6 +417,76 @@ class RegionPreparationRoutedCommandTest {
         }
     }
 
+    /**
+     * Pre-4, the sibling of the pre-3 listener crash: the topology-gap publication
+     * ({@code IslandEntityTracking.finishTopologyGapPublicationOnMain}) claims the island of a
+     * Main-owned player, and the claim wait runs that island's routed bodies, which can take the
+     * player into another level. Without a {@code finishWithoutBody} the claim helper skipped the
+     * body and then threw "MAIN_SYNC entity changed level/runtime before claim". The publication
+     * now passes a predicate that settles the claim without the body once the player left the
+     * level and its receipt is terminal. The predicate is asked on every attempt, first before any
+     * wait (the level is unchanged, so false) and again under the won claim.
+     */
+    @Test
+    void aTopologyGapPublicationSettlesWithoutItsBodyWhenItsPlayerLeftTheLevelDuringTheClaimWait()
+            throws Exception {
+        try (Fixture f = new Fixture()) {
+            f.pool.start();
+            try {
+                var committed = new it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<EpochDomain>();
+                committed.put(0L, f.island.domain);
+                set(RegionizedServer.class, f.runtime, "cellDomainSnapshot", committed);
+                assertSame(f.island, f.runtime.islandOwnerOfChunk(new ChunkPos(0, 0).pack()));
+                sun.misc.Unsafe unsafe = (sun.misc.Unsafe) get(sun.misc.Unsafe.class, null, "theUnsafe");
+                ServerLevel end = (ServerLevel) unsafe.allocateInstance(ServerLevel.class);
+                set(ServerLevel.class, end, "server", f.server);
+
+                // The old shape (no finishWithoutBody) fails as the owner's pre-3 crash did.
+                Entity oldShape = movableEntity(unsafe, f.level);
+                AtomicBoolean oldBodyRan = new AtomicBoolean();
+                AtomicBoolean oldWaited = new AtomicBoolean();
+                Thread oldMover = moveDuringMainClaimWait(f, oldShape, end, oldWaited);
+                IllegalStateException failure = assertThrows(IllegalStateException.class,
+                        () -> RegionScheduler.runWithMainEntityClaim(oldShape, () -> oldBodyRan.set(true)));
+                oldMover.join(2_000);
+                assertTrue(oldWaited.get());
+                assertEquals("MAIN_SYNC entity changed level/runtime before claim", failure.getMessage());
+                assertFalse(oldBodyRan.get());
+                assertFalse(f.island.unitClaim.get());
+
+                // The publication's shape: the predicate settles the receipt, no body, no failure.
+                Entity player = movableEntity(unsafe, f.level);
+                ServerLevel startLevel = f.level;
+                AtomicBoolean bodyRan = new AtomicBoolean();
+                List<Boolean> answers = new CopyOnWriteArrayList<>();
+                AtomicBoolean waited = new AtomicBoolean();
+                Thread mover = moveDuringMainClaimWait(f, player, end, waited);
+                RegionScheduler.runWithMainEntityClaim(player, () -> bodyRan.set(true), () -> {
+                    boolean left = player.level() != startLevel;
+                    answers.add(left);
+                    return left;
+                });
+                mover.join(2_000);
+                assertFalse(mover.isAlive());
+                assertTrue(waited.get(), "Main waited for the island's claim while the player moved");
+                assertFalse(bodyRan.get(), "no publication for a player that left the level");
+                assertEquals(Boolean.FALSE, answers.get(0), "asked before the wait: level unchanged");
+                assertEquals(Boolean.TRUE, answers.get(answers.size() - 1), "settled after the wait");
+                assertFalse(f.island.unitClaim.get(), "the claim of the old island was released");
+
+                // Without a level change the same predicate leaves the publication body to run once.
+                Entity stays = movableEntity(unsafe, f.level);
+                AtomicBoolean stayBody = new AtomicBoolean();
+                RegionScheduler.runWithMainEntityClaim(stays, () -> stayBody.set(true),
+                        () -> stays.level() != startLevel);
+                assertTrue(stayBody.get());
+                assertFalse(f.island.unitClaim.get());
+            } finally {
+                f.pool.stop();
+            }
+        }
+    }
+
     private static Entity movableEntity(sun.misc.Unsafe unsafe, ServerLevel level) throws Exception {
         Entity entity = (Entity) unsafe.allocateInstance(ArmorStand.class);
         set(Entity.class, entity, "level", level);

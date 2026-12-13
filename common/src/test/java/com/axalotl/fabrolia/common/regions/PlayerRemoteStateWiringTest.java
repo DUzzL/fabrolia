@@ -159,6 +159,44 @@ final class PlayerRemoteStateWiringTest {
         }
     }
 
+    /**
+     * Pre-4: the topology-gap publication settles its claim without the body once the player left
+     * the level during the claim wait (sibling of the owner's pre-3 listener crash). The predicate
+     * compares the level read before the claim, then, under the tracker monitor, accepts only a
+     * receipt that is no longer installed and whose tracker retired or session disconnected;
+     * anything else keeps the claim helper's fail-stop. The claim does not follow the player.
+     */
+    @Test
+    void topologyGapPublicationSettlesWhenItsPlayerLeftTheLevel() throws Exception {
+        String tracking = source("common/regions/IslandEntityTracking.java");
+        String publication = section(tracking, "static void finishTopologyGapPublicationOnMain(",
+                "private static boolean topologyGapPublicationLeftLevel(");
+        int level = publication.indexOf("net.minecraft.world.level.Level level = player.level();");
+        int claim = publication.indexOf("RegionScheduler.runWithMainEntityClaim(player, () -> {", level);
+        int settle = publication.indexOf("}, () -> topologyGapPublicationLeftLevel(receipt, level));", claim);
+        assertTrue(level > 0 && claim > level && settle > claim);
+        assertTrue(!publication.contains("runListenerTickWithMainClaim"),
+                "the publication belongs to the old level's tracker and never follows the player");
+        String predicate = section(tracking, "private static boolean topologyGapPublicationLeftLevel(",
+                "/** Schedules a physical-Main publication required by ownership/topology. */");
+        int same = predicate.indexOf("if (receipt.player().level() == level) return false;");
+        int monitor = predicate.indexOf("synchronized (tracker) {", same);
+        int retired = predicate.indexOf(
+                "if (!AsyncIslandPlayerTicks.trackingTopologyGapRetiredLocked(receipt)) return false;", monitor);
+        int counted = predicate.indexOf("TOPOLOGY_GAP_LEVEL_SETTLES.increment();", retired);
+        assertTrue(same > 0 && monitor > same && retired > monitor && counted > retired);
+        String a5 = source("common/regions/AsyncIslandPlayerTicks.java");
+        String terminal = section(a5, "static boolean trackingTopologyGapRetiredLocked(TrackingTopologyGap receipt) {",
+                "static Boolean trackingTopologyGapPublicationIfReady(");
+        assertTrue(terminal.contains("!Thread.holdsLock(receipt.tracker)"));
+        assertTrue(terminal.contains("return receipt.state.trackingTopologyGap == null"));
+        assertTrue(terminal.contains("== IslandPlayerTurnSession.Phase.DISCONNECTED"));
+        assertTrue(terminal.contains("== IslandTrackedEntityAccess.TRACKING_RETIRED);"));
+        assertTrue(!terminal.contains("trackingTopologyGap = null"), "a pure read");
+        assertTrue(source("common/regions/PlayerTickOrder.java").contains(
+                "\" d12TopologyGapLevelSettles=\" + IslandEntityTracking.TOPOLOGY_GAP_LEVEL_SETTLES.sum()"));
+    }
+
     private static int count(String text, String needle) {
         int n = 0;
         for (int i = text.indexOf(needle); i >= 0; i = text.indexOf(needle, i + 1)) n++;

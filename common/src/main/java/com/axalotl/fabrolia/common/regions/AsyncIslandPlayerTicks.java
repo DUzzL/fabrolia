@@ -1307,6 +1307,26 @@ public final class AsyncIslandPlayerTicks {
     }
 
     /**
+     * Caller holds the receipt's tracker. A pure read: true when the receipt ended
+     * without a publication, i.e. it is no longer installed and its session
+     * disconnected or its tracker retired. This is the terminal state that
+     * {@link #suppressTrackingTopologyGapIfRequired} accepts; anything else is false.
+     */
+    static boolean trackingTopologyGapRetiredLocked(TrackingTopologyGap receipt) {
+        if (receipt == null || !Thread.holdsLock(receipt.tracker)) {
+            throw new IllegalStateException(
+                    "A5 topology-gap retirement read without tracker lock");
+        }
+        synchronized (receipt.state) {
+            return receipt.state.trackingTopologyGap == null
+                    && (receipt.state.session.view().phase()
+                    == IslandPlayerTurnSession.Phase.DISCONNECTED
+                    || receipt.tracker.fabrolia$islandTrackingState()
+                    == IslandTrackedEntityAccess.TRACKING_RETIRED);
+        }
+    }
+
+    /**
      * Read the one-shot body obligation only after the ordered Main listener/entity
      * prefix is terminal. A null result leaves the receipt installed for that
      * prefix's exact completion edge; it is not a retry or a skipped body.

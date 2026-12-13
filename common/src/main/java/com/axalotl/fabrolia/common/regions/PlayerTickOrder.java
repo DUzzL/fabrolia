@@ -950,6 +950,7 @@ public final class PlayerTickOrder {
                 + " d12CutMainBodyListeners=" + AsyncIslandPlayerTicks.CUT_MAIN_BODY_LISTENERS.sum()
                 + " d12ListenerNetherQueued=" + AsyncIslandPlayerTicks.DIRECT_LISTENER_NETHER_QUEUED.sum()
                 + " d12ListenerLevelFollows=" + RegionScheduler.LISTENER_LEVEL_FOLLOWS.sum()
+                + " d12TopologyGapLevelSettles=" + IslandEntityTracking.TOPOLOGY_GAP_LEVEL_SETTLES.sum()
                 + " d12ChatStageTwoAtHead=" + AsyncIslandPlayerTicks.CHAT_STAGE_TWO_AT_HEAD.sum()
                 + " d12NestedCommandDeferrals=" + AsyncIslandPlayerTicks.NESTED_COMMAND_DEFERRALS.sum()
                 + " d12SkipIslandRan=" + AsyncIslandPlayerTicks.SKIP_ISLAND_RAN.sum()

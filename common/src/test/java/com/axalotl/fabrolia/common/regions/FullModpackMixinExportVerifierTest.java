@@ -2845,9 +2845,11 @@ class FullModpackMixinExportVerifierTest {
                 "finishTopologyGapPublicationOnMain", "(L" + gapReceipt + ";)V");
         int successorPhysicalMain = callIndex(gapSuccessor, ISLAND_ENTITY_TRACKING,
                 "physicalMain", "(Lnet/minecraft/world/entity/Entity;)Z");
+        // Pre-4: the claim settles without the body once the player left the level.
         int successorClaim = callIndexAfter(gapSuccessor, REGION_SCHEDULER,
                 "runWithMainEntityClaim",
-                "(Lnet/minecraft/world/entity/Entity;Ljava/lang/Runnable;)V",
+                "(Lnet/minecraft/world/entity/Entity;Ljava/lang/Runnable;"
+                        + "Ljava/util/function/BooleanSupplier;)V",
                 successorPhysicalMain);
         assertTrue(successorPhysicalMain >= 0 && successorClaim > successorPhysicalMain,
                 "the packaged receipt successor needs one physical-Main entity claim");

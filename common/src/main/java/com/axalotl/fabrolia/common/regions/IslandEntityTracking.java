@@ -1734,11 +1734,18 @@ public final class IslandEntityTracking {
         }
     }
 
+    /** Topology-gap publications settled without a body because the player left the level
+     *  during the claim wait ({@code d12TopologyGapLevelSettles}). */
+    static final java.util.concurrent.atomic.LongAdder TOPOLOGY_GAP_LEVEL_SETTLES =
+            new java.util.concurrent.atomic.LongAdder();
+
     /**
      * Exact physical-Main successor of an A5 topology-gap close.  The receipt is
      * retained until this tracker monitor is acquired, so every intervening
      * send/pairing caller either upgrades the one-shot obligation or observes its
      * terminal disconnect cleanup.  No player entity body is executed here.
+     * The claim settles without the body once the player has left the level
+     * ({@link #topologyGapPublicationLeftLevel}).
      */
     static void finishTopologyGapPublicationOnMain(
             AsyncIslandPlayerTicks.TrackingTopologyGap receipt) {
@@ -1751,6 +1758,7 @@ public final class IslandEntityTracking {
             throw new IllegalStateException(
                     "topology-gap publication entered off physical Main");
         }
+        net.minecraft.world.level.Level level = player.level();
         RegionScheduler.runWithMainEntityClaim(player, () -> {
             synchronized (tracker) {
                 if (AsyncIslandPlayerTicks.suppressTrackingTopologyGapIfRequired(
@@ -1778,7 +1786,34 @@ public final class IslandEntityTracking {
                 AsyncIslandPlayerTicks.completeTrackingTopologyGap(
                         receipt, publicationOwed);
             }
-        });
+        }, () -> topologyGapPublicationLeftLevel(receipt, level));
+    }
+
+    /**
+     * Pre-4: the claim wait of {@link #finishTopologyGapPublicationOnMain} runs the
+     * routed bodies of the player's island on Main (a ridden-tree tick lent by the
+     * parked island, a routed command), and the player is Main-owned throughout, so
+     * one of them can take it into another level: a minecart through an End portal,
+     * an {@code execute in ... run tp}. This is the sibling of the owner's pre-3 crash
+     * in the listener tick; the claim helper used to skip the body and then fail with
+     * "MAIN_SYNC entity changed level/runtime before claim". Leaving a level removes
+     * the player from that level's ChunkMap, which retires this receipt's tracker and
+     * clears the receipt ({@code AsyncIslandPlayerTicks.clearTrackingPublicationTracker}).
+     * Nothing is owed any more: vanilla publishes nothing for a tracker that no longer
+     * exists, and the body's own suppression check treats that state as terminal.
+     * The receipt is therefore settled without the body. The claim does not follow
+     * the player, since the publication belongs to the old level's tracker. Any other
+     * state after a level change returns false and keeps the claim helper's fail-stop.
+     */
+    private static boolean topologyGapPublicationLeftLevel(
+            AsyncIslandPlayerTicks.TrackingTopologyGap receipt, net.minecraft.world.level.Level level) {
+        if (receipt.player().level() == level) return false;
+        IslandTrackedEntityAccess tracker = receipt.tracker();
+        synchronized (tracker) {
+            if (!AsyncIslandPlayerTicks.trackingTopologyGapRetiredLocked(receipt)) return false;
+        }
+        TOPOLOGY_GAP_LEVEL_SETTLES.increment();
+        return true;
     }
 
     /** Schedules a physical-Main publication required by ownership/topology. */
