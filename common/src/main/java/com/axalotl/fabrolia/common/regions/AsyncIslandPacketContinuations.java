@@ -643,6 +643,7 @@ public final class AsyncIslandPacketContinuations {
                                     && RconCommandFenceScope.exactMonitorFreeMainTask(server),
                             outer);
             MAIN_COMMAND_TASK.set(frame);
+            Throwable failure = null;
             try {
                 AsyncIslandPlayerTicks.drainExactMainCommand(
                         owner.state, owner.listener, packet, server);
@@ -654,10 +655,20 @@ public final class AsyncIslandPacketContinuations {
                     throw new IllegalStateException(
                             "A5 Main command task ran inside a command task of its listener");
                 }
-            } finally {
-                if (outer == null) MAIN_COMMAND_TASK.remove();
-                else MAIN_COMMAND_TASK.set(outer);
+            } catch (Throwable t) {
+                failure = t;
             }
+            // Every nested task puts back the frame it found, so this task's frame is on top again
+            // when its drain returns, also after a failure. Any other top frame means a nested task
+            // left its frame behind: restore the outer frame and fail loud instead of dropping it.
+            MainCommandTaskFrame top = MAIN_COMMAND_TASK.get();
+            if (outer == null) MAIN_COMMAND_TASK.remove();
+            else MAIN_COMMAND_TASK.set(outer);
+            if (top != frame) {
+                failure = FailStops.mergeFailure(failure, new IllegalStateException(
+                        "A5 Main command task returned over a frame it did not push"));
+            }
+            if (failure != null) FailStops.rethrow(failure);
         }
 
         private void scheduleDeferred() {
