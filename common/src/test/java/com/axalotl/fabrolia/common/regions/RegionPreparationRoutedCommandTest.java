@@ -164,10 +164,14 @@ class RegionPreparationRoutedCommandTest {
 
     /**
      * Owner crash 2026-12-12 20:40:06 (3.3.0 pre-release 1): Main's listener tick of a Main-owned
-     * player waited for the claim of the player's island while a worker moved the player to another
-     * level (a Nether transfer). The claim was won, the body was skipped, and the next attempt threw
-     * "MAIN_SYNC entity changed level/runtime before claim". A listener tick now follows the player
-     * and runs exactly once, in the new level; an entity tick keeps the old fail-stop.
+     * player waited for the claim of the player's island, and the player changed level during that
+     * wait (the wait runs the island's routed bodies: a command block's teleport, or a ridden tree's
+     * tick lent to Main that takes an End portal; a Main-owned player's move bumps no lifecycle
+     * epoch, so the listener's cancellation did not see it). The claim was won, the body was
+     * skipped, and the next attempt threw "MAIN_SYNC entity changed level/runtime before claim".
+     * Vanilla ticks levels before connections, so the listener tick runs in the level the player
+     * reached. A listener tick now follows the player and runs exactly once, in the new level; an
+     * entity tick keeps the old fail-stop, and so does a runtime swap under an unchanged level.
      */
     @Test
     void aListenerTickFollowsItsEntityIntoTheLevelItReachedDuringTheClaimWait() throws Exception {
@@ -208,6 +212,12 @@ class RegionPreparationRoutedCommandTest {
                 assertEquals("MAIN_SYNC entity changed level/runtime before claim", entityTick.getMessage());
                 assertFalse(entityTickRan.get());
                 assertFalse(f.island.unitClaim.get());
+
+                // Only a level change is followed; a runtime swap under the same level still fails.
+                String scheduler = java.nio.file.Files.readString(java.nio.file.Path.of(
+                        "src/main/java/com/axalotl/fabrolia/common/regions/RegionScheduler.java"));
+                assertTrue(scheduler.contains(
+                        "if (followLevel && attempt > 0 && entity.level() != level) {"));
             } finally {
                 f.pool.stop();
             }

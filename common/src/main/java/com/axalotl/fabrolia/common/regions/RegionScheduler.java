@@ -1876,11 +1876,11 @@ public final class RegionScheduler {
         RegionizedServer runtime = publishedForLevel(level);
         boolean resolved = true;
         for (int attempt = 0; attempt < 3; attempt++) {
-            if (followLevel && attempt > 0
-                    && (entity.level() != level || publishedForLevel(level) != runtime)) {
+            if (followLevel && attempt > 0 && entity.level() != level) {
                 // A listener tick follows its player (runListenerTickWithMainClaim): the claim
                 // wait of the previous attempt let the player change level. The caller's
-                // cancellation still decides first.
+                // cancellation still decides first. A runtime swap under the same level is no
+                // move and still fails below.
                 if (finishWithoutBody != null && callSuccessBooleanIfHealthy(finishWithoutBody)) return;
                 if (!(entity.level() instanceof ServerLevel moved)) {
                     throw new IllegalStateException("MAIN_SYNC listener tick lost its server level");

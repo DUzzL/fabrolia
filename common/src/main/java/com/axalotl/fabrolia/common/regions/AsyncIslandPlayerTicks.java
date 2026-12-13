@@ -2839,7 +2839,9 @@ public final class AsyncIslandPlayerTicks {
      * dead player's command followed by its respawn then ran the respawn first, and the respawn's
      * wait for its spawn chunk pumped the command task into a second handler body ("A5 Main ingress
      * entered two handler bodies concurrently"). The second stage goes to the FIFO head instead, right
-     * behind the packet being handled. Anywhere else this is {@link #enqueuePacket}.
+     * behind the packet being handled. Nothing goes ahead of a Nether transfer's marker: with a
+     * reservation in place the second stage is appended (the command task then waits for the
+     * handler, {@link #exactMainCommandMustWaitLocked}). Anywhere else this is {@link #enqueuePacket}.
      */
     public static boolean enqueueChatStageTwo(Packet<?> packet, PacketListener listener) {
         if (packet != null && listener instanceof ServerGamePacketListenerImpl game
@@ -2849,6 +2851,7 @@ public final class AsyncIslandPlayerTicks {
                 synchronized (state) {
                     if (state.mainIngressHandlerActive && state.mainIngressScheduled
                             && state.listenerGate == game && !state.mainDisconnectPending
+                            && state.netherReservation == null
                             && state.session.view().phase() == IslandPlayerTurnSession.Phase.MAIN) {
                         state.mainIngress.addFirst(new InboundPacket(packet, listener));
                         PACKETS_QUEUED.increment();
