@@ -45,10 +45,13 @@ class ChatStageTwoOrderWiringTest {
                 "Pure decoded-input validation");
         int main = publish.indexOf("physicalMain(game.player) == MinecraftThreadCheck.YES");
         int active = publish.indexOf("state.mainIngressHandlerActive && state.mainIngressScheduled", main);
-        int phase = publish.indexOf("state.session.view().phase() == IslandPlayerTurnSession.Phase.MAIN", active);
+        // Nothing goes ahead of a Nether transfer's marker.
+        int nether = publish.indexOf("&& state.netherReservation == null", active);
+        int phase = publish.indexOf("state.session.view().phase() == IslandPlayerTurnSession.Phase.MAIN", nether);
         int head = publish.indexOf("state.mainIngress.addFirst(new InboundPacket(packet, listener));", phase);
         int fallback = publish.indexOf("return enqueuePacket(packet, listener);", head);
-        assertTrue(main > 0 && active > main && phase > active && head > phase && fallback > head);
+        assertTrue(main > 0 && active > main && nether > active && phase > nether
+                && head > phase && fallback > head);
     }
 
     @Test
