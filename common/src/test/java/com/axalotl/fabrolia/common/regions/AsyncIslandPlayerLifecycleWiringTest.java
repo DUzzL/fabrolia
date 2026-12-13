@@ -935,6 +935,231 @@ final class AsyncIslandPlayerLifecycleWiringTest {
     }
 
     /**
+     * Pre-5 review finding 3: a same-level soft handoff off the island is a Main transfer, but
+     * its tracker generation lives on and keeps its admitted cadence. If that cadence is
+     * broken (here: the tracker left the island's set without being retired), the snapshot
+     * must not take the transfer as a release; it fails stop before any listener tick.
+     */
+    @Test
+    void aSoftHandoffWhoseLiveTrackerLostItsCadenceStillFailsStop() throws Exception {
+        Fixture f = new Fixture();
+        Throwable[] selected = new Throwable[1];
+        try {
+            var channel = new EmbeddedChannel();
+            try {
+                f.withIngressMain(() -> withTestClock(() -> {
+                    long source = 100L;
+                    MainClock.publishForTest(source, 0L, 50_000_000L);
+                    f.bindWire(channel);
+                    var effects = new ArrayList<String>();
+                    ((TestListener) f.player.connection).tickBody = () -> effects.add("source L");
+                    TestPlayerTracker tracker = f.admittedTracker(effects);
+                    long releases = AsyncIslandPlayerTicks.LATE_TRACKING_RELEASES.sum();
+                    long transfers = AsyncIslandPlayerTicks.MAIN_LATE_TRANSFERS.sum();
+                    try {
+                        f.onWorker(worker -> f.withCoordinatorClaim(worker, () -> {
+                            f.publishEarly(source);
+                            f.moveOffSource();
+                            // The live generation leaves its cadence without a retirement.
+                            synchronized (tracker) {
+                                f.island.pendingEntityUpdates.remove(tracker);
+                                tracker.fabrolia$setIslandTrackingOwner(null);
+                            }
+                        }));
+                        synchronized (f.player.state) {
+                            assertTrue(AsyncIslandPlayerTicks.lateSlotRouteLocked(
+                                    f.player.state.pendingRealLate, f.island).mainLateTransfer(),
+                                    "the late slot itself would transfer this turn to Main");
+                        }
+                        var failure = assertThrows(java.util.concurrent.ExecutionException.class,
+                                () -> f.onWorker(worker -> f.withCoordinatorClaim(worker,
+                                        () -> IslandEntityTracking.flush(f.runtime, f.island))));
+                        selected[0] = failure.getCause();
+                        String message = failure.getCause().getMessage();
+                        assertTrue(message.startsWith(
+                                "real-player late publication lost its admitted cadence: "), message);
+                        assertTrue(message.contains(" liveTracker=true trackerState=0 binding=true "
+                                + "boundTracker=this cadence=this trackerOwner=none member=false "
+                                + "invalidated=true audited=true hard=false disconnect=false "
+                                + "deferredDisconnect=false mainListenerMarker=false "
+                                + "retiredGeneration=false"), message);
+                        assertEquals(releases, AsyncIslandPlayerTicks.LATE_TRACKING_RELEASES.sum());
+                        assertFalse(f.player.state.pendingRealLate.trackingReleasedToMainLate);
+                        assertEquals(transfers, AsyncIslandPlayerTicks.MAIN_LATE_TRANSFERS.sum());
+                        assertEquals(List.of(), effects, "no listener tick and no publication ran");
+                    } finally {
+                        IslandEntityTracking.unregisterPlayerTracker(tracker);
+                    }
+                }));
+            } finally {
+                channel.finishAndReleaseAll();
+            }
+        } finally {
+            closeAfterSelectedFailStop(f, selected[0]);
+        }
+    }
+
+    /**
+     * Pre-5 review finding 3: the second proof that a bound generation ended is the binding's
+     * own retirement receipt. A soft transfer off the island whose tracker was retired (and
+     * replaced in the same level) is released like the hard cut, and Main runs the owed
+     * listener tick once.
+     */
+    @Test
+    void aSoftTransferWithARetiredGenerationReleasesTheTracker() throws Exception {
+        try (Fixture f = new Fixture()) {
+            var channel = new EmbeddedChannel();
+            try {
+                f.withIngressMain(() -> withTestClock(() -> {
+                    long source = 100L;
+                    MainClock.publishForTest(source, 0L, 50_000_000L);
+                    f.bindWire(channel);
+                    var effects = new ArrayList<String>();
+                    ((TestListener) f.player.connection).tickBody = () -> effects.add("source L");
+                    TestPlayerTracker old = f.admittedTracker(effects);
+                    TestPlayerTracker successor = new TestPlayerTracker(f.player, null);
+                    successor.onSend = () -> effects.add("successor publication");
+                    long releases = AsyncIslandPlayerTicks.LATE_TRACKING_RELEASES.sum();
+                    long transfers = AsyncIslandPlayerTicks.MAIN_LATE_TRANSFERS.sum();
+                    try {
+                        f.onWorker(worker -> f.withCoordinatorClaim(worker, () -> {
+                            f.publishEarly(source);
+                            f.moveOffSource();
+                            f.replaceTrackerInSameLevel(old, successor);
+                        }));
+                        synchronized (f.player.state) {
+                            assertFalse(f.player.state.hardLifecycleExitPending, "no hard cut");
+                        }
+                        f.onWorker(worker -> f.withCoordinatorClaim(worker,
+                                () -> IslandEntityTracking.flush(f.runtime, f.island)));
+                        assertEquals(releases + 1, AsyncIslandPlayerTicks.LATE_TRACKING_RELEASES.sum());
+                        assertTrue(f.player.state.pendingRealLate.trackingReleasedToMainLate);
+                        f.onWorker(worker -> f.withCoordinatorClaim(worker,
+                                () -> AsyncIslandPlayerTicks.runLate(f.island)));
+                        assertEquals(transfers + 1, AsyncIslandPlayerTicks.MAIN_LATE_TRANSFERS.sum());
+                        assertEquals(List.of(), effects, "nothing ran on the source island");
+                        f.drainPlayerWork();
+                        assertEquals(IslandPlayerTurnSession.Phase.MAIN,
+                                f.player.state.session.view().phase());
+                        assertEquals(1, effects.stream().filter("source L"::equals).count(),
+                                "the owed listener tick ran exactly once, on Main");
+                        assertEquals(0, old.publications, "the retired generation never published");
+                    } finally {
+                        IslandEntityTracking.unregisterPlayerTracker(successor);
+                        IslandEntityTracking.unregisterPlayerTracker(old);
+                    }
+                }));
+            } finally {
+                channel.finishAndReleaseAll();
+            }
+        }
+    }
+
+    /**
+     * Pre-5 review finding 4: a hard exit that leaves the player without any self tracker (End
+     * credits remove the player from the End without adding it to another level). The
+     * snapshot used to skip such a PendingLate without counting it; now it is released like a
+     * replaced tracker, and the late slot hands the turn to Main.
+     */
+    @Test
+    void aHardExitWithoutASuccessorTrackerIsReleasedToTheMainTransfer() throws Exception {
+        try (Fixture f = new Fixture()) {
+            var channel = new EmbeddedChannel();
+            try {
+                f.withIngressMain(() -> withTestClock(() -> {
+                    long source = 100L;
+                    MainClock.publishForTest(source, 0L, 50_000_000L);
+                    f.bindWire(channel);
+                    var effects = new ArrayList<String>();
+                    ((TestListener) f.player.connection).tickBody = () -> effects.add("source L");
+                    TestPlayerTracker old = f.admittedTracker(effects);
+                    long releases = AsyncIslandPlayerTicks.LATE_TRACKING_RELEASES.sum();
+                    long transfers = AsyncIslandPlayerTicks.MAIN_LATE_TRANSFERS.sum();
+                    try {
+                        f.onWorker(worker -> f.withCoordinatorClaim(worker, () -> {
+                            f.publishEarly(source);
+                            AsyncIslandPlayerTicks.invalidateForLifecycleMutation(f.player,
+                                    RegionalPlayerEntityTicksV2.LifecycleMutationKind.HARD_EXIT);
+                            f.player.fabrolia$bumpPlayerLifecycleEpoch();
+                            f.retireWithoutSuccessor(old);
+                        }));
+                        f.onWorker(worker -> f.withCoordinatorClaim(worker,
+                                () -> IslandEntityTracking.flush(f.runtime, f.island)));
+                        assertEquals(releases + 1, AsyncIslandPlayerTicks.LATE_TRACKING_RELEASES.sum(),
+                                "the snapshot counted the release of the missing tracker");
+                        assertTrue(f.player.state.pendingRealLate.trackingReleasedToMainLate);
+                        f.onWorker(worker -> f.withCoordinatorClaim(worker,
+                                () -> AsyncIslandPlayerTicks.runLate(f.island)));
+                        assertEquals(transfers + 1, AsyncIslandPlayerTicks.MAIN_LATE_TRANSFERS.sum());
+                        assertEquals(List.of(), effects, "nothing ran on the source island");
+                        f.drainPlayerWork();
+                        assertEquals(1, effects.stream().filter("source L"::equals).count(),
+                                "the owed listener tick ran exactly once, on Main");
+                        assertEquals(0, old.publications);
+                    } finally {
+                        IslandEntityTracking.unregisterPlayerTracker(old);
+                    }
+                }));
+            } finally {
+                channel.finishAndReleaseAll();
+            }
+        }
+    }
+
+    /**
+     * Pre-5 review finding 4: a player without any self tracker and without a lifecycle cut.
+     * The snapshot used to skip it, and the late slot then ran the listener tick before the
+     * post-physics publication found the loss. Now the snapshot fails stop first.
+     */
+    @Test
+    void aMissingTrackerWithoutALifecycleCutFailsStopBeforeTheListenerTick() throws Exception {
+        Fixture f = new Fixture();
+        Throwable[] selected = new Throwable[1];
+        try {
+            var channel = new EmbeddedChannel();
+            try {
+                f.withIngressMain(() -> withTestClock(() -> {
+                    long source = 100L;
+                    MainClock.publishForTest(source, 0L, 50_000_000L);
+                    f.bindWire(channel);
+                    var effects = new ArrayList<String>();
+                    ((TestListener) f.player.connection).tickBody = () -> effects.add("source L");
+                    TestPlayerTracker old = f.admittedTracker(effects);
+                    long releases = AsyncIslandPlayerTicks.LATE_TRACKING_RELEASES.sum();
+                    try {
+                        f.onWorker(worker -> f.withCoordinatorClaim(worker, () -> {
+                            f.publishEarly(source);
+                            f.retireWithoutSuccessor(old);
+                        }));
+                        var failure = assertThrows(java.util.concurrent.ExecutionException.class,
+                                () -> f.onWorker(worker -> f.withCoordinatorClaim(worker,
+                                        () -> IslandEntityTracking.flush(f.runtime, f.island))));
+                        selected[0] = failure.getCause();
+                        String message = failure.getCause().getMessage();
+                        assertTrue(message.startsWith(
+                                "real-player late publication lost its admitted cadence: "
+                                        + "player=test player phase=EARLY_DONE liveTracker=false "
+                                        + "trackerState=none binding=false boundTracker=none "
+                                        + "cadence=none trackerOwner=none member=false "
+                                        + "invalidated=false audited=false hard=false "
+                                        + "disconnect=false deferredDisconnect=false "
+                                        + "mainListenerMarker=false retiredGeneration=true"), message);
+                        assertEquals(releases, AsyncIslandPlayerTicks.LATE_TRACKING_RELEASES.sum());
+                        assertFalse(f.player.state.pendingRealLate.trackingReleasedToMainLate);
+                        assertEquals(List.of(), effects, "no listener tick ran");
+                    } finally {
+                        IslandEntityTracking.unregisterPlayerTracker(old);
+                    }
+                }));
+            } finally {
+                channel.finishAndReleaseAll();
+            }
+        } finally {
+            closeAfterSelectedFailStop(f, selected[0]);
+        }
+    }
+
+    /**
      * A test that drove a fail-stop leaves W selected in its fixture pool, so the pool stops
      * through its failed-generation cleanup and rethrows that W. Accept exactly that failure.
      */
@@ -964,8 +1189,9 @@ final class AsyncIslandPlayerLifecycleWiringTest {
         assertTrue(late > 0 && route > late && released > route && listener > released,
                 "the late slot decides through the shared route and enforces a release first");
         int release = a5.indexOf("static boolean releaseTrackingToMainLateLocked(");
-        assertTrue(a5.indexOf("if (!lateSlotRouteLocked(pending, island).mainLateTransfer()) return false;",
-                release) > release, "a release is granted only for the slot's own Main transfer");
+        int routeOfRelease = a5.indexOf("LateSlotRoute route = lateSlotRouteLocked(pending, island);", release);
+        assertTrue(routeOfRelease > release && a5.indexOf("if (!route.mainLateTransfer()) return false;",
+                routeOfRelease) > routeOfRelease, "a release is granted only for the slot's own Main transfer");
         int snapshot = tracking.indexOf("snapshotPendingRealPlayerTrackers(\n");
         int legs = tracking.indexOf("|| !island.pendingEntityUpdates.contains(tracker))", snapshot);
         int ask = tracking.indexOf("&& !AsyncIslandPlayerTicks.releaseTrackingToMainLateLocked(", legs);
@@ -1497,6 +1723,20 @@ final class AsyncIslandPlayerLifecycleWiringTest {
             nether.server = level.getServer();
             nether.dimensionKey = Level.NETHER;
             player.localLevel = nether;
+            IslandEntityTracking.registerPlayerTracker(successor);
+        }
+
+        /** The bound generation is retired and no level registers a successor (End credits). */
+        void retireWithoutSuccessor(TestPlayerTracker old) {
+            synchronized (old) {
+                old.trackingState = IslandTrackedEntityAccess.TRACKING_RETIRED;
+                IslandEntityTracking.retire(old);
+            }
+        }
+
+        /** The bound generation is retired and the same level registers its successor. */
+        void replaceTrackerInSameLevel(TestPlayerTracker old, TestPlayerTracker successor) {
+            retireWithoutSuccessor(old);
             IslandEntityTracking.registerPlayerTracker(successor);
         }
 
