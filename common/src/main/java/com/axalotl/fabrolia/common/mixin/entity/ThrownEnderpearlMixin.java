@@ -3,12 +3,15 @@ package com.axalotl.fabrolia.common.mixin.entity;
 import com.axalotl.fabrolia.common.platform.PearlLanding;
 import com.axalotl.fabrolia.common.platform.PlatformUtils;
 import com.axalotl.fabrolia.common.regions.AsyncIslandPlayerTicks;
+import com.axalotl.fabrolia.common.regions.NetherPortalTransfers;
+import com.llamalad7.mixinextras.injector.v2.WrapWithCondition;
 import com.llamalad7.mixinextras.sugar.Local;
 import net.minecraft.world.phys.HitResult;
 import com.axalotl.fabrolia.common.regions.RegionScheduler;
 import com.axalotl.fabrolia.common.regions.RegionWorkerThread;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
+import net.minecraft.core.BlockPos;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.network.ServerGamePacketListenerImpl;
@@ -20,7 +23,10 @@ import net.minecraft.world.entity.EntitySpawnReason;
 import net.minecraft.world.entity.EntityTypes;
 import net.minecraft.world.entity.Relative;
 import net.minecraft.world.entity.monster.Endermite;
+import net.minecraft.world.entity.projectile.throwableitemprojectile.ThrowableItemProjectile;
 import net.minecraft.world.entity.projectile.throwableitemprojectile.ThrownEnderpearl;
+import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.Portal;
 import net.minecraft.world.level.portal.TeleportTransition;
 import net.minecraft.world.phys.Vec3;
 import org.spongepowered.asm.mixin.Mixin;
@@ -50,7 +56,45 @@ import org.spongepowered.asm.mixin.injection.At;
  * their existing island venue.
  */
 @Mixin(ThrownEnderpearl.class)
-public abstract class ThrownEnderpearlMixin {
+public abstract class ThrownEnderpearlMixin implements NetherPortalTransfers.ResumingPearl {
+    @Unique
+    private BlockPos fabrolia$netherEntry;
+    @Unique
+    private int fabrolia$sourceCooldown;
+
+    @Override
+    public BlockPos fabrolia$netherEntry() {
+        return this.fabrolia$netherEntry;
+    }
+
+    @Override
+    public int fabrolia$sourceCooldown() {
+        return this.fabrolia$sourceCooldown;
+    }
+
+    @Override
+    public void fabrolia$setNetherEntry(BlockPos entry, int sourceCooldown) {
+        this.fabrolia$netherEntry = entry;
+        this.fabrolia$sourceCooldown = sourceCooldown;
+    }
+
+    // The saved motion already includes the step that crossed the portal. Resume
+    // before gravity and movement, after vanilla's owner-death check. Keep the
+    // contact on refused admission; the normal ticket renewal still runs.
+    // Both sides call super.tick(); javac emits the client branch first in 26.4.
+    @WrapWithCondition(method = "tick", at = @At(value = "INVOKE",
+            target = "Lnet/minecraft/world/entity/projectile/throwableitemprojectile/ThrowableItemProjectile;tick()V"),
+            require = 2, allow = 2)
+    private boolean fabrolia$resumeBeforeFlight(ThrowableItemProjectile pearl) {
+        BlockPos entry = this.fabrolia$netherEntry;
+        if (entry == null || !(pearl.level() instanceof ServerLevel level)) return true;
+        if (NetherPortalTransfers.submit(pearl, (Portal) Blocks.NETHER_PORTAL, entry, level)) {
+            // Synchronous vanilla path. A queued transfer consumes it only at execution.
+            this.fabrolia$netherEntry = null;
+            pearl.portalProcess = null;
+        }
+        return false;
+    }
 
     @org.spongepowered.asm.mixin.Unique
     private static final java.util.concurrent.atomic.AtomicLong fabrolia$ownerAliveLogNanos =

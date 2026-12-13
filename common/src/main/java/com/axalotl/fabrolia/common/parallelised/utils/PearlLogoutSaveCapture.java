@@ -1,7 +1,9 @@
 package com.axalotl.fabrolia.common.parallelised.utils;
 
+import com.axalotl.fabrolia.common.regions.NetherPortalTransfers;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.entity.projectile.throwableitemprojectile.ThrownEnderpearl;
+import net.minecraft.world.level.storage.ValueOutput;
 
 import java.util.Set;
 
@@ -24,9 +26,10 @@ public final class PearlLogoutSaveCapture {
         return frame;
     }
 
-    public static void record(ServerPlayer owner, ThrownEnderpearl pearl) {
+    public static void record(ServerPlayer owner, ThrownEnderpearl pearl, ValueOutput child) {
         Frame frame = ACTIVE.get();
         if (frame != null && frame.owner == owner) {
+            NetherPortalTransfers.savePearlDeparture(pearl, child);
             frame.saved.add(pearl);
         }
     }

@@ -4,6 +4,7 @@ import com.axalotl.fabrolia.api.utils.SyncItemPickup;
 import com.axalotl.fabrolia.common.ParallelProcessor;
 import com.axalotl.fabrolia.common.mixin.entity.EntityNetherPortalInvoker;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.UUIDUtil;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
@@ -11,9 +12,12 @@ import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.Pose;
 import net.minecraft.world.entity.PositionMoveRotation;
 import net.minecraft.world.entity.item.ItemEntity;
+import net.minecraft.world.entity.projectile.throwableitemprojectile.ThrownEnderpearl;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.block.Portal;
 import net.minecraft.world.level.portal.TeleportTransition;
+import net.minecraft.world.level.storage.ValueInput;
+import net.minecraft.world.level.storage.ValueOutput;
 import net.minecraft.world.phys.Vec3;
 
 import java.util.ArrayList;
@@ -165,6 +169,12 @@ public final class NetherPortalTransfers {
                 return false;
             }
             for (Entity entity : transfer.entities) DEPARTURES.get().put(entity, transfer);
+            // A spectator can be in the pearl's reservation. Disconnecting that player
+            // cancels it BEFORE playerdata is written. Keep the contact on the source,
+            // not on the short-lived reservation, including across repeated admissions.
+            if (root instanceof ResumingPearl pearl && pearl.fabrolia$netherEntry() == null) {
+                pearl.fabrolia$setNetherEntry(preparation.entry, root.getPortalCooldown());
+            }
             root.setPortalCooldown();
         } catch (Throwable thrown) {
             Throwable winner = RegionScheduler.publishFatalAndSelectWinner(thrown);
@@ -453,6 +463,8 @@ public final class NetherPortalTransfers {
             claims = Claims.tryAcquire(footprint, quiescent);
             if (claims == null) return false;
             for (Transfer transfer : live) {
+                // The previous owner could have unloaded this source while we built the footprint.
+                if (transfer.state.get() != WAITING) continue;
                 ACTIVE.set(new Scope(transfer, claims));
                 try {
                     if (!transfer.validateIndexedSources(claims)) return false;
@@ -558,6 +570,8 @@ public final class NetherPortalTransfers {
         boolean bodyEntered;
         private boolean attempting;
         private boolean capturing;
+        // Guarded by this. TERMINAL alone cannot distinguish cancellation from a committed teleport.
+        private boolean cancelledBeforeEntry;
         private Throwable cancellationFailure;
         /** Wall nanos at submit and at the vanilla teleport; release computes the latency. */
         final long submitNanos = System.nanoTime();
@@ -815,6 +829,8 @@ public final class NetherPortalTransfers {
 
         void execute(Scope scope) {
             TeleportTransition transition = preparation.transition();
+            // Both a final vanilla denial and an actual teleport consume the contact.
+            if (root instanceof ResumingPearl pearl) pearl.fabrolia$setNetherEntry(null, 0);
             // Exactly 26.3 Entity#teleportToPortalDestination, split in two: the
             // denial is decided before body admission (custody state), and the
             // body needs teleport's result entity.
@@ -822,8 +838,8 @@ public final class NetherPortalTransfers {
                     || sourceLevel.dimension() != transition.newLevel().dimension()
                     && !root.canTeleport(sourceLevel, transition.newLevel())) {
                 restoreResumePose();
-                state.set(BODY_DONE);
                 denied = true;
+                state.set(BODY_DONE);
                 return;
             }
             long[] previousSource = CrossDimArrivals.CARRIED_SOURCE.get();
@@ -846,20 +862,23 @@ public final class NetherPortalTransfers {
             state.set(BODY_DONE);
         }
 
-        void cancel(Throwable failure) {
+        /** True only for a healthy pre-entry cancellation, not necessarily a completed release. */
+        boolean cancel(Throwable failure) {
             synchronized (this) {
                 int previous = state.get();
-                if (previous == CANCELLED || previous == TERMINAL) return;
+                if (previous == CANCELLED || previous == TERMINAL) return cancelledBeforeEntry;
                 if (failure != null) failure = RegionScheduler.publishFatalAndSelectWinner(failure);
                 if (failure == null && (previous == ENTERED || previous == BODY_DONE && !denied))
                     throw new IllegalStateException("lifecycle cancelled an entered Nether body");
                 cancellationFailure = failure;
+                // Capture can still publish passengers. An attempt, in contrast, must acquire
+                // the source claim and recheck WAITING before it can touch the live source.
+                cancelledBeforeEntry = failure == null && !capturing;
                 state.set(CANCELLED);
-                // Construction owns the mutable capture lists and the root lease until
-                // submit unwinds. Cleanup must not race it or strand a later passenger.
-                if (capturing || attempting) return;
+                if (capturing || attempting) return cancelledBeforeEntry;
             }
             finishCancellation();
+            return cancelledBeforeEntry;
         }
 
         private void finishCancellation() {
@@ -906,8 +925,11 @@ public final class NetherPortalTransfers {
             // a reservation monitor or an island claim, only the leaf CAMERAS.
             if (guard != null) guard.enterActivity();
             try {
-                if (SOURCES.remove(entity.getUUID(), this))
+                // Do not let the next reservation publish its flag before this one clears it.
+                if (SOURCES.get(entity.getUUID()) == this) {
                     ((ParallelProcessor.TickGuard) entity).fabrolia$setPortalPending(false);
+                    SOURCES.remove(entity.getUUID(), this);
+                }
             } finally {
                 if (guard != null) guard.exitActivity();
             }
@@ -1152,8 +1174,36 @@ public final class NetherPortalTransfers {
         return true;
     }
 
-    public static void cancelForLifecycle(Entity entity) {
-        if (entity == null) return;
+    private static final String PEARL_ENTRY = "fabrolia:pending_nether_entry";
+
+    /** Owned by the exact projectile: accessed before publication, under its claims or the logout fence. */
+    public interface ResumingPearl {
+        BlockPos fabrolia$netherEntry();
+        int fabrolia$sourceCooldown();
+        void fabrolia$setNetherEntry(BlockPos entry, int sourceCooldown);
+    }
+
+    /** Only for playerdata at logout. A destination clone must not inherit an unfinished crossing. */
+    public static void savePearlDeparture(ThrownEnderpearl pearl, ValueOutput output) {
+        ResumingPearl source = (ResumingPearl) pearl;
+        BlockPos entry = source.fabrolia$netherEntry();
+        if (entry != null) {
+            output.putInt("PortalCooldown", source.fabrolia$sourceCooldown());
+            output.store(PEARL_ENTRY, BlockPos.CODEC, entry);
+        }
+    }
+
+    public static void restorePearlDeparture(Entity candidate, ValueInput input) {
+        if (!(candidate instanceof ThrownEnderpearl pearl)) return;
+        BlockPos entry = input.read(PEARL_ENTRY, BlockPos.CODEC).orElse(null);
+        // loadEntityRecursive uses the same processor for the root and its passengers.
+        if (entry != null && pearl.getUUID().equals(input.read("UUID", UUIDUtil.CODEC).orElse(null))) {
+            ((ResumingPearl) pearl).fabrolia$setNetherEntry(entry, pearl.getPortalCooldown());
+        }
+    }
+
+    private static Transfer lifecycleSource(Entity entity) {
+        if (entity == null) return null;
         Transfer transfer;
         if (NetherPortalPlayerAccess.requestForLifecycle(entity) instanceof Transfer captured) {
             transfer = captured;
@@ -1161,10 +1211,30 @@ public final class NetherPortalTransfers {
             transfer = SOURCES.get(entity.getUUID());
             // The destination clone keeps the UUID, not the source incarnation's
             // lifecycle lease. Only the root can precede identity capture.
-            if (transfer != null && transfer.root != entity) return;
+            if (transfer != null && transfer.root != entity) return null;
         }
-        if (transfer == null || currentTransfer() == transfer) return;
-        if (transfer.state.get() == TERMINAL || transfer.state.get() == CANCELLED) return;
+        return transfer != null && currentTransfer() != transfer ? transfer : null;
+    }
+
+    public static void cancelForLifecycle(Entity entity) {
+        Transfer transfer = lifecycleSource(entity);
+        if (transfer == null || transfer.state.get() == TERMINAL || transfer.state.get() == CANCELLED) return;
+        requireLifecycleOwnership(entity);
+        transfer.cancel(null);
+    }
+
+    /**
+     * Only the source owner may unload after cancellation. A speculative worker can still
+     * hold the reservation until endAttempt; waiting for it here could stall its own claims.
+     */
+    public static boolean cancelForUnload(Entity entity) {
+        Transfer transfer = lifecycleSource(entity);
+        if (transfer == null) return false;
+        requireLifecycleOwnership(entity);
+        return transfer.cancel(null);
+    }
+
+    private static void requireLifecycleOwnership(Entity entity) {
         // A consumer which won the source guard may finish its native
         // discard, including cancellation of preparatory player custody.
         // MAIN_SYNC consumers need no spatial claim for that exact identity.
@@ -1175,10 +1245,6 @@ public final class NetherPortalTransfers {
                 && !(RegionalPlayerEntityTicksV2.isPhysicalServerThread(server)
                 && !RegionScheduler.isActive())))
             throw new IllegalStateException("Nether lifecycle cancellation lacks source ownership");
-        if (transfer.state.get() == ENTERED || transfer.state.get() == BODY_DONE) {
-            throw new IllegalStateException("player lifecycle crossed an entered Nether transfer");
-        }
-        transfer.cancel(null);
     }
 
     public static boolean tryRunPlayerMetadata(Object identity, Runnable body) {
