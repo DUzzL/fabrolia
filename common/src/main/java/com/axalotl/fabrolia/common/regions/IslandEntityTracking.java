@@ -2173,8 +2173,13 @@ public final class IslandEntityTracking {
                     AsyncIslandPlayerTicks::isIslandListenerOwnedPhase);
             if (owner == null || owner.playerIdentity() != player
                     || owner.listenerIdentity() != player.connection
-                    || owner.kind() != AsyncIslandPlayerTicks.classifyPlayer(player)
-                    || state.mainDisconnectPending) return false;
+                    || owner.kind() != AsyncIslandPlayerTicks.classifyPlayer(player)) return false;
+            // A disconnect teardown takes the player from its island; a disconnect
+            // retained behind the island's own entered late slot has not started one.
+            if (state.mainDisconnectPending
+                    && !AsyncIslandPlayerTicks.disconnectRetainedBehindIslandLateLocked(state)) {
+                return false;
+            }
             // Orderly retirement retains only an admission receipt, not a live
             // self-publication binding. The successor follows ordinary admission.
             if (state.trackingPublication.retiredGeneration(owner)
