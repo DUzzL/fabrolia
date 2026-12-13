@@ -16,8 +16,8 @@ on:
         description: 'Repetitions of race-sensitive actions in each world'
       compatibility:
         type: boolean
-        default: false
-        description: 'Also run C2ME, C2ME + Lithium and the full mod stack'
+        default: true
+        description: 'Include C2ME, C2ME + Lithium and the full mod stack (always on for PRs)'
 
 permissions:
   contents: read
@@ -101,7 +101,7 @@ jobs:
           ROUNDS: ${{ inputs.rounds || '1' }}
           SHARD: ${{ matrix.shard }}
           MC_EULA: ${{ vars.MC_EULA }}
-          COMPATIBILITY: ${{ inputs.compatibility || false }}
+          COMPATIBILITY: ${{ github.event_name == 'pull_request' || inputs.compatibility }}
         run: |
           profiles=(fabric ppps)
           if [[ "$COMPATIBILITY" == true ]]; then
