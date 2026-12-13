@@ -7,6 +7,7 @@ import com.axalotl.fabrolia.common.regions.RegionScheduler;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import net.minecraft.world.entity.Entity;
+import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.entity.EntityInLevelCallback;
@@ -26,7 +27,7 @@ public abstract class EntityMixin implements ParallelProcessor.TickGuard, Region
         com.axalotl.fabrolia.common.parallelised.utils.SpawnCensus.Ledger {
 
     private final Object fabrolia$censusLock = new Object();
-    private boolean fabrolia$censusTracked;
+    private ServerLevel fabrolia$censusLevel;
     private long fabrolia$censusChunk;
     private int fabrolia$censusState;
 
@@ -36,13 +37,13 @@ public abstract class EntityMixin implements ParallelProcessor.TickGuard, Region
     }
 
     @Override
-    public boolean fabrolia$censusTracked() {
-        return fabrolia$censusTracked;
+    public ServerLevel fabrolia$censusLevel() {
+        return fabrolia$censusLevel;
     }
 
     @Override
-    public void fabrolia$setCensusTracked(boolean tracked) {
-        fabrolia$censusTracked = tracked;
+    public void fabrolia$setCensusLevel(ServerLevel level) {
+        fabrolia$censusLevel = level;
     }
 
     @Override

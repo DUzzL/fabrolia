@@ -29,6 +29,18 @@ modrinth {
 """
 }
 
+def perPlayerSpawns = "maven.modrinth:fabric-per-player-spawns:3.2.2"
+def testWithPerPlayerSpawns = providers.gradleProperty('testWithPerPlayerSpawns').isPresent()
+
+// Separate, opt-in headless tests. Neither the test mod nor the optional
+// addon belongs in the normal server runtime or distributable.
+fabricApi.configureTests {
+    createSourceSet = true
+    modId = 'fabrolia_spawn_test'
+    enableGameTests = false
+    enableClientGameTests = false
+}
+
 dependencies {
     minecraft "com.mojang:minecraft:${minecraft_version}"
     implementation "net.fabricmc:fabric-loader:${fabric_loader_version}"
@@ -41,19 +53,39 @@ dependencies {
 
     implementation "maven.modrinth:lithium:${lithium_version}-fabric"
     compileOnly("maven.modrinth:vmp-fabric:${vmp_version}") { transitive = false }
+    compileOnly(perPlayerSpawns) { transitive = false }
     implementation(include("me.lucko:fabric-permissions-api:${project.permission_api}"))
     implementation include(project(":scheduler"))
     implementation include(project(":api"))
+
+    gametestImplementation(fabricApi.module('fabric-gametest-api-v1', fabric_version))
+    if (testWithPerPlayerSpawns) {
+        gametestRuntimeOnly(perPlayerSpawns) { transitive = false }
+    }
 }
 
 loom {
     accessWidenerPath.set(project(':common').file('src/main/resources/fabrolia.accesswidener'))
+    mods {
+        fabrolia {
+            sourceSet sourceSets.main
+        }
+    }
     runs {
         client {
             client()
             setConfigName('Fabric Client')
             ideConfigGenerated(true)
             runDir('runs/client')
+        }
+        spawnGameTest {
+            server()
+            source 'gametest'
+            runDir("build/run/spawnGameTest-${testWithPerPlayerSpawns ? 'addon' : 'standalone'}")
+            property 'fabric-api.gametest'
+            property 'fabrolia.test.perplayerspawns', testWithPerPlayerSpawns.toString()
+            property 'fabrolia.syncMode', 'true'
+            vmArgs '-Xmx2G', '--add-modules=jdk.incubator.vector'
         }
         server {
             server()

@@ -11,6 +11,7 @@ import it.unimi.dsi.fastutil.longs.LongList;
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import it.unimi.dsi.fastutil.objects.Object2IntOpenHashMap;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.Mob;
@@ -62,13 +63,17 @@ import java.util.function.BiFunction;
  * <p><b>Self-heal:</b> the c2me chunk system can drop entities without firing
  * the mirrored seams (task #32). The 256-gt audit reuses the established
  * two-strike purge + ground-truth reconcile on the producer owner, and corrects
- * exclusively through per-entity {@link #update} calls — never by vector
- * surgery — so the ledger invariant survives every correction. Drift direction
- * until the audit lands is counts-too-high (spawn suppression), never runaway.
+ *  exclusively through per-entity {@link #update} calls — never by vector
+ *  surgery — so the ledger invariant survives every correction.
  */
 public final class SpawnCensus {
 
     private SpawnCensus() {}
+
+    /** Present only on levels with the Fabric per-player cap integration. */
+    public interface AreaCapsSource {
+        AreaCaps<ServerPlayer, Entity> fabrolia$areaCaps();
+    }
 
     private static final MobCategory[] CATEGORIES = MobCategory.values();
     private static final int C = CATEGORIES.length;
@@ -83,8 +88,9 @@ public final class SpawnCensus {
     /** Mixin duck on {@link Entity}: the last-applied census contribution. */
     public interface Ledger {
         Object fabrolia$censusLock();
-        boolean fabrolia$censusTracked();
-        void fabrolia$setCensusTracked(boolean tracked);
+        /** Level that owns the tracking entry and any recorded contribution, or null. */
+        ServerLevel fabrolia$censusLevel();
+        void fabrolia$setCensusLevel(ServerLevel level);
         long fabrolia$censusChunk();
         void fabrolia$setCensusChunk(long chunkKey);
         /** 0 = no contribution; else bits0-1 bucket (1 live, 2 corpse),
@@ -201,15 +207,24 @@ public final class SpawnCensus {
     // ---- events --------------------------------------------------------
 
     /** Single funnel: subtract the recorded contribution, re-evaluate, add the
-     *  new one. {@code tracked} is the SpawnIndex visibility fact (null = keep
-     *  the ledger's current tracked flag — used by move/flip events). */
+     *  new one. {@code tracked} is the SpawnIndex visibility fact (null = refresh
+     *  only if still tracked here). Index admission retires any previous level's
+     *  entry before passing true. */
     public static void update(ServerLevel level, Entity e, Boolean tracked) {
         if (!(e instanceof Ledger led) || level == null) {
             return;
         }
         synchronized (led.fabrolia$censusLock()) {
-            boolean t = tracked != null ? tracked : led.fabrolia$censusTracked();
-            led.fabrolia$setCensusTracked(t);
+            boolean t = tracked == null || tracked;
+            if (tracked != null && tracked) {
+                led.fabrolia$setCensusLevel(level);
+            } else if (led.fabrolia$censusLevel() != level) {
+                // Late refreshes and departures from an old level do not own
+                // the destination's ledger, even when the entity is reused.
+                return;
+            } else if (!t) {
+                led.fabrolia$setCensusLevel(null);
+            }
             int oldState = led.fabrolia$censusState();
             long oldChunk = led.fabrolia$censusChunk();
             int newState = 0;
@@ -236,6 +251,18 @@ public final class SpawnCensus {
             }
             if (newState != 0) {
                 fabrolia$apply(c, newChunk, newState, +1);
+            }
+            // Live -> corpse changes the vanilla bucket, not the addon's
+            // visible population. No observer runs after the ledger receipt:
+            // commit both projections under the entity lock, or fail-stop.
+            if (level instanceof AreaCapsSource source
+                    && (oldChunk != newChunk || oldState == 0 || newState == 0 || (oldState >>> 3) != (newState >>> 3))) {
+                try {
+                    source.fabrolia$areaCaps().change(e, oldChunk, oldState == 0 ? -1 : oldState >>> 3,
+                            newChunk, newState == 0 ? -1 : newState >>> 3);
+                } catch (Throwable failure) {
+                    FailStops.<RuntimeException>rethrow(RegionScheduler.publishFatalAndSelectWinner(failure));
+                }
             }
             led.fabrolia$setCensusChunk(newChunk);
             led.fabrolia$setCensusState(newState);
@@ -924,19 +951,7 @@ public final class SpawnCensus {
                 .fabrolia$entityManager();
         var storage = ((TickingChunksAccess) em).fabrolia$sectionStorage();
         for (Entity e : SpawnIndex.getEntities(level)) {
-            RegionScheduler.runSuccessBodyIfHealthy(() -> {
-                if (e == null) return;
-                boolean gone = e.isRemoved()
-                        || !ParallelSpawnHelper.fabrolia$inSectionsTolerant(level, e);
-                if (!gone) {
-                    SpawnIndex.clearStrike(level, e);
-                    update(level, e, true);
-                } else if (SpawnIndex.strikeForPurge(level, e)
-                        && SpawnIndex.purge(level, e, x -> x.isRemoved()
-                                || !ParallelSpawnHelper.fabrolia$inSectionsTolerant(level, x))) {
-                    SpawnCensusDiag.onPurgeSections(e);
-                }
-            });
+            RegionScheduler.runSuccessBodyIfHealthy(() -> SpawnIndex.auditEntry(level, storage, e));
         }
         int[] healedSlot = new int[1];
         RegionScheduler.runSuccessBodyIfHealthy(

@@ -1,8 +1,12 @@
 package com.axalotl.fabrolia.common.parallelised.utils;
 
 import com.axalotl.fabrolia.common.regions.RegionScheduler;
+import net.minecraft.core.SectionPos;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.entity.Entity;
+import net.minecraft.world.level.entity.EntityAccess;
+import net.minecraft.world.level.entity.EntitySection;
+import net.minecraft.world.level.entity.EntitySectionStorage;
 
 import java.util.Collection;
 import java.util.Collections;
@@ -11,9 +15,9 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
- * Per-{@link ServerLevel} set of <em>visible</em> entities — those in sections whose
- * chunk visibility is {@code TRACKED} or {@code TICKING} ({@code Visibility.isAccessible()}).
- * Mirrors vanilla {@code PersistentEntitySectionManager.visibleEntityStorage} exactly: the
+ * Per-{@link ServerLevel} set of <em>visible</em> entities: those in accessible
+ * ({@code TRACKED} or {@code TICKING}) sections, plus always-ticking entities.
+ * Mirrors vanilla {@code PersistentEntitySectionManager.visibleEntityStorage}: the
  * same {@code startTracking}/{@code stopTracking} seams that gate vanilla's
  * {@code EntityLookup.byId} feed this index too.
  *
@@ -43,18 +47,21 @@ import java.util.concurrent.ConcurrentHashMap;
  * {@code isAlwaysTicking()} forcing {@code TICKING} effective status — players,
  * persisted mobs treated by override) — see PESM:90, 158-170, 391-420, 423-444.
  *
- * <p>Cross-dimension teleport: the old entity is {@code setRemoved(CHANGED_DIMENSION)}
- * before the new entity is added in the target level, so the old PESM's
- * {@code stopTracking} fires before the new PESM's {@code startTracking} — clean
- * even with the level-keyed set.
+ * <p>The ledger names the owning level so a delayed audit or departure from
+ * one level cannot mutate the census of an entity reused in another.
  */
 public final class SpawnIndex {
 
     private SpawnIndex() {}
 
+    /** Bind tracking callbacks to the manager's level when ServerLevel creates it. */
+    public interface ManagerBinding {
+        void fabrolia$bindSpawnIndex(ServerLevel level);
+    }
+
     private static final Map<ServerLevel, Set<Entity>> VISIBLE_PER_LEVEL = new ConcurrentHashMap<>();
 
-    /** Membership and the census ledger's {@code tracked} flag change as ONE
+    /** Membership and the census ledger's owning level change as ONE
      *  per-entity transaction under the entity's census lock (the lock
      *  {@link SpawnCensus#update} already takes; monitors are reentrant). The
      *  2026-10-24 review reproduced the split version: an audit purge removed
@@ -68,11 +75,28 @@ public final class SpawnIndex {
     /** Entity entered an accessible section in {@code level}. Mirrors
      *  {@code PersistentEntitySectionManager.startTracking}. */
     public static void onTrackingStart(ServerLevel level, Entity entity) {
-        Set<Entity> set = VISIBLE_PER_LEVEL.computeIfAbsent(level, k -> ConcurrentHashMap.newKeySet());
         synchronized (transactionLock(entity)) {
-            set.add(entity);
-            SpawnCensus.update(level, entity, true);
+            if (entity.level() == level && !entity.isRemoved()) {
+                track(level, entity);
+            }
         }
+    }
+
+    /** Caller holds the entity's transaction lock. */
+    private static void track(ServerLevel level, Entity entity) {
+        if (entity instanceof SpawnCensus.Ledger led) {
+            ServerLevel previous = led.fabrolia$censusLevel();
+            if (previous != null && previous != level) {
+                onTrackingEnd(previous, entity);
+            }
+        }
+        VISIBLE_PER_LEVEL.computeIfAbsent(level, k -> ConcurrentHashMap.newKeySet()).add(entity);
+        SpawnCensus.update(level, entity, true);
+    }
+
+    private static boolean contains(ServerLevel level, Entity entity) {
+        Set<Entity> set = VISIBLE_PER_LEVEL.get(level);
+        return set != null && set.contains(entity);
     }
 
     /** Entity left an accessible section in {@code level} (chunk hidden, entity died,
@@ -81,8 +105,8 @@ public final class SpawnIndex {
      *  strike sites only walk the visible set, so a struck entity that leaves it
      *  would otherwise stay referenced by the strike ledger until level unload. */
     public static void onTrackingEnd(ServerLevel level, Entity entity) {
-        Set<Entity> set = VISIBLE_PER_LEVEL.get(level);
         synchronized (transactionLock(entity)) {
+            Set<Entity> set = VISIBLE_PER_LEVEL.get(level);
             if (set != null) {
                 set.remove(entity);
             }
@@ -93,15 +117,14 @@ public final class SpawnIndex {
 
     /** Census purge (two-strike section miss or removed entity):
      *  re-checks {@code stillGone} under the transaction lock, then removes the
-     *  entity and its census contribution together. A worker's
-     *  {@link #ensurePresent} either completes before (and the re-check sees
-     *  the section) or re-adds after; it can no longer land between the two.
+     *  entity and its census contribution together. A section-add notification
+     *  that arrives during the purge checks membership only after the unlink.
      *
      *  @return true when the entity was purged */
     public static boolean purge(ServerLevel level, Entity entity,
                                 java.util.function.Predicate<Entity> stillGone) {
-        Set<Entity> set = VISIBLE_PER_LEVEL.get(level);
         synchronized (transactionLock(entity)) {
+            Set<Entity> set = VISIBLE_PER_LEVEL.get(level);
             clearStrike(level, entity);
             if (set == null || !set.contains(entity) || !stillGone.test(entity)) {
                 return false;
@@ -149,26 +172,58 @@ public final class SpawnIndex {
         }
     }
 
-    /** Census self-heal (task #32): a live entity that crossed into an
-     *  accessible section but is missing from the index (false purge, or any
-     *  other membership hole) re-enters here. The overwhelmingly-common
-     *  already-present path returns after one membership lookup. */
+    /** Heal membership on an accessible section add. The add can land after
+     *  an audit's final absence probe but before it unlinks, so even an
+     *  already-indexed entity must check under the transaction lock. The
+     *  section's collection mutation has released its lock before this hook. */
     public static void ensurePresent(ServerLevel level, Entity entity) {
-        Set<Entity> set = VISIBLE_PER_LEVEL.computeIfAbsent(level, k -> ConcurrentHashMap.newKeySet());
-        if (set.contains(entity)) {
-            return;
-        }
         synchronized (transactionLock(entity)) {
-            if (set.contains(entity)) {
-                return;
+            if (!contains(level, entity) && entity.level() == level && !entity.isRemoved()) {
+                track(level, entity);
             }
-            set.add(entity);
-            SpawnCensus.update(level, entity, true);
         }
     }
 
+    static void auditEntry(ServerLevel level, EntitySectionStorage<?> storage, Entity entity) {
+        synchronized (transactionLock(entity)) {
+            // A weak walk may have kept this reference after stopTracking.
+            if (!contains(level, entity)) return;
+            if (inVisibleSectionTolerant(level, storage, entity)) {
+                clearStrike(level, entity);
+                SpawnCensus.update(level, entity, null);
+            } else if (strikeForPurge(level, entity)
+                    && purge(level, entity, e -> !inVisibleSectionTolerant(level, storage, e))) {
+                SpawnCensusDiag.onPurgeSections(entity);
+            }
+        }
+    }
+
+    private static boolean inVisibleSectionTolerant(ServerLevel level, EntitySectionStorage<?> storage, Entity entity) {
+        if (inVisibleSection(level, storage, entity)) return true;
+        Thread.onSpinWait();
+        return inVisibleSection(level, storage, entity);
+    }
+
+    private static boolean inVisibleSection(ServerLevel level, EntitySectionStorage<?> storage, Entity entity) {
+        if (entity.level() != level || entity.isRemoved()) return false;
+        long key = SectionPos.asLong(entity.blockPosition());
+        var section = storage.getSection(key);
+        if (section == null || !isAccessible(section, entity)) return false;
+        // The collection can yield a snapshot. Recheck that it still describes
+        // the current section and effective visibility before using it as proof.
+        return section.getEntities().anyMatch(candidate -> candidate == entity)
+                && storage.getSection(key) == section
+                && SectionPos.asLong(entity.blockPosition()) == key
+                && isAccessible(section, entity)
+                && entity.level() == level && !entity.isRemoved();
+    }
+
+    private static boolean isAccessible(EntitySection<?> section, Entity entity) {
+        return section.getStatus().isAccessible() || entity.isAlwaysTicking();
+    }
+
     /** GROUND-TRUTH RECONCILIATION (task #32): the index is a derived cache of
-     *  "entities in accessible sections"; every missed add event (whatever the
+     *  visible section members. Every missed add event (whatever the
      *  cause — a mod's bespoke attach path, a future seam change) diverges it
      *  FOREVER because nothing re-fires for a continuously-visible entity. This
      *  sweep walks section storage and re-adds any accessible live entity the
@@ -177,8 +232,7 @@ public final class SpawnIndex {
      *  as the purge hygiene it mirrors); cost is one section walk, amortized
      *  ~0.02% of a tick. A failed section walk is a failed census obligation
      *  and propagates unchanged; it must not be converted into a partial heal. */
-    public static int reconcile(ServerLevel level,
-            net.minecraft.world.level.entity.EntitySectionStorage<net.minecraft.world.level.entity.EntityAccess> storage) {
+    public static int reconcile(ServerLevel level, EntitySectionStorage<EntityAccess> storage) {
         int[] healed = new int[1];
         var chunkKeys = storage.getAllChunksWithExistingSections();
         for (var itc = chunkKeys.iterator(); itc.hasNext(); ) {
@@ -193,10 +247,14 @@ public final class SpawnIndex {
                             RegionScheduler.runSuccessBodyIfHealthy(() -> {
                                 if (!(ea instanceof Entity e) || e.isRemoved()) return;
                                 if (!accessible && !ea.isAlwaysTicking()) return;
-                                Set<Entity> set = VISIBLE_PER_LEVEL.get(level);
-                                if (set == null || !set.contains(e)) {
-                                    ensurePresent(level, e);
-                                    healed[0]++;
+                                if (contains(level, e)) return;
+                                // The walk itself is not proof: a move, hide or
+                                // unload may have invalidated its snapshot.
+                                synchronized (transactionLock(e)) {
+                                    if (!contains(level, e) && inVisibleSectionTolerant(level, storage, e)) {
+                                        track(level, e);
+                                        healed[0]++;
+                                    }
                                 }
                             }));
                 }
