@@ -136,9 +136,6 @@ public abstract class EntityMixin implements ParallelProcessor.TickGuard, Region
     public net.minecraft.world.entity.PortalProcessor portalProcess;
 
     @Shadow
-    public abstract boolean isOnPortalCooldown();
-
-    @Shadow
     public abstract int getPortalCooldown();
 
     @Override

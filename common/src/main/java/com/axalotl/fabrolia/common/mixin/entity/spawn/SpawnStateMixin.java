@@ -35,7 +35,6 @@ public abstract class SpawnStateMixin implements FabroliaSpawnStateView {
 
     @Shadow @Final private PotentialCalculator spawnPotential;
     @Shadow @Final private LocalMobCapCalculator localMobCapCalculator;
-    @Shadow @Final private int spawnableChunkCount;
 
     @Mutable @Shadow @Final private Object2IntOpenHashMap<MobCategory> mobCategoryCounts;
     @Mutable @Shadow @Final private Object2IntMap<MobCategory> unmodifiableMobCategoryCounts;
