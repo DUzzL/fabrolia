@@ -194,6 +194,7 @@ public final class IslandEntityTracking {
                 || viewer.level() != entity.level()) return false;
         RegionizedServer runtime = runtime(entity);
         if ((runtime == null || !runtime.asyncActive) && !arrivalPending(entity)
+                && !retainedDisconnectShielded(tracker, entity)
                 || !tracker.fabrolia$queueIslandPairing(viewer)) return false;
         routeMembershipObligation(tracker, entity, runtime);
         return true;
@@ -360,6 +361,7 @@ public final class IslandEntityTracking {
             if (entity == null || entity.isRemoved()) return false;
             RegionizedServer runtime = runtime(entity);
             if ((runtime == null || !runtime.asyncActive) && !arrivalPending(entity)
+                    && !retainedDisconnectShielded(tracker, entity)
                     || !tracker.fabrolia$queueIslandBulkPairingRefresh()) return false;
             routeMembershipObligation(tracker, entity, runtime);
             return true;
@@ -406,6 +408,7 @@ public final class IslandEntityTracking {
         if (entity == null || viewer.connection == null) return false;
         RegionizedServer runtime = runtime(entity);
         if ((runtime == null || !runtime.asyncActive) && !arrivalPending(entity)
+                && !retainedDisconnectShielded(tracker, entity)
                 || !tracker.fabrolia$queueIslandRemoval(viewer)) return false;
         routeMembershipObligation(tracker, entity, runtime);
         return true;
@@ -422,6 +425,9 @@ public final class IslandEntityTracking {
         // while a queued topology writer waits for that read-holder.
         synchronized (tracker) {
             if (deferPendingArrival(tracker, entity)) return;
+            // A retained disconnect keeps the staged membership and schedules nothing, with
+            // async islands on or off; the disconnect body's removal drops it.
+            if (stopForRetainedDisconnectLocked(tracker, entity)) return;
             if (runtime == null || !runtime.asyncActive) {
                 scheduleMainPublication(tracker);
                 return;
@@ -837,6 +843,9 @@ public final class IslandEntityTracking {
                 // detached until that prefix and publication both terminalize.
                 return;
             }
+            // A retained disconnect: no clock to carry and no gap to hand over; the
+            // disconnect body's removal retires the tracker.
+            if (stopForRetainedDisconnectLocked(tracker, entity)) return;
             // Validate the existing binding before any detached gap is created.
             // This rebuild's BEGIN snapshot, not the mutable spatial map, owns carry.
             handoffMainPublicationToActiveOwnerLocked(tracker, entity);
@@ -1287,74 +1296,6 @@ public final class IslandEntityTracking {
         return handoffRequested
                 ? PostPhysicsAuthority.PUBLISH_HANDOFF
                 : PostPhysicsAuthority.LIVE;
-    }
-
-    /**
-     * Pre-5 (review p5cf finding 1): a physical disconnect retained behind this late slot,
-     * plus a lifecycle cut between the halves that this island cannot serve (a same-level
-     * teleport, a mount or dismount, a death), sends the slot to the Main transfer. The
-     * island's own close would detach the self tracker under a SUPPRESSED gap receipt in its
-     * post-physics step; the transfer skips that step, and the retained predicate ends with
-     * this slot. Without the receipt, Main's route published the disconnecting player before
-     * its removal, and a rebuild that rerouted the tracker into a gap failed stop on the
-     * pending disconnect. Give it the island close's treatment: detach + SUPPRESSED receipt,
-     * which the retained body's tracker retirement (or its terminalization) clears. A retired
-     * or replaced generation needs no receipt; a bound live tracker off this island is
-     * corruption. Caller runs this exact LATE_RUNNING permit on its island.
-     */
-    static void shieldRetainedDisconnectAtLateTransfer(
-            AsyncIslandPlayerTicks.PendingLate pending, IslandRegistry.PIsland island) {
-        IslandTrackedEntityAccess tracker = PLAYER_TRACKERS.get(
-                IdentityKey.lookup(pending.player));
-        if (tracker == null) return;
-        synchronized (tracker) {
-            synchronized (pending.state) {
-                if (!AsyncIslandPlayerTicks.physicalDisconnectRetainedLocked(pending.state)) return;
-                if (PLAYER_TRACKERS.get(IdentityKey.lookup(pending.player)) != tracker
-                        || !currentLivePlayerTrackerLocked(tracker, pending.player)
-                        || !pending.state.trackingPublication.matches(tracker, pending.owner)) {
-                    return;
-                }
-                if (tracker.fabrolia$islandTrackingOwner() != island
-                        || !island.pendingEntityUpdates.contains(tracker)) {
-                    throw new IllegalStateException(
-                            "A5 late transfer of a retained disconnect found its bound self "
-                                    + "tracker off its island: trackerOwner="
-                                    + (tracker.fabrolia$islandTrackingOwner() == null ? "none"
-                                    : tracker.fabrolia$islandTrackingOwner().id)
-                                    + " island=" + island.id);
-                }
-                detachForPostPhysicsHandoffLocked(pending, tracker, true);
-                AsyncIslandPlayerTicks.RETAINED_DISCONNECT_SHIELDS.increment();
-            }
-        }
-    }
-
-    /**
-     * Pre-5 (review p5cf finding 1): the same shield for a physical disconnect retained behind
-     * a listener tick that an earlier late slot already transferred to Main (MAIN_HANDOFF or
-     * MAIN). Runs on physical Main under that disconnect's fence, so no island publishes or
-     * moves the tracker meanwhile. No registered self tracker: nothing Main could publish.
-     */
-    static void shieldTransferredRetainedDisconnect(
-            AsyncIslandPlayerTicks.PlayerState state, ServerGamePacketListenerImpl listener) {
-        ServerPlayer player = listener.player;
-        IslandTrackedEntityAccess tracker = player == null ? null
-                : PLAYER_TRACKERS.get(IdentityKey.lookup(player));
-        if (tracker == null) return;
-        synchronized (tracker) {
-            if (PLAYER_TRACKERS.get(IdentityKey.lookup(player)) != tracker
-                    || tracker.fabrolia$trackedEntity() != player) {
-                throw new IllegalStateException(
-                        "A5 retained-disconnect tracker shield lost its self tracker");
-            }
-            synchronized (state) {
-                if (AsyncIslandPlayerTicks.shieldTransferredRetainedDisconnectLocked(
-                        state, listener, player, tracker)) {
-                    detach(tracker);
-                }
-            }
-        }
     }
 
     /**
@@ -2222,6 +2163,39 @@ public final class IslandEntityTracking {
     }
 
     /**
+     * Pre-5 (review p5cf2-gemini): the retained-disconnect shield
+     * ({@link AsyncIslandPlayerTicks#retainedDisconnectShieldsLocked}) for a self tracker.
+     * Caller owns the tracker monitor. A pure read.
+     */
+    private static boolean retainedDisconnectShielded(IslandTrackedEntityAccess tracker,
+                                                      Entity entity) {
+        if (!Thread.holdsLock(tracker)) {
+            throw new IllegalStateException("retained-disconnect shield read without tracker lock");
+        }
+        if (!(entity instanceof ServerPlayer player)
+                || !(player instanceof AsyncIslandPlayerAccess)
+                || !AsyncIslandPlayerTicks.supportsIslandPlayerType(player)) return false;
+        AsyncIslandPlayerTicks.PlayerState state = AsyncIslandPlayerTicks.state(player);
+        if (state == null) return false;
+        synchronized (state) {
+            return AsyncIslandPlayerTicks.retainedDisconnectShieldsLocked(state, tracker);
+        }
+    }
+
+    /**
+     * Pre-5 (review p5cf2-gemini): stop a tracking call at the retained-disconnect shield.
+     * The tracker leaves every island cadence (nothing may publish it any more; the
+     * disconnect body's removal retires it). Caller owns the tracker monitor.
+     */
+    private static boolean stopForRetainedDisconnectLocked(IslandTrackedEntityAccess tracker,
+                                                           Entity entity) {
+        if (!retainedDisconnectShielded(tracker, entity)) return false;
+        detach(tracker);
+        AsyncIslandPlayerTicks.RETAINED_DISCONNECT_SHIELD_STOPS.increment();
+        return true;
+    }
+
+    /**
      * Transfers a queued Main obligation to the exact, already attached A5 island
      * tail. Normally the A5 session owner and tracker owner are identical. A
      * quiescent topology rebuild may already have carried the tracker cadence to
@@ -2242,6 +2216,12 @@ public final class IslandEntityTracking {
         synchronized (state) {
             if (state.trackingTopologyGap != null
                     && AsyncIslandPlayerTicks.ownsTrackingTopologyGap(player, tracker)) return true;
+            // Pre-5 (review p5cf2-gemini): every caller stops at a retained disconnect.
+            if (AsyncIslandPlayerTicks.retainedDisconnectShieldsLocked(state, tracker)) {
+                detach(tracker);
+                AsyncIslandPlayerTicks.RETAINED_DISCONNECT_SHIELD_STOPS.increment();
+                return true;
+            }
             IslandPlayerTurnSession.OwnerStamp owner = state.session.ownerInPhase(
                     AsyncIslandPlayerTicks::isIslandListenerOwnedPhase);
             if (owner == null || owner.playerIdentity() != player

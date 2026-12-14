@@ -1301,7 +1301,6 @@ final class AsyncIslandPlayerLifecycleWiringTest {
         MainClock.publishForTest(t, 0L, 50_000_000L);
         var state = f.player.state;
         long transfers = AsyncIslandPlayerTicks.MAIN_LATE_TRANSFERS.sum();
-        long shields = AsyncIslandPlayerTicks.RETAINED_DISCONNECT_SHIELDS.sum();
         var worker = f.submitWorker(owner -> f.withCoordinatorClaim(owner, () -> {
             var early = f.publishEarly(t);
             assertTrue(IslandCommands.routeFencedIslandBody(f.runtime, f.island,
@@ -1329,8 +1328,6 @@ final class AsyncIslandPlayerLifecycleWiringTest {
         drainRoutedUntilDone(worker);
         assertEquals(transfers + 1, AsyncIslandPlayerTicks.MAIN_LATE_TRANSFERS.sum(),
                 "the cut sent the late slot to the Main transfer");
-        assertEquals(shields + 1, AsyncIslandPlayerTicks.RETAINED_DISCONNECT_SHIELDS.sum(),
-                "the transfer shielded the tracker of the retained disconnect");
         synchronized (state) {
             assertTrue(state.mainDisconnectPending);
             assertFalse(AsyncIslandPlayerTicks.disconnectRetainedBehindIslandLateLocked(state),
@@ -1388,13 +1385,15 @@ final class AsyncIslandPlayerLifecycleWiringTest {
         }
     }
 
-    /** The tracker carries the island close's shield: detached, SUPPRESSED gap receipt. */
+    /** The retained-disconnect shield holds, and the call it stopped took the tracker off every cadence. */
     private static void assertShielded(Fixture f, TestPlayerTracker tracker) {
         assertNull(tracker.fabrolia$islandTrackingOwner(), "the tracker left the island's cadence");
         assertFalse(f.island.pendingEntityUpdates.contains(tracker));
         synchronized (tracker) {
-            assertTrue(AsyncIslandPlayerTicks.ownsTrackingTopologyGap(f.player, tracker),
-                    "a gap receipt shields the tracker until the disconnect body retires it");
+            synchronized (f.player.state) {
+                assertTrue(AsyncIslandPlayerTicks.retainedDisconnectShieldsLocked(f.player.state, tracker),
+                        "the shield holds until the disconnect body retires the tracker");
+            }
         }
     }
 
@@ -1403,7 +1402,7 @@ final class AsyncIslandPlayerLifecycleWiringTest {
      * the halves sends the late slot to the Main transfer, which used to leave the self tracker
      * on the island without the island close's shield. Main's route then detached it and
      * published the disconnected player on Main (an entity update before the remove packet).
-     * Now the transfer detaches it under a SUPPRESSED gap receipt, as the island close does.
+     * Now the retained-disconnect shield stops that route (review p5cf2-gemini).
      */
     @ParameterizedTest
     @CsvSource({"SOFT_ON_ISLAND,false", "SOFT_OFF_ISLAND,false", "DEATH,false",
@@ -1578,7 +1577,6 @@ final class AsyncIslandPlayerLifecycleWiringTest {
                             runUntilTheCloserReachesMain(f);
                             assertEquals(List.of(), effects, "the queued listener tick has not run");
                         }
-                        long shields = AsyncIslandPlayerTicks.RETAINED_DISCONNECT_SHIELDS.sum();
                         wire.disconnect(new DisconnectionDetails(Component.literal("kicked")));
                         wire.handleDisconnection();
                         synchronized (state) {
@@ -1586,8 +1584,10 @@ final class AsyncIslandPlayerLifecycleWiringTest {
                             assertNotNull(state.deferredPhysicalDisconnect,
                                     "retained behind the queued listener tick");
                         }
-                        assertEquals(shields + 1, AsyncIslandPlayerTicks.RETAINED_DISCONNECT_SHIELDS.sum());
+                        long stops = AsyncIslandPlayerTicks.RETAINED_DISCONNECT_SHIELD_STOPS.sum();
                         assertEquals(IslandEntityTracking.Route.DROP, mainRoute(f, tracker));
+                        assertEquals(stops + 1, AsyncIslandPlayerTicks.RETAINED_DISCONNECT_SHIELD_STOPS.sum(),
+                                "the shield stopped Main's route");
                         rerouteIntoAGap(f, tracker);
                         assertShielded(f, tracker);
                         f.drainPlayerWork();
