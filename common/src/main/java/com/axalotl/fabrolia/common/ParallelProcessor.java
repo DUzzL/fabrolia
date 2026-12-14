@@ -38,7 +38,6 @@ import java.util.concurrent.locks.LockSupport;
 
 import static com.axalotl.fabrolia.common.utils.TickStats.*;
 import com.axalotl.fabrolia.common.parallelised.advancement.AdvancementBuffer;
-import com.axalotl.fabrolia.common.regions.RegionViz;
 import com.axalotl.fabrolia.common.regions.RegionScheduler;
 import com.axalotl.fabrolia.common.regions.FailStops;
 
@@ -253,10 +252,6 @@ public final class ParallelProcessor {
         // this epoch) must land same-tick — a leftover here would slide a
         // phase or race next tick's island slices on main.
         RegionScheduler.runSuccessBodyIfHealthy(RegionScheduler::drainMainSafeNow);
-        // Region-boundary debug particles (/fabrolia regions show). One isEmpty check when off.
-        if (!RegionViz.isEmpty()) {
-            RegionScheduler.runSuccessBodyIfHealthy(RegionViz::tick);
-        }
         // Success-only publication: an advancement/portal/arrival/main-safe
         // tail failure is part of this batch and may not consume a recording
         // slot or report the partial turn as completed.
