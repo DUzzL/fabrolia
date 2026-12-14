@@ -105,54 +105,6 @@ public abstract class EntityMixin implements ParallelProcessor.TickGuard, Region
         return com.axalotl.fabrolia.common.regions.NetherPortalTransfers.isResolvingSource(this);
     }
 
-    /** Hook point NOTE: baseTick is NOT reached by every entity type —
-     *  AbstractMinecart.tick() never calls super.tick() (bytecode-verified
-     *  26.2: hurt/damage → checkBelowWorld → computeSpeed → handlePortal →
-     *  behavior.tick). 26.3 {@code Entity#commonTick} (invulnerability timer,
-     *  setOldPosAndRot, tickCount) is the first statement of
-     *  ServerLevel.tickNonPassenger/tickPassenger for EVERY ticked entity. */
-    @Inject(method = "setOldPosAndRot()V", at = @At("HEAD"))
-    private void fabrolia$stampLastTick(CallbackInfo ci) {
-        // Last-tick stamp (stuck-in-portal probe): setOldPosAndRot runs in the
-        // commonTick head of tickNonPassenger/tickPassenger for every ticked entity,
-        // so this records "was ticked at wall-nanos T". A cart trapped in a
-        // portal but STILL ticking (island self-drive) stamps every tick; a
-        // stranded/unticked one goes stale — the discriminator between the two.
-        // Wall nanos (not game-time): a level's game-time reads as the island L
-        // during island ticking, which trails wall — comparing that to wall
-        // game-time made a healthy cart look many ticks stale.
-        fabrolia$lastTickNanos = System.nanoTime();
-    }
-
-    @Unique
-    private volatile long fabrolia$lastTickNanos = 0L;
-
-    @Override
-    public long fabrolia$lastTickNanos() {
-        return fabrolia$lastTickNanos;
-    }
-
-    @Shadow
-    public net.minecraft.world.entity.PortalProcessor portalProcess;
-
-    @Shadow
-    public abstract int getPortalCooldown();
-
-    @Override
-    public String fabrolia$portalStateInfo() {
-        net.minecraft.world.entity.PortalProcessor pp = this.portalProcess;
-        StringBuilder sb = new StringBuilder(48);
-        sb.append("cooldown=").append(this.getPortalCooldown());
-        if (pp == null) {
-            sb.append(" portalProcess=null");
-        } else {
-            sb.append(" portalProcess{entry=").append(pp.getEntryPosition().toShortString())
-              .append(" expired=").append(pp.hasExpired()).append('}');
-        }
-        return sb.toString();
-    }
-
-
     @Unique
     private volatile long fabrolia$regionKey = RegionKeyed.NO_REGION;
 

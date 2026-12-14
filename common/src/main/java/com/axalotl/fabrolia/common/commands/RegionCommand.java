@@ -757,18 +757,6 @@ public final class RegionCommand {
                             org.slf4j.LoggerFactory.getLogger("fabrolia").info("[xfer]\n{}", out);
                             return 1;
                         }));
-        dbg.then(literal("portalstuck").requires(PlatformPermission.require("command.regions", 0))
-                        .executes(ctx -> {
-                            // task #26: inspect the CURRENT world for any entity
-                            // trapped/resting in a portal — the completed-then-
-                            // stuck cart the live xfer trace can't see. Answers
-                            // all eight failure discriminators per entity.
-                            String out = com.axalotl.fabrolia.common.regions.PortalStuckProbe
-                                    .scan(ctx.getSource().getServer());
-                            send(ctx, "", out, false);
-                            org.slf4j.LoggerFactory.getLogger("fabrolia").info("[portalstuck]\n{}", out);
-                            return 1;
-                        }));
         dbg.then(literal("navstats").requires(PlatformPermission.require("command.regions", 0))
                         .executes(ctx -> {
                             StringBuilder sb = new StringBuilder();
