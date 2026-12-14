@@ -39,4 +39,9 @@ public final class ReconfigSendDiag {
         LOG.warn("[reconfig-diag] after switch: {} on {}", packet.type(), Thread.currentThread().getName(),
                 new Throwable("issuer"));
     }
+
+    /** A {@code switchToConfig} departure event (deferred behind a Nether transfer, or its body starting). */
+    public static void departure(String what, Object player) {
+        LOG.warn("[reconfig-diag] departure {} for {} on {}", what, player, Thread.currentThread().getName());
+    }
 }
