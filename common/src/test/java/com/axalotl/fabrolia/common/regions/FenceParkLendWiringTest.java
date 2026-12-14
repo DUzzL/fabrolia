@@ -96,7 +96,7 @@ class FenceParkLendWiringTest {
         assertTrue(bounded.contains("took = acquireRoutedFence(deadline);"),
                 "the bounded drain, with its absolute deadline");
         String acquire = section(commands, "private static boolean acquireRoutedFence(long deadline) {",
-                "/** Fences that met a coordinator parked");
+                "private static volatile GlobalFenceFrame ACTIVE_FENCE;");
         int mark = acquire.indexOf("routedBatchFenceRequest = true;");
         int take = acquire.indexOf("return quiesceAllExcept(null, deadline);", mark);
         int unmark = acquire.indexOf("routedBatchFenceRequest = false;", take);
