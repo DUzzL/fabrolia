@@ -54,7 +54,7 @@ import java.util.function.Supplier;
  * then claims every island that can run command-state commands inline (each level's command
  * island and every island that ran one in the last second), so the write falls between two units
  * of each of them, as under the fence; other islands only read command state, under the read side.
- * It also bounds the storage an inline command may copy ({@code fabrolia.d12.storageInlineMaxTags})
+ * It also bounds the storage an inline command may copy ({@link #STORAGE_MAX_TAGS})
  * and orders inline commands of different levels ({@link CommandLevelOrder}).
  *
  * <p>Feature off ({@code -Dfabrolia.orderIds=false}, {@code -Dfabrolia.coupling=false} or
@@ -71,13 +71,10 @@ public final class CommandState {
     public static final boolean FUNCTIONS_ENABLED = ENABLED
             && Boolean.parseBoolean(System.getProperty("fabrolia.d12.functions", "true"));
 
-    static final long ISLAND_WAIT_NANOS =
-            Long.getLong("fabrolia.d12.islandWaitMicros", 2_000L) * 1_000L;
-    static final long MAIN_WAIT_NANOS =
-            Long.getLong("fabrolia.d12.mainWaitMicros", 20_000L) * 1_000L;
+    static final long ISLAND_WAIT_NANOS = 2_000_000L;
+    static final long MAIN_WAIT_NANOS = 20_000_000L;
     /** Main window: total time to take the claims of the command-state islands. */
-    static final long CLAIM_WAIT_NANOS =
-            Long.getLong("fabrolia.d12.claimWaitMicros", 20_000L) * 1_000L;
+    static final long CLAIM_WAIT_NANOS = 20_000_000L;
     /** An island that ran an inline command-state command this recently is claimed by the window. */
     static final long RECENT_INLINE_NANOS = 1_000_000_000L;
     /**
@@ -90,7 +87,7 @@ public final class CommandState {
      * writer's 2 ms lock bound; readers of other islands wait for at most that much more. The size
      * check walks at most this many tags (no copy), a few µs.
      */
-    static final int STORAGE_MAX_TAGS = Integer.getInteger("fabrolia.d12.storageInlineMaxTags", 4096);
+    static final int STORAGE_MAX_TAGS = 4096;
 
     /**
      * FIX11 c2 (review B1): one island run is atomic against other command-state writers, as in
@@ -120,7 +117,7 @@ public final class CommandState {
      * vanilla tick would run whole), so only a stuck writer reaches it; 60 s is the vanilla
      * watchdog's tick limit.
      */
-    static final long READ_FAIL_NANOS = Long.getLong("fabrolia.d12.readFailMillis", 60_000L) * 1_000_000L;
+    static final long READ_FAIL_NANOS = 60_000_000_000L;
     /** Main's waits for the lock are sliced so it keeps servicing chunk executors (review M7). */
     static final long MAIN_SLICE_NANOS = 250_000L;
 
