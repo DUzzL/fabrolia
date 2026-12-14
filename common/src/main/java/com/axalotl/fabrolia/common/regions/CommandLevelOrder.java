@@ -30,7 +30,7 @@ import java.util.function.BooleanSupplier;
  * An island whose clock lags the needed tick by more than {@link #ACTIVE_TICKS} runs on another
  * timeline (an offset clock, a held or paused island) and is not waited for (counted as lagging).
  *
- * <p>The wait is bounded ({@code fabrolia.d12.levelOrderWaitMicros}, default 10000), counted, and
+ * <p>The wait is bounded ({@link #WAIT_NANOS}, 10 ms), counted, and
  * falls back to the p3 behaviour (the command runs in arrival order). FIX11 c2 (A): the bound was
  * 2000; with both islands at L = W it timed out on a 4 ms overworld unit (cold code after the site
  * build) and on an overworld unit admitted 2.8 ms after the nether's, so the nether island ran its
@@ -53,10 +53,10 @@ import java.util.function.BooleanSupplier;
  * against the bound. A G1 young pause of 28 to 35 ms that fell inside an order wait used up the 10 ms
  * at once on 26.4 (FIX11-264 1.12), although the other island stood still for the same pause. The wait
  * reads the clock between short parks; a gap between two reads longer than
- * {@code fabrolia.d12.levelOrderStallMicros} (default 1000) is a stall of the waiter (a GC or
+ * {@link #STALL_NANOS} (1 ms) is a stall of the waiter (a GC or
  * safepoint pause, or the OS did not run the thread), and the budget deadline moves by that gap
  * (counted: {@code d12OrderStalls}, {@code d12OrderStallUs}, {@code d12OrderStallMaxUs}). A hard
- * wall cap ({@code fabrolia.d12.levelOrderWallCapMicros}, default 100000) still ends every wait,
+ * wall cap ({@link #WALL_CAP_NANOS}, 100 ms) still ends every wait,
  * stalls included (counted in {@code d12OrderTimeouts} and {@code d12OrderCapTimeouts}), so a wait
  * that meets the full 10 ms of running time tolerates stalls of up to 90 ms.
  *
@@ -65,12 +65,11 @@ import java.util.function.BooleanSupplier;
 final class CommandLevelOrder {
     static final boolean ENABLED = CommandState.ENABLED
             && Boolean.parseBoolean(System.getProperty("fabrolia.d12.levelOrder", "true"));
-    static final long WAIT_NANOS = Long.getLong("fabrolia.d12.levelOrderWaitMicros", 10_000L) * 1_000L;
+    static final long WAIT_NANOS = 10_000_000L;
     /** A gap between two clock reads of a wait longer than this is a stall of the waiter, not waiting. */
-    static final long STALL_NANOS = Long.getLong("fabrolia.d12.levelOrderStallMicros", 1_000L) * 1_000L;
+    static final long STALL_NANOS = 1_000_000L;
     /** Hard bound of one wait in wall time, stalls included. */
-    static final long WALL_CAP_NANOS = Math.max(WAIT_NANOS,
-            Long.getLong("fabrolia.d12.levelOrderWallCapMicros", 100_000L) * 1_000L);
+    static final long WALL_CAP_NANOS = 100_000_000L;
     /** The park between two checks of a wait. */
     static final long PARK_NANOS = 10_000L;
     /** An island whose clock lags the needed tick by more than this is not waited for. */
