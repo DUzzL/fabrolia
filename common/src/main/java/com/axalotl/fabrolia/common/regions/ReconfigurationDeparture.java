@@ -5,6 +5,7 @@ import net.minecraft.server.level.ChunkMap;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.network.ServerGamePacketListenerImpl;
+import net.minecraft.server.players.PlayerList;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -82,11 +83,13 @@ import org.slf4j.LoggerFactory;
  * listener's {@code tickPlayer}, and its packets go nowhere, so waiting would never end.
  *
  * <p>At server stop ({@link #settleAtServerStop}, {@code PlayerList.removeAllForShutdown} head, after
- * the region runtime stopped) every parked chain is settled before the shutdown disconnects: no
- * post-tick boundary comes any more and the stopped islands replay no late half. Owed ticks and Main
- * handoffs run; a departure still between the halves of its island turn is dropped with a warning
- * (its late half never closes, and vanilla never stops a server inside a player's tick); every
- * disconnect queued behind a chain runs. Requests during the stop do not wait.
+ * the region runtime stopped) everything is settled before the shutdown disconnects: no post-tick
+ * boundary comes any more, and the runtime's stop leaves the server queue undrained. The queue runs
+ * first, so every late half handed to Main closes and every disconnect retained behind one runs
+ * (vanilla never stops inside a player's tick); then every parked chain runs. Owed ticks and Main
+ * handoffs run; a departure whose late half still could not close is dropped with a warning (the
+ * fallback; a turn left open is reported as an error); every disconnect queued behind a chain runs.
+ * Requests during the stop do not wait.
  *
  * <p>A mod hook inside one player's removal (Fabric API's entity unload callback fires inside
  * {@code PlayerList.remove}) may reconfigure another player. Vanilla runs that nested
@@ -531,23 +534,45 @@ public final class ReconfigurationDeparture {
 
     /**
      * Physical Main, {@code stopServer} after the region runtime stopped, before the players are
-     * removed ({@code PlayerList.removeAllForShutdown}). No post-tick boundary comes any more and
-     * Main's pending tasks are not run, so every parked chain of {@code server} runs now, in park
-     * order, and nothing parks from here to {@link #forgetAtServerStop}: an owed tick or a Main
-     * handoff no longer waits; a departure still between the halves of its island turn is dropped
-     * (see {@link #depart}); every disconnect runs, including one queued behind a departure whose
-     * channel will not call {@code onDisconnect} again. A departure run here precedes the shutdown
-     * disconnect, as vanilla's switch preceded the stop.
+     * removed ({@code PlayerList.removeAllForShutdown}). No post-tick boundary comes any more, and
+     * the runtime's stop does not drain the server queue, where a transferred late half (its
+     * ingress task) and a physical disconnect retained behind it (its published body) wait.
+     * Vanilla's {@code stopServer} pumps that queue itself ({@code waitUntilNextTick}), but only
+     * while chunks still have work, and after the shutdown disconnects. So, in this order:
+     * <ol>
+     *   <li>the server queue runs to empty, in queue order: every late half closes, and every
+     *       disconnect retained behind one runs (vanilla never stops inside a player's tick and
+     *       never leaves a disconnect unrun);</li>
+     *   <li>every parked chain of {@code server} runs, in park order. Nothing parks from here to
+     *       {@link #forgetAtServerStop}: an owed tick or a Main handoff no longer waits; a departure
+     *       still between the halves of its island turn (its late half could not close above) is
+     *       dropped with a warning (see {@link #depart}); every disconnect runs, including one queued
+     *       behind a departure whose channel will not call {@code onDisconnect} again. A departure
+     *       run here precedes the shutdown disconnect, as vanilla's switch preceded the stop;</li>
+     *   <li>the queue runs to empty again for work those bodies published;</li>
+     *   <li>a player still between the halves of a turn, or with a retained disconnect, is reported
+     *       as an error: its disconnect would be lost.</li>
+     * </ol>
      */
     public static void settleAtServerStop(MinecraftServer server) {
-        ArrayList<Map.Entry<ServerGamePacketListenerImpl, Parked>> chains = new ArrayList<>();
+        if (!RegionalPlayerEntityTicksV2.isPhysicalServerThread(server)) {
+            throw new IllegalStateException("player reconfigurations settled off physical Main at server stop");
+        }
         synchronized (PARKED) {
             STOPPING.put(server, Boolean.TRUE);
+        }
+        Throwable failure = null;
+        try {
+            drainServerQueueAtStop(server);
+        } catch (Throwable thrown) {
+            failure = FailStops.mergeFailure(failure, thrown);
+        }
+        ArrayList<Map.Entry<ServerGamePacketListenerImpl, Parked>> chains = new ArrayList<>();
+        synchronized (PARKED) {
             for (var entry : PARKED.entrySet()) {
                 if (entry.getValue().server == server) chains.add(Map.entry(entry.getKey(), entry.getValue()));
             }
         }
-        Throwable failure = null;
         for (var chain : chains) {
             try {
                 runParked(chain.getKey(), chain.getValue());
@@ -557,7 +582,46 @@ public final class ReconfigurationDeparture {
                 failure = FailStops.mergeFailure(failure, thrown);
             }
         }
+        try {
+            drainServerQueueAtStop(server);
+        } catch (Throwable thrown) {
+            failure = FailStops.mergeFailure(failure, thrown);
+        }
+        PlayerList players = server.getPlayerList();
+        if (players != null) {
+            for (ServerPlayer player : List.copyOf(players.getPlayers())) {
+                ServerGamePacketListenerImpl listener = player.connection;
+                if (listener == null) continue;
+                if (AsyncIslandPlayerTicks.lateHalfPending(listener)
+                        || AsyncIslandPlayerTicks.disconnectRetained(listener)) {
+                    LOGGER.error("{} is still inside its island turn or has a retained disconnect at server stop:"
+                            + " its disconnect is lost", player.getScoreboardName());
+                }
+            }
+        }
         if (failure != null) FailStops.<RuntimeException>rethrow(failure);
+    }
+
+    /** More queued tasks than this at the stop means the queue refills itself: reported, not spun. */
+    private static final int STOP_TASK_LIMIT = 1 << 20;
+
+    /**
+     * Runs the server queue to empty on physical Main, as vanilla's stop pump does: a raised
+     * {@code blockingCount} makes {@code haveTime} true, so every queued task runs regardless of
+     * the tick deadline (the same means {@code ParallelProcessor}'s Main pump uses).
+     */
+    private static void drainServerQueueAtStop(MinecraftServer server) {
+        server.blockingCount++;
+        try {
+            for (int ran = 0; server.pollTask(); ) {
+                if (++ran == STOP_TASK_LIMIT) {
+                    LOGGER.error("The server task queue did not drain at server stop after {} tasks", ran);
+                    return;
+                }
+            }
+        } finally {
+            server.blockingCount--;
+        }
     }
 
     /**

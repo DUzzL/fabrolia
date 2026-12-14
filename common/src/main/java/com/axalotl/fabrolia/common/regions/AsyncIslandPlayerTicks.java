@@ -1603,6 +1603,19 @@ public final class AsyncIslandPlayerTicks {
         }
     }
 
+    /**
+     * ReconfigurationDeparture (server stop): true while a physical disconnect of {@code listener}
+     * is retained and its body has not run ({@link #physicalDisconnectRetainedLocked}). Read-only.
+     */
+    static boolean disconnectRetained(ServerGamePacketListenerImpl listener) {
+        if (!(listener instanceof AsyncIslandListenerAccess access)) return false;
+        PlayerState state = access.fabrolia$asyncIslandPlayerState();
+        if (state == null) return false;
+        synchronized (state) {
+            return physicalDisconnectRetainedLocked(state);
+        }
+    }
+
     /** ReconfigurationDeparture: true once a Main disconnect of {@code listener} was accepted. Read-only. */
     static boolean disconnectPending(ServerGamePacketListenerImpl listener) {
         if (!(listener instanceof AsyncIslandListenerAccess access)) return false;
