@@ -31,6 +31,8 @@ public final class ReconfigSendDiag {
     }
 
     public static void send(Object connection, Packet<?> packet) {
+        // A null packet fails where vanilla fails it (the encoder), not in this diagnostic.
+        if (packet == null) return;
         if (packet instanceof ClientboundStartConfigurationPacket) {
             LOG.warn("[reconfig-diag] start_configuration on {}", Thread.currentThread().getName());
             return;
