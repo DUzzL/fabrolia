@@ -202,16 +202,26 @@ class ChunkDeliveryPublicationProgressTest {
     }
 
     @Test
-    void aReturningListenerNeverStarvesBehindAnUnretiredSession() throws Exception {
+    void aReturningListenerGetsItsOwnSessionBesideAnUnretiredOne() throws Exception {
         try (Fixture fixture = new Fixture()) {
-            // Reconfiguration without retirement: the old session is still registered
-            // when the same UUID re-enters through a new listener and player.
+            // Same UUID, new listener and player while the old session is not retired yet:
+            // reconfiguration re-entry, or a duplicate-login / Carpet shadow replacement
+            // that places the new player before the old onDisconnect runs.
             TestPlayer returning = fixture.returningPlayer(fixture.allocateListener());
-            assertThrows(IllegalStateException.class,
-                    () -> ChunkDelivery.beginTrackingLevel(returning, fixture.level));
-            assertThrows(IllegalStateException.class,
-                    () -> ChunkDelivery.track(returning, fixture.chunk));
-            assertSame(fixture.state, fixture.players().get(fixture.player.getUUID()));
+            ChunkDelivery.beginTrackingLevel(returning, fixture.level);
+            ChunkDelivery.track(returning, fixture.chunk);
+            long key = fixture.chunk.position.pack();
+            assertTrue(ChunkDelivery.isPending(returning, key), "the new listener must not starve");
+            ChunkDelivery.PlayerState session = fixture.players().get(returning.connection);
+            assertNotSame(fixture.state, session);
+            assertSame(fixture.state, fixture.players().get(fixture.listener));
+
+            ChunkDelivery.quit(fixture.player);
+            assertTrue(fixture.state.closed);
+            assertSame(session, fixture.players().get(returning.connection),
+                    "the old listener's teardown retires only its own session");
+            assertTrue(ChunkDelivery.isPending(returning, key));
+            ChunkDelivery.quit(returning);
         }
     }
 
@@ -235,15 +245,15 @@ class ChunkDeliveryPublicationProgressTest {
             assertTrue(fixture.state.closed);
             assertTrue(fixture.state.outstanding.isEmpty(), "the old listener's obligations die with it");
             assertTrue(old.isTerminal());
-            assertNull(fixture.players().get(fixture.player.getUUID()));
+            assertNull(fixture.players().get(fixture.listener));
             ChunkDelivery.track(fixture.player, fixture.chunk);
-            assertNull(fixture.players().get(fixture.player.getUUID()),
+            assertNull(fixture.players().get(fixture.listener),
                     "a late callback of the retired session must not recreate it");
 
             TestListener returningListener = fixture.allocateListener();
             TestPlayer returning = fixture.returningPlayer(returningListener);
             ChunkDelivery.beginTrackingLevel(returning, fixture.level);
-            ChunkDelivery.PlayerState session = fixture.players().get(returning.getUUID());
+            ChunkDelivery.PlayerState session = fixture.players().get(returningListener);
             assertNotNull(session);
             assertNotSame(fixture.state, session);
             ChunkDelivery.track(returning, fixture.chunk);
@@ -252,7 +262,7 @@ class ChunkDeliveryPublicationProgressTest {
 
             ChunkDelivery.track(fixture.player, fixture.chunk);
             ChunkDelivery.quit(fixture.player);
-            assertSame(session, fixture.players().get(returning.getUUID()),
+            assertSame(session, fixture.players().get(returningListener),
                     "the retired listener's late teardown must not retire its successor");
 
             fixture.sealTracked(session, fixture.chunk);
@@ -616,8 +626,9 @@ class ChunkDeliveryPublicationProgressTest {
         }
 
         @SuppressWarnings("unchecked")
-        Map<UUID, ChunkDelivery.PlayerState> players() throws Exception {
-            return (Map<UUID, ChunkDelivery.PlayerState>) field(ChunkDelivery.class, "PLAYERS").get(null);
+        Map<ServerGamePacketListenerImpl, ChunkDelivery.PlayerState> players() throws Exception {
+            return (Map<ServerGamePacketListenerImpl, ChunkDelivery.PlayerState>)
+                    field(ChunkDelivery.class, "PLAYERS").get(null);
         }
 
         ChunkDelivery.Rec ready() throws Exception {

@@ -410,10 +410,6 @@ public final class ChunkDelivery {
         /** The listener's current player: a respawn replaces the ServerPlayer
          *  but keeps its connection and therefore this delivery state. */
         volatile ServerPlayer player;
-        /** The one play listener (and so the one chunk sender) this session
-         *  belongs to. Reconfiguration re-enters with a new listener, which
-         *  must never inherit this state. */
-        final ServerGamePacketListenerImpl listener;
         final long connGen;
         /** Bumped by trackers (any thread under the concurrent model). */
         final AtomicLong trackingGen = new AtomicLong();
@@ -450,7 +446,6 @@ public final class ChunkDelivery {
 
         PlayerState(ServerPlayer p, long gen) {
             this.player = p;
-            this.listener = p.connection;
             this.connGen = gen;
             // Born in the player's level: two first marks never race into changeLevel.
             this.level = p.level();
@@ -862,7 +857,10 @@ public final class ChunkDelivery {
     // ------------------------------------------------------------------
     // global state
     // ------------------------------------------------------------------
-    private static final ConcurrentHashMap<java.util.UUID, PlayerState> PLAYERS =
+    /** Keyed by the play listener, not the UUID: two sessions of one profile can
+     *  overlap (reconfiguration re-entry, duplicate-login or Carpet shadow
+     *  replacement before the old onDisconnect), and each owns its own chunk sender. */
+    private static final ConcurrentHashMap<ServerGamePacketListenerImpl, PlayerState> PLAYERS =
             new ConcurrentHashMap<>();
     private static final AtomicLong CONN_GENS = new AtomicLong();
     private static final AtomicLong BATCH_IDS = new AtomicLong();
@@ -921,18 +919,10 @@ public final class ChunkDelivery {
      * The listener's session, created atomically on first use. Main's ready
      * callback and an island's move can both be first for a fresh login; a
      * plain get-then-put would let the later put discard the earlier marks.
-     * A state registered by another listener is never adopted: that session
-     * left the world without retirement, so fail instead of starving this one.
      */
     public static PlayerState join(ServerPlayer p) {
-        PlayerState ps = PLAYERS.computeIfAbsent(p.getUUID(),
+        return PLAYERS.computeIfAbsent(p.connection,
                 ignored -> new PlayerState(p, CONN_GENS.incrementAndGet()));
-        if (ps.listener != p.connection) {
-            throw new IllegalStateException("chunk-delivery state of another connection is still registered for "
-                    + p.getUUID() + " (connGen=" + ps.connGen
-                    + "): a session left the world without retirement");
-        }
-        return ps;
     }
 
     /**
@@ -948,9 +938,9 @@ public final class ChunkDelivery {
     }
 
     public static void quit(ServerPlayer p) {
-        PlayerState ps = PLAYERS.get(p.getUUID());
         // Only this listener's own session: a successor under the same UUID is not ours.
-        if (ps == null || ps.listener != p.connection || !PLAYERS.remove(p.getUUID(), ps)) return;
+        PlayerState ps = PLAYERS.remove(p.connection);
+        if (ps == null) return;
         ps.closed = true;
         BatchPublication publication = ps.activePublication;
         if (publication != null) {
@@ -972,8 +962,8 @@ public final class ChunkDelivery {
     /** null only for a late callback of a session that already left the world
      *  (disconnect or reconfiguration); such a player must not create a state. */
     private static PlayerState ps(ServerPlayer p) {
-        PlayerState ps = PLAYERS.get(p.getUUID());
-        if (ps != null && ps.listener == p.connection) return ps;
+        PlayerState ps = PLAYERS.get(p.connection);
+        if (ps != null) return ps;
         return p.hasDisconnected() ? null : join(p);
     }
 
@@ -1072,7 +1062,7 @@ public final class ChunkDelivery {
     }
 
     private static boolean untrack(ServerPlayer p, long chunkKey, ChunkPos forgetPos) {
-        PlayerState ps = PLAYERS.get(p.getUUID());
+        PlayerState ps = PLAYERS.get(p.connection);
         if (ps == null) return false;
         ClientboundForgetLevelChunkPacket forget = forgetPos != null && p.isAlive()
                 ? new ClientboundForgetLevelChunkPacket(forgetPos) : null;
@@ -1111,7 +1101,7 @@ public final class ChunkDelivery {
 
     /** Movement burst boundary: one generation per tracking update batch. */
     public static void bumpTrackingGen(ServerPlayer p) {
-        PlayerState ps = PLAYERS.get(p.getUUID());
+        PlayerState ps = PLAYERS.get(p.connection);
         if (ps != null) ps.trackingGen.incrementAndGet();
     }
 
@@ -1119,7 +1109,7 @@ public final class ChunkDelivery {
      *  receipt-gated full batch is ordered ahead of them (the enqueue flip +
      *  generation fence make that hand-off lossless). */
     public static boolean isPending(ServerPlayer p, long chunkKey) {
-        PlayerState ps = PLAYERS.get(p.getUUID());
+        PlayerState ps = PLAYERS.get(p.connection);
         if (ps == null || ps.awaitingAdmission.get() == 0) return false;
         Rec r = ps.records.get(chunkKey);
         return r != null && r.st.ordinal() < St.ADMITTED.ordinal();
@@ -1435,7 +1425,7 @@ public final class ChunkDelivery {
 
     public static int sendNextChunks(ServerPlayer p, ServerLevel level, int maxToSend) {
         RegionScheduler.throwWorkerFailureIfAny();
-        PlayerState ps = PLAYERS.get(p.getUUID());
+        PlayerState ps = PLAYERS.get(p.connection);
         if (ps != null && !ps.pendingChunkSent.isEmpty()) fireChunkSentEvents(ps, p, level);
         if (ps == null || ps.closed || ps.activePublication != null
                 || ps.records.isEmpty() || maxToSend <= 0) return 0;
@@ -1582,7 +1572,7 @@ public final class ChunkDelivery {
      */
     public static int applyCompletedChunkBatch(ServerPlayer p) {
         RegionScheduler.throwWorkerFailureIfAny();
-        PlayerState ps = PLAYERS.get(p.getUUID());
+        PlayerState ps = PLAYERS.get(p.connection);
         if (ps == null) return 0;
         BatchPublication publication = ps.activePublication;
         return publication == null ? 0 : publication.applySuccessOnMain();
@@ -1609,7 +1599,7 @@ public final class ChunkDelivery {
      *  Called only by PlayerChunkSender's physical-Main intent drain; packet
      *  ingress itself never touches this deque. */
     public static void onAck(ServerPlayer p) {
-        PlayerState ps = PLAYERS.get(p.getUUID());
+        PlayerState ps = PLAYERS.get(p.connection);
         if (ps == null) return;
         if (fault("dropack")) return;
         Batch b = ps.outstanding.pollFirst();
@@ -1840,7 +1830,7 @@ public final class ChunkDelivery {
         ServerPlayer p = stressPlayer;
         if (p == null) return;
         if (stressTicksLeft-- <= 0 || p.isRemoved()) {
-            PlayerState ps = PLAYERS.get(p.getUUID());
+            PlayerState ps = PLAYERS.get(p.connection);
             stressPlayer = null;
             if (ps != null) {
                 LOGGER.info("[stresstp] DONE created={} cancelled={} enqueued={} batches={} outstanding={} "
@@ -1865,7 +1855,7 @@ public final class ChunkDelivery {
         long now = System.nanoTime();
         if (now - stressLastReport > 1_000_000_000L) {
             stressLastReport = now;
-            PlayerState ps = PLAYERS.get(p.getUUID());
+            PlayerState ps = PLAYERS.get(p.connection);
             if (ps != null) {
                 LOGGER.info("[stresstp] t-{}s recs={} created={} cancelled={} enq={} out={} trackGen={}",
                         stressTicksLeft / 20, ps.records.size(), ps.created.get() - baseCreated,
@@ -1954,7 +1944,7 @@ public final class ChunkDelivery {
     public static String traceCmd(ServerPlayer p, int cx, int cz) {
         traceKey = net.minecraft.world.level.ChunkPos.pack(cx, cz);
         StringBuilder sb = new StringBuilder("trace armed for [" + cx + "," + cz + "]; recent:");
-        PlayerState ps = p == null ? null : PLAYERS.get(p.getUUID());
+        PlayerState ps = p == null ? null : PLAYERS.get(p.connection);
         if (ps != null) {
             Rec r = ps.records.get(traceKey);
             if (r != null) {
