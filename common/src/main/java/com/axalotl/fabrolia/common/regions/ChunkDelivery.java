@@ -932,7 +932,8 @@ public final class ChunkDelivery {
      *     (applyChunkTrackingView, onChunkReadyToSend, move) needs that
      *     membership first, so a mark never creates a session.</li>
      * <li>Retired by {@link #quit} (onDisconnect, reconfiguration, server stop),
-     *     which sets the listener's tombstone before removing the session.</li>
+     *     which sets the listener's tombstone before removing the session. A
+     *     membership of an already disconnected player sets the tombstone too.</li>
      * <li>Every other entry point only looks the session up. No session means a
      *     late callback of a retired listener (ignored) or a broken invariant
      *     (fail loud); the tombstone tells the two apart.</li>
@@ -1027,8 +1028,14 @@ public final class ChunkDelivery {
         if (ps == null) {
             // A membership replayed after the listener left the world (disconnect,
             // reconfiguration, stop), e.g. from a Nether reservation's outbox, must not
-            // resurrect it. Its marks find the tombstone (or the disconnected player).
-            if (retired(listener) || player.hasDisconnected()) return;
+            // resurrect it. Its marks find the tombstone.
+            if (retired(listener)) return;
+            if (player.hasDisconnected()) {
+                // Left the world without our teardown (a mod calling disconnect()): the
+                // listener is done with the world, so retire it before vanilla marks its view.
+                ((FabroliaDeliveryListener) listener).fabrolia$markDeliveryRetired();
+                return;
+            }
             if (!RegionalPlayerEntityTicksV2.isPhysicalServerThread(level.getServer())) {
                 FailStops.<RuntimeException>rethrow(publishFatalPreserving(
                         new IllegalStateException("chunk-delivery session created off physical Main")));
@@ -1910,7 +1917,7 @@ public final class ChunkDelivery {
     public static String stressStart(ServerPlayer p, int blocksPerSec, int seconds, long seed) {
         PlayerState ps = PLAYERS.get(p.connection);
         if (ps == null || ps.closed || ps.player != p) {
-            return "stresstp: " + p.getUUID() + " has no chunk-delivery session";
+            return p.getUUID() + " has no chunk-delivery session";
         }
         stressPlayer = p;
         stressSeed = seed;
