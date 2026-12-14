@@ -7840,11 +7840,11 @@ public final class AsyncIslandPlayerTicks {
                         "A5 terminal Main command lost its retained order receipt");
                 return;
             }
-            // An older retained command first; or this listener's command task or its own direct Main
-            // body under its lease runs further up the stack (its managed block pumped this task): wait
-            // until it ended. A command task reschedules it when it completes, the lease when it ends.
-            boolean nested = AsyncIslandPacketContinuations.exactMainCommandListenerTaskBelow(
-                    packet, listener) || state.mainExecutionLeases > 0;
+            // An older retained command first; or a body of this listener runs further up the stack
+            // (its managed block pumped this task): wait until it ended. A handler's drain reschedules
+            // it when it returns (also on its disconnected return), a command task when it completes,
+            // the listener's own lease when it ends.
+            boolean nested = ownListenerBodyBelowLocked(state, listener, packet);
             if (state.terminalMainCommands.peekFirst() != packet || nested) {
                 if (nested) parkBehindOwnMainLeaseLocked(state);
                 AsyncIslandPacketContinuations.deferExactMainCommandTask(
@@ -8349,6 +8349,10 @@ public final class AsyncIslandPlayerTicks {
         }
         if (disconnectedReturn) {
             if (failure != null) FailStops.rethrow(publishFatalFailure(failure));
+            // A disconnect inside the last handler moved the listener's command markers to its
+            // terminal FIFO. A command task pumped inside that handler waited for it; publish it now,
+            // or nothing would (the drain's task does not run again).
+            scheduleFirstDeferredMainCommand(state, listener);
             return;
         }
         if (leaseParked) {
