@@ -17,6 +17,9 @@ final class TestPlayerTracker implements IslandTrackedEntityAccess {
     Runnable onSend;
     /** A test may retire this generation as ChunkMap's broadcastRemoved does. */
     int trackingState = TRACKING_ACTIVE;
+    /** A test that drives updatePlayer/removePlayer staging lets this tracker record it. */
+    boolean acceptStaging;
+    final java.util.List<String> staged = new java.util.ArrayList<>();
 
     TestPlayerTracker(ServerPlayer player, IslandRegistry.PIsland owner) {
         this.player = player;
@@ -27,9 +30,16 @@ final class TestPlayerTracker implements IslandTrackedEntityAccess {
     @Override public int fabrolia$islandTrackingState() { return trackingState; }
     @Override public boolean fabrolia$hasIslandTrackingViewers() { return false; }
     @Override public boolean fabrolia$hasPendingIslandPairings() { return pairingsPending; }
-    @Override public boolean fabrolia$queueIslandBulkPairingRefresh() { throw new AssertionError(); }
-    @Override public boolean fabrolia$queueIslandPairing(ServerPlayer viewer) { throw new AssertionError(); }
-    @Override public boolean fabrolia$queueIslandRemoval(ServerPlayer viewer) { throw new AssertionError(); }
+    @Override public boolean fabrolia$queueIslandBulkPairingRefresh() { return stage("bulk"); }
+    @Override public boolean fabrolia$queueIslandPairing(ServerPlayer viewer) { return stage("pair"); }
+    @Override public boolean fabrolia$queueIslandRemoval(ServerPlayer viewer) { return stage("remove"); }
+
+    /** Membership staging is refused unless a test drives the staging entry points. */
+    private boolean stage(String intent) {
+        if (!acceptStaging) throw new AssertionError("unexpected membership staging: " + intent);
+        staged.add(intent);
+        return true;
+    }
     @Override public void fabrolia$cancelIslandPairing(ServerPlayer viewer) { throw new AssertionError(); }
     @Override public void fabrolia$commitIslandPairings() { pairingCommits++; pairingsPending = false; }
     @Override public IslandRegistry.PIsland fabrolia$islandTrackingOwner() { return owner; }
