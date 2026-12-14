@@ -39,10 +39,6 @@ final class PlayerRemoteStateWiringTest {
     @Test
     void mainSyncDrainServesRemotePlayerTreesAsFencedTasks() throws Exception {
         String scheduler = source("common/regions/RegionScheduler.java");
-        String unbatched = section(scheduler, "if (!MAIN_CLAIM_BATCHING) {",
-                "mainSyncDrainDepth++;");
-        assertTrue(unbatched.contains("runOneMainSync(fenceRemotePlayerState(queued));"),
-                "unbatched drain");
         String batched = section(scheduler, "private static boolean drainMainSyncBatched(",
                 "buckets.add(mainClaimOwnerOf(queued.entity()), queued);");
         int poll = batched.indexOf("while ((queued = MAIN_SYNC.poll()) != null) {");

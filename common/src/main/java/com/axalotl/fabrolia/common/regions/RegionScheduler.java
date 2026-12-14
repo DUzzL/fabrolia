@@ -2147,10 +2147,6 @@ public final class RegionScheduler {
         return failure;
     }
 
-    /** A/B switch for the island-bucketed Main claim drains (per-entity claims when false). */
-    private static final boolean MAIN_CLAIM_BATCHING =
-            !"false".equalsIgnoreCase(System.getProperty("fabrolia.mainClaimBatching", "true"));
-
     /** Main-side island owner of an entity for bucket keying; null = no island claim needed. */
     static IslandRegistry.PIsland mainClaimOwnerOf(Entity entity) {
         if (!(entity.level() instanceof ServerLevel level)) return null;
@@ -2273,24 +2269,6 @@ public final class RegionScheduler {
             // (a complete drain or a re-keyed task may have served it).
             if (mainSyncDrainDepth == 0) MainSyncService.INSTANCE.clearAll();
             return false;
-        }
-        if (!MAIN_CLAIM_BATCHING) {
-            boolean ran = false;
-            MainSyncTask queued;
-            while ((queued = MAIN_SYNC.poll()) != null) {
-                try {
-                    queued = joinLateCopperTree(queued);
-                    if (queued.awaitsGlobalJoin()) {
-                        MAIN_SYNC.addFirst(queued);
-                        break;
-                    }
-                } catch (Throwable failure) {
-                    FailStops.<RuntimeException>rethrow(cancelQueuedMainSync(queued, publishFatalAndSelectWinner(failure)));
-                }
-                runOneMainSync(fenceRemotePlayerState(queued));
-                ran = true;
-            }
-            return ran;
         }
         mainSyncDrainDepth++;
         try {
@@ -3020,10 +2998,6 @@ public final class RegionScheduler {
      * tracker scope, and island claims are taken by the drain.
      */
     public static void publishMainTracking(MinecraftServer server, MainTrackingPublication publication) {
-        if (!MAIN_CLAIM_BATCHING) {
-            server.schedule(new TickTask(server.getTickCount(), publication));
-            return;
-        }
         MAIN_TRACKING.add(publication);
         if (MAIN_TRACKING_DRAIN_SCHEDULED.compareAndSet(false, true)) {
             server.schedule(new TickTask(server.getTickCount(), RegionScheduler::drainMainTracking));
