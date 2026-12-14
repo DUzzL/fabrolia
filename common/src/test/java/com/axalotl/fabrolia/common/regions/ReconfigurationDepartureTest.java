@@ -676,8 +676,9 @@ class ReconfigurationDepartureTest {
         }
     }
 
+    /** Off physical Main (and off a region worker) a request fails loud; nested ones see the R4 test. */
     @Test
-    void offMainOrNestedReconfigurationFailsLoudWithoutRunningTheBody() throws Exception {
+    void offMainReconfigurationFailsLoudWithoutRunningTheBody() throws Exception {
         try (Fixture f = new Fixture()) {
             GuardedPlayer leaving = f.player();
             AtomicBoolean ran = new AtomicBoolean();
@@ -685,14 +686,6 @@ class ReconfigurationDepartureTest {
             assertThrows(IllegalStateException.class,
                     () -> ReconfigurationDeparture.run(f.server, leaving.connection, () -> ran.set(true)));
             assertFalse(ran.get(), "off physical Main the body does not run");
-            field(RegionScheduler.class, "orphanFatalFailure").set(null, null);
-
-            field(MinecraftServer.class, "serverThread").set(f.server, Thread.currentThread());
-            AtomicBoolean nestedRan = new AtomicBoolean();
-            GuardedPlayer second = f.player();
-            assertThrows(IllegalStateException.class, () -> ReconfigurationDeparture.run(f.server, leaving.connection,
-                    () -> ReconfigurationDeparture.run(f.server, second.connection, () -> nestedRan.set(true))));
-            assertFalse(nestedRan.get(), "a nested reconfiguration body does not run");
             field(RegionScheduler.class, "orphanFatalFailure").set(null, null);
         }
     }
@@ -711,7 +704,7 @@ class ReconfigurationDepartureTest {
         int asked = departure.indexOf("betweenHalves = AsyncIslandPlayerTicks.lateHalfPending(listener);", depart);
         int body = departure.indexOf("if (failure == null && !betweenHalves) failure = runBody(", depart);
         int released = departure.indexOf("if (tookFence) failure = IslandCommands.releaseAllExcept(failure);", depart);
-        int parked = departure.indexOf("if (betweenHalves) enqueue(server, listener, again, Wait.LATE_HALF);", depart);
+        int parked = departure.indexOf("} else if (betweenHalves) {\n            enqueue(server, listener, again, Wait.LATE_HALF);", depart);
         assertTrue(depart > 0 && fence > depart && asked > fence && body > asked && released > body && parked > released,
                 "fence, then the late-half question, then the body or a park after the fence is released");
         assertEquals(1, departure.split("AsyncIslandPlayerTicks.lateHalfPending\\(", -1).length - 1,
@@ -766,6 +759,11 @@ class ReconfigurationDepartureTest {
         assertTrue(source("mixin/server/MinecraftServerMixin.java")
                         .contains("ReconfigurationDeparture.forgetAtServerStop("),
                 "the stop wrapper forgets the reconfiguration bookkeeping");
+        String playerList = source("mixin/server/PlayerListMixin.java");
+        int settle = playerList.indexOf("method = \"removeAllForShutdown\"");
+        assertTrue(settle > 0 && playerList.indexOf("At(\"HEAD\")", settle) > settle
+                        && playerList.indexOf("ReconfigurationDeparture.settleAtServerStop(this.server)", settle) > settle,
+                "every parked chain is settled before the players are removed at the stop");
         String nether = source("regions/NetherPortalPlayerAccess.java");
         assertTrue(nether.contains("ReconfigurationDeparture.parkBehind(disconnect.listener, disconnect.body)"),
                 "the reservation delivers a later exit behind a parked departure");
@@ -948,9 +946,13 @@ class ReconfigurationDepartureTest {
             field(RegionScheduler.class, "orphanFatalFailure").set(null, null);
         }
 
+        int players;
+
         GuardedPlayer player() throws Exception {
             GuardedPlayer player = (GuardedPlayer) unsafe.allocateInstance(GuardedPlayer.class);
             field(Entity.class, "level").set(player, level);
+            field(net.minecraft.world.entity.player.Player.class, "gameProfile").set(player,
+                    new com.mojang.authlib.GameProfile(java.util.UUID.randomUUID(), "Wire" + (++players)));
             field(Entity.class, "passengers").set(player, ImmutableList.of());
             player.lease = new EntityTickLease();
             var listener = (TestListener) unsafe.allocateInstance(TestListener.class);
