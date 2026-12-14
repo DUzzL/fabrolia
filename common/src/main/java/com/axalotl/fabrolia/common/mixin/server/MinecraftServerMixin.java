@@ -427,6 +427,14 @@ public class MinecraftServerMixin {
             if (failure == null) failure = writeFailure;
             else if (writeFailure != failure) failure.addSuppressed(writeFailure);
         }
+        try {
+            // Every listener is gone: drop what the reconfiguration bookkeeping still holds.
+            com.axalotl.fabrolia.common.regions.ReconfigurationDeparture.forgetAtServerStop(
+                    (MinecraftServer) (Object) this);
+        } catch (Throwable cleanup) {
+            if (failure == null) failure = cleanup;
+            else if (cleanup != failure) failure.addSuppressed(cleanup);
+        }
         if (failure != null) {
             FailStops.<RuntimeException>rethrow(failure);
         }

@@ -185,12 +185,14 @@ class ReconfigurationDepartureTest {
             TestListener listener = (TestListener) f.player().connection;
             List<String> ran = new ArrayList<>();
             ReconfigurationDeparture.park(f.server, listener, () -> ran.add("departure"));
-            ReconfigurationDeparture.runParkedBeforeDisconnect(listener);
-            assertEquals(List.of("departure"), ran);
+            ReconfigurationDeparture.disconnect(listener, () -> ran.add("disconnect"));
+            assertEquals(List.of("departure", "disconnect"), ran);
             assertFalse(ReconfigurationDeparture.parkBehind(listener, () -> {}));
             listener.connected = false;
             ReconfigurationDeparture.park(f.server, listener, () -> ran.add("closed"));
-            assertEquals(List.of("departure", "closed"), ran, "no tick comes for a closed connection");
+            assertEquals(List.of("departure", "disconnect", "closed"), ran, "no tick comes for a closed connection");
+            ReconfigurationDeparture.run(f.server, listener, () -> ran.add("after disconnect"), server -> List.of());
+            assertEquals(3, ran.size(), "a request after the accepted disconnect does not run");
         }
     }
 
@@ -398,6 +400,67 @@ class ReconfigurationDepartureTest {
         }
     }
 
+    /**
+     * A disconnect of a listener whose departure waits for the late half waits behind it: neither
+     * runs between the halves, and the departure accepted first runs first.
+     */
+    @Test
+    void disconnectWaitsBehindADepartureParkedForTheLateHalf() throws Exception {
+        try (Fixture f = new Fixture()) {
+            TestListener listener = (TestListener) f.player().connection;
+            AsyncIslandPlayerTicks.PlayerState state = f.a5(listener);
+            state.pendingRealLate = f.pendingLate();
+            List<String> ran = new ArrayList<>();
+            ReconfigurationDeparture.run(f.server, listener, () -> ran.add("departure"), server -> List.of());
+            listener.connected = false;
+            ReconfigurationDeparture.disconnect(listener, () -> ran.add("disconnect"));
+            ReconfigurationDeparture.releaseParkedAtPostTickBoundary(f.server);
+            assertTrue(ran.isEmpty(), "nothing leaves between the halves");
+            synchronized (state) { state.pendingRealLate = null; }
+            ReconfigurationDeparture.releaseParkedAtPostTickBoundary(f.server);
+            assertEquals(List.of("departure", "disconnect"), ran);
+        }
+    }
+
+    /** A departure handed over by a region worker that meets an open late half waits for it, with what came after. */
+    @Test
+    void releasedDepartureThatMustWaitAgainKeepsLaterExitsBehindIt() throws Exception {
+        try (Fixture f = new Fixture()) {
+            TestListener listener = (TestListener) f.player().connection;
+            AsyncIslandPlayerTicks.PlayerState state = f.a5(listener);
+            List<String> ran = new ArrayList<>();
+            Thread worker = new RegionWorkerThread(() -> ReconfigurationDeparture.run(f.server, listener,
+                    () -> ran.add("departure"), server -> List.of()), "fabrolia-test-region-worker");
+            worker.start();
+            worker.join();
+            assertTrue(ReconfigurationDeparture.parkBehind(listener, () -> ran.add("disconnect")));
+            state.pendingRealLate = f.pendingLate();
+            ReconfigurationDeparture.releaseParkedAtPostTickBoundary(f.server);
+            assertTrue(ran.isEmpty(), "on Main the departure meets the open late half");
+            synchronized (state) { state.pendingRealLate = null; }
+            ReconfigurationDeparture.releaseParkedAtPostTickBoundary(f.server);
+            assertEquals(List.of("departure", "disconnect"), ran);
+        }
+    }
+
+    /** Review finding 6: a server stop leaves nothing parked or owed behind. */
+    @Test
+    void serverStopForgetsParkedDepartures() throws Exception {
+        try (Fixture f = new Fixture()) {
+            TestListener listener = (TestListener) f.player().connection;
+            List<String> ran = new ArrayList<>();
+            ReconfigurationDeparture.noteTickOwed(listener);
+            ReconfigurationDeparture.run(f.server, listener, () -> ran.add("departure"), server -> List.of());
+            ReconfigurationDeparture.forgetAtServerStop(f.server);
+            assertFalse(ReconfigurationDeparture.parkBehind(listener, () -> {}), "nothing parked");
+            listener.ticks++;
+            ReconfigurationDeparture.releaseParkedAtPostTickBoundary(f.server);
+            assertTrue(ran.isEmpty());
+            ReconfigurationDeparture.run(f.server, listener, () -> ran.add("fresh"), server -> List.of());
+            assertEquals(List.of("fresh"), ran, "nothing owed and no stale request is left");
+        }
+    }
+
     /** Control: outside the leaving viewer's reconfiguration the same removal is staged. */
     @Test
     void outsideItsReconfigurationTheSameRemovalIsStaged() throws Exception {
@@ -493,9 +556,22 @@ class ReconfigurationDepartureTest {
         assertTrue(source("regions/RegionScheduler.java").contains("ReconfigurationDeparture.releaseParkedAtPostTickBoundary(mcServer)"),
                 "parked departures are released at the post-tick boundary");
         int disconnect = listener.indexOf("fabrolia$scopePhysicalMainDisconnect");
-        assertTrue(disconnect > 0 && listener.indexOf("runParkedBeforeDisconnect(listener)", disconnect)
-                        < listener.indexOf("runPhysicalMainDisconnect(", disconnect),
-                "a disconnect runs a parked departure first");
+        int behind = listener.indexOf("ReconfigurationDeparture.disconnect(listener,", disconnect);
+        assertTrue(disconnect > 0 && behind > disconnect
+                        && behind < listener.indexOf("runPhysicalMainDisconnect(", disconnect),
+                "the disconnect body enters behind a parked departure");
+        int published = listener.indexOf("method = \"tickPlayer()Z\"");
+        assertTrue(published > 0 && listener.indexOf("opcode = org.objectweb.asm.Opcodes.PUTFIELD", published) > published
+                        && listener.contains("private volatile int fabrolia$publishedTickCount;")
+                        && listener.contains("return this.fabrolia$publishedTickCount;"),
+                "the tick count is read from a volatile copy written after vanilla's increment");
+        assertTrue(connection.contains("\"disconnectNonBlocking(Lnet/minecraft/network/DisconnectionDetails;)V\"},")
+                        && connection.indexOf("require = 2", connection.indexOf("disconnectNonBlocking"))
+                        < connection.indexOf("fabrolia$publishBeforeClose(CallbackInfo"),
+                "both closes publish the outbox first");
+        assertTrue(source("mixin/server/MinecraftServerMixin.java")
+                        .contains("ReconfigurationDeparture.forgetAtServerStop("),
+                "the stop wrapper forgets the reconfiguration bookkeeping");
         String nether = source("regions/NetherPortalPlayerAccess.java");
         assertTrue(nether.contains("ReconfigurationDeparture.parkBehind(disconnect.listener, disconnect.body)"),
                 "the reservation delivers a later exit behind a parked departure");

@@ -14,6 +14,10 @@ import java.util.WeakHashMap;
 import java.util.List;
 import java.util.Objects;
 import java.util.function.Function;
+import java.util.concurrent.atomic.LongAdder;
+
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * A player's departure into the configuration phase ({@code ServerGamePacketListenerImpl.switchToConfig}:
@@ -57,15 +61,39 @@ import java.util.function.Function;
  * it; a disconnect runs a parked departure first. Deliberate timing deviation: in that window the
  * caller returns before the switch happened (a command's feedback reaches the player in the game
  * protocol, before StartConfiguration).
+ *
+ * <p>Three more cases wait the same way, each released at the post-tick boundary:
+ * <ul>
+ *   <li>A request between the early and the late half of the player's island turn (a routed
+ *       command on Main) waits until the late half closed, as a physical disconnect does
+ *       ({@code AsyncIslandPlayerTicks.disconnectRetainedBehindIslandLateLocked}). Vanilla never runs
+ *       a command inside one player's tick; run there, the late half would send block corrections
+ *       and the listener tick after the switch. A disconnect of that listener waits behind it.</li>
+ *   <li>A request on a region worker (a mod callback in an island-replayed play packet or in the
+ *       player's island tick; vanilla allows it on its server thread) is handed to Main. Deliberate
+ *       deviation: the rest of that island turn runs before the departure, as if the request had
+ *       come right after the player's tick.</li>
+ *   <li>No pause case: a dedicated server pauses only with no player online, and a disconnect runs a
+ *       parked chain first. A paused integrated server ticks no player, so the owed tick and the
+ *       late half wait exactly as long as vanilla's world does.</li>
+ * </ul>
+ *
+ * <p>A listener leaves once. Vanilla's first {@code switchToConfig} removes the player from the
+ * player list, so a second command finds no player, and Fabric API guards its own request. A second
+ * request while the first one waits, or a request after the listener's disconnect was accepted
+ * (vanilla's player is gone then), is therefore dropped instead of running twice or failing.
+ * Residual: the second command still reports success where vanilla would find no player.
  */
 public final class ReconfigurationDeparture {
 
-    /** The player whose {@code switchToConfig} body this physical-Main thread is running. */
-    private static final ThreadLocal<ServerPlayer> LEAVING = new ThreadLocal<>();
+    private static final Logger LOGGER = LoggerFactory.getLogger("Fabrolia-Reconfiguration");
+
+    /** The listener whose {@code switchToConfig} body this physical-Main thread is running. */
+    private static final ThreadLocal<ServerGamePacketListenerImpl> LEAVING = new ThreadLocal<>();
 
     /**
-     * Departures waiting for their listener's owed tick, in park order, each with the listener
-     * exits accepted after it (FIFO). Guarded by itself, like {@link #OWED}.
+     * Departures waiting for their release condition, in park order, each with the listener exits
+     * accepted after it (FIFO). Guarded by itself, like the weak listener maps below.
      */
     private static final LinkedHashMap<ServerGamePacketListenerImpl, Parked> PARKED = new LinkedHashMap<>();
     /**
@@ -73,22 +101,41 @@ public final class ReconfigurationDeparture {
      * transfer's metadata tail. Weak: a listener that never reconfigures leaves nothing behind.
      */
     private static final Map<ServerGamePacketListenerImpl, Integer> OWED = new WeakHashMap<>();
+    /** Listeners with an accepted request whose body has not started yet. */
+    private static final Map<ServerGamePacketListenerImpl, Boolean> REQUESTED = new WeakHashMap<>();
+    /** Listeners whose {@code onDisconnect} was accepted: vanilla's player is gone. */
+    private static final Map<ServerGamePacketListenerImpl, Boolean> DISCONNECTED = new WeakHashMap<>();
+
+    /** Requests dropped because their listener was already leaving (diagnostics). */
+    static final LongAdder DROPPED = new LongAdder();
+
+    /** What a parked chain waits for. */
+    enum Wait {
+        /** One completed listener tick after a Nether teleport (or a closed connection). */
+        OWED_TICK,
+        /** The late half of the player's open island turn. */
+        LATE_HALF,
+        /** Main itself: the request came on a region worker. */
+        MAIN
+    }
 
     private static final class Parked {
         final MinecraftServer server;
-        /** The listener's tick count when parked; one completed tick later the chain may run. */
+        final Wait wait;
+        /** The listener's tick count when parked; one completed tick later an OWED_TICK chain may run. */
         final int tickCount;
         final ArrayDeque<Runnable> bodies = new ArrayDeque<>();
 
-        Parked(MinecraftServer server, int tickCount) {
+        Parked(MinecraftServer server, Wait wait, int tickCount) {
             this.server = server;
+            this.wait = wait;
             this.tickCount = tickCount;
         }
     }
 
     /** Duck on {@code ServerGamePacketListenerImpl}. */
     public interface ListenerTicks {
-        /** Vanilla's private tick counter, advanced by every completed {@code tickPlayer}. */
+        /** Vanilla's tick counter, advanced by every completed {@code tickPlayer}, published volatile. */
         int fabrolia$listenerTickCount();
 
         /** Whether the listener's connection is still open (no further tick comes otherwise). */
@@ -99,9 +146,10 @@ public final class ReconfigurationDeparture {
 
     /**
      * Runs the exact {@code switchToConfig} body of {@code listener}'s player under the all-island fence
-     * (taken here unless this thread already holds it, released here if taken). Off physical Main
-     * it fails loud: vanilla calls it only on the server thread, and {@code PlayerList.remove}
-     * inside it is Main-only. Deferred instead while the player is in an entered Nether transfer.
+     * (taken here unless this thread already holds it, released here if taken). On a region worker it
+     * is handed to Main; on any other thread off physical Main it fails loud ({@code PlayerList.remove}
+     * inside it is Main-only). Deferred or parked while it must wait (see the class comment), and
+     * dropped when the listener is already leaving.
      */
     public static void run(MinecraftServer server, ServerGamePacketListenerImpl listener, Runnable body) {
         run(server, listener, body, ReconfigurationDeparture::trackersOf);
@@ -110,20 +158,39 @@ public final class ReconfigurationDeparture {
     /** {@link #run(MinecraftServer, ServerGamePacketListenerImpl, Runnable)} with its tracker source (tests). */
     static void run(MinecraftServer server, ServerGamePacketListenerImpl listener, Runnable body,
                     Function<MinecraftServer, List<IslandTrackedEntityAccess>> trackers) {
+        depart(server, listener, body, trackers, false);
+    }
+
+    /**
+     * {@code accepted}: this is the re-entry of a request already admitted (delivered by the Nether
+     * reservation or released from a park). Every wait is checked again; only admission is not.
+     */
+    private static void depart(MinecraftServer server, ServerGamePacketListenerImpl listener, Runnable body,
+                               Function<MinecraftServer, List<IslandTrackedEntityAccess>> trackers,
+                               boolean accepted) {
         Objects.requireNonNull(listener, "listener");
         Objects.requireNonNull(body, "body");
-        if (!RegionalPlayerEntityTicksV2.isPhysicalServerThread(server)) {
+        boolean main = RegionalPlayerEntityTicksV2.isPhysicalServerThread(server);
+        if (!main && !RegionScheduler.isRegionWorker(Thread.currentThread())) {
             IslandCommands.publishAndPropagate(new IllegalStateException(
                     "player reconfiguration (switchToConfig) entered off physical Main"));
             return;
         }
-        if (LEAVING.get() != null) {
+        if (main && LEAVING.get() != null) {
             IslandCommands.publishAndPropagate(new IllegalStateException(
                     "player reconfiguration (switchToConfig) nested in another one"));
             return;
         }
-        Runnable again = () -> run(server, listener, body, trackers);
-        // A departure parked earlier still waits for this listener's tick: keep the order.
+        if (!accepted && !admit(listener)) return;
+        Runnable again = () -> depart(server, listener, body, trackers, true);
+        if (!main) {
+            // A mod callback on the player's island (a replayed play packet, its tick). Main runs it
+            // at the next post-tick boundary, after this island turn.
+            enqueue(server, listener, again, Wait.MAIN);
+            MainFallbackStats.HANDOFFS.increment("reconfiguration from a region worker");
+            return;
+        }
+        // A departure parked earlier still waits for this listener: keep the order.
         if (parkBehind(listener, again)) return;
         // The reservation delivers it again after the transfer's metadata tail (its re-entry is not
         // deferred twice); it then parks below.
@@ -134,6 +201,13 @@ public final class ReconfigurationDeparture {
         if (owesTick(listener)) {
             park(server, listener, again);
             return;
+        }
+        if (AsyncIslandPlayerTicks.lateHalfPending(listener)) {
+            enqueue(server, listener, again, Wait.LATE_HALF);
+            return;
+        }
+        synchronized (PARKED) {
+            REQUESTED.remove(listener);
         }
         ServerPlayer leaving = listener.player;
         if (ReconfigSendDiag.ENABLED) ReconfigSendDiag.departure("body starts", leaving);
@@ -149,11 +223,11 @@ public final class ReconfigurationDeparture {
                 // Diagnostics only: count the all-island fence this reconfiguration took.
                 if (tookFence) MainFallbackStats.FENCES.increment("player reconfiguration");
             }
-            LEAVING.set(leaving);
-            // Removals of this viewer staged before the departure (a dimension change, a tracker
-            // leaving range) wait for an island tail that would write them after the switch,
-            // possibly in a level the body's removeEntity never visits. Vanilla sent them when
-            // they happened, so they go out now, ahead of everything the body sends.
+            LEAVING.set(listener);
+            // Removals for this client staged before the departure (a dimension change, a tracker
+            // leaving range, a respawn's predecessor) wait for an island tail that would write them
+            // after the switch, possibly in a level the body's removeEntity never visits. Vanilla
+            // sent them when they happened, so they go out now, ahead of everything the body sends.
             RegionScheduler.runSuccessBodyIfHealthy(() -> {
                 for (IslandTrackedEntityAccess tracker : trackers.apply(server)) {
                     tracker.fabrolia$commitStagedPairingNow(leaving);
@@ -170,6 +244,28 @@ public final class ReconfigurationDeparture {
     }
 
     /**
+     * A new request: false (dropped) when the listener's disconnect was accepted or another request
+     * of it waits, as vanilla's player is gone from the player list then.
+     */
+    private static boolean admit(ServerGamePacketListenerImpl listener) {
+        boolean disconnected = AsyncIslandPlayerTicks.disconnectPending(listener)
+                || NetherPortalPlayerAccess.disconnectDeferred(listener);
+        String dropped;
+        synchronized (PARKED) {
+            if (disconnected || DISCONNECTED.containsKey(listener)) {
+                dropped = "dropped: its disconnect was accepted";
+            } else if (REQUESTED.putIfAbsent(listener, Boolean.TRUE) != null) {
+                dropped = "dropped: already leaving";
+            } else {
+                return true;
+            }
+        }
+        DROPPED.increment();
+        if (ReconfigSendDiag.ENABLED) ReconfigSendDiag.departure(dropped, listener.player);
+        return false;
+    }
+
+    /**
      * Physical Main, at a Nether transfer's metadata tail: the transfer teleported this listener's
      * player outside its tick. Vanilla's teleport leaves the health, food and experience resend to
      * the rest of that same {@code doTick}; here the player's next listener tick owes it.
@@ -182,12 +278,16 @@ public final class ReconfigurationDeparture {
         }
     }
 
-    /** True while {@code listener}'s tick owed by a Nether teleport has not completed yet. */
+    /**
+     * True while {@code listener}'s tick owed by a Nether teleport has not completed yet. A closed
+     * connection ticks no more, so it owes nothing.
+     */
     private static boolean owesTick(ServerGamePacketListenerImpl listener) {
+        ListenerTicks ticks = (ListenerTicks) listener;
         synchronized (PARKED) {
             Integer owed = OWED.get(listener);
             if (owed == null) return false;
-            if (((ListenerTicks) listener).fabrolia$listenerTickCount() != owed) {
+            if (ticks.fabrolia$listenerTickCount() != owed || !ticks.fabrolia$listenerConnected()) {
                 OWED.remove(listener);
                 return false;
             }
@@ -208,18 +308,26 @@ public final class ReconfigurationDeparture {
         }
         if (!((ListenerTicks) listener).fabrolia$listenerConnected()) {
             // A closed connection ticks no more; its departure runs now (as vanilla would run it).
+            synchronized (PARKED) {
+                OWED.remove(listener);
+            }
             RegionScheduler.runSuccessBodyIfHealthy(departure);
             return;
         }
+        enqueue(server, listener, departure, Wait.OWED_TICK);
+    }
+
+    private static void enqueue(MinecraftServer server, ServerGamePacketListenerImpl listener,
+                                Runnable departure, Wait wait) {
         synchronized (PARKED) {
             Parked parked = PARKED.get(listener);
             if (parked == null) {
-                parked = new Parked(server, ((ListenerTicks) listener).fabrolia$listenerTickCount());
+                parked = new Parked(server, wait, ((ListenerTicks) listener).fabrolia$listenerTickCount());
                 PARKED.put(listener, parked);
             }
             parked.bodies.addLast(departure);
         }
-        if (ReconfigSendDiag.ENABLED) ReconfigSendDiag.departure("parked for one listener tick", listener.player);
+        if (ReconfigSendDiag.ENABLED) ReconfigSendDiag.departure("parked: " + wait, listener.player);
     }
 
     /**
@@ -235,48 +343,98 @@ public final class ReconfigurationDeparture {
         }
     }
 
+    /** Whether {@code parked} may run now. Called without the {@link #PARKED} monitor. */
+    private static boolean released(ServerGamePacketListenerImpl listener, Parked parked) {
+        ListenerTicks ticks = (ListenerTicks) listener;
+        return switch (parked.wait) {
+            case OWED_TICK -> ticks.fabrolia$listenerTickCount() != parked.tickCount
+                    || !ticks.fabrolia$listenerConnected();
+            // A closed channel does not close the turn: the late half still owns the player.
+            case LATE_HALF -> !AsyncIslandPlayerTicks.lateHalfPending(listener);
+            case MAIN -> true;
+        };
+    }
+
     /**
      * Physical Main, post-tick boundary (no claim or fence held): runs, in park order, every
-     * parked chain whose listener completed a tick since it was parked or whose connection closed.
+     * parked chain of {@code server} whose release condition holds.
      */
     public static void releaseParkedAtPostTickBoundary(MinecraftServer server) {
-        ArrayList<ServerGamePacketListenerImpl> ready = new ArrayList<>();
+        ArrayList<Map.Entry<ServerGamePacketListenerImpl, Parked>> candidates;
         synchronized (PARKED) {
             if (PARKED.isEmpty()) return;
+            candidates = new ArrayList<>(PARKED.size());
             for (var entry : PARKED.entrySet()) {
-                ListenerTicks ticks = (ListenerTicks) entry.getKey();
-                if (entry.getValue().server == server && (ticks.fabrolia$listenerTickCount() != entry.getValue().tickCount
-                        || !ticks.fabrolia$listenerConnected())) ready.add(entry.getKey());
+                if (entry.getValue().server == server) candidates.add(Map.entry(entry.getKey(), entry.getValue()));
             }
         }
-        for (ServerGamePacketListenerImpl listener : ready) runParked(listener);
+        for (var candidate : candidates) {
+            if (released(candidate.getKey(), candidate.getValue())) runParked(candidate.getKey(), candidate.getValue());
+        }
     }
 
     /**
-     * Physical Main, before {@code listener}'s disconnect body: a parked departure was accepted
-     * first, so it runs first (vanilla runs a disconnect after the switch too, before the client's
-     * acknowledgement).
+     * Physical Main, {@code listener}'s {@code onDisconnect}. A parked departure was accepted first,
+     * so it runs first (vanilla runs a disconnect after the switch too, before the client's
+     * acknowledgement); behind an open late half both wait, the disconnect last. A request after
+     * this point is dropped.
      */
-    public static void runParkedBeforeDisconnect(ServerGamePacketListenerImpl listener) {
-        synchronized (PARKED) {
-            if (!PARKED.containsKey(listener)) return;
-        }
-        runParked(listener);
-    }
-
-    private static void runParked(ServerGamePacketListenerImpl listener) {
+    public static void disconnect(ServerGamePacketListenerImpl listener, Runnable disconnect) {
+        Objects.requireNonNull(disconnect, "disconnect");
         Parked parked;
         synchronized (PARKED) {
-            parked = PARKED.remove(listener);
-            OWED.remove(listener);
+            DISCONNECTED.put(listener, Boolean.TRUE);
+            parked = PARKED.get(listener);
+            if (parked != null) parked.bodies.addLast(disconnect);
         }
-        if (parked == null) return;
-        if (!RegionalPlayerEntityTicksV2.isPhysicalServerThread(parked.server)) {
+        if (parked == null) {
+            disconnect.run();
+            return;
+        }
+        if (parked.wait != Wait.LATE_HALF || released(listener, parked)) runParked(listener, parked);
+    }
+
+    private static void runParked(ServerGamePacketListenerImpl listener, Parked expected) {
+        synchronized (PARKED) {
+            if (PARKED.get(listener) != expected) return;
+            PARKED.remove(listener);
+            if (expected.wait == Wait.OWED_TICK) OWED.remove(listener);
+        }
+        if (!RegionalPlayerEntityTicksV2.isPhysicalServerThread(expected.server)) {
             throw new IllegalStateException("parked player reconfiguration ran off physical Main");
         }
-        for (Runnable body; (body = parked.bodies.pollFirst()) != null; ) {
+        for (Runnable body; (body = expected.bodies.pollFirst()) != null; ) {
             RegionScheduler.runSuccessBodyIfHealthy(body);
+            synchronized (PARKED) {
+                // The body re-entered and had to wait again: everything accepted after it waits too.
+                Parked successor = PARKED.get(listener);
+                if (successor != null && !expected.bodies.isEmpty()) {
+                    successor.bodies.addAll(expected.bodies);
+                    expected.bodies.clear();
+                    return;
+                }
+            }
         }
+    }
+
+    /**
+     * Physical Main, after {@code stopServer}: every listener of {@code server} is gone. Each one's
+     * disconnect ran its parked chain, so a chain left here is a lost departure and is reported.
+     */
+    public static void forgetAtServerStop(MinecraftServer server) {
+        int lost = 0;
+        synchronized (PARKED) {
+            for (var it = PARKED.values().iterator(); it.hasNext(); ) {
+                Parked parked = it.next();
+                if (parked.server != server) continue;
+                lost += parked.bodies.size();
+                it.remove();
+            }
+            OWED.clear();
+            REQUESTED.clear();
+            DISCONNECTED.clear();
+        }
+        if (lost != 0) LOGGER.warn("{} parked player reconfiguration bodies were left at server stop", lost);
     }
 
     /** Every live entity tracker of every level, snapshotted on physical Main. */
@@ -298,7 +456,7 @@ public final class ReconfigurationDeparture {
      * listener, so a respawn's predecessor (same client, older player object) is covered too.
      */
     public static boolean commitsRemovalNow(ServerPlayer viewer) {
-        ServerPlayer leaving = LEAVING.get();
-        return viewer != null && leaving != null && viewer.connection == leaving.connection;
+        ServerGamePacketListenerImpl leaving = LEAVING.get();
+        return viewer != null && leaving != null && viewer.connection == leaving;
     }
 }

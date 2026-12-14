@@ -44,14 +44,14 @@ public abstract class ServerGamePacketListenerIslandMixin implements AsyncIsland
             DisconnectionDetails details, Operation<Void> original) {
         ServerGamePacketListenerImpl listener =
                 (ServerGamePacketListenerImpl) (Object) this;
-        // A reconfiguration delivered before this disconnect and still waiting for a listener
-        // tick was accepted first: it runs first.
-        ReconfigurationDeparture.runParkedBeforeDisconnect(listener);
-        AsyncIslandPlayerTicks.runPhysicalMainDisconnect(
-                listener,
+        net.minecraft.server.MinecraftServer server =
                 ((com.axalotl.fabrolia.common.mixin.network.ServerCommonPacketListenerAccessor) this)
-                        .fabrolia$getServer(),
-                () -> original.call(details));
+                        .fabrolia$getServer();
+        // A reconfiguration accepted before this disconnect and still parked runs first; a later
+        // reconfiguration request of this listener is dropped (vanilla's player is gone).
+        ReconfigurationDeparture.disconnect(listener,
+                () -> AsyncIslandPlayerTicks.runPhysicalMainDisconnect(
+                        listener, server, () -> original.call(details)));
     }
 
     /**
@@ -72,9 +72,28 @@ public abstract class ServerGamePacketListenerIslandMixin implements AsyncIsland
                 () -> original.call());
     }
 
+    /** {@link #tickCount} after each completed {@code tickPlayer}, readable from any thread. */
+    @org.spongepowered.asm.mixin.Unique
+    private volatile int fabrolia$publishedTickCount;
+
+    /** Vanilla advances its plain counter in {@code tickPlayer}, which may run on an island. */
+    @org.spongepowered.asm.mixin.injection.Inject(
+            method = "tickPlayer()Z",
+            at = @org.spongepowered.asm.mixin.injection.At(
+                    value = "FIELD",
+                    target = "Lnet/minecraft/server/network/ServerGamePacketListenerImpl;tickCount:I",
+                    opcode = org.objectweb.asm.Opcodes.PUTFIELD,
+                    shift = org.spongepowered.asm.mixin.injection.At.Shift.AFTER),
+            require = 1,
+            allow = 1)
+    private void fabrolia$publishTickCount(
+            org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable<Boolean> ci) {
+        this.fabrolia$publishedTickCount = this.tickCount;
+    }
+
     @Override
     public int fabrolia$listenerTickCount() {
-        return this.tickCount;
+        return this.fabrolia$publishedTickCount;
     }
 
     @Override
