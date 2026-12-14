@@ -296,8 +296,9 @@ final class NestedMainCommandTaskTest {
     }
 
     /**
-     * The same with A's command marker already published behind a move (the command's first stage ran
-     * on A's island): A's ingress task and A's command task are both pumped inside A's own tick. Both
+     * The same with A's command marker already published behind a move (for this Main-owned player,
+     * Netty's {@code handleChatCommand} publishes the marker and queues the command task while A's
+     * tick runs): A's ingress task and A's command task are both pumped inside A's own tick. Both
      * wait; the move and then the command run once, after the tick.
      */
     @Test
@@ -312,7 +313,8 @@ final class NestedMainCommandTaskTest {
                 f.runDirectListenerTick(f.a, () -> {
                     effects.add("A tick begins");
                     try {
-                        // A move that arrived first, then the command's first stage on A's island.
+                        // A move that arrived first, then the command that Netty's handleChatCommand
+                        // published for this Main-owned player.
                         f.enqueue(f.a, new InboundPacket(new InProcess(() -> effects.add("A move")),
                                 f.a.connection));
                         f.schedule(f.publishCommand(f.a, () -> effects.add("A command")));
@@ -350,7 +352,8 @@ final class NestedMainCommandTaskTest {
                 f.runDirectListenerTick(f.a, () -> {
                     effects.add("A tick begins");
                     try {
-                        // A move that arrived first, then the command's first stage on A's island.
+                        // A move that arrived first, then the command that Netty's handleChatCommand
+                        // published for this Main-owned player.
                         f.enqueue(f.a, new InboundPacket(new InProcess(() -> effects.add("A move")),
                                 f.a.connection));
                         f.schedule(f.publishCommand(f.a, () -> effects.add("A command")));
@@ -376,6 +379,155 @@ final class NestedMainCommandTaskTest {
                     assertFalse(f.a.state.mainIngressLeaseParked);
                 }
             });
+        }
+    }
+
+    /**
+     * Review p5rf nit 4: the last lease ends in MAIN while A's drain marker belongs to an ingress task
+     * that is queued but has not run ({@code queuedIngressTask != null}). The resume schedules no
+     * second drain; it publishes the parked command, which runs once, after the queued move.
+     */
+    @Test
+    void aParkedCommandIsRepublishedWhileTheIngressTaskIsStillQueued() throws Exception {
+        try (Fixture f = new Fixture()) {
+            f.withIngressMain(() -> {
+                List<String> effects = new ArrayList<>();
+                List<Throwable> pumped = new ArrayList<>();
+                long waitsBefore = AsyncIslandPlayerTicks.OWN_LEASE_WAITS.sum();
+
+                f.runDirectListenerTick(f.a, () -> {
+                    effects.add("A tick begins");
+                    try {
+                        f.enqueue(f.a, new InboundPacket(new InProcess(() -> effects.add("A move")),
+                                f.a.connection));
+                        // The command Netty published for A queues its task behind A's ingress task.
+                        f.schedule(f.publishCommand(f.a, () -> effects.add("A command")));
+                        // Only the command task is pumped: it waits for A's tick.
+                        TickTask ingress = f.mainTasks.poll();
+                        f.runNext();
+                        f.mainTasks.add(ingress);
+                        synchronized (f.a.state) {
+                            assertTrue(f.a.state.mainIngressLeaseParked);
+                            assertTrue(f.a.state.mainIngressScheduled);
+                            assertNotNull(f.a.state.queuedIngressTask, "A's ingress task is still queued");
+                        }
+                    } catch (Exception failure) {
+                        throw new AssertionError(failure);
+                    }
+                    effects.add("A tick ends");
+                });
+                synchronized (f.a.state) {
+                    assertFalse(f.a.state.mainIngressLeaseParked);
+                    assertEquals(0, f.a.state.mainExecutionLeases);
+                }
+                assertEquals(2, f.mainTasks.size(), "the queued ingress task and the republished command");
+                f.runAll(pumped);
+
+                assertEquals(List.of("A tick begins", "A tick ends", "A move", "A command"), effects);
+                assertEquals(List.of(), pumped);
+                assertEquals(1L, AsyncIslandPlayerTicks.OWN_LEASE_WAITS.sum() - waitsBefore);
+                assertDoesNotThrow(RegionScheduler::throwWorkerFailureIfAny);
+                f.assertDrained();
+            });
+        }
+    }
+
+    /**
+     * Review p5rf nit 4: nested leases 1 -> 2 -> 1 -> 0. A's drain, pumped inside the inner body, waits.
+     * The inner lease's end leaves it parked (a lease is still held); only the outer end resumes it.
+     */
+    @Test
+    void parkedWorkResumesOnlyWhenTheOutermostLeaseEnds() throws Exception {
+        try (Fixture f = new Fixture()) {
+            f.withIngressMain(() -> {
+                List<String> effects = new ArrayList<>();
+                List<Throwable> pumped = new ArrayList<>();
+                long waitsBefore = AsyncIslandPlayerTicks.OWN_LEASE_WAITS.sum();
+
+                f.runDirectListenerTick(f.a, () -> {
+                    effects.add("outer begins");
+                    try {
+                        f.runLease(f.a, () -> {
+                            effects.add("inner begins");
+                            try {
+                                f.enqueue(f.a, new InboundPacket(
+                                        new InProcess(() -> effects.add("A move")), f.a.connection));
+                            } catch (Exception failure) {
+                                throw new AssertionError(failure);
+                            }
+                            f.pump(pumped);
+                            synchronized (f.a.state) {
+                                assertEquals(2, f.a.state.mainExecutionLeases);
+                                assertTrue(f.a.state.mainIngressLeaseParked);
+                            }
+                            effects.add("inner ends");
+                        });
+                    } catch (Exception failure) {
+                        throw new AssertionError(failure);
+                    }
+                    synchronized (f.a.state) {
+                        assertEquals(1, f.a.state.mainExecutionLeases);
+                        assertTrue(f.a.state.mainIngressLeaseParked, "the outer lease still holds it");
+                    }
+                    assertTrue(f.mainTasks.isEmpty(), "nothing resumed at the inner end");
+                    effects.add("outer ends");
+                });
+                synchronized (f.a.state) {
+                    assertEquals(0, f.a.state.mainExecutionLeases);
+                    assertFalse(f.a.state.mainIngressLeaseParked);
+                }
+                f.runAll(pumped);
+
+                assertEquals(List.of("outer begins", "inner begins", "inner ends", "outer ends", "A move"),
+                        effects);
+                assertEquals(List.of(), pumped);
+                assertEquals(1L, AsyncIslandPlayerTicks.OWN_LEASE_WAITS.sum() - waitsBefore);
+                f.assertDrained();
+            });
+        }
+    }
+
+    /**
+     * Review p5rf nit 4: the listener body fails after A's drain parked behind its lease. The failure
+     * is the fail-stop winner; the lease's end clears the park without resuming anything (no task is
+     * queued, the move never runs) and the failure propagates. Stopping the pool rethrows it.
+     */
+    @Test
+    void aFailedLeaseBodyResumesNothingAndPropagates() throws Exception {
+        Fixture f = new Fixture();
+        Throwable[] thrown = new Throwable[1];
+        IllegalStateException bodyFailure = new IllegalStateException("A's listener tick failed");
+        try {
+            f.withIngressMain(() -> {
+                List<String> effects = new ArrayList<>();
+                List<Throwable> pumped = new ArrayList<>();
+                AssertionError failure = assertThrows(AssertionError.class,
+                        () -> f.runDirectListenerTick(f.a, () -> {
+                            try {
+                                f.enqueue(f.a, new InboundPacket(
+                                        new InProcess(() -> effects.add("A move")), f.a.connection));
+                            } catch (Exception enqueue) {
+                                throw new AssertionError(enqueue);
+                            }
+                            f.pump(pumped);
+                            synchronized (f.a.state) {
+                                assertTrue(f.a.state.mainIngressLeaseParked);
+                            }
+                            throw bodyFailure;
+                        }));
+                thrown[0] = failure.getCause();
+                assertSame(bodyFailure, thrown[0], "the body's failure is the winner, unchanged");
+                synchronized (f.a.state) {
+                    assertEquals(0, f.a.state.mainExecutionLeases);
+                    assertFalse(f.a.state.mainIngressLeaseParked);
+                }
+                assertTrue(f.mainTasks.isEmpty(), "nothing was resumed after the failure");
+                assertEquals(List.of(), effects);
+                assertEquals(List.of(), pumped);
+            });
+        } finally {
+            Throwable stopped = assertThrows(Throwable.class, f::close);
+            if (thrown[0] != null) assertSame(thrown[0], stopped, "the pool stop rethrows the body's fatal");
         }
     }
 
@@ -560,6 +712,25 @@ final class NestedMainCommandTaskTest {
             Object lease;
             synchronized (player.state) {
                 assertFalse(player.state.mainIngressScheduled, "an idle ingress");
+                lease = begin.invoke(null, player.state, player, IslandPlayerTurnSession.Phase.MAIN);
+            }
+            var execute = lease.getClass().getDeclaredMethod("execute", Runnable.class);
+            execute.setAccessible(true);
+            try {
+                execute.invoke(lease, body);
+            } catch (java.lang.reflect.InvocationTargetException failure) {
+                throw new AssertionError(failure.getCause());
+            }
+        }
+
+        /** A further Main execution lease of the player inside a running one (a nested body). */
+        void runLease(TestPlayer player, Runnable body) throws Exception {
+            var begin = AsyncIslandPlayerTicks.class.getDeclaredMethod("runMainListenerLeaseLocked",
+                    AsyncIslandPlayerTicks.PlayerState.class, ServerPlayer.class,
+                    IslandPlayerTurnSession.Phase.class);
+            begin.setAccessible(true);
+            Object lease;
+            synchronized (player.state) {
                 lease = begin.invoke(null, player.state, player, IslandPlayerTurnSession.Phase.MAIN);
             }
             var execute = lease.getClass().getDeclaredMethod("execute", Runnable.class);
