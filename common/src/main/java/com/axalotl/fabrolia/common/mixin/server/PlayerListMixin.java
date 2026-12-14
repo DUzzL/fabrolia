@@ -615,4 +615,22 @@ public abstract class PlayerListMixin {
                     .publishAndPropagate(failure);
         }
     }
+
+    /**
+     * Server stop, after the region runtime stopped and before the players are removed: no
+     * post-tick boundary comes any more, so every parked player reconfiguration chain runs or is
+     * resolved here (ReconfigurationDeparture.settleAtServerStop). A failure is logged and the stop
+     * goes on: the players must still be removed.
+     */
+    @org.spongepowered.asm.mixin.injection.Inject(method = "removeAllForShutdown",
+            at = @org.spongepowered.asm.mixin.injection.At("HEAD"), require = 1, allow = 1)
+    private void fabrolia$settleReconfigurationsAtStop(
+            org.spongepowered.asm.mixin.injection.callback.CallbackInfo ci) {
+        try {
+            com.axalotl.fabrolia.common.regions.ReconfigurationDeparture.settleAtServerStop(this.server);
+        } catch (Throwable failure) {
+            org.slf4j.LoggerFactory.getLogger("Fabrolia-Reconfiguration")
+                    .error("Settling parked player reconfigurations at server stop failed", failure);
+        }
+    }
 }
