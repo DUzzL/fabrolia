@@ -129,7 +129,7 @@ class ConnectionOutboxTest {
      * sent after the non-blocking close stays behind it (vanilla queues it behind the close task,
      * so it is never written), and every packet sent before it, held worker sends included, is
      * ahead of it. A drain published ahead of the close (the {@code publishBeforeDirect} shape)
-     * wrote the later packet before the close: [w1, disconnect, late, close].
+     * wrote the later packet before the close (the contrast below: [disconnect, late, close]).
      */
     @Test
     @Timeout(30)
@@ -154,6 +154,18 @@ class ConnectionOutboxTest {
         loop.runAll();
         assertEquals(List.of("w1", "disconnect", "close", "late"), wire);
         assertTrue(promise.isSuccess(), "the returned future completes with the close");
+
+        // The round-2 shape: publish a drain, then post the close directly.
+        ManualLoop oldLoop = new ManualLoop();
+        ConnectionOutbox oldOutbox = new ConnectionOutbox();
+        List<String> oldWire = new ArrayList<>();
+        oldOutbox.offer(oldLoop, () -> oldWire.add("disconnect"), false, false);
+        oldOutbox.publishBeforeDirect(oldLoop);
+        oldLoop.execute(() -> oldWire.add("close"));
+        oldOutbox.offer(oldLoop, () -> oldWire.add("late"), false, false);
+        oldLoop.runAll();
+        assertEquals(List.of("disconnect", "late", "close"), oldWire,
+                "the published drain carried the later packet ahead of the close");
     }
 
     /**
