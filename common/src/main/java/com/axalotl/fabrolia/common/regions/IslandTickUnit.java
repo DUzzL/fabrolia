@@ -1160,21 +1160,6 @@ public final class IslandTickUnit {
         /** Continues one joined member cut, with the claim physically bound here. */
         private void runAfterBarrier(RegionWorkerThread me, EpochDomain d, boolean parallelCalculations) {
             rs.tickIslandEntitiesInVanillaOrder(island, parallelCalculations);
-            long debugCost = island.debugCostNanos;
-            if (debugCost > 0) {
-                // Diagnostics knob: park in a loop — pool wake permits
-                // land on this worker thread and return parkNanos
-                // early (the 2026-07-12 a2lagk run measured ~50ms of
-                // an injected 120ms), which would understate the
-                // simulated overload.
-                long until = System.nanoTime() + debugCost;
-                long left;
-                while ((left = until - System.nanoTime()) > 0) {
-                    RegionScheduler.throwWorkerFailureIfAny();
-                    LockSupport.parkNanos(left);
-                }
-                RegionScheduler.throwWorkerFailureIfAny();
-            }
             // FRONTIER HALO tail (2026-07-14): a halo carrying work at
             // the dispatch snapshot joined the ordinary queue->entity
             // phase above. A task admitted after an ungrouped halo's
@@ -1291,10 +1276,6 @@ public final class IslandTickUnit {
                 if (island.logicalTick != lAtStart) {
                     throw new IllegalStateException("island logical clock changed mid-unit: "
                             + lAtStart + " -> " + island.logicalTick);
-                }
-                if (debugFailTail > 0) {
-                    debugFailTail--;
-                    throw new IllegalStateException("debug: injected unit-tail failure");
                 }
             } catch (Throwable tailFailure) {
                 unitFailure = FailStops.publishMergedFailure(unitFailure, tailFailure);
@@ -1622,16 +1603,6 @@ public final class IslandTickUnit {
             FailStops.<RuntimeException>rethrow(failure);
             return PreparedSuccessor.NONE;
         }
-    }
-
-    /** Rig fault injection (task #25, {@code regions debug failunittail <n>}):
-     *  the next n units throw at the head of the finally TAIL — exercises the
-     *  fail-fast + unskippable-release chain end to end. Default 0;
-     *  never set outside explicit operator/rig use. */
-    static volatile int debugFailTail;
-
-    public static void setDebugFailTail(int n) {
-        debugFailTail = n;
     }
 
     private static void joinOriginal(CompletableFuture<?> future) {

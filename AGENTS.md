@@ -81,7 +81,7 @@ export JAVA_HOME=/path/to/jdk-25              # the JDK named by java_version in
   and `teleport_storm.py` drive island and teleport churn (see `tools/bench/README.md`).
   Work directories default to `build/bench` (`FABROLIA_BENCH_HOME`).
 - Fault-injection and stress subcommands of `/fabrolia regions debug` (`wedgemain`, `slowmain`,
-  `failunittail`, `offmainpkt`, `eventsched`, `softcutlate`)
+  `softcutlate`)
   exist only on a server
   started with `-Dfabrolia.debugCommands=true` (`RegionCommand.DEBUG_COMMANDS`); `slowmain` also
   needs order IDs enabled (absent with `-Dfabrolia.orderIds=false`).
@@ -509,8 +509,8 @@ All 160 files are listed here, grouped by topic. Each name is `C/regions/<Name>.
   fail-stop shape is deliberate and wiring-tested; a change must audit every save path
   under a failed generation.
 - A Fabrolia fail-stop ends the process only when the failure reaches the server tick loop:
-  vanilla then writes its crash report ("Exception in server tick loop") and stops (seen with
-  `regions debug failunittail`). A failure that surfaces on other threads first (for example the
+  vanilla then writes its crash report ("Exception in server tick loop") and stops. A failure
+  that surfaces on other threads first (for example the
   rate pacer in teleport storms) writes no crash report, and the server keeps failing tasks
   until it is stopped. After a fail-stop, a stop can hang when an
   RCON command is in flight (vanilla's `GenericThread.stop` waits for the RCON thread,

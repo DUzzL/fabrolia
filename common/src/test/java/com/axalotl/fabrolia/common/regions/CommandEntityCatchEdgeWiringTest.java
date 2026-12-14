@@ -103,24 +103,8 @@ final class CommandEntityCatchEdgeWiringTest {
     }
 
     @Test
-    void debugPacketAndHereCommandsDoNotConvertEnteredFailuresIntoResults() throws Exception {
+    void hereCommandsDoNotConvertEnteredFailuresIntoResults() throws Exception {
         String source = source("common/commands/RegionCommand.java");
-        int command = source.indexOf("literal(\"offmainpkt\")");
-        int body = source.indexOf("sp.connection.handleUseItem(pkt)", command);
-        int caught = source.indexOf("catch (Throwable th)", body);
-        int expectedSentinel = source.indexOf(
-                "th instanceof net.minecraft.server.RunningOnDifferentThreadException", caught);
-        int fatal = source.indexOf(".publishAndPropagate(th)", expectedSentinel);
-        int impossibleReturn = source.indexOf(
-                "fatal off-main packet publication returned", fatal);
-        assertTrue(command >= 0 && body > command && caught > body
-                        && expectedSentinel > caught && fatal > expectedSentinel
-                        && impossibleReturn > fatal,
-                "an unexpected entered debug packet failure must publish and escape exact W");
-        assertFalse(source.substring(command, impossibleReturn)
-                        .contains("unexpected off-main throw"),
-                "the unexpected packet branch may not log-and-return a normal command result");
-
         assertHereCommandCatchesOnlyPlayerLookup(source, "islandRateHere(", "applyRate(");
         assertHereCommandCatchesOnlyPlayerLookup(source, "islandSprintHere(", "applySprint(");
 

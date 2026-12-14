@@ -83,7 +83,7 @@ public class FabroliaConfig {
     // group path burned ~a core in 20µs park slices at low load and added a poll-slice
     // of latency per DAG level; 2026-07-01 profile). Identical semantics: same color DAG,
     // same per-region [spawn][random][entities] FIFO and serial entity order. false = legacy
-    // group dispatch (rollback lever). Tunable live: /fabrolia regions eventsched.
+    // group dispatch (rollback lever).
     public static boolean regionEventScheduler = true;
     /** Opt-in synchronous diagnostic; independent island clocks are the startup default. */
     public static final String SYNC_MODE_PROPERTY = "fabrolia.syncMode";
