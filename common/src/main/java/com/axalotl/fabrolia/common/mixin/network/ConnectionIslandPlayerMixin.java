@@ -195,23 +195,6 @@ public abstract class ConnectionIslandPlayerMixin
         return promise;
     }
 
-    /** Diagnostic only, see {@link com.axalotl.fabrolia.common.regions.ReconfigSendDiag}. */
-    @Inject(method = "setupOutboundProtocol", at = @At("HEAD"))
-    private void fabrolia$diagNoteOutboundSwitch(net.minecraft.network.ProtocolInfo<?> info, CallbackInfo ci) {
-        if (com.axalotl.fabrolia.common.regions.ReconfigSendDiag.ENABLED) {
-            com.axalotl.fabrolia.common.regions.ReconfigSendDiag.outboundSwitch(this, info.id());
-        }
-    }
-
-    /** Diagnostic only, see {@link com.axalotl.fabrolia.common.regions.ReconfigSendDiag}. */
-    @Inject(method = "sendPacket", at = @At("HEAD"))
-    private void fabrolia$diagSendAfterSwitch(Packet<?> packet, ChannelFutureListener listener,
-                                              boolean flush, CallbackInfo ci) {
-        if (com.axalotl.fabrolia.common.regions.ReconfigSendDiag.ENABLED) {
-            com.axalotl.fabrolia.common.regions.ReconfigSendDiag.send(this, packet);
-        }
-    }
-
     @Unique
     private void fabrolia$publishBeforeDirect() {
         Channel current = channel;
