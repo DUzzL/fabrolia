@@ -2,6 +2,7 @@ package com.axalotl.fabrolia.common.regions;
 
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.server.network.ServerGamePacketListenerImpl;
 
 import java.util.Objects;
 
@@ -29,7 +30,17 @@ import java.util.Objects;
  *       commit at once ({@link #commitsRemovalNow}), in vanilla's place before
  *       {@code StartConfiguration}.</li>
  * </ul>
- * A disconnect needs neither: its channel is closed, so a later removal packet never reaches it.
+ * A disconnect needs no removal change: its channel is closed, so a later removal packet never
+ * reaches it.
+ *
+ * <p>A player in custody of an entered Nether transfer ({@code NetherPortalPlayerAccess}) gets the
+ * disconnect's treatment too: the complete body waits until the transfer's metadata tail has
+ * drained and then runs on Main ({@code NetherPortalPlayerAccess.deferReconfiguration}). Vanilla
+ * finishes the transfer inside the player's tick, before a command can reconfigure the player;
+ * running the body now would remove the player under the tail, which then fail-stops ("Nether
+ * metadata lost listener exclusion") or drains game and ChunkMap operations after the switch.
+ * Deliberate timing deviation: in that window the caller returns before the switch happened (a
+ * command's feedback reaches the player in the game protocol, before StartConfiguration).
  */
 public final class ReconfigurationDeparture {
 
@@ -39,12 +50,13 @@ public final class ReconfigurationDeparture {
     private ReconfigurationDeparture() {}
 
     /**
-     * Runs the exact {@code switchToConfig} body of {@code leaving} under the all-island fence
+     * Runs the exact {@code switchToConfig} body of {@code listener}'s player under the all-island fence
      * (taken here unless this thread already holds it, released here if taken). Off physical Main
      * it fails loud: vanilla calls it only on the server thread, and {@code PlayerList.remove}
-     * inside it is Main-only.
+     * inside it is Main-only. Deferred instead while the player is in an entered Nether transfer.
      */
-    public static void run(MinecraftServer server, ServerPlayer leaving, Runnable body) {
+    public static void run(MinecraftServer server, ServerGamePacketListenerImpl listener, Runnable body) {
+        Objects.requireNonNull(listener, "listener");
         Objects.requireNonNull(body, "body");
         if (!RegionalPlayerEntityTicksV2.isPhysicalServerThread(server)) {
             IslandCommands.publishAndPropagate(new IllegalStateException(
@@ -56,6 +68,9 @@ public final class ReconfigurationDeparture {
                     "player reconfiguration (switchToConfig) nested in another one"));
             return;
         }
+        // Its re-entry at delivery is not deferred again (the reservation delivers this listener).
+        if (NetherPortalPlayerAccess.deferReconfiguration(listener, () -> run(server, listener, body))) return;
+        ServerPlayer leaving = listener.player;
         boolean tookFence = false;
         Throwable failure = null;
         try {
