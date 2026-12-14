@@ -1631,8 +1631,16 @@ public final class AsyncIslandPlayerTicks {
      *   <li>a physical disconnect retained behind that late half then runs its body; its
      *       published task, if any, finds the body claimed and returns.</li>
      * </ul>
-     * A late half whose drain is not this listener's queued task (a tagged Main command owns it,
-     * or nothing is queued) stays open; the caller reports it.
+     * The listener's own unentered chat commands that wait ahead of that late half move to just
+     * behind it first ({@link #moveCommandsBehindLateHalfAtStopLocked}): only a command's own task
+     * may consume its marker, and that task waits in the server queue, which the stop does not
+     * pump. Vanilla runs a tick before a command sent during it, and runs a command still queued
+     * at the stop only from the stop's save loop after the player was removed, or never. The
+     * commands stay in the FIFO; the disconnect captures them as for any player, and their queued
+     * tasks run them once if vanilla pumps the queue. When the ingress task already ran and
+     * stopped at such a command, the drain it left closed for the command runs here instead.
+     * A late half that still cannot close (nothing drains it, or a Nether transfer's marker or an
+     * active entity ordinal holds the FIFO) stays open; the caller reports it.
      */
     static void settleOwnWorkAtStop(ServerGamePacketListenerImpl listener) {
         if (!(listener instanceof AsyncIslandListenerAccess access)) return;
@@ -1650,16 +1658,60 @@ public final class AsyncIslandPlayerTicks {
                     ? listener : listener.player.getScoreboardName());
         }
         MainIngressTask ingress;
+        boolean drainLeftForCommand;
         synchronized (state) {
+            boolean moved = state.pendingRealLate != null
+                    && moveCommandsBehindLateHalfAtStopLocked(state, listener, state.pendingRealLate);
             ingress = state.pendingRealLate != null ? state.queuedIngressTask : null;
+            // The ingress task already ran and stopped at a moved command: the drain stays
+            // closed for that command's task (mainIngressScheduled), with no task installed.
+            drainLeftForCommand = moved && ingress == null && state.mainIngressScheduled
+                    && state.mainExecutionLeases == 0;
         }
         if (ingress != null) ingress.run();
+        else if (drainLeftForCommand) runFailStopMainTask(() -> drainMainIngress(state, listener));
         DeferredPhysicalDisconnect retained;
         synchronized (state) {
             retained = state.pendingRealLate == null && physicalDisconnectRetainedLocked(state)
                     ? state.deferredPhysicalDisconnect : null;
         }
         if (retained != null) retained.runOnce();
+    }
+
+    /**
+     * Stop settling, state lock: moves the listener's command markers that wait ahead of the
+     * transferred late half {@code pending} to just behind its marker, in their order. Every other
+     * entry keeps its place. Only while the turn is back on Main and no handler of the listener
+     * runs. Returns whether any moved.
+     */
+    private static boolean moveCommandsBehindLateHalfAtStopLocked(
+            PlayerState state, ServerGamePacketListenerImpl listener, PendingLate pending) {
+        InboundPacket marker = pending.mainListenerMarker;
+        if (marker == null || state.listenerGate != listener || state.mainIngressHandlerActive
+                || state.session.view().phase() != IslandPlayerTurnSession.Phase.MAIN) {
+            return false;
+        }
+        java.util.ArrayList<InboundPacket> commands = new java.util.ArrayList<>();
+        java.util.ArrayList<InboundPacket> reordered = new java.util.ArrayList<>(state.mainIngress.size());
+        boolean reached = false;
+        for (InboundPacket inbound : state.mainIngress) {
+            if (inbound == marker) {
+                reached = true;
+                reordered.add(inbound);
+                reordered.addAll(commands);
+            } else if (!reached && AsyncIslandPacketContinuations.isMainCommandPacket(inbound.packet())) {
+                if (inbound.entityOrdinal() || inbound.isRoutedMutation() || inbound.listener() != listener) {
+                    throw new IllegalStateException("A5 stop settling found a corrupt Main command marker");
+                }
+                commands.add(inbound);
+            } else {
+                reordered.add(inbound);
+            }
+        }
+        if (!reached || commands.isEmpty()) return false;
+        state.mainIngress.clear();
+        state.mainIngress.addAll(reordered);
+        return true;
     }
 
     /** ReconfigurationDeparture: true once a Main disconnect of {@code listener} was accepted. Read-only. */
