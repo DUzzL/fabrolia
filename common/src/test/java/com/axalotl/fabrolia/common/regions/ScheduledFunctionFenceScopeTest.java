@@ -79,8 +79,8 @@ final class ScheduledFunctionFenceScopeTest {
         assertTrue(fence.contains("IslandCommands.inMainScheduledFunctionCallback()"));
         assertTrue(fence.contains("|| sticky;"),
                 "the monitor-free deferred reward batch must use the unbounded exact fence");
-        assertTrue(count(fence, "rewardFunctionActive()") == 2,
-                "sticky ownership and reward metrics must require the narrow exact reward body");
+        assertTrue(count(fence, "rewardFunctionActive()") == 1,
+                "sticky ownership must require the narrow exact reward body");
         assertFalse(fence.contains("AdvancementBatchScope.active()"),
                 "the broad batch owner must not grant a function-fence capability");
         assertTrue(fence.contains("cleanMainRoot\n"

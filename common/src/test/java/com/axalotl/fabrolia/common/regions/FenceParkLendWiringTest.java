@@ -160,7 +160,7 @@ class FenceParkLendWiringTest {
     @Test
     void mainsClaimWaitsReadAPlayerOrderParkThroughTheContainerWindow() throws Exception {
         String registry = source("IslandRegistry.java");
-        String park = section(registry, "PIsland playerOrderPark() {", "/** Diagnostics ONLY: artificial per-unit cost");
+        String park = section(registry, "PIsland playerOrderPark() {", "/** Owning level");
         assertTrue(park.contains("if (playerOrderParked) return this;")
                         && park.contains("return source != null && source.playerOrderParked ? source : null;"),
                 "the parked island itself, or the unit that reserved this island");
