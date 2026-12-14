@@ -137,7 +137,7 @@ class ScheduledTickSliceRegistryTest {
             TestLevelTicks<T> ticks, long island, long gen) {
         IslandScheduledTicks.SliceExecution<T> slice =
                 new IslandScheduledTicks.SliceExecution<>(
-                        ticks, ticks.registry, island, gen);
+                        ticks, ticks.registry, island);
         synchronized (ticks.registry.membership) {
             ticks.registry.active.add(slice);
         }
