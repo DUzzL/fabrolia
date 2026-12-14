@@ -385,12 +385,6 @@ public abstract class ServerFunctionManagerMixin implements FunctionTickTagAcces
         // function called by a fenced function/command) is already quiescent
         // and runs inline in the same invocation.
         if (IslandCommands.fenceWindowHeld()) {
-            if (com.axalotl.fabrolia.common.parallelised.advancement.AdvancementBatchScope
-                    .rewardFunctionActive()) {
-                RegionScheduler.commitSuccessIfHealthy(() ->
-                        com.axalotl.fabrolia.common.parallelised.advancement.AdvancementDiag
-                                .REWARD_FUNCTIONS.increment());
-            }
             RegionScheduler.runSuccessBodyIfHealthy(
                     () -> original.call(function, source));
             return;
@@ -451,12 +445,6 @@ public abstract class ServerFunctionManagerMixin implements FunctionTickTagAcces
             RegionScheduler.commitSuccessIfHealthy(() -> {
                 IslandCommands.FUNCTION_FENCED.increment();
                 FunctionFenceDiag.functionFenced(function.id());
-                if (sticky) {
-                    com.axalotl.fabrolia.common.parallelised.advancement.AdvancementDiag
-                            .REWARD_FUNCTIONS.increment();
-                    com.axalotl.fabrolia.common.parallelised.advancement.AdvancementDiag
-                            .QUIESCE_TAKES.increment();
-                }
             });
             RegionScheduler.runSuccessBodyIfHealthy(
                     () -> original.call(function, source));

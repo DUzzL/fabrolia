@@ -757,13 +757,6 @@ public final class RegionCommand {
                             org.slf4j.LoggerFactory.getLogger("fabrolia").info(out);
                             return 1;
                         }));
-        dbg.then(literal("advstats").requires(PlatformPermission.require("command.regions", 0))
-                        .executes(ctx -> {
-                            String out = com.axalotl.fabrolia.common.parallelised.advancement.AdvancementDiag.report();
-                            send(ctx, "", out, false);
-                            org.slf4j.LoggerFactory.getLogger("fabrolia").info(out);
-                            return 1;
-                        }));
         dbg.then(literal("fallbacks").requires(PlatformPermission.require("command.regions.toggle", 4))
                         .executes(ctx -> {
                             ctx.getSource().sendSystemMessage(fallbackReport());

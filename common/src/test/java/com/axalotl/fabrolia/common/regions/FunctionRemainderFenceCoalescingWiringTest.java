@@ -30,7 +30,7 @@ final class FunctionRemainderFenceCoalescingWiringTest {
 
         String scope = source("common/parallelised/advancement/AdvancementBatchScope.java");
         String ensure = section(scope, "public static void ensureFunctionRemainderFence()", "\n    }\n");
-        assertTrue(ensure.contains("ensureEvaluationFence(AdvancementDiag.Site.HEAD_FUNCTION_REMAINDER)"),
+        assertTrue(ensure.contains("ensureEvaluationFence()"),
                 "the remainder uses the window's sticky fence, released by AdvancementBatchScope.end");
     }
 
