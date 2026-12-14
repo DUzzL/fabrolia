@@ -51,9 +51,6 @@ public interface IslandTrackedEntityAccess {
     /** Marks this tracker generation dead before vanilla pairing teardown. */
     void fabrolia$deactivateIslandTracking();
 
-    /** Permanently falls this live tracker back to its physical-Main publisher. */
-    void fabrolia$quarantineIslandTracking();
-
     /**
      * Deduplicates the non-blocking worker -> physical-Main fallback task and
      * returns its exact generation token; zero means another generation owns it.

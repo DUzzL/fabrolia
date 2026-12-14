@@ -162,7 +162,6 @@ class IslandEntityTrackingWiringTest {
         MethodNode setOwner = method(tracker, "fabrolia$setIslandTrackingOwner",
                 "(L" + P_ISLAND + ";)V");
         MethodNode deactivate = method(tracker, "fabrolia$deactivateIslandTracking", "()V");
-        MethodNode quarantine = method(tracker, "fabrolia$quarantineIslandTracking", "()V");
         MethodNode tryMain = method(tracker, "fabrolia$tryScheduleMainTracking", "()J");
         MethodNode finishMain = method(tracker, "fabrolia$finishMainTrackingSchedule", "(J)V");
         MethodNode beginMain = method(tracker,
@@ -173,7 +172,7 @@ class IslandEntityTrackingWiringTest {
                 "fabrolia$markIslandTrackingPublished", "()V");
         MethodNode publish = method(tracker, "fabrolia$sendIslandChanges", "()Z");
         for (MethodNode guarded : List.of(state, viewers, pending, queueBulk, queue, queueRemoval,
-                cancel, commit, owner, setOwner, deactivate, quarantine, tryMain,
+                cancel, commit, owner, setOwner, deactivate, tryMain,
                 finishMain, beginMain, generation, markPublished, publish)) {
             assertTrue((guarded.access & Opcodes.ACC_SYNCHRONIZED) != 0,
                     guarded.name + " must share the tracker intrinsic monitor");
@@ -357,8 +356,6 @@ class IslandEntityTrackingWiringTest {
         assertEquals(2, callCount(entryBody, TRACKING,
                         "commitPairingInAdmittedBody"),
                 "desired-PRESENT and desired-ABSENT both use the admitted commit ThreadLocal");
-        assertEquals(0, callCount(entryBody, TRACKING, "commitPairing"),
-                "an already-detached pairing must not face a second admission");
         assertEquals(0, callCount(entryBody, "java/util/Set", "contains"),
                 "a failed pairing body must escape without rollback publication work");
         List<MethodNode> retryBodies = tracker.methods.stream()
@@ -614,7 +611,6 @@ class IslandEntityTrackingWiringTest {
         assertNotNull(method(access, "fabrolia$setIslandTrackingOwner",
                 "(L" + P_ISLAND + ";)V"));
         assertNotNull(method(access, "fabrolia$deactivateIslandTracking", "()V"));
-        assertNotNull(method(access, "fabrolia$quarantineIslandTracking", "()V"));
         assertNotNull(method(access, "fabrolia$tryScheduleMainTracking", "()J"));
         assertNotNull(method(access, "fabrolia$finishMainTrackingSchedule", "(J)V"));
         assertNotNull(method(access, "fabrolia$tryBeginMainTrackingPublication", "(I)Z"));
@@ -1018,12 +1014,6 @@ class IslandEntityTrackingWiringTest {
                 "matchesRemovalPlayer"),
                 "remove re-entry deliberately survives listener/player lifecycle rebinding");
 
-        MethodNode commit = method(tracking, "commitPairing",
-                "(L" + TRACKER_ACCESS + ";L" + PENDING_PAIRING
-                        + ";Ljava/lang/Runnable;)V");
-        assertEquals(1, callCount(commit, REGION_SCHEDULER,
-                "runSuccessBodyIfHealthy"),
-                "non-detached callers still require an exact pairing admission");
         MethodNode admittedCommit = method(tracking, "commitPairingInAdmittedBody",
                 "(L" + TRACKER_ACCESS + ";L" + PENDING_PAIRING
                         + ";Ljava/lang/Runnable;)V");
