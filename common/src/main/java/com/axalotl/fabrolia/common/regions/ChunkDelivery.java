@@ -927,16 +927,20 @@ public final class ChunkDelivery {
     /**
      * Session lifecycle (one session per play listener):
      * <ul>
-     * <li>Created only by {@link #beginTrackingLevel} on physical Main, at the
-     *     listener's first ChunkMap membership. Every vanilla mark path
-     *     (applyChunkTrackingView, onChunkReadyToSend, move) needs that
-     *     membership first, so a mark never creates a session.</li>
+     * <li>Created only by {@link #openSession}, on physical Main: at the listener's
+     *     first ChunkMap membership ({@link #beginTrackingLevel}), or by a mark on
+     *     Main that comes before it ({@link #track}). Vanilla records such a mark in
+     *     the new listener's PlayerChunkSender: Carpet's fake listener moves the
+     *     player inside placeNewPlayer, before addNewPlayer, while a same-UUID player
+     *     is still in the level ({@code /player <name> shadow}).</li>
      * <li>Retired by {@link #quit} (onDisconnect, reconfiguration, server stop),
      *     which sets the listener's tombstone before removing the session. A
-     *     membership of an already disconnected player sets the tombstone too.</li>
+     *     membership or mark of an already disconnected player sets the tombstone
+     *     too. Creation and retirement both run on physical Main, so a retired
+     *     listener never gets a session again.</li>
      * <li>Every other entry point only looks the session up. No session means a
-     *     late callback of a retired listener (ignored) or a broken invariant
-     *     (fail loud); the tombstone tells the two apart.</li>
+     *     late callback of a retired listener (ignored) or, off Main, a broken
+     *     invariant (fail loud); the tombstone tells the two apart.</li>
      * </ul>
      */
     private static boolean retired(ServerGamePacketListenerImpl listener) {
@@ -1026,24 +1030,8 @@ public final class ChunkDelivery {
         if (listener == null) return;
         PlayerState ps = PLAYERS.get(listener);
         if (ps == null) {
-            // A membership replayed after the listener left the world (disconnect,
-            // reconfiguration, stop), e.g. from a Nether reservation's outbox, must not
-            // resurrect it. Its marks find the tombstone.
-            if (retired(listener)) return;
-            if (player.hasDisconnected()) {
-                // Left the world without our teardown (a mod calling disconnect()): the
-                // listener is done with the world, so retire it before vanilla marks its view.
-                ((FabroliaDeliveryListener) listener).fabrolia$markDeliveryRetired();
-                return;
-            }
-            if (!RegionalPlayerEntityTicksV2.isPhysicalServerThread(level.getServer())) {
-                FailStops.<RuntimeException>rethrow(publishFatalPreserving(
-                        new IllegalStateException("chunk-delivery session created off physical Main")));
-                return;
-            }
-            // Born in the player's level, also when this membership is not that level.
-            ps = PLAYERS.computeIfAbsent(listener,
-                    ignored -> new PlayerState(player, CONN_GENS.incrementAndGet()));
+            ps = openSession(listener, player, level.getServer());
+            if (ps == null) return;
         }
         if (player.level() != level) return;
         if (ps.level != level) changeLevel(ps, level);
@@ -1051,6 +1039,32 @@ public final class ChunkDelivery {
         if ((Object) listener.chunkSender instanceof FabroliaSenderPlayer sender) {
             sender.fabrolia$setPlayer(player);
         }
+    }
+
+    /**
+     * The only session creator: the listener has no session yet. Returns null when it
+     * must not get one. Guard order: tombstone, disconnected player, physical Main.
+     */
+    private static PlayerState openSession(ServerGamePacketListenerImpl listener, ServerPlayer player,
+                                           net.minecraft.server.MinecraftServer server) {
+        // A membership or mark replayed after the listener left the world (disconnect,
+        // reconfiguration, stop), e.g. from a Nether reservation's outbox, must not
+        // resurrect it. Its later marks find the tombstone.
+        if (retired(listener)) return null;
+        if (player.hasDisconnected()) {
+            // Left the world without our teardown (a mod calling disconnect()): the
+            // listener is done with the world, so retire it before vanilla marks its view.
+            ((FabroliaDeliveryListener) listener).fabrolia$markDeliveryRetired();
+            return null;
+        }
+        if (!RegionalPlayerEntityTicksV2.isPhysicalServerThread(server)) {
+            FailStops.<RuntimeException>rethrow(publishFatalPreserving(
+                    new IllegalStateException("chunk-delivery session created off physical Main")));
+            return null;
+        }
+        // Born in the player's level, also when this membership is not that level.
+        return PLAYERS.computeIfAbsent(listener,
+                ignored -> new PlayerState(player, CONN_GENS.incrementAndGet()));
     }
 
     private static void changeLevel(PlayerState ps, ServerLevel lvl) {
@@ -1082,17 +1096,37 @@ public final class ChunkDelivery {
 
     /** Same-level marks are per-key transactions; only physical Main may switch levels. */
     public static void track(ServerPlayer p, LevelChunk chunk) {
-        PlayerState ps = PLAYERS.get(p.connection);
-        if (ps == null) {
-            // A late callback of a retired listener: nothing to deliver to.
-            if (retired(p.connection)) return;
-            // Fail-stop, not a bare throw: vanilla reaches this from future callbacks
-            // (onChunkReadyToSend) that would swallow it and lose the chunk silently.
+        ServerGamePacketListenerImpl listener = p.connection;
+        if (listener == null) {
+            // The sender is bound by its listener's constructor, which sets player.connection.
             FailStops.<RuntimeException>rethrow(publishFatalPreserving(new IllegalStateException(
-                    "chunk-delivery mark for a listener whose ChunkMap membership never began a session: player "
+                    "chunk-delivery mark for a player without a play listener: player "
                             + p.getUUID() + " at " + chunk.getPos())));
             return;
         }
+        PlayerState found = PLAYERS.get(listener);
+        if (found == null) {
+            // A late callback of a retired listener: nothing to deliver to.
+            if (retired(listener)) return;
+            net.minecraft.server.MinecraftServer server = ((ServerLevel) chunk.getLevel()).getServer();
+            if (!RegionalPlayerEntityTicksV2.isPhysicalServerThread(server)) {
+                // Fail-stop, not a bare throw: vanilla reaches this from future callbacks
+                // (onChunkReadyToSend) that would swallow it and lose the chunk silently.
+                FailStops.<RuntimeException>rethrow(publishFatalPreserving(new IllegalStateException(
+                        "chunk-delivery mark off physical Main for a listener whose ChunkMap membership never"
+                                + " began a session: player " + p.getUUID() + " at " + chunk.getPos())));
+                return;
+            }
+            // A mark on Main before the listener's first membership: Carpet's fake listener
+            // moves the new player inside placeNewPlayer, before addNewPlayer, while a
+            // same-UUID player is still in the level (/player <name> shadow); a section or
+            // ignored-state change there reaches updateChunkTracking. Vanilla records the
+            // mark in the new sender, and the membership that follows continues from it
+            // (its rebind finds this session). A disconnected player's listener is retired.
+            found = openSession(listener, p, server);
+            if (found == null) return;
+        }
+        PlayerState ps = found;
         // Stale only: a retiring session, or a respawned player's predecessor.
         if (ps.closed || ps.player != p) return;
         ServerLevel lvl = (ServerLevel) chunk.getLevel();

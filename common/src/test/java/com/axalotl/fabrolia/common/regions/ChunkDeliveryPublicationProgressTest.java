@@ -319,23 +319,79 @@ class ChunkDeliveryPublicationProgressTest {
     }
 
     @Test
-    void aMarkCreatesNoSessionAndOneWithoutMembershipFailsLoud() throws Exception {
+    void aMarkBeforeMembershipOpensTheSessionOnMainAndFailsLoudOffMain() throws Exception {
         try (Fixture fixture = new Fixture()) {
             TestPlayer stranger = fixture.returningPlayer(fixture.allocateListener());
+            // Off Main (the fixture level has no server thread here) a mark never creates a session.
             var failure = assertThrows(IllegalStateException.class,
                     () -> ChunkDelivery.track(stranger, fixture.chunk));
             assertTrue(failure.getMessage().contains("never began a session"), failure.getMessage());
+            assertTrue(failure.getMessage().contains("off physical Main"), failure.getMessage());
             assertNotNull(field(RegionScheduler.class, "orphanFatalFailure").get(null), "the mark fail-stops");
             fixture.clearFatal();
-            assertNull(fixture.players().get(stranger.connection), "a mark must not create a session");
-            // Creation is a Main edge: the fixture level has no server thread here.
+            assertNull(fixture.players().get(stranger.connection), "an off-Main mark must not create a session");
+            // Creation is a Main edge for the membership as well.
             assertThrows(IllegalStateException.class,
                     () -> ChunkDelivery.beginTrackingLevel(stranger, fixture.level));
             fixture.clearFatal();
             assertNull(fixture.players().get(stranger.connection));
-            // A player without a listener (vanilla would fail on its first mark) is ignored.
+
+            // Carpet's /player <name> shadow: inside placeNewPlayer, before addNewPlayer, the fake
+            // listener's teleport moves the new player (a same-UUID player is still in the level).
+            // A section or ignored-state change there reaches updateChunkTracking and marks the
+            // view on Main before the listener's first membership. Vanilla records the marks in
+            // the new sender; the session opens here and the membership continues from it.
+            fixture.physicalMain(fixture.level);
+            long key = fixture.chunk.position.pack();
+            ChunkDelivery.track(stranger, fixture.chunk);
+            assertNull(field(RegionScheduler.class, "orphanFatalFailure").get(null));
+            ChunkDelivery.PlayerState session = fixture.players().get(stranger.connection);
+            assertNotNull(session, "the pre-membership mark on Main opens the session");
+            assertSame(stranger, session.player);
+            assertSame(fixture.level, session.level);
+            ChunkDelivery.Rec premark = session.records.get(key);
+            assertNotNull(premark);
+            assertTrue(ChunkDelivery.isPending(stranger, key));
+            long connGen = session.connGen;
+            long trackingGen = session.trackingGen.get();
+            long cancelled = session.cancelled.get();
+
+            // addNewPlayer -> updatePlayerStatus(true): a no-op rebind of the same session.
+            ChunkDelivery.beginTrackingLevel(stranger, fixture.level);
+            assertSame(session, fixture.players().get(stranger.connection));
+            assertEquals(connGen, session.connGen);
+            assertEquals(trackingGen, session.trackingGen.get(), "no level transition");
+            assertSame(premark, session.records.get(key), "the membership keeps the pre-membership mark");
+            assertFalse(premark.isTerminal());
+            // Vanilla's membership resets the view to EMPTY and marks it again: the unsent
+            // record is replaced, one live record per key, nothing cancelled or forgotten.
+            ChunkDelivery.track(stranger, fixture.chunk);
+            ChunkDelivery.Rec remark = session.records.get(key);
+            assertNotSame(premark, remark);
+            assertEquals(ChunkDelivery.St.REPLACED, premark.st);
+            assertFalse(remark.isTerminal());
+            assertEquals(cancelled, session.cancelled.get());
+            assertEquals(1, session.records.values().stream().filter(r -> !r.isTerminal()).count());
+            assertTrue(ChunkDelivery.isPending(stranger, key));
+            ChunkDelivery.quit(stranger);
+
+            // A disconnected player's pre-membership mark retires its listener instead.
+            TestPlayer gone = fixture.returningPlayer(fixture.allocateListener());
+            field(ServerPlayer.class, "disconnected").setBoolean(gone, true);
+            ChunkDelivery.track(gone, fixture.chunk);
+            assertNull(fixture.players().get(gone.connection));
+            assertTrue(((TestListener) gone.connection).deliveryRetired);
+            assertNull(field(RegionScheduler.class, "orphanFatalFailure").get(null));
+
+            // A mark for a player without a play listener has nothing to deliver to: fail loud.
             TestPlayer detached = fixture.allocate(TestPlayer.class);
             detached.localLevel = fixture.level;
+            var detachedFailure = assertThrows(IllegalStateException.class,
+                    () -> ChunkDelivery.track(detached, fixture.chunk));
+            assertTrue(detachedFailure.getMessage().contains("without a play listener"),
+                    detachedFailure.getMessage());
+            fixture.clearFatal();
+            // Its membership (vanilla would fail on its first mark) is ignored.
             ChunkDelivery.beginTrackingLevel(detached, fixture.level);
         }
     }
