@@ -202,7 +202,7 @@ final class AsyncOffLevelHeadQuiesceTest {
         final Object previousAsyncLive = getStatic(RegionScheduler.class, "asyncLive");
         final Object previousMarkerChecked = getStatic(RegionizedServer.class, "failClosedMarkerChecked");
         final Object previousArmed = getStatic(IslandFunctionHead.class, "ARMED");
-        final boolean previousAsyncIslands = FabroliaConfig.asyncIslands;
+        final boolean previousEventScheduler = FabroliaConfig.regionEventScheduler;
         final boolean previousTripped = FabroliaConfig.asyncFailClosedTripped;
 
         @SuppressWarnings("unchecked")
@@ -232,13 +232,14 @@ final class AsyncOffLevelHeadQuiesceTest {
             if (failClosed) {
                 FabroliaConfig.asyncFailClosedTripped = true;
             } else {
-                FabroliaConfig.asyncIslands = false;
+                // A live OFF request: one false term of RegionScheduler.asyncModeWantedAtLevelHead().
+                FabroliaConfig.regionEventScheduler = false;
             }
         }
 
         @Override
         public void close() throws Exception {
-            FabroliaConfig.asyncIslands = previousAsyncIslands;
+            FabroliaConfig.regionEventScheduler = previousEventScheduler;
             FabroliaConfig.asyncFailClosedTripped = previousTripped;
             levels.remove(level);
             setStatic(IslandFunctionHead.class, "ARMED", previousArmed);

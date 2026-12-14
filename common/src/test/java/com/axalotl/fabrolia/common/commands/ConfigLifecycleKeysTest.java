@@ -37,10 +37,7 @@ final class ConfigLifecycleKeysTest {
     }
 
     @Test
-    void asyncIslandsFollowsStartupPolicyAndIsNotPersisted() throws Exception {
-        boolean independent = !Boolean.getBoolean(FabroliaConfig.SYNC_MODE_PROPERTY);
-        assertEquals(independent, FabroliaConfig.ALLOW_INDEPENDENT_CLOCKS);
-        assertEquals(independent, FabroliaConfig.asyncIslands);
+    void asyncIslandsIsNotAConfigKey() throws Exception {
         for (String loader : new String[]{"fabric", "neoforge"}) {
             String config = Files.readString(Path.of("..", loader, "src/main/java/com/axalotl/fabrolia",
                     loader, "config/FabroliaConfig.java"));
@@ -51,7 +48,7 @@ final class ConfigLifecycleKeysTest {
 
     @Test
     void workerReadSwitchesAreVolatile() throws Exception {
-        for (String name : new String[]{"disabled", "enableRegionThreading", "asyncIslands"}) {
+        for (String name : new String[]{"disabled", "enableRegionThreading"}) {
             assertTrue(Modifier.isVolatile(FabroliaConfig.class.getField(name).getModifiers()), name);
         }
     }

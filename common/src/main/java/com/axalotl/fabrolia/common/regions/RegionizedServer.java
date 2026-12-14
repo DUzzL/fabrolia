@@ -2828,10 +2828,6 @@ public final class RegionizedServer {
                 || !globalDomain.entityDispatchPublication.isAccepted()) {
             throw new IllegalStateException("global ordered entity pass outside its Main queue boundary");
         }
-        if (!FabroliaConfig.ALLOW_INDEPENDENT_CLOCKS) {
-            tickSharedClockEntities(consumer);
-            return;
-        }
         // An entity is visited only through its region key, and indexAdd/indexMove
         // admit it to that region's set before publishing the key. With async
         // islands every populated cell joined an island at this tick's head
@@ -2872,19 +2868,6 @@ public final class RegionizedServer {
                 }
             });
         }
-    }
-
-    /** A golem can still address its old container, and a vehicle can acquire a golem
-     * during its own tick. Keep the native list turn, not just a pickup/put-down method,
-     * exclusive. Do not consume queued regional work owed to a future chunk phase. */
-    private void tickSharedClockEntities(java.util.function.Consumer<Entity> consumer) {
-        RegionScheduler.runSharedClockTurn(() -> level.entityTickList.forEach(entity ->
-                RegionScheduler.runSuccessBodyIfHealthy(() -> {
-                    reindexGlobalEntityIfMoved(entity, ((RegionKeyed) entity).fabrolia$getRegionKey());
-                    // Only this iterator visits roots. A birth before its cut is owed a turn
-                    // even if an early chunk worker stamped the regional dispatch token.
-                    consumer.accept(entity);
-                })));
     }
 
     private void reindexGlobalEntityIfMoved(Entity entity, long indexedKey) {

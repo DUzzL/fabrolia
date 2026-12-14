@@ -464,7 +464,12 @@ public final class RegionScheduler {
                             + "https://github.com/DUzzL/fabrolia/issues with [region] tag",
                     n, buildDraft.grid.shift,
                     1 << buildDraft.grid.shift, 1 << buildDraft.grid.shift,
-                    FabroliaConfig.asyncIslands ? "independent (experimental)" : "shared"));
+                    "independent (experimental)"));
+            if (System.getProperty("fabrolia.syncMode") != null) {
+                // The synchronous diagnostic mode was removed; say so instead of silently ignoring it.
+                runSuccessBodyIfHealthy(() -> LOGGER.warn(
+                        "Ignoring obsolete -Dfabrolia.syncMode. Islands always tick independently."));
+            }
             boolean playerTickPreferenceApplied = callSuccessBooleanIfHealthy(
                     () -> RegionalPlayerEntityTicksV2.applyConfiguredPreference(mcServer));
             runSuccessBodyIfHealthy(() -> {
@@ -3142,11 +3147,6 @@ public final class RegionScheduler {
             throw new IllegalStateException(
                     "region task targeted a level outside the active scheduler generation");
         }
-        if (!FabroliaConfig.ALLOW_INDEPENDENT_CLOCKS && !rs.asyncActive && !exactRoot) {
-            if (ownsCurrentContext(level, pos.getWorldPosition())) runRootInlineIfHealthy(task);
-            else FlatOwnerTasks.postShared(level, pos, entity, task);
-            return;
-        }
         // An idle eviction can retire the Region after lookup but before the pool's
         // in-lock ownsRuntime check. A fresh replacement starts with idleStreak=0, so one
         // retry is sufficient and cannot duplicate: enqueueRegionTask returns true only
@@ -3691,8 +3691,7 @@ public final class RegionScheduler {
      * same wall tick. Live-runtime and wall-phase state are separate cuts.
      */
     static boolean asyncModeWantedAtLevelHead() {
-        return FabroliaConfig.ALLOW_INDEPENDENT_CLOCKS && FabroliaConfig.asyncIslands
-                && !FabroliaConfig.asyncFailClosedTripped
+        return !FabroliaConfig.asyncFailClosedTripped
                 && FabroliaConfig.regionEventScheduler
                 && FabroliaConfig.useRegionColorGate()
                 && FabroliaConfig.enableRegionThreading

@@ -10,9 +10,9 @@ import net.minecraft.world.level.ChunkPos;
 import java.util.Objects;
 import java.util.concurrent.RejectedExecutionException;
 
-/** Server-lifetime callbacks. Flat owner callbacks use the native FIFO; shared-clock owner
- * callbacks and unaddressed region submissions wait for an exclusive Main turn. The stop
- * receipt preserves accepted writes even when the server never ticks again. */
+/** Server-lifetime callbacks. Flat owner callbacks use the native FIFO; unaddressed region
+ * submissions wait for an exclusive Main turn. The stop receipt preserves accepted writes even
+ * when the server never ticks again. */
 public final class FlatOwnerTasks {
     private static volatile FlatOwnerTasks live;
 
@@ -32,14 +32,6 @@ public final class FlatOwnerTasks {
             throw new IllegalStateException("flat owner dispatch started outside server startup");
         }
         live = new FlatOwnerTasks(server);
-    }
-
-    static void execute(ServerLevel level, ChunkPos pos, Entity entity, Runnable task) {
-        submit(level, pos, entity, task, false);
-    }
-
-    static void postShared(ServerLevel level, ChunkPos pos, Entity entity, Runnable task) {
-        submit(level, pos, entity, task, true);
     }
 
     /** No position to claim. Never enter inline, even on an exact-turn owner. */
@@ -66,7 +58,7 @@ public final class FlatOwnerTasks {
         FailStops.<RuntimeException>rethrow(RegionScheduler.cancelRejectedRoot(null, task, failure));
     }
 
-    private static void submit(ServerLevel level, ChunkPos pos, Entity entity, Runnable task, boolean shared) {
+    static void execute(ServerLevel level, ChunkPos pos, Entity entity, Runnable task) {
         Objects.requireNonNull(task, "task");
         Objects.requireNonNull(level, "level");
         FlatOwnerTasks generation = live;
@@ -82,11 +74,10 @@ public final class FlatOwnerTasks {
                         || NetherPortalTransfers.currentTransfer() != null && NetherPortalTransfers.owns(level,
                             entity == null ? pos.getWorldPosition() : entity.blockPosition()));
                 synchronized (generation.pending) {
-                    if ((!shared || RegionScheduler.acceptsSharedOwnerTasks())
-                            && (continuation || !generation.closed
-                            && (RegionScheduler.getServer() == null || RegionScheduler.isActive()))) {
-                        if (!main || shared) {
-                            generation.enqueueLocked(generation.new Delivery(level, pos, entity, task), shared);
+                    if (continuation || !generation.closed
+                            && (RegionScheduler.getServer() == null || RegionScheduler.isActive())) {
+                        if (!main) {
+                            generation.enqueueLocked(generation.new Delivery(level, pos, entity, task), false);
                             return;
                         }
                         inline = true;
