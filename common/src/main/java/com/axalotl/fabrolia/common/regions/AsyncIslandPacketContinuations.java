@@ -262,8 +262,7 @@ public final class AsyncIslandPacketContinuations {
             return null;
         }
         MainCommandContinuationPacket packet =
-                new MainCommandContinuationPacket(
-                        owner, normalized(operation), continuation);
+                new MainCommandContinuationPacket(owner, continuation);
         MainCommandTask task = new MainCommandTask(owner, packet);
         packet.bindTask(task);
         // The chat command's second stage: ahead of the packets that arrived after the command.
@@ -513,15 +512,12 @@ public final class AsyncIslandPacketContinuations {
     private static final class MainCommandContinuationPacket
             implements Packet<ServerGamePacketListenerImpl>, InProcessListenerPacket {
         private final ContinuationOwner owner;
-        @SuppressWarnings("unused")
-        private final String operation;
         private final Runnable continuation;
         private volatile MainCommandTask task;
 
         private MainCommandContinuationPacket(
-                ContinuationOwner owner, String operation, Runnable continuation) {
+                ContinuationOwner owner, Runnable continuation) {
             this.owner = owner;
-            this.operation = operation;
             this.continuation = continuation;
         }
 
