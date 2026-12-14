@@ -459,8 +459,7 @@ public final class RegionCommand {
         // class) while packs still complete like vanilla (no per-candidate
         // rejection — the farm-starve fix). OFF = vanilla plain approval:
         // packs complete, the parallel overshoot window returns, and a
-        // reservation-blind native arena may attach again. Measure with
-        // /fabrolia regions debug spawnrate.
+        // reservation-blind native arena may attach again.
         regionsCmd.then(literal("localcapreserve")
                 .requires(PlatformPermission.require("command.regions.toggle", 4))
                 .executes(ctx -> { localCapReserveReport(ctx); return 1; })
@@ -632,22 +631,6 @@ public final class RegionCommand {
                             org.slf4j.LoggerFactory.getLogger("fabrolia").info(out);
                             return 1;
                         }))));
-        dbg.then(literal("spawnrate").requires(PlatformPermission.require("command.regions", 0))
-                        .then(literal("off").executes(ctx -> {
-                            boolean was = com.axalotl.fabrolia.common.parallelised.utils.SpawnRateDiag.disarm();
-                            send(ctx, "spawnrate: ", was ? "recording stopped" : "recording was not armed", false);
-                            return 1;
-                        }))
-                        .then(net.minecraft.commands.Commands.argument("ticks", net.minecraft.commands.arguments.IntegerArgument.integer(1, 128))
-                        .executes(ctx -> {
-                            String out = com.axalotl.fabrolia.common.parallelised.utils.SpawnRateDiag.report(
-                                    ctx.getSource().getLevel(),
-                                    net.minecraft.commands.arguments.IntegerArgument.getInteger(ctx, "ticks"));
-                            send(ctx, "", out, false);
-                            org.slf4j.LoggerFactory.getLogger("fabrolia").info(out);
-                            return 1;
-                        })))
-        ;
         if (DEBUG_COMMANDS) dbg.then(literal("wedgemain").requires(PlatformPermission.require("command.regions", 2))
                 .then(net.minecraft.commands.Commands.argument("ms",
                         net.minecraft.commands.arguments.IntegerArgument.integer(1, 120000))
@@ -988,8 +971,6 @@ public final class RegionCommand {
             }
         }
         send(ctx, "spawnable chunks: ", sb.toString(), false);
-        send(ctx, "measure with: ", "/fabrolia regions debug spawnrate (checks vs accepts per category;"
-                + " the first call starts recording)", false);
     }
 
     private static int armSoftCutLate(
