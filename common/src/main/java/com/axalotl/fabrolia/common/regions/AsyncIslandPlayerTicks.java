@@ -183,6 +183,13 @@ public final class AsyncIslandPlayerTicks {
     /** Command tasks that a handler body of the same listener pumped, deferred until it ended. */
     static final LongAdder NESTED_COMMAND_DEFERRALS = new LongAdder();
     /**
+     * Diagnostic (review finding 2): Main ingress handler bodies and Main command tasks of a listener
+     * that started while a Main execution lease of the same listener was held further up the stack
+     * (its direct listener tick, whose vanilla managed block pumped the server queue).
+     */
+    static final LongAdder OWN_LEASE_INGRESS_HANDLERS = new LongAdder();
+    static final LongAdder OWN_LEASE_COMMAND_TASKS = new LongAdder();
+    /**
      * FIX11 26.4 (owner question 12): the cut skip queued the listener tick on Main instead of leaving
      * it to the island, because Main had already run or queued the player's entity body of the tick
      * ({@link #cutListenerSkipLocked}).
@@ -7802,6 +7809,7 @@ public final class AsyncIslandPlayerTicks {
             queued = ownership > 0;
             terminallyRetained = terminalOwnership > 0;
             corrupt = ownership < 0 || terminalOwnership < 0;
+            if (state.mainExecutionLeases > 0) OWN_LEASE_COMMAND_TASKS.increment();
             if (queued) retainExactMainCommandDrainLocked(state, listener);
             blocked = queued
                     && exactMainCommandMustWaitLocked(state, listener, packet);
@@ -8121,6 +8129,7 @@ public final class AsyncIslandPlayerTicks {
                 }
                 ownVenueHead = state.mainInteractionPacket != inbound
                         && isOwnVenueIngressHead(inbound);
+                if (state.mainExecutionLeases > 0) OWN_LEASE_INGRESS_HANDLERS.increment();
                 state.mainIngressHandlerActive = true;
             }
 
