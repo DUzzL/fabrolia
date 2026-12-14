@@ -1607,6 +1607,107 @@ final class AsyncIslandPlayerLifecycleWiringTest {
         }
     }
 
+    /**
+     * Round-3 seam finding 2: {@code /stop} with a disconnect retained behind a transferred
+     * listener tick. {@code RegionScheduler.stop} drains its own Main lanes but not the server
+     * queue, where the transferred tick's ingress task and, once that ran, the retained body
+     * wait; vanilla's {@code stopServer} pumps that queue only while chunks still have work, and
+     * the shutdown disconnect does not call {@code onDisconnect} again for a handled
+     * connection. The stop settling (PlayerList.removeAllForShutdown head) must finish both, in
+     * queue order: the owed listener tick, then the one removal. {@code lateReplayed}: the tick
+     * already ran before the stop and the retained body is the queued task.
+     */
+    @ParameterizedTest
+    @CsvSource({"false,false", "true,false", "true,true"})
+    void theStopFinishesADisconnectRetainedBehindATransferredListenerTick(boolean closerFirst,
+                                                                          boolean lateReplayed)
+            throws Exception {
+        AsyncIslandPlayerTicks.classifyAsRealPlayerForTest(TestPlayer.class);
+        try (Fixture f = new Fixture()) {
+            var channel = new EmbeddedChannel();
+            try {
+                f.withIngressMain(() -> withTestClock(() -> {
+                    long t = 100L;
+                    MainClock.publishForTest(t, 0L, 50_000_000L);
+                    Connection wire = f.bindWire(channel);
+                    TestListener listener = (TestListener) f.player.connection;
+                    var effects = new ArrayList<String>();
+                    TestPlayerTracker tracker = f.admittedTracker(effects);
+                    listener.tickBody = () -> effects.add("L");
+                    listener.disconnectBody = () -> removeAsChunkMapDoes(tracker, effects);
+                    var state = f.player.state;
+                    MinecraftServer server = f.level.getServer();
+                    try {
+                        var worker = f.submitWorker(owner -> f.withCoordinatorClaim(owner, () -> {
+                            f.publishEarly(t);
+                            assertTrue(IslandCommands.routeFencedIslandBody(f.runtime, f.island,
+                                    "tp off the island between the halves", () -> {
+                                        cutBetweenHalves(f, BetweenHalvesCut.SOFT_OFF_ISLAND);
+                                        return true;
+                                    }));
+                            IslandEntityTracking.flush(f.runtime, f.island);
+                            AsyncIslandPlayerTicks.runLate(f.island);
+                        }));
+                        drainRoutedUntilDone(worker);
+                        if (closerFirst) runUntilTheCloserReachesMain(f);
+                        wire.disconnect(new DisconnectionDetails(Component.literal("kicked")));
+                        wire.handleDisconnection();
+                        synchronized (state) {
+                            assertNotNull(state.deferredPhysicalDisconnect,
+                                    "retained behind the queued listener tick");
+                        }
+                        if (lateReplayed) {
+                            for (int i = 0; i < 16 && effects.isEmpty(); i++) {
+                                TickTask task = f.mainTasks.poll();
+                                if (task == null) break;
+                                task.run();
+                            }
+                            assertEquals(List.of("L"), effects, "the owed tick ran before the stop");
+                            synchronized (state) {
+                                assertNull(state.pendingRealLate);
+                                assertNotNull(state.deferredPhysicalDisconnect, "its body is the queued task");
+                            }
+                        }
+                        // RegionScheduler.stop: its own Main lanes drain, then the runtime goes dark.
+                        while (RegionScheduler.drainMainSyncTicks()) {
+                            // one root may publish another
+                        }
+                        Object pool = get(RegionScheduler.class, null, "pool");
+                        set(RegionScheduler.class, null, "pool", null);
+                        set(RegionScheduler.class, null, "active", false);
+                        f.levels.remove(f.level, f.runtime);
+                        try {
+                            set(MinecraftServer.class, server, "tickRateManager",
+                                    unsafe().allocateInstance(net.minecraft.server.ServerTickRateManager.class));
+                            ReconfigurationDeparture.class.getMethod("settleAtServerStop", MinecraftServer.class)
+                                    .invoke(null, server);
+                            assertEquals(List.of("L", "remove"), effects,
+                                    "the owed listener tick, then the one removal, at the stop");
+                            assertEquals(IslandPlayerTurnSession.Phase.DISCONNECTED,
+                                    state.session.view().phase());
+                            synchronized (state) {
+                                assertNull(state.deferredPhysicalDisconnect);
+                                assertNull(state.pendingRealLate);
+                            }
+                        } finally {
+                            f.levels.put(f.level, f.runtime);
+                            set(RegionScheduler.class, null, "active", true);
+                            set(RegionScheduler.class, null, "pool", pool);
+                        }
+                        f.drainPlayerWork();
+                        assertEquals(List.of("L", "remove"), effects, "nothing ran twice");
+                    } finally {
+                        IslandEntityTracking.unregisterPlayerTracker(tracker);
+                    }
+                }));
+            } finally {
+                channel.finishAndReleaseAll();
+            }
+        } finally {
+            AsyncIslandPlayerTicks.classifyAsRealPlayerForTest(null);
+        }
+    }
+
     private static void unchecked(CheckedBody body) {
         try {
             body.run();
