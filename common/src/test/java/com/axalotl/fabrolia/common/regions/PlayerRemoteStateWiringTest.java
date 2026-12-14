@@ -93,7 +93,7 @@ final class PlayerRemoteStateWiringTest {
         assertTrue(direct.contains("RegionScheduler.runListenerTickWithMainClaim(player, () -> {"));
         assertTrue(!direct.contains("runWithMainEntityClaim("));
         String deferred = section(a5, "lease.execute(() -> RegionScheduler.runListenerTickWithMainClaim(player, () -> {",
-                "public static boolean deferBlockingDisconnect(");
+                "private record DeferredPhysicalDisconnect(");
         assertTrue(deferred.contains("}, null));"));
         // Both listener ticks take the player-tick claim with the listener fence and follow the
         // player into another level (owner crash 2026-12-12 20:40:06).

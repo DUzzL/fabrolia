@@ -62,7 +62,6 @@ public abstract class VerifyPlayerTickArchitectureTask extends DefaultTask {
             "com/axalotl/fabrolia/common/regions/AsyncIslandPlayerTicks.class",
             "com/axalotl/fabrolia/common/regions/AsyncIslandPlayerTicks$PlayerState.class",
             "com/axalotl/fabrolia/common/regions/AsyncIslandPlayerTicks$MainDisconnectScope.class",
-            "com/axalotl/fabrolia/common/regions/AsyncIslandPlayerTicks$MainDisconnectOrigin.class",
             "com/axalotl/fabrolia/common/mixin/carpet/CarpetFakePlayerIslandMixin.class");
 
     private static final List<String> REMOVED_PLAYER_TICK_PREFIXES = List.of(

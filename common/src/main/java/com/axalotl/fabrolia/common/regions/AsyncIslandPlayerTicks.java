@@ -283,10 +283,6 @@ public final class AsyncIslandPlayerTicks {
         DROPPED
     }
 
-    private enum MainDisconnectOrigin {
-        DEFERRED_OWNER,
-        PHYSICAL_MAIN
-    }
     private enum ReplayDisposition {
         CONTINUE_ENTITY,
         LIFECYCLE_HANDOFF,
@@ -349,7 +345,6 @@ public final class AsyncIslandPlayerTicks {
          * serialized by the state monitor.
          */
         volatile boolean mainDisconnectPending;
-        MainDisconnectOrigin mainDisconnectOrigin;
         /** State lock: the exact teardown callback retained behind a real player's late slot. */
         DeferredPhysicalDisconnect deferredPhysicalDisconnect;
         /** State lock: from early completion through the late slot (including any Main replay). */
@@ -1586,8 +1581,7 @@ public final class AsyncIslandPlayerTicks {
             throw new IllegalStateException("A5 retained-disconnect read without state lock");
         }
         return state.mainDisconnectPending
-                && state.deferredPhysicalDisconnect != null
-                && state.mainDisconnectOrigin == MainDisconnectOrigin.PHYSICAL_MAIN;
+                && state.deferredPhysicalDisconnect != null;
     }
 
     /**
@@ -3863,65 +3857,6 @@ public final class AsyncIslandPlayerTicks {
     }
 
     /**
-     * Replaces {@link MinecraftServer#executeBlocking(Runnable)} only when a
-     * disconnect originates inside an authenticated player venue.  Waiting for Main
-     * while an A5 worker holds {@code island.unitClaim} forms a direct cycle with a
-     * concurrent topology/save fence.  Publication remains Main-owned, but the producer never joins it.
-     *
-     * <p>26.4: no production caller. Vanilla's {@code disconnect(DisconnectionDetails)}
-     * no longer calls {@code executeBlocking}; teardown reaches Main through
-     * {@code ServerConnectionListener.tick} once the channel has closed, so the
-     * 26.3 hook that called this method had no target and was removed.
-     */
-    public static boolean deferBlockingDisconnect(
-            ServerGamePacketListenerImpl listener, MinecraftServer server,
-            Runnable disconnect) {
-        Objects.requireNonNull(disconnect, "disconnect");
-        if (server == null) return false;
-        TurnContext context = TURN.get();
-        if (context == null || listener == null || context.player.connection != listener
-                || context.owner.listenerIdentity() != listener
-                || context.state.listenerGate != listener) {
-            return false;
-        }
-        PlayerState state = context.state;
-        IslandPlayerTurnSession.OwnerStamp disconnectOwner = context.owner;
-        synchronized (state) {
-            if (state.mainDisconnectPending) return true;
-            if (state.mainDisconnectOrigin != null) {
-                throw new IllegalStateException(
-                        "A5 idle listener retained a disconnect origin");
-            }
-            state.mainDisconnectOrigin = MainDisconnectOrigin.DEFERRED_OWNER;
-            state.mainDisconnectPending = true;
-            state.eligible = false;
-        }
-        try {
-            server.schedule(new TickTask(server.getTickCount(),
-                    () -> runFailStopMainTask(() -> finishDeferredDisconnectOnMain(
-                            state, listener, server, disconnectOwner, disconnect))));
-            return true;
-        } catch (Throwable publicationFailure) {
-            Throwable failure = publishFatalFailure(publicationFailure);
-            try {
-                synchronized (state) {
-                    if (state.mainDisconnectOrigin
-                            != MainDisconnectOrigin.DEFERRED_OWNER) {
-                        throw new IllegalStateException(
-                                "A5 deferred disconnect rollback lost its origin");
-                    }
-                    state.mainDisconnectOrigin = null;
-                    state.mainDisconnectPending = false;
-                }
-            } catch (Throwable cleanup) {
-                failure = publishFatalFailure(FailStops.mergeFailure(failure, cleanup));
-            }
-            FailStops.rethrow(publishFatalFailure(failure));
-            return true;
-        }
-    }
-
-    /**
      * {@code claimed}: the body is entered once, by its published task or by the server stop's
      * settling ({@link #settleOwnWorkAtStop}); the other one finds it taken and returns.
      */
@@ -4008,8 +3943,7 @@ public final class AsyncIslandPlayerTicks {
                 boolean entered = isEnteredPlayerBodyPhase(phase);
                 if (deferred != null) {
                     if (state.deferredPhysicalDisconnect != deferred || pending != null || entered
-                            || !state.mainDisconnectPending
-                            || state.mainDisconnectOrigin != MainDisconnectOrigin.PHYSICAL_MAIN) {
+                            || !state.mainDisconnectPending) {
                         throw new IllegalStateException("A5 retained disconnect lost its completed late slot");
                     }
                     state.deferredPhysicalDisconnect = null;
@@ -4035,12 +3969,11 @@ public final class AsyncIslandPlayerTicks {
                             && (state.mainIngressHandlerActive
                                 || state.mainIngress.contains(pending.mainListenerMarker));
                     if (pending.listener != listener || !parked && !transferred
-                            || state.mainDisconnectPending || state.mainDisconnectOrigin != null) {
+                            || state.mainDisconnectPending) {
                         throw new IllegalStateException("A5 physical disconnect crossed an unauthenticated late slot");
                     }
                     state.deferredPhysicalDisconnect =
                             new DeferredPhysicalDisconnect(state, listener, server, disconnect);
-                    state.mainDisconnectOrigin = MainDisconnectOrigin.PHYSICAL_MAIN;
                     state.mainDisconnectPending = true;
                     state.eligible = false;
                     scope.skipBody = true;
@@ -4057,21 +3990,11 @@ public final class AsyncIslandPlayerTicks {
                             "A5 live listener retained a terminal disconnect receipt");
                 }
                 if (state.mainDisconnectPending) {
-                    if (deferred == null && state.mainDisconnectOrigin
-                            != MainDisconnectOrigin.DEFERRED_OWNER) {
+                    if (deferred == null) {
                         throw new IllegalStateException(
                                 "A5 physical-Main disconnect was armed twice");
                     }
-                    // A direct physical teardown may win before the previously
-                    // queued owner task. It becomes the one body authority; the
-                    // stale deferred task authenticates this provenance and exits.
-                    state.mainDisconnectOrigin = MainDisconnectOrigin.PHYSICAL_MAIN;
                 } else {
-                    if (state.mainDisconnectOrigin != null) {
-                        throw new IllegalStateException(
-                                "A5 idle listener retained a disconnect origin");
-                    }
-                    state.mainDisconnectOrigin = MainDisconnectOrigin.PHYSICAL_MAIN;
                     state.mainDisconnectPending = true;
                 }
                 state.eligible = false;
@@ -4140,11 +4063,6 @@ public final class AsyncIslandPlayerTicks {
                     }
                     throw new IllegalStateException(
                             "A5 physical-Main disconnect lost its pending receipt");
-                }
-                if (state.mainDisconnectOrigin
-                        != MainDisconnectOrigin.PHYSICAL_MAIN) {
-                    throw new IllegalStateException(
-                            "A5 physical-Main disconnect lost its origin receipt");
                 }
                 if (!terminalizeMainListenerLocked(state, listener)) {
                     // A previously-published handoff closer already owns the only legal
@@ -4259,7 +4177,6 @@ public final class AsyncIslandPlayerTicks {
         if (state.listedIsland == listed) state.listedIsland = null;
         state.terminalDisconnectPlayer = terminalPlayer;
         state.terminalDisconnectListener = listener;
-        state.mainDisconnectOrigin = null;
         state.mainDisconnectPending = false;
         if (!isExactCleanTerminalDisconnectLocked(
                 state, terminalPlayer, listener)) {
@@ -4302,7 +4219,6 @@ public final class AsyncIslandPlayerTicks {
             return false;
         }
         return !state.mainDisconnectPending
-                && state.mainDisconnectOrigin == null
                 && state.deferredPhysicalDisconnect == null
                 && state.pendingRealLate == null
                 && state.mainIngress.isEmpty()
@@ -4443,8 +4359,7 @@ public final class AsyncIslandPlayerTicks {
         IslandPlayerTurnSession.OwnerStamp owner = view.owner();
         DeferredPhysicalDisconnect deferred = state.deferredPhysicalDisconnect;
         if (deferred != null) {
-            return state.mainDisconnectOrigin == MainDisconnectOrigin.PHYSICAL_MAIN
-                    && state.mainDisconnectPending && !state.eligible
+            return state.mainDisconnectPending && !state.eligible
                     && deferred.listener == listener && state.listenerGate == listener
                     && listener instanceof AsyncIslandListenerAccess access
                     && access.fabrolia$asyncIslandPlayerState() == state
@@ -4452,12 +4367,7 @@ public final class AsyncIslandPlayerTicks {
                     && (owner == null || owner.listenerIdentity() == listener)
                     && !state.mainEntityFallbackAdmitted;
         }
-        boolean preBody = state.mainDisconnectOrigin == MainDisconnectOrigin.DEFERRED_OWNER
-                ? view.phase() == IslandPlayerTurnSession.Phase.ISLAND_READY
-                || view.phase() == IslandPlayerTurnSession.Phase.EARLY_RESERVED
-                : state.mainDisconnectOrigin == MainDisconnectOrigin.PHYSICAL_MAIN
-                && isMainHandoffPhase(view.phase());
-        return preBody && state.mainDisconnectPending && !state.eligible
+        return isMainHandoffPhase(view.phase()) && state.mainDisconnectPending && !state.eligible
                 && player != null && listener instanceof AsyncIslandListenerAccess access
                 && access.fabrolia$asyncIslandPlayerState() == state
                 && state.listenerGate == listener
@@ -4469,18 +4379,6 @@ public final class AsyncIslandPlayerTicks {
                 && !state.mainEntityFallbackAdmitted;
     }
 
-    /** The original callback either committed, or its existing physical handoff owns close. */
-    private static boolean deferredDisconnectCallbackOwnsReceiptLocked(
-            PlayerState state, ServerGamePacketListenerImpl listener,
-            IslandPlayerTurnSession.OwnerStamp expectedOwner) {
-        ServerPlayer player = (ServerPlayer) expectedOwner.playerIdentity();
-        IslandPlayerTurnSession.View view = state.session.view();
-        if (view.owner() != null && !view.owner().matchesExactly(expectedOwner)) return false;
-        return isExactCleanTerminalDisconnectLocked(state, player, listener)
-                || state.mainDisconnectOrigin == MainDisconnectOrigin.PHYSICAL_MAIN
-                && isExactPendingPreBodyDisconnectLocked(state, player, listener, view);
-    }
-
     /** Consume one stale registry ordinal only after exact terminal publication. */
     private static boolean consumeExactTerminalPreBodyOrdinalLocked(
             PlayerState state, ServerPlayer player,
@@ -4490,88 +4388,6 @@ public final class AsyncIslandPlayerTicks {
         }
         TERMINAL_PRE_BODY_CANCELLATIONS.increment();
         return true;
-    }
-
-    /** Main task: attempt vanilla callback delivery without joining the channel-close future. */
-    private static void finishDeferredDisconnectOnMain(
-            PlayerState state, ServerGamePacketListenerImpl listener,
-            MinecraftServer server, IslandPlayerTurnSession.OwnerStamp expectedOwner,
-            Runnable disconnect) {
-        if (!RegionalPlayerEntityTicksV2.isPhysicalServerThread(server)) {
-            throw new IllegalStateException("A5 deferred disconnect missed physical Main");
-        }
-        ServerPlayer player = (ServerPlayer) expectedOwner.playerIdentity();
-        synchronized (state) {
-            if (deferredDisconnectCallbackOwnsReceiptLocked(state, listener, expectedOwner)) {
-                return;
-            }
-        }
-        boolean asyncLive = IslandCommands.requiresMainFence();
-        boolean tookFence = asyncLive && IslandCommands.quiesceAllExcept(null);
-        // Diagnostics only: count the all-island fence this disconnect took.
-        if (tookFence) MainFallbackStats.FENCES.increment("deferred player disconnect");
-        if (asyncLive && !tookFence && !IslandCommands.fenceWindowHeld()) {
-            throw new IllegalStateException(
-                    "A5 deferred disconnect could not establish its Main fence");
-        }
-        Throwable failure = null;
-        boolean attemptCallback = true;
-        try {
-            synchronized (state) {
-                // Reauthenticate after quiescence before entering the callable.
-                // Any superseding physical receipt still leaves our fence to release.
-                if (deferredDisconnectCallbackOwnsReceiptLocked(state, listener, expectedOwner)) {
-                    attemptCallback = false;
-                } else {
-                    IslandPlayerTurnSession.View view = state.session.view();
-                    if (state.mainDisconnectOrigin != MainDisconnectOrigin.DEFERRED_OWNER
-                            || !isExactPendingPreBodyDisconnectLocked(state, player, listener, view)
-                            || !view.owner().matchesExactly(expectedOwner)) {
-                        throw new IllegalStateException(
-                                "A5 deferred disconnect lost its listener gate");
-                    }
-                    if (state.mainIngressHandlerActive) {
-                        throw new IllegalStateException(
-                                "A5 disconnect crossed an active Main ingress handler");
-                    }
-                }
-            }
-        } catch (Throwable authenticationFailure) {
-            // The exact consumer still owns mandatory teardown. Select W before
-            // invoking it so an invalid queued receipt cannot expose partial state.
-            failure = publishFatalFailure(authenticationFailure);
-        }
-        if (attemptCallback) {
-            try {
-                disconnect.run();
-            } catch (Throwable teardownFailure) {
-                failure = publishFatalFailure(FailStops.mergeFailure(failure, teardownFailure));
-            }
-        }
-        try {
-            synchronized (state) {
-                IslandPlayerTurnSession.View view = state.session.view();
-                // Connection.handleDisconnection returns while its channel is open.
-                // The send-completion callback can close it just after that return,
-                // so a second channel-open check cannot authenticate this outcome.
-                // Retain the exact pending owner until ordinary onDisconnect runs;
-                // neither a completed attempt nor a closed socket is terminalization.
-                boolean pendingCallback = state.mainDisconnectOrigin == MainDisconnectOrigin.DEFERRED_OWNER
-                        && isExactPendingPreBodyDisconnectLocked(state, player, listener, view)
-                        && view.owner().matchesExactly(expectedOwner);
-                if (!pendingCallback
-                        && !deferredDisconnectCallbackOwnsReceiptLocked(state, listener, expectedOwner)) {
-                    throw new IllegalStateException(
-                            "A5 deferred disconnect lost its exact callback or pending receipt");
-                }
-            }
-        } catch (Throwable cleanup) {
-            failure = publishFatalFailure(FailStops.mergeFailure(failure, cleanup));
-        }
-        if (tookFence) {
-            failure = IslandCommands.releaseAllExcept(failure);
-        }
-        if (failure != null) FailStops.rethrow(publishFatalFailure(failure));
     }
 
     /**
@@ -8864,7 +8680,6 @@ public final class AsyncIslandPlayerTicks {
                 || state.listenerGate != listener
                 || listener.player != player || player.connection != listener
                 || !state.mainDisconnectPending
-                || state.mainDisconnectOrigin != MainDisconnectOrigin.PHYSICAL_MAIN
                 || state.terminalDisconnectListener != null
                 || state.terminalDisconnectPlayer != null) {
             return false;

@@ -4443,40 +4443,6 @@ class FullModpackMixinExportVerifierTest {
         assertEquals(0, generatedCallCount(send, listener.name,
                 "$fabrolia$preserveSuspendedFlush"),
                 "send must keep vanilla's thread decision; the exact-actor override is gone");
-
-        MethodNode disconnect = method(listener, "disconnect",
-                "(Lnet/minecraft/network/DisconnectionDetails;)V");
-        assertEquals(1, generatedCallCount(disconnect, listener.name,
-                "$fabrolia$deferPlayerOwnerDisconnect"),
-                "common-listener disconnect must contain one A5 nonblocking owner decision");
-        assertEquals(0, callCount(disconnect, MINECRAFT_SERVER, "executeBlocking",
-                "(Ljava/lang/Runnable;)V"),
-                "the wrapped executeBlocking call must not remain duplicated");
-        MethodNode disconnectHandler = generatedMethod(listener,
-                "$fabrolia$deferPlayerOwnerDisconnect");
-        String deferDesc =
-                "(Lnet/minecraft/server/network/ServerGamePacketListenerImpl;"
-                        + "Lnet/minecraft/server/MinecraftServer;Ljava/lang/Runnable;)Z";
-        int defer = callIndex(disconnectHandler, A5_PLAYER_TICKS,
-                "deferBlockingDisconnect", deferDesc);
-        int blockingOriginal = callIndex(
-                disconnectHandler, OPERATION, "call", OPERATION_CALL_DESC);
-        assertEquals(1, callCount(disconnectHandler, A5_PLAYER_TICKS,
-                "deferBlockingDisconnect", deferDesc));
-        assertEquals(0, callCountByName(disconnectHandler, A5_PLAYER_TICKS,
-                "runPhysicalMainDisconnect"),
-                "physical ownership begins at onDisconnect, not this server-only producer");
-        assertEquals(1, typeCount(disconnectHandler, Opcodes.INSTANCEOF,
-                SERVER_GAME_LISTENER));
-        assertTrue(defer >= 0 && blockingOriginal > defer,
-                "transformed disconnect must defer an owner before vanilla executeBlocking");
-        MethodNode disconnectBridge = uniqueMethod(listener,
-                candidate -> candidate.name.startsWith("mixinextras$bridge$executeBlocking$")
-                        && callCount(candidate, MINECRAFT_SERVER, "executeBlocking",
-                        "(Ljava/lang/Runnable;)V") == 1,
-                "ServerCommonPacketListenerImpl.executeBlocking Operation bridge");
-        assertEquals(1, callCount(disconnectBridge, MINECRAFT_SERVER,
-                "executeBlocking", "(Ljava/lang/Runnable;)V"));
     }
 
     private static void verifyCarpetFakeA5(ClassNode fake) {
