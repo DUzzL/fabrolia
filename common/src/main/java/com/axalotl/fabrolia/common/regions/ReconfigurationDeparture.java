@@ -292,6 +292,9 @@ public final class ReconfigurationDeparture {
      */
     public static void noteTickOwed(ServerGamePacketListenerImpl listener) {
         if (listener == null) return;
+        // A Carpet fake player ticks through doTick only; its listener's tickPlayer never runs and
+        // its packets go nowhere, so no listener tick is owed (one would never come).
+        if (AsyncIslandPlayerTicks.isCarpetFake(listener.player)) return;
         int tickCount = ((ListenerTicks) listener).fabrolia$listenerTickCount();
         synchronized (PARKED) {
             OWED.put(listener, tickCount);
