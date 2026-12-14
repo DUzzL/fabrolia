@@ -44,17 +44,6 @@ public class FabroliaConfig {
      *  99.95% case) is untouched; only boundary-crossing effects defer, one sub-phase
      *  later in the same tick. Off = vanilla color-gate-only behaviour. */
     public static boolean fabroliaRedstoneCrossRegionGuard = true;
-    /** Reclaim idle regions (no full chunks, no entities, idle for a grace period) at
-     *  level-tick head. Without it the lazily-created region map grows unbounded as
-     *  players explore — every O(regions) scan climbs and mspt rises monotonically.
-     *  Two color-DAG hazards are handled: evicting a blocker re-arms its dependents
-     *  (ColorGate.markDone before unmapping), and a region RE-CREATED after this epoch's
-     *  dispatch sweep is stamped doneEpoch=epoch on creation (ThreadedRegionizer) so it is
-     *  never a phantom blocker. The first cut without the second deadlocked the server
-     *  (stale region-phase future never completing, all workers idle — live 2026-06-27);
-     *  the phantom-blocker stamp is the fix. Toggle: config / {@code /fabrolia regions eviction
-     *  on|off} — flip off to isolate a regression. */
-    public static boolean fabroliaRegionEviction = true;
     // R4 stage B "optimistic flip" (ColorGate-off + post-barrier serial border pass) was
     // REMOVED 2026-06-30: its serial main border pass (~44% of scattered entities) was a net
     // 2× regression vs ColorGate's all-parallel 4-wave (user-confirmed). Its border
