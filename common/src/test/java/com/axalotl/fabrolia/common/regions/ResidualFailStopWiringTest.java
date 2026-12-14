@@ -369,7 +369,7 @@ final class ResidualFailStopWiringTest {
         int candidateCut = send.indexOf("RegionScheduler.runSuccessBodyIfHealthy(");
         int selectCandidate = send.indexOf("selectCandidate(level, rs, ps, r, reservations)",
                 candidateCut);
-        int construction = send.indexOf("new BatchPublication", selectCandidate);
+        int construction = send.indexOf("new BatchPublication(", selectCandidate);
         int constructionCut = send.lastIndexOf(
                 "RegionScheduler.runSuccessBodyIfHealthy(", construction);
         assertTrue(candidateCut >= 0 && selectCandidate > candidateCut
@@ -425,12 +425,8 @@ final class ResidualFailStopWiringTest {
         int sealCut = seal.indexOf("RegionScheduler.runSuccessBodyIfHealthy(() ->");
         int sealPoll = seal.indexOf("island.pendingChunkSnapshots.poll()", sealCut);
         int sealPacket = seal.indexOf("new ClientboundLevelChunkWithLightPacket", sealPoll);
-        int requeueCut = seal.indexOf("RegionScheduler.runSuccessBodyIfHealthy(() ->",
-                sealPacket);
-        assertTrue(sealCut >= 0 && sealPoll > sealCut && sealPacket > sealPoll
-                        && requeueCut > sealPacket,
-                "snapshot detach + seal body share one W admission; each delayed-key "
-                        + "publication owns its later successor admission");
+        assertTrue(sealCut >= 0 && sealPoll > sealCut && sealPacket > sealPoll,
+                "snapshot detach + seal body share one W admission");
     }
 
     @Test

@@ -3349,7 +3349,6 @@ public final class RegionizedServer {
                 // deferred-anchor retries, operator-session eligibility, and
                 // the phase heal. Geometry is rebuild-only.
                 RegionScheduler.runSuccessBodyIfHealthy(CrossDimLinks::mainTick);
-                RegionScheduler.runSuccessBodyIfHealthy(ChunkDelivery::stressTick);
                 if (level.getGameTime() % 20 == 0) {
                     RegionScheduler.runSuccessBodyIfHealthy(ChunkDelivery::liveness);
                     RegionScheduler.runSuccessBodyIfHealthy(ChunkDelivery::pruneDeadSnapshots);
