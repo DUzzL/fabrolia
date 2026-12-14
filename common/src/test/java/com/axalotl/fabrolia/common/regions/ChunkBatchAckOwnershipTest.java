@@ -360,7 +360,7 @@ class ChunkBatchAckOwnershipTest {
         assertEquals(1, callCount(method(delivery, "retireListener",
                 "(Lnet/minecraft/server/network/ServerGamePacketListenerImpl;)V"), DELIVERY, "retireSession"));
         assertEquals(1, callCount(method(delivery, "retireAllForServerStop", "()V"),
-                DELIVERY, "retireSession"));
+                DELIVERY, "retireListener"));
 
         ClassNode batchNode = readClass(batch);
         assertTrue(batchNode.fields.stream().anyMatch(field ->

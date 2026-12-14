@@ -50,6 +50,7 @@ class ChunkDeliveryLifecycleWiringTest {
     private static final String SENDER_DUCK =
             "com/axalotl/fabrolia/common/regions/FabroliaSenderPlayer";
     private static final String PROCESSOR = "com/axalotl/fabrolia/common/ParallelProcessor";
+    private static final String SCHEDULER = "com/axalotl/fabrolia/common/regions/RegionScheduler";
     private static final String MAP = "java/util/concurrent/ConcurrentHashMap";
 
     @Test
@@ -223,8 +224,24 @@ class ChunkDeliveryLifecycleWiringTest {
         int remove = callIndex(retire, MAP, "remove");
         assertTrue(mark >= 0 && mark < remove, "tombstone before the removal");
 
-        MethodNode stop = method(readClass(PROCESSOR), "stop", "()V");
+        ClassNode processor = readClass(PROCESSOR);
+        MethodNode stop = method(processor, "stop", "()V");
         assertEquals(1, callCount(stop, DELIVERY, "retireAllForServerStop"));
+        // Also after a failed stop: stopServerRuntime runs stop() whatever RegionScheduler.stop()
+        // threw, and stop() runs the retirement in a try block of its own in the cleanup tail.
+        MethodNode runtime = method(processor, "stopServerRuntime", "()V");
+        int schedulerStop = callIndex(runtime, SCHEDULER, "stop");
+        int processorStop = callIndex(runtime, PROCESSOR, "stop");
+        assertTrue(schedulerStop >= 0 && schedulerStop < processorStop);
+        assertTrue(covered(runtime, schedulerStop) && covered(runtime, processorStop),
+                "a failing scheduler stop still reaches the cleanup tail");
+        assertTrue(covered(stop, callIndex(stop, DELIVERY, "retireAllForServerStop")));
+        MethodNode stopAll = method(delivery, "retireAllForServerStop", "()V");
+        assertEquals(1, callCount(stopAll, DELIVERY, "retireListener"));
+        assertEquals(1, callCount(stopAll, "java/util/concurrent/ConcurrentHashMap", "clear"), "CACHE.clear()");
+        assertEquals(1, callCount(stopAll, "java/util/concurrent/atomic/AtomicLong", "set"), "CACHE_BYTES.set(0)");
+        assertTrue(fieldIndex(stopAll, Opcodes.GETSTATIC, DELIVERY, "CACHE") >= 0);
+        assertTrue(fieldIndex(stopAll, Opcodes.GETSTATIC, DELIVERY, "CACHE_BYTES") >= 0);
     }
 
     @Test
@@ -308,6 +325,17 @@ class ChunkDeliveryLifecycleWiringTest {
         int retire = callIndex(hook, DELIVERY, retirement);
         assertTrue(discard >= 0 && discard < retire, hook.name + ": ACK mailbox closes before " + retirement);
         assertEquals(1, callCount(hook, DELIVERY, retirement));
+    }
+
+    /** Whether the instruction at {@code index} lies inside some try block of {@code method}. */
+    private static boolean covered(MethodNode method, int index) {
+        if (index < 0 || method.tryCatchBlocks == null) return false;
+        for (var block : method.tryCatchBlocks) {
+            int start = method.instructions.indexOf(block.start);
+            int end = method.instructions.indexOf(block.end);
+            if (start <= index && index < end) return true;
+        }
+        return false;
     }
 
     private static ClassNode readClass(String internalName) throws Exception {

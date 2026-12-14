@@ -613,9 +613,22 @@ class ChunkDeliveryPublicationProgressTest {
             ChunkDelivery.track(other, fixture.chunk);
             Field stress = field(ChunkDelivery.class, "stressPlayer");
             stress.set(null, fixture.player);
+            // A stop that fail-stops before ServerLevel.close() never reaches dropLevelCache:
+            // the stop retirement drops the snapshots and their budget charge itself.
+            AtomicLong cacheBytes = (AtomicLong) field(ChunkDelivery.class, "CACHE_BYTES").get(null);
+            long bytesBefore = cacheBytes.get();
+            fixture.publish(fixture.chunkAt(40, 40).position.pack(), fixture.entry(0L));
+            assertFalse(fixture.cache().isEmpty());
+            assertTrue(cacheBytes.get() > bytesBefore);
+            fixture.state.pendingChunkSent.add(new ChunkDelivery.SentChunk(fixture.chunk, fixture.player));
 
             fixture.physicalMain(fixture.level);
             ChunkDelivery.retireAllForServerStop();
+            assertNull(fixture.cache(), "no level's snapshots outlive the stop");
+            assertEquals(0L, cacheBytes.get());
+            assertTrue(fixture.state.pendingChunkSent.isEmpty(), "owed chunk-sent events die with the session");
+            ChunkDelivery.dropLevelCache(fixture.level);
+            assertEquals(0L, cacheBytes.get(), "a later level close finds nothing to subtract");
             assertNull(stress.get(null));
             assertNull(fixture.players().get(fixture.listener));
             assertNull(fixture.players().get(other.connection));
