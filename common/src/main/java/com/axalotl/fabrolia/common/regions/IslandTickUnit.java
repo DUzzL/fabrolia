@@ -1098,7 +1098,7 @@ public final class IslandTickUnit {
             boolean previousDispatch = me.islandDispatchInFlight;
             me.islandDispatchInFlight = true;
             try {
-                CompletableFuture<Void> barrier = rs.dispatchEntityPhase(d, members, false);
+                CompletableFuture<Void> barrier = rs.dispatchEntityPhase(d, members);
                 if (movable && !barrier.isDone()) {
                     suspendAtBarrier(me, new BarrierJoin(rs, island, d, members, barrier), parallelCalculations);
                     return true;
@@ -1721,7 +1721,7 @@ public final class IslandTickUnit {
             this.members = members;
             this.barrier = barrier;
             receiptPublication = domain.entityDispatchPublication;
-            barrierWatchdog = new EntityBarrierWatchdog(domain.entityPending.get(), System.nanoTime());
+            barrierWatchdog = new EntityBarrierWatchdog(0, System.nanoTime());
         }
 
         /** Resume and abort arbitrate here; a recovery poll cannot overlap either slice. */
@@ -1735,16 +1735,15 @@ public final class IslandTickUnit {
             if (stopped || barrier.isDone()) return;
             EpochDomain d = domain;
             long observedNow = System.nanoTime();
-            int observedPending = d.entityPending.get();
             EntityBarrierWatchdog.Action watchdogAction =
                     barrierWatchdog.observe(
-                            observedPending,
+                            0,
                             observedNow,
                             receiptPublication.hasReadyReceipts());
             if (watchdogAction != EntityBarrierWatchdog.Action.WAIT
                     && anyMemberClaimHeld(island, d, members)) {
                 watchdogAction = barrierWatchdog.observe(
-                        observedPending, observedNow, true);
+                        0, observedNow, true);
             }
             if (watchdogAction == EntityBarrierWatchdog.Action.HEAL) {
                 // One admitted recovery for this unchanged pending
@@ -1755,14 +1754,10 @@ public final class IslandTickUnit {
                 // window before it even exists.
                 int acceptedRecoveries = rs.healIslandBarrier(members, d);
                 observedNow = System.nanoTime();
-                observedPending = d.entityPending.get();
                 boolean exactWitness =
                         receiptPublication.hasReadyReceipts();
-                if (!exactWitness && observedPending > 0) {
-                    exactWitness = anyMemberClaimHeld(island, d, members);
-                }
                 watchdogAction = barrierWatchdog.afterHeal(
-                        observedPending, acceptedRecoveries,
+                        0, acceptedRecoveries,
                         observedNow, exactWitness);
             }
             // A real group receipt prevents a leak verdict, not healing: its
@@ -1783,7 +1778,6 @@ public final class IslandTickUnit {
                 StringBuilder fb = new StringBuilder(256);
                 fb.append("BARRIER-LEAK island#").append(island.id)
                   .append(" L=").append(island.logicalTick)
-                  .append(" pending=").append(d.entityPending.get())
                   .append(" receipts=")
                   .append(receiptPublication.readyReceiptCount())
                   .append(" epoch=").append(d.epoch).append(" members:");
@@ -1796,8 +1790,6 @@ public final class IslandTickUnit {
                       .append(" done=").append(m.doneEpoch)
                       .append(" sealed=").append(m.sealedDoneEpoch)
                       .append(" entity=").append(m.entityEpoch)
-                      .append(" enqueued=").append(m.entityEnqueuedEpoch.get())
-                      .append(" barrier=").append(m.entityBarrierEpoch.get())
                       .append(" q=").append(m.queue().isEmpty() ? 0 : 1)
                       .append(m.helpQueue.isEmpty() ? "" : " h+")
                       .append(holder == null ? "" : " holder=" + holder.getName())
@@ -1845,10 +1837,9 @@ public final class IslandTickUnit {
                     || region.doneEpoch >= epoch) {
                 continue;
             }
-            boolean ownsPhase = rs.owesEntityPhase(region);
             boolean ownsQueue = !region.queue().isEmpty()
                     || !region.helpQueue.isEmpty();
-            if ((!ownsPhase && !ownsQueue) || !ColorGate.eligible(region, rs)) {
+            if (!ownsQueue || !ColorGate.eligible(region, rs)) {
                 continue;
             }
             // A held claim with no published sub-batch is already making the

@@ -5395,13 +5395,7 @@ public final class AsyncIslandPlayerTicks {
                         .orElseThrow(() -> new IllegalStateException(
                                 "A5 packet cutoff was already consumed"));
         if (packets.isEmpty()) return ReplayDisposition.CONTINUE_ENTITY;
-        // These are already accepted FIFO commands, not effects of the player's next entity body.
-        Region previousEntityBody = RegionWorkerThread.suspendParallelEntityBody();
-        try {
-            return replayReservedPackets(context, packets);
-        } finally {
-            RegionWorkerThread.restoreParallelEntityBody(previousEntityBody);
-        }
+        return replayReservedPackets(context, packets);
     }
 
     private static ReplayDisposition replayReservedPackets(TurnContext context,

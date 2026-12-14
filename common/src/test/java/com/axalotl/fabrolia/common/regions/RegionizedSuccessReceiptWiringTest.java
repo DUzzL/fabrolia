@@ -13,21 +13,6 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 final class RegionizedSuccessReceiptWiringTest {
 
     @Test
-    void entityBarrierCompletesOutsideTheLifecycleCut() throws Exception {
-        String all = source();
-        String contribution = section(all, "void contributeEntityBarrier(Region r)",
-                "/** Heal/watchdog view:");
-        int cut = contribution.indexOf("RegionScheduler.commitSuccessIfHealthy(commit)");
-        int admitted = contribution.indexOf(
-                "RegionScheduler.runSuccessBodyIfHealthy", cut);
-        int complete = contribution.indexOf("barrier.complete(null)", admitted);
-        assertTrue(cut >= 0 && admitted > cut && complete > admitted,
-                "barrier accounting must win the fixed cut before callback-free completion "
-                        + "runs outside lifecycleLock");
-        assertFalse(contribution.substring(0, admitted).contains(".complete(null)"));
-    }
-
-    @Test
     void dispatchPreparesVariableStateBeforeAcceptingOneFixedReceipt() throws Exception {
         String all = source();
         String dispatch = section(all,
@@ -39,28 +24,21 @@ final class RegionizedSuccessReceiptWiringTest {
                 "RegionScheduler.runSuccessBodyIfHealthy", prepareCall);
         int publicationStore = dispatch.indexOf(
                 "d.entityDispatchPublication = publication", publicationAdmission);
-        int eventSeed = dispatch.indexOf("tryEnqueueEntity(active.get(i).region)",
-                publicationStore);
         int epochAdmission = dispatch.indexOf(
-                "RegionScheduler.runSuccessBodyIfHealthy", eventSeed);
+                "RegionScheduler.runSuccessBodyIfHealthy", publicationStore);
         int epochLoop = dispatch.indexOf(
                 "active.get(i).region.groupedEpoch = epoch", epochAdmission);
         int cut = dispatch.indexOf(
                 "RegionScheduler.commitSuccessIfHealthy(publication::accept)", epochLoop);
-        int emptyCompletionAdmission = dispatch.indexOf(
-                "RegionScheduler.runSuccessBodyIfHealthy", cut);
-        int emptyComplete = dispatch.indexOf("eventBarrier.complete(null)",
-                emptyCompletionAdmission);
+        int returnLine = dispatch.indexOf("return result;", cut);
         assertTrue(prepare >= 0 && prepareCall > prepare
                         && publicationAdmission > prepareCall
                         && publicationStore > publicationAdmission
-                        && eventSeed > publicationStore
-                        && epochAdmission > eventSeed && epochLoop > epochAdmission
-                        && cut > epochLoop
-                        && emptyCompletionAdmission > cut && emptyComplete > emptyCompletionAdmission,
-                "plan, publication ownership, event seeds, epoch state and empty barrier "
+                        && epochAdmission > publicationStore && epochLoop > epochAdmission
+                        && cut > epochLoop && returnLine > cut,
+                "plan, publication ownership and epoch state "
                         + "must retain their separate W-vs-entry cuts");
-        String cutTail = dispatch.substring(cut, emptyCompletionAdmission);
+        String cutTail = dispatch.substring(cut, returnLine);
         assertFalse(cutTail.contains("System.nanoTime()"));
         assertFalse(cutTail.contains("ColorGate."));
         assertFalse(cutTail.contains(".complete("));
@@ -70,7 +48,7 @@ final class RegionizedSuccessReceiptWiringTest {
     void everyEntityDispatchUsesAnExactRegionCreationCut() throws Exception {
         String server = source();
         String drive = section(server,
-                "private CompletableFuture<Void> dispatchOwnedEntityTicks(",
+                "public CompletableFuture<Void> dispatchPreEntityWork(",
                 "/**\n     * A2 core:");
         assertEquals(3, occurrences(
                 drive, "snapshotAtEntityDispatchCut(globalDomain)"),
@@ -88,7 +66,7 @@ final class RegionizedSuccessReceiptWiringTest {
     void driveHeadSubsystemsAndPerOwnerMutationsHaveFreshSuccessCuts() throws Exception {
         String all = source();
         String drive = section(all,
-                "private CompletableFuture<Void> dispatchOwnedEntityTicks(",
+                "public CompletableFuture<Void> dispatchPreEntityWork(",
                 "/**\n     * A2 core:");
 
         int arrivalsCut = drive.indexOf("RegionScheduler.commitSuccessIfHealthy(() -> {});");
@@ -140,15 +118,6 @@ final class RegionizedSuccessReceiptWiringTest {
                         && migration > adoption && membership > migration,
                 "each stale-domain adoption must preserve record -> migration -> membership "
                         + "inside one admitted body");
-
-        String eventSeed = section(all, "boolean tryEnqueueEntity(Region r)",
-                "/** Does {@code r} still owe its entity phase");
-        int seedGate = eventSeed.indexOf(
-                "RegionScheduler.callSuccessBooleanIfHealthy");
-        int seedCas = eventSeed.indexOf("entityEnqueuedEpoch.compareAndSet", seedGate);
-        int ready = eventSeed.indexOf("RegionScheduler.enqueueEntityReady(r)", seedCas);
-        assertTrue(seedGate >= 0 && seedCas > seedGate && ready > seedCas,
-                "event seed CAS and ready publication must share one admitted body");
     }
 
     @Test

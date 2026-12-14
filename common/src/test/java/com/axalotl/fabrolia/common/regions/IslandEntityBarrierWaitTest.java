@@ -52,7 +52,6 @@ final class IslandEntityBarrierWaitTest {
                 assertTrue(reachedFallback.await(2, TimeUnit.SECONDS),
                         "coordinator never reached the real fallback consumer");
                 fixture.completeOwnPhase();
-                assertEquals(0, fixture.source.domain.entityPending.get());
                 returnedWithoutForeign = waiter.finished.await(2, TimeUnit.SECONDS);
             } finally {
                 releaseForeign.countDown();
@@ -99,7 +98,6 @@ final class IslandEntityBarrierWaitTest {
             assertNull(waiter.failure.get());
             assertSame(waiter.thread, helperThread.get());
             assertEquals(1, helperRuns.get());
-            assertEquals(0, fixture.source.domain.entityPending.get());
             Worker duplicateDrain = fixture.startWorker(fixture::drainReady);
             duplicateDrain.join();
             assertNull(duplicateDrain.failure.get());
@@ -130,7 +128,6 @@ final class IslandEntityBarrierWaitTest {
             }
             assertNull(waiter.failure.get());
             assertEquals(List.of("global", "mainSafe"), order);
-            assertEquals(0, fixture.source.domain.entityPending.get());
             assertFalse(fixture.barrier.isCompletedExceptionally());
         }
     }
@@ -147,7 +144,6 @@ final class IslandEntityBarrierWaitTest {
             assertSame(original, waiter.failure.get());
             assertSame(original, fixture.pool.fatalFailureOrNull());
             assertFalse(fixture.barrier.isDone(), "failed own work cannot contribute success");
-            assertEquals(1, fixture.source.domain.entityPending.get());
         }
     }
 
@@ -244,9 +240,6 @@ final class IslandEntityBarrierWaitTest {
             foreignRegion = regionizer.regionForGridKey(4L);
             sourceRegion.groupedEpoch = source.domain.epoch;
             foreignRegion.groupedEpoch = foreign.domain.epoch;
-            source.domain.entityBarrier = barrier;
-            source.domain.entityBarrierArmedEpoch = source.domain.epoch;
-            source.domain.entityPending.set(1);
             members.add(sourceRegion);
             previousPool = get(RegionScheduler.class, null, "pool");
             previousActive = get(RegionScheduler.class, null, "active");
@@ -259,7 +252,7 @@ final class IslandEntityBarrierWaitTest {
             set(RegionScheduler.class, null, "orphanFatalFailure", null);
             levels.put(level, runtime);
             // No vanilla entity body is booted. Tests control the already-entered
-            // own phase's completion and use its real commit/seal/contribution tail.
+            // own phase's completion and use its real commit/seal tail.
             FabroliaConfig.regionEventScheduler = false;
             FabroliaConfig.enableRegionThreading = true;
             assertTrue(sourceRegion.tryClaim(Thread.currentThread(), source.domain, source.domain.epoch));
@@ -297,10 +290,7 @@ final class IslandEntityBarrierWaitTest {
             sourceRegion.finishClaimTransaction();
             assertTrue(ColorGate.publishDoneIfQuiescent(
                     sourceRegion, source.domain, source.domain.epoch, true, false));
-            runtime.contributeEntityBarrier(sourceRegion);
-            // Either claimant can win the last contribution. Its future is completed
-            // outside the commit; the losing claimant can legally return before then.
-            barrier.get(2, TimeUnit.SECONDS);
+            barrier.complete(null);
         }
 
         void finishWait(Worker waiter) throws InterruptedException {

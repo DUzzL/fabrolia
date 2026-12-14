@@ -58,7 +58,7 @@ class EnchantmentFunctionRoutingTest {
                 "static IslandRegistry.PIsland exclusiveCoordinatorIsland", "static boolean routeFencedIslandBody");
         assertTrue(coordinator.contains("worker.islandDispatchInFlight"));
         assertTrue(coordinator.contains("owner.unitClaim.get() && owner.claimHolder == worker"));
-        assertTrue(coordinator.contains("worker.currentRegion == null && domain.entityPending.get() == 0"));
+        assertTrue(coordinator.contains("worker.currentRegion == null"));
         assertTrue(coordinator.contains("IslandEntityPhaseScope.owns(worker.currentRegion)"));
         String raid = source("common/regions/RaidOwnership.java");
         assertTrue(raid.contains("IslandCommands.exclusiveCoordinatorIsland(level)"),

@@ -324,7 +324,6 @@ final class IslandUnitContinuationTest {
 
         Region addItem(TickItem entity) {
             membership.add(entity);
-            entity.lease.markFirstTickListRegistration(null);
             runtime.indexAdd(entity);
             return runtime.regionizer().peekByGridKey(entity.fabrolia$getRegionKey());
         }

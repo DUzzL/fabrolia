@@ -193,14 +193,12 @@ class PlayerTickV2WiringTest {
 
         MethodNode preEntity = method(regionizer, "dispatchPreEntityWork",
                 "()Ljava/util/concurrent/CompletableFuture;");
-        int falseFlag = opcodeIndex(preEntity, Opcodes.ICONST_0);
-        int queueOnlyDispatch = callIndex(preEntity, internal(RegionizedServer.class),
-                "dispatchOwnedEntityTicks");
-        assertTrue(falseFlag >= 0 && queueOnlyDispatch > falseFlag,
-                "pre-entity dispatch must pass tickEntities=false to the production path");
+        assertTrue(callIndex(preEntity, internal(RegionizedServer.class),
+                "dispatchEntityPhase") >= 0,
+                "pre-entity dispatch must invoke dispatchEntityPhase");
 
         MethodNode dispatch = method(regionizer, "dispatchEntityPhase",
-                "(Lcom/axalotl/fabrolia/common/regions/EpochDomain;Ljava/util/List;Z)"
+                "(Lcom/axalotl/fabrolia/common/regions/EpochDomain;Ljava/util/List;)"
                         + "Ljava/util/concurrent/CompletableFuture;");
         assertEquals(1, callCount(dispatch, internal(RegionScheduler.class),
                 "commitSuccessIfHealthy"),
@@ -217,20 +215,6 @@ class PlayerTickV2WiringTest {
                 internal(Region.class), "groupedEpoch");
         assertTrue(queueOnlyStore >= 0 && groupedStore > queueOnlyStore,
                 "queue-only epoch must publish before any worker-visible grouped epoch");
-
-        MethodNode owes = method(regionizer, "owesEntityPhase",
-                "(Lcom/axalotl/fabrolia/common/regions/Region;)Z");
-        int queueOnlyRead = callIndex(owes,
-                internal(RegionizedServer.class), "isQueueOnlyEntityEpoch");
-        int suppressedReturn = opcodeIndexAfter(owes, Opcodes.IRETURN, queueOnlyRead);
-        int groupedRead = fieldIndex(owes, Opcodes.GETFIELD,
-                internal(Region.class), "groupedEpoch");
-        int entityEpoch = fieldIndex(owes, Opcodes.GETFIELD,
-                internal(Region.class), "entityEpoch");
-        assertTrue(queueOnlyRead >= 0
-                        && suppressedReturn > queueOnlyRead && groupedRead > suppressedReturn
-                        && entityEpoch > groupedRead,
-                "matching domain queue-only epoch must return false before the owed-phase test");
     }
 
 
@@ -544,8 +528,6 @@ class PlayerTickV2WiringTest {
         ClassNode pool = readClass(RegionWorkerPool.class);
         assertGenerationLockedPublication(method(pool, "enqueueReady",
                         "(Lcom/axalotl/fabrolia/common/regions/Region;"
-                                + "Lcom/axalotl/fabrolia/common/regions/"
-                                + "EpochDomain$EntityDispatchPublication;J"
                                 + "Lcom/axalotl/fabrolia/common/regions/EpochDomain;J)Z"),
                 internal(RegionWorkerPool.class), "offerReady");
         assertGenerationLockedPublication(method(pool, "enqueueRegionTask",

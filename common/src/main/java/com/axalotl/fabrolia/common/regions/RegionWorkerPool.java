@@ -890,14 +890,12 @@ public final class RegionWorkerPool {
     private void runCausalHandoffBodyIfHealthy(StepToken token, Runnable body) {
         ExternalPermit permit = reserveCausalHandoffPermit(token);
         Throwable failure = null;
-        Region previousEntityBody = RegionWorkerThread.suspendParallelEntityBody();
         try {
             runAcceptedExternalBody(permit, body);
             return;
         } catch (Throwable thrown) {
             failure = publishAndSelectFatal(thrown);
         } finally {
-            RegionWorkerThread.restoreParallelEntityBody(previousEntityBody);
             // Covers a ThreadLocal publication/setup failure before the common
             // body envelope could terminalize the permit. W already exists.
             if (permit.state.get() != ExternalPermit.TERMINAL) {
@@ -1653,24 +1651,7 @@ public final class RegionWorkerPool {
     }
 
     private ReadyEntry offerReady(Region region, int producer) {
-        EpochDomain domain = region.domain;
-        long epoch = domain == null ? -1L : domain.epoch;
-        EpochDomain.EntityDispatchPublication entityPublication =
-                domain != null
-                        && domain.entityBarrierArmedEpoch == epoch
-                        && region.groupedEpoch == epoch
-                        && region.entityEpoch < epoch
-                        ? domain.entityDispatchPublication : null;
-        return offerReady(region, entityPublication, epoch, producer);
-    }
-
-    private ReadyEntry offerReady(
-            Region region,
-            EpochDomain.EntityDispatchPublication entityPublication,
-            long entityEpoch,
-            int producer) {
-        ReadyEntry entry = new ReadyEntry(
-                region, false, entityPublication, entityEpoch);
+        ReadyEntry entry = new ReadyEntry(region, false, null, -1L);
         try {
             ready.offer(entry, producer);
         } catch (Throwable publicationFailure) {
@@ -1723,25 +1704,15 @@ public final class RegionWorkerPool {
     }
 
     boolean enqueueReady(Region r) {
-        return enqueueReady(r, null, -1L, null, -1L);
+        return enqueueReady(r, null, -1L);
     }
 
     boolean rearmReady(Region r, EpochDomain source, long sourceEpoch) {
-        return enqueueReady(r, null, -1L, source, sourceEpoch);
-    }
-
-    boolean enqueueEntityReady(
-            Region r,
-            EpochDomain.EntityDispatchPublication entityPublication,
-            long entityEpoch) {
-        if (entityPublication == null) throw new NullPointerException("entityPublication");
-        return enqueueReady(r, entityPublication, entityEpoch, null, -1L);
+        return enqueueReady(r, source, sourceEpoch);
     }
 
     private boolean enqueueReady(
             Region r,
-            EpochDomain.EntityDispatchPublication entityPublication,
-            long entityEpoch,
             EpochDomain rearmSource,
             long rearmEpoch) {
         enterRootAdmission();
@@ -1754,35 +1725,25 @@ public final class RegionWorkerPool {
                 if (RegionScheduler.ownsRuntime(this, r)) {
                     synchronized (lifecycleLock) {
                         deferred = deferExactRootEntryLocked(() -> {
-                        boolean replayed = entityPublication == null
-                                ? enqueueReady(r)
-                                : enqueueEntityReady(r, entityPublication, entityEpoch);
-                        if (!replayed) {
-                            throw new IllegalStateException(
-                                    "deferred region-ready publication lost its runtime");
-                        }
+                            boolean replayed = enqueueReady(r);
+                            if (!replayed) {
+                                throw new IllegalStateException(
+                                        "deferred region-ready publication lost its runtime");
+                            }
                         }, null);
                         if (deferred != null) {
                             accepted = true;
                         } else if (acceptSubmissionLocked()) {
-                            if (entityPublication == null
-                                    && r.deferReadyForDomainRebase()) {
+                            if (r.deferReadyForDomainRebase()) {
                                 // A ready node is only a duplicate-tolerant
                                 // liveness nudge. The rebase owner publishes one
                                 // fresh new-domain node after moving all post-cut
                                 // tasks and reopening claim admission.
                                 accepted = true;
                             } else {
-                                if (entityPublication != null
-                                        && r.claimRebaseClosed()) {
-                                    throw new IllegalStateException(
-                                            "entity-ready obligation crossed a domain rebase cut");
-                                }
                                 int producer = rearmSource != null && r.domain == rearmSource
                                         && rearmSource.epoch == rearmEpoch ? readyIndex() : -1;
-                                publication = entityPublication == null
-                                        ? offerReady(r, producer)
-                                        : offerReady(r, entityPublication, entityEpoch, -1);
+                                publication = offerReady(r, producer);
                             }
                             accepted = true;
                         }
@@ -2560,7 +2521,7 @@ public final class RegionWorkerPool {
                     }
                     CAUSAL_STEP.set(executionAuthority);
                 }
-                RegionWorkerThread.runOutsideParallelEntityBody(body);
+                body.run();
                 // RegionTaskFanIn records helper failure so its coordinator can
                 // drain siblings.  The pool wrapper must still observe W before
                 // its caller publishes metrics, re-arms a region, or continues a
@@ -2677,7 +2638,7 @@ public final class RegionWorkerPool {
             }
             Throwable failure = null;
             try {
-                RegionWorkerThread.runOutsideParallelEntityBody(body);
+                body.run();
                 // A peer may have selected the generation winner while this
                 // body was running.  Do not publish a normal root terminal in
                 // that generation: surface the exact shared W first.
@@ -2866,14 +2827,10 @@ public final class RegionWorkerPool {
             RegionWorkerThread worker = (RegionWorkerThread) Thread.currentThread();
             Region region = worker.currentRegion;
             EpochDomain domain = worker.currentDomain;
-            Region entityBody = worker.parallelEntityBody;
-            Object rootCut = worker.parallelEntityRootCut;
             IslandEntityPhaseScope exclusive = worker.exclusiveEntityPhase;
             FunctionPartition function = worker.functionScope;
             worker.currentRegion = null;
             worker.currentDomain = null;
-            worker.parallelEntityBody = null;
-            worker.parallelEntityRootCut = null;
             worker.exclusiveEntityPhase = null;
             worker.functionScope = null;
             try {
@@ -2881,8 +2838,6 @@ public final class RegionWorkerPool {
             } finally {
                 worker.functionScope = function;
                 worker.exclusiveEntityPhase = exclusive;
-                worker.parallelEntityRootCut = rootCut;
-                worker.parallelEntityBody = entityBody;
                 worker.currentDomain = domain;
                 worker.currentRegion = region;
             }
@@ -3132,47 +3087,6 @@ public final class RegionWorkerPool {
                 || (claimDomain != null && claimDomain.epoch != claimEpoch)) {
             return false;
         }
-        // R5 LIVELOCK GUARD (live stall 2026-07-02, "[event-sched] barrier stalled 13s"):
-        // main must NEVER claim a region that owes an entity phase. It cannot run the
-        // phase itself (mixed-monitor hazard), and the old claim→drain→re-arm epilogue
-        // ping-ponged the region between main's tight pump loop and the woken worker —
-        // main kept winning the ready.poll race, the phase never ran, the barrier hung,
-        // and heal (idle-only back then) starved. Hand the entry straight to a worker
-        // and report "no work" so main's pump goes through its heal + park path.
-        if (claimDomain != null && claimDomain.isEventEntityEpoch(claimEpoch) && rsPeek != null
-                && rsPeek.owesEntityPhase(r)) {
-            // Dense fan-out unlock (2026-07-12): while the claim holder is mid-phase it
-            // publishes intra-region help batches — main may run those WITHOUT claiming
-            // (see the doc above: batches are main-legal; item-pickup exclusion keys by
-            // the ITEM's region, not the executing thread). The 2026-07-02 livelock
-            // guard below only forbids main CLAIMING an owing region; returning before
-            // this poll left main parked next to a stealable long pole (steal yielded
-            // 0.17 ms/tick against a 17 ms barrier park on the 2026-07-11 profiles).
-            // DONE_SEAL and help admission use this same monitor. If the first
-            // owed read predates a phase commit, this block runs either before
-            // the seal (and sees its old admitted help) or after it (and refuses
-            // next-epoch help); it cannot detach across the boundary.
-            Runnable owedHelp = detachHelpForLiveClaim(
-                    r, rsPeek, true, claimDomain, claimEpoch);
-            if (owedHelp != null) {
-                if (owedHelp != LIVE_CLAIM_WITHOUT_HELP) {
-                    long ht0 = System.nanoTime();
-                    // The detached ExternalTask owns the atomic W-vs-entry decision.
-                    // A separate pre-check here could throw after poll and strand its permit.
-                    owedHelp.run();
-                    throwIfFailed();
-                    long elapsed = System.nanoTime() - ht0;
-                    commitMainHelpMetrics(elapsed);
-                    if (!r.helpQueue.isEmpty() || !r.queue().isEmpty()) {
-                        publishReady(r);
-                    }
-                    return true;
-                }
-                publishReady(r);
-                wake(1);
-                return false;
-            }
-        }
         // A stolen region body is region work like workOnce's: CrossRegionGuard
         // and the tick locks route by currentRegion, so a null publication let
         // boundary writes run inline (audit X-01). Same protocol as workOnce:
@@ -3193,7 +3107,7 @@ public final class RegionWorkerPool {
                 return false;
             }
             Runnable help = detachHelpForLiveClaim(
-                    r, rsPeek, false, claimDomain, claimEpoch);
+                    r, rsPeek, claimDomain, claimEpoch);
             if (help != null && help != LIVE_CLAIM_WITHOUT_HELP) {
                 long ht0 = System.nanoTime();
                 // Run the accepted receipt immediately after detach; it closes itself
@@ -3222,13 +3136,8 @@ public final class RegionWorkerPool {
             RegionizedServer claimedServer = RegionScheduler.forLevel(r.level);
             boolean postClaimEligible = com.axalotl.fabrolia.common.regions.ColorGate
                     .eligible(r, claimedServer);
-            if (postClaimEligible && claimDomain != null && claimDomain.isEventEntityEpoch(claimEpoch)
-                    && claimedServer != null && claimedServer.owesEntityPhase(r)) {
-                postClaimEligible = false;
-            }
             // Recheck after CAS: DONE_SEAL may have published after the first
-            // eligibility read, or dispatch may have made this a worker-only
-            // entity obligation. A stale Main claim releases without entering
+            // eligibility read. A stale Main claim releases without entering
             // queue/help/portal work.
             if (postClaimEligible) {
                 r.stampAcquire("stealOne");
@@ -3270,20 +3179,12 @@ public final class RegionWorkerPool {
                     // never cleanup after a partially applied queue task.
                     runSuccessBodyIfHealthy(() -> {
                         RegionizedServer rsSteal = RegionScheduler.forLevel(r.level);
-                        EpochDomain releasedDomain = r.domain;
-                        boolean eventSched = releasedDomain != null
-                                && releasedDomain.isEventEntityEpoch(releasedDomain.epoch);
-                        if (!r.queue().isEmpty() || !r.helpQueue.isEmpty()
-                                || (eventSched && rsSteal != null
-                                    && rsSteal.owesEntityPhase(r))) {
+                        if (!r.queue().isEmpty() || !r.helpQueue.isEmpty()) {
                             publishReady(r);
                             wake(1);
                         }
                         com.axalotl.fabrolia.common.regions.ColorGate
                                 .tryMarkDone(r, rsSteal);
-                        if (eventSched && rsSteal != null) {
-                            rsSteal.contributeEntityBarrier(r);
-                        }
                     });
                 } catch (Throwable completionFailure) {
                     failure = publishAndSelectFatal(
@@ -4191,7 +4092,7 @@ public final class RegionWorkerPool {
                 RegionizedServer failedClaimServer = RegionScheduler.forLevel(
                         claimed.level);
                 Runnable help = detachHelpForLiveClaim(
-                        claimed, failedClaimServer, false,
+                        claimed, failedClaimServer,
                         claimDomain, claimEpoch);
                 if (help != null && help != LIVE_CLAIM_WITHOUT_HELP) {
                     Region prev = me.currentRegion;
@@ -4209,7 +4110,7 @@ public final class RegionWorkerPool {
                 }
                 return true;
             }
-            // Kept through release -> publishReady -> ColorGate -> barrier and
+            // Kept through release -> publishReady -> ColorGate and
             // the outer ReadyEntry.closeEntityReceipt terminal.
             readyEntry.claimTransactionOpen = true;
             // CLAIM-LEAK FIX (2026-07-13 "SUSPECT LEAKED CLAIM"): everything
@@ -4220,7 +4121,6 @@ public final class RegionWorkerPool {
             // reroute now moves only the queue; this outer transaction retains
             // the claim through frame close and owns the one release.
             boolean claimStamped = false;
-            boolean entityPhaseRan = false;
             Throwable phaseFailure = null;
             try {
                 throwIfFailed();
@@ -4237,14 +4137,6 @@ public final class RegionWorkerPool {
                     drainOrphanHelp(claimed);
                     if (!rerouteIfMainSafe(claimed, me)) {
                         claimed.queue().drain(Integer.MAX_VALUE);
-                        // R5 event scheduler: the claim path IS the entity-phase executor —
-                        // preserves the per-region [spawn][random][entities] FIFO exactly like
-                        // the legacy group task (drain first, then tick). The callee
-                        // checks the accepted epoch protocol, owing and ColorGate;
-                        // a desired config change cannot revoke this obligation.
-                        if (claimedServer != null) {
-                            entityPhaseRan = claimedServer.runOwedEntityPhase(claimed);
-                        }
                     }
                 }
             } catch (Throwable thrown) {
@@ -4253,25 +4145,6 @@ public final class RegionWorkerPool {
                 // global start gate in that cleanup window.
                 phaseFailure = publishAndSelectFatal(thrown);
             } finally {
-                if (phaseFailure == null) phaseFailure = fatalFailure;
-                if (phaseFailure == null) {
-                    try {
-                        final RegionizedServer commitServer = entityPhaseRan
-                                ? RegionScheduler.forLevel(claimed.level)
-                                : null;
-                        if (entityPhaseRan && commitServer == null) {
-                            throw new IllegalStateException(
-                                    "missing RegionizedServer while committing entity phase");
-                        }
-                        final boolean commitEntityPhase = entityPhaseRan;
-                        commitSuccessIfHealthy(() -> {
-                            if (commitEntityPhase) commitServer.commitEntityPhase(claimed);
-                        });
-                    } catch (Throwable completionFailure) {
-                        phaseFailure = publishAndSelectFatal(
-                                completionFailure);
-                    }
-                }
                 if (claimStamped) {
                     try {
                         claimed.stampRelease("workOnce");
@@ -4295,19 +4168,12 @@ public final class RegionWorkerPool {
                         runSuccessBodyIfHealthy(() -> {
                             RegionizedServer rs = RegionScheduler.forLevel(
                                     releasedRegion.level);
-                            EpochDomain releasedDomain = releasedRegion.domain;
-                            boolean eventSched = releasedDomain.isEventEntityEpoch(releasedDomain.epoch);
                             if (!releasedRegion.queue().isEmpty()
-                                    || !releasedRegion.helpQueue.isEmpty()
-                                    || (eventSched && rs != null
-                                        && rs.owesEntityPhase(releasedRegion))) {
+                                    || !releasedRegion.helpQueue.isEmpty()) {
                                 publishReady(releasedRegion);
                             }
                             com.axalotl.fabrolia.common.regions.ColorGate
                                     .tryMarkDone(releasedRegion, rs);
-                            if (eventSched && rs != null) {
-                                rs.contributeEntityBarrier(releasedRegion);
-                            }
                         });
                     } catch (Throwable completionFailure) {
                         phaseFailure = publishAndSelectFatal(
@@ -4332,7 +4198,7 @@ public final class RegionWorkerPool {
      * actually DONE_SEAL/stale-self-refusal; next-epoch help stays queued.
      */
     private Runnable detachHelpForLiveClaim(
-            Region region, RegionizedServer runtime, boolean requireOwedPhase,
+            Region region, RegionizedServer runtime,
             EpochDomain expectedDomain, long expectedEpoch) {
         synchronized (region.admissionLock) {
             Thread holder = region.currentWorker();
@@ -4341,8 +4207,7 @@ public final class RegionWorkerPool {
                         && expectedDomain.epoch != expectedEpoch)
                     || holder == null || !holder.isAlive()
                     || !com.axalotl.fabrolia.common.regions.ColorGate
-                            .eligible(region, runtime)
-                    || (requireOwedPhase && !runtime.owesEntityPhase(region))) {
+                            .eligible(region, runtime)) {
                 return null;
             }
             Runnable help = region.helpQueue.poll();

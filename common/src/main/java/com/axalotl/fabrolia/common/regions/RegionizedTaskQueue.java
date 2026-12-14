@@ -40,7 +40,7 @@ public final class RegionizedTaskQueue {
         for (; n < maxTasks; n++) {
             Runnable r = poll();
             if (r == null) return n;
-            RegionWorkerThread.runOutsideParallelEntityBody(r);
+            r.run();
         }
         return n;
     }

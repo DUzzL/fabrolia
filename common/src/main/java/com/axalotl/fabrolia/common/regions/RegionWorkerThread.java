@@ -95,30 +95,6 @@ public final class RegionWorkerThread extends Thread {
         return ranked;
     }
 
-    /** Exact claimed entity phase (including its hooks); never inherited by queued work. */
-    Region parallelEntityBody;
-    Object parallelEntityRootCut;
-
-    static void runOutsideParallelEntityBody(Runnable body) {
-        Region previous = suspendParallelEntityBody();
-        try {
-            body.run();
-        } finally {
-            restoreParallelEntityBody(previous);
-        }
-    }
-
-    static Region suspendParallelEntityBody() {
-        if (!(Thread.currentThread() instanceof RegionWorkerThread worker)) return null;
-        Region previous = worker.parallelEntityBody;
-        if (previous != null) worker.parallelEntityBody = null;
-        return previous;
-    }
-
-    static void restoreParallelEntityBody(Region previous) {
-        if (previous != null) ((RegionWorkerThread) Thread.currentThread()).parallelEntityBody = previous;
-    }
-
     /** Ownership partition of the owner-local function body this thread is
      *  executing ({@link IslandFunctionScope}); thread-confined, null outside. */
     FunctionPartition functionScope;

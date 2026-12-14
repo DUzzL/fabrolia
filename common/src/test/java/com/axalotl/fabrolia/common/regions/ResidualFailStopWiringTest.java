@@ -68,11 +68,8 @@ final class ResidualFailStopWiringTest {
         int workReady = work.indexOf("publishReady(releasedRegion)", workAdmission);
         int workDone = work.indexOf(
                 ".tryMarkDone(releasedRegion, rs)", workReady);
-        int barrier = work.indexOf(
-                "rs.contributeEntityBarrier(releasedRegion)", workDone);
         assertTrue(workRelease >= 0 && workAdmission > workRelease
-                        && workReady > workAdmission && workDone > workReady
-                        && barrier > workDone,
+                        && workReady > workAdmission && workDone > workReady,
                 "worker claim release must precede one fresh pool cut for every success tail");
     }
 
@@ -80,7 +77,7 @@ final class ResidualFailStopWiringTest {
     void frozenArrivalClaimSelectsWBeforeExhaustiveRelease() throws Exception {
         String server = source("common/regions/RegionizedServer.java");
         String drive = section(server,
-                "private CompletableFuture<Void> dispatchOwnedEntityTicks(boolean tickEntities)",
+                "public CompletableFuture<Void> dispatchPreEntityWork()",
                 "/**\n     * A2 core: dispatch one entity phase");
         int frozen = drive.indexOf("tickRateManager().runsNormally()");
         int claim = drive.indexOf("p.tryClaimAutonomousWork()", frozen);

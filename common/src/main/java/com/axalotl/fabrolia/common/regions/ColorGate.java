@@ -349,20 +349,7 @@ public final class ColorGate {
                 if (n == null || n.state() != RegionState.ACTIVE) {
                     continue;
                 }
-                EpochDomain neighborDomain = n.domain;
                 if (!n.queue().isEmpty() || !n.helpQueue.isEmpty()) {
-                    if (RegionScheduler.tryRearmReady(n, source, epoch) && wakeOnPush) RegionScheduler.wakeWorkers(1);
-                } else if (neighborDomain.isEventEntityEpoch(neighborDomain.epoch)
-                        && rs.owesEntityPhase(n) && eligible(n, rs)) {
-                    // R5 event push: this completion may have been n's LAST lower-color
-                    // blocker — deliver readiness NOW instead of letting a group
-                    // continuation poll for it. When two blockers finish concurrently,
-                    // volatile-write/read total order guarantees at least one of them
-                    // sees the other's doneEpoch and passes eligible(); the CAS gate
-                    // in tryEnqueueEntity dedupes if both do.
-                    // Duplicate ready entries are benign; avoiding a separate
-                    // entityEnqueuedEpoch CAS keeps the successor publication
-                    // wholly behind enqueueReady's global receipt cut.
                     if (RegionScheduler.tryRearmReady(n, source, epoch) && wakeOnPush) RegionScheduler.wakeWorkers(1);
                 }
             }

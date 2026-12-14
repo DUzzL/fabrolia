@@ -191,9 +191,6 @@ public final class NetherPortalTransfers {
             EpochDomain domain = worker.currentRegion == null ? worker.currentDomain : worker.currentRegion.domain;
             if (domain != null) return domain;
         }
-        IslandRegistry.PIsland owner = runtime.islandOwnerOfChunk(root.chunkPosition().pack());
-        // MAIN_SYNC is still a contribution to the source's open entity phase.
-        if (runtime.asyncActive && owner != null && owner.domain.entityPending.get() != 0) return owner.domain;
         return runtime.globalDomain;
     }
 
@@ -1076,10 +1073,7 @@ public final class NetherPortalTransfers {
             if (runtime == null || !RegionScheduler.ownsRuntimeGeneration(runtime)) return false;
             IslandRegistry.PIsland owner = runtime.islandOwnerOfChunk(ChunkPos.pack(pos));
             if (owner == null || owner.retired || !owners.contains(owner)
-                    || !owner.unitClaim.get() || owner.claimHolder != Thread.currentThread()
-                    || owner.domain.entityPending.get() != 0) return false;
-            if (owner.domain.entityBarrier != null && (!owner.domain.entityBarrier.isDone()
-                    || owner.domain.entityBarrier.isCompletedExceptionally())) return false;
+                    || !owner.unitClaim.get() || owner.claimHolder != Thread.currentThread()) return false;
             Region region = runtime.regionizer().peekRegionForChunk(ChunkPos.pack(pos));
             return region == null || !region.claimRebaseClosed();
         }

@@ -31,8 +31,6 @@ final class RegionCreationEpochBaselineTest {
         region.initializeDomainAtCreation(domain);
 
         assertBaseline(region, domain, 8L);
-        assertEquals(domain.epoch, region.entityBarrierEpoch.get(),
-                "the contribution CAS must already be closed for an uncounted region");
     }
 
     @Test
@@ -51,7 +49,5 @@ final class RegionCreationEpochBaselineTest {
         assertEquals(baseline, region.doneEpoch);
         assertEquals(baseline, region.groupedEpoch);
         assertEquals(baseline, region.entityEpoch);
-        assertEquals(baseline, region.entityEnqueuedEpoch.get());
-        assertEquals(baseline, region.entityBarrierEpoch.get());
     }
 }

@@ -195,9 +195,9 @@ class IslandBarrierWatchdogTest {
                 "owner priority must reuse the normal fail-stop claim/commit/contribute path");
         assertFalse(direct.contains("ready.poll("),
                 "owner priority must not queue behind unrelated island entries again");
-        assertEquals(4,
+        assertEquals(3,
                 pool.split("detachHelpForLiveClaim\\(", -1).length - 1,
-                "all three unclaimed help polls plus the shared primitive must stay wired");
+                "both unclaimed help polls plus the shared primitive must stay wired");
         String helpDetach = section(pool,
                 "private Runnable detachHelpForLiveClaim(",
                 "/** Execute every accepted helper left without its original claim coordinator.");

@@ -251,8 +251,6 @@ class FabroliaIslandOwnershipTest {
                     assertTrue(CopperIslandClaims.ownsExtra(f.other, f.own));
                     coordinator.islandDispatchInFlight = true;
                     try {
-                        // Queue-only dispatch has no event-scheduler pending count.
-                        org.junit.jupiter.api.Assertions.assertEquals(0, f.own.domain.entityPending.get());
                         command.run();
                         onThread(true, () -> {
                             RegionWorkerThread helper = (RegionWorkerThread) Thread.currentThread();
