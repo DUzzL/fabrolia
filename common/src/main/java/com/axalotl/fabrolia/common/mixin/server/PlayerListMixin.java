@@ -464,7 +464,6 @@ public abstract class PlayerListMixin {
                 || !this.server.isRunning()) {
             return false;
         }
-        FABROLIA$FOREIGN_SAVES.increment();
         java.util.concurrent.CompletableFuture<Void> done = this.server.submit(body);
         try {
             done.get(30, java.util.concurrent.TimeUnit.SECONDS);
@@ -489,9 +488,6 @@ public abstract class PlayerListMixin {
         return true;
     }
 
-    @org.spongepowered.asm.mixin.Unique
-    private static final java.util.concurrent.atomic.LongAdder FABROLIA$FOREIGN_SAVES =
-            new java.util.concurrent.atomic.LongAdder();
     @org.spongepowered.asm.mixin.Unique
     private static final java.util.concurrent.atomic.AtomicBoolean FABROLIA$FOREIGN_SAVE_LOGGED =
             new java.util.concurrent.atomic.AtomicBoolean();
