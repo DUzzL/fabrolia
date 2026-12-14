@@ -65,7 +65,8 @@ import org.slf4j.LoggerFactory;
  * <p>Three more cases wait the same way, each released at the post-tick boundary:
  * <ul>
  *   <li>A request between the early and the late half of the player's island turn (a routed
- *       command on Main) waits until the late half closed, as a physical disconnect does
+ *       command on Main, asked under the departure's fence) waits until the late half closed, as a
+ *       physical disconnect does
  *       ({@code AsyncIslandPlayerTicks.disconnectRetainedBehindIslandLateLocked}). Vanilla never runs
  *       a command inside one player's tick; run there, the late half would send block corrections
  *       and the listener tick after the switch. A disconnect of that listener waits behind it.</li>
@@ -202,16 +203,9 @@ public final class ReconfigurationDeparture {
             park(server, listener, again);
             return;
         }
-        if (AsyncIslandPlayerTicks.lateHalfPending(listener)) {
-            enqueue(server, listener, again, Wait.LATE_HALF);
-            return;
-        }
-        synchronized (PARKED) {
-            REQUESTED.remove(listener);
-        }
         ServerPlayer leaving = listener.player;
-        if (ReconfigSendDiag.ENABLED) ReconfigSendDiag.departure("body starts", leaving);
         boolean tookFence = false;
+        boolean betweenHalves = false;
         Throwable failure = null;
         try {
             if (IslandCommands.requiresMainFence() && !IslandCommands.fenceWindowHeld()) {
@@ -223,6 +217,33 @@ public final class ReconfigurationDeparture {
                 // Diagnostics only: count the all-island fence this reconfiguration took.
                 if (tookFence) MainFallbackStats.FENCES.increment("player reconfiguration");
             }
+            // Asked under the fence: every island unit this fence waited for has closed its turns, so
+            // a late half still open belongs to a unit parked for a routed body (the fence it lends its
+            // claim to is this command's) or was handed to Main's listener ingress. Both close through
+            // Main; the next post-tick boundary asks again, under a fence of its own.
+            betweenHalves = AsyncIslandPlayerTicks.lateHalfPending(listener);
+        } catch (Throwable thrown) {
+            failure = RegionScheduler.publishFatalAndSelectWinner(thrown);
+        }
+        if (failure == null && !betweenHalves) failure = runBody(server, listener, leaving, body, trackers);
+        if (tookFence) failure = IslandCommands.releaseAllExcept(failure);
+        if (failure != null) {
+            IslandCommands.publishAndPropagate(failure);
+            return;
+        }
+        if (betweenHalves) enqueue(server, listener, again, Wait.LATE_HALF);
+    }
+
+    /** The departure itself, under the fence (or with no island to fence); returns the failure. */
+    private static Throwable runBody(MinecraftServer server, ServerGamePacketListenerImpl listener,
+                                     ServerPlayer leaving, Runnable body,
+                                     Function<MinecraftServer, List<IslandTrackedEntityAccess>> trackers) {
+        synchronized (PARKED) {
+            REQUESTED.remove(listener);
+        }
+        if (ReconfigSendDiag.ENABLED) ReconfigSendDiag.departure("body starts", leaving);
+        Throwable failure = null;
+        try {
             LEAVING.set(listener);
             // Removals for this client staged before the departure (a dimension change, a tracker
             // leaving range, a respawn's predecessor) wait for an island tail that would write them
@@ -239,8 +260,7 @@ public final class ReconfigurationDeparture {
         } finally {
             LEAVING.remove();
         }
-        if (tookFence) failure = IslandCommands.releaseAllExcept(failure);
-        if (failure != null) IslandCommands.publishAndPropagate(failure);
+        return failure;
     }
 
     /**
@@ -349,9 +369,10 @@ public final class ReconfigurationDeparture {
         return switch (parked.wait) {
             case OWED_TICK -> ticks.fabrolia$listenerTickCount() != parked.tickCount
                     || !ticks.fabrolia$listenerConnected();
-            // A closed channel does not close the turn: the late half still owns the player.
-            case LATE_HALF -> !AsyncIslandPlayerTicks.lateHalfPending(listener);
-            case MAIN -> true;
+            // Sampled without the fence a running unit may sit between the halves at every boundary;
+            // the re-entry asks under its fence instead and parks again only for a late half that
+            // closes through Main. A closed channel does not close the turn.
+            case LATE_HALF, MAIN -> true;
         };
     }
 
@@ -376,8 +397,8 @@ public final class ReconfigurationDeparture {
     /**
      * Physical Main, {@code listener}'s {@code onDisconnect}. A parked departure was accepted first,
      * so it runs first (vanilla runs a disconnect after the switch too, before the client's
-     * acknowledgement); behind an open late half both wait, the disconnect last. A request after
-     * this point is dropped.
+     * acknowledgement); behind a late half that closes through Main both wait, the disconnect last.
+     * A request after this point is dropped.
      */
     public static void disconnect(ServerGamePacketListenerImpl listener, Runnable disconnect) {
         Objects.requireNonNull(disconnect, "disconnect");
@@ -391,7 +412,8 @@ public final class ReconfigurationDeparture {
             disconnect.run();
             return;
         }
-        if (parked.wait != Wait.LATE_HALF || released(listener, parked)) runParked(listener, parked);
+        // The departure re-checks under its fence; parked again, it keeps this disconnect behind it.
+        runParked(listener, parked);
     }
 
     private static void runParked(ServerGamePacketListenerImpl listener, Parked expected) {
