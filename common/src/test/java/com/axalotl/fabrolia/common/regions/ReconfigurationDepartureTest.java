@@ -710,8 +710,14 @@ class ReconfigurationDepartureTest {
         int parked = departure.indexOf("} else if (betweenHalves) {\n            enqueue(server, listener, again, Wait.LATE_HALF);", depart);
         assertTrue(depart > 0 && fence > depart && asked > fence && body > asked && released > body && parked > released,
                 "fence, then the late-half question, then the body or a park after the fence is released");
-        assertEquals(1, departure.split("AsyncIslandPlayerTicks.lateHalfPending\\(", -1).length - 1,
-                "the late half is asked in one place only, under the fence");
+        String departBody = departure.substring(depart, departure.indexOf("    private static Throwable runBody(", depart));
+        assertEquals(1, departBody.split("AsyncIslandPlayerTicks.lateHalfPending\\(", -1).length - 1,
+                "a departure asks for the late half in one place only, under the fence");
+        int stopCheck = departure.indexOf("AsyncIslandPlayerTicks.lateHalfPending(",
+                departure.indexOf("public static void settleAtServerStop("));
+        assertEquals(2, departure.split("AsyncIslandPlayerTicks.lateHalfPending\\(", -1).length - 1,
+                "elsewhere only the stop's report of a turn that never closed asks");
+        assertTrue(stopCheck > 0, "the stop's report asks after the settling");
         int releasedCheck = departure.indexOf("private static boolean released(");
         assertTrue(departure.indexOf("case LATE_HALF, MAIN -> true;", releasedCheck) > releasedCheck,
                 "the boundary re-enters a late-half park and asks again under its own fence");
@@ -936,6 +942,9 @@ class ReconfigurationDepartureTest {
             // A staged removal schedules its Main publication here; the tests only count it.
             field(net.minecraft.util.thread.BlockableEventLoop.class, "pendingRunnables")
                     .set(server, new java.util.concurrent.ConcurrentLinkedQueue<>());
+            // The stop settling runs the server queue (MinecraftServer.pollTask asks it).
+            field(MinecraftServer.class, "tickRateManager").set(server,
+                    unsafe.allocateInstance(net.minecraft.server.ServerTickRateManager.class));
             field(ServerLevel.class, "server").set(level, server);
             entity = (GuardedFrame) unsafe.allocateInstance(GuardedFrame.class);
             field(Entity.class, "level").set(entity, level);
