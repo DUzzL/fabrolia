@@ -157,7 +157,7 @@ public class MinecraftServerMixin {
                     phase[0] = true;
                 });
             } else {
-                // The shared-clock entity pass must not wait for its own tickChildren permit.
+                // Health admission only: no permit is held across tickChildren.
                 RegionScheduler.commitSuccessIfHealthy(() -> {});
             }
             original.call(haveTime);

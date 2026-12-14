@@ -1113,9 +1113,6 @@ public final class RegionCommand {
         return sb.isEmpty() ? null : sb.toString();
     }
 
-    /** Debug control: applied live at the next level-tick HEAD (the per-level
-     *  mode latch — between drives, forced rebuild before any dispatch stamps).
-     *  Not persisted; a restart returns to the -Dfabrolia.syncMode default. */
     private static int setPlayerEntityTicks(
             com.mojang.brigadier.context.CommandContext<net.minecraft.commands.CommandSourceStack> ctx,
             boolean turningOn) {

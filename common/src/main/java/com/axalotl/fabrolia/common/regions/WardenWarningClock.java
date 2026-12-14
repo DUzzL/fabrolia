@@ -24,7 +24,7 @@ import net.minecraft.world.phys.Vec3;
  * the player's counter reaches 0 before the re-arm. Either way the player is
  * unprotected for about one loop period every cycle (measured: up to 47 ticks
  * every 10 s with the player on another island; none with the player on the
- * switch's island or with {@code -Dfabrolia.syncMode=true}).
+ * switch's island or with the shared clock of the since removed synchronous mode).
  *
  * <p>THE FIX. An arm records the clock that armed it (the island timeline
  * that owns the warning shrieker, or the wall counter for the global lane)
