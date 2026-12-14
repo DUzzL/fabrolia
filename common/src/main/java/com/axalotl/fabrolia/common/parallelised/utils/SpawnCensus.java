@@ -274,7 +274,6 @@ public final class SpawnCensus {
     }
 
     private static void fabrolia$apply(LevelCensus c, long chunkKey, int state, int sign) {
-        (sign > 0 ? SpawnCensusDiag.EV_ADD : SpawnCensusDiag.EV_REMOVE).incrementAndGet();
         boolean corpse = (state & 3) == 2;
         var map = corpse ? c.corpse : c.live;
         var updates = corpse ? c.corpseUpdates : c.liveUpdates;
@@ -876,79 +875,11 @@ public final class SpawnCensus {
     }
 
 
-    /** Raw incremental totals for the drift report: [cat] = live + corpse-in-
-     *  entity-ticking-chunk (no chunkGetter filter — comparable to the diag's
-     *  section-walk censusable counts). */
-    public static long[] debugTotals(ServerLevel level) {
-        LevelCensus c = census(level);
-        var ticking = ((TickingChunksAccess)
-                ((com.axalotl.fabrolia.common.mixin.world.ServerLevelEntityManagerAccessor) level)
-                        .fabrolia$entityManager()).fabrolia$tickingChunks();
-        long[] out = new long[C];
-        c.live.forEach((key, vec) -> {
-            for (int cat = 0; cat < C; cat++) {
-                out[cat] += vec.get(cat);
-            }
-        });
-        c.corpse.forEach((key, vec) -> {
-            if (ticking.get(fabrolia$position(key)) == 0) {
-                return;
-            }
-            for (int cat = 0; cat < C; cat++) {
-                out[cat] += vec.get(cat);
-            }
-        });
-        return out;
-    }
-
-    /** Raw map shape for drift debugging: entry counts, per-map totals
-     *  (including negatives), negative-slot count, and up to 3 sample
-     *  vectors per map. */
-    public static String debugDump(ServerLevel level) {
-        LevelCensus c = census(level);
-        StringBuilder sb = new StringBuilder(192);
-        sb.append("liveChunks=").append(c.live.size())
-          .append(" corpseChunks=").append(c.corpse.size())
-          .append(" identity=").append(System.identityHashCode(c));
-        long[] liveTot = new long[C];
-        long[] corpseTot = new long[C];
-        int negSlots = 0;
-        int samples = 0;
-        for (var e : c.live.entrySet()) {
-            AtomicIntegerArray v = e.getValue();
-            StringBuilder one = samples < 3 ? new StringBuilder(32) : null;
-            for (int i = 0; i < 2 * C; i++) {
-                int x = v.get(i);
-                if (x < 0) negSlots++;
-                if (i < C) liveTot[i] += x;
-                if (one != null && x != 0) one.append(i).append(':').append(x).append(' ');
-            }
-            if (one != null && one.length() > 0) {
-                samples++;
-                sb.append(" L").append(Long.toHexString(fabrolia$position(e.getKey())))
-                  .append('[').append(one.toString().trim()).append(']');
-            }
-        }
-        for (var e : c.corpse.entrySet()) {
-            AtomicIntegerArray v = e.getValue();
-            for (int i = 0; i < 2 * C; i++) {
-                int x = v.get(i);
-                if (x < 0) negSlots++;
-                if (i < C) corpseTot[i] += x;
-            }
-        }
-        sb.append(" liveTot=").append(java.util.Arrays.toString(liveTot));
-        sb.append(" corpseTot=").append(java.util.Arrays.toString(corpseTot));
-        sb.append(" negSlots=").append(negSlots);
-        return sb.toString();
-    }
-
     // ---- audit (producer owner, 256-gt cadence) ------------------------
 
     /** Ground-truth pass reusing the established two-strike purge + reconcile:
      *  corrections land exclusively through {@link #update}, preserving the
-     *  ledger invariant. Also sweeps zero vectors. {@link SpawnCensusDiag}
-     *  exposes the purge and heal counters for diagnostics. */
+     *  ledger invariant. Also sweeps zero vectors. */
     public static void audit(ServerLevel level) {
         var em = ((com.axalotl.fabrolia.common.mixin.world.ServerLevelEntityManagerAccessor) level)
                 .fabrolia$entityManager();
@@ -956,14 +887,8 @@ public final class SpawnCensus {
         for (Entity e : SpawnIndex.getEntities(level)) {
             RegionScheduler.runSuccessBodyIfHealthy(() -> SpawnIndex.auditEntry(level, storage, e));
         }
-        int[] healedSlot = new int[1];
         RegionScheduler.runSuccessBodyIfHealthy(
-                () -> healedSlot[0] = SpawnIndex.reconcile(level, storage));
-        int healed = healedSlot[0];
-        if (healed > 0) {
-            RegionScheduler.commitSuccessIfHealthy(
-                    () -> SpawnCensusDiag.RECONCILE_HEALED.addAndGet(healed));
-        }
+                () -> SpawnIndex.reconcile(level, storage));
         LevelCensus c = census(level);
         fabrolia$sweepZeroVectors(c.live, c.liveCells);
         fabrolia$sweepZeroVectors(c.corpse, c.corpseCells);
