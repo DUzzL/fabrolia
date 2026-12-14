@@ -162,7 +162,7 @@ class ChunkDeliveryLifecycleWiringTest {
                 .filter(m -> m.name.equals("openSession")).findFirst().orElseThrow();
         int tombstone = callIndex(open, DELIVERY, "retired");
         int disconnected = callIndex(open, PLAYER, "hasDisconnected");
-        int main = callIndex(open, mainCheck, "isPhysicalServerThread");
+        int main = callIndex(open, DELIVERY, "requirePhysicalMain");
         int create = callIndex(open, MAP, "computeIfAbsent");
         assertTrue(tombstone >= 0 && tombstone < disconnected && disconnected < main && main < create,
                 "tombstone/disconnect guards -> physical Main -> create");
@@ -188,6 +188,25 @@ class ChunkDeliveryLifecycleWiringTest {
 
         MethodNode begin = method(delivery, "beginTrackingLevel",
                 "(L" + PLAYER + ";L" + SERVER_LEVEL + ";)V");
+        // Every branch of the membership is a Main edge, and every Main edge publishes its
+        // fatal before the rethrow (a bare throw can die in a vanilla future callback).
+        int beginMain = callIndex(begin, DELIVERY, "requirePhysicalMain");
+        int connectionRead = fieldIndex(begin, Opcodes.GETFIELD, PLAYER, "connection");
+        assertTrue(beginMain >= 0 && beginMain < connectionRead, "the Main check comes before every branch");
+        for (String edge : List.of("beginTrackingLevel", "leaveForConfiguration", "changeLevel", "openSession")) {
+            MethodNode node = delivery.methods.stream().filter(m -> m.name.equals(edge)).findFirst().orElseThrow();
+            assertEquals(1, callCount(node, DELIVERY, "requirePhysicalMain"), edge);
+            assertEquals(0, callCount(node, mainCheck, "isPhysicalServerThread"), edge + ": no unpublished check");
+            for (AbstractInsnNode instruction : node.instructions) {
+                assertNotEquals(Opcodes.ATHROW, instruction.getOpcode(), edge + ": a bare throw");
+            }
+        }
+        MethodNode require = delivery.methods.stream()
+                .filter(m -> m.name.equals("requirePhysicalMain")).findFirst().orElseThrow();
+        int check = callIndex(require, mainCheck, "isPhysicalServerThread");
+        int publish = callIndex(require, DELIVERY, "publishFatalPreserving");
+        int rethrow = callIndex(require, "com/axalotl/fabrolia/common/regions/FailStops", "rethrow");
+        assertTrue(check >= 0 && check < publish && publish < rethrow, "check -> publish -> rethrow");
         int beginDisconnected = callIndex(begin, PLAYER, "hasDisconnected");
         int beginRetire = callIndex(begin, DELIVERY, "retireListener");
         int lookup = callIndex(begin, MAP, "get");

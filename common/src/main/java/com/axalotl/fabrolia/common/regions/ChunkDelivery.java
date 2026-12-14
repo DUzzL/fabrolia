@@ -953,10 +953,19 @@ public final class ChunkDelivery {
      * listener and chunk sender. Retire this session now, as a disconnect would.
      */
     public static void leaveForConfiguration(ServerPlayer p) {
-        if (!RegionalPlayerEntityTicksV2.isPhysicalServerThread(p.level().getServer())) {
-            throw new IllegalStateException("chunk-delivery reconfiguration retirement entered off physical Main");
-        }
+        requirePhysicalMain(p.level().getServer(),
+                "chunk-delivery reconfiguration retirement entered off physical Main");
         quit(p);
+    }
+
+    /**
+     * Session creation, rebinding, level transitions and retirement are physical-Main
+     * edges. Off Main: publish the fatal, then rethrow. A bare throw could be swallowed
+     * by a vanilla future callback on the way and the server would run on torn.
+     */
+    private static void requirePhysicalMain(net.minecraft.server.MinecraftServer server, String what) {
+        if (RegionalPlayerEntityTicksV2.isPhysicalServerThread(server)) return;
+        FailStops.<RuntimeException>rethrow(publishFatalPreserving(new IllegalStateException(what)));
     }
 
     /**
@@ -1028,6 +1037,9 @@ public final class ChunkDelivery {
      * so it keeps the session and rebinds it to the new player here.
      */
     public static void beginTrackingLevel(ServerPlayer player, ServerLevel level) {
+        // Every branch is a Main edge: creation, retirement, the respawn rebind and the
+        // level transition all mutate Main-owned session state.
+        requirePhysicalMain(level.getServer(), "chunk-delivery membership entered off physical Main");
         ServerGamePacketListenerImpl listener = player.connection;
         // Vanilla would fail on the first mark of a player without a listener;
         // there is nothing to deliver to.
@@ -1069,11 +1081,7 @@ public final class ChunkDelivery {
             retireListener(listener);
             return null;
         }
-        if (!RegionalPlayerEntityTicksV2.isPhysicalServerThread(server)) {
-            FailStops.<RuntimeException>rethrow(publishFatalPreserving(
-                    new IllegalStateException("chunk-delivery session created off physical Main")));
-            return null;
-        }
+        requirePhysicalMain(server, "chunk-delivery session created off physical Main");
         // Born in the player's level, also when this membership is not that level.
         return PLAYERS.computeIfAbsent(listener,
                 ignored -> new PlayerState(player, CONN_GENS.incrementAndGet()));
@@ -1081,10 +1089,7 @@ public final class ChunkDelivery {
 
     private static void changeLevel(PlayerState ps, ServerLevel lvl) {
         if (ps.level != null) {
-            if (!RegionalPlayerEntityTicksV2.isPhysicalServerThread(lvl.getServer())) {
-                throw new IllegalStateException(
-                        "chunk-delivery level transition entered off physical Main");
-            }
+            requirePhysicalMain(lvl.getServer(), "chunk-delivery level transition entered off physical Main");
             // dimension change: everything from the old level is obsolete —
             // retire by generation, not by thread timing: the trackingGen
             // bump invalidates in-flight work even before the sweep lands.
