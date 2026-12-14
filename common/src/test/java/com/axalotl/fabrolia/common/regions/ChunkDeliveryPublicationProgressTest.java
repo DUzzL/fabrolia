@@ -237,9 +237,14 @@ class ChunkDeliveryPublicationProgressTest {
 
             // switchToConfig: removePlayerFromWorld detached the player, then the hook retires.
             field(ServerPlayer.class, "disconnected").setBoolean(fixture.player, true);
-            assertThrows(IllegalStateException.class,
+            var offMain = assertThrows(IllegalStateException.class,
                     () -> ChunkDelivery.leaveForConfiguration(fixture.player),
                     "retirement mutates Main-owned batch obligations");
+            assertSame(offMain, field(RegionScheduler.class, "orphanFatalFailure").get(null),
+                    "the off-Main retirement publishes its fatal before the rethrow");
+            fixture.clearFatal();
+            assertSame(fixture.state, fixture.players().get(fixture.listener), "a refused retirement changes nothing");
+            assertFalse(fixture.state.closed);
             fixture.physicalMain(fixture.level);
             ChunkDelivery.leaveForConfiguration(fixture.player);
             assertTrue(fixture.state.closed);
@@ -433,6 +438,32 @@ class ChunkDeliveryPublicationProgressTest {
     }
 
     @Test
+    void aMembershipOfAnotherLevelOpensTheSessionInThePlayersLevelWithoutATransition() throws Exception {
+        try (Fixture fixture = new Fixture()) {
+            // A captured Nether join replayed after the player moved on, or a mod's membership
+            // of a map the player is not in: the session is born in the player's level, and a
+            // membership of another level neither rebinds nor switches it.
+            TestLevel elsewhere = fixture.allocate(TestLevel.class);
+            fixture.physicalMain(elsewhere);
+            TestPlayer stranger = fixture.returningPlayer(fixture.allocateListener());
+            ChunkDelivery.beginTrackingLevel(stranger, elsewhere);
+            ChunkDelivery.PlayerState session = fixture.players().get(stranger.connection);
+            assertNotNull(session);
+            assertSame(fixture.level, session.level, "born in the player's level");
+            long trackingGen = session.trackingGen.get();
+            ChunkDelivery.track(stranger, fixture.chunk);
+            ChunkDelivery.Rec live = session.records.get(fixture.chunk.position.pack());
+            assertNotNull(live);
+            ChunkDelivery.beginTrackingLevel(stranger, elsewhere);
+            assertSame(fixture.level, session.level, "no transition to a level the player is not in");
+            assertEquals(trackingGen, session.trackingGen.get());
+            assertFalse(live.isTerminal());
+            assertNull(field(RegionScheduler.class, "orphanFatalFailure").get(null));
+            ChunkDelivery.quit(stranger);
+        }
+    }
+
+    @Test
     void aMembershipOfADisconnectedPlayerRetiresItsExistingSession() throws Exception {
         try (Fixture fixture = new Fixture()) {
             // A tracked player left the world without onDisconnect (a mod calling disconnect()),
@@ -505,6 +536,13 @@ class ChunkDeliveryPublicationProgressTest {
             replacement.localLevel = fixture.level;
             replacement.connection = fixture.listener;
             field(Entity.class, "uuid").set(replacement, fixture.player.getUUID());
+            // The rebind is a Main edge too: off Main it publishes a fatal and changes nothing.
+            var offMain = assertThrows(IllegalStateException.class,
+                    () -> ChunkDelivery.beginTrackingLevel(replacement, fixture.level));
+            assertSame(offMain, field(RegionScheduler.class, "orphanFatalFailure").get(null));
+            fixture.clearFatal();
+            assertSame(fixture.player, fixture.state.player, "a refused rebind changes nothing");
+            fixture.physicalMain(fixture.level);
             // PlayerList adds the replacement before the packet listener swaps its player field.
             ChunkDelivery.beginTrackingLevel(replacement, fixture.level);
             ChunkDelivery.track(replacement, fixture.chunk);
@@ -532,6 +570,7 @@ class ChunkDeliveryPublicationProgressTest {
             // Vanilla's removal dropped the old view, then the replacement joined its map.
             assertTrue(ChunkDelivery.untrack(fixture.player, fixture.chunk.position));
             assertTrue(sentToOld.isTerminal());
+            fixture.physicalMain(fixture.level);
             ChunkDelivery.beginTrackingLevel(replacement, fixture.level);
             fixture.listener.player = replacement;
             ChunkDelivery.track(replacement, fixture.chunk);
@@ -637,6 +676,10 @@ class ChunkDeliveryPublicationProgressTest {
                 worker.join(5_000);
                 assertFalse(worker.isAlive());
             }
+            // The worker's membership and its level-changing mark both published a fatal
+            // (vanilla future callbacks would swallow a bare throw).
+            assertNotNull(field(RegionScheduler.class, "orphanFatalFailure").get(null));
+            fixture.clearFatal();
 
             assertEquals(ChunkDelivery.St.ENQUEUED, old.st, "a refused worker must not start the sweep");
             assertTrue(ChunkDelivery.isPending(fixture.player, unsent.position.pack()));
