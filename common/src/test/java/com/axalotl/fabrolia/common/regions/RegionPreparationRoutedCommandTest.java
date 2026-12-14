@@ -1051,29 +1051,19 @@ class RegionPreparationRoutedCommandTest {
     }
 
     /**
-     * FIX11 c2 (B1): a run longer than the optional yield bound, while a reader of another island
-     * waits for the lock. The chain sets a score to 1 and then to 2; vanilla runs it whole, so the
-     * reader sees 0 or 2. By default the run does not yield and the reader sees 2. With the
-     * yield set ({@code fabrolia.d12.runYieldMicros}, the c2 work-in-progress default of 2000 µs)
-     * or per command ({@code runHold} off, c1) the reader gets in between the two blocks and sees 1.
+     * FIX11 c2 (B1): a run while a reader of another island waits for the lock. The chain sets a
+     * score to 1 and then to 2; vanilla runs it whole, so the reader sees 0 or 2. By default the
+     * run holds the write lock and the reader sees 2; per command ({@code runHold} off, c1) the
+     * reader gets in between the two blocks and sees 1.
      */
     @Test
     void aReaderOfAnotherIslandSeesARunWhole() throws Exception {
         org.junit.jupiter.api.Assumptions.assumeTrue(CommandState.ENABLED && CommandState.RUN_HOLD);
-        long previous = CommandState.RUN_YIELD_NANOS;
         try {
-            assertEquals(0L, previous, "no yield by default");
-            long yields0 = CommandState.RUN_YIELDS.sum();
             assertEquals(2, readerAgainstALongRun(), "the reader sees the run whole");
-            assertEquals(yields0, CommandState.RUN_YIELDS.sum());
-            CommandState.RUN_YIELD_NANOS = 2_000_000L;
-            assertEquals(1, readerAgainstALongRun(), "the yield shows the reader a half-done chain");
-            assertEquals(yields0 + 1, CommandState.RUN_YIELDS.sum());
-            CommandState.RUN_YIELD_NANOS = previous;
             CommandState.RUN_HOLD = false;
             assertEquals(1, readerAgainstALongRun(), "per command, the reader sees a half-done chain (B1)");
         } finally {
-            CommandState.RUN_YIELD_NANOS = previous;
             CommandState.RUN_HOLD = true;
         }
     }
