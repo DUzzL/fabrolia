@@ -67,7 +67,7 @@ class ReconfigurationDepartureTest {
             List<String> issued = new ArrayList<>();
             f.entity.lease.setArrivalPending(true);
             try {
-                ReconfigurationDeparture.run(f.server, leaving, () -> {
+                ReconfigurationDeparture.run(f.server, leaving.connection, () -> {
                     removeThroughTransformedBody(f.tracker, leaving, issued);
                     issued.add("start_configuration");
                 });
@@ -99,7 +99,7 @@ class ReconfigurationDepartureTest {
                 f.tracker.fabrolia$cancelIslandPairing(viewer);
                 // Another player's reconfiguration does not change this viewer's removal.
                 GuardedPlayer leaving = f.player();
-                ReconfigurationDeparture.run(f.server, leaving, () -> assertTrue(
+                ReconfigurationDeparture.run(f.server, leaving.connection, () -> assertTrue(
                         IslandEntityTracking.stageRemovalIfOwned(f.tracker, viewer)));
             } finally {
                 f.entity.lease.setArrivalPending(false);
@@ -113,7 +113,7 @@ class ReconfigurationDepartureTest {
             GuardedPlayer leaving = f.player();
             GuardedPlayer other = f.player();
             AtomicBoolean ran = new AtomicBoolean();
-            ReconfigurationDeparture.run(f.server, leaving, () -> {
+            ReconfigurationDeparture.run(f.server, leaving.connection, () -> {
                 assertTrue(ReconfigurationDeparture.commitsRemovalNow(leaving));
                 assertFalse(ReconfigurationDeparture.commitsRemovalNow(other));
                 assertFalse(ReconfigurationDeparture.commitsRemovalNow(null));
@@ -124,7 +124,7 @@ class ReconfigurationDepartureTest {
 
             RuntimeException thrown = new IllegalStateException("body failed");
             Throwable seen = assertThrows(Throwable.class,
-                    () -> ReconfigurationDeparture.run(f.server, leaving, () -> { throw thrown; }));
+                    () -> ReconfigurationDeparture.run(f.server, leaving.connection, () -> { throw thrown; }));
             assertSame(thrown, seen, "the body's own failure propagates");
             field(RegionScheduler.class, "orphanFatalFailure").set(null, null);
             assertFalse(ReconfigurationDeparture.commitsRemovalNow(leaving), "a failed body ends the scope too");
@@ -138,15 +138,15 @@ class ReconfigurationDepartureTest {
             AtomicBoolean ran = new AtomicBoolean();
             field(MinecraftServer.class, "serverThread").set(f.server, new Thread(() -> { }));
             assertThrows(IllegalStateException.class,
-                    () -> ReconfigurationDeparture.run(f.server, leaving, () -> ran.set(true)));
+                    () -> ReconfigurationDeparture.run(f.server, leaving.connection, () -> ran.set(true)));
             assertFalse(ran.get(), "off physical Main the body does not run");
             field(RegionScheduler.class, "orphanFatalFailure").set(null, null);
 
             field(MinecraftServer.class, "serverThread").set(f.server, Thread.currentThread());
             AtomicBoolean nestedRan = new AtomicBoolean();
             GuardedPlayer second = f.player();
-            assertThrows(IllegalStateException.class, () -> ReconfigurationDeparture.run(f.server, leaving,
-                    () -> ReconfigurationDeparture.run(f.server, second, () -> nestedRan.set(true))));
+            assertThrows(IllegalStateException.class, () -> ReconfigurationDeparture.run(f.server, leaving.connection,
+                    () -> ReconfigurationDeparture.run(f.server, second.connection, () -> nestedRan.set(true))));
             assertFalse(nestedRan.get(), "a nested reconfiguration body does not run");
             field(RegionScheduler.class, "orphanFatalFailure").set(null, null);
         }
@@ -169,6 +169,12 @@ class ReconfigurationDepartureTest {
                 "off the loop the switch task enters the outbox FIFO");
         assertFalse(connection.contains("fabrolia$publishBeforeProtocolSwitch"),
                 "no drain posted ahead of an asynchronous switch");
+
+        String departure = source("regions/ReconfigurationDeparture.java");
+        int defer = departure.indexOf("NetherPortalPlayerAccess.deferReconfiguration(listener, () -> run(server, listener, body))");
+        int fence = departure.indexOf("IslandCommands.quiesceAllExcept(null)");
+        assertTrue(defer > 0 && defer < fence,
+                "a player in an entered Nether transfer is deferred before anything is taken or written");
 
         String tracking = source("regions/IslandEntityTracking.java");
         int stage = tracking.indexOf("public static boolean stageRemovalIfOwned(");
