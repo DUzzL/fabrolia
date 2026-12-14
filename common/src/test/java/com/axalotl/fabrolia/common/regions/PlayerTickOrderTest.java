@@ -167,15 +167,15 @@ class PlayerTickOrderTest {
     @Test
     void routedBodiesObservePlayersOnlyWhenTheirCommandCan() {
         PlayerObservation.resetForTest();
-        IslandCommands.Invocation marker = new IslandCommands.Invocation("command_block", null, 1, 99,
+        IslandCommands.Invocation marker = new IslandCommands.Invocation("command_block", 1,
                 "kill @e[type=minecraft:marker,tag=x,limit=1]");
         assertFalse(PlayerTickOrder.observes(marker));
         assertEquals(2, marker.observesPlayers, "a fixed verdict is kept");
-        IslandCommands.Invocation name = new IslandCommands.Invocation("command_block", null, 1, 99,
+        IslandCommands.Invocation name = new IslandCommands.Invocation("command_block", 1,
                 "scoreboard players get Bot1 f11pt");
         assertFalse(PlayerTickOrder.observes(name));
         assertEquals(0, name.observesPlayers, "a bare name is checked again (the player can log in)");
-        IslandCommands.Invocation fn = new IslandCommands.Invocation("function", null, 1, 99, "function head");
+        IslandCommands.Invocation fn = new IslandCommands.Invocation("function", 1, "function head");
         assertTrue(PlayerTickOrder.observes(fn), "an escalated function pass always can");
         IslandRegistry.PIsland island = island(3, 99);
         PlayerTickOrder.noteRouted(island, marker);
@@ -186,7 +186,7 @@ class PlayerTickOrderTest {
 
     @Test
     void deferralWithoutLevelsNeverHoldsABody() {
-        IslandCommands.Invocation fn = new IslandCommands.Invocation("function", null, 1, 99, "function head");
+        IslandCommands.Invocation fn = new IslandCommands.Invocation("function", 1, "function head");
         long defers0 = PlayerTickOrder.DEFERS.sum();
         assertFalse(PlayerTickOrder.deferRouted(fn, 100, System.nanoTime()), "no island with players");
         assertFalse(PlayerTickOrder.mustWaitForPlayers(fn, 100));

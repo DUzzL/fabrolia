@@ -59,7 +59,7 @@ class RoutedDrainUntilTest {
     }
 
     private Object enqueue(String name, List<String> ran, long busyNanos) throws Exception {
-        IslandCommands.Invocation inv = new IslandCommands.Invocation("island_task", null, -1, 0, name);
+        IslandCommands.Invocation inv = new IslandCommands.Invocation("island_task", -1, name);
         Object fut = routedResult.newInstance();
         BooleanSupplier body = () -> {
             ran.add(name);
@@ -103,7 +103,7 @@ class RoutedDrainUntilTest {
         try {
             assertTrue(ready.await(2, java.util.concurrent.TimeUnit.SECONDS));
             for (var island : List.of(first, second)) {
-                var inv = new IslandCommands.Invocation("entity_tick", null, island.id, 0, "ridden tree");
+                var inv = new IslandCommands.Invocation("entity_tick", island.id, "ridden tree");
                 inv.riddenLend = true;
                 inv.observesPlayers = 2;
                 inv.movesPlayers = 2;
