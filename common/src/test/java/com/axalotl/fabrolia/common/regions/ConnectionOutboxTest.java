@@ -123,6 +123,61 @@ class ConnectionOutboxTest {
         assertEquals(List.of("w1", "close"), wire);
     }
 
+    /**
+     * 26.4 {@code Connection.setupOutboundProtocol} posts its pipeline task and returns
+     * without waiting. Invariant: an off-loop protocol switch reaches the loop after every
+     * operation of its connection issued before it (held worker sends included) and before
+     * every operation issued after it, like vanilla's own FIFO of per-packet tasks and the
+     * switch's write task. A drain posted ahead of the switch (the old
+     * {@code publishBeforeDirect} shape) ran the later feedback ahead of the switch:
+     * [w1, start, feedback, switch].
+     */
+    @Test
+    @Timeout(30)
+    void offLoopProtocolSwitchKeepsItsPlaceBetweenTheOperationsAroundIt() throws Exception {
+        ManualLoop loop = new ManualLoop();
+        ConnectionOutbox outbox = new ConnectionOutbox();
+        List<String> wire = new ArrayList<>();
+        var promise = ImmediateEventExecutor.INSTANCE.<Void>newPromise();
+        try (WorkerDriver worker = new WorkerDriver()) {
+            worker.call(() -> {
+                worker.scope().open();
+                outbox.offer(loop, () -> wire.add("w1"), false, true);
+            });
+            outbox.offer(loop, () -> wire.add("start"), false, false);
+            outbox.offerChannelOperation(loop, () -> {
+                wire.add("switch");
+                return ImmediateEventExecutor.INSTANCE.newSucceededFuture(null);
+            }, promise);
+            assertTrue(loop.lastWasEager(), "the switch wakes the loop now");
+            assertFalse(promise.isDone(), "the switch has not run yet");
+            outbox.offer(loop, () -> wire.add("feedback"), false, false);
+            worker.call(() -> worker.scope().close());
+        }
+        loop.runAll();
+        assertEquals(List.of("w1", "start", "switch", "feedback"), wire);
+        assertTrue(promise.isSuccess(), "the returned future completes with the switch's write");
+    }
+
+    @Test
+    @Timeout(30)
+    void failingChannelOperationFailsItsPromiseAndTheDrainGoesOn() {
+        ManualLoop loop = new ManualLoop();
+        ConnectionOutbox outbox = new ConnectionOutbox();
+        List<String> wire = new ArrayList<>();
+        var thrown = new IllegalStateException("pipeline task failed");
+        var failed = ImmediateEventExecutor.INSTANCE.<Void>newPromise();
+        var refused = ImmediateEventExecutor.INSTANCE.<Void>newPromise();
+        outbox.offerChannelOperation(loop, () -> { throw thrown; }, failed);
+        outbox.offerChannelOperation(loop,
+                () -> ImmediateEventExecutor.INSTANCE.<Void>newFailedFuture(thrown), refused);
+        outbox.offer(loop, () -> wire.add("after"), true, false);
+        loop.runAll();
+        org.junit.jupiter.api.Assertions.assertSame(thrown, failed.cause());
+        org.junit.jupiter.api.Assertions.assertSame(thrown, refused.cause());
+        assertEquals(List.of("after"), wire);
+    }
+
     @Test
     @Timeout(30)
     void flushingSendBehindALazilyQueuedDrainWakesTheLoop() {
@@ -366,7 +421,7 @@ class ConnectionOutboxTest {
 
     /**
      * Real loop, real races: four worker steps and Main issue sends, flushes, ordered
-     * tasks and synchronous direct operations. Every operation issued
+     * tasks, synchronous direct operations and asynchronous protocol switches. Every operation issued
      * under {@code causalLock} is ordered after the previous one (happens-before through
      * the monitor); the loop must observe them in exactly that order, and every thread's
      * own operations in its program order.
@@ -449,11 +504,18 @@ class ConnectionOutboxTest {
         switch (kind) {
             case 0 -> outbox.execute(loop, record);
             case 1 -> {
-                // A synchronous direct Channel operation (protocol switch): the caller
-                // waits for it, so nothing it issues later can be drained before it.
+                // A synchronous direct Channel operation: the caller waits for it, so
+                // nothing it issues later can be drained before it.
                 outbox.publishBeforeDirect(loop);
                 Future<?> direct = loop.submit(record);
                 direct.sync();
+            }
+            case 4 -> {
+                // An asynchronous protocol switch (26.4): its caller does not wait.
+                outbox.offerChannelOperation(loop, () -> {
+                    record.run();
+                    return loop.newSucceededFuture(null);
+                }, loop.newPromise());
             }
             case 2 -> outbox.offer(loop, record, true, false);
             case 3 -> outbox.offer(loop, record, false, true);
