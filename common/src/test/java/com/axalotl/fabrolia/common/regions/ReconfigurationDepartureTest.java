@@ -725,6 +725,11 @@ class ReconfigurationDepartureTest {
         final Object priorActive = field(RegionScheduler.class, "active").get(null);
         final Object priorServer = field(RegionScheduler.class, "server").get(null);
         final Object priorFailure = field(RegionScheduler.class, "orphanFatalFailure").get(null);
+        final java.util.Deque<?> mainTracking = (java.util.Deque<?>) field(RegionScheduler.class, "MAIN_TRACKING").get(null);
+        final List<?> priorMainTracking = List.copyOf(mainTracking);
+        final AtomicBoolean drainScheduled =
+                (AtomicBoolean) field(RegionScheduler.class, "MAIN_TRACKING_DRAIN_SCHEDULED").get(null);
+        final boolean priorDrainScheduled = drainScheduled.get();
         final MinecraftServer server = (MinecraftServer) unsafe.allocateInstance(TestDedicatedServer.class);
         final ServerLevel level = (ServerLevel) unsafe.allocateInstance(ServerLevel.class);
         final GuardedFrame entity;
@@ -817,6 +822,11 @@ class ReconfigurationDepartureTest {
                 field(RegionScheduler.class, "active").set(null, priorActive);
                 field(RegionScheduler.class, "server").set(null, priorServer);
                 field(RegionScheduler.class, "orphanFatalFailure").set(null, priorFailure);
+                // A staged publication went to the shared Main tracking queue, and its drain task to
+                // this fixture's server, which never runs it. Leave the queue and its drain flag as
+                // found, or a later test's publication waits behind a drain that never comes.
+                mainTracking.retainAll(priorMainTracking);
+                drainScheduled.set(priorDrainScheduled);
             }
         }
     }
