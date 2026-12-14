@@ -129,6 +129,66 @@ class ReconfigurationDepartureTest {
         }
     }
 
+    /**
+     * Invariant: a departure delivered behind a Nether transfer runs only after one completed
+     * listener tick (that tick owes the teleport's health/experience resend, which must precede
+     * StartConfiguration), as a queued Main task rather than inside the tick, and an exit of the
+     * same listener accepted after it stays behind it.
+     */
+    @Test
+    void deliveredDepartureWaitsForOneCompletedListenerTickAndKeepsLaterExitsBehindIt() throws Exception {
+        try (Fixture f = new Fixture()) {
+            TestListener listener = (TestListener) f.player().connection;
+            List<String> ran = new ArrayList<>();
+            ReconfigurationDeparture.park(f.server, listener, () -> ran.add("departure"));
+            assertTrue(ReconfigurationDeparture.parkBehind(listener, () -> ran.add("disconnect")));
+            ReconfigurationDeparture.afterListenerTick(listener);
+            assertEquals(0, runPendingMainTasks(f.server), "no listener tick completed since the park");
+            assertTrue(ran.isEmpty());
+            listener.ticks++;
+            ReconfigurationDeparture.afterListenerTick(listener);
+            assertTrue(ran.isEmpty(), "never inside the releasing tick");
+            ReconfigurationDeparture.afterListenerTick(listener);
+            assertEquals(1, runPendingMainTasks(f.server), "posted to Main once");
+            assertEquals(List.of("departure", "disconnect"), ran, "acceptance order");
+            assertFalse(ReconfigurationDeparture.parkBehind(listener, () -> ran.add("late")), "nothing left parked");
+        }
+    }
+
+    /** A disconnect of a listener with a parked departure runs that departure first. */
+    @Test
+    void disconnectRunsAParkedDepartureFirstAndAClosedConnectionDoesNotPark() throws Exception {
+        try (Fixture f = new Fixture()) {
+            TestListener listener = (TestListener) f.player().connection;
+            List<String> ran = new ArrayList<>();
+            ReconfigurationDeparture.park(f.server, listener, () -> ran.add("departure"));
+            ReconfigurationDeparture.runParkedBeforeDisconnect(listener);
+            assertEquals(List.of("departure"), ran);
+            assertFalse(ReconfigurationDeparture.parkBehind(listener, () -> {}));
+            listener.connected = false;
+            ReconfigurationDeparture.park(f.server, listener, () -> ran.add("closed"));
+            assertEquals(List.of("departure", "closed"), ran, "no tick comes for a closed connection");
+            assertEquals(0, runPendingMainTasks(f.server));
+        }
+    }
+
+    /** A later switchToConfig of the same listener queues behind a parked departure instead of overtaking it. */
+    @Test
+    void laterReconfigurationQueuesBehindAParkedDeparture() throws Exception {
+        try (Fixture f = new Fixture()) {
+            GuardedPlayer leaving = f.player();
+            TestListener listener = (TestListener) leaving.connection;
+            List<String> ran = new ArrayList<>();
+            ReconfigurationDeparture.park(f.server, listener, () -> ran.add("first"));
+            ReconfigurationDeparture.run(f.server, listener, () -> ran.add("second"), server -> List.of());
+            assertTrue(ran.isEmpty(), "the later departure does not overtake");
+            listener.ticks++;
+            ReconfigurationDeparture.afterListenerTick(listener);
+            runPendingMainTasks(f.server);
+            assertEquals(List.of("first", "second"), ran);
+        }
+    }
+
     /** Control: outside the leaving viewer's reconfiguration the same removal is staged. */
     @Test
     void outsideItsReconfigurationTheSameRemovalIsStaged() throws Exception {
@@ -216,10 +276,20 @@ class ReconfigurationDepartureTest {
                 "no drain posted ahead of an asynchronous switch");
 
         String departure = source("regions/ReconfigurationDeparture.java");
-        int defer = departure.indexOf("NetherPortalPlayerAccess.deferReconfiguration(listener, () -> run(server, listener, body, trackers))");
+        int defer = departure.indexOf("NetherPortalPlayerAccess.deferReconfiguration(listener, () -> park(server, listener, again))");
         int fence = departure.indexOf("IslandCommands.quiesceAllExcept(null)");
         assertTrue(defer > 0 && defer < fence,
                 "a player in an entered Nether transfer is deferred before anything is taken or written");
+
+        assertTrue(listener.contains("ReconfigurationDeparture.afterListenerTick(") && listener.contains("method = \"tick()V\""),
+                "the end of every listener tick may release a parked departure");
+        int disconnect = listener.indexOf("fabrolia$scopePhysicalMainDisconnect");
+        assertTrue(disconnect > 0 && listener.indexOf("runParkedBeforeDisconnect(listener)", disconnect)
+                        < listener.indexOf("runPhysicalMainDisconnect(", disconnect),
+                "a disconnect runs a parked departure first");
+        String nether = source("regions/NetherPortalPlayerAccess.java");
+        assertTrue(nether.contains("ReconfigurationDeparture.parkBehind(disconnect.listener, disconnect.body)"),
+                "the reservation delivers a later exit behind a parked departure");
 
         String tracking = source("regions/IslandEntityTracking.java");
         int stage = tracking.indexOf("public static boolean stageRemovalIfOwned(");
@@ -263,6 +333,24 @@ class ReconfigurationDepartureTest {
         @Override public EntityTickLease fabrolia$tickLease() { return lease; }
         @Override public byte fabrolia$getSyncCache() { return 0; }
         @Override public void fabrolia$setSyncCache(byte value) {}
+    }
+
+    /** A listener with the duck the departure reads: tick counter and connection state. */
+    private static final class TestListener extends ServerGamePacketListenerImpl
+            implements ReconfigurationDeparture.ListenerTicks {
+        int ticks;
+        boolean connected;
+        private TestListener() { super(null, null, null, null); }
+        @Override public int fabrolia$listenerTickCount() { return ticks; }
+        @Override public boolean fabrolia$listenerConnected() { return connected; }
+    }
+
+    private static int runPendingMainTasks(MinecraftServer server) throws Exception {
+        var queue = (java.util.Queue<?>) field(net.minecraft.util.thread.BlockableEventLoop.class,
+                "pendingRunnables").get(server);
+        int ran = 0;
+        for (Object task; (task = queue.poll()) != null; ran++) ((Runnable) task).run();
+        return ran;
     }
 
     /** The mixin's own staging and wrapper code over a recording tracker. */
@@ -342,7 +430,8 @@ class ReconfigurationDepartureTest {
             field(Entity.class, "level").set(player, level);
             field(Entity.class, "passengers").set(player, ImmutableList.of());
             player.lease = new EntityTickLease();
-            var listener = (ServerGamePacketListenerImpl) unsafe.allocateInstance(ServerGamePacketListenerImpl.class);
+            var listener = (TestListener) unsafe.allocateInstance(TestListener.class);
+            listener.connected = true;
             listener.player = player;
             player.connection = listener;
             return player;
