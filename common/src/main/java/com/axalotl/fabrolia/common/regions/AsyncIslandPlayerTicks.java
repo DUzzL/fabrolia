@@ -1681,14 +1681,17 @@ public final class AsyncIslandPlayerTicks {
     /**
      * Stop settling, state lock: moves the listener's command markers that wait ahead of the
      * transferred late half {@code pending} to just behind its marker, in their order. Every other
-     * entry keeps its place. Only while the turn is back on Main and no handler of the listener
-     * runs. Returns whether any moved.
+     * entry keeps its place. Only while the turn is back on Main, no handler of the listener runs
+     * and neither an entity ordinal nor a Nether transfer holds the FIFO (then the late half stays
+     * open, as documented at {@link #settleOwnWorkAtStop}). Returns whether any moved.
      */
     private static boolean moveCommandsBehindLateHalfAtStopLocked(
             PlayerState state, ServerGamePacketListenerImpl listener, PendingLate pending) {
         InboundPacket marker = pending.mainListenerMarker;
         if (marker == null || state.listenerGate != listener || state.mainIngressHandlerActive
-                || state.session.view().phase() != IslandPlayerTurnSession.Phase.MAIN) {
+                || state.session.view().phase() != IslandPlayerTurnSession.Phase.MAIN
+                || state.activeMainEntityFallback != null || state.mainEntityFallbackPending
+                || state.netherReservation != null) {
             return false;
         }
         java.util.ArrayList<InboundPacket> commands = new java.util.ArrayList<>();

@@ -1906,6 +1906,9 @@ final class AsyncIslandPlayerLifecycleWiringTest {
                         // The command's own server.execute slot, still queued at the stop.
                         f.mainTasks.add(new TickTask(0, command[0]));
                         try {
+                            if (closerFirst && !ingressRan) {
+                                assertNoCommandMoveWhileAnEntityOrdinalHoldsTheFifo(state, listener);
+                            }
                             set(MinecraftServer.class, server, "tickRateManager",
                                     unsafe().allocateInstance(net.minecraft.server.ServerTickRateManager.class));
                             exposeAtStop(server, kickedBefore ? List.of() : List.of(f.player), List.of(wire));
@@ -1951,6 +1954,35 @@ final class AsyncIslandPlayerLifecycleWiringTest {
             }
         } finally {
             AsyncIslandPlayerTicks.classifyAsRealPlayerForTest(null);
+        }
+    }
+
+    /**
+     * Review p5sc finding 1: while an entity ordinal holds the FIFO (here simulated as active on the
+     * Main ingress), the stop settling moves no command behind the late half; the late half stays
+     * open for the caller to report. The turn is otherwise eligible (back on Main, no handler
+     * running), so only the held FIFO refuses the move. The field is restored before the stop.
+     */
+    private static void assertNoCommandMoveWhileAnEntityOrdinalHoldsTheFifo(
+            AsyncIslandPlayerTicks.PlayerState state, ServerGamePacketListenerImpl listener) throws Exception {
+        var move = AsyncIslandPlayerTicks.class.getDeclaredMethod("moveCommandsBehindLateHalfAtStopLocked",
+                AsyncIslandPlayerTicks.PlayerState.class, ServerGamePacketListenerImpl.class,
+                AsyncIslandPlayerTicks.PendingLate.class);
+        move.setAccessible(true);
+        synchronized (state) {
+            assertEquals(IslandPlayerTurnSession.Phase.MAIN, state.session.view().phase());
+            assertSame(listener, state.listenerGate);
+            assertFalse(state.mainIngressHandlerActive);
+            assertNull(state.activeMainEntityFallback);
+            var before = new ArrayList<>(state.mainIngress);
+            state.activeMainEntityFallback = before.get(before.size() - 1);
+            try {
+                assertEquals(false, move.invoke(null, state, listener, state.pendingRealLate),
+                        "no command moves while an entity ordinal holds the FIFO");
+            } finally {
+                state.activeMainEntityFallback = null;
+            }
+            assertEquals(before, new ArrayList<>(state.mainIngress), "the FIFO keeps its order");
         }
     }
 
