@@ -226,7 +226,6 @@ public final class RegionTaskFanIn {
             if (duplicateFailure != null) recordFailure(duplicateFailure);
             if (!started) return;
             Throwable failure = null;
-            Region previousEntityBody = RegionWorkerThread.suspendParallelEntityBody();
             try {
                 // NEW -> RUNNING is protected by the fan-in monitor, not by
                 // the scheduler lifecycle lock.  Atomically admit the actual
@@ -237,8 +236,6 @@ public final class RegionTaskFanIn {
             } catch (Throwable thrown) {
                 recordFailure(thrown);
                 failure = thrown;
-            } finally {
-                RegionWorkerThread.restoreParallelEntityBody(previousEntityBody);
             }
             if (failure == null) {
                 try {

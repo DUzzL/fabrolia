@@ -383,7 +383,7 @@ public final class IslandCommands {
         IslandRegistry.PIsland owner = domain == null ? null : domain.owner;
         if (owner != null && !owner.retired && owner.domainLevel() == level && owner.domain == domain
                 && owner.unitClaim.get() && owner.claimHolder == worker
-                && (worker.currentRegion == null && domain.entityPending.get() == 0
+                && (worker.currentRegion == null
                     || IslandEntityPhaseScope.owns(worker.currentRegion))) return owner;
         return null;
     }

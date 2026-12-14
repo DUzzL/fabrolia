@@ -29,7 +29,7 @@ class IslandEntityPhaseModeTest {
     void noCallbackLendsTheCoordinatorsClaimsBetweenDispatchAndItsJoin() throws Exception {
         String unit = source("common/src/main/java/com/axalotl/fabrolia/common/regions/IslandTickUnit.java");
         int start = unit.indexOf("me.islandDispatchInFlight = true;");
-        int dispatch = unit.indexOf("rs.dispatchEntityPhase(d, members, false);", start);
+        int dispatch = unit.indexOf("rs.dispatchEntityPhase(d, members);", start);
         int suspend = unit.indexOf("suspendAtBarrier(me, new BarrierJoin(", dispatch);
         int barrier = unit.indexOf("awaitEntityBarrier(rs, island, d, members, barrier);", suspend);
         int end = unit.indexOf("me.islandDispatchInFlight = previousDispatch;", barrier);

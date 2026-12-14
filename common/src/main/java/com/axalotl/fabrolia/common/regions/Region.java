@@ -72,15 +72,6 @@ public final class Region {
      *  queued for the next epoch instead of wedging the color DAG). */
     public volatile long groupedEpoch;
 
-    /** R5 event scheduler: epoch of the last ENTITY-phase ready-lane push. CAS-gated so
-     *  the dispatch seed and concurrent markDone re-arms push a region at most once per
-     *  epoch (the push itself is duplicate-tolerant; the gate just bounds churn). */
-    public final AtomicLong entityEnqueuedEpoch = new AtomicLong(-1L);
-
-    /** R5 event scheduler: epoch whose barrier decrement this region has contributed.
-     *  CAS winner decrements {@code RegionizedServer.entityPending} exactly once. */
-    public final AtomicLong entityBarrierEpoch = new AtomicLong(-1L);
-
     /** F1 islands: count of FULL-or-better chunks in this cell, maintained
      *  from ChunkMap.updateChunkScheduling crossings (main thread). A region
      *  with zero full chunks conducts nothing — blocks there can't be read
@@ -704,8 +695,6 @@ public final class Region {
         doneEpoch = baselineEpoch;
         groupedEpoch = baselineEpoch;
         entityEpoch = baselineEpoch;
-        entityEnqueuedEpoch.set(baselineEpoch);
-        entityBarrierEpoch.set(baselineEpoch);
         // Volatile publication is last: map readers see one coherent baseline.
         domain = target;
     }
@@ -729,8 +718,6 @@ public final class Region {
         doneEpoch = baselineEpoch;
         groupedEpoch = baselineEpoch;
         entityEpoch = baselineEpoch;
-        entityEnqueuedEpoch.set(baselineEpoch);
-        entityBarrierEpoch.set(baselineEpoch);
         // Volatile publication is LAST: any delayed old-domain claimant which
         // acquires after seal release sees the complete new baseline.
         domain = target;

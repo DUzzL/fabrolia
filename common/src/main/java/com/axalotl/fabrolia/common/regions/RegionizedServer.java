@@ -151,30 +151,6 @@ public final class RegionizedServer {
         return globalDomain;
     }
 
-    /** CAS-gated ENTITY-phase push: at most one ready-lane seed/re-arm per epoch.
-     *  Eligibility is monotonic within an epoch (doneEpoch only advances; regions born
-     *  post-dispatch are stamped done at creation), so a pushed region can never regress
-     *  to ineligible — the pop side may still drop it on a lost claim CAS, which the
-     *  claim holder's release epilogue re-arms (see RegionWorkerPool). */
-    boolean tryEnqueueEntity(Region r) {
-        return RegionScheduler.callSuccessBooleanIfHealthy(() -> {
-            long e = r.domain.epoch;
-            long prev = r.entityEnqueuedEpoch.get();
-            if (prev >= e || !r.entityEnqueuedEpoch.compareAndSet(prev, e)) {
-                return false;
-            }
-            RegionScheduler.enqueueEntityReady(r);
-            return true;
-        });
-    }
-
-    /** Does {@code r} still owe its entity phase this epoch (of ITS domain)? */
-    boolean owesEntityPhase(Region r) {
-        long e = r.domain.epoch;
-        if (isQueueOnlyEntityEpoch(r.domain, e)) return false;
-        return r.groupedEpoch == e && r.entityEpoch < e;
-    }
-
     /**
      * Exact queue-only dispatch identity used by ColorGate completion.  A
      * grouped queue-only participant owes no entity body, but it may complete
@@ -193,28 +169,6 @@ public final class RegionizedServer {
     }
 
     /**
-     * R5: run the owed entity phase under an ALREADY-HELD claim (caller = claim holder,
-     * {@code currentRegion} published). Requires this epoch's accepted event
-     * protocol and ColorGate eligibility: a pre-dispatch claimant may have read
-     * the old receipt before dispatch stamped its region mid-drain.
-     * A Throwable inside the phase propagates unchanged.  In particular, the
-     * completion epoch is published only after the complete entity body returns;
-     * a broken vanilla tick must never satisfy the entity barrier as successful.
-     */
-    boolean runOwedEntityPhase(Region r) {
-        EpochDomain d = r.domain;
-        long epoch = d.epoch;
-        // Read acceptance AFTER the mode witness: armedEpoch is published after
-        // the new OFFERING receipt, so an old accepted receipt cannot authorize it.
-        if (!d.isEventEntityEpoch(epoch) || !d.entityDispatchPublication.isAccepted()
-                || !owesEntityPhase(r) || !ColorGate.eligible(r, this)) {
-            return false;
-        }
-        tickOwned(r);
-        return true;
-    }
-
-    /**
      * Publish the claim-private entity completion only after every part of the
      * phase transaction (notably the portal visibility frame) has succeeded.
      * The epoch is deliberately the last write: barrier observers can never see
@@ -226,53 +180,6 @@ public final class RegionizedServer {
         r.emaPhaseNanos = ema == 0 ? dt : ema + ((dt - ema) >> 2);
         r.lastPhaseNanos = dt;
         r.entityEpoch = r.domain.epoch;
-    }
-
-    /** R5: contribute {@code r}'s barrier decrement — exactly once per epoch of ITS
-     *  domain, and only after its entity phase and a claim/queue-linearized done
-     *  seal both published. Any successful tail may call this blindly; this lets
-     *  the last duplicate/no-op claimant close work committed by its predecessor. */
-    void contributeEntityBarrier(Region r) {
-        try {
-            AtomicReference<CompletableFuture<Void>> completion =
-                    new AtomicReference<>();
-            Runnable commit = () -> {
-                EpochDomain d = r.domain;
-                long e = d.epoch;
-                if (!d.isEventEntityEpoch(e)) return;
-                if (r.groupedEpoch != e || r.entityEpoch < e
-                        || !r.hasSealedDone(e)) return;
-                long prev = r.entityBarrierEpoch.get();
-                if (prev >= e || !r.entityBarrierEpoch.compareAndSet(prev, e)) return;
-                if (d.entityPending.decrementAndGet() == 0) {
-                    completion.set(d.entityBarrier);
-                }
-            };
-            if (RegionScheduler.isActive()) {
-                RegionScheduler.commitSuccessIfHealthy(commit);
-            } else {
-                commit.run();
-            }
-            CompletableFuture<Void> barrier = completion.get();
-            if (barrier != null) {
-                RegionScheduler.runSuccessBodyIfHealthy(() -> {
-                    if (!barrier.complete(null)) {
-                        throw new IllegalStateException(
-                                "entity barrier completed more than once");
-                    }
-                });
-            }
-        } catch (Throwable completionFailure) {
-            FailStops.<RuntimeException>rethrow(
-                    RegionScheduler.publishFatalAndSelectWinner(completionFailure));
-        }
-    }
-
-    /** Heal/watchdog view: owing regions left this GLOBAL-domain epoch (0 = barrier
-     *  done). Island domains pump their own barriers inside the tick unit. */
-    int entityPendingCount() {
-        return globalDomain.isEventEntityEpoch(globalDomain.epoch)
-                ? globalDomain.entityPending.get() : 0;
     }
 
     public void onLevelTickStart() {
@@ -1351,23 +1258,11 @@ public final class RegionizedServer {
         RegionScheduler.throwWorkerFailureIfAny();
         long epoch = d.epoch;
         if (d.dispatchedEpoch != epoch) return 0;
-        int acceptedRecoveries = 0;
-        boolean pending = d.entityBarrierArmedEpoch == epoch && d.entityPending.get() > 0;
         for (int i = 0, n = members.size(); i < n; i++) {
             RegionScheduler.throwWorkerFailureIfAny();
             Region r = members.get(i);
             if (r.state() != RegionState.ACTIVE) continue;
             ColorGate.tryMarkDone(r, this);
-            if (pending && owesEntityPhase(r)) {
-                if (ColorGate.eligible(r, this) && r.currentWorker() == null) {
-                    if (RegionScheduler.enqueueEntityReady(r)) {
-                        acceptedRecoveries++;
-                    }
-                    RegionScheduler.wakeWorkers(1);
-                }
-            } else if (pending && r.hasSealedDone(epoch)) {
-                contributeEntityBarrier(r);
-            }
         }
         // Phantom blockers are usually NOT members (fresh cells adjacent to
         // members, created mid-dispatch before dispatchedEpoch was stamped →
@@ -1393,7 +1288,7 @@ public final class RegionizedServer {
                 }
             }
         }
-        return acceptedRecoveries;
+        return 0;
     }
 
     /** Audit: identity handle of this level's entity manager (mixin-side
@@ -2402,17 +2297,6 @@ public final class RegionizedServer {
                         "region source domain changed behind its rebase cut: "
                                 + Long.toHexString(r.gridKey));
             }
-            // A real tick-head safe point cannot abandon an accepted old-domain
-            // entity obligation.  Existing island units are fully quiesced and
-            // the previous global barrier is complete before rebuild entry.
-            if (migrationDomain != null
-                    && migrationDomain.entityBarrierArmedEpoch == migrationEpoch
-                    && r.groupedEpoch == migrationEpoch
-                    && r.entityEpoch < migrationEpoch) {
-                throw new IllegalStateException(
-                        "domain rebase fenced an unconsumed entity obligation: "
-                                + Long.toHexString(r.gridKey));
-            }
 
             // DOMAIN-MIGRATION DRAIN (2026-07-13 watchdog wedge): a newborn
             // global region may carry a cf-AWAITED arm when it becomes an island
@@ -2848,11 +2732,7 @@ public final class RegionizedServer {
         if (r.currentWorker() != null && domain != null
                 && !isQueueOnlyEntityEpoch(domain, domain.epoch)
                 && !CrossDimArrivals.PUBLISHING.get()) {
-            Object rootVisitCut = domain.entityDispatchPublication.rootVisitCut;
-            if (rootVisitCut == null || !((ParallelProcessor.TickGuard) e).fabrolia$tickLease()
-                    .isRootVisitDeferred(rootVisitCut)) {
-                ((RegionKeyed) e).fabrolia$tryMarkRegionTick(domain.tickToken());
-            }
+            ((RegionKeyed) e).fabrolia$tryMarkRegionTick(domain.tickToken());
         }
     }
 
@@ -2942,9 +2822,7 @@ public final class RegionizedServer {
     /** Purely prepared entity-dispatch state; no executable root is visible yet. */
     private record EntityDispatchPlan(
             long epoch,
-            boolean eventSched,
             ArrayList<RegionLoad> active,
-            CompletableFuture<Void> eventBarrier,
             CompletableFuture<Void> result,
             ArrayList<Runnable> roots,
             EpochDomain.EntityDispatchPublication publication) {}
@@ -3020,19 +2898,6 @@ public final class RegionizedServer {
             installed = 0;
             return failure;
         }
-    }
-
-    public CompletableFuture<Void> dispatchOwnedEntityTicks() {
-        return dispatchOwnedEntityTicks(true);
-    }
-
-    /**
-     * Drain the region-owned chunk/spawn/random work which vanilla orders before the
-     * entity list, but deliberately leave every entity body to the canonical
-     * EntityTickList pass.  Exact player mode uses this as its quiescence boundary.
-     */
-    public CompletableFuture<Void> dispatchPreEntityWork() {
-        return dispatchOwnedEntityTicks(false);
     }
 
     // Physical Main only. Set before publishing the first global chunk callback;
@@ -3454,7 +3319,12 @@ public final class RegionizedServer {
         }
     }
 
-    private CompletableFuture<Void> dispatchOwnedEntityTicks(boolean tickEntities) {
+    /**
+     * Drain the region-owned chunk/spawn/random work which vanilla orders before the
+     * entity list, but deliberately leave every entity body to the canonical
+     * EntityTickList pass.  Exact player mode uses this as its quiescence boundary.
+     */
+    public CompletableFuture<Void> dispatchPreEntityWork() {
         // No arrival cohort is published after a selected W.
         RegionScheduler.commitSuccessIfHealthy(() -> {});
         // Cross-dimension arrival cohorts for this level's global lane:
@@ -3531,7 +3401,7 @@ public final class RegionizedServer {
                 runGlobalSprintIslandFrame(due);
                 // The strict frame includes the Main bodies its islands handed off.
                 // Settle those before arming global work that needs this dispatch.
-                if (!tickEntities) armGlobalPreEntityWork();
+                armGlobalPreEntityWork();
                 AtomicReference<ArrayList<Region>> sprintGlobalsRef =
                         new AtomicReference<>();
                 RegionScheduler.runSuccessBodyIfHealthy(() -> {
@@ -3545,7 +3415,7 @@ public final class RegionizedServer {
                     sprintGlobalsRef.set(sprintGlobals);
                 });
                 return dispatchEntityPhase(
-                        globalDomain, sprintGlobalsRef.get(), tickEntities);
+                        globalDomain, sprintGlobalsRef.get());
             }
             for (int i = 0, n = due.size(); i < n; i++) {
                 IslandRegistry.PIsland p = due.get(i);
@@ -3620,7 +3490,7 @@ public final class RegionizedServer {
             }
             // Global remainder lane: gap regions holding executeAt work and
             // regions born on the global domain since the rebuild above.
-            if (!tickEntities) armGlobalPreEntityWork();
+            armGlobalPreEntityWork();
             List<Region> regions = regionizer.snapshotAtEntityDispatchCut(globalDomain);
             ArrayList<Region> globals = new ArrayList<>(Math.max(8, regions.size() / 4));
             for (int i = 0, n = regions.size(); i < n; i++) {
@@ -3671,13 +3541,12 @@ public final class RegionizedServer {
                     });
                 }
             }
-            return dispatchEntityPhase(globalDomain, globals, tickEntities);
+            return dispatchEntityPhase(globalDomain, globals);
         }
-        if (!tickEntities) armGlobalPreEntityWork();
+        armGlobalPreEntityWork();
         return dispatchEntityPhase(
                 globalDomain,
-                regionizer.snapshotAtEntityDispatchCut(globalDomain),
-                tickEntities);
+                regionizer.snapshotAtEntityDispatchCut(globalDomain));
     }
 
     /**
@@ -3691,21 +3560,18 @@ public final class RegionizedServer {
      * Autonomous units and the global lane use the queue-only join. Only explicit
      * region-owned dispatches ({@code tickEntities=true}) can use the event path.
      */
-    CompletableFuture<Void> dispatchEntityPhase(EpochDomain d, List<Region> regions,
-                                                         boolean tickEntities) {
+    CompletableFuture<Void> dispatchEntityPhase(EpochDomain d, List<Region> regions) {
         AtomicReference<EntityDispatchPlan> planRef = new AtomicReference<>();
         RegionScheduler.runSuccessBodyIfHealthy(() -> {
             if (d.entityDispatchCutEpoch != d.epoch) {
                 throw new IllegalStateException(
                         "entity dispatch started without an exact region-creation cut");
             }
-            planRef.set(prepareEntityDispatchPlan(d, regions, tickEntities));
+            planRef.set(prepareEntityDispatchPlan(d, regions));
         });
         EntityDispatchPlan plan = planRef.get();
         final long epoch = plan.epoch;
-        final boolean eventSched = plan.eventSched;
         ArrayList<RegionLoad> active = plan.active;
-        CompletableFuture<Void> eventBarrier = plan.eventBarrier;
         CompletableFuture<Void> result = plan.result;
         ArrayList<Runnable> roots = plan.roots;
         EpochDomain.EntityDispatchPublication publication = plan.publication;
@@ -3716,14 +3582,7 @@ public final class RegionizedServer {
             RegionScheduler.runSuccessBodyIfHealthy(
                     () -> d.entityDispatchPublication = publication);
             // Offer every obligation while consumers are fenced on OFFERING.
-            if (eventSched) {
-                // Seed every participant. Ineligible colors simply drop this
-                // first entry after acceptance and are re-armed by their last
-                // lower-color blocker; over-seeding removes fallible sweep pushes.
-                for (int i = 0, n = active.size(); i < n; i++) {
-                    tryEnqueueEntity(active.get(i).region);
-                }
-            } else if (roots != null) {
+            if (roots != null) {
                 for (int i = 0, n = roots.size(); i < n; i++) {
                     RegionScheduler.enqueueOwnedGroup(roots.get(i));
                 }
@@ -3738,19 +3597,11 @@ public final class RegionizedServer {
             // is fenced on OFFERING. This variable/fallible work runs outside
             // lifecycleLock; only the final receipt CAS is the success commit.
             RegionScheduler.runSuccessBodyIfHealthy(() -> {
-                if (!tickEntities) {
-                    if (d == globalDomain) queueOnlyEntityEpoch = epoch;
-                    else {
-                        d.queueOnlyEntityEpoch = epoch;
-                        d.islandEntityQueueBarrier = result;
-                        d.islandEntityQueueEpoch = epoch;
-                    }
-                }
-                if (eventSched) {
-                    d.entityPending.set(active.size());
-                    d.entityBarrier = eventBarrier;
-                    d.entityBarrierArmedEpoch = epoch;
-                    d.entityBarrierArmedNanos = System.nanoTime();
+                if (d == globalDomain) queueOnlyEntityEpoch = epoch;
+                else {
+                    d.queueOnlyEntityEpoch = epoch;
+                    d.islandEntityQueueBarrier = result;
+                    d.islandEntityQueueEpoch = epoch;
                 }
                 for (int i = 0, n = active.size(); i < n; i++) {
                     active.get(i).region.groupedEpoch = epoch;
@@ -3768,14 +3619,6 @@ public final class RegionizedServer {
                 }
             });
             RegionScheduler.commitSuccessIfHealthy(publication::accept);
-            if (eventBarrier != null && active.isEmpty()) {
-                RegionScheduler.runSuccessBodyIfHealthy(() -> {
-                    if (!eventBarrier.complete(null)) {
-                        throw new IllegalStateException(
-                                "empty entity dispatch barrier completed more than once");
-                    }
-                });
-            }
             return result;
         } catch (Throwable dispatchFailure) {
             Throwable failure = RegionScheduler.publishFatalAndSelectWinner(dispatchFailure);
@@ -3798,43 +3641,28 @@ public final class RegionizedServer {
                     }
                 }
             }
-            if (eventBarrier != null) {
-                try {
-                    eventBarrier.completeExceptionally(failure);
-                } catch (Throwable cleanupFailure) {
-                    failure = RegionScheduler.publishFatalAndSelectWinner(
-                            FailStops.mergeFailureCapped(failure, cleanupFailure));
-                }
-            }
             FailStops.<RuntimeException>rethrow(failure);
             return result;
         }
     }
 
     /**
-     * Region-GROUP dispatch (coalescing): used for every queue-only dispatch
-     * ({@code tickEntities=false}) and when {@code regionEventScheduler=false}.
-     * Instead of one task+future per region (3×regionCount tasks/tick — measurable
-     * scheduler and GC overhead at ~450 regions), regions are greedily bin-packed by
-     * entityCount into ~2×workers balanced groups. A group task processes its regions
+     * Region-GROUP dispatch (coalescing) for queue-only pre-entity work.
+     * Instead of one task+future per region, regions are greedily bin-packed by
+     * load weight into balanced groups. A group task processes its regions
      * back-to-back: spin-claim → drain the region's queue inline (its spawn/random
-     * tasks, preserving the per-area [spawn][random][entities] FIFO) → tick entities
-     * serially → release. The event scheduler path is prepared here as well.
+     * tasks, preserving the per-area [spawn][random] FIFO) → release.
      */
     private EntityDispatchPlan prepareEntityDispatchPlan(
-            EpochDomain d, List<Region> regions, boolean tickEntities) {
+            EpochDomain d, List<Region> regions) {
         // New epoch = new orphan window: full heal cadence. This and every plan
         // read/allocation below belong to one admitted preparation body.
         RegionScheduler.resetHealBackoff();
-        // The event scheduler's workerLoop owns the entity-phase callback implicitly.
-        // Queue-only exact mode therefore uses the explicit group path, where the
-        // tickEntities flag is carried with the submitted continuation.
-        final boolean eventSched = tickEntities && FabroliaConfig.regionEventScheduler;
         ArrayList<RegionLoad> active = new ArrayList<>(regions.size());
         for (int i = 0, n = regions.size(); i < n; i++) {
             Region r = regions.get(i);
             if (r.state() == RegionState.ACTIVE
-                    && hasEntityDispatchWork(r, tickEntities)) {
+                    && hasEntityDispatchWork(r, false)) {
                 // Load weight: measured EWMA of the region's entity phase when we have
                 // one (captures BE/AI-heavy regions entity counts under-weigh — the
                 // profiled tail region ran 1.5–1.7× pool average), scaled to pseudo-
@@ -3849,25 +3677,20 @@ public final class RegionizedServer {
             }
         }
         final long epoch = d.epoch;
-        if (!tickEntities && d != globalDomain && d.owner == null) {
+        if (d != globalDomain && d.owner == null) {
             throw new IllegalStateException(
                     "queue-only entity dispatch requires an owned domain");
         }
 
         // Build the complete dispatch plan before publishing a single epoch
         // stamp or executable root.
-        CompletableFuture<Void> eventBarrier = eventSched ? new CompletableFuture<>() : null;
         CompletableFuture<Void> result;
         ArrayList<Runnable> roots = null;
         EpochDomain.EntityDispatchPublication publication =
-                new EpochDomain.EntityDispatchPublication(tickEntities && d.owner != null && !active.isEmpty());
+                new EpochDomain.EntityDispatchPublication();
 
         if (active.isEmpty()) {
-            result = eventBarrier != null
-                    ? eventBarrier : CompletableFuture.completedFuture(null);
-        } else if (eventSched) {
-            active.sort((a, b) -> Long.compare(b.count, a.count));
-            result = eventBarrier;
+            result = CompletableFuture.completedFuture(null);
         } else {
             active.sort((a, b) -> Long.compare(b.count, a.count));
             int groupCount = Math.max(1,
@@ -3899,14 +3722,12 @@ public final class RegionizedServer {
                 CompletableFuture<Void> future = new CompletableFuture<>();
                 futures.add(future);
                 group.sort((left, right) -> Integer.compare(left.color, right.color));
-                roots.add(cancellableGroupRoot(group, 0, future, tickEntities,
-                        publication));
+                roots.add(cancellableGroupRoot(group, 0, future, publication));
             }
             result = CompletableFuture.allOf(
                     futures.toArray(new CompletableFuture<?>[0]));
         }
-        return new EntityDispatchPlan(epoch, eventSched, active, eventBarrier,
-                result, roots, publication);
+        return new EntityDispatchPlan(epoch, active, result, roots, publication);
     }
 
     /** Exact next-dispatch seed predicate, including a helper left behind by
@@ -3919,13 +3740,12 @@ public final class RegionizedServer {
 
     /**
      * Gated group processing (R4 color-DAG). Eligible regions are claimed and
-     * ticked in order; a region whose lower-color neighbors are still running
+     * drained in order; a region whose lower-color neighbors are still running
      * is SKIPPED and the remainder is re-enqueued as a continuation task —
      * the worker is never parked inside a group, so blocker groups always
      * find a free worker (deadlock-free by construction; colors are a DAG).
      */
     private void processGroup(ArrayList<Region> group, int depth, CompletableFuture<Void> cf,
-                              boolean tickEntities,
                               EpochDomain.EntityDispatchPublication publication) {
         RegionWorkerThread me = (RegionWorkerThread) Thread.currentThread();
         ArrayList<Region> deferred = null;
@@ -3994,7 +3814,6 @@ public final class RegionizedServer {
                     continue;
                 }
                 boolean claimStamped = false;
-                boolean entityPhaseRan = false;
                 Throwable regionFailure = null;
                 try {
                     // Claim acquisition may have waited while a peer selected
@@ -4013,28 +3832,10 @@ public final class RegionizedServer {
                         // it before normal FIFO and queue-only completion.
                         drainGroupOrphanHelp(r);
                         r.queue().drain(Integer.MAX_VALUE); // spawn/random first (FIFO)
-                        if (tickEntities) {
-                            tickOwned(r);
-                            entityPhaseRan = true;
-                        }
                     }
                 } catch (Throwable thrown) {
                     regionFailure = RegionScheduler.publishFatalAndSelectWinner(thrown);
                 } finally {
-                    if (regionFailure == null) {
-                        regionFailure = RegionScheduler.workerFailureOrNull();
-                    }
-                    if (regionFailure == null) {
-                        try {
-                            final boolean commitEntity = entityPhaseRan;
-                            RegionScheduler.commitSuccessIfHealthy(() -> {
-                                if (commitEntity) commitEntityPhase(r);
-                            });
-                        } catch (Throwable completionFailure) {
-                            regionFailure = RegionScheduler.publishFatalAndSelectWinner(
-                                    completionFailure);
-                        }
-                    }
                     if (claimStamped) {
                         try {
                             r.stampRelease("group");
@@ -4085,8 +3886,8 @@ public final class RegionizedServer {
                 // A helper can arrive during the FIFO drain, or a ready worker
                 // can win the claim between release and DONE_SEAL. Neither is
                 // completion. Keep the queue-only join outstanding until this
-                // exact publication is sealed; never replay an entity body.
-                if (!tickEntities && !r.hasSealedDone(claimEpoch)
+                // exact publication is sealed.
+                if (!r.hasSealedDone(claimEpoch)
                         && r.domain == claimDomain && claimDomain.epoch == claimEpoch
                         && claimDomain.entityDispatchPublication == publication) {
                     if (deferred == null) deferred = new ArrayList<>(rn - ri);
@@ -4139,7 +3940,7 @@ public final class RegionizedServer {
                     }
                 }
                 RegionScheduler.throwWorkerFailureIfAny();
-                successor = cancellableGroupRoot(rest, depth + 1, cf, tickEntities, publication);
+                successor = cancellableGroupRoot(rest, depth + 1, cf, publication);
                 RegionScheduler.enqueueOwnedGroup(successor);
             }
         } catch (Throwable terminalFailure) {
@@ -4169,7 +3970,6 @@ public final class RegionizedServer {
 
     private Runnable cancellableGroupRoot(ArrayList<Region> group, int depth,
                                           CompletableFuture<Void> future,
-                                          boolean tickEntities,
                                           EpochDomain.EntityDispatchPublication publication) {
         Runnable root = RegionScheduler.cancellableRoot(
                 () -> {
@@ -4178,7 +3978,7 @@ public final class RegionizedServer {
                             RegionScheduler.throwWorkerFailureIfAny();
                             return;
                         }
-                        processGroup(group, depth, future, tickEntities, publication);
+                        processGroup(group, depth, future, publication);
                     } finally {
                         // processGroup has already linked its successor, if any.
                         publication.closeGroupReceipt();
@@ -4286,7 +4086,7 @@ public final class RegionizedServer {
                     }
                     serial.selectRegion(phase.region);
                     long start = System.nanoTime();
-                    tickOne(phase.region, entity, level, tickRate, readTickingRange, phase.gate, null);
+                    tickOne(phase.region, entity, level, tickRate, readTickingRange, phase.gate);
                     phase.nanos += System.nanoTime() - start;
                 }
                 for (IslandEntityRegionPhase phase : phases) {
@@ -4436,66 +4236,10 @@ public final class RegionizedServer {
         }
     }
 
-    /**
-     * The per-region tick body: vanilla's entity loop, serial on the claiming
-     * worker in entity-ID order. Independently eligible regions remain parallel.
-     */
-    private void tickOwned(Region region) {
-        long phaseStart = System.nanoTime();
-        try {
-            Object rootVisitCut = region.domain.entityDispatchPublication.rootVisitCut;
-            RegionWorkerThread worker = rootVisitCut == null ? null : (RegionWorkerThread) Thread.currentThread();
-            Region previous = worker == null ? null : worker.parallelEntityBody;
-            Object previousCut = worker == null ? null : worker.parallelEntityRootCut;
-            if (worker != null) {
-                worker.parallelEntityBody = region;
-                worker.parallelEntityRootCut = rootVisitCut;
-            }
-            try {
-                RegionScheduler.runSuccessBodyIfHealthy(
-                        () -> RegionTickHooks.firePre(region));
-                ServerLevel lvl = level;
-                TickRateManager trm = lvl.tickRateManager();
-                ServerChunkCache chunkSource = lvl.getChunkSource();
-                DistanceManager dm = chunkSource.chunkMap.getDistanceManager();
-                LongPredicate readTickingRange = packed -> dm.inEntityTickingRange(packed);
-                var gate = new EntityChunkGate(regionizer.grid.shift, region.gridKey);
-                Entity prevGap = null;
-                long gapT0 = System.nanoTime();
-                for (Entity e : region.entities) {
-                    tickOne(region, e, lvl, trm, readTickingRange, gate, rootVisitCut);
-                    long t1 = System.nanoTime();
-                    if (t1 - gapT0 > 100_000_000L) {
-                        FlightRecorder.record("PHASE-GAP region=" + Long.toHexString(region.gridKey)
-                                + " ms=" + (t1 - gapT0) / 1_000_000L
-                                + " in=" + e.getType() + "#" + e.getId()
-                                + " after=" + (prevGap == null ? "-" : prevGap.getType() + "#" + prevGap.getId())
-                                + " L=" + (region.domain != null ? region.domain.unitGameTime : -1));
-                    }
-                    prevGap = e;
-                    gapT0 = t1;
-                }
-                RegionScheduler.runSuccessBodyIfHealthy(
-                        () -> RegionTickHooks.firePost(region));
-            } finally {
-                if (worker != null) {
-                    worker.parallelEntityRootCut = previousCut;
-                    worker.parallelEntityBody = previous;
-                }
-            }
-            long phaseNanos = System.nanoTime() - phaseStart;
-            RegionScheduler.commitSuccessIfHealthy(
-                    () -> region.stagedPhaseNanos = phaseNanos);
-        } catch (Throwable thrown) {
-            Throwable failure = RegionScheduler.publishFatalAndSelectWinner(thrown);
-            FailStops.<RuntimeException>rethrow(failure);
-        }
-    }
-
     private void tickOne(Region region, Entity e, ServerLevel lvl, TickRateManager trm,
-                         LongPredicate readTickingRange, EntityChunkGate gate, Object rootVisitCut) {
+                         LongPredicate readTickingRange, EntityChunkGate gate) {
         RegionScheduler.runSuccessBodyIfHealthy(
-                () -> tickOneAdmitted(region, e, lvl, trm, readTickingRange, gate, rootVisitCut));
+                () -> tickOneAdmitted(region, e, lvl, trm, readTickingRange, gate));
     }
 
     private boolean fabrolia$fishingOwnerIsRemote(Region region, ServerPlayer owner) {
@@ -4577,7 +4321,7 @@ public final class RegionizedServer {
     /** One entity through vanilla admission and tick on the region owner.
      *  The per-entity tick token deduplicates same-epoch migration visits. */
     private void tickOneAdmitted(Region region, Entity e, ServerLevel lvl, TickRateManager trm,
-                                 LongPredicate readTickingRange, EntityChunkGate gate, Object rootVisitCut) {
+                                 LongPredicate readTickingRange, EntityChunkGate gate) {
         if (e == null) return;
         if (e.isRemoved()) {
             // Removal callbacks normally pull entities out; repair a stale key.
@@ -4591,8 +4335,6 @@ public final class RegionizedServer {
             indexMove(e, region, curKey);
         }
         RegionKeyed keyed = (RegionKeyed) e;
-        if (rootVisitCut != null && ((ParallelProcessor.TickGuard) e).fabrolia$tickLease()
-                .isRootVisitDeferred(rootVisitCut)) return;
         if (!keyed.fabrolia$tryMarkRegionTick(region.domain.tickToken())) return;
         if (trm.isEntityFrozen(e)) return;
         if (((ParallelProcessor.TickGuard) e).fabrolia$tickLease().isArrivalPending()) return;

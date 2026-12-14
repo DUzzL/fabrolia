@@ -144,8 +144,6 @@ final class AsyncIslandPlayerLifecycleWiringTest {
                         f.level, f.runtime, f.player.fabrolia$playerLifecycleEpoch());
                 f.onWorker(worker -> {
                     worker.currentDomain = f.island.domain;
-                    f.island.domain.entityPending.set(0);
-                    f.island.domain.entityBarrier = CompletableFuture.completedFuture(null);
                     assertTrue(f.island.tryClaimAutonomousWork());
                     f.island.noteClaim("credits-block-entity-regression");
                     try {

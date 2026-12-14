@@ -41,7 +41,7 @@ public final class CopperIslandClaims {
             boolean success = false;
             try {
                 Window window = source.retired || !runtime.asyncActive ? null
-                        : entityWorkInFlight(source) ? Window.BUSY : prepare(runtime, source, sprint != null);
+                        : prepare(runtime, source, sprint != null);
                 success = window != Window.BUSY;
                 return window;
             } finally {
@@ -154,12 +154,6 @@ public final class CopperIslandClaims {
         }
     }
 
-    private static boolean entityWorkInFlight(IslandRegistry.PIsland owner) {
-        var barrier = owner.domain.entityBarrier;
-        return owner.domain.entityPending.get() != 0 || barrier != null
-                && (!barrier.isDone() || barrier.isCompletedExceptionally());
-    }
-
     /** An extra owner has no active unit of its own. Its unitClaim excludes hopper ticks,
      * address-routed jobs and Main just as it would during save. Its logical clock is never
      * written. A coordinator's *exact* command park may lend the entire window to Main. */
@@ -191,8 +185,7 @@ public final class CopperIslandClaims {
                 owner.noteClaim("copper-container");
                 owner.containerClaimSource = source;
             }
-            missed = entityWorkInFlight(owner);
-            return !missed;
+            return true;
         }
 
         /** Only real extra claims are bound to the admitting thread. An empty

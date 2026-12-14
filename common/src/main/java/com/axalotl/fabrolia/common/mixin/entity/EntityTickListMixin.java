@@ -69,14 +69,10 @@ public class EntityTickListMixin implements EntityTickListSnapshotAccess, FlatEn
 
     @WrapMethod(method = "add")
     private void add(Entity entity, Operation<Void> original) {
-        var level = entity.level();
-        var lease = RegionScheduler.canonicalTickListLease(this, entity, level);
-        Object sourceCut = lease == null ? null : RegionScheduler.parallelEntityRootCut(level);
         synchronized (this) {
             fabrolia$ensureMutableActive();
             if (fabrolia$putActive(entity) != entity) {
                 this.fabrolia$snapshot = null;
-                if (lease != null) lease.markFirstTickListRegistration(sourceCut);
             }
         }
         // Region-owned entity index mirrors EntityTickList membership (no-op when the

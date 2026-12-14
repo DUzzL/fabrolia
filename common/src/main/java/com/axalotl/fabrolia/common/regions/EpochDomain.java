@@ -1,7 +1,6 @@
 package com.axalotl.fabrolia.common.regions;
 
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
@@ -76,23 +75,10 @@ final class EpochDomain {
     final java.util.concurrent.locks.ReentrantReadWriteLock regionCreationGate =
             new java.util.concurrent.locks.ReentrantReadWriteLock(true);
 
-    /** Completed by the LAST owing region's barrier contribution (R5 event path). */
-    volatile CompletableFuture<Void> entityBarrier;
-
     /** Queue-only decision and exact join which admit an island's serial entity pass. */
     volatile long queueOnlyEntityEpoch = Long.MIN_VALUE;
     volatile long islandEntityQueueEpoch = Long.MIN_VALUE;
     volatile CompletableFuture<Void> islandEntityQueueBarrier;
-
-    /** Owing regions still to contribute this epoch. */
-    final AtomicInteger entityPending = new AtomicInteger();
-
-    /** Epoch whose dispatch selected the event protocol. The desired config may
-     *  change mid-dispatch, but execution and completion keep this decision. */
-    volatile long entityBarrierArmedEpoch = -1L;
-
-    /** Watchdog anchor for stall forensics. */
-    volatile long entityBarrierArmedNanos;
 
     /**
      * Member list of the dispatch that armed {@link #dispatchedEpoch}
@@ -110,15 +96,6 @@ final class EpochDomain {
     volatile EntityDispatchPublication entityDispatchPublication =
             EntityDispatchPublication.ACCEPTED_PUBLICATION;
 
-    /**
-     * Mode witness under the one-dispatch-per-domain/epoch contract, not an
-     * acceptance or pending-work test. A completed event epoch stays an event
-     * epoch; a later legacy/queue-only epoch cannot borrow its barrier.
-     */
-    boolean isEventEntityEpoch(long expectedEpoch) {
-        return epoch == expectedEpoch && entityBarrierArmedEpoch == expectedEpoch;
-    }
-
     static final class EntityDispatchPublication {
         private static final java.util.concurrent.atomic.AtomicIntegerFieldUpdater<EntityDispatchPublication>
                 GROUP_RECEIPTS = java.util.concurrent.atomic.AtomicIntegerFieldUpdater.newUpdater(
@@ -130,8 +107,6 @@ final class EpochDomain {
                 new EntityDispatchPublication(ACCEPTED);
 
         private final java.util.concurrent.atomic.AtomicInteger state;
-        /** A birth retains only this empty identity, never the publication or its waiting threads. */
-        final Object rootVisitCut;
         /**
          * Exact ready-lane receipts belonging to this publication object, not
          * merely to its domain. Benign duplicate ready entries may outlive the
@@ -164,20 +139,11 @@ final class EpochDomain {
         }
 
         EntityDispatchPublication() {
-            this(false);
-        }
-
-        EntityDispatchPublication(boolean deferRootBirths) {
-            this(OFFERING, deferRootBirths);
+            this(OFFERING);
         }
 
         private EntityDispatchPublication(int initial) {
-            this(initial, false);
-        }
-
-        private EntityDispatchPublication(int initial, boolean deferRootBirths) {
             state = new java.util.concurrent.atomic.AtomicInteger(initial);
-            rootVisitCut = deferRootBirths ? new Object() : null;
         }
 
         void accept() {
