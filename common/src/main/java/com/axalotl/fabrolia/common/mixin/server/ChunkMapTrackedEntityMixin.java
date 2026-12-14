@@ -636,23 +636,6 @@ public abstract class ChunkMapTrackedEntityMixin
         this.fabrolia$denseSlot = slot;
     }
 
-    @Inject(method = "updatePlayer(Lnet/minecraft/server/level/ServerPlayer;)V", at = @At("HEAD"), cancellable = true)
-    private void updatePlayerNull(ServerPlayer player, CallbackInfo ci) {
-        // entity.isRemoved(): tracked entity is being torn down — don't pair anyone new to it
-        // player.isRemoved(): player is mid-dim-change. setRemoved(CHANGED_DIMENSION) fired,
-        //   but ServerLevel$EntityCallbacks.onTrackingEnd calls chunkSource.removeEntity
-        //   BEFORE players.remove(player) — so VMP NearbyEntityTracking.removeEntityTracker
-        //   sees the player still in world.getPlayers() and its recursive tick0 →
-        //   tickStaging re-adds the leaving player to seenBy of every staged tracker in
-        //   range, leaking cross-dimension entity visibility until the connection drops.
-        // player.level() mismatch: defence-in-depth for any other stale-path seenBy mutation.
-        if (this.entity.isRemoved()
-                || player.isRemoved()
-                || player.level() != this.entity.level()) {
-            ci.cancel();
-        }
-    }
-
     @WrapMethod(method = "updatePlayer(Lnet/minecraft/server/level/ServerPlayer;)V")
     private void updatePlayer(ServerPlayer player, Operation<Void> original) {
         synchronized (this) {
