@@ -202,18 +202,6 @@ public final class RegionalPlayerEntityTicksV2 {
     }
 
     /** Final HB/assertion edge immediately before vanilla tickConnection. */
-    /**
-     * Test only, off by default: Main waits this long right before its connection loop, which widens
-     * the time between a player's listener tick on its island and Main's loop (owner question 13).
-     */
-    private static final long DEBUG_CONN_DELAY_NANOS =
-            Long.getLong("fabrolia.debug.connDelayMicros", 0L) * 1_000L;
-
-    private static void debugConnDelay() {
-        long until = System.nanoTime() + DEBUG_CONN_DELAY_NANOS;
-        while (System.nanoTime() < until) java.util.concurrent.locks.LockSupport.parkNanos(20_000L);
-    }
-
     public static void beforeConnections(MinecraftServer server) {
         if (!isPhysicalServerThread(server)) {
             throw new IllegalStateException(
@@ -226,7 +214,6 @@ public final class RegionalPlayerEntityTicksV2 {
         // Owner question 13: the island turn of T of a player whose channel closed, before the loop.
         AsyncIslandPlayerTicks.awaitClosedPlayerTurns(server);
         AsyncIslandPlayerTicks.landBeforeConnections(server);
-        if (DEBUG_CONN_DELAY_NANOS > 0L) debugConnDelay();
         GlobalPhase phase = CURRENT.get();
         if (phase == null) return;
         if (!CURRENT.compareAndSet(phase, null)) {

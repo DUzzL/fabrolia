@@ -71,7 +71,6 @@ public final class LandingGate {
      */
     static final boolean DETECTORS = ENABLED && OrderIds.slotDetectors()
             && Boolean.parseBoolean(System.getProperty("fabrolia.landing.detectors", "true"));
-    private static final boolean TRACE = Boolean.getBoolean("fabrolia.landing.trace");
     /** FIX11 c2 (B): land Main-resident {@code #tick} roots as head writes of their tick. */
     static final boolean TICK_ROOTS = ENABLED
             && Boolean.parseBoolean(System.getProperty("fabrolia.landing.tickRoots", "true"));
@@ -892,12 +891,6 @@ public final class LandingGate {
             landingBehind += behind;
             landingWaitNanos += waited;
             if (waited > landingWaitMaxNanos) landingWaitMaxNanos = waited;
-            if (TRACE) {
-                com.mojang.logging.LogUtils.getLogger().info(
-                        "LANDING kind={} tick={} boundary={} atHeld={} behind={} open={} passed={} blocked={} waitedMicros={} now={}",
-                        kind, tick, boundary, atHeld, behind, scan.incomplete, scan.passed, scan.blocked,
-                        waited / 1000, now);
-            }
             done = true;
         } finally {
             if (!done) {
