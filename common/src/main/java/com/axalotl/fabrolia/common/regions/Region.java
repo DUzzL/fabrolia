@@ -735,10 +735,6 @@ public final class Region {
         return observedChunks.size();
     }
 
-    public synchronized long[] snapshotObservedChunks() {
-        return observedChunks.toLongArray();
-    }
-
     @Override
     public String toString() {
         return "Region#" + id + "[key=" + Long.toHexString(gridKey) + ", "

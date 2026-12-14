@@ -1564,31 +1564,6 @@ public final class TemporalControl {
         }
     }
 
-    public static String status(RegionizedServer rs) {
-        StringBuilder sb = new StringBuilder();
-        sb.append(String.format(java.util.Locale.ROOT, "main=%.1ftps/%.2fms ",
-                TpsHud.mainTpsValue(), TpsHud.mainMsptNanos() / 1_000_000.0));
-        sb.append("globalTarget=").append(String.format(java.util.Locale.ROOT, "%.1f",
-                1_000_000_000.0 / globalIslandTargetNanos)).append("tps");
-        var srv = RegionScheduler.getServer();
-        if (srv != null && srv.tickRateManager().isSprinting()) {
-            sb.append(" GLOBAL-SPRINT(lockstep)");
-        }
-        for (Session s : rs.temporalSessions) {
-            sb.append(" | session#").append(s.id).append(" '").append(s.label).append("'");
-            if (s.rateNanos > 0) {
-                sb.append(" rate=").append(String.format(java.util.Locale.ROOT, "%.1f",
-                        1_000_000_000.0 / s.rateNanos)).append("tps");
-            }
-            long rem = s.sprintRemaining.get();
-            if (rem > 0) {
-                sb.append(" sprintRemaining=").append(rem);
-            }
-            sb.append(" cells=").append(s.cells.size());
-        }
-        return sb.toString();
-    }
-
     private static boolean intersects(LongOpenHashSet a, LongOpenHashSet b) {
         LongOpenHashSet small = a.size() <= b.size() ? a : b;
         LongOpenHashSet big = small == a ? b : a;
