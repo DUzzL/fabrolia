@@ -1325,6 +1325,7 @@ public final class IslandEntityTracking {
                                     + " island=" + island.id);
                 }
                 detachForPostPhysicsHandoffLocked(pending, tracker, true);
+                AsyncIslandPlayerTicks.RETAINED_DISCONNECT_SHIELDS.increment();
             }
         }
     }
