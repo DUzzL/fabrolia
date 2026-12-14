@@ -84,6 +84,51 @@ class ReconfigurationDepartureTest {
         }
     }
 
+    /**
+     * Invariant: a removal of the leaving viewer staged before its reconfiguration (a dimension
+     * change leaves it on the old level's trackers, which the body's removeEntity never visits) is
+     * issued before StartConfiguration, not by a later island tail after the protocol switch.
+     */
+    @Test
+    void removalStagedBeforeTheDepartureIsIssuedBeforeStartConfiguration() throws Exception {
+        try (Fixture f = new Fixture()) {
+            GuardedPlayer leaving = f.player();
+            f.tracker.viewers().add(leaving.connection);
+            List<String> issued = new ArrayList<>();
+            f.tracker.issued = issued;
+            f.entity.lease.setArrivalPending(true);
+            try {
+                assertTrue(IslandEntityTracking.stageRemovalIfOwned(f.tracker, leaving),
+                        "before the departure the removal is staged");
+            } finally {
+                f.entity.lease.setArrivalPending(false);
+            }
+            assertTrue(issued.isEmpty() && f.tracker.fabrolia$hasPendingIslandPairings());
+            ReconfigurationDeparture.run(f.server, leaving.connection,
+                    () -> issued.add("start_configuration"), server -> List.of(f.tracker));
+            assertEquals(List.of("remove_entities", "start_configuration"), issued,
+                    "the staged removal is issued ahead of StartConfiguration");
+            assertFalse(f.tracker.fabrolia$hasPendingIslandPairings(), "nothing is left for a later tail");
+            assertFalse(f.tracker.viewers().contains(leaving.connection));
+        }
+    }
+
+    /** A staged, never shown add of the leaving viewer is dropped: no spawn, so no removal either. */
+    @Test
+    void addStagedBeforeTheDepartureIsDropped() throws Exception {
+        try (Fixture f = new Fixture()) {
+            GuardedPlayer leaving = f.player();
+            List<String> issued = new ArrayList<>();
+            f.tracker.issued = issued;
+            assertTrue(f.tracker.fabrolia$queueIslandPairing(leaving));
+            ReconfigurationDeparture.run(f.server, leaving.connection,
+                    () -> issued.add("start_configuration"), server -> List.of(f.tracker));
+            assertEquals(List.of("start_configuration"), issued);
+            assertFalse(f.tracker.fabrolia$hasPendingIslandPairings());
+            assertFalse(f.tracker.viewers().contains(leaving.connection), "the add never commits");
+        }
+    }
+
     /** Control: outside the leaving viewer's reconfiguration the same removal is staged. */
     @Test
     void outsideItsReconfigurationTheSameRemovalIsStaged() throws Exception {
@@ -171,7 +216,7 @@ class ReconfigurationDepartureTest {
                 "no drain posted ahead of an asynchronous switch");
 
         String departure = source("regions/ReconfigurationDeparture.java");
-        int defer = departure.indexOf("NetherPortalPlayerAccess.deferReconfiguration(listener, () -> run(server, listener, body))");
+        int defer = departure.indexOf("NetherPortalPlayerAccess.deferReconfiguration(listener, () -> run(server, listener, body, trackers))");
         int fence = departure.indexOf("IslandCommands.quiesceAllExcept(null)");
         assertTrue(defer > 0 && defer < fence,
                 "a player in an entered Nether transfer is deferred before anything is taken or written");
@@ -237,8 +282,11 @@ class ReconfigurationDepartureTest {
             for (ServerPlayer player : players) updatePlayer(player);
         }
 
+        /** Records the vanilla removal's remove_entities, when a test wants the order. */
+        List<String> issued;
+
         @Override public void removePlayer(ServerPlayer player) {
-            viewers().remove(player.connection);
+            if (viewers().remove(player.connection) && issued != null) issued.add("remove_entities");
         }
 
         @SuppressWarnings("unchecked")
