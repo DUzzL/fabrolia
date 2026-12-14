@@ -20,7 +20,11 @@ import org.spongepowered.asm.mixin.Mixin;
  * its throttlers.
  */
 @Mixin(ServerGamePacketListenerImpl.class)
-public abstract class ServerGamePacketListenerIslandMixin implements AsyncIslandListenerAccess {
+public abstract class ServerGamePacketListenerIslandMixin implements AsyncIslandListenerAccess,
+        ReconfigurationDeparture.ListenerTicks {
+
+    @org.spongepowered.asm.mixin.Shadow
+    private int tickCount;
 
     @org.spongepowered.asm.mixin.Unique
     private final java.util.concurrent.atomic.AtomicReference<AsyncIslandPlayerTicks.PlayerState>
@@ -40,6 +44,9 @@ public abstract class ServerGamePacketListenerIslandMixin implements AsyncIsland
             DisconnectionDetails details, Operation<Void> original) {
         ServerGamePacketListenerImpl listener =
                 (ServerGamePacketListenerImpl) (Object) this;
+        // A reconfiguration delivered before this disconnect and still waiting for a listener
+        // tick was accepted first: it runs first.
+        ReconfigurationDeparture.runParkedBeforeDisconnect(listener);
         AsyncIslandPlayerTicks.runPhysicalMainDisconnect(
                 listener,
                 ((com.axalotl.fabrolia.common.mixin.network.ServerCommonPacketListenerAccessor) this)
@@ -63,6 +70,25 @@ public abstract class ServerGamePacketListenerIslandMixin implements AsyncIsland
                         .fabrolia$getServer(),
                 listener,
                 () -> original.call());
+    }
+
+    /** A departure parked behind this listener's next completed tick may run now. */
+    @org.spongepowered.asm.mixin.injection.Inject(method = "tick()V",
+            at = @org.spongepowered.asm.mixin.injection.At("RETURN"), require = 1, allow = 1)
+    private void fabrolia$releaseParkedReconfiguration(
+            org.spongepowered.asm.mixin.injection.callback.CallbackInfo ci) {
+        ReconfigurationDeparture.afterListenerTick((ServerGamePacketListenerImpl) (Object) this);
+    }
+
+    @Override
+    public int fabrolia$listenerTickCount() {
+        return this.tickCount;
+    }
+
+    @Override
+    public boolean fabrolia$listenerConnected() {
+        return ((com.axalotl.fabrolia.common.mixin.network.ServerCommonPacketListenerAccessor) this)
+                .fabrolia$getConnection().isConnected();
     }
 
     @Override

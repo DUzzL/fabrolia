@@ -1,12 +1,15 @@
 package com.axalotl.fabrolia.common.regions;
 
 import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.TickTask;
 import net.minecraft.server.level.ChunkMap;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.network.ServerGamePacketListenerImpl;
 
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Objects;
 import java.util.function.Function;
@@ -42,17 +45,49 @@ import java.util.function.Function;
  *
  * <p>A player in custody of an entered Nether transfer ({@code NetherPortalPlayerAccess}) gets the
  * disconnect's treatment too: the complete body waits until the transfer's metadata tail has
- * drained and then runs on Main ({@code NetherPortalPlayerAccess.deferReconfiguration}). Vanilla
- * finishes the transfer inside the player's tick, before a command can reconfigure the player;
- * running the body now would remove the player under the tail, which then fail-stops ("Nether
- * metadata lost listener exclusion") or drains game and ChunkMap operations after the switch.
- * Deliberate timing deviation: in that window the caller returns before the switch happened (a
- * command's feedback reaches the player in the game protocol, before StartConfiguration).
+ * drained ({@code NetherPortalPlayerAccess.deferReconfiguration}), then for one completed listener
+ * tick ({@link #park}), and runs as a plain Main task. Vanilla finishes the transfer inside the
+ * player's {@code doTick}, including the health/food/experience resend its teleport makes due, before
+ * a command can reconfigure the player. Running the body under the tail would remove the player
+ * under it ("Nether metadata lost listener exclusion", or game and ChunkMap operations after the
+ * switch); running it straight after the tail would let the old listener's next tick write that
+ * resend after StartConfiguration (seen live). Exits of the same listener accepted later stay behind
+ * it; a disconnect runs a parked departure first. Deliberate timing deviation: in that window the
+ * caller returns before the switch happened (a command's feedback reaches the player in the game
+ * protocol, before StartConfiguration).
  */
 public final class ReconfigurationDeparture {
 
     /** The player whose {@code switchToConfig} body this physical-Main thread is running. */
     private static final ThreadLocal<ServerPlayer> LEAVING = new ThreadLocal<>();
+
+    /**
+     * Departures a Nether reservation delivered, each waiting for its listener's next completed
+     * tick, with the listener exits accepted after it (FIFO). Guarded by itself.
+     */
+    private static final IdentityHashMap<ServerGamePacketListenerImpl, Parked> PARKED = new IdentityHashMap<>();
+
+    private static final class Parked {
+        final MinecraftServer server;
+        /** The listener's tick count when parked; one completed tick later the chain may run. */
+        final int tickCount;
+        final ArrayDeque<Runnable> bodies = new ArrayDeque<>();
+        boolean posted;
+
+        Parked(MinecraftServer server, int tickCount) {
+            this.server = server;
+            this.tickCount = tickCount;
+        }
+    }
+
+    /** Duck on {@code ServerGamePacketListenerImpl}. */
+    public interface ListenerTicks {
+        /** Vanilla's private tick counter, advanced by every completed {@code tickPlayer}. */
+        int fabrolia$listenerTickCount();
+
+        /** Whether the listener's connection is still open (no further tick comes otherwise). */
+        boolean fabrolia$listenerConnected();
+    }
 
     private ReconfigurationDeparture() {}
 
@@ -81,8 +116,12 @@ public final class ReconfigurationDeparture {
                     "player reconfiguration (switchToConfig) nested in another one"));
             return;
         }
-        // Its re-entry at delivery is not deferred again (the reservation delivers this listener).
-        if (NetherPortalPlayerAccess.deferReconfiguration(listener, () -> run(server, listener, body, trackers))) {
+        Runnable again = () -> run(server, listener, body, trackers);
+        // A departure delivered earlier still waits for this listener's tick: keep the order.
+        if (parkBehind(listener, again)) return;
+        // The reservation delivers it after the transfer's metadata tail; it then waits for one
+        // completed listener tick (park) and runs as a plain Main task.
+        if (NetherPortalPlayerAccess.deferReconfiguration(listener, () -> park(server, listener, again))) {
             if (ReconfigSendDiag.ENABLED) ReconfigSendDiag.departure("deferred behind a Nether transfer", listener.player);
             return;
         }
@@ -105,9 +144,11 @@ public final class ReconfigurationDeparture {
             // leaving range) wait for an island tail that would write them after the switch,
             // possibly in a level the body's removeEntity never visits. Vanilla sent them when
             // they happened, so they go out now, ahead of everything the body sends.
-            for (IslandTrackedEntityAccess tracker : trackers.apply(server)) {
-                RegionScheduler.runSuccessBodyIfHealthy(() -> tracker.fabrolia$commitStagedPairingNow(leaving));
-            }
+            RegionScheduler.runSuccessBodyIfHealthy(() -> {
+                for (IslandTrackedEntityAccess tracker : trackers.apply(server)) {
+                    tracker.fabrolia$commitStagedPairingNow(leaving);
+                }
+            });
             RegionScheduler.runSuccessBodyIfHealthy(body);
         } catch (Throwable thrown) {
             failure = RegionScheduler.publishFatalAndSelectWinner(thrown);
@@ -116,6 +157,92 @@ public final class ReconfigurationDeparture {
         }
         if (tookFence) failure = IslandCommands.releaseAllExcept(failure);
         if (failure != null) IslandCommands.publishAndPropagate(failure);
+    }
+
+    /**
+     * Physical Main, at the delivery of a departure deferred behind a Nether transfer. The transfer
+     * teleported the player outside its tick, and vanilla's teleport leaves the health, food and
+     * experience resend to the rest of that same {@code doTick}; here the player's next listener
+     * tick owes it. Vanilla's old listener keeps ticking until the client acknowledges the switch,
+     * so a departure ahead of that tick would let its resend follow StartConfiguration, which the
+     * configuration encoder rejects. The departure therefore runs after one completed listener
+     * tick, as a plain Main task ({@link #afterListenerTick}).
+     */
+    static void park(MinecraftServer server, ServerGamePacketListenerImpl listener, Runnable departure) {
+        if (!RegionalPlayerEntityTicksV2.isPhysicalServerThread(server)) {
+            throw new IllegalStateException("player reconfiguration parked off physical Main");
+        }
+        if (!((ListenerTicks) listener).fabrolia$listenerConnected()) {
+            // A closed connection ticks no more; its departure runs now, in acceptance order
+            // behind the disconnect that closed it (as vanilla would run it).
+            RegionScheduler.runSuccessBodyIfHealthy(departure);
+            return;
+        }
+        synchronized (PARKED) {
+            Parked parked = PARKED.get(listener);
+            if (parked == null) {
+                parked = new Parked(server, ((ListenerTicks) listener).fabrolia$listenerTickCount());
+                PARKED.put(listener, parked);
+            }
+            parked.bodies.addLast(departure);
+        }
+        if (ReconfigSendDiag.ENABLED) ReconfigSendDiag.departure("parked for one listener tick", listener.player);
+    }
+
+    /**
+     * Appends {@code body} (a later departure or a disconnect of the same listener) behind a parked
+     * departure, so both run in acceptance order; false when nothing is parked for it.
+     */
+    public static boolean parkBehind(ServerGamePacketListenerImpl listener, Runnable body) {
+        synchronized (PARKED) {
+            Parked parked = PARKED.get(listener);
+            if (parked == null) return false;
+            parked.bodies.addLast(body);
+            return true;
+        }
+    }
+
+    /**
+     * End of {@code listener}'s tick, on whichever thread ran it. Once a tick completed after the
+     * park, the parked chain is posted to Main once.
+     */
+    public static void afterListenerTick(ServerGamePacketListenerImpl listener) {
+        Parked parked;
+        synchronized (PARKED) {
+            if (PARKED.isEmpty()) return;
+            parked = PARKED.get(listener);
+            if (parked == null || parked.posted
+                    || ((ListenerTicks) listener).fabrolia$listenerTickCount() == parked.tickCount) return;
+            parked.posted = true;
+        }
+        // Queued, never inline: the tick that released it may hold a Main entity claim.
+        parked.server.schedule(new TickTask(parked.server.getTickCount(), () -> runParked(listener)));
+    }
+
+    /**
+     * Physical Main, before {@code listener}'s disconnect body: a parked departure was accepted
+     * first, so it runs first (vanilla runs a disconnect after the switch too, before the client's
+     * acknowledgement).
+     */
+    public static void runParkedBeforeDisconnect(ServerGamePacketListenerImpl listener) {
+        synchronized (PARKED) {
+            if (!PARKED.containsKey(listener)) return;
+        }
+        runParked(listener);
+    }
+
+    private static void runParked(ServerGamePacketListenerImpl listener) {
+        Parked parked;
+        synchronized (PARKED) {
+            parked = PARKED.remove(listener);
+        }
+        if (parked == null) return;
+        if (!RegionalPlayerEntityTicksV2.isPhysicalServerThread(parked.server)) {
+            throw new IllegalStateException("parked player reconfiguration ran off physical Main");
+        }
+        for (Runnable body; (body = parked.bodies.pollFirst()) != null; ) {
+            RegionScheduler.runSuccessBodyIfHealthy(body);
+        }
     }
 
     /** Every live entity tracker of every level, snapshotted on physical Main. */
