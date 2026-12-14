@@ -432,9 +432,12 @@ class FullModpackMixinExportVerifierTest {
                             && call.name.startsWith(name + "$mixinextras$wrapped$"))
                     .toList();
             assertEquals(1, wrapped.size(), bridge.name + " calls " + methodNames(wrapped));
+            // Follow the bridge's own call descriptor: a wrapper using @Share appends
+            // LocalRef parameters to the inner wrapped method, so it differs from desc.
+            MethodInsnNode next = wrapped.getFirst();
             current = uniqueMethod(owner,
-                    candidate -> candidate.name.equals(wrapped.getFirst().name) && candidate.desc.equals(desc),
-                    owner.name + "." + wrapped.getFirst().name + desc);
+                    candidate -> candidate.name.equals(next.name) && candidate.desc.equals(next.desc),
+                    owner.name + "." + next.name + next.desc);
         }
         throw new AssertionError(owner.name + "." + name + ": wrap chain deeper than 32");
     }
