@@ -128,7 +128,8 @@ public abstract class ConnectionIslandPlayerMixin
 
     /**
      * Channel operations that post themselves to the loop outside the outbox: the tick
-     * flush (VMP may redirect it away) and close. Whatever was appended before them is
+     * flush (VMP may redirect it away) and close, blocking or not (the shutdown disconnect
+     * sends its packet, then closes without waiting). Whatever was appended before them is
      * queued ahead of them first.
      */
     @Inject(method = "tick()V",
@@ -140,11 +141,12 @@ public abstract class ConnectionIslandPlayerMixin
         fabrolia$publishBeforeDirect();
     }
 
-    @Inject(method = "disconnect(Lnet/minecraft/network/DisconnectionDetails;)V",
+    @Inject(method = {"disconnect(Lnet/minecraft/network/DisconnectionDetails;)V",
+            "disconnectNonBlocking(Lnet/minecraft/network/DisconnectionDetails;)V"},
             at = @At(value = "INVOKE",
                     target = "Lio/netty/channel/Channel;close()Lio/netty/channel/ChannelFuture;"),
-            require = 1,
-            allow = 1)
+            require = 2,
+            allow = 2)
     private void fabrolia$publishBeforeClose(CallbackInfo ci) {
         fabrolia$publishBeforeDirect();
     }
