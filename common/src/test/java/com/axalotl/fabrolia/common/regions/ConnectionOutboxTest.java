@@ -124,6 +124,39 @@ class ConnectionOutboxTest {
     }
 
     /**
+     * 26.4 {@code Connection.disconnectNonBlocking} posts the close and returns; the shutdown
+     * disconnect then runs onDisconnect while the channel still reports open. Invariant: a packet
+     * sent after the non-blocking close stays behind it (vanilla queues it behind the close task,
+     * so it is never written), and every packet sent before it, held worker sends included, is
+     * ahead of it. A drain published ahead of the close (the {@code publishBeforeDirect} shape)
+     * wrote the later packet before the close: [w1, disconnect, late, close].
+     */
+    @Test
+    @Timeout(30)
+    void nonBlockingCloseKeepsLaterSendsBehindIt() throws Exception {
+        ManualLoop loop = new ManualLoop();
+        ConnectionOutbox outbox = new ConnectionOutbox();
+        List<String> wire = new ArrayList<>();
+        var promise = ImmediateEventExecutor.INSTANCE.<Void>newPromise();
+        try (WorkerDriver worker = new WorkerDriver()) {
+            worker.call(() -> {
+                worker.scope().open();
+                outbox.offer(loop, () -> wire.add("w1"), false, true);
+            });
+            outbox.offer(loop, () -> wire.add("disconnect"), false, false);
+            outbox.offerChannelOperation(loop, () -> {
+                wire.add("close");
+                return ImmediateEventExecutor.INSTANCE.newSucceededFuture(null);
+            }, promise);
+            outbox.offer(loop, () -> wire.add("late"), false, false);
+            worker.call(() -> worker.scope().close());
+        }
+        loop.runAll();
+        assertEquals(List.of("w1", "disconnect", "close", "late"), wire);
+        assertTrue(promise.isSuccess(), "the returned future completes with the close");
+    }
+
+    /**
      * 26.4 {@code Connection.setupOutboundProtocol} posts its pipeline task and returns
      * without waiting. Invariant: an off-loop protocol switch reaches the loop after every
      * operation of its connection issued before it (held worker sends included) and before
