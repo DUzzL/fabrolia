@@ -62,7 +62,12 @@ public final class AsyncIslandPacketContinuations {
      */
     private static final ThreadLocal<MainCommandTaskFrame> MAIN_COMMAND_TASK =
             new ThreadLocal<>();
-    /** Command tasks that started while another command task ran further up the stack. */
+    /**
+     * Command tasks that started while another command task ran further up the stack, of any listener.
+     * It counts starts, not nested bodies: a task of the same listener as a task below it only defers
+     * and runs later as a top-level task (counted in {@code NESTED_COMMAND_DEFERRALS} instead), and a
+     * nested task of another listener may defer as well (a FIFO predecessor of its own).
+     */
     static final LongAdder NESTED_COMMAND_TASKS = new LongAdder();
 
     private AsyncIslandPacketContinuations() {}

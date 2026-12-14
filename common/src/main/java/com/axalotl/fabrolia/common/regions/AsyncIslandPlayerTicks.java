@@ -180,7 +180,12 @@ public final class AsyncIslandPlayerTicks {
     static final LongAdder DIRECT_LISTENER_NETHER_QUEUED = new LongAdder();
     /** Chat second stages published at the head of a Main ingress FIFO ({@link #enqueueChatStageTwo}). */
     static final LongAdder CHAT_STAGE_TWO_AT_HEAD = new LongAdder();
-    /** Command tasks that a handler body of the same listener pumped, deferred until it ended. */
+    /**
+     * Command tasks that a body of the same listener further up the stack pumped (a handler of its Main
+     * ingress, a command task of the listener, or the listener's own direct Main body under its lease),
+     * deferred until that body ended: on the queued path, its late recheck and the terminal path. A
+     * deferral only for an older FIFO or retained predecessor is not counted.
+     */
     static final LongAdder NESTED_COMMAND_DEFERRALS = new LongAdder();
     /**
      * Diagnostic (review finding 2): Main ingress handler bodies and Main command bodies of a listener
@@ -7846,7 +7851,10 @@ public final class AsyncIslandPlayerTicks {
             // the listener's own lease when it ends.
             boolean nested = ownListenerBodyBelowLocked(state, listener, packet);
             if (state.terminalMainCommands.peekFirst() != packet || nested) {
-                if (nested) parkBehindOwnMainLeaseLocked(state);
+                if (nested) {
+                    NESTED_COMMAND_DEFERRALS.increment();
+                    parkBehindOwnMainLeaseLocked(state);
+                }
                 AsyncIslandPacketContinuations.deferExactMainCommandTask(
                         packet, listener);
                 return;
@@ -7923,8 +7931,10 @@ public final class AsyncIslandPlayerTicks {
                             "A5 exact Main command blocker changed before deferral");
                     return;
                 }
-                if (state.mainIngressHandlerActive) NESTED_COMMAND_DEFERRALS.increment();
-                parkBehindOwnMainLeaseLocked(state);
+                if (ownListenerBodyBelowLocked(state, listener, packet)) {
+                    NESTED_COMMAND_DEFERRALS.increment();
+                    parkBehindOwnMainLeaseLocked(state);
+                }
                 AsyncIslandPacketContinuations.deferExactMainCommandTask(
                         packet, listener);
             }
@@ -7965,7 +7975,10 @@ public final class AsyncIslandPlayerTicks {
                                 "A5 exact Main command blocker changed before late deferral");
                         return;
                     }
-                    parkBehindOwnMainLeaseLocked(state);
+                    if (ownListenerBodyBelowLocked(state, listener, packet)) {
+                        NESTED_COMMAND_DEFERRALS.increment();
+                        parkBehindOwnMainLeaseLocked(state);
+                    }
                     AsyncIslandPacketContinuations.deferExactMainCommandTask(
                             packet, listener);
                 }
