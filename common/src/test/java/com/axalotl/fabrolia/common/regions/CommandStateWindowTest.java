@@ -45,9 +45,7 @@ class CommandStateWindowTest {
 
     @Test
     void storageBoundDefaultsTo4096() {
-        if (System.getProperty("fabrolia.d12.storageInlineMaxTags") == null) {
-            assertEquals(4096, CommandState.STORAGE_MAX_TAGS);
-        }
+        assertEquals(4096, CommandState.STORAGE_MAX_TAGS);
     }
 
     // ------------------------------------------------------------------ level order (step 7)
