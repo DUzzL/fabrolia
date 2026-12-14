@@ -1788,6 +1788,160 @@ final class AsyncIslandPlayerLifecycleWiringTest {
         }
     }
 
+    /**
+     * Review p5ob3d finding 1: the player's own chat command waits in its FIFO ahead of the late
+     * half handed to Main ({@code tryHandleChat} queued it during the turn, a cut then moved the
+     * late half to Main behind it) when {@code /stop} comes. Vanilla runs that tick before a command
+     * sent during it, and runs the command only from the stop's save loop after the player was
+     * removed, or never. The stop settling must close the late half without running the command:
+     * the owed listener tick, then the one removal (a disconnect retained before the stop, or the
+     * shutdown disconnect of a player still online, which must not be retained). The command's
+     * queued task then finds its marker captured by the disconnect and runs once if vanilla pumps
+     * the queue. {@code ingressRan}: the ingress task already ran before the stop and stopped at the
+     * command marker, so no ingress task is installed at the stop.
+     */
+    @ParameterizedTest
+    @CsvSource({"false,false,false", "true,false,false", "true,true,false",
+            "false,false,true", "true,false,true", "true,true,true"})
+    void theStopClosesALateHalfQueuedBehindThePlayersOwnCommand(boolean closerFirst, boolean ingressRan,
+                                                                boolean kickedBefore) throws Exception {
+        AsyncIslandPlayerTicks.classifyAsRealPlayerForTest(TestPlayer.class);
+        try (Fixture f = new Fixture()) {
+            var channel = new EmbeddedChannel();
+            try {
+                f.withIngressMain(() -> withTestClock(() -> {
+                    long t = 100L;
+                    MainClock.publishForTest(t, 0L, 50_000_000L);
+                    Connection wire = f.bindWire(channel);
+                    TestListener listener = (TestListener) f.player.connection;
+                    var effects = new ArrayList<String>();
+                    TestPlayerTracker tracker = f.admittedTracker(effects);
+                    listener.tickBody = () -> effects.add("L");
+                    listener.disconnectBody = () -> removeAsChunkMapDoes(tracker, effects);
+                    var state = f.player.state;
+                    MinecraftServer server = f.level.getServer();
+                    var capture = AsyncIslandPacketContinuations.ContinuationOwner.class.getDeclaredConstructor(
+                            ServerGamePacketListenerImpl.class, ServerPlayer.class,
+                            AsyncIslandPlayerTicks.PlayerState.class, ServerLevel.class, RegionizedServer.class,
+                            long.class);
+                    capture.setAccessible(true);
+                    Runnable[] command = new Runnable[1];
+                    try {
+                        var worker = f.submitWorker(owner -> f.withCoordinatorClaim(owner, () -> {
+                            f.publishEarly(t);
+                            // tryHandleChat during the turn: the marker enters the FIFO, the
+                            // returned task takes vanilla's server.execute slot.
+                            command[0] = AsyncIslandPacketContinuations.enqueueMainCommand(
+                                    capture.newInstance(listener, f.player, state, f.level, f.runtime,
+                                            f.player.fabrolia$playerLifecycleEpoch()),
+                                    "chat command", () -> effects.add("command"));
+                            assertNotNull(command[0]);
+                            assertTrue(IslandCommands.routeFencedIslandBody(f.runtime, f.island,
+                                    "tp off the island between the halves", () -> {
+                                        cutBetweenHalves(f, BetweenHalvesCut.SOFT_OFF_ISLAND);
+                                        return true;
+                                    }));
+                            IslandEntityTracking.flush(f.runtime, f.island);
+                            AsyncIslandPlayerTicks.runLate(f.island);
+                        }));
+                        drainRoutedUntilDone(worker);
+                        if (closerFirst) runUntilTheCloserReachesMain(f);
+                        if (ingressRan) {
+                            for (int i = 0; i < 16 && state.queuedIngressTask != null; i++) {
+                                TickTask task = f.mainTasks.poll();
+                                if (task == null) break;
+                                task.run();
+                            }
+                            synchronized (state) {
+                                assertNull(state.queuedIngressTask, "the ingress task stopped at the command");
+                            }
+                            assertEquals(List.of(), effects);
+                        }
+                        synchronized (state) {
+                            var pending = state.pendingRealLate;
+                            assertNotNull(pending);
+                            assertNotNull(pending.mainListenerMarker);
+                            assertTrue(AsyncIslandPacketContinuations.isMainCommandPacket(
+                                    state.mainIngress.peekFirst().packet()), "the command is ahead");
+                            assertTrue(state.mainIngress.contains(pending.mainListenerMarker),
+                                    "the late half waits behind it");
+                        }
+                        if (kickedBefore) {
+                            wire.disconnect(new DisconnectionDetails(Component.literal("kicked")));
+                            wire.handleDisconnection();
+                            synchronized (state) {
+                                assertNotNull(state.deferredPhysicalDisconnect,
+                                        "retained behind the queued listener tick");
+                            }
+                        }
+                        // stopServer: the packet processor closes, RegionScheduler.stop drains its
+                        // own Main lanes and the runtime goes dark.
+                        ((TestPacketProcessor) server.packetProcessor()).closed = true;
+                        while (RegionScheduler.drainMainSyncTicks()) {
+                            // one root may publish another
+                        }
+                        Object pool = get(RegionScheduler.class, null, "pool");
+                        set(RegionScheduler.class, null, "pool", null);
+                        set(RegionScheduler.class, null, "active", false);
+                        f.levels.remove(f.level, f.runtime);
+                        var spins = new java.util.concurrent.atomic.AtomicInteger();
+                        Runnable[] requeue = new Runnable[1];
+                        requeue[0] = () -> {
+                            spins.incrementAndGet();
+                            f.mainTasks.add(new TickTask(0, requeue[0]));
+                        };
+                        TickTask unrelated = new TickTask(0, requeue[0]);
+                        f.mainTasks.add(unrelated);
+                        // The command's own server.execute slot, still queued at the stop.
+                        f.mainTasks.add(new TickTask(0, command[0]));
+                        try {
+                            set(MinecraftServer.class, server, "tickRateManager",
+                                    unsafe().allocateInstance(net.minecraft.server.ServerTickRateManager.class));
+                            ReconfigurationDeparture.settleAtServerStop(server, List.of(listener));
+                            assertEquals(0, spins.get(), "no queued task ran at the stop");
+                            assertTrue(f.mainTasks.remove(unrelated));
+                            synchronized (state) {
+                                assertNull(state.pendingRealLate, "the late half closed at the stop");
+                                assertNull(state.deferredPhysicalDisconnect);
+                            }
+                            if (kickedBefore) {
+                                assertEquals(List.of("L", "remove"), effects,
+                                        "the owed listener tick, then the one removal, at the stop");
+                            } else {
+                                assertEquals(List.of("L"), effects, "the owed listener tick, no command");
+                                // PlayerList.removeAllForShutdown: the shutdown disconnect.
+                                wire.disconnect(new DisconnectionDetails(Component.literal("stop")));
+                                wire.handleDisconnection();
+                                synchronized (state) {
+                                    assertNull(state.deferredPhysicalDisconnect, "not retained");
+                                }
+                                assertEquals(List.of("L", "remove"), effects, "removed inside removeAllForShutdown");
+                            }
+                            assertEquals(IslandPlayerTurnSession.Phase.DISCONNECTED,
+                                    state.session.view().phase());
+                            // Vanilla's save loop may pump the queue: the command runs once, after removal.
+                            for (TickTask task; (task = f.mainTasks.poll()) != null;) task.run();
+                            assertEquals(List.of("L", "remove", "command"), effects);
+                            assertNull(RegionScheduler.workerFailureOrNull());
+                        } finally {
+                            f.levels.put(f.level, f.runtime);
+                            set(RegionScheduler.class, null, "active", true);
+                            set(RegionScheduler.class, null, "pool", pool);
+                        }
+                        f.drainPlayerWork();
+                        assertEquals(List.of("L", "remove", "command"), effects, "nothing ran twice");
+                    } finally {
+                        IslandEntityTracking.unregisterPlayerTracker(tracker);
+                    }
+                }));
+            } finally {
+                channel.finishAndReleaseAll();
+            }
+        } finally {
+            AsyncIslandPlayerTicks.classifyAsRealPlayerForTest(null);
+        }
+    }
+
     private static void unchecked(CheckedBody body) {
         try {
             body.run();
@@ -3095,8 +3249,10 @@ final class AsyncIslandPlayerLifecycleWiringTest {
     }
 
     private static final class TestPacketProcessor extends PacketProcessor implements PacketProcessorAccessor {
+        /** stopServer closes vanilla's packet processor first. */
+        volatile boolean closed;
         TestPacketProcessor() { super(Thread.currentThread()); }
-        @Override public boolean fabrolia$isClosed() { return false; }
+        @Override public boolean fabrolia$isClosed() { return closed; }
     }
 
     private static sun.misc.Unsafe unsafe() throws Exception {
