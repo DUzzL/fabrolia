@@ -968,7 +968,11 @@ public final class ChunkDelivery {
      * listener under the same UUID keeps its own session.
      */
     public static void quit(ServerPlayer p) {
-        ServerGamePacketListenerImpl listener = p.connection;
+        retireListener(p.connection);
+    }
+
+    /** Tombstone the listener, then retire its session if it has one (physical Main). */
+    private static void retireListener(ServerGamePacketListenerImpl listener) {
         // Tombstone first: whoever observes the removal below also observes it.
         ((FabroliaDeliveryListener) listener).fabrolia$markDeliveryRetired();
         PlayerState ps = PLAYERS.remove(listener);
@@ -1028,6 +1032,14 @@ public final class ChunkDelivery {
         // Vanilla would fail on the first mark of a player without a listener;
         // there is nothing to deliver to.
         if (listener == null) return;
+        if (player.hasDisconnected()) {
+            // Joins a map after it left the world without our teardown (a mod calling
+            // disconnect(), a deferred status change): the listener is done with the world.
+            // Retire it, an existing session included, before vanilla marks its view; the
+            // marks find the tombstone.
+            retireListener(listener);
+            return;
+        }
         PlayerState ps = PLAYERS.get(listener);
         if (ps == null) {
             ps = openSession(listener, player, level.getServer());
@@ -1054,7 +1066,7 @@ public final class ChunkDelivery {
         if (player.hasDisconnected()) {
             // Left the world without our teardown (a mod calling disconnect()): the
             // listener is done with the world, so retire it before vanilla marks its view.
-            ((FabroliaDeliveryListener) listener).fabrolia$markDeliveryRetired();
+            retireListener(listener);
             return null;
         }
         if (!RegionalPlayerEntityTicksV2.isPhysicalServerThread(server)) {
