@@ -763,10 +763,6 @@ class ReconfigurationDepartureTest {
                         && listener.contains("private volatile int fabrolia$publishedTickCount;")
                         && listener.contains("return this.fabrolia$publishedTickCount;"),
                 "the tick count is read from a volatile copy written after vanilla's increment");
-        assertTrue(connection.contains("\"disconnectNonBlocking(Lnet/minecraft/network/DisconnectionDetails;)V\"},")
-                        && connection.indexOf("require = 2", connection.indexOf("disconnectNonBlocking"))
-                        < connection.indexOf("fabrolia$publishBeforeClose(CallbackInfo"),
-                "both closes publish the outbox first");
         assertTrue(source("mixin/server/MinecraftServerMixin.java")
                         .contains("ReconfigurationDeparture.forgetAtServerStop("),
                 "the stop wrapper forgets the reconfiguration bookkeeping");

@@ -128,9 +128,9 @@ public abstract class ConnectionIslandPlayerMixin
 
     /**
      * Channel operations that post themselves to the loop outside the outbox: the tick
-     * flush (VMP may redirect it away) and close, blocking or not (the shutdown disconnect
-     * sends its packet, then closes without waiting). Whatever was appended before them is
-     * queued ahead of them first.
+     * flush (VMP may redirect it away) and the blocking close (after it the Connection reports
+     * itself closed, so a later send goes to its pending queue). Whatever was appended before
+     * them is queued ahead of them first.
      */
     @Inject(method = "tick()V",
             at = @At(value = "INVOKE",
@@ -141,14 +141,35 @@ public abstract class ConnectionIslandPlayerMixin
         fabrolia$publishBeforeDirect();
     }
 
-    @Inject(method = {"disconnect(Lnet/minecraft/network/DisconnectionDetails;)V",
-            "disconnectNonBlocking(Lnet/minecraft/network/DisconnectionDetails;)V"},
+    @Inject(method = {"disconnect(Lnet/minecraft/network/DisconnectionDetails;)V"},
             at = @At(value = "INVOKE",
                     target = "Lio/netty/channel/Channel;close()Lio/netty/channel/ChannelFuture;"),
-            require = 2,
-            allow = 2)
+            require = 1,
+            allow = 1)
     private void fabrolia$publishBeforeClose(CallbackInfo ci) {
         fabrolia$publishBeforeDirect();
+    }
+
+    /**
+     * The non-blocking close (the shutdown disconnect sends its packet, then closes without
+     * waiting and runs onDisconnect at once, while the channel still reports open). Vanilla's
+     * close is one more loop task behind the packets sent before it, and a packet sent after it
+     * (from that onDisconnect) is queued behind it and never written. Off the loop it therefore
+     * takes its place in the outbox FIFO, as the protocol switch does; a drain posted ahead of it
+     * would carry the later packets past it. On the loop it runs inline, as in vanilla (an inline
+     * close overtakes queued off-loop sends in vanilla too).
+     */
+    @WrapOperation(method = "disconnectNonBlocking(Lnet/minecraft/network/DisconnectionDetails;)V",
+            at = @At(value = "INVOKE",
+                    target = "Lio/netty/channel/Channel;close()Lio/netty/channel/ChannelFuture;"),
+            require = 1,
+            allow = 1)
+    private ChannelFuture fabrolia$orderedNonBlockingClose(Channel current, Operation<ChannelFuture> original) {
+        EventLoop loop = current.eventLoop();
+        if (loop.inEventLoop()) return original.call(current);
+        ChannelPromise promise = current.newPromise();
+        fabrolia$outbox.offerChannelOperation(loop, () -> original.call(current), promise);
+        return promise;
     }
 
     /**
