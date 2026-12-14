@@ -443,8 +443,6 @@ public final class AsyncIslandPlayerTicks {
         long connSkippedL = Long.MIN_VALUE;
         Runnable connSkippedBody;
         ServerGamePacketListenerImpl connSkippedListener;
-        /** FIX11 c4 (diagnostic), state lock: the session phase the connection tick saw at that skip. */
-        IslandPlayerTurnSession.Phase connSkippedPhase;
         /**
          * FIX11 c4 (item 2), state lock: the tick of the last Main entity ordinal queued for this
          * player (the queuing island's tick, else Main's). While an ordinal is still owed, the entity
@@ -2378,8 +2376,6 @@ public final class AsyncIslandPlayerTicks {
     }
 
     static final LongAdder MAIN_LATE_TRANSFERS = new LongAdder();
-    static final LongAdder MAIN_LATE_REPLAYS = new LongAdder();
-    static final LongAdder ORDINALS_SKIPPED_BEFORE_LATE_CLOSE = new LongAdder();
     private static final boolean DEBUG_LATE_TRANSFER_LOG =
             Boolean.getBoolean("fabrolia.debugCommands");
 
@@ -2447,7 +2443,6 @@ public final class AsyncIslandPlayerTicks {
                 throw new IllegalStateException("A5 transferred listener lost its exact late slot");
             }
         }
-        MAIN_LATE_REPLAYS.increment();
         if (DEBUG_LATE_TRANSFER_LOG) {
             LOGGER.warn("[softcutlate] owed listener tick of {} runs on {}",
                     pending.listener.player.getScoreboardName(), Thread.currentThread().getName());
@@ -6161,7 +6156,6 @@ public final class AsyncIslandPlayerTicks {
         state.connSkippedL = t;
         state.connSkippedBody = body;
         state.connSkippedListener = listener;
-        state.connSkippedPhase = phase;
     }
 
     /** {@link IslandClock#contextTime()} outside an island unit (Main, or a worker between units). */
@@ -6322,7 +6316,6 @@ public final class AsyncIslandPlayerTicks {
         state.connSkippedL = Long.MIN_VALUE;
         state.connSkippedBody = null;
         state.connSkippedListener = null;
-        state.connSkippedPhase = null;
     }
 
     /**
@@ -6439,7 +6432,6 @@ public final class AsyncIslandPlayerTicks {
                 }
                 if (OrderIds.islandsOnMainClock() && pending.mainL == MainClock.tick()
                         && pending.unitL == unitOrMainTick()) {
-                    ORDINALS_SKIPPED_BEFORE_LATE_CLOSE.increment();
                     if (DEBUG_LATE_TRANSFER_LOG) {
                         LOGGER.warn("[softcutlate] {} skipped the entity ordinal of {} before "
                                         + "its old island closed the turn ({})",
@@ -6777,7 +6769,6 @@ public final class AsyncIslandPlayerTicks {
         private final PlayerState state;
         private final ServerPlayer player;
         private volatile int executionState;
-        private Throwable cancellationFailure;
         private Thread publisherThread;
         private volatile boolean inlineAttempt;
 
@@ -6830,7 +6821,6 @@ public final class AsyncIslandPlayerTicks {
         /** Failure-path no-body cancellation; preserves the caller's selected W. */
         private synchronized Throwable cancelPublication(Throwable primary) {
             if (executionState == NEW || executionState == OFFERING) {
-                cancellationFailure = primary;
                 executionState = CANCELLED;
                 return primary;
             }
