@@ -332,7 +332,17 @@ class PlayerTickOrderTest {
         int closedEnd = late.indexOf("private static boolean closedTurnPending(", closed);
         int refs = 0;
         int closedRefs = 0;
+        // Round 4: the server stop's settling lands a published closer as the landing does; no turn
+        // runs any more there, so its bound is no wait inside a turn.
+        int stop = late.indexOf("static void settleOwnWorkAtStop(ServerGamePacketListenerImpl listener) {");
+        int stopEnd = late.indexOf("\n    }\n", stop);
+        int stopRefs = 0;
         for (int i = late.indexOf("PlayerTickOrder."); i >= 0; i = late.indexOf("PlayerTickOrder.", i + 1)) {
+            if (stop > 0 && i > stop && i < stopEnd) {
+                assertTrue(late.startsWith("PlayerTickOrder.WAIT_NANOS", i), "the stop landing reads only the bound");
+                stopRefs++;
+                continue;
+            }
             if (closed > 0 && i > closed && i < closedEnd) {
                 assertTrue(late.startsWith("PlayerTickOrder.WAIT_NANOS", i)
                                 || late.startsWith("PlayerTickOrder.ACTIVE_TICKS", i),
@@ -349,6 +359,7 @@ class PlayerTickOrderTest {
                 "the landing's bound: the cut-turn handoff, the skipped turns, the skip handoffs, the owed bodies,"
                         + " and the routed drains of the last two within it (FIX11 c5)");
         assertEquals(2, closedRefs, "the closed-turn wait: its lag rule and its bound");
+        assertEquals(1, stopRefs, "the stop landing: its bound");
         int skipCall = late.indexOf("waitForSkippedTurns(skipped, skippedVenues, t);");
         assertTrue(skip > 0 && skipCall > land && skipCall < landEnd
                         && late.indexOf("waitForSkippedTurns(", skipCall + 1) == skip + "private static void ".length(),
