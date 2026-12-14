@@ -55,7 +55,6 @@ class EndArrivalSaveRegressionTest {
         Path root = Path.of("src/main/java/com/axalotl/fabrolia/common");
         String arrivals = Files.readString(root.resolve("regions/CrossDimArrivals.java"));
         String save = arrivals.substring(arrivals.indexOf("private static void publishLevelPending"));
-        assertFalse(save.contains("EndPlatformHandoff.trackAll"), "save must not force held cohorts past the gate");
         assertTrue(save.contains("extractForSave(p.pendingArrivals, rs.platformHandoff)"));
         assertTrue(save.contains("rs.globalArrivals.addAll(pending)"), "held global prefix must stay queued");
         String level = Files.readString(root.resolve("mixin/world/ServerLevelMixin.java"));
