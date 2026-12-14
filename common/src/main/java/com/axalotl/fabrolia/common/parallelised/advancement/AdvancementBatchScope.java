@@ -76,18 +76,16 @@ public final class AdvancementBatchScope {
 
     /** Must run before applying routed work that needs the fence. The scope's
      * mandatory end() owns cleanup immediately after acquisition succeeds. */
-    static void ensureEvaluationFence(AdvancementDiag.Site site) {
+    static void ensureEvaluationFence() {
         if (!IslandCommands.requiresMainFence()) return;
         if (owner != Thread.currentThread()) {
             throw new IllegalStateException(
                     "advancement evaluation entered outside its exact Main batch");
         }
         if (IslandCommands.fenceWindowHeld()) return;
-        long start = System.nanoTime();
         boolean took = IslandCommands.quiesceAllExcept(null);
         if (took) {
             stickyHeld = true;
-            AdvancementDiag.quiesced(site, System.nanoTime() - start);
         } else if (IslandCommands.requiresMainFence() && !IslandCommands.fenceWindowHeld()) {
             IslandCommands.publishAndPropagate(new IllegalStateException(
                     "advancement batch could not establish its exact Main fence"));
@@ -99,7 +97,7 @@ public final class AdvancementBatchScope {
      *  sticky fence, so every later remainder pass of the tag runs inline under
      *  it; {@link #end} releases. */
     public static void ensureFunctionRemainderFence() {
-        ensureEvaluationFence(AdvancementDiag.Site.HEAD_FUNCTION_REMAINDER);
+        ensureEvaluationFence();
     }
 
     /** Entered immediately before one serial award/direct replay. */

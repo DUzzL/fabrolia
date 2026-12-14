@@ -81,28 +81,23 @@ public final class AdvancementBuffer {
     public static void trigger(ServerPlayer player, Predicate<?> matcher, CriterionTrigger<?> trigger) {
         PlayerAdvancements advancements = player.getAdvancements();
         if (AdvancementOwnership.quiescentOutsidePass()) {
-            AdvancementDiag.TRIGGERS_QUIESCENT.increment();
             // A routed item's own cascade nests synchronously, as vanilla; any other
             // quiescent caller (a fenced command) keeps behind the player's routed work.
             if (hasBacklog(advancements) && !AdvancementBatchScope.rewardFunctionActive()) {
-                routeTrigger(player, advancements, matcher, trigger,
-                        AdvancementDiag.Route.BACKLOG_TRIGGER);
+                routeTrigger(player, advancements, matcher, trigger);
             } else {
                 triggerQuiescent(player, advancements, matcher, trigger);
             }
         } else if (AdvancementOwnership.ownsPlayer(player)) {
-            AdvancementDiag.TRIGGERS_OWNER.increment();
             if (hasBacklog(advancements)) {
                 // Behind routed work of this player: its player conditions and awards
                 // must observe that work first, exactly as the drain applies it.
-                routeTrigger(player, advancements, matcher, trigger,
-                        AdvancementDiag.Route.BACKLOG_TRIGGER);
+                routeTrigger(player, advancements, matcher, trigger);
             } else {
                 triggerOnOwner(player, advancements, matcher, trigger);
             }
         } else {
-            routeTrigger(player, advancements, matcher, trigger,
-                    AdvancementDiag.Route.OFF_OWNER_TRIGGER);
+            routeTrigger(player, advancements, matcher, trigger);
         }
     }
 
@@ -132,8 +127,7 @@ public final class AdvancementBuffer {
         Object evaluated = AdvancementCacheContext.evaluateAtFireTime(
                 AdvancementBuffer::collect, listeners, matcher, context);
         if (evaluated == AdvancementCacheContext.ROUTE) {
-            routeTrigger(player, advancements, matcher, trigger,
-                    AdvancementDiag.Route.FOREIGN_READ_TRIGGER);
+            routeTrigger(player, advancements, matcher, trigger);
             return;
         }
         @SuppressWarnings("unchecked")
@@ -154,13 +148,12 @@ public final class AdvancementBuffer {
         for (int i = 0, n = matched.size(); i < n; i++) {
             PlayerAdvancements.TriggerInstanceKey key = matched.get(i);
             if (hasBacklog(advancements)) {
-                publish(new RoutedAward(advancements, key), AdvancementDiag.Route.AWARD_BACKLOG);
+                publish(new RoutedAward(advancements, key));
             } else if (AdvancementRewardRouting.completionNeedsFence(
                     advancements, key.advancement(), key.criterion())) {
-                publish(new RoutedAward(advancements, key), AdvancementDiag.Route.AWARD_GLOBAL_REWARD);
+                publish(new RoutedAward(advancements, key));
             } else {
                 advancements.award(key.advancement(), key.criterion());
-                AdvancementDiag.AWARDS_INLINE.increment();
             }
         }
     }
@@ -173,15 +166,13 @@ public final class AdvancementBuffer {
      * whole call.
      */
     private static void routeTrigger(ServerPlayer player, PlayerAdvancements advancements,
-                                     Predicate<?> matcher, CriterionTrigger<?> trigger,
-                                     AdvancementDiag.Route route) {
+                                     Predicate<?> matcher, CriterionTrigger<?> trigger) {
         Object evaluated = AdvancementCacheContext.evaluateAtFireTime(
                 AdvancementBuffer::buildPending, player, matcher, trigger);
         if (evaluated == AdvancementCacheContext.ROUTE) {
-            publish(new DeferredTrigger(advancements, player, matcher, trigger),
-                    AdvancementDiag.Route.FOREIGN_READ_MATCHER);
+            publish(new DeferredTrigger(advancements, player, matcher, trigger));
         } else if (evaluated != null) {
-            publish((PendingTrigger) evaluated, route);
+            publish((PendingTrigger) evaluated);
         }
     }
 
@@ -190,17 +181,13 @@ public final class AdvancementBuffer {
                                   Predicate<?> matcher, LootContext context) {
         Predicate<Object> test = (Predicate) matcher;
         List<PlayerAdvancements.TriggerInstanceKey> matched = null;
-        int inspected = 0;
         for (Map.Entry<PlayerAdvancements.TriggerInstanceKey, ?> entry : listeners.entrySet()) {
-            inspected++;
             Object instance = entry.getValue();
             if (test.test(instance) && matchesPlayerPredicate(instance, context)) {
                 if (matched == null) matched = new ArrayList<>(4);
                 matched.add(entry.getKey());
             }
         }
-        AdvancementDiag.ENTRIES_INSPECTED.add(inspected);
-        if (matched != null) AdvancementDiag.MATCHES.add(matched.size());
         return matched;
     }
 
@@ -226,7 +213,6 @@ public final class AdvancementBuffer {
                     kept++;
                 }
             }
-            AdvancementDiag.ENTRIES_INSPECTED.add(n);
             if (kept == 0) return null;
             if (kept < n) {
                 keys = Arrays.copyOf(keys, kept);
@@ -274,7 +260,6 @@ public final class AdvancementBuffer {
                     (List<PlayerAdvancements.TriggerInstanceKey>) AdvancementCacheContext.evaluateQuiescent(
                             PendingTrigger::matchConditions, keys, instances, evaluation);
             if (matched == null) return;
-            AdvancementDiag.MATCHES.add(matched.size());
             for (int i = 0, n = matched.size(); i < n; i++) {
                 PlayerAdvancements.TriggerInstanceKey key = matched.get(i);
                 advancements.award(key.advancement(), key.criterion());
@@ -367,8 +352,7 @@ public final class AdvancementBuffer {
 
     /** Off-owner stat change: see {@link RoutedStat}. */
     public static void routeStat(ServerPlayer player, net.minecraft.stats.Stat<?> stat, int count, boolean reset) {
-        publish(new RoutedStat(player.getAdvancements(), player, stat, count, reset),
-                AdvancementDiag.Route.OFF_OWNER_STAT);
+        publish(new RoutedStat(player.getAdvancements(), player, stat, count, reset));
     }
 
     record RoutedAnnouncement(PlayerList playerList, Component message, boolean overlay) implements Routed {
@@ -399,24 +383,23 @@ public final class AdvancementBuffer {
     }
 
     /** Publish one routed item; its backlog position is counted before it is visible. */
-    static void publish(Routed item, AdvancementDiag.Route route) {
+    static void publish(Routed item) {
         PlayerAdvancements owner = item.backlogOwner();
         if (owner != null) {
             BACKLOG_TOTAL.incrementAndGet();
             BACKLOG.merge(owner, 1, Integer::sum);
         }
         RegionScheduler.runSuccessBodyIfHealthy(() -> ROUTED.add(item));
-        AdvancementDiag.routed(route);
     }
 
     /** Main-only, inside the batch scope. Stops at a fence-requiring item it may not fence. */
-    private static void drainRouted(AdvancementDiag.Site site, boolean mayAcquireFence) {
+    private static void drainRouted(boolean mayAcquireFence) {
         for (;;) {
             Routed head = ROUTED.peek();
             if (head == null) return;
             if (head.needsFence() && !AdvancementOwnership.quiescentContext()) {
                 if (!mayAcquireFence) return;
-                AdvancementBatchScope.ensureEvaluationFence(site);
+                AdvancementBatchScope.ensureEvaluationFence();
             }
             // One admission per detached item: its detach and its vanilla body
             // cannot be split by a peer fatal.
@@ -436,7 +419,6 @@ public final class AdvancementBuffer {
             BACKLOG.computeIfPresent(owner, (ignored, count) -> count > 1 ? count - 1 : null);
             BACKLOG_TOTAL.decrementAndGet();
         }
-        AdvancementDiag.ROUTED_APPLIED.increment();
         return true;
     }
 
@@ -468,7 +450,6 @@ public final class AdvancementBuffer {
 
     /** Runs one drain inside a fresh exact batch scope; end() releases a fence it took. */
     private static void runInScope(Runnable drain) {
-        long start = System.nanoTime();
         Throwable failure = null;
         AdvancementBatchScope.begin();
         try {
@@ -487,19 +468,6 @@ public final class AdvancementBuffer {
         if (failure != null) {
             FailStops.<RuntimeException>rethrow(failure);
         }
-        fabrolia$commitBarrierNanos(start);
-    }
-
-    private static void fabrolia$commitBarrierNanos(long startNanos) {
-        Throwable failure = null;
-        try {
-            long barrierNanos = System.nanoTime() - startNanos;
-            RegionScheduler.commitSuccessIfHealthy(
-                    () -> AdvancementDiag.BARRIER_NANOS.add(barrierNanos));
-        } catch (Throwable successFailure) {
-            failure = RegionScheduler.publishFatalAndSelectWinner(successFailure);
-        }
-        if (failure != null) FailStops.<RuntimeException>rethrow(failure);
     }
 
     // ------------------------------------------------------------------ drain points
@@ -513,7 +481,7 @@ public final class AdvancementBuffer {
     public static void applyDeferred() {
         if (ROUTED.isEmpty()) return;
         if (IslandCommands.globalFenceTransitionInProgress() || AdvancementBatchScope.active()) return;
-        runInScope(() -> drainRouted(AdvancementDiag.Site.BATCH_END, false));
+        runInScope(() -> drainRouted(false));
     }
 
     /**
@@ -535,29 +503,21 @@ public final class AdvancementBuffer {
             // callbacks, or a re-entered tick()). The next head applies.
             return false;
         }
-        long start = System.nanoTime();
         Throwable failure = null;
         AdvancementBatchScope.begin();
         try {
-            AdvancementDiag.HEAD_WINDOWS.increment();
             if (!ROUTED.isEmpty()) {
-                AdvancementDiag.HEAD_WINDOWS_ROUTED.increment();
-                drainRouted(AdvancementDiag.Site.HEAD_ROUTED, true);
+                drainRouted(true);
             }
             if (tickFunctionsQueued) {
-                AdvancementBatchScope.ensureEvaluationFence(AdvancementDiag.Site.HEAD_TICK_FUNCTIONS);
+                AdvancementBatchScope.ensureEvaluationFence();
             }
             RegionScheduler.throwWorkerFailureIfAny();
         } catch (Throwable thrown) {
             failure = RegionScheduler.publishFatalAndSelectWinner(thrown);
         }
         if (failure == null) {
-            try {
-                fabrolia$commitBarrierNanos(start);
-                return true;
-            } catch (Throwable thrown) {
-                failure = thrown;
-            }
+            return true;
         }
         // The window never opened for its caller: close it here, primary first.
         FailStops.<RuntimeException>rethrow(fabrolia$closeTickHeadWindow(failure));
@@ -571,24 +531,16 @@ public final class AdvancementBuffer {
      * fence, and returns {@code primary} merged with any cleanup failure.
      */
     public static Throwable endTickHeadWindow(Throwable primary) {
-        long start = System.nanoTime();
         Throwable failure = primary;
         if (failure == null) {
             try {
-                drainRouted(AdvancementDiag.Site.HEAD_ROUTED, false);
+                drainRouted(false);
                 RegionScheduler.throwWorkerFailureIfAny();
             } catch (Throwable thrown) {
                 failure = RegionScheduler.publishFatalAndSelectWinner(thrown);
             }
         }
-        failure = fabrolia$closeTickHeadWindow(failure);
-        if (failure != null) return failure;
-        try {
-            fabrolia$commitBarrierNanos(start);
-        } catch (Throwable thrown) {
-            failure = RegionScheduler.publishFatalAndSelectWinner(thrown);
-        }
-        return failure;
+        return fabrolia$closeTickHeadWindow(failure);
     }
 
     private static Throwable fabrolia$closeTickHeadWindow(Throwable failure) {
@@ -616,10 +568,10 @@ public final class AdvancementBuffer {
         if (AdvancementBatchScope.active()) {
             // Removal reached from inside a drain (a routed reward kicked a player):
             // continue the same FIFO in the enclosing scope.
-            drainRouted(AdvancementDiag.Site.REMOVE, false);
+            drainRouted(false);
             return;
         }
-        runInScope(() -> drainRouted(AdvancementDiag.Site.REMOVE, false));
+        runInScope(() -> drainRouted(false));
     }
 
     /**
@@ -638,10 +590,10 @@ public final class AdvancementBuffer {
         }
         if (ROUTED.isEmpty()) return;
         if (AdvancementBatchScope.active()) {
-            drainRouted(AdvancementDiag.Site.SHUTDOWN, true);
+            drainRouted(true);
             return;
         }
-        runInScope(() -> drainRouted(AdvancementDiag.Site.SHUTDOWN, true));
+        runInScope(() -> drainRouted(true));
     }
 
     /**

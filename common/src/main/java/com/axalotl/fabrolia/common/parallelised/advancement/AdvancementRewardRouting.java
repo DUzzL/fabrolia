@@ -76,11 +76,9 @@ public final class AdvancementRewardRouting {
                         source.getServer(), player, function,
                         () -> ScopedValue.where(OWNER_LOCAL_REWARD, new OwnerLocalCall(function, source))
                                 .run(execute))) {
-            AdvancementDiag.REWARD_FUNCTIONS_OWNER.increment();
             return;
         }
-        AdvancementBuffer.publish(new AdvancementBuffer.RoutedReward(advancements, function, source),
-                AdvancementDiag.Route.REWARD_FUNCTION);
+        AdvancementBuffer.publish(new AdvancementBuffer.RoutedReward(advancements, function, source));
     }
 
     /** The source {@code AdvancementRewards.grant} builds for {@code player}'s reward function. */
@@ -94,8 +92,7 @@ public final class AdvancementRewardRouting {
         if (grantsNothing(rewards) || AdvancementOwnership.quiescentOutsidePass()) return false;
         PlayerAdvancements advancements = player.getAdvancements();
         if (rewards.loot().size() == 0 && !AdvancementBuffer.hasBacklog(advancements)) return false;
-        AdvancementBuffer.publish(new AdvancementBuffer.RoutedGrant(advancements, player, rewards),
-                AdvancementDiag.Route.REWARD_GRANT);
+        AdvancementBuffer.publish(new AdvancementBuffer.RoutedGrant(advancements, player, rewards));
         return true;
     }
 
@@ -112,8 +109,7 @@ public final class AdvancementRewardRouting {
                 && !AdvancementBuffer.hasBacklog(player.getAdvancements())) {
             return false;
         }
-        AdvancementBuffer.publish(new AdvancementBuffer.RoutedAnnouncement(playerList, message, overlay),
-                AdvancementDiag.Route.ANNOUNCEMENT);
+        AdvancementBuffer.publish(new AdvancementBuffer.RoutedAnnouncement(playerList, message, overlay));
         return true;
     }
 

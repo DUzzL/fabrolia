@@ -120,8 +120,6 @@ final class AdvancementOwnerRoutingTest {
         try (Fixture fixture = new Fixture()) {
             fixture.publishAsyncLevel();
             assertTrue(IslandCommands.requiresMainFence());
-            long quiesces = AdvancementDiag.QUIESCE_TAKES.sum();
-            long routedWindows = AdvancementDiag.HEAD_WINDOWS_ROUTED.sum();
 
             assertTrue(AdvancementBuffer.beginTickHeadWindow(false));
             assertFalse(IslandCommands.fenceWindowHeld(), "an empty window holds no fence");
@@ -129,8 +127,7 @@ final class AdvancementOwnerRoutingTest {
             AdvancementBuffer.applyDeferred();
             AdvancementBuffer.drainBeforeRemoval(fixture.player());
 
-            assertEquals(quiesces, AdvancementDiag.QUIESCE_TAKES.sum(), "no advancement site quiesced");
-            assertEquals(routedWindows, AdvancementDiag.HEAD_WINDOWS_ROUTED.sum());
+            assertFalse(IslandCommands.fenceWindowHeld(), "no advancement site quiesced");
             assertFalse(AdvancementBatchScope.active());
         }
     }
@@ -146,10 +143,9 @@ final class AdvancementOwnerRoutingTest {
             RecordingPlayerList chat = fixture.playerList(effects, advancements, holder);
 
             AdvancementBuffer.publish(new AdvancementBuffer.RoutedAward(advancements,
-                    new PlayerAdvancements.TriggerInstanceKey(holder, "a")),
-                    AdvancementDiag.Route.AWARD_GLOBAL_REWARD);
+                    new PlayerAdvancements.TriggerInstanceKey(holder, "a")));
             AdvancementBuffer.publish(new AdvancementBuffer.RoutedAnnouncement(chat,
-                    Component.literal("made it"), false), AdvancementDiag.Route.ANNOUNCEMENT);
+                    Component.literal("made it"), false));
             assertTrue(AdvancementBuffer.hasBacklog(advancements));
 
             AdvancementBuffer.applyDeferred();
@@ -161,7 +157,6 @@ final class AdvancementOwnerRoutingTest {
                     "removal without quiescent ownership must not save around routed work");
             assertEquals(2, fixture.routed.size());
 
-            long quiesces = AdvancementDiag.QUIESCE_TAKES.sum();
             fixture.holdAllClaims();
             // The removal is reached from inside a running command (a kick).
             ThreadLocal<Object> commandContext = commandExecutionContext();
@@ -180,7 +175,7 @@ final class AdvancementOwnerRoutingTest {
                     "routed work runs as its own execution, not queued behind the enclosing command");
             assertTrue(fixture.routed.isEmpty());
             assertFalse(AdvancementBuffer.hasBacklog(advancements));
-            assertEquals(quiesces, AdvancementDiag.QUIESCE_TAKES.sum(), "the removal fence was borrowed");
+            assertTrue(IslandCommands.fenceWindowHeld(), "the removal fence was borrowed");
             assertFalse(AdvancementBatchScope.active());
         }
     }
