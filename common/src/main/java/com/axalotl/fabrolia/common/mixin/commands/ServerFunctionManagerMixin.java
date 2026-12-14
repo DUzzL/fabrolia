@@ -2,7 +2,6 @@ package com.axalotl.fabrolia.common.mixin.commands;
 
 import com.axalotl.fabrolia.common.regions.IslandCommands;
 import com.axalotl.fabrolia.common.regions.FunctionAnalyzer;
-import com.axalotl.fabrolia.common.regions.FunctionFenceDiag;
 import com.axalotl.fabrolia.common.regions.FunctionLibraryAnalysisAccess;
 import com.axalotl.fabrolia.common.regions.FunctionPartition;
 import com.axalotl.fabrolia.common.regions.FunctionTickTagAccess;
@@ -192,10 +191,6 @@ public abstract class ServerFunctionManagerMixin implements FunctionTickTagAcces
             RegionScheduler.runSuccessBodyIfHealthy(() -> window[0] =
                     com.axalotl.fabrolia.common.parallelised.advancement
                             .AdvancementBuffer.beginTickHeadWindow(functionsQueued));
-            if (functionsQueued) {
-                FunctionFenceDiag.noteTickFunctionsQueued(
-                        islands && IslandCommands.fenceWindowHeld());
-            }
             fabrolia$inTickTag = true;
             // The window drain may return through its empty fast path while a
             // peer worker is selecting W.  Treat the tick-tag invocation as its
@@ -340,8 +335,6 @@ public abstract class ServerFunctionManagerMixin implements FunctionTickTagAcces
                         if (!proven) return false;
                         FunctionPartition partition =
                                 IslandFunctionScope.partitionOfCurrentWorker(server);
-                        RegionScheduler.commitSuccessIfHealthy(
-                                FunctionFenceDiag.WORKER_OWNER_LOCAL::increment);
                         IslandFunctionScope.run(partition, () -> RegionScheduler
                                 .runSuccessBodyIfHealthy(() -> original.call(function, source)));
                         return true;
@@ -442,10 +435,7 @@ public abstract class ServerFunctionManagerMixin implements FunctionTickTagAcces
                     stickyArmed[0] = true;
                 });
             }
-            RegionScheduler.commitSuccessIfHealthy(() -> {
-                IslandCommands.FUNCTION_FENCED.increment();
-                FunctionFenceDiag.functionFenced(function.id());
-            });
+            RegionScheduler.commitSuccessIfHealthy(IslandCommands.FUNCTION_FENCED::increment);
             RegionScheduler.runSuccessBodyIfHealthy(
                     () -> original.call(function, source));
         } catch (Throwable thrown) {

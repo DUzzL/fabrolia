@@ -1,7 +1,6 @@
 package com.axalotl.fabrolia.common.mixin.commands;
 
 import com.axalotl.fabrolia.common.regions.FailStops;
-import com.axalotl.fabrolia.common.regions.FunctionFenceDiag;
 import com.axalotl.fabrolia.common.regions.IslandCommands;
 import com.axalotl.fabrolia.common.regions.IslandFunctionHead;
 import com.axalotl.fabrolia.common.regions.IslandFunctionScope;
@@ -103,10 +102,7 @@ public abstract class TimerQueueMixin<T> {
         }
         Throwable failure = null;
         try {
-            RegionScheduler.commitSuccessIfHealthy(() -> {
-                IslandCommands.SCHEDULED_WINDOWS.increment();
-                FunctionFenceDiag.TIMER_DUE_FENCES.increment();
-            });
+            RegionScheduler.commitSuccessIfHealthy(IslandCommands.SCHEDULED_WINDOWS::increment);
             RegionScheduler.runSuccessBodyIfHealthy(() -> original.call(context, currentTick));
         } catch (Throwable thrown) {
             failure = RegionScheduler.publishFatalAndSelectWinner(thrown);

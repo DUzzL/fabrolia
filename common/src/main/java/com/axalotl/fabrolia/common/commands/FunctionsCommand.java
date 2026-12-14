@@ -2,7 +2,6 @@ package com.axalotl.fabrolia.common.commands;
 
 import com.axalotl.fabrolia.common.platform.PlatformPermission;
 import com.axalotl.fabrolia.common.regions.FunctionAnalyzer;
-import com.axalotl.fabrolia.common.regions.FunctionFenceDiag;
 import com.mojang.brigadier.builder.LiteralArgumentBuilder;
 import com.mojang.brigadier.context.CommandContext;
 import net.minecraft.ChatFormatting;
@@ -18,8 +17,7 @@ import static net.minecraft.commands.Commands.literal;
 /**
  * {@code /fabrolia functions plan} — each per-tick root's verdict (partitioned
  * across island heads or Main-resident) with every line's class and the exact
- * blocking line + reason; {@code /fabrolia functions fences [reset]} — per-tick
- * fence causes of datapack functions.
+ * blocking line + reason.
  */
 public final class FunctionsCommand {
 
@@ -29,27 +27,12 @@ public final class FunctionsCommand {
             LiteralArgumentBuilder<CommandSourceStack> root) {
         return root.then(literal("functions")
                 .requires(PlatformPermission.require("command.functions", 4))
-                .then(literal("plan").executes(FunctionsCommand::plan))
-                .then(literal("fences")
-                        .executes(FunctionsCommand::fences)
-                        .then(literal("reset").executes(FunctionsCommand::resetFences))));
+                .then(literal("plan").executes(FunctionsCommand::plan)));
     }
 
     private static int plan(CommandContext<CommandSourceStack> ctx) {
         List<String> lines = FunctionAnalyzer.plan().describe();
         print(ctx, "function plan", lines);
-        return 1;
-    }
-
-    private static int fences(CommandContext<CommandSourceStack> ctx) {
-        print(ctx, "function fences", FunctionFenceDiag.report(ctx.getSource().getServer().getTickCount()));
-        return 1;
-    }
-
-    private static int resetFences(CommandContext<CommandSourceStack> ctx) {
-        FunctionFenceDiag.reset(ctx.getSource().getServer().getTickCount());
-        ctx.getSource().sendSuccess(() -> prefix.copy()
-                .append(Component.literal("function fence counters reset").withStyle(ChatFormatting.WHITE)), false);
         return 1;
     }
 

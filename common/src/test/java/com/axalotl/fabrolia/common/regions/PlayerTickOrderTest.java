@@ -398,7 +398,7 @@ class PlayerTickOrderTest {
                 "the players' doTick is published after their late turn");
         String head = Files.readString(Path.of(
                 "src/main/java/com/axalotl/fabrolia/common/regions/IslandFunctionHead.java"));
-        int esc = head.indexOf("FunctionFenceDiag.ISLAND_ESCALATIONS.increment();");
+        int esc = head.indexOf("if (esc == null || esc == Escalation.STALE)");
         assertTrue(esc > 0 && head.indexOf("PlayerTickOrder.noteObserver(island);", esc) > esc,
                 "an escalated function pass makes an observer");
         String order2 = Files.readString(Path.of(
