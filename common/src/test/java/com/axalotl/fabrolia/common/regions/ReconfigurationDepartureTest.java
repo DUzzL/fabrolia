@@ -529,6 +529,53 @@ class ReconfigurationDepartureTest {
     }
 
     /**
+     * Seam finding 2A: a departure parked for its late half at {@code /stop}. The late half's
+     * replay waits in the server queue; the settling runs that queue first, so the late half
+     * closes and the departure runs (in vanilla it never waited), followed by the disconnect.
+     */
+    @Test
+    void stopClosesTheLateHalfThroughTheServerQueueAndRunsTheDeparture() throws Exception {
+        try (Fixture f = new Fixture()) {
+            List<String> ran = new ArrayList<>();
+            TestListener between = (TestListener) f.player().connection;
+            f.a5(between).pendingRealLate = f.pendingLate();
+            ReconfigurationDeparture.run(f.server, between, () -> ran.add("departure"), server -> List.of());
+            assertTrue(ran.isEmpty(), "parked behind the late half");
+            serverQueue(f.server).add(new net.minecraft.server.TickTask(0, () -> {
+                ran.add("late half");
+                f.a5(between).pendingRealLate = null;
+            }));
+            long dropped = ReconfigurationDeparture.DROPPED.sum();
+            ReconfigurationDeparture.settleAtServerStop(f.server);
+            assertEquals(List.of("late half", "departure"), ran);
+            assertEquals(dropped, ReconfigurationDeparture.DROPPED.sum(), "nothing dropped");
+            ReconfigurationDeparture.disconnect(between, () -> ran.add("disconnect"));
+            assertEquals(List.of("late half", "departure", "disconnect"), ran);
+        }
+    }
+
+    /** A stop with no player inside a turn and no retained disconnect leaves the queue to vanilla. */
+    @Test
+    void stopWithNothingOpenLeavesTheServerQueueToVanilla() throws Exception {
+        try (Fixture f = new Fixture()) {
+            List<String> ran = new ArrayList<>();
+            TestListener owed = (TestListener) f.player().connection;
+            ReconfigurationDeparture.noteTickOwed(owed);
+            ReconfigurationDeparture.run(f.server, owed, () -> ran.add("departure"), server -> List.of());
+            serverQueue(f.server).add(new net.minecraft.server.TickTask(0, () -> ran.add("mod task")));
+            ReconfigurationDeparture.settleAtServerStop(f.server);
+            assertEquals(List.of("departure"), ran, "the queued task waits for vanilla's own stop pump");
+            assertEquals(1, serverQueue(f.server).size());
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static java.util.Queue<Runnable> serverQueue(MinecraftServer server) throws Exception {
+        return (java.util.Queue<Runnable>) field(net.minecraft.util.thread.BlockableEventLoop.class,
+                "pendingRunnables").get(server);
+    }
+
+    /**
      * Review R2 / seam finding 1: a region worker's request and Main's disconnect of the same
      * listener race. Whichever is accepted first runs first; the departure never runs after the
      * disconnect. The window (between admission and the Main handoff) has no hook, so this is a
