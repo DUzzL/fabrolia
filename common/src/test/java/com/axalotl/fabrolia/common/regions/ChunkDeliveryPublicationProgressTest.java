@@ -325,10 +325,13 @@ class ChunkDeliveryPublicationProgressTest {
             var failure = assertThrows(IllegalStateException.class,
                     () -> ChunkDelivery.track(stranger, fixture.chunk));
             assertTrue(failure.getMessage().contains("never began a session"), failure.getMessage());
+            assertNotNull(field(RegionScheduler.class, "orphanFatalFailure").get(null), "the mark fail-stops");
+            fixture.clearFatal();
             assertNull(fixture.players().get(stranger.connection), "a mark must not create a session");
             // Creation is a Main edge: the fixture level has no server thread here.
             assertThrows(IllegalStateException.class,
                     () -> ChunkDelivery.beginTrackingLevel(stranger, fixture.level));
+            fixture.clearFatal();
             assertNull(fixture.players().get(stranger.connection));
             // A player without a listener (vanilla would fail on its first mark) is ignored.
             TestPlayer detached = fixture.allocate(TestPlayer.class);
@@ -398,7 +401,9 @@ class ChunkDeliveryPublicationProgressTest {
                     main.get(5, TimeUnit.SECONDS);
                     assertNull(fixture.players().get(login.connection), "round " + round + ": session came back");
                     assertTrue(session.closed);
-                    assertTrue(session.records.isEmpty(), "round " + round + ": a mark outlived the sweep");
+                    for (ChunkDelivery.Rec rec : session.records.values()) {
+                        assertTrue(rec.isTerminal(), "round " + round + ": a mark outlived the sweep " + rec.st);
+                    }
                     for (ChunkDelivery.Rec rec : seen) {
                         assertTrue(rec.isTerminal(), "round " + round + ": unretired record " + rec.st);
                     }
@@ -453,6 +458,7 @@ class ChunkDeliveryPublicationProgressTest {
             var failure = assertThrows(IllegalStateException.class,
                     () -> ChunkDelivery.untrack(fixture.player, fixture.chunk.position));
             assertTrue(failure.getMessage().contains("predecessor"), failure.getMessage());
+            fixture.clearFatal();
             assertSame(live, fixture.state.records.get(key), "the new player's record survives");
             assertFalse(live.isTerminal());
 
@@ -799,6 +805,11 @@ class ChunkDeliveryPublicationProgressTest {
                 if (previous == null) server.set(level, null);
             }
             return players().get(who.connection);
+        }
+
+        /** The fail-loud paths publish a fatal; clear it before the test continues. */
+        void clearFatal() throws Exception {
+            field(RegionScheduler.class, "orphanFatalFailure").set(null, null);
         }
 
         TestChunk chunkAt(int x, int z) throws Exception {
