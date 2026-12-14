@@ -153,26 +153,44 @@ class ChunkDeliveryLifecycleWiringTest {
                 if (callCount(method, MAP, insert) > 0) creators.add(method.name + ":" + insert);
             }
         }
-        assertEquals(List.of("beginTrackingLevel:computeIfAbsent"), creators,
-                "a session is created only by the listener's ChunkMap membership");
+        assertEquals(List.of("openSession:computeIfAbsent"), creators,
+                "a session is created only by openSession");
         assertEquals(0, delivery.methods.stream().filter(m -> m.name.equals("join") || m.name.equals("ps")).count(),
                 "no create-on-first-use lookup may come back");
+        String mainCheck = RegionalPlayerEntityTicksV2.class.getName().replace('.', '/');
+        MethodNode open = delivery.methods.stream()
+                .filter(m -> m.name.equals("openSession")).findFirst().orElseThrow();
+        int tombstone = callIndex(open, DELIVERY, "retired");
+        int disconnected = callIndex(open, PLAYER, "hasDisconnected");
+        int main = callIndex(open, mainCheck, "isPhysicalServerThread");
+        int create = callIndex(open, MAP, "computeIfAbsent");
+        assertTrue(tombstone >= 0 && tombstone < disconnected && disconnected < main && main < create,
+                "tombstone/disconnect guards -> physical Main -> create");
+        List<String> openers = new ArrayList<>();
+        for (MethodNode method : delivery.methods) {
+            if (callCount(method, DELIVERY, "openSession") > 0) openers.add(method.name);
+        }
+        openers.sort(null);
+        assertEquals(List.of("beginTrackingLevel", "track"), openers,
+                "the membership, and a mark on Main that comes before it (Carpet shadow)");
+
+        // A mark looks the session up first; only on physical Main may it open one.
         MethodNode track = method(delivery, "track",
                 "(L" + PLAYER + ";Lnet/minecraft/world/level/chunk/LevelChunk;)V");
         assertEquals(1, callCount(track, MAP, "get"));
         assertEquals(1, callCount(track, DELIVERY, "retired"));
+        int trackLookup = callIndex(track, MAP, "get");
+        int trackTombstone = callIndex(track, DELIVERY, "retired");
+        int trackMain = callIndex(track, mainCheck, "isPhysicalServerThread");
+        int trackOpen = callIndex(track, DELIVERY, "openSession");
+        assertTrue(trackLookup < trackTombstone && trackTombstone < trackMain && trackMain < trackOpen,
+                "lookup -> tombstone -> physical Main (fail-stop otherwise) -> open");
 
         MethodNode begin = method(delivery, "beginTrackingLevel",
                 "(L" + PLAYER + ";L" + SERVER_LEVEL + ";)V");
         int lookup = callIndex(begin, MAP, "get");
-        int tombstone = callIndex(begin, DELIVERY, "retired");
-        int disconnected = callIndex(begin, PLAYER, "hasDisconnected");
-        int main = callIndex(begin, RegionalPlayerEntityTicksV2.class.getName().replace('.', '/'),
-                "isPhysicalServerThread");
-        int create = callIndex(begin, MAP, "computeIfAbsent");
-        assertTrue(lookup >= 0 && lookup < tombstone && tombstone < disconnected
-                        && disconnected < main && main < create,
-                "lookup -> tombstone/disconnect guards -> physical Main -> create");
+        int beginOpen = callIndex(begin, DELIVERY, "openSession");
+        assertTrue(lookup >= 0 && lookup < beginOpen, "lookup -> open");
 
         MethodNode quit = method(delivery, "quit", "(L" + PLAYER + ";)V");
         int mark = callIndex(quit, DELIVERY_LISTENER, "fabrolia$markDeliveryRetired");
