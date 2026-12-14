@@ -27,9 +27,11 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -208,6 +210,194 @@ class ReconfigurationDepartureTest {
         }
     }
 
+    /**
+     * Review finding 1: an owed listener tick never comes for a closed connection. The departure
+     * runs once, now, instead of parking itself again from its own re-entry.
+     */
+    @Test
+    void closedConnectionWithAnOwedTickRunsTheDepartureOnce() throws Exception {
+        try (Fixture f = new Fixture()) {
+            TestListener listener = (TestListener) f.player().connection;
+            List<String> ran = new ArrayList<>();
+            ReconfigurationDeparture.noteTickOwed(listener);
+            listener.connected = false;
+            ReconfigurationDeparture.run(f.server, listener, () -> ran.add("departure"), server -> List.of());
+            assertEquals(List.of("departure"), ran);
+            ReconfigurationDeparture.releaseParkedAtPostTickBoundary(f.server);
+            assertEquals(List.of("departure"), ran, "nothing left parked");
+        }
+    }
+
+    /**
+     * Review finding 2: a respawn (or the End exit) keeps the listener and replaces the player.
+     * A removal staged for the predecessor still names this listener's client and is issued
+     * before StartConfiguration through the transformed removal, not restaged for a later tail.
+     */
+    @Test
+    void removalStagedForTheRespawnPredecessorIsIssuedBeforeStartConfiguration() throws Exception {
+        try (Fixture f = new Fixture()) {
+            GuardedPlayer predecessor = f.player();
+            ServerGamePacketListenerImpl listener = predecessor.connection;
+            f.tracker.viewers().add(listener);
+            List<String> issued = new ArrayList<>();
+            f.tracker.issued = issued;
+            f.tracker.transformedRemoval = true;
+            f.entity.lease.setArrivalPending(true);
+            try {
+                assertTrue(IslandEntityTracking.stageRemovalIfOwned(f.tracker, predecessor));
+                GuardedPlayer respawned = f.player();
+                respawned.connection = listener;
+                listener.player = respawned;
+                ReconfigurationDeparture.run(f.server, listener,
+                        () -> issued.add("start_configuration"), server -> List.of(f.tracker));
+            } finally {
+                f.entity.lease.setArrivalPending(false);
+            }
+            assertEquals(List.of("remove_entities", "start_configuration"), issued,
+                    "the predecessor's staged removal reaches this client before StartConfiguration");
+            assertFalse(f.tracker.fabrolia$hasPendingIslandPairings(), "nothing is left for a later tail");
+            assertFalse(f.tracker.viewers().contains(listener));
+        }
+    }
+
+    /**
+     * Review finding 3a: between the early and the late half of the player's island turn
+     * (a routed command on Main), the departure waits until the late half closed, like a
+     * retained disconnect; vanilla never interleaves a command with one player's tick.
+     */
+    @Test
+    void departureBetweenTheHalvesOfTheTurnWaitsForTheLateHalf() throws Exception {
+        try (Fixture f = new Fixture()) {
+            TestListener listener = (TestListener) f.player().connection;
+            AsyncIslandPlayerTicks.PlayerState state = f.a5(listener);
+            state.pendingRealLate = f.pendingLate();
+            List<String> ran = new ArrayList<>();
+            ReconfigurationDeparture.run(f.server, listener, () -> ran.add("departure"), server -> List.of());
+            assertTrue(ran.isEmpty(), "no departure between the halves");
+            listener.ticks++;
+            listener.connected = false;
+            ReconfigurationDeparture.releaseParkedAtPostTickBoundary(f.server);
+            assertTrue(ran.isEmpty(), "neither a tick count nor a closed channel closes the late half");
+            synchronized (state) { state.pendingRealLate = null; }
+            ReconfigurationDeparture.releaseParkedAtPostTickBoundary(f.server);
+            assertEquals(List.of("departure"), ran);
+        }
+    }
+
+    /**
+     * Review finding 3b: a physical disconnect retained behind the late half was accepted first;
+     * vanilla's player is gone, so a later reconfiguration request neither overtakes it nor runs.
+     */
+    @Test
+    void reconfigurationAfterARetainedDisconnectDoesNotRun() throws Exception {
+        try (Fixture f = new Fixture()) {
+            TestListener listener = (TestListener) f.player().connection;
+            AsyncIslandPlayerTicks.PlayerState state = f.a5(listener);
+            state.pendingRealLate = f.pendingLate();
+            state.mainDisconnectPending = true;
+            field(AsyncIslandPlayerTicks.PlayerState.class, "deferredPhysicalDisconnect").set(state,
+                    f.unsafe.allocateInstance(Class.forName(
+                            AsyncIslandPlayerTicks.class.getName() + "$DeferredPhysicalDisconnect")));
+            List<String> ran = new ArrayList<>();
+            ReconfigurationDeparture.run(f.server, listener, () -> ran.add("departure"), server -> List.of());
+            synchronized (state) { state.pendingRealLate = null; }
+            ReconfigurationDeparture.releaseParkedAtPostTickBoundary(f.server);
+            assertTrue(ran.isEmpty(), "the departure of a disconnected listener does not run");
+        }
+    }
+
+    /** Review finding 4a: a second request while the first departure is parked does not run it twice. */
+    @Test
+    void secondRequestWhileTheDepartureIsParkedRunsItOnce() throws Exception {
+        try (Fixture f = new Fixture()) {
+            TestListener listener = (TestListener) f.player().connection;
+            List<String> ran = new ArrayList<>();
+            ReconfigurationDeparture.noteTickOwed(listener);
+            ReconfigurationDeparture.run(f.server, listener, () -> ran.add("first"), server -> List.of());
+            ReconfigurationDeparture.run(f.server, listener, () -> ran.add("second"), server -> List.of());
+            listener.ticks++;
+            ReconfigurationDeparture.releaseParkedAtPostTickBoundary(f.server);
+            assertEquals(List.of("first"), ran, "a listener that is already leaving leaves once");
+        }
+    }
+
+    /**
+     * Review finding 4b: two requests for one player in the Nether window (two commands, or
+     * Fabric API and a command) leave once and do not stop the server.
+     */
+    @Test
+    void secondRequestInTheNetherWindowRunsOnceWithoutFailing() throws Exception {
+        try (Fixture f = new Fixture()) {
+            GuardedPlayer player = f.player();
+            TestListener listener = (TestListener) player.connection;
+            NetherPortalPlayerAccess.Reservation reservation = f.netherWindow(player);
+            List<String> ran = new ArrayList<>();
+            try {
+                ReconfigurationDeparture.run(f.server, listener, () -> ran.add("first"), server -> List.of());
+                ReconfigurationDeparture.run(f.server, listener, () -> ran.add("second"), server -> List.of());
+                assertTrue(ran.isEmpty(), "both wait for the metadata tail");
+                f.deliver(reservation);
+                assertEquals(List.of("first"), ran);
+            } finally {
+                f.closeNetherWindow(reservation, listener);
+            }
+        }
+    }
+
+    /**
+     * Review finding 5: a disconnect accepted in the Nether window before a reconfiguration
+     * request; vanilla's player is gone when the request comes, so only the disconnect runs.
+     */
+    @Test
+    void reconfigurationAfterADeferredNetherDisconnectDoesNotRun() throws Exception {
+        try (Fixture f = new Fixture()) {
+            GuardedPlayer player = f.player();
+            TestListener listener = (TestListener) player.connection;
+            NetherPortalPlayerAccess.Reservation reservation = f.netherWindow(player);
+            List<String> ran = new ArrayList<>();
+            try {
+                synchronized (reservation) {
+                    assertTrue(reservation.acceptListenerExit(listener, () -> ran.add("disconnect"), false));
+                }
+                ReconfigurationDeparture.run(f.server, listener, () -> ran.add("reconfiguration"),
+                        server -> List.of());
+                f.deliver(reservation);
+                assertEquals(List.of("disconnect"), ran);
+            } finally {
+                f.closeNetherWindow(reservation, listener);
+            }
+        }
+    }
+
+    /**
+     * Second review, point A: a mod callback in an island-replayed play packet or in the
+     * player's island tick may call switchToConfig on a region worker, which vanilla allows on
+     * its server thread. The departure is handed to Main and runs at the next post-tick boundary.
+     */
+    @Test
+    void reconfigurationFromARegionWorkerRunsOnMainAtThePostTickBoundary() throws Exception {
+        try (Fixture f = new Fixture()) {
+            TestListener listener = (TestListener) f.player().connection;
+            List<String> ran = new ArrayList<>();
+            AtomicReference<Throwable> thrown = new AtomicReference<>();
+            Thread worker = new RegionWorkerThread(() -> {
+                try {
+                    ReconfigurationDeparture.run(f.server, listener,
+                            () -> ran.add("departure on " + Thread.currentThread().getName()),
+                            server -> List.of());
+                } catch (Throwable failure) {
+                    thrown.set(failure);
+                }
+            }, "fabrolia-test-region-worker");
+            worker.start();
+            worker.join();
+            assertNull(thrown.get(), "a region worker's request does not stop the server");
+            assertTrue(ran.isEmpty(), "not on the region worker");
+            ReconfigurationDeparture.releaseParkedAtPostTickBoundary(f.server);
+            assertEquals(List.of("departure on " + Thread.currentThread().getName()), ran);
+        }
+    }
+
     /** Control: outside the leaving viewer's reconfiguration the same removal is staged. */
     @Test
     void outsideItsReconfigurationTheSameRemovalIsStaged() throws Exception {
@@ -349,6 +539,16 @@ class ReconfigurationDepartureTest {
         @Override public void fabrolia$setSyncCache(byte value) {}
     }
 
+    private static final class NetherFrame extends ItemFrame implements ParallelProcessor.TickGuard {
+        volatile boolean captured;
+        private NetherFrame() { super(null, null); }
+        @Override public EntityTickLease fabrolia$tickLease() { throw new AssertionError("not ticking"); }
+        @Override public byte fabrolia$getSyncCache() { return 0; }
+        @Override public void fabrolia$setSyncCache(byte value) {}
+        @Override public boolean fabrolia$mayBePortalCaptured() { return captured; }
+        @Override public void fabrolia$setPortalCaptured(boolean value) { captured = value; }
+    }
+
     private static final class GuardedPlayer extends ServerPlayer implements ParallelProcessor.TickGuard {
         EntityTickLease lease;
         private GuardedPlayer() { super(null, null, null, null); }
@@ -360,12 +560,20 @@ class ReconfigurationDepartureTest {
 
     /** A listener with the duck the departure reads: tick counter and connection state. */
     private static final class TestListener extends ServerGamePacketListenerImpl
-            implements ReconfigurationDeparture.ListenerTicks {
+            implements ReconfigurationDeparture.ListenerTicks, AsyncIslandListenerAccess {
         int ticks;
         boolean connected;
+        AsyncIslandPlayerTicks.PlayerState state;
         private TestListener() { super(null, null, null, null); }
         @Override public int fabrolia$listenerTickCount() { return ticks; }
         @Override public boolean fabrolia$listenerConnected() { return connected; }
+        @Override public AsyncIslandPlayerTicks.PlayerState fabrolia$asyncIslandPlayerState() { return state; }
+        @Override public boolean fabrolia$bindAsyncIslandPlayerState(AsyncIslandPlayerTicks.PlayerState absent) {
+            throw new AssertionError("not bound by the tests");
+        }
+        @Override public boolean fabrolia$unbindAsyncIslandPlayerState(AsyncIslandPlayerTicks.PlayerState expected) {
+            throw new AssertionError("not unbound by the tests");
+        }
     }
 
     private static int runPendingMainTasks(MinecraftServer server) throws Exception {
@@ -396,8 +604,25 @@ class ReconfigurationDepartureTest {
         /** Records the vanilla removal's remove_entities, when a test wants the order. */
         List<String> issued;
 
+        /** Route removePlayer through the transformed wrapper, as the production mixin does. */
+        boolean transformedRemoval;
+
         @Override public void removePlayer(ServerPlayer player) {
-            if (viewers().remove(player.connection) && issued != null) issued.add("remove_entities");
+            if (!transformedRemoval) {
+                if (viewers().remove(player.connection) && issued != null) issued.add("remove_entities");
+                return;
+            }
+            Operation<Void> vanilla = args -> {
+                ServerPlayer removed = (ServerPlayer) args[0];
+                if (viewers().remove(removed.connection) && issued != null) issued.add("remove_entities");
+                return null;
+            };
+            try {
+                invoke(ChunkMapTrackedEntityMixin.class.getDeclaredMethod(
+                        "fabrolia$removePlayer", ServerPlayer.class, Operation.class), this, player, vanilla);
+            } catch (Exception failure) {
+                throw new AssertionError(failure);
+            }
         }
 
         @SuppressWarnings("unchecked")
@@ -458,6 +683,52 @@ class ReconfigurationDepartureTest {
             listener.player = player;
             player.connection = listener;
             return player;
+        }
+
+        /** Binds an A5 player state to the listener. */
+        AsyncIslandPlayerTicks.PlayerState a5(TestListener listener) {
+            listener.state = new AsyncIslandPlayerTicks.PlayerState();
+            return listener.state;
+        }
+
+        /** A late half that has not closed yet; only its presence is read. */
+        AsyncIslandPlayerTicks.PendingLate pendingLate() throws Exception {
+            return (AsyncIslandPlayerTicks.PendingLate) unsafe.allocateInstance(AsyncIslandPlayerTicks.PendingLate.class);
+        }
+
+        /** Puts the player in custody of an entered Nether transfer, as reserve() does. */
+        NetherPortalPlayerAccess.Reservation netherWindow(GuardedPlayer player) throws Exception {
+            NetherFrame root = (NetherFrame) unsafe.allocateInstance(NetherFrame.class);
+            field(Entity.class, "passengers").set(root, ImmutableList.of());
+            Class<?> transferType = Class.forName(NetherPortalTransfers.class.getName() + "$Transfer");
+            var constructor = transferType.getDeclaredConstructor(
+                    Entity.class, ServerLevel.class, EpochDomain.class, long.class);
+            constructor.setAccessible(true);
+            var reservation = NetherPortalPlayerAccess.reserve(root, constructor.newInstance(root, null, null, 0L));
+            field(NetherPortalPlayerAccess.Reservation.class, "entered").set(reservation, true);
+            var token = (NetherPortalPlayerAccess.PlayerReservation)
+                    unsafe.allocateInstance(NetherPortalPlayerAccess.PlayerReservation.class);
+            field(NetherPortalPlayerAccess.PlayerReservation.class, "reservation").set(token, reservation);
+            field(NetherPortalPlayerAccess.PlayerReservation.class, "player").set(token, player);
+            field(NetherPortalPlayerAccess.PlayerReservation.class, "listener").set(token, player.connection);
+            a5((TestListener) player.connection).netherReservation = token;
+            return reservation;
+        }
+
+        void deliver(NetherPortalPlayerAccess.Reservation reservation) throws Exception {
+            invoke(NetherPortalPlayerAccess.Reservation.class.getDeclaredMethod("deliverDisconnects"), reservation);
+        }
+
+        void closeNetherWindow(NetherPortalPlayerAccess.Reservation reservation, TestListener listener)
+                throws Exception {
+            listener.state.netherReservation = null;
+            field(NetherPortalPlayerAccess.Reservation.class, "entered").set(reservation, false);
+            for (String name : new String[]{"disconnects", "reconfigurations"}) {
+                ((Map<?, ?>) field(NetherPortalPlayerAccess.Reservation.class, name).get(reservation)).clear();
+            }
+            ((java.util.Collection<?>) field(NetherPortalPlayerAccess.Reservation.class, "disconnectOrder")
+                    .get(reservation)).clear();
+            reservation.cancel(null);
         }
 
         @Override public void close() throws Exception {
