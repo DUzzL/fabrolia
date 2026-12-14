@@ -248,57 +248,6 @@ public abstract class LocalMobCapCalculatorMixin implements com.axalotl.fabrolia
                 .release(scratch, m, categoryOrdinal, pack);
     }
 
-    /** Live probe for /fabrolia regions debug spawncap (task #32): which layer
-     *  approves a spawn at this chunk — native arena, Java maps, or neither. */
-    @Override
-    public String fabrolia$debugReport(long packedChunk) {
-        ChunkPos pos = new ChunkPos(ChunkPos.getX(packedChunk), ChunkPos.getZ(packedChunk));
-        StringBuilder sb = new StringBuilder(256);
-        NativeArena arena = this.fabrolia$capArena;
-        boolean acquired = arena != null && arena.tryAcquire();
-        if (!acquired) sb.append("handle=0 provider=false");
-        if (acquired) {
-            Throwable failure = null;
-            try {
-                sb.append("handle=").append(arena.handle()).append(" provider=true");
-                sb.append(" nativeCanSpawn[wa]=").append(arena.canSpawn(
-                        net.minecraft.world.entity.MobCategory.WATER_AMBIENT.ordinal(),
-                        ChunkPos.getX(packedChunk), ChunkPos.getZ(packedChunk)));
-                sb.append(" nativeCanSpawn[monster]=").append(arena.canSpawn(
-                        net.minecraft.world.entity.MobCategory.MONSTER.ordinal(),
-                        ChunkPos.getX(packedChunk), ChunkPos.getZ(packedChunk)));
-            } catch (Throwable t) {
-                failure = t;
-                sb.append(" nativeErr=").append(t);
-            } finally {
-                arena.release(failure);
-            }
-        }
-        try {
-            LocalMobCapCalculator self = (LocalMobCapCalculator) (Object) this;
-            sb.append(" canSpawn[wa]=").append(self.canSpawn(
-                    net.minecraft.world.entity.MobCategory.WATER_AMBIENT, pos));
-        } catch (Throwable t) {
-            sb.append(" canSpawnErr=").append(t);
-        }
-        try {
-            List<ServerPlayer> near = this.getPlayersNear(pos);
-            sb.append(" javaNear=").append(near.size());
-            for (ServerPlayer sp : near) {
-                LocalMobCapCalculator.MobCounts mc = this.playerMobCounts.get(sp);
-                sb.append(" {").append(sp.getName().getString())
-                  .append(" counts=").append(mc == null ? "NULL" : "present")
-                  .append(mc == null ? "" : " roomWA=" + mc.canSpawn(
-                          net.minecraft.world.entity.MobCategory.WATER_AMBIENT))
-                  .append('}');
-            }
-        } catch (Throwable t) {
-            sb.append(" javaErr=").append(t);
-        }
-        sb.append(" mapPlayers=").append(this.playerMobCounts.size());
-        return sb.toString();
-    }
-
     @Mutable
     @Final
     @Shadow

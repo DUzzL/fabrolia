@@ -178,7 +178,6 @@ public final class RegionizedServer {
         long dt = r.stagedPhaseNanos;
         long ema = r.emaPhaseNanos;
         r.emaPhaseNanos = ema == 0 ? dt : ema + ((dt - ema) >> 2);
-        r.lastPhaseNanos = dt;
         r.entityEpoch = r.domain.epoch;
     }
 
@@ -399,12 +398,6 @@ public final class RegionizedServer {
     private final it.unimi.dsi.fastutil.longs.LongOpenHashSet scheduledTickDiscoveryCells =
             new it.unimi.dsi.fastutil.longs.LongOpenHashSet();
 
-    /** Redundant-delivery counters (fabric event + vanilla seam feed the same
-     *  idempotent funnel; overlaps are expected and harmless — these exist so
-     *  popcheck can show which source is actually firing). */
-    public final java.util.concurrent.atomic.AtomicLong popIgnoredAdds = new java.util.concurrent.atomic.AtomicLong();
-    public final java.util.concurrent.atomic.AtomicLong popIgnoredRemoves = new java.util.concurrent.atomic.AtomicLong();
-
     /** Main thread (updateChunkScheduling seam). Region created eagerly: a
      *  freshly populated cell must exist to be claimable by the rebuild. */
     public void onChunkFullTransition(long packedChunkPos, boolean nowFull, LevelChunk chunk) {
@@ -434,9 +427,6 @@ public final class RegionizedServer {
                 scheduledTickDiscoveryCells.remove(r.gridKey);
             }
             notePopulationBoundary(r.gridKey, nowFull);
-        } else if (transition == Region.FullChunkTransition.REDUNDANT) {
-            if (nowFull) popIgnoredAdds.incrementAndGet();
-            else popIgnoredRemoves.incrementAndGet();
         }
     }
 
@@ -489,38 +479,6 @@ public final class RegionizedServer {
                 + " off main: current=" + current.getName()
                 + " expected=" + (expected == null ? "<missing>" : expected.getName())
                 + " level=" + level.dimension().identifier());
-    }
-
-    /** Defensive self-check (/fabrolia regions popcheck): compare the population
-     *  sets against the visible holder map's ground truth. Main thread. */
-    public String popCheck() {
-        var rta = (RegionTickingAccess) level.getChunkSource().chunkMap;
-        it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap truth = new it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap();
-        int truthTotal = 0;
-        for (net.minecraft.server.level.ChunkHolder h : rta.fabrolia$visibleHolders()) {
-            if (net.minecraft.server.level.ChunkLevel.fullStatus(h.getTicketLevel())
-                    .isOrAfter(net.minecraft.server.level.FullChunkStatus.FULL)) {
-                truth.addTo(regionizer.grid.keyFor(h.getPos().pack()), 1);
-                truthTotal++;
-            }
-        }
-        int tracked = 0, mismatched = 0;
-        StringBuilder detail = new StringBuilder();
-        for (Region r : regionizer.snapshot()) {
-            tracked += r.fullChunks.size();
-            int t = truth.get(r.gridKey);
-            if (r.fullChunks.size() != t) {
-                mismatched++;
-                if (detail.length() < 300) {
-                    detail.append(String.format(" cell(%d,%d) set=%d truth=%d;",
-                            (int) r.gridKey, (int) (r.gridKey >>> 32), r.fullChunks.size(), t));
-                }
-            }
-        }
-        return String.format("popcheck %s: tracked=%d truth=%d mismatchedRegions=%d ignoredAdds=%d ignoredRemoves=%d%s",
-                mismatched == 0 && tracked == truthTotal ? "OK" : "DRIFT",
-                tracked, truthTotal, mismatched, popIgnoredAdds.get(), popIgnoredRemoves.get(),
-                detail.length() == 0 ? "" : " |" + detail);
     }
 
     public List<Island> islands() { return islands; }
@@ -1531,67 +1489,6 @@ public final class RegionizedServer {
     /** Island of a grid CELL key (the raw rebuild-time table read). Main thread only. */
     public int islandForCell(long gridKey) {
         return gridToIsland.get(gridKey);
-    }
-
-    /** Diagnostic (/fabrolia regions beindex): cross-check the persistent cell
-     *  index against the authoritative vanilla list. Main thread, between phases.
-     *  Stash backlog (registered but not yet drained into cells) is expected and
-     *  reported, not drift. */
-    public String beIndexVerify() {
-        if (!beCellsValid) {
-            return "beindex: not built yet (first partitioned pass pending)";
-        }
-        java.util.List<net.minecraft.world.level.block.entity.TickingBlockEntity> src = level.blockEntityTickers;
-        java.util.IdentityHashMap<net.minecraft.world.level.block.entity.TickingBlockEntity, Boolean> inCells =
-                new java.util.IdentityHashMap<>(Math.max(16, beCellOf.size() * 2));
-        int cellEntries = 0;
-        int cellOfMismatch = 0;
-        int misroutedPosless = 0;
-        for (var e : beCells.long2ObjectEntrySet()) {
-            long cellKey = e.getLongKey();
-            BlockEntityTickerList list = e.getValue();
-            for (int i = 0, m = list.size(); i < m; i++) {
-                var t = list.get(i);
-                cellEntries++;
-                inCells.put(t, Boolean.TRUE);
-                if (beCellOf.getLong(t) != cellKey) cellOfMismatch++;
-                if (!t.isRemoved() && cellKey == Long.MIN_VALUE
-                        && RegionScheduler.resolveBlockEntityTickerPosition(t) != null
-                        && !fabroliaIsMainOnlyTicker(t)) {
-                    misroutedPosless++;
-                }
-            }
-        }
-        int missing = 0;
-        java.util.IdentityHashMap<net.minecraft.world.level.block.entity.TickingBlockEntity, Boolean> inList =
-                new java.util.IdentityHashMap<>(Math.max(16, src.size() * 2));
-        for (int i = 0, m = src.size(); i < m; i++) {
-            var t = src.get(i);
-            inList.put(t, Boolean.TRUE);
-            if (!inCells.containsKey(t)) missing++;
-        }
-        // Cell entries absent from the vanilla list: REMOVED ones are the amortized
-        // sweep's pending backlog (vanilla's fallback pass prunes its own list
-        // inline while our sweep waits for the batch trigger) — behaviorally
-        // invisible, self-healing, benign. A LIVE ticker absent from the list is
-        // real drift.
-        int staleRemoved = 0;
-        int staleLive = 0;
-        for (var e : beCells.long2ObjectEntrySet()) {
-            BlockEntityTickerList list = e.getValue();
-            for (int i = 0, m = list.size(); i < m; i++) {
-                var t = list.get(i);
-                if (!inList.containsKey(t)) {
-                    if (t.isRemoved()) staleRemoved++; else staleLive++;
-                }
-            }
-        }
-        int stash = pendingBeAdds.size();
-        boolean ok = cellOfMismatch == 0 && missing <= stash && staleLive == 0
-                && misroutedPosless == 0;
-        return String.format("beindex %s: list=%d cells=%d(%d) missing=%d stash=%d staleLive=%d staleRemoved=%d cellOfMismatch=%d misroutedPosless=%d sweepPending=%d",
-                ok ? "OK" : "DRIFT", src.size(), cellEntries, beCells.size(), missing, stash, staleLive,
-                staleRemoved, cellOfMismatch, misroutedPosless, pendingBeSweep.size());
     }
 
     // ---- heal snapshot cache (main-only; see RegionScheduler.healColorGate) ----

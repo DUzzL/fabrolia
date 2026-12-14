@@ -117,11 +117,6 @@ public abstract class SpawnStateMixin implements FabroliaSpawnStateView {
     }
 
     @Override
-    public Object fabrolia$localCalc() {
-        return this.localMobCapCalculator;
-    }
-
-    @Override
     public boolean fabrolia$canSpawnForCategoryGlobal(MobCategory cat) {
         return this.canSpawnForCategoryGlobal(cat);
     }

@@ -10,7 +10,6 @@ import org.slf4j.LoggerFactory;
 
 import java.util.ArrayList;
 import java.util.concurrent.ConcurrentLinkedQueue;
-import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Atomic cross-dimension arrival cohorts (2026-07-15).
@@ -135,24 +134,19 @@ public final class CrossDimArrivals {
      * the entire unentered cohort logically even after an offer-then-throw.
      */
     static final class PreparedSeal {
-        private static final PreparedSeal EMPTY = new PreparedSeal(null, 0);
+        private static final PreparedSeal EMPTY = new PreparedSeal(null);
 
         private final RouteReceipt receipt;
-        private final int members;
         private NetherSourceCohorts.Prepared<?> nether;
 
-        private PreparedSeal(RouteReceipt receipt, int members) {
+        private PreparedSeal(RouteReceipt receipt) {
             this.receipt = receipt;
-            this.members = members;
         }
 
         void commit() {
             if (nether != null) nether.commit();
             if (receipt == null) return;
             receipt.accept();
-            COHORTS_SEALED.incrementAndGet();
-            COHORT_MEMBERS.addAndGet(members);
-            MAX_COHORT.accumulateAndGet(members, Math::max);
         }
 
         Throwable cancel(Throwable primary) {
@@ -191,17 +185,6 @@ public final class CrossDimArrivals {
      *  body whose between-unit worker has no current region/domain. Nested
      *  staging must not replace this source identity with a global wall tick. */
     public static final ThreadLocal<long[]> CARRIED_SOURCE = new ThreadLocal<>();
-
-    // counters
-    public static final AtomicLong STAGED_ENTITIES = new AtomicLong();
-    public static final AtomicLong STAGED_REGENS = new AtomicLong();
-    public static final AtomicLong COHORTS_SEALED = new AtomicLong();
-    public static final AtomicLong COHORT_MEMBERS = new AtomicLong();
-    public static final AtomicLong PUBLISHED_BATCHES = new AtomicLong();
-    public static final AtomicLong PUBLISHED_OPS = new AtomicLong();
-    public static final AtomicLong MAX_COHORT = new AtomicLong();
-    public static final AtomicLong REROUTED = new AtomicLong();
-    public static final AtomicLong FLUSHED_AT_SAVE = new AtomicLong();
 
     private CrossDimArrivals() {}
 
@@ -365,11 +348,6 @@ public final class CrossDimArrivals {
         }
         d.crossDimStage.add(new StagedOp(dest, chunkKey, op, kind, srcTick, srcDomain,
                 entity, RouteReceipt.ACCEPTED_RECEIPT, regenPos, regenDrops));
-        if ("entity".equals(kind)) {
-            STAGED_ENTITIES.incrementAndGet();
-        } else {
-            STAGED_REGENS.incrementAndGet();
-        }
     }
 
     /** Clock-domain key for spacing comparability: the owning island's gen
@@ -419,7 +397,7 @@ public final class CrossDimArrivals {
                 StagedOp op;
                 while ((op = d.crossDimStage.poll()) != null) batch.add(op);
             }
-            prepared = batch.isEmpty() ? new PreparedSeal(null, 0) : prepareRoute(batch);
+            prepared = batch.isEmpty() ? new PreparedSeal(null) : prepareRoute(batch);
             prepared.nether = nether;
             return prepared;
         } catch (Throwable thrown) {
@@ -467,7 +445,7 @@ public final class CrossDimArrivals {
                     RegionScheduler.runSuccessBodyIfHealthy(() -> runPublished(op.op()));
                 }
             }
-            return new PreparedSeal(receipt, batch.size());
+            return new PreparedSeal(receipt);
         } catch (Throwable failure) {
             Throwable winner = selectFailure(failure);
             try {
@@ -688,7 +666,6 @@ public final class CrossDimArrivals {
         // (exactly-once, cohort integrity, arrival-before-tick ordering,
         // endpoint leases, retirement rerouting, shutdown flush) lives in
         // route/seal/flush; this method only applies the release rule above.
-        int[] published = new int[1];
         // Cohort detachment and every member's vanilla destination body are one
         // admitted unit.  A plain health read before pendingArrivals removal
         // could strand an accepted cohort when peer W wins in the gap; a second
@@ -723,9 +700,8 @@ public final class CrossDimArrivals {
                 // its remaining owner buckets may need that same monitor.
                 offering.awaitAccepted();
             }
-            published[0] = publishEntered(ops);
+            publishEntered(ops);
         });
-        commitPublishMetrics(published[0]);
     }
 
     static ArrayList<StagedOp> extractForSave(java.util.List<StagedOp> pending,
@@ -837,13 +813,11 @@ public final class CrossDimArrivals {
 
     /** Publish only authoritatively global arrivals. Main thread, pre-dispatch. */
     public static void publishGlobal(RegionizedServer rs) {
-        int[] published = new int[1];
         RegionScheduler.runSuccessBodyIfHealthy(() -> {
             ArrayList<StagedOp> ops = takeGlobalBatch(rs.globalArrivals, rs.globalArrivalsLock,
                     rs.platformHandoff, rs);
-            published[0] = publishEntered(ops);
+            publishEntered(ops);
         });
-        commitPublishMetrics(published[0]);
     }
 
     /** Caller owns the one admission covering detachment and the whole cohort. */
@@ -861,23 +835,6 @@ public final class CrossDimArrivals {
             published++;
         }
         return published;
-    }
-
-    private static void commitPublishMetrics(int published) {
-        // Success telemetry is a commit marker for the whole released cohort,
-        // never a count of a prefix whose vanilla arrival body later failed.
-        if (published != 0) {
-            final int committed = published;
-            if (RegionScheduler.isActive()) {
-                RegionScheduler.commitSuccessIfHealthy(() -> {
-                    PUBLISHED_BATCHES.incrementAndGet();
-                    PUBLISHED_OPS.addAndGet(committed);
-                });
-            } else {
-                PUBLISHED_BATCHES.incrementAndGet();
-                PUBLISHED_OPS.addAndGet(committed);
-            }
-        }
     }
 
     /** Await each exact offer receipt and erase cancelled cohorts before any
@@ -956,7 +913,6 @@ public final class CrossDimArrivals {
         // routing admission / the transport monitor (producer order is the
         // opposite: admission -> transport -> destination queue).
         offerRoutes(ops, true);
-        REROUTED.addAndGet(ops.size());
     }
 
     /**
@@ -1094,7 +1050,7 @@ public final class CrossDimArrivals {
      * caller owns all levels exclusively (no worker races the seals).
      */
     public static void flushAll(java.util.Collection<RegionizedServer> levels) {
-        long before = FLUSHED_AT_SAVE.get();
+        long[] flushed = new long[1];
         for (RegionizedServer rs : levels) {
             seal(rs.globalDomain);
             for (IslandRegistry.PIsland p : rs.islandRegistry.islands()) {
@@ -1102,13 +1058,12 @@ public final class CrossDimArrivals {
             }
         }
         for (RegionizedServer rs : levels) {
-            publishLevelPending(rs);
+            publishLevelPending(rs, flushed);
         }
-        long flushed = FLUSHED_AT_SAVE.get() - before;
-        if (flushed > 0) {
+        if (flushed[0] > 0) {
             LoggerFactory.getLogger("Fabrolia-XDim").info(
                     "Published {} in-flight cross-dimension arrival(s) across {} level(s) at "
-                            + "shutdown/teardown", flushed, levels.size());
+                            + "shutdown/teardown", flushed[0], levels.size());
         }
     }
 
@@ -1139,15 +1094,14 @@ public final class CrossDimArrivals {
         for (IslandRegistry.PIsland p : rs.islandRegistry.islands()) {
             seal(p.domain);
         }
-        publishLevelPending(rs);
+        publishLevelPending(rs, null);
     }
 
     /** Publish (into their now-quiesced destination level) releasable arrivals
      *  for {@code rs} — its islands' pending cohorts and its global lane. No
      *  sealing: callers seal first (per their ownership scope). */
-    private static void publishLevelPending(RegionizedServer rs) {
+    private static void publishLevelPending(RegionizedServer rs, long[] flushedOut) {
         for (IslandRegistry.PIsland p : rs.islandRegistry.islands()) {
-            int[] published = new int[1];
             RegionScheduler.runSuccessBodyIfHealthy(() -> {
                 ArrayList<StagedOp> ops;
                 synchronized (p.pendingArrivals) {
@@ -1156,19 +1110,13 @@ public final class CrossDimArrivals {
                     // stay queued and are captured by EndArrivalSavedData.
                     ops = extractForSave(p.pendingArrivals, rs.platformHandoff);
                 }
-                published[0] = publishEntered(ops);
+                int n = publishEntered(ops);
+                if (flushedOut != null) flushedOut[0] += n;
             });
-            commitPublishMetrics(published[0]);
-            if (published[0] != 0) {
-                int committed = published[0];
-                RegionScheduler.commitSuccessIfHealthy(
-                        () -> FLUSHED_AT_SAVE.addAndGet(committed));
-            }
         }
         // Ignore pacing at this exclusive save cut, while retaining the landing
         // gate. Drain and restore the held prefix under the ordering monitor so
         // a concurrent route() batch stays whole and cannot overtake it.
-        int[] globalPublished = new int[1];
         RegionScheduler.runSuccessBodyIfHealthy(() -> {
             ArrayList<StagedOp> released;
             synchronized (rs.globalArrivalsLock) {
@@ -1178,25 +1126,8 @@ public final class CrossDimArrivals {
                 released = extractForSave(pending, rs.platformHandoff);
                 rs.globalArrivals.addAll(pending);
             }
-            globalPublished[0] = publishEntered(released);
+            int n = publishEntered(released);
+            if (flushedOut != null) flushedOut[0] += n;
         });
-        commitPublishMetrics(globalPublished[0]);
-        if (globalPublished[0] != 0) {
-            int committed = globalPublished[0];
-            RegionScheduler.commitSuccessIfHealthy(
-                    () -> FLUSHED_AT_SAVE.addAndGet(committed));
-        }
-    }
-
-    public static String status() {
-        return "xdim: stagedEntities=" + STAGED_ENTITIES.get()
-                + " stagedRegens=" + STAGED_REGENS.get()
-                + " cohortsSealed=" + COHORTS_SEALED.get()
-                + " cohortMembers=" + COHORT_MEMBERS.get()
-                + " maxCohort=" + MAX_COHORT.get()
-                + " publishedBatches=" + PUBLISHED_BATCHES.get()
-                + " publishedOps=" + PUBLISHED_OPS.get()
-                + " rerouted=" + REROUTED.get()
-                + " flushedAtSave=" + FLUSHED_AT_SAVE.get();
     }
 }

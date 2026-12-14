@@ -182,9 +182,6 @@ public final class Region {
      *  read by dispatch for LPT ordering. Scheduling hint only; 0 = no sample yet. */
     public volatile long emaPhaseNanos;
 
-    // ---- /fabrolia regions top diagnostics (phase owner writes, command reads) ----
-    public volatile long lastPhaseNanos;
-
     /**
      * Claim-private completion draft.  The entity body may finish before its
      * portal visibility frame has been published; keep diagnostics here until

@@ -266,10 +266,6 @@ final class LazyTopologyAndAsyncEvictionTest {
             set(RegionizedServer.class, runtime, "islandRegistry", registry);
             set(RegionizedServer.class, runtime, "lazyDepopulatedCells", new LongOpenHashSet());
             set(RegionizedServer.class, runtime, "scheduledTickDiscoveryCells", new LongOpenHashSet());
-            set(RegionizedServer.class, runtime, "popIgnoredAdds",
-                    new java.util.concurrent.atomic.AtomicLong());
-            set(RegionizedServer.class, runtime, "popIgnoredRemoves",
-                    new java.util.concurrent.atomic.AtomicLong());
             set(RegionizedServer.class, runtime, "asyncActive", true);
             setDirty(false);
         }
