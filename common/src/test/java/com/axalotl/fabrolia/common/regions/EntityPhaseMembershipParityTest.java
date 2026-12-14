@@ -331,7 +331,6 @@ class EntityPhaseMembershipParityTest {
 
     /** Runs the production AtomicLong/CAS marker, rather than a copied marker model. */
     private static final class TickMark extends EntityMixin {
-        @Override public boolean isOnPortalCooldown() { return false; }
         @Override public int getPortalCooldown() { return 0; }
         @Override public Level level() { return null; }
         @Override public double getX() { return 0; }
