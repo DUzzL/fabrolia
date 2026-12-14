@@ -2508,7 +2508,7 @@ public final class RegionizedServer {
      * climbing mspt monotonically. See {@link ThreadedRegionizer#evictIdle}.
      */
     public void evictIdleRegions() {
-        if (FabroliaConfig.disabled || !FabroliaConfig.fabroliaRegionEviction) {
+        if (FabroliaConfig.disabled) {
             return;
         }
         // A level-tick HEAD is a quiescent boundary only in wall/sync mode. An async
@@ -2531,7 +2531,7 @@ public final class RegionizedServer {
      * every rebuild snapshot walked every cell ever visited since startup.
      */
     private void evictIdleGlobalRegionsAtQuiesce() {
-        if (FabroliaConfig.disabled || !FabroliaConfig.fabroliaRegionEviction) {
+        if (FabroliaConfig.disabled) {
             return;
         }
         if (!asyncActive || !currentThreadHoldsAllClaims()) {
