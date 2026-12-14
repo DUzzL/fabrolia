@@ -315,6 +315,21 @@ public final class NetherPortalPlayerAccess {
 
 
     static boolean deferDisconnect(ServerGamePacketListenerImpl listener, Runnable disconnect) {
+        return deferListenerExit(listener, disconnect, false);
+    }
+
+    /**
+     * {@code switchToConfig} of a player in custody of an entered transfer: like a disconnect,
+     * the complete body waits until the transfer's metadata tail has drained (vanilla finishes
+     * the whole portal transfer inside the player's tick, before any command can reconfigure
+     * the player), and then runs on Main in acceptance order with the deferred disconnects.
+     */
+    static boolean deferReconfiguration(ServerGamePacketListenerImpl listener, Runnable reconfiguration) {
+        return deferListenerExit(listener, reconfiguration, true);
+    }
+
+    private static boolean deferListenerExit(ServerGamePacketListenerImpl listener, Runnable body,
+                                             boolean reconfiguration) {
         if (!(listener instanceof AsyncIslandListenerAccess access)) return false;
         var state = access.fabrolia$asyncIslandPlayerState();
         if (state == null) return false;
@@ -322,18 +337,12 @@ public final class NetherPortalPlayerAccess {
         synchronized (state) { token = state.netherReservation; }
         if (token == null) return false;
         synchronized (token.reservation) {
-            Reservation reservation = token.reservation;
             if (token.listener != listener || token.player != listener.player) {
-                throw new IllegalStateException("Nether disconnect crossed listener identity");
+                throw new IllegalStateException(reconfiguration
+                        ? "Nether reconfiguration crossed listener identity"
+                        : "Nether disconnect crossed listener identity");
             }
-            if (reservation.terminal || !reservation.entered && !reservation.executionReserved
-                    || reservation.deliveringDisconnect == listener) return false;
-            DeferredDisconnect deferred = new DeferredDisconnect(listener, disconnect);
-            if (reservation.disconnects.putIfAbsent(listener, deferred) != null) {
-                throw new IllegalStateException("Nether disconnect was accepted twice");
-            }
-            reservation.disconnectOrder.add(deferred);
-            return true;
+            return token.reservation.acceptListenerExit(listener, body, reconfiguration);
         }
     }
 
@@ -617,6 +626,8 @@ public final class NetherPortalPlayerAccess {
         private boolean publicationClosed;
         private ArrayList<ArrivalPublication> arrivalPublications;
         private final IdentityHashMap<ServerGamePacketListenerImpl, DeferredDisconnect> disconnects = new IdentityHashMap<>();
+        /** Deferred {@code switchToConfig} bodies; delivered with the disconnects, in {@link #disconnectOrder}. */
+        private final IdentityHashMap<ServerGamePacketListenerImpl, DeferredDisconnect> reconfigurations = new IdentityHashMap<>();
         private final ArrayList<DeferredDisconnect> disconnectOrder = new ArrayList<>();
         private ServerGamePacketListenerImpl deliveringDisconnect;
         private List<ServerPlayer> references;
@@ -930,6 +941,7 @@ public final class NetherPortalPlayerAccess {
                     if (canceled || failure != null) return;
                     releaseMarkers(true);
                     disconnects.clear();
+                    reconfigurations.clear();
                     disconnectOrder.clear();
                     terminal = true;
                 }
@@ -996,7 +1008,7 @@ public final class NetherPortalPlayerAccess {
                     if (active || executionReserved && !entered) return;
                     try {
                         METADATA.remove(this);
-                        if (failure == null && !disconnects.isEmpty()) {
+                        if (failure == null && !disconnectOrder.isEmpty()) {
                             unregisterCaptured();
                             outbox.clear();
                             statusDeferred.clear();
@@ -1012,6 +1024,7 @@ public final class NetherPortalPlayerAccess {
                                 outbox.clear();
                                 statusDeferred.clear();
                                 disconnects.clear();
+                                reconfigurations.clear();
                                 disconnectOrder.clear();
                                 terminal = true;
                             }
@@ -1062,11 +1075,36 @@ public final class NetherPortalPlayerAccess {
                     releaseMarkers(failure == null);
                 } finally {
                     disconnects.clear();
+                    reconfigurations.clear();
                     disconnectOrder.clear();
                     terminal = true;
                 }
             }
             if (problem != null) FailStops.<Void, RuntimeException>rethrowValue(problem);
+        }
+
+        /**
+         * Caller holds this monitor. Accepts a listener's disconnect or reconfiguration body for
+         * delivery after the metadata tail, or returns false when it must run now: the
+         * reservation is terminal or not yet entered, or this exact listener's deferred body is
+         * being delivered (its re-entry). A second body of the same kind fails loud.
+         */
+        boolean acceptListenerExit(ServerGamePacketListenerImpl listener, Runnable body,
+                                   boolean reconfiguration) {
+            if (!Thread.holdsLock(this)) {
+                throw new IllegalStateException("Nether listener exit accepted without its reservation monitor");
+            }
+            if (terminal || !entered && !executionReserved
+                    || deliveringDisconnect == listener) return false;
+            DeferredDisconnect deferred = new DeferredDisconnect(listener, body);
+            var accepted = reconfiguration ? reconfigurations : disconnects;
+            if (accepted.putIfAbsent(listener, deferred) != null) {
+                throw new IllegalStateException(reconfiguration
+                        ? "Nether reconfiguration was accepted twice"
+                        : "Nether disconnect was accepted twice");
+            }
+            disconnectOrder.add(deferred);
+            return true;
         }
 
         private void deliverDisconnects() {

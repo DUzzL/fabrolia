@@ -51,7 +51,8 @@ public abstract class ServerGamePacketListenerIslandMixin implements AsyncIsland
      * Reconfiguration leaves the world without {@code onDisconnect}. Run the complete vanilla
      * body ({@code removePlayerFromWorld}, {@code StartConfiguration}, the outbound protocol
      * switch) as one step under the all-island fence, with the leaving viewer's tracker
-     * removals committed in it: see {@link ReconfigurationDeparture}.
+     * removals committed in it, and deferred like a disconnect while the player is in an
+     * entered Nether transfer: see {@link ReconfigurationDeparture}.
      */
     @WrapMethod(method = "switchToConfig()V", require = 1, allow = 1)
     private void fabrolia$scopeReconfiguration(Operation<Void> original) {
@@ -60,7 +61,7 @@ public abstract class ServerGamePacketListenerIslandMixin implements AsyncIsland
         ReconfigurationDeparture.run(
                 ((com.axalotl.fabrolia.common.mixin.network.ServerCommonPacketListenerAccessor) this)
                         .fabrolia$getServer(),
-                listener.player,
+                listener,
                 () -> original.call());
     }
 
