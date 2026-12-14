@@ -1007,6 +1007,8 @@ public final class ChunkDelivery {
         ps.records.clear();
         ps.candidates.changed();
         ps.outstanding.clear(); // connection gone: obligations die with it
+        // Loader chunk-sent events still owed to this listener: its player left the world.
+        ps.pendingChunkSent.clear();
     }
 
     /**
@@ -1017,14 +1019,21 @@ public final class ChunkDelivery {
      * without this the static map would pin listener, player, level and server
      * across an in-JVM restart. Vanilla's later shutdown disconnects find the
      * tombstone and change nothing.
+     *
+     * <p>The snapshot cache goes too: a stop that fails before ServerLevel.close()
+     * never reaches {@link #dropLevelCache}, and the old levels' entries would pin
+     * those levels and chunks and stay charged against the byte budget after a
+     * restart. Nothing publishes into it any more: the pool has stopped and Main's
+     * inline builds run only in a tick's send slot. A later dropLevelCache finds
+     * nothing to remove.</p>
      */
     public static void retireAllForServerStop() {
         stressPlayer = null;
         for (ServerGamePacketListenerImpl listener : PLAYERS.keySet()) {
-            ((FabroliaDeliveryListener) listener).fabrolia$markDeliveryRetired();
-            PlayerState ps = PLAYERS.remove(listener);
-            if (ps != null) retireSession(ps);
+            retireListener(listener);
         }
+        CACHE.clear();
+        CACHE_BYTES.set(0);
     }
 
     /**
