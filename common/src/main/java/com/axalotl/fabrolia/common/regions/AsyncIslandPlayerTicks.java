@@ -1339,6 +1339,7 @@ public final class AsyncIslandPlayerTicks {
         }
         state.trackingTopologyGap = new TrackingTopologyGap(state, player, listener, tracker,
                 sessionEpoch, TrackingPublicationDisposition.SUPPRESSED);
+        RETAINED_DISCONNECT_SHIELDS.increment();
         return true;
     }
 
@@ -2433,6 +2434,12 @@ public final class AsyncIslandPlayerTicks {
      * not distinct disconnects.
      */
     static final LongAdder RETAINED_DISCONNECT_ISLAND_KEEPS = new LongAdder();
+    /**
+     * Pre-5 (review p5cf finding 1, diagnosis): self trackers of a retained physical disconnect
+     * that left their island under a SUPPRESSED gap receipt outside the island's own close:
+     * at a late slot transferred to Main, or behind a listener tick an earlier slot transferred.
+     */
+    static final LongAdder RETAINED_DISCONNECT_SHIELDS = new LongAdder();
 
     /**
      * Pre-5 (crash "real-player late publication lost its admitted cadence", run
