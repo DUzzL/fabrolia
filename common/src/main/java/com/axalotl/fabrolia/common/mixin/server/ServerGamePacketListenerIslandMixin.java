@@ -72,17 +72,6 @@ public abstract class ServerGamePacketListenerIslandMixin implements AsyncIsland
                 () -> original.call());
     }
 
-    /**
-     * A departure parked behind this listener's next completed tick may run now. Every exit of
-     * {@code tick()} (26.4 compiles two returns), so no completed tick is missed.
-     */
-    @org.spongepowered.asm.mixin.injection.Inject(method = "tick()V",
-            at = @org.spongepowered.asm.mixin.injection.At("RETURN"), require = 1)
-    private void fabrolia$releaseParkedReconfiguration(
-            org.spongepowered.asm.mixin.injection.callback.CallbackInfo ci) {
-        ReconfigurationDeparture.afterListenerTick((ServerGamePacketListenerImpl) (Object) this);
-    }
-
     @Override
     public int fabrolia$listenerTickCount() {
         return this.tickCount;

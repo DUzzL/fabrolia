@@ -1,7 +1,6 @@
 package com.axalotl.fabrolia.common.regions;
 
 import net.minecraft.server.MinecraftServer;
-import net.minecraft.server.TickTask;
 import net.minecraft.server.level.ChunkMap;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
@@ -9,7 +8,9 @@ import net.minecraft.server.network.ServerGamePacketListenerImpl;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
-import java.util.IdentityHashMap;
+import java.util.LinkedHashMap;
+import java.util.Map;
+import java.util.WeakHashMap;
 import java.util.List;
 import java.util.Objects;
 import java.util.function.Function;
@@ -46,7 +47,8 @@ import java.util.function.Function;
  * <p>A player in custody of an entered Nether transfer ({@code NetherPortalPlayerAccess}) gets the
  * disconnect's treatment too: the complete body waits until the transfer's metadata tail has
  * drained ({@code NetherPortalPlayerAccess.deferReconfiguration}), then for one completed listener
- * tick ({@link #park}), and runs as a plain Main task. Vanilla finishes the transfer inside the
+ * tick ({@link #park}), and runs at the next post-tick boundary. So does any departure in the gap
+ * between that tail and the tick ({@link #noteTickOwed}). Vanilla finishes the transfer inside the
  * player's {@code doTick}, including the health/food/experience resend its teleport makes due, before
  * a command can reconfigure the player. Running the body under the tail would remove the player
  * under it ("Nether metadata lost listener exclusion", or game and ChunkMap operations after the
@@ -62,17 +64,21 @@ public final class ReconfigurationDeparture {
     private static final ThreadLocal<ServerPlayer> LEAVING = new ThreadLocal<>();
 
     /**
-     * Departures a Nether reservation delivered, each waiting for its listener's next completed
-     * tick, with the listener exits accepted after it (FIFO). Guarded by itself.
+     * Departures waiting for their listener's owed tick, in park order, each with the listener
+     * exits accepted after it (FIFO). Guarded by itself, like {@link #OWED}.
      */
-    private static final IdentityHashMap<ServerGamePacketListenerImpl, Parked> PARKED = new IdentityHashMap<>();
+    private static final LinkedHashMap<ServerGamePacketListenerImpl, Parked> PARKED = new LinkedHashMap<>();
+    /**
+     * Listeners whose next tick owes a Nether teleport's resend, with their tick count at the
+     * transfer's metadata tail. Weak: a listener that never reconfigures leaves nothing behind.
+     */
+    private static final Map<ServerGamePacketListenerImpl, Integer> OWED = new WeakHashMap<>();
 
     private static final class Parked {
         final MinecraftServer server;
         /** The listener's tick count when parked; one completed tick later the chain may run. */
         final int tickCount;
         final ArrayDeque<Runnable> bodies = new ArrayDeque<>();
-        boolean posted;
 
         Parked(MinecraftServer server, int tickCount) {
             this.server = server;
@@ -117,12 +123,16 @@ public final class ReconfigurationDeparture {
             return;
         }
         Runnable again = () -> run(server, listener, body, trackers);
-        // A departure delivered earlier still waits for this listener's tick: keep the order.
+        // A departure parked earlier still waits for this listener's tick: keep the order.
         if (parkBehind(listener, again)) return;
-        // The reservation delivers it after the transfer's metadata tail; it then waits for one
-        // completed listener tick (park) and runs as a plain Main task.
-        if (NetherPortalPlayerAccess.deferReconfiguration(listener, () -> park(server, listener, again))) {
+        // The reservation delivers it again after the transfer's metadata tail (its re-entry is not
+        // deferred twice); it then parks below.
+        if (NetherPortalPlayerAccess.deferReconfiguration(listener, again)) {
             if (ReconfigSendDiag.ENABLED) ReconfigSendDiag.departure("deferred behind a Nether transfer", listener.player);
+            return;
+        }
+        if (owesTick(listener)) {
+            park(server, listener, again);
             return;
         }
         ServerPlayer leaving = listener.player;
@@ -160,21 +170,44 @@ public final class ReconfigurationDeparture {
     }
 
     /**
-     * Physical Main, at the delivery of a departure deferred behind a Nether transfer. The transfer
-     * teleported the player outside its tick, and vanilla's teleport leaves the health, food and
-     * experience resend to the rest of that same {@code doTick}; here the player's next listener
-     * tick owes it. Vanilla's old listener keeps ticking until the client acknowledges the switch,
-     * so a departure ahead of that tick would let its resend follow StartConfiguration, which the
-     * configuration encoder rejects. The departure therefore runs after one completed listener
-     * tick, as a plain Main task ({@link #afterListenerTick}).
+     * Physical Main, at a Nether transfer's metadata tail: the transfer teleported this listener's
+     * player outside its tick. Vanilla's teleport leaves the health, food and experience resend to
+     * the rest of that same {@code doTick}; here the player's next listener tick owes it.
+     */
+    public static void noteTickOwed(ServerGamePacketListenerImpl listener) {
+        if (listener == null) return;
+        int tickCount = ((ListenerTicks) listener).fabrolia$listenerTickCount();
+        synchronized (PARKED) {
+            OWED.put(listener, tickCount);
+        }
+    }
+
+    /** True while {@code listener}'s tick owed by a Nether teleport has not completed yet. */
+    private static boolean owesTick(ServerGamePacketListenerImpl listener) {
+        synchronized (PARKED) {
+            Integer owed = OWED.get(listener);
+            if (owed == null) return false;
+            if (((ListenerTicks) listener).fabrolia$listenerTickCount() != owed) {
+                OWED.remove(listener);
+                return false;
+            }
+            return true;
+        }
+    }
+
+    /**
+     * Physical Main. Vanilla's old listener keeps ticking until the client acknowledges the
+     * switch, so a departure ahead of the owed tick would let that tick's resend follow
+     * StartConfiguration, which the configuration encoder rejects (seen live). The departure
+     * waits for one completed listener tick and runs at the next post-tick boundary
+     * ({@link #releaseParkedAtPostTickBoundary}), where Main holds no claim or fence.
      */
     static void park(MinecraftServer server, ServerGamePacketListenerImpl listener, Runnable departure) {
         if (!RegionalPlayerEntityTicksV2.isPhysicalServerThread(server)) {
             throw new IllegalStateException("player reconfiguration parked off physical Main");
         }
         if (!((ListenerTicks) listener).fabrolia$listenerConnected()) {
-            // A closed connection ticks no more; its departure runs now, in acceptance order
-            // behind the disconnect that closed it (as vanilla would run it).
+            // A closed connection ticks no more; its departure runs now (as vanilla would run it).
             RegionScheduler.runSuccessBodyIfHealthy(departure);
             return;
         }
@@ -203,20 +236,20 @@ public final class ReconfigurationDeparture {
     }
 
     /**
-     * End of {@code listener}'s tick, on whichever thread ran it. Once a tick completed after the
-     * park, the parked chain is posted to Main once.
+     * Physical Main, post-tick boundary (no claim or fence held): runs, in park order, every
+     * parked chain whose listener completed a tick since it was parked or whose connection closed.
      */
-    public static void afterListenerTick(ServerGamePacketListenerImpl listener) {
-        Parked parked;
+    public static void releaseParkedAtPostTickBoundary(MinecraftServer server) {
+        ArrayList<ServerGamePacketListenerImpl> ready = new ArrayList<>();
         synchronized (PARKED) {
             if (PARKED.isEmpty()) return;
-            parked = PARKED.get(listener);
-            if (parked == null || parked.posted
-                    || ((ListenerTicks) listener).fabrolia$listenerTickCount() == parked.tickCount) return;
-            parked.posted = true;
+            for (var entry : PARKED.entrySet()) {
+                ListenerTicks ticks = (ListenerTicks) entry.getKey();
+                if (entry.getValue().server == server && (ticks.fabrolia$listenerTickCount() != entry.getValue().tickCount
+                        || !ticks.fabrolia$listenerConnected())) ready.add(entry.getKey());
+            }
         }
-        // Queued, never inline: the tick that released it may hold a Main entity claim.
-        parked.server.schedule(new TickTask(parked.server.getTickCount(), () -> runParked(listener)));
+        for (ServerGamePacketListenerImpl listener : ready) runParked(listener);
     }
 
     /**
@@ -235,6 +268,7 @@ public final class ReconfigurationDeparture {
         Parked parked;
         synchronized (PARKED) {
             parked = PARKED.remove(listener);
+            OWED.remove(listener);
         }
         if (parked == null) return;
         if (!RegionalPlayerEntityTicksV2.isPhysicalServerThread(parked.server)) {
