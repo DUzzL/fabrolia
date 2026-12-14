@@ -8,7 +8,6 @@ import com.axalotl.fabrolia.common.regions.RegionScheduler;
 import com.axalotl.fabrolia.common.regions.RegionizedServer;
 import com.axalotl.fabrolia.common.regions.FailStops;
 import com.axalotl.fabrolia.common.regions.MainFallbackStats;
-import net.minecraft.commands.arguments.BooleanArgument;
 import net.minecraft.commands.arguments.IntegerArgument;
 import com.mojang.brigadier.builder.LiteralArgumentBuilder;
 import com.mojang.brigadier.context.CommandContext;
@@ -24,8 +23,6 @@ import net.minecraft.server.level.ServerPlayer;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Locale;
-import java.util.function.BooleanSupplier;
-import java.util.function.Consumer;
 
 import static com.axalotl.fabrolia.common.commands.FabroliaCommand.prefix;
 import static net.minecraft.commands.Commands.literal;
@@ -55,7 +52,7 @@ public final class RegionCommand {
 
     /**
      * Fault-injection and stress subcommands under {@code regions debug} (wedgemain,
-     * failunittail, offmainpkt) are registered only when the
+     * softcutlate, slowmain) are registered only when the
      * JVM runs with {@code -Dfabrolia.debugCommands=true}.
      */
     private static final boolean DEBUG_COMMANDS = Boolean.getBoolean("fabrolia.debugCommands");
@@ -529,20 +526,6 @@ public final class RegionCommand {
                                             () -> fabrolia$runWedgeMainTask(ms))));
                             return 1;
                         })));
-        if (DEBUG_COMMANDS) dbg.then(literal("failunittail").requires(PlatformPermission.require("command.regions", 2))
-                .then(net.minecraft.commands.Commands.argument("n",
-                        net.minecraft.commands.arguments.IntegerArgument.integer(0, 64))
-                        .executes(ctx -> {
-                            int n = net.minecraft.commands.arguments.IntegerArgument.getInteger(ctx, "n");
-                            // task #25 rig fault injection: the next n island
-                            // units throw in the finally TAIL — verifies the
-                            // contained-tail + unskippable-release chain.
-                            com.axalotl.fabrolia.common.regions.IslandTickUnit.setDebugFailTail(n);
-                            send(ctx, "", "failunittail armed for next " + n + " units", false);
-                            org.slf4j.LoggerFactory.getLogger("fabrolia").warn(
-                                    "[failunittail] armed for next {} units (debug injector)", n);
-                            return 1;
-                        })));
         if (DEBUG_COMMANDS) dbg.then(literal("softcutlate").requires(PlatformPermission.require("command.regions", 2))
                 .then(Commands.argument("target", net.minecraft.commands.arguments.EntityArgument.player())
                         // 2026-11-19 reproduction hook: a lifecycle mutation of an island
@@ -553,51 +536,6 @@ public final class RegionCommand {
                         .then(Commands.argument("mode", net.minecraft.commands.arguments.StringArgument.word())
                                 .executes(ctx -> armSoftCutLate(ctx,
                                         net.minecraft.commands.arguments.StringArgument.getString(ctx, "mode"))))));
-        if (DEBUG_COMMANDS) dbg.then(literal("offmainpkt").requires(PlatformPermission.require("command.regions", 2))
-                        .executes(ctx -> {
-                            // task #25 reproduction hook: dispatch a REAL
-                            // use-item packet handler invocation from a
-                            // non-main thread — the production entry the two
-                            // watchdog dumps show (Netty epoll inside the
-                            // interaction wrap). Correct behavior: the wrap
-                            // passes through, vanilla's handler head throws
-                            // RunningOnDifferentThreadException and requeues
-                            // to main, and NO off-main claim/belt fires.
-                            final net.minecraft.server.level.ServerPlayer sp;
-                            try {
-                                sp = ctx.getSource().getPlayerOrException();
-                            } catch (com.mojang.brigadier.exceptions.CommandSyntaxException e) {
-                                send(ctx, "", "needs a player source", false);
-                                return 0;
-                            }
-                            final var log = org.slf4j.LoggerFactory.getLogger("fabrolia");
-                            final var pkt = new net.minecraft.network.protocol.game.ServerboundUseItemPacket(
-                                    net.minecraft.world.InteractionHand.MAIN_HAND, 0,
-                                    sp.getYRot(), sp.getXRot());
-                            Thread t = new Thread(() -> {
-                                try {
-                                    sp.connection.handleUseItem(pkt);
-                                    log.error("[offmainpkt] handler RETURNED NORMALLY off-main — "
-                                            + "wrap did not pass through (defect present)");
-                                } catch (Throwable th) {
-                                    if (th instanceof net.minecraft.server.RunningOnDifferentThreadException) {
-                                        log.info("[offmainpkt] vanilla requeue observed off-main "
-                                                + "(pass-through correct) — replay lands on main");
-                                    } else {
-                                        // handleUseItem was entered. An unexpected failure may
-                                        // follow partial vanilla/mod simulation and must close the
-                                        // generation before this debug thread can return normally.
-                                        com.axalotl.fabrolia.common.regions.IslandCommands
-                                                .publishAndPropagate(th);
-                                        throw new AssertionError(
-                                                "fatal off-main packet publication returned");
-                                    }
-                                }
-                            }, "fabrolia-offmainpkt-test");
-                            t.start();
-                            send(ctx, "", "off-main use-item dispatched — check log for requeue verdict", false);
-                            return 1;
-                        }));
         dbg.then(literal("fallbacks").requires(PlatformPermission.require("command.regions.toggle", 4))
                         .executes(ctx -> {
                             ctx.getSource().sendSystemMessage(fallbackReport());
@@ -615,63 +553,8 @@ public final class RegionCommand {
                             org.slf4j.LoggerFactory.getLogger("fabrolia").info("CMDSTATS " + out);
                             return 1;
                         }));
-        dbg.then(literal("islanddebug").requires(PlatformPermission.require("command.regions.toggle", 4))
-                        .then(net.minecraft.commands.Commands.argument("id", net.minecraft.commands.arguments.LongArgument.longArg(0))
-                        .then(net.minecraft.commands.Commands.argument("ms", net.minecraft.commands.arguments.IntegerArgument.integer(0, 10_000))
-                        .executes(ctx -> {
-                            long id = net.minecraft.commands.arguments.LongArgument.getLong(ctx, "id");
-                            int ms = net.minecraft.commands.arguments.IntegerArgument.getInteger(ctx, "ms");
-                            int hit = 0;
-                            for (net.minecraft.server.level.ServerLevel lvl : ctx.getSource().getServer().getAllLevels()) {
-                                var rs = com.axalotl.fabrolia.common.regions.RegionScheduler.forLevel(lvl);
-                                if (rs == null) continue;
-                                for (var p2 : rs.islandRegistry.islands()) {
-                                    if (p2.id == id) { p2.debugCostNanos = ms * 1_000_000L; hit++; }
-                                }
-                            }
-                            send(ctx, "islanddebug: ", hit > 0 ? ("island#" + id + " artificial cost " + ms + "ms") : "island id not found", false);
-                            return hit;
-                        }))));
-        dbg.then(boolToggle("eviction", "idle-region eviction",
-                        () -> FabroliaConfig.fabroliaRegionEviction,
-                        v -> FabroliaConfig.fabroliaRegionEviction = v));
-        dbg.then(boolToggle("crossredstone", "cross-region redstone guard",
-                        () -> FabroliaConfig.fabroliaRedstoneCrossRegionGuard,
-                        v -> FabroliaConfig.fabroliaRedstoneCrossRegionGuard = v));
-        // Turning the event scheduler off also collapses async islands to sync
-        // (RegionScheduler.asyncModeWantedAtLevelHead), so it is a live mode flip.
-        if (DEBUG_COMMANDS) dbg.then(boolToggle("eventsched", "R5 event-driven entity dispatch (off = legacy group dispatch)",
-                        () -> FabroliaConfig.regionEventScheduler,
-                        v -> FabroliaConfig.regionEventScheduler = v));
-        dbg.then(boolToggle("setIslandBlockEntityTicks", "island block-entity ticks",
-                        () -> FabroliaConfig.fabroliaIslandBlockEntityTicks,
-                        v -> FabroliaConfig.fabroliaIslandBlockEntityTicks = v));
         regionsCmd.then(OrderIdCommands.register(dbg, DEBUG_COMMANDS));
         return root.then(regionsCmd);
-    }
-
-    // ------------------------------------------------------------------
-    // toggle builder — matches ConfigCommand.buildFabroliaEntitySpawnCommand
-    // shape: bare command prints current value; `<true|false>` sets it.
-    // ------------------------------------------------------------------
-
-    private static LiteralArgumentBuilder<CommandSourceStack> boolToggle(
-            String name, String displayName,
-            BooleanSupplier getter, Consumer<Boolean> setter) {
-        return literal(name)
-                .requires(PlatformPermission.require("command.regions.toggle", 4))
-                .executes(ctx -> {
-                    send(ctx, "Current value of " + displayName + ": ",
-                            String.valueOf(getter.getAsBoolean()), false);
-                    return 1;
-                })
-                .then(Commands.argument("value", BooleanArgument.bool())
-                        .executes(ctx -> {
-                            boolean v = BooleanArgument.getBool(ctx, "value");
-                            setter.accept(v);
-                            send(ctx, displayName + " set to ", v + " (diagnostic, not saved)", true);
-                            return 1;
-                        }));
     }
 
     // ------------------------------------------------------------------

@@ -617,12 +617,6 @@ public final class IslandRegistry {
             PIsland source = containerClaimSource;
             return source != null && source.playerOrderParked ? source : null;
         }
-        /** Diagnostics ONLY: artificial per-unit cost injected after the
-         *  entity barrier (/fabrolia regions islanddebug <id> <ms>) — a
-         *  deterministic overload for scheduler differentials (TPS slip,
-         *  deadline behavior) without entity-load noise. 0 = off. */
-        public volatile long debugCostNanos;
-
         /** Owning level (set by RegionizedServer at domain assignment; the
          *  detector resolves rs from a coordinator context through it). */
         volatile net.minecraft.server.level.ServerLevel level;
