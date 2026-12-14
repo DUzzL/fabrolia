@@ -356,7 +356,9 @@ class ChunkBatchAckOwnershipTest {
                         .filter(m -> callCount(m, "java/util/ArrayDeque", "clear") > 0).count(),
                 "only connection teardown destroys outstanding ACK obligations");
         assertEquals(1, callCount(method(delivery, "quit",
-                "(Lnet/minecraft/server/level/ServerPlayer;)V"), DELIVERY, "retireSession"));
+                "(Lnet/minecraft/server/level/ServerPlayer;)V"), DELIVERY, "retireListener"));
+        assertEquals(1, callCount(method(delivery, "retireListener",
+                "(Lnet/minecraft/server/network/ServerGamePacketListenerImpl;)V"), DELIVERY, "retireSession"));
         assertEquals(1, callCount(method(delivery, "retireAllForServerStop", "()V"),
                 DELIVERY, "retireSession"));
 

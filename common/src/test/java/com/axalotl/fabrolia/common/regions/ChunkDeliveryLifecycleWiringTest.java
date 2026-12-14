@@ -188,13 +188,20 @@ class ChunkDeliveryLifecycleWiringTest {
 
         MethodNode begin = method(delivery, "beginTrackingLevel",
                 "(L" + PLAYER + ";L" + SERVER_LEVEL + ";)V");
+        int beginDisconnected = callIndex(begin, PLAYER, "hasDisconnected");
+        int beginRetire = callIndex(begin, DELIVERY, "retireListener");
         int lookup = callIndex(begin, MAP, "get");
         int beginOpen = callIndex(begin, DELIVERY, "openSession");
-        assertTrue(lookup >= 0 && lookup < beginOpen, "lookup -> open");
+        assertTrue(beginDisconnected >= 0 && beginDisconnected < beginRetire && beginRetire < lookup
+                        && lookup < beginOpen,
+                "a disconnected player's listener is retired (session included) before the lookup -> open");
 
         MethodNode quit = method(delivery, "quit", "(L" + PLAYER + ";)V");
-        int mark = callIndex(quit, DELIVERY_LISTENER, "fabrolia$markDeliveryRetired");
-        int remove = callIndex(quit, MAP, "remove");
+        assertEquals(1, callCount(quit, DELIVERY, "retireListener"));
+        MethodNode retire = delivery.methods.stream()
+                .filter(m -> m.name.equals("retireListener")).findFirst().orElseThrow();
+        int mark = callIndex(retire, DELIVERY_LISTENER, "fabrolia$markDeliveryRetired");
+        int remove = callIndex(retire, MAP, "remove");
         assertTrue(mark >= 0 && mark < remove, "tombstone before the removal");
 
         MethodNode stop = method(readClass(PROCESSOR), "stop", "()V");

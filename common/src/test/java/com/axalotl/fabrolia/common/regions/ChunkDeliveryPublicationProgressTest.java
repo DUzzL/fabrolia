@@ -433,6 +433,29 @@ class ChunkDeliveryPublicationProgressTest {
     }
 
     @Test
+    void aMembershipOfADisconnectedPlayerRetiresItsExistingSession() throws Exception {
+        try (Fixture fixture = new Fixture()) {
+            // A tracked player left the world without onDisconnect (a mod calling disconnect()),
+            // then a deferred updatePlayerStatus(true) replays its membership.
+            ChunkDelivery.Rec live = fixture.ready();
+            long key = fixture.chunk.position.pack();
+            field(ServerPlayer.class, "disconnected").setBoolean(fixture.player, true);
+            fixture.physicalMain(fixture.level);
+            ChunkDelivery.beginTrackingLevel(fixture.player, fixture.level);
+            assertNull(fixture.players().get(fixture.listener), "the session must not survive the membership");
+            assertTrue(fixture.state.closed);
+            assertTrue(fixture.listener.deliveryRetired);
+            assertTrue(live.isTerminal());
+            assertTrue(fixture.state.outstanding.isEmpty());
+            // Vanilla's marks of that membership find the tombstone.
+            ChunkDelivery.track(fixture.player, fixture.chunk);
+            assertNull(fixture.players().get(fixture.listener));
+            assertFalse(ChunkDelivery.isPending(fixture.player, key));
+            assertNull(field(RegionScheduler.class, "orphanFatalFailure").get(null));
+        }
+    }
+
+    @Test
     void trackRacingQuitLeavesNeitherASessionNorALiveRecord() throws Exception {
         try (Fixture fixture = new Fixture()) {
             List<TestChunk> chunks = new ArrayList<>();
