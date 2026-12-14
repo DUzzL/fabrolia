@@ -262,7 +262,18 @@ public abstract class ChunkMapTrackedEntityMixin
     }
 
     @Override
-    public synchronized void fabrolia$commitStagedPairingNow(ServerPlayer viewer) {
+    public void fabrolia$commitStagedPairingNow(ServerPlayer viewer) {
+        // Called for every tracker of every level by a departure on physical Main under the
+        // all-island fence: nothing writes the queue meanwhile, and the flag is published under
+        // this monitor whenever it changes. Without staged work there is nothing to apply.
+        if (!this.fabrolia$stagedMembershipWork) return;
+        synchronized (this) {
+            this.fabrolia$commitStagedPairingNowLocked(viewer);
+        }
+    }
+
+    @Unique
+    private void fabrolia$commitStagedPairingNowLocked(ServerPlayer viewer) {
         if (this.fabrolia$pendingIslandPairings.isEmpty()) return;
         // Every record for this client, in queue order: the viewer's own, and a predecessor's
         // that a respawn or the End exit left keyed by the old player object on the same listener.
