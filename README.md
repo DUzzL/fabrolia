@@ -38,7 +38,7 @@ that level's global work instead of treating an island lock as permission to rea
 Vanilla `/tick freeze` pauses autonomous pacing; `/tick step N` runs exactly N
 simulation frames. Unfreezing resumes each island's configured rate. The goal
 is to preserve vanilla work and its observable order. The old `asyncIslands`
-config key has no effect.
+config key and the old `-Dfabrolia.syncMode` flag have no effect.
 
 Nearby-item searches and serial island entity passes reuse only private working
 arrays. Nested searches get separate storage. Neither the lists returned by the
@@ -94,11 +94,11 @@ Operators:
 | Command | Level | What it does |
 | --- | --- | --- |
 | `/fabrolia regions player <player>` | 2 | TPS where another player is. |
-| `/fabrolia regions playerticks [on\|off]` | 4 | Select the player venue for independent-clock mode. |
+| `/fabrolia regions playerticks [on\|off]` | 4 | Tick eligible players on their own island (`on`) or on the server thread (`off`). |
 | `/fabrolia regions islandentities [vanilla\|parallel]` | 4 | Use serial or adaptive parallel calculations from the next island tick. Neither mode changes tick order. |
 | `/fabrolia regions on\|off\|toggle` | 4 | Region threading on or off. |
-| `/fabrolia regions rate here <tps>` | 4 | Change an autonomous island's rate. With a shared clock use vanilla `/tick rate`. |
-| `/fabrolia regions sprint here <ticks>` | 4 | Advance an autonomous island by a tick count. With a shared clock use vanilla `/tick sprint`. |
+| `/fabrolia regions rate here <tps>` | 4 | Change an autonomous island's rate. |
+| `/fabrolia regions sprint here <ticks>` | 4 | Advance an autonomous island by a tick count. |
 | `/fabrolia regions top verbose [count]` | 4 | Raw island figures for diagnosis. |
 | `/fabrolia regions debug orderids` | 4 | Item order-ID counters: records, dropped and late records, pending movement-gate skips, forced slot closes, write landings, waits and their timeouts (absent with `-Dfabrolia.orderIds=false`). |
 | `/fabrolia regions crossdim [on\|off]` | 4 | Overworld/Nether island coupling. |
@@ -121,7 +121,7 @@ With Carpet, `/log tps` shows the main thread and the island you are on.
 | --- | --- | --- |
 | `disabled` | `false` | Turns Fabrolia off without removing it. |
 | `enableRegionThreading` | `true` | Enable regional workers; does not select the clock. |
-| `enablePlayerTickActor` | `true` | Tick eligible players on their own island in independent-clock mode. |
+| `enablePlayerTickActor` | `true` | Tick eligible players on their own island. |
 | `regionWorkerCount` | `-1` | Worker threads; `-1` uses the core count minus two. |
 | `islandEntityParallel` | `true` | Allow workers to share Java AI sensor sorts (2,048+ candidates), tracker page preparation and C2ME holder probes. The island owner runs entity ticks and callbacks in tick-list order. `false` keeps these calculations on the calling thread. |
 | `fabroliaCrossDimCoupling` | `true` | Overworld and Nether islands that overlap share one clock anchor. |
@@ -131,7 +131,7 @@ With Carpet, `/log tps` shows the main thread and the island you are on.
 | `fabroliaSpawnLocalCapReservation` | `true` | Parallel spawning reserves a pack's slots in the per-player mob cap. |
 | `enableFabroliaVmpTracking` | `true` | Runs VMP's entity tracking on the Fabrolia pool; no effect without VMP. |
 
-Internal switches are not config keys. The `/fabrolia regions debug` toggles and
+Internal switches are not config keys.
 `/fabrolia config setFabroliaEntitySpawn|setFabroliaRandomTicks|setFabroliaDespawn` change the
 running server only and are never saved.
 
@@ -327,12 +327,12 @@ different dimensions do not interfere. Two threads checking the same chest at on
 get Fabrolia's older busy fallback on the contending thread. This is not an inventory lock.
 
 `FabroliaIslandApi.executeOnOwner` runs inline under an existing spatial claim.
-With a shared clock and regions enabled, other submissions are queued in FIFO
-order for an exclusive server-thread turn after the tick. Turning regions off
-finishes accepted shared work before its owner retires; new submissions can be
-refused during the switch. Accepted work also finishes before a normal shutdown
-save. With regions off, the server thread can run a callback inline and other
-threads post to its native queue. Do not block a tick thread waiting for queued work.
+With regions enabled, other submissions go to the queue of the region that owns
+the position. Turning regions off finishes accepted work before its owner
+retires; new submissions can be refused during the switch. Accepted work also
+finishes before a normal shutdown save. With regions off, the server thread can
+run a callback inline and other threads post to its native queue. Do not block a
+tick thread waiting for queued work.
 Region work submitted without a position through `RegionScheduler.enqueueGlobal`
 waits for an exclusive server-thread turn. Use `executeOnOwner` when the target
 is known so independent work need not wait for this turn.
