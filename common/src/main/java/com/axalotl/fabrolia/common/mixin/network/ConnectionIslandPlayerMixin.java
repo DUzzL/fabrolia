@@ -10,7 +10,9 @@ import com.axalotl.fabrolia.common.regions.RegionScheduler;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import io.netty.channel.Channel;
+import io.netty.channel.ChannelFuture;
 import io.netty.channel.ChannelFutureListener;
+import io.netty.channel.ChannelPromise;
 import io.netty.channel.EventLoop;
 import net.minecraft.network.Connection;
 import net.minecraft.network.PacketListener;
@@ -126,8 +128,8 @@ public abstract class ConnectionIslandPlayerMixin
 
     /**
      * Channel operations that post themselves to the loop outside the outbox: the tick
-     * flush (VMP may redirect it away), close, and the protocol-switch tasks. Whatever
-     * was appended before them is queued ahead of them first.
+     * flush (VMP may redirect it away) and close. Whatever was appended before them is
+     * queued ahead of them first.
      */
     @Inject(method = "tick()V",
             at = @At(value = "INVOKE",
@@ -147,14 +149,27 @@ public abstract class ConnectionIslandPlayerMixin
         fabrolia$publishBeforeDirect();
     }
 
-    @Inject(method = {"setupInboundProtocol", "setupOutboundProtocol"},
+    /**
+     * The protocol-switch pipeline task. 26.4 vanilla writes it without waiting, so off the
+     * loop it is one more task in the connection's issue order: StartConfiguration and every
+     * game packet sent before {@code switchToConfig}'s switch go out in the game protocol,
+     * and a packet sent after it (a command's feedback) meets the new encoder, as in vanilla.
+     * It therefore takes its place in the outbox FIFO instead of letting a drain posted ahead
+     * of it carry later packets past it. On the loop it runs inline, as in vanilla.
+     */
+    @WrapOperation(method = {"setupInboundProtocol", "setupOutboundProtocol"},
             at = @At(value = "INVOKE",
                     target = "Lio/netty/channel/Channel;writeAndFlush(Ljava/lang/Object;)"
                             + "Lio/netty/channel/ChannelFuture;"),
             require = 2,
             allow = 2)
-    private void fabrolia$publishBeforeProtocolSwitch(CallbackInfo ci) {
-        fabrolia$publishBeforeDirect();
+    private ChannelFuture fabrolia$orderedProtocolSwitch(Channel current, Object task,
+                                                        Operation<ChannelFuture> original) {
+        EventLoop loop = current.eventLoop();
+        if (loop.inEventLoop()) return original.call(current, task);
+        ChannelPromise promise = current.newPromise();
+        fabrolia$outbox.offerChannelOperation(loop, () -> original.call(current, task), promise);
+        return promise;
     }
 
     /** Diagnostic only, see {@link com.axalotl.fabrolia.common.regions.ReconfigSendDiag}. */
