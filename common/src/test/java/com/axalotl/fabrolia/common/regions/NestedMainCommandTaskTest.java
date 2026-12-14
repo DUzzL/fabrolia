@@ -205,6 +205,135 @@ final class NestedMainCommandTaskTest {
     }
 
     /**
+     * Review finding 2: a Main-owned player's listener tick runs directly on Main under its execution
+     * lease (no ingress handler). An End exit inside it waits for the spawn chunk
+     * ({@code ServerPlayer.adjustSpawnLocation}, a vanilla managed block). The player's own packets
+     * and chat command that arrive meanwhile wait until the tick ended, as vanilla's
+     * {@code PacketProcessor} keeps them for the next tick; another player's packets still run inside
+     * the wait (vanilla never pumps play packets there; a known deviation of the shared server queue).
+     */
+    @Test
+    void ownPacketsAndCommandsWaitForTheListenersOwnMainTick() throws Exception {
+        try (Fixture f = new Fixture()) {
+            f.withIngressMain(() -> {
+                List<String> effects = new ArrayList<>();
+                List<Throwable> pumped = new ArrayList<>();
+                long handlersBefore = AsyncIslandPlayerTicks.OWN_LEASE_INGRESS_HANDLERS.sum();
+                long commandsBefore = AsyncIslandPlayerTicks.OWN_LEASE_COMMAND_TASKS.sum();
+                long waitsBefore = AsyncIslandPlayerTicks.OWN_LEASE_WAITS.sum();
+
+                f.runDirectListenerTick(f.a, () -> {
+                    effects.add("A tick begins");
+                    try {
+                        f.enqueue(f.a, new InboundPacket(new InProcess(() -> effects.add("A move")),
+                                f.a.connection));
+                        f.enqueue(f.a, f.stageOne(f.a, () -> effects.add("A command")));
+                        f.enqueue(f.b, new InboundPacket(new InProcess(() -> effects.add("B move")),
+                                f.b.connection));
+                    } catch (Exception failure) {
+                        throw new AssertionError(failure);
+                    }
+                    f.pump(pumped);
+                    effects.add("A tick ends");
+                });
+                f.runAll(pumped);
+
+                assertEquals(List.of("A tick begins", "B move", "A tick ends", "A move", "A command"), effects);
+                assertEquals(List.of(), pumped);
+                assertEquals(0L, AsyncIslandPlayerTicks.OWN_LEASE_INGRESS_HANDLERS.sum() - handlersBefore);
+                assertEquals(0L, AsyncIslandPlayerTicks.OWN_LEASE_COMMAND_TASKS.sum() - commandsBefore);
+                assertEquals(1L, AsyncIslandPlayerTicks.OWN_LEASE_WAITS.sum() - waitsBefore, "A's drain");
+                assertDoesNotThrow(RegionScheduler::throwWorkerFailureIfAny);
+                f.assertDrained();
+            });
+        }
+    }
+
+    /**
+     * The same with A's command marker already published behind a move (the command's first stage ran
+     * on A's island): A's ingress task and A's command task are both pumped inside A's own tick. Both
+     * wait; the move and then the command run once, after the tick.
+     */
+    @Test
+    void aPublishedCommandWaitsForTheListenersOwnMainTick() throws Exception {
+        try (Fixture f = new Fixture()) {
+            f.withIngressMain(() -> {
+                List<String> effects = new ArrayList<>();
+                List<Throwable> pumped = new ArrayList<>();
+                long waitsBefore = AsyncIslandPlayerTicks.OWN_LEASE_WAITS.sum();
+                long deferralsBefore = AsyncIslandPlayerTicks.NESTED_COMMAND_DEFERRALS.sum();
+
+                f.runDirectListenerTick(f.a, () -> {
+                    effects.add("A tick begins");
+                    try {
+                        // A move that arrived first, then the command's first stage on A's island.
+                        f.enqueue(f.a, new InboundPacket(new InProcess(() -> effects.add("A move")),
+                                f.a.connection));
+                        f.schedule(f.publishCommand(f.a, () -> effects.add("A command")));
+                    } catch (Exception failure) {
+                        throw new AssertionError(failure);
+                    }
+                    f.pump(pumped);
+                    effects.add("A tick ends");
+                });
+                f.runAll(pumped);
+
+                assertEquals(List.of("A tick begins", "A tick ends", "A move", "A command"), effects);
+                assertEquals(List.of(), pumped);
+                assertEquals(2L, AsyncIslandPlayerTicks.OWN_LEASE_WAITS.sum() - waitsBefore,
+                        "A's ingress task and A's command task");
+                assertEquals(1L, AsyncIslandPlayerTicks.NESTED_COMMAND_DEFERRALS.sum() - deferralsBefore);
+                assertDoesNotThrow(RegionScheduler::throwWorkerFailureIfAny);
+                f.assertDrained();
+            });
+        }
+    }
+
+    /**
+     * A disconnect inside the listener's own tick (a synchronous teardown in another queued task)
+     * moves the waiting command to the terminal FIFO; the lease's end publishes it and it runs once.
+     */
+    @Test
+    void aCommandWaitingForTheOwnTickRunsAfterADisconnectInsideIt() throws Exception {
+        try (Fixture f = new Fixture()) {
+            f.withIngressMain(() -> {
+                List<String> effects = new ArrayList<>();
+                List<Throwable> pumped = new ArrayList<>();
+                MinecraftServer server = f.level.getServer();
+
+                f.runDirectListenerTick(f.a, () -> {
+                    effects.add("A tick begins");
+                    try {
+                        // A move that arrived first, then the command's first stage on A's island.
+                        f.enqueue(f.a, new InboundPacket(new InProcess(() -> effects.add("A move")),
+                                f.a.connection));
+                        f.schedule(f.publishCommand(f.a, () -> effects.add("A command")));
+                    } catch (Exception failure) {
+                        throw new AssertionError(failure);
+                    }
+                    server.schedule(new TickTask(server.getTickCount(), () ->
+                            AsyncIslandPlayerTicks.runPhysicalMainDisconnect(f.a.connection, server,
+                                    () -> effects.add("A disconnect"))));
+                    f.pump(pumped);
+                    effects.add("A tick ends");
+                });
+                f.runAll(pumped);
+
+                // The disconnect drops the move, as vanilla drops the packets of a closed connection.
+                assertEquals(List.of("A tick begins", "A disconnect", "A tick ends", "A command"), effects);
+                assertEquals(List.of(), pumped);
+                assertDoesNotThrow(RegionScheduler::throwWorkerFailureIfAny);
+                assertTrue(f.mainTasks.isEmpty());
+                synchronized (f.a.state) {
+                    assertTrue(f.a.state.terminalMainCommands.isEmpty(), "the retained command consumed");
+                    assertEquals(0, f.a.state.mainExecutionLeases);
+                    assertFalse(f.a.state.mainIngressLeaseParked);
+                }
+            });
+        }
+    }
+
+    /**
      * A broken frame stack (here: the body drops the running task's frame, as a nested task that
      * left without restoring the frame it found would) fails the command task loud. The task still
      * restores the frame it found, so the thread does not keep a stale frame. The failure is the
@@ -370,6 +499,30 @@ final class NestedMainCommandTaskTest {
                     owner, "test command", command);
             assertNotNull(task);
             return task;
+        }
+
+        /**
+         * The player's listener tick run directly on Main under its execution lease, as
+         * {@code AsyncIslandPlayerTicks.runMainListenerTick} runs it for a Main-owned player whose ingress
+         * is idle (no handler, no command task).
+         */
+        void runDirectListenerTick(TestPlayer player, Runnable body) throws Exception {
+            var begin = AsyncIslandPlayerTicks.class.getDeclaredMethod("runMainListenerLeaseLocked",
+                    AsyncIslandPlayerTicks.PlayerState.class, ServerPlayer.class,
+                    IslandPlayerTurnSession.Phase.class);
+            begin.setAccessible(true);
+            Object lease;
+            synchronized (player.state) {
+                assertFalse(player.state.mainIngressScheduled, "an idle ingress");
+                lease = begin.invoke(null, player.state, player, IslandPlayerTurnSession.Phase.MAIN);
+            }
+            var execute = lease.getClass().getDeclaredMethod("execute", Runnable.class);
+            execute.setAccessible(true);
+            try {
+                execute.invoke(lease, body);
+            } catch (java.lang.reflect.InvocationTargetException failure) {
+                throw new AssertionError(failure.getCause());
+            }
         }
 
         void schedule(Runnable commandTask) {
