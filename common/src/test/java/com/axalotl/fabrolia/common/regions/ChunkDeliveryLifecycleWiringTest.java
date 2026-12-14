@@ -241,6 +241,42 @@ class ChunkDeliveryLifecycleWiringTest {
         assertEquals(1, sites, "one membership site");
     }
 
+    @Test
+    void membershipWrapSitsInsideTheChunkMapMonitorAndOutsideDefaultPriorityModWraps() throws Exception {
+        // MixinExtras nests the @WrapMethods of one target by mixin priority, the higher one
+        // outside (live: ChunkMapMixin's monitor wrap outside the Nether wrap). The membership
+        // must begin before any default-priority (1000) mod wrap of updatePlayerStatus can mark
+        // the joining view, and still under ChunkMap's monitor. FullModpackMixinExportVerifierTest
+        // checks the woven chain of a real export.
+        int nether = mixinPriority(readClass(NETHER_MAP_MIXIN));
+        int chunkMap = mixinPriority(readClass(CHUNK_MAP_MIXIN));
+        assertEquals(1499, nether);
+        assertEquals(1500, chunkMap);
+        assertTrue(1000 < nether && nether < chunkMap, "default mod wraps < membership wrap < monitor wrap");
+        ClassNode netherMap = readClass(NETHER_MAP_MIXIN);
+        for (String target : List.of("updatePlayerStatus", "move")) {
+            assertEquals(1, netherMap.methods.stream()
+                    .filter(m -> annotationStrings(m).contains(target)
+                            && annotationStrings(m).contains("Lcom/llamalad7/mixinextras/injector/wrapmethod/WrapMethod;"))
+                    .count(), target);
+        }
+    }
+
+    /** The @Mixin priority of a mixin class (Mixin's default is 1000). */
+    private static int mixinPriority(ClassNode mixin) {
+        List<AnnotationNode> annotations = new ArrayList<>();
+        if (mixin.invisibleAnnotations != null) annotations.addAll(mixin.invisibleAnnotations);
+        if (mixin.visibleAnnotations != null) annotations.addAll(mixin.visibleAnnotations);
+        for (AnnotationNode annotation : annotations) {
+            if (!annotation.desc.equals("Lorg/spongepowered/asm/mixin/Mixin;") || annotation.values == null) continue;
+            for (int i = 0; i + 1 < annotation.values.size(); i += 2) {
+                if ("priority".equals(annotation.values.get(i))) return (Integer) annotation.values.get(i + 1);
+            }
+            return 1000;
+        }
+        throw new AssertionError("not a mixin: " + mixin.name);
+    }
+
     private static void assertDiscardThen(MethodNode hook, String retirement) {
         int discard = callIndex(hook, SENDER_DUCK, "fabrolia$discardChunkBatchAcks");
         int retire = callIndex(hook, DELIVERY, retirement);
