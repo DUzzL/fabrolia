@@ -1023,17 +1023,22 @@ public final class ChunkDelivery {
      * <p>The snapshot cache goes too: a stop that fails before ServerLevel.close()
      * never reaches {@link #dropLevelCache}, and the old levels' entries would pin
      * those levels and chunks and stay charged against the byte budget after a
-     * restart. Nothing publishes into it any more: the pool has stopped and Main's
-     * inline builds run only in a tick's send slot. A later dropLevelCache finds
-     * nothing to remove.</p>
+     * restart. Island units are the only producers off Main (sealPending), and
+     * Main's inline builds run only in a tick's send slot, so the cache is dropped
+     * only once every region worker pool has terminated. A pre-quiescence stop
+     * failure keeps live workers that may still publish or evict; clearing under
+     * them would re-pin a level or corrupt CACHE_BYTES, so the cache then stays
+     * with the retained runtime. A later dropLevelCache finds nothing to remove.</p>
      */
     public static void retireAllForServerStop() {
         stressPlayer = null;
         for (ServerGamePacketListenerImpl listener : PLAYERS.keySet()) {
             retireListener(listener);
         }
-        CACHE.clear();
-        CACHE_BYTES.set(0);
+        if (RegionScheduler.workerPoolsTerminated()) {
+            CACHE.clear();
+            CACHE_BYTES.set(0);
+        }
     }
 
     /**

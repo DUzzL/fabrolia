@@ -250,6 +250,18 @@ public final class RegionScheduler {
     }
 
     public static boolean isActive() { return active; }
+
+    /**
+     * True when no region worker can still run a unit: no pool is published, or every
+     * published pool has terminated. False after a pre-quiescence stop failure, which
+     * keeps the live runtime (and its workers) published for diagnosis or a retry.
+     */
+    static boolean workerPoolsTerminated() {
+        RegionWorkerPool current = pool;
+        RegionWorkerPool transition = transitionPool;
+        return (current == null || current.isTerminated())
+                && (transition == null || transition.isTerminated());
+    }
     static boolean acceptsSharedOwnerTasks() { return accepting; }
     public static MinecraftServer getServer() { return server; }
     public static int workerCount() {
