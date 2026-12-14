@@ -57,5 +57,3 @@ dependencies {
     implementation(jarJar(project(':api')))
     implementation(jarJar(project(':scheduler')))
 }
-
-sourceSets.main.resources { srcDir 'src/generated/resources' }

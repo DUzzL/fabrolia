@@ -35,15 +35,10 @@ This includes nearby golems that are visible to the chest but are not themselves
 ticking. If a required cell belongs to no island, the affected turn waits for
 that level's global work instead of treating an island lock as permission to read it.
 
-To compare behavior against a shared clock, start the server with
-`-Dfabrolia.syncMode=true`. In this diagnostic mode the server thread visits the
-native entity list with region workers paused. Restart without the flag to return
-to independent clocks. The old `asyncIslands` config key has no effect.
 Vanilla `/tick freeze` pauses autonomous pacing; `/tick step N` runs exactly N
-simulation frames. Unfreezing resumes each island's configured rate.
-
-Fabrolia only helps where work can be split: one huge base with all players in it
-is still one island. The goal is to preserve vanilla work and its observable order.
+simulation frames. Unfreezing resumes each island's configured rate. The goal
+is to preserve vanilla work and its observable order. The old `asyncIslands`
+config key has no effect.
 
 Nearby-item searches and serial island entity passes reuse only private working
 arrays. Nested searches get separate storage. Neither the lists returned by the
@@ -64,7 +59,7 @@ spatial queries and the next save. Other islands keep ticking independently.
 Fabrolia gains where work is spread over separate areas, for example players in
 different bases. One huge base with everyone in it stays one island. World generation
 is C2ME's field, and with piston-heavy redstone the single-threaded light engine
-becomes the limit (ScalableLux helps there). Fabrolia combines with Lithium and C2ME.
+becomes the limit (ScalableLux helps there).
 
 ## Installation
 
@@ -160,9 +155,7 @@ can still produce a different set of allocations in a slot than a vanilla server
 
 A producer buffers up to 2,048 entries. Main budgets 16,384 entries each for
 draining and ranking and keeps up to 32,768 staged entries between cuts.
-An open unit can delay ranking in its slot for up to six slots. Sustained Main
-rates below about 4 TPS, stalls longer than the eight-item-tick admission
-window and queue overflow can leave affected items on their native IDs. Islands
+An open unit can delay ranking in its slot for up to six slots. Islands
 continue to tick without waiting for the resolver.
 
 Main's writes land on a common tick boundary (write landing). Before a console,
@@ -181,9 +174,7 @@ Islands wait only in ticks in which Main writes and at detector boundaries.
 Other work Main does is not landed and reaches each island at its own next
 unit, as before: `#tick` function roots, single-island Main claims, packets
 handled on Main, autosave, topology changes, command blocks routed to Main
-and player lifecycle fences.
-`/fabrolia regions debug orderids` reports landings, waits and timeouts.
-`-Dfabrolia.landing=false` turns write landing off.
+and player lifecycle fences. `-Dfabrolia.landing=false` turns write landing off.
 
 Independent of order IDs, island threads look up loaded chunks in a copy of the
 server's visible chunk map instead of taking that map's shared lock. The copy is
@@ -193,14 +184,9 @@ more.
 
 Island daylight detectors use the inputs of their shared 20-slot boundary: the
 slot of Main's frame with world time divisible by 20, with the inputs of that
-frame, as in vanilla. An island holding a detector waits for those inputs (see
-write landing). Inside the boundary slot, work of different islands does not
-run in vanilla's order. An island ahead of or behind the grid reads the
-boundary at another tick of its own clock. An input published after a boundary
-reaches the next refresh. An island that reaches a boundary before Main has
-published it (a detector island whose wait ran out) fixes that boundary's
-input for every island with the input live at its read. An island that misses a boundary refreshes on
-its next unit. Detectors outside island units, dimensions with positional sun
+frame, as in vanilla. Inside the boundary slot, work of different islands does
+not run in vanilla's order. An island that misses a boundary refreshes on its
+next unit. Detectors outside island units, dimensions with positional sun
 angles and islands without a retained boundary sample use the wall-epoch gate.
 With `-Dfabrolia.landing=false` the boundary is the slot after Main's frame,
 one slot after the wall-epoch gate, so that a clock a function starts keeps its
@@ -208,8 +194,7 @@ tick parity to the detectors. `-Dfabrolia.orderIdSlotDetectors=false` selects
 the wall-epoch gate for all detectors.
 
 `-Dfabrolia.orderIds=false` omits the order hooks and their debug commands.
-With order IDs enabled, `/fabrolia regions debug orderids` reports resolver
-counters. With order IDs and debug commands enabled,
+With order IDs and debug commands enabled,
 `/fabrolia regions debug slowmain <ms> <frames>` injects a delay on the server
 thread.
 

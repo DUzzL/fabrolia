@@ -1,6 +1,6 @@
 """Thread-based 26.3 protocol client for the raid farm A/B (Windows: no select() on stdin).
 
-Reuses the stand's perf-wire-client codec/handshake (tools/stand/perf-wire-client.py)
+Reuses the protocol codec/handshake in perf_wire_client.py
 and adds the packets a real client sends while operating the farm:
 ATTACK (1), INTERACT (26), PUNCH (46), plus entity tracking from ADD_ENTITY (1)
 and REMOVE_ENTITIES (78).
@@ -15,7 +15,7 @@ import uuid
 import hashlib
 from pathlib import Path
 
-_SRC = Path(__file__).resolve().parent.parent / 'stand' / 'perf-wire-client.py'
+_SRC = Path(__file__).resolve().parent / 'perf_wire_client.py'
 _spec = importlib.util.spec_from_file_location('perf_wire_client', _SRC)
 pwc = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(pwc)
