@@ -134,9 +134,6 @@ public final class TemporalControl {
         /** FIX11 c3 (A): islands whose next unit waits for Main's tick, with their retry ticket. */
         private final java.util.concurrent.ConcurrentHashMap<IslandRegistry.PIsland, ClaimWaiter>
                 mainClockWaiters = new java.util.concurrent.ConcurrentHashMap<>();
-        /** FIX11 c3 (C): islands whose next unit waits for observer islands, with their retry ticket. */
-        private final java.util.concurrent.ConcurrentHashMap<IslandRegistry.PIsland, ClaimWaiter>
-                playerOrderWaiters = new java.util.concurrent.ConcurrentHashMap<>();
 
         private record ClaimWaiter(RegionizedServer rs, IslandRegistry.PIsland island, long ticketId) {}
 
@@ -180,25 +177,6 @@ public final class TemporalControl {
                 }
             }
             MainClock.noteWake(n);
-            if (n > 0) wake();
-        }
-
-        /**
-         * FIX11 c3 (C), region worker: an observer island published its command phases of a tick;
-         * every island the player-order gate holds and that may start now re-checks now. Only map
-         * removals and a wake; the daemon re-arms in its own pacer body.
-         */
-        void observerProgress() {
-            if (playerOrderWaiters.isEmpty()) return;
-            int n = 0;
-            for (var each : playerOrderWaiters.entrySet()) {
-                if (PlayerTickOrder.ready(each.getKey())
-                        && playerOrderWaiters.remove(each.getKey(), each.getValue())) {
-                    releasedClaims.add(each.getValue());
-                    n++;
-                }
-            }
-            PlayerTickOrder.noteWake(n);
             if (n > 0) wake();
         }
 
@@ -614,13 +592,11 @@ public final class TemporalControl {
             queue.removeIf(entry -> entry.rs == rs);
             claimRetryWaiters.values().removeIf(waiter -> waiter.rs() == rs);
             mainClockWaiters.values().removeIf(waiter -> waiter.rs() == rs);
-            playerOrderWaiters.values().removeIf(waiter -> waiter.rs() == rs);
         }
 
         private void cancel(IslandRegistry.PIsland island) {
             claimRetryWaiters.remove(island);
             mainClockWaiters.remove(island);
-            playerOrderWaiters.remove(island);
             TicketState state = states.remove(island);
             if (state != null) state.cancel();
         }
@@ -631,7 +607,6 @@ public final class TemporalControl {
             queue.clear();
             claimRetryWaiters.clear();
             mainClockWaiters.clear();
-            playerOrderWaiters.clear();
             releasedClaims.clear();
         }
 
@@ -1169,22 +1144,6 @@ public final class TemporalControl {
                         ClaimWaiter waiter = new ClaimWaiter(e.rs, e.island, retry.id());
                         mainClockWaiters.put(e.island, waiter);
                         if (MainClock.open(e.island) && mainClockWaiters.remove(e.island, waiter)) {
-                            pullForward(waiter);
-                        }
-                    }
-                    return null;
-                }
-            }
-            // FIX11 c3 (C): an island with players starts its unit after the observer islands ran
-            // their command phases of the tick (PlayerTickOrder), at most for the order's bound.
-            if (PlayerTickOrder.ENABLED && ordinary) {
-                long wait = PlayerTickOrder.gate(e.island, now);
-                if (wait > 0) {
-                    TicketState.Ticket retry = finishAndReseed(e, wait);
-                    if (retry != null) {
-                        ClaimWaiter waiter = new ClaimWaiter(e.rs, e.island, retry.id());
-                        playerOrderWaiters.put(e.island, waiter);
-                        if (PlayerTickOrder.ready(e.island) && playerOrderWaiters.remove(e.island, waiter)) {
                             pullForward(waiter);
                         }
                     }
