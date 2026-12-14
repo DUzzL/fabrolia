@@ -1799,6 +1799,11 @@ final class AsyncIslandPlayerLifecycleWiringTest {
      * queued task then finds its marker captured by the disconnect and runs once if vanilla pumps
      * the queue. {@code ingressRan}: the ingress task already ran before the stop and stopped at the
      * command marker, so no ingress task is installed at the stop.
+     * <p>Review p5ob3d finding 2: the settling runs through {@code settleAtServerStop(MinecraftServer)},
+     * which gathers the player list and the game listeners of open connections; a kicked player is
+     * reachable only through its connection here (not in the player list). The packet processor is
+     * closed as {@code stopServer} closes it first: a play packet queued ahead of the late half
+     * retires without its handler.
      */
     @ParameterizedTest
     @CsvSource({"false,false,false", "true,false,false", "true,true,false",
@@ -1818,6 +1823,7 @@ final class AsyncIslandPlayerLifecycleWiringTest {
                     TestPlayerTracker tracker = f.admittedTracker(effects);
                     listener.tickBody = () -> effects.add("L");
                     listener.disconnectBody = () -> removeAsChunkMapDoes(tracker, effects);
+                    listener.keepAliveBody = () -> effects.add("keepalive");
                     var state = f.player.state;
                     MinecraftServer server = f.level.getServer();
                     var capture = AsyncIslandPacketContinuations.ContinuationOwner.class.getDeclaredConstructor(
@@ -1836,6 +1842,8 @@ final class AsyncIslandPlayerLifecycleWiringTest {
                                             f.player.fabrolia$playerLifecycleEpoch()),
                                     "chat command", () -> effects.add("command"));
                             assertNotNull(command[0]);
+                            // A later play packet waits behind the command in the same FIFO.
+                            assertTrue(AsyncIslandPlayerTicks.enqueuePacket(new ServerboundKeepAlivePacket(7L), listener));
                             assertTrue(IslandCommands.routeFencedIslandBody(f.runtime, f.island,
                                     "tp off the island between the halves", () -> {
                                         cutBetweenHalves(f, BetweenHalvesCut.SOFT_OFF_ISLAND);
@@ -1865,6 +1873,9 @@ final class AsyncIslandPlayerLifecycleWiringTest {
                                     state.mainIngress.peekFirst().packet()), "the command is ahead");
                             assertTrue(state.mainIngress.contains(pending.mainListenerMarker),
                                     "the late half waits behind it");
+                            assertTrue(state.mainIngress.stream().anyMatch(
+                                    inbound -> inbound.packet() instanceof ServerboundKeepAlivePacket),
+                                    "the play packet waits too");
                         }
                         if (kickedBefore) {
                             wire.disconnect(new DisconnectionDetails(Component.literal("kicked")));
@@ -1897,7 +1908,8 @@ final class AsyncIslandPlayerLifecycleWiringTest {
                         try {
                             set(MinecraftServer.class, server, "tickRateManager",
                                     unsafe().allocateInstance(net.minecraft.server.ServerTickRateManager.class));
-                            ReconfigurationDeparture.settleAtServerStop(server, List.of(listener));
+                            exposeAtStop(server, kickedBefore ? List.of() : List.of(f.player), List.of(wire));
+                            ReconfigurationDeparture.settleAtServerStop(server);
                             assertEquals(0, spins.get(), "no queued task ran at the stop");
                             assertTrue(f.mainTasks.remove(unrelated));
                             synchronized (state) {
@@ -1940,6 +1952,21 @@ final class AsyncIslandPlayerLifecycleWiringTest {
         } finally {
             AsyncIslandPlayerTicks.classifyAsRealPlayerForTest(null);
         }
+    }
+
+    /**
+     * What {@code settleAtServerStop(MinecraftServer)} reads at the stop: the player list and the
+     * server's open connections.
+     */
+    private static void exposeAtStop(MinecraftServer server, List<ServerPlayer> players,
+                                     List<Connection> open) throws Exception {
+        var playerList = unsafe().allocateInstance(net.minecraft.server.dedicated.DedicatedPlayerList.class);
+        set(net.minecraft.server.players.PlayerList.class, playerList, "players", new ArrayList<>(players));
+        set(MinecraftServer.class, server, "playerList", playerList);
+        var connections = unsafe().allocateInstance(net.minecraft.server.network.ServerConnectionListener.class);
+        set(net.minecraft.server.network.ServerConnectionListener.class, connections, "connections",
+                java.util.Collections.synchronizedList(new ArrayList<>(open)));
+        set(MinecraftServer.class, server, "connection", connections);
     }
 
     private static void unchecked(CheckedBody body) {
@@ -3225,7 +3252,13 @@ final class AsyncIslandPlayerLifecycleWiringTest {
         Connection testConnection;
         Runnable tickBody;
         Runnable disconnectBody;
+        /** Records a handled keep-alive; null: vanilla's handler. */
+        Runnable keepAliveBody;
         private TestListener() { super(null, null, null, null); }
+        @Override public void handleKeepAlive(ServerboundKeepAlivePacket packet) {
+            if (keepAliveBody == null) super.handleKeepAlive(packet);
+            else keepAliveBody.run();
+        }
         @Override public MinecraftServer fabrolia$getServer() { return testServer; }
         @Override public Connection fabrolia$getConnection() { return testConnection; }
         @Override public void tick() { tickBody.run(); }
