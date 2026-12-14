@@ -519,14 +519,6 @@ public final class IslandEntityTracking {
                 && commit.pending.matchesRemovalPlayer(player);
     }
 
-    /** Caller owns the exact tracker monitor and has refreshed its cache. */
-    public static void commitPairing(IslandTrackedEntityAccess tracker,
-                                     IslandPendingPairing pending,
-                                     Runnable body) {
-        RegionScheduler.runSuccessBodyIfHealthy(
-                () -> commitPairingInAdmittedBody(tracker, pending, body));
-    }
-
     /**
      * Exact pairing body for a caller which already atomically detached the
      * corresponding pending intent under a scheduler admission.  A second

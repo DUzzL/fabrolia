@@ -467,14 +467,6 @@ public abstract class ChunkMapTrackedEntityMixin
     }
 
     @Override
-    public synchronized void fabrolia$quarantineIslandTracking() {
-        if (this.fabrolia$islandTrackingState == IslandTrackedEntityAccess.TRACKING_ACTIVE) {
-            this.fabrolia$islandTrackingState =
-                    IslandTrackedEntityAccess.TRACKING_QUARANTINED;
-        }
-    }
-
-    @Override
     public synchronized long fabrolia$tryScheduleMainTracking() {
         if (this.fabrolia$islandTrackingState
                 == IslandTrackedEntityAccess.TRACKING_RETIRED
