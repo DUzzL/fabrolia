@@ -462,7 +462,6 @@ public final class ChunkDelivery {
         private static final int CANCELLED = 2;
 
         final long id;
-        final long connGen;
         final long createdNanos = System.nanoTime();
         /** Exact identities successfully enqueued by THIS batch. A chunk key
          *  is reusable after untrack, replacement or dimension change, so a
@@ -473,9 +472,8 @@ public final class ChunkDelivery {
          *  it only after the same lifecycle cut accepts this receipt. */
         final AtomicInteger publication = new AtomicInteger(OFFERING);
 
-        Batch(long id, long connGen, Rec[] records, int count) {
+        Batch(long id, Rec[] records, int count) {
             this.id = id;
-            this.connGen = connGen;
             this.records = records;
             this.count = count;
         }
@@ -789,7 +787,7 @@ public final class ChunkDelivery {
                 long[] completedBytes = new long[1];
                 try {
                     RegionScheduler.runSuccessBodyIfHealthy(() -> {
-                        Batch prepared = new Batch(BATCH_IDS.incrementAndGet(), owner.connGen,
+                        Batch prepared = new Batch(BATCH_IDS.incrementAndGet(),
                                 admittedRecords, admittedCount);
                         long bytes = 0L;
                         for (int i = 0; i < admittedCount; i++) {

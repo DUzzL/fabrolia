@@ -9,7 +9,6 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
-import java.util.concurrent.atomic.LongAdder;
 import java.util.function.Supplier;
 
 /**
@@ -27,10 +26,6 @@ public final class ForeignThreadHandoff {
     private static final Logger LOGGER = LoggerFactory.getLogger("Fabrolia-Handoff");
     private static final long WAIT_SECONDS = 30L;
 
-    /** Calls handed to the server thread. */
-    public static final LongAdder HANDOFFS = new LongAdder();
-    /** Calls whose wait ran out (the work stays queued on the server thread). */
-    public static final LongAdder TIMEOUTS = new LongAdder();
     private static final ConcurrentHashMap<String, Boolean> LOGGED = new ConcurrentHashMap<>();
 
     private ForeignThreadHandoff() {}
@@ -47,7 +42,6 @@ public final class ForeignThreadHandoff {
      * stays queued there and {@code onTimeout} is returned; a failure of the body is rethrown here.
      */
     public static <T> T callOnMain(MinecraftServer server, String what, Supplier<T> body, T onTimeout) {
-        HANDOFFS.increment();
         if (LOGGED.putIfAbsent(what, Boolean.TRUE) == null) {
             LOGGER.info("[handoff] {} called from thread '{}' runs on the server thread (logged once per call site)",
                     what, Thread.currentThread().getName());
@@ -56,7 +50,6 @@ public final class ForeignThreadHandoff {
         try {
             return done.get(WAIT_SECONDS, TimeUnit.SECONDS);
         } catch (TimeoutException timeout) {
-            TIMEOUTS.increment();
             LOGGER.warn("[handoff] {} from thread '{}' did not finish on the server thread within {} s;"
                     + " it stays queued there", what, Thread.currentThread().getName(), WAIT_SECONDS);
             return onTimeout;
