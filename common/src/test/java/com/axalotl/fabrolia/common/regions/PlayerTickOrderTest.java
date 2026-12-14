@@ -22,21 +22,15 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
 class PlayerTickOrderTest {
     private static final long MS = 1_000_000L;
 
-    private boolean gate0;
-
     @BeforeEach
     void enabled() {
         assumeTrue(PlayerTickOrder.ENABLED, "player order on (default)");
         PlayerTickOrder.resetForTest();
-        gate0 = PlayerTickOrder.GATE;
-        // The c3 pacer gate (off by default since c4) is still tested as shipped code.
-        PlayerTickOrder.GATE = true;
     }
 
     @AfterEach
     void reset() {
         PlayerTickOrder.resetForTest();
-        PlayerTickOrder.GATE = gate0;
     }
 
     private static sun.misc.Unsafe unsafe() throws Exception {
@@ -57,52 +51,22 @@ class PlayerTickOrderTest {
     }
 
     @Test
-    void anIslandWithoutObserversOrPlayersIsNeverGated() throws Exception {
-        IslandRegistry.PIsland players = island(1, 99);
-        addPlayer(players);
-        assertEquals(0L, PlayerTickOrder.gate(players, 10 * MS), "no observer");
-        IslandRegistry.PIsland observer = island(2, 99);
-        PlayerTickOrder.noteObserver(observer);
-        IslandRegistry.PIsland empty = island(3, 99);
-        assertEquals(0L, PlayerTickOrder.gate(empty, 10 * MS), "no players");
-    }
-
-    @Test
     void playersWaitForTheObserversCommandPhasesOfTheirTick() throws Exception {
         IslandRegistry.PIsland players = island(1, 99);
         addPlayer(players);
         IslandRegistry.PIsland observer = island(2, 99);
         PlayerTickOrder.noteObserver(observer);
         long now = observer.commandRunNanos + MS;
-        long waits0 = PlayerTickOrder.GATE_WAITS.sum();
-        long wait = PlayerTickOrder.gate(players, now);
-        assertTrue(wait > 0 && wait <= PlayerTickOrder.RETRY_NANOS, "unit 100 waits for the observer's 100");
-        assertFalse(PlayerTickOrder.ready(players));
-        assertEquals(waits0 + 1, PlayerTickOrder.GATE_WAITS.sum());
+        assertTrue(PlayerTickOrder.pending(players, 100, now, false, false),
+                "unit 100 waits for the observer's 100");
         // The observer passes its block events of tick 100 (before its entity phase).
         observer.commandsDoneL = 100;
-        assertTrue(PlayerTickOrder.ready(players));
-        assertEquals(0L, PlayerTickOrder.gate(players, now + 2 * MS));
-        assertEquals(0L, players.playerOrderWaitSince);
-        assertTrue(PlayerTickOrder.GATE_WAIT_MAX_NANOS.get() >= 2 * MS);
+        assertTrue(PlayerTickOrder.done(observer, 100));
+        assertFalse(PlayerTickOrder.pending(players, 100, now + 2 * MS, false, false));
         // A completed unit counts as published too.
         observer.commandsDoneL = Long.MIN_VALUE;
         observer.logicalTick = 100;
         assertTrue(PlayerTickOrder.done(observer, 100));
-    }
-
-    @Test
-    void theWaitIsBoundedAndCounted() throws Exception {
-        IslandRegistry.PIsland players = island(1, 99);
-        addPlayer(players);
-        IslandRegistry.PIsland observer = island(2, 99);
-        PlayerTickOrder.noteObserver(observer);
-        long now = observer.commandRunNanos + MS;
-        assertTrue(PlayerTickOrder.gate(players, now) > 0);
-        long timeouts0 = PlayerTickOrder.GATE_TIMEOUTS.sum();
-        assertEquals(0L, PlayerTickOrder.gate(players, now + PlayerTickOrder.WAIT_NANOS),
-                "after the bound the unit runs (c2 order for that tick)");
-        assertEquals(timeouts0 + 1, PlayerTickOrder.GATE_TIMEOUTS.sum());
     }
 
     @Test
@@ -113,7 +77,8 @@ class PlayerTickOrderTest {
         PlayerTickOrder.noteObserver(lagging);
         long now = lagging.commandRunNanos + MS;
         long lagging0 = PlayerTickOrder.LAGGING.sum();
-        assertEquals(0L, PlayerTickOrder.gate(players, now), "an observer three ticks behind runs on another timeline");
+        assertFalse(PlayerTickOrder.pending(players, 100, now, false, true),
+                "an observer three ticks behind runs on another timeline");
         assertEquals(lagging0 + 1, PlayerTickOrder.LAGGING.sum());
         IslandRegistry.PIsland retired = island(3, 99);
         PlayerTickOrder.noteObserver(retired);
@@ -127,14 +92,12 @@ class PlayerTickOrderTest {
     }
 
     @Test
-    void anObserverWithPlayersIsNotGatedButParksAndAFullPoolNeverParks() throws Exception {
+    void anObserverWithPlayersParksAndAFullPoolNeverParks() throws Exception {
         IslandRegistry.PIsland self = island(1, 99);
         addPlayer(self);
         PlayerTickOrder.noteObserver(self);
         IslandRegistry.PIsland other = island(2, 99);
         PlayerTickOrder.noteObserver(other);
-        assertEquals(0L, PlayerTickOrder.gate(self, self.commandRunNanos + MS),
-                "an observer is never held before its unit: another island may wait for its commands");
         // Before its entity phase it publishes its own tick first, then would park for the other
         // observer. Without a free worker (no pool here: workers - 1 = 0) it does not park.
         long capped0 = PlayerTickOrder.PARK_CAPPED.sum();
@@ -146,13 +109,11 @@ class PlayerTickOrderTest {
     }
 
     @Test
-    void withoutTheGateANonObserverWithPlayersParksBeforeItsEntityPhase() throws Exception {
-        PlayerTickOrder.GATE = false;
+    void aNonObserverWithPlayersParksBeforeItsEntityPhase() throws Exception {
         IslandRegistry.PIsland players = island(1, 99);
         addPlayer(players);
         IslandRegistry.PIsland observer = island(2, 99);
         PlayerTickOrder.noteObserver(observer);
-        assertEquals(0L, PlayerTickOrder.gate(players, observer.commandRunNanos + MS), "no gate before the unit");
         long checks0 = PlayerTickOrder.PARK_CHECKS.sum();
         long capped0 = PlayerTickOrder.PARK_CAPPED.sum();
         PlayerTickOrder.beforeEntityPhase(null, players);
@@ -238,19 +199,25 @@ class PlayerTickOrderTest {
     }
 
     @Test
-    void anArrivingPlayerGatesTheUnitItAttachesIn() {
+    void anArrivingPlayerOrdersTheUnitItAttachesIn() {
         IslandRegistry.PIsland arrival = island(1, 99);
         IslandRegistry.PIsland observer = island(2, 99);
         PlayerTickOrder.noteObserver(observer);
-        long now = observer.commandRunNanos + MS;
         assertFalse(PlayerTickOrder.hasPlayers(arrival));
-        assertEquals(0L, PlayerTickOrder.gate(arrival, now), "no player listed, no arrival marked");
+        long checks0 = PlayerTickOrder.PARK_CHECKS.sum();
+        PlayerTickOrder.beforeEntityPhase(null, arrival);
+        assertEquals(checks0, PlayerTickOrder.PARK_CHECKS.sum(), "no player listed, no arrival marked");
         // Main's publish of tick 100 found a player between owners in this island's chunks.
         arrival.playerArrivalL = 100;
         assertTrue(PlayerTickOrder.hasPlayers(arrival));
-        assertTrue(PlayerTickOrder.gate(arrival, now) > 0, "unit 100 attaches the player: ordered");
+        long capped0 = PlayerTickOrder.PARK_CAPPED.sum();
+        PlayerTickOrder.beforeEntityPhase(null, arrival);
+        assertEquals(checks0 + 1, PlayerTickOrder.PARK_CHECKS.sum(), "unit 100 attaches the player: ordered");
+        assertEquals(capped0 + 1, PlayerTickOrder.PARK_CAPPED.sum(), "would park (no pool here: capped)");
         observer.commandsDoneL = 100;
-        assertEquals(0L, PlayerTickOrder.gate(arrival, now + MS));
+        long capped1 = PlayerTickOrder.PARK_CAPPED.sum();
+        PlayerTickOrder.beforeEntityPhase(null, arrival);
+        assertEquals(capped1, PlayerTickOrder.PARK_CAPPED.sum(), "observer published 100: no park");
         // The mark covers that tick only; the next publish marks again while the player is between owners.
         arrival.logicalTick = 100;
         assertFalse(PlayerTickOrder.hasPlayers(arrival));
@@ -315,10 +282,8 @@ class PlayerTickOrderTest {
                 "src/main/java/com/axalotl/fabrolia/common/regions/TemporalControl.java"));
         int fire = pacer.indexOf("private IslandTickUnit.AttemptReceipt fireLanding(Entry e)");
         int clock = pacer.indexOf("long wait = MainClock.gate(e.island, now);", fire);
-        int players = pacer.indexOf("long wait = PlayerTickOrder.gate(e.island, now);", fire);
         int admit = pacer.indexOf("gate.admit(OrderIds.landing(e.island)", fire);
-        assertTrue(clock > fire && players > clock && admit > players, "Main clock, then player order, then landing");
-        assertTrue(pacer.contains("playerOrderWaiters.remove(island);"), "a cancelled island leaves no waiter");
+        assertTrue(clock > fire && admit > clock, "Main clock, then landing");
         String late = Files.readString(Path.of(
                 "src/main/java/com/axalotl/fabrolia/common/regions/AsyncIslandPlayerTicks.java"));
         int land = late.indexOf("static void landBeforeConnections(MinecraftServer server)");

@@ -651,10 +651,6 @@ public final class IslandRegistry {
          * an island's commands of the tick ({@link PlayerTickOrder#beforeConnections}).
          */
         volatile long playerMoveRunNanos;
-        /** FIX11 c3 (C), pacer daemon: nanoTime since the next unit waits for observers (0 = not waiting). */
-        volatile long playerOrderWaitSince;
-        /** FIX11 c3 (C), pacer daemon: the unit tick the player-order gate last counted. */
-        volatile long playerOrderCheckedL = Long.MIN_VALUE;
         /**
          * FIX11 c3: the last of Main's ticks at whose publish a player between island owners stood in
          * this island's chunks ({@link PlayerTickOrder#markArrivals}); its unit of that tick may attach it.
