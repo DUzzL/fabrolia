@@ -209,9 +209,13 @@ public abstract class FabroliaPlayerChunkSenderMixin
                 : original.call(chunkKey);
     }
 
+    /**
+     * Never rebinds the sender: only the listener constructor, beginTrackingLevel
+     * and sendNextChunks name the listener's current player. ChunkDelivery rejects
+     * a drop for a respawned player's predecessor.
+     */
     @Inject(method = "dropChunk", at = @At("HEAD"), cancellable = true)
     private void fabrolia$untrack(ServerPlayer player, ChunkPos pos, CallbackInfo ci) {
-        fabrolia$player = player;
         ChunkDelivery.untrack(player, pos);
         ci.cancel();
     }

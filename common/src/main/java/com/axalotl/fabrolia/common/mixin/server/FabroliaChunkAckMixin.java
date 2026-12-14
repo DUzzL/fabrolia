@@ -1,6 +1,7 @@
 package com.axalotl.fabrolia.common.mixin.server;
 
 import com.axalotl.fabrolia.common.regions.ChunkDelivery;
+import com.axalotl.fabrolia.common.regions.FabroliaDeliveryListener;
 import com.axalotl.fabrolia.common.regions.FabroliaSenderPlayer;
 import net.minecraft.network.DisconnectionDetails;
 import net.minecraft.server.level.ServerPlayer;
@@ -8,6 +9,7 @@ import net.minecraft.server.network.PlayerChunkSender;
 import net.minecraft.server.network.ServerGamePacketListenerImpl;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
+import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
@@ -19,12 +21,25 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
  * method so physical-Main execution composes with every other transformation
  * of that method (notably C2ME's TAIL). This listener mixin only binds the
  * sender and tears its bounded mailbox down with the connection or when the
- * connection leaves the world for reconfiguration.</p>
+ * connection leaves the world for reconfiguration. It also carries the
+ * listener's delivery retirement tombstone ({@link FabroliaDeliveryListener}).</p>
  */
 @Mixin(ServerGamePacketListenerImpl.class)
-public abstract class FabroliaChunkAckMixin {
+public abstract class FabroliaChunkAckMixin implements FabroliaDeliveryListener {
 
     @Shadow public ServerPlayer player;
+
+    @Unique private volatile boolean fabrolia$deliveryRetired;
+
+    @Override
+    public void fabrolia$markDeliveryRetired() {
+        fabrolia$deliveryRetired = true;
+    }
+
+    @Override
+    public boolean fabrolia$deliveryRetired() {
+        return fabrolia$deliveryRetired;
+    }
 
     @Inject(method = "<init>", at = @At("TAIL"))
     private void fabrolia$bindSenderPlayer(net.minecraft.server.MinecraftServer server,
@@ -36,6 +51,12 @@ public abstract class FabroliaChunkAckMixin {
                 ((ServerGamePacketListenerImpl) (Object) this).chunkSender).fabrolia$setPlayer(player);
     }
 
+    /**
+     * Retires at HEAD, before removePlayerFromWorld. Its chunk drops then find no
+     * session and offer no Forget: vanilla's Forget sends of this path cannot reach
+     * the client either (onDisconnect runs once the channel is closed, and
+     * Connection.send on a closed connection only queues to pendingActions).
+     */
     @Inject(method = "onDisconnect", at = @At("HEAD"))
     private void fabrolia$quit(DisconnectionDetails details, CallbackInfo ci) {
         PlayerChunkSender sender = ((ServerGamePacketListenerImpl) (Object) this).chunkSender;

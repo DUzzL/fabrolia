@@ -969,6 +969,13 @@ public final class ParallelProcessor {
             failure = FailStops.mergeFailure(failure, cleanup);
         }
         try {
+            // Unconditional, also after a fail-stopped stop: no delivery session may
+            // outlive the server (Carpet's fake players never reach onDisconnect here).
+            com.axalotl.fabrolia.common.regions.ChunkDelivery.retireAllForServerStop();
+        } catch (Throwable cleanup) {
+            failure = FailStops.mergeFailure(failure, cleanup);
+        }
+        try {
             FlatOwnerTasks.retire();
         } catch (Throwable cleanup) {
             failure = FailStops.mergeFailure(failure, cleanup);
