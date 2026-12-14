@@ -64,11 +64,8 @@ public final class IslandCommands {
     public static final class Invocation {
         public final long id = NEXT_INVOCATION_ID.getAndIncrement();
         public final String sourceKind;         // "command_block" | "function" | "island_task"
-        public final BlockPos sourcePos;        // null unless command_block
         public final long sourceIslandId;       // -1 = global context
-        public final long sourceLogicalTick;    // island L (0 for island_task)
         public final String command;
-        public final long orderingToken;        // (islandId << 20) ^ L — deterministic per source
         public volatile byte state;
         public volatile int result;
         public volatile Throwable failure;
@@ -92,13 +89,10 @@ public final class IslandCommands {
          */
         final java.util.concurrent.atomic.AtomicInteger lend = new java.util.concurrent.atomic.AtomicInteger();
 
-        Invocation(String sourceKind, BlockPos sourcePos, long islandId, long logicalTick, String command) {
+        Invocation(String sourceKind, long islandId, String command) {
             this.sourceKind = sourceKind;
-            this.sourcePos = sourcePos;
             this.sourceIslandId = islandId;
-            this.sourceLogicalTick = logicalTick;
             this.command = command;
-            this.orderingToken = (islandId << 20) ^ logicalTick;
         }
     }
 
@@ -376,8 +370,7 @@ public final class IslandCommands {
         // Routed: one shard, exactly once, on the serialized main batch. The
         // body reads this island's clock for vanilla's once-per-tick guard
         // (lastExecution) and `time query gametime`; see routeAndPark.
-        Invocation inv = new Invocation("command_block", sourcePos, owner.id,
-                owner.logicalTick, command);
+        Invocation inv = new Invocation("command_block", owner.id, command);
         return routeAndPark(rs, owner, inv, original, "routed command");
     }
 
@@ -407,7 +400,7 @@ public final class IslandCommands {
         if (owner == null || exclusiveCoordinatorIsland(rs.level) != owner) {
             throw new IllegalStateException(label + " requires its exclusive island coordinator");
         }
-        Invocation inv = new Invocation("function", null, owner.id, owner.logicalTick, label);
+        Invocation inv = new Invocation("function", owner.id, label);
         return routeAndPark(rs, owner, inv, body, "routed function line");
     }
 
@@ -430,7 +423,7 @@ public final class IslandCommands {
         if (owner == null || exclusiveCoordinatorIsland(rs.level) != owner) {
             throw new IllegalStateException("routed entity tick requires its exclusive island coordinator");
         }
-        Invocation inv = new Invocation("entity_tick", null, owner.id, owner.logicalTick, "ridden tree");
+        Invocation inv = new Invocation("entity_tick", owner.id, "ridden tree");
         inv.observesPlayers = 2;
         inv.movesPlayers = 2;
         // A unit that reserved other islands for a copper container window keeps their claims on
@@ -1165,7 +1158,7 @@ public final class IslandCommands {
 
     /** Publish an exact Main-fenced continuation; never run it inline in an outer claim. */
     static void enqueueFencedBody(Runnable body) {
-        Invocation inv = new Invocation("island_task", null, -1, 0, "<retired island task>");
+        Invocation inv = new Invocation("island_task", -1, "<retired island task>");
         RoutedResult receipt = new RoutedResult();
         try {
             RegionScheduler.executeTrackedExternal(tracked -> {
@@ -1983,10 +1976,6 @@ public final class IslandCommands {
         }
     }
 
-    /** Fences that met a coordinator parked for a routed body, drained it and retried. */
-    public static final java.util.concurrent.atomic.LongAdder FENCE_RETRIES_AFTER_ROUTED_PARK =
-            new java.util.concurrent.atomic.LongAdder();
-
     /** Volatile so a foreign callback can never borrow Main's frame.  Frame
      * lists themselves remain confined to the exact owner. */
     private static volatile GlobalFenceFrame ACTIVE_FENCE;
@@ -2523,7 +2512,6 @@ public final class IslandCommands {
                                 LockSupport.parkNanos(20_000L);
                                 drainRoutedBatch();
                             }
-                            FENCE_RETRIES_AFTER_ROUTED_PARK.increment();
                             // Shown by /fabrolia regions debug fallbacks: how often a fence
                             // met an island parked in the middle of its unit.
                             MainFallbackStats.FENCES.increment("retry after a parked routed body");
