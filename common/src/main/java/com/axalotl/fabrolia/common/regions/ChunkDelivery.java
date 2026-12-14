@@ -1030,7 +1030,9 @@ public final class ChunkDelivery {
             // resurrect it. Its marks find the tombstone (or the disconnected player).
             if (retired(listener) || player.hasDisconnected()) return;
             if (!RegionalPlayerEntityTicksV2.isPhysicalServerThread(level.getServer())) {
-                throw new IllegalStateException("chunk-delivery session created off physical Main");
+                FailStops.<RuntimeException>rethrow(publishFatalPreserving(
+                        new IllegalStateException("chunk-delivery session created off physical Main")));
+                return;
             }
             // Born in the player's level, also when this membership is not that level.
             ps = PLAYERS.computeIfAbsent(listener,
@@ -1077,8 +1079,12 @@ public final class ChunkDelivery {
         if (ps == null) {
             // A late callback of a retired listener: nothing to deliver to.
             if (retired(p.connection)) return;
-            throw new IllegalStateException("chunk-delivery mark for a listener whose ChunkMap membership"
-                    + " never began a session: player " + p.getUUID() + " at " + chunk.getPos());
+            // Fail-stop, not a bare throw: vanilla reaches this from future callbacks
+            // (onChunkReadyToSend) that would swallow it and lose the chunk silently.
+            FailStops.<RuntimeException>rethrow(publishFatalPreserving(new IllegalStateException(
+                    "chunk-delivery mark for a listener whose ChunkMap membership never began a session: player "
+                            + p.getUUID() + " at " + chunk.getPos())));
+            return;
         }
         // Stale only: a retiring session, or a respawned player's predecessor.
         if (ps.closed || ps.player != p) return;
@@ -1108,9 +1114,8 @@ public final class ChunkDelivery {
         if (ps.closed) {
             // quit's sweep may have passed this key before the insert: retire the
             // record here (retire() is exactly-once, so a sweep that saw it is fine).
+            // The terminal record stays in the retired session, which nothing reaches.
             retire(r, St.CANCELLED);
-            ps.records.compute(key, (ignored, current) -> current == r ? null : current);
-            ps.candidates.changed();
             return;
         }
         if (replacedLive[0]) {
@@ -1144,8 +1149,10 @@ public final class ChunkDelivery {
             // old player from its map (all its drops) before the replacement exists and
             // rebinds here. A later drop of the predecessor would cancel the new
             // player's record (and Forget it while the old player is alive).
-            throw new IllegalStateException("chunk-delivery drop for a respawned player's predecessor: player "
-                    + p.getUUID() + " at " + (forgetPos != null ? forgetPos : ChunkPos.unpack(chunkKey)));
+            FailStops.<RuntimeException>rethrow(publishFatalPreserving(new IllegalStateException(
+                    "chunk-delivery drop for a respawned player's predecessor: player " + p.getUUID()
+                            + " at " + (forgetPos != null ? forgetPos : ChunkPos.unpack(chunkKey)))));
+            return false;
         }
         ClientboundForgetLevelChunkPacket forget = forgetPos != null && p.isAlive()
                 ? new ClientboundForgetLevelChunkPacket(forgetPos) : null;
