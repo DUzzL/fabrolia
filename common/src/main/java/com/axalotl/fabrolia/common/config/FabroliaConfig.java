@@ -33,10 +33,6 @@ public class FabroliaConfig {
      * default since 3.1.11 (the production setting); a saved {@code false} is kept.
      */
     public static volatile boolean enablePlayerTickActor = true;
-    /** R4 phase 0: count/log block writes landing outside the writing worker's
-     *  claimed region — the certification data for the collector unlock.
-     *  Observation only; off = one volatile read per setBlock. */
-    public static boolean fabroliaDebugRegionAccess = false;
     /** Cross-region effect containment. The color gate proves cross-border effects
      *  safe up to ONE region wide (neighbours never tick concurrently); a single-tick
      *  cascade reaching a SAME-COLOR region two cells away (which DOES tick

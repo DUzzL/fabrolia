@@ -8,31 +8,17 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.util.concurrent.atomic.AtomicLong;
-import java.util.concurrent.atomic.LongAdder;
 
 /**
- * R4 phase 0 — the certification instrument (the WorldThreader idea adapted
- * to regions): catches BLOCK WRITES that land OUTSIDE the writing worker's
- * claimed region. The per-region collector unlock (dropping the global
- * neighbor-drain serialization) is only safe for tick classes this detector
- * proves region-local in practice; its live counters on real contraption
- * tests ARE the campaign's go/no-go data.
+ * Catches block writes that land outside the writing worker's claimed region or domain.
  *
- * <p>Enabled during live async execution or explicit debug observation.
- * Cross-domain writes log their origin and fail the generation at the write site.
+ * <p>Active whenever async islands are live. Cross-domain writes log their origin and
+ * fail the generation at the write site.
  */
 public final class RegionAccessDetector {
 
     private static final Logger LOGGER = LoggerFactory.getLogger("Fabrolia-RegionAccess");
 
-    private static final LongAdder IN_REGION = new LongAdder();
-    private static final LongAdder CROSS_REGION = new LongAdder();
-    /** Cross-region write while ANOTHER thread claimed the TARGET region —
-     *  the actually-dangerous case. With the color gate on this MUST be 0.
-     *  A claim held by the writer itself is not concurrent: the serial island
-     *  entity pass claims every region of its island on its own worker. */
-    private static final AtomicLong CROSS_UNSAFE = new AtomicLong();
-    private static final LongAdder OFF_WORKER = new LongAdder();
     /** A7 islands mode: writes that left the writer's TIMELINE — landed in a
      *  region whose domain differs from the execution context's. With async
      *  islands on, every such hit violates the separation invariant, whether
@@ -40,41 +26,32 @@ public final class RegionAccessDetector {
      *  diagnostic only: either cause must stop the generation before this write. */
     private static final AtomicLong CROSS_DOMAIN = new AtomicLong();
     private static final AtomicLong LOGGED = new AtomicLong();
-    private static volatile boolean FAIL_CLOSED_LATCHED;
     private static final int MAX_STACK_LOGS = 8;
 
     private RegionAccessDetector() {}
 
     public static void onBlockWrite(Level level, BlockPos pos) {
-        // Production audit 2026-07-12: the detector is LIVE whenever async
-        // islands run (fail-closed depends on it) — one static volatile read
-        // per setBlock when everything is off.
-        if (!FabroliaConfig.fabroliaDebugRegionAccess && !RegionScheduler.asyncLive()) {
+        // The detector is live whenever async islands run (fail-closed depends on it).
+        if (!RegionScheduler.asyncLive()) {
             return;
         }
         Thread t = Thread.currentThread();
         if (!(t instanceof RegionWorkerThread w)) {
-            OFF_WORKER.increment();   // main / pool / IO — out of scope
             return;
         }
         if (w.exclusiveEntityPhase != null && w.exclusiveEntityPhase.ownsTarget(level, pos)) {
-            IN_REGION.increment();
             return;
         }
         Region r = w.currentRegion;
         if (r == null) {
             // Coordinator-context write (island task / BE phase / deferral
-            // replay — currentDomain set, no claim): previously INVISIBLE to
-            // the detector, which let a mod's cross-island write from an
-            // island task pass silently. Classify by domain.
+            // replay — currentDomain set, no claim): classify by domain.
             EpochDomain mine = w.currentDomain;
             if (mine == null || mine.owner == null) {
-                OFF_WORKER.increment();
                 return;
             }
             RegionizedServer rsd = level instanceof ServerLevel sl ? RegionScheduler.forLevel(sl) : null;
             if (rsd == null) {
-                OFF_WORKER.increment();
                 return;
             }
             long wk = rsd.regionizer().grid.keyFor(pos.getX() >> 4, pos.getZ() >> 4);
@@ -82,28 +59,20 @@ public final class RegionAccessDetector {
             EpochDomain theirs = target != null ? target.domain : null;
             if (theirs != null && theirs != mine) {
                 recordCrossDomain(pos, w, null, target, mine, theirs);
-            } else {
-                IN_REGION.increment();
             }
             return;
         }
         RegionizedServer rs = level instanceof ServerLevel sl ? RegionScheduler.forLevel(sl) : null;
         if (rs == null) {
-            OFF_WORKER.increment();
             return;
         }
         long writeKey = rs.regionizer().grid.keyFor(pos.getX() >> 4, pos.getZ() >> 4);
         if (level == r.level && writeKey == r.gridKey) {
-            IN_REGION.increment();
             return;
         }
-        CROSS_REGION.increment();
         Region target = rs.regionizer().peekByGridKey(writeKey);
         Thread holder = target != null ? target.currentWorker() : null;
         boolean unsafeCross = holder != null && holder != t;
-        if (unsafeCross) {
-            CROSS_UNSAFE.incrementAndGet();
-        }
         // A7 islands mode: timeline escape (async only). Writer context domain
         // vs target region domain — package-private reads, worker thread.
         if (rs.asyncActive && target != null) {
@@ -229,7 +198,6 @@ public final class RegionAccessDetector {
         // This setBlock has not entered its native body. Its enclosing producer
         // may already have performed other effects, so neither a later replay
         // nor an async-to-sync retry can repair the ownership violation.
-        FAIL_CLOSED_LATCHED = true;
         FabroliaConfig.asyncFailClosedTripped = true;
         String detail = switch (cls) {
             case MOD_CROSS_DOMAIN_WRITE -> "mod cross-domain writer " + culprit;
@@ -241,13 +209,5 @@ public final class RegionAccessDetector {
                 "cross-domain live write at " + pos.toShortString() + ": " + detail,
                 origin);
         IslandCommands.publishAndPropagate(failure);
-    }
-
-    public static String status() {
-        return "regionAccess in=" + IN_REGION.sum()
-                + " cross=" + CROSS_REGION.sum()
-                + " crossUNSAFE=" + CROSS_UNSAFE.get()
-                + " crossDOMAIN=" + CROSS_DOMAIN.get()
-                + " offWorker=" + OFF_WORKER.sum();
     }
 }

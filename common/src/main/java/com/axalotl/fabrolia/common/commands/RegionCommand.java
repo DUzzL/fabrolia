@@ -954,21 +954,6 @@ public final class RegionCommand {
         dbg.then(boolToggle("setIslandBlockEntityTicks", "island block-entity ticks",
                         () -> FabroliaConfig.fabroliaIslandBlockEntityTicks,
                         v -> FabroliaConfig.fabroliaIslandBlockEntityTicks = v));
-        dbg.then(literal("access").requires(PlatformPermission.require("command.regions.toggle", 4))
-                        .executes(ctx -> {
-                            String status = com.axalotl.fabrolia.common.regions.RegionAccessDetector.status()
-                                    + " (detector " + (FabroliaConfig.fabroliaDebugRegionAccess ? "ON" : "OFF") + ")";
-                            send(ctx, "Region access detector: ", status, false);
-                            return 1;
-                        })
-                        .then(Commands.argument("value", BooleanArgument.bool())
-                                .executes(ctx -> {
-                                    boolean v = BooleanArgument.getBool(ctx, "value");
-                                    FabroliaConfig.fabroliaDebugRegionAccess = v;
-                                    send(ctx, "Region access detector: ", v ? "ON" : "OFF",
-                                            v ? "" : "  " + com.axalotl.fabrolia.common.regions.RegionAccessDetector.status());
-                                    return 1;
-                                })));
         regionsCmd.then(OrderIdCommands.register(dbg, DEBUG_COMMANDS));
         return root.then(regionsCmd);
     }
