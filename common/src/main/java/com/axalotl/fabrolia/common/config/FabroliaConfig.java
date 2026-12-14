@@ -122,8 +122,7 @@ public class FabroliaConfig {
      * restores vanilla's plain once-per-pass approval (pack completion intact,
      * parallel overshoot window back — measured 2-7x the local cap, the cod
      * runaway) and lets a reservation-blind native local-cap arena attach
-     * again. /fabrolia regions localcapreserve on|off ; measure with
-     * /fabrolia regions debug spawnrate (checks vs accepts per category).
+     * again. /fabrolia regions localcapreserve on|off.
      */
     public static volatile boolean fabroliaSpawnLocalCapReservation = true;
 

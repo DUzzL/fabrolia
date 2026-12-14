@@ -1256,7 +1256,6 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
             it.unimi.dsi.fastutil.longs.LongOpenHashSet gate0 =
                     fabrolia$buildSpawnGate(lvl0, fabrolia$worldBorder, list, spawningCategories);
             fabrolia$deferredSpawnArm = () -> {
-                com.axalotl.fabrolia.common.parallelised.utils.SpawnRateDiag.onPass(lvl0);
                 fabrolia$spawnFuture = fabrolia$submitPerRegion(list, c -> {
                     long packed = c.getPos().pack();
                     c.incrementInhabitedTime();
@@ -1265,7 +1264,6 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
                         lvl0.tickThunder(c);
                     }
                     if (gate0 != null && gate0.contains(packed)) {
-                        com.axalotl.fabrolia.common.parallelised.utils.SpawnRateDiag.onChunkVisit(lvl0, packed);
                         NaturalSpawner.spawnForChunk(lvl0, c, spawnCookie, spawningCategories);
                     }
                 });
@@ -1281,7 +1279,6 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
                 fabrolia$buildSpawnGate(lvl, fabrolia$worldBorder, chunks, spawningCategories);
         FabroliaFlatSubmission spawnSubmission = fabrolia$beginFlatFanout(
                 ParallelProcessor.executor, 1, (failureGate, ignoredBatch) -> {
-                    com.axalotl.fabrolia.common.parallelised.utils.SpawnRateDiag.onPass(lvl);
                     for (int i = 0; i < n; i++) {
                         int chunkIndex = i;
                         failureGate.runNext(() -> {
@@ -1292,7 +1289,6 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
                                 lvl.tickThunder(c);
                             }
                             if (gateF != null && gateF.contains(packed)) {
-                                com.axalotl.fabrolia.common.parallelised.utils.SpawnRateDiag.onChunkVisit(lvl, packed);
                                 NaturalSpawner.spawnForChunk(lvl, c, spawnCookie, spawningCategories);
                             }
                         });
@@ -1963,7 +1959,6 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
         it.unimi.dsi.fastutil.longs.LongOpenHashSet gate =
                 fabrolia$buildSpawnGate(lvl, fabrolia$worldBorder, spawningChunks, spawningCategories);
         DistanceManager dm = this.distanceManager;
-        com.axalotl.fabrolia.common.parallelised.utils.SpawnRateDiag.onPass(lvl);
         for (int i = 0, n = spawningChunks.size(); i < n; i++) {
             LevelChunk chunk = spawningChunks.get(i);
             RegionScheduler.runSuccessBodyIfHealthy(() -> {
@@ -1973,7 +1968,6 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
                     lvl.tickThunder(chunk);
                 }
                 if (gate != null && gate.contains(packed)) {
-                    com.axalotl.fabrolia.common.parallelised.utils.SpawnRateDiag.onChunkVisit(lvl, packed);
                     NaturalSpawner.spawnForChunk(lvl, chunk, state, spawningCategories);
                 }
             });

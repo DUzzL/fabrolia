@@ -94,38 +94,6 @@ public abstract class SpawnStateMixin implements FabroliaSpawnStateView {
         this.localMobCapCalculator.addMob(ChunkPos.containing(pos), category);
     }
 
-    /** Cadence instrumentation only (was fused with the removed recheck):
-     *  every candidate CHECK, per category — /fabrolia regions debug spawnrate
-     *  reads checks vs accepts. Never cancels. */
-    @Inject(method = "canSpawn(Lnet/minecraft/world/entity/EntityType;Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/chunk/ChunkAccess;)Z",
-            at = @At("HEAD"))
-    private void fabrolia$countCheck(net.minecraft.world.entity.EntityType<?> type,
-            Level level, net.minecraft.core.BlockPos pos, net.minecraft.world.level.chunk.ChunkAccess chunk,
-            org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable<Boolean> cir) {
-        if (com.axalotl.fabrolia.common.config.FabroliaConfig.disabled
-                || !com.axalotl.fabrolia.common.config.FabroliaConfig.enableFabroliaSpawn
-                || ParallelProcessor.executor == null) {
-            return;
-        }
-        MobCategory cat = type.getCategory();
-        if (cat == MobCategory.MISC) {
-            return;
-        }
-        if (level instanceof net.minecraft.server.level.ServerLevel sl) {
-            com.axalotl.fabrolia.common.parallelised.utils.SpawnRateDiag.onCheck(sl, cat);
-        }
-    }
-
-    /** Cadence instrumentation: every ACCEPTED natural spawn, per category. */
-    @Inject(method = "afterSpawn", at = @At("HEAD"))
-    private void fabrolia$countAccept(net.minecraft.world.entity.Mob mob,
-            net.minecraft.world.level.chunk.ChunkAccess chunk,
-            org.spongepowered.asm.mixin.injection.callback.CallbackInfo ci) {
-        if (mob.level() instanceof net.minecraft.server.level.ServerLevel sl) {
-            com.axalotl.fabrolia.common.parallelised.utils.SpawnRateDiag.onAccept(sl, mob.getType().getCategory());
-        }
-    }
-
     @Unique private AtomicIntegerArray fabrolia$backing;
 
     @Inject(method = "<init>", at = @At("TAIL"))
