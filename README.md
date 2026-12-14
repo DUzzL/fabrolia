@@ -37,7 +37,8 @@ that level's global work instead of treating an island lock as permission to rea
 
 Vanilla `/tick freeze` pauses autonomous pacing; `/tick step N` runs exactly N
 simulation frames. Unfreezing resumes each island's configured rate. The goal
-is to preserve vanilla work and its observable order.
+is to preserve vanilla work and its observable order. The old `asyncIslands`
+config key has no effect.
 
 Nearby-item searches and serial island entity passes reuse only private working
 arrays. Nested searches get separate storage. Neither the lists returned by the
