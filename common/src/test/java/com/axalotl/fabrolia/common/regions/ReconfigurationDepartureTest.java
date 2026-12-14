@@ -461,6 +461,174 @@ class ReconfigurationDepartureTest {
         }
     }
 
+    /**
+     * Review R1: a departure handed to Main ({@code Wait.MAIN}) or waiting for a late half, of a
+     * listener that also owes a Nether tick, meets its disconnect while the channel still reports
+     * open (the shutdown disconnect closes without waiting; Carpet's kill calls onDisconnect
+     * directly). No listener tick follows an accepted disconnect, so the departure must not wait
+     * for one, and the disconnect behind it must run.
+     */
+    @Test
+    void disconnectEndsTheOwedTickOfAHandedOverDeparture() throws Exception {
+        try (Fixture f = new Fixture()) {
+            TestListener listener = (TestListener) f.player().connection;
+            List<String> ran = new ArrayList<>();
+            ReconfigurationDeparture.noteTickOwed(listener);
+            Thread worker = new RegionWorkerThread(() -> ReconfigurationDeparture.run(f.server, listener,
+                    () -> ran.add("departure"), server -> List.of()), "fabrolia-test-region-worker");
+            worker.start();
+            worker.join();
+            ReconfigurationDeparture.disconnect(listener, () -> ran.add("disconnect"));
+            assertEquals(List.of("departure", "disconnect"), ran);
+            assertFalse(ReconfigurationDeparture.parkBehind(listener, () -> {}), "nothing left parked");
+        }
+    }
+
+    /**
+     * Review R1 and seam finding 2: at the server stop no post-tick boundary comes, and Main's
+     * pending tasks (a late half handed to Main's ingress) are not run. Before the players are
+     * removed, every parked chain runs or is resolved deliberately: an owed tick or a Main handoff
+     * no longer waits; a departure still between the halves of its turn is dropped (its late half
+     * cannot close any more), and every disconnect runs, including one already queued behind such a
+     * departure whose channel will not call onDisconnect again. Requests during the stop do not wait.
+     */
+    @Test
+    void serverStopRunsOrResolvesEveryParkedChain() throws Exception {
+        try (Fixture f = new Fixture()) {
+            List<String> ran = new ArrayList<>();
+            TestListener owed = (TestListener) f.player().connection;
+            ReconfigurationDeparture.noteTickOwed(owed);
+            ReconfigurationDeparture.run(f.server, owed, () -> ran.add("owed departure"), server -> List.of());
+            TestListener between = (TestListener) f.player().connection;
+            f.a5(between).pendingRealLate = f.pendingLate();
+            ReconfigurationDeparture.run(f.server, between, () -> ran.add("between departure"), server -> List.of());
+            TestListener closed = (TestListener) f.player().connection;
+            f.a5(closed).pendingRealLate = f.pendingLate();
+            ReconfigurationDeparture.run(f.server, closed, () -> ran.add("closed departure"), server -> List.of());
+            closed.connected = false;
+            ReconfigurationDeparture.disconnect(closed, () -> ran.add("closed disconnect"));
+            assertTrue(ran.isEmpty(), "all three wait before the stop");
+
+            invoke(ReconfigurationDeparture.class.getDeclaredMethod("settleAtServerStop", MinecraftServer.class),
+                    null, f.server);
+            assertEquals(List.of("owed departure", "closed disconnect"), ran);
+            ReconfigurationDeparture.disconnect(between, () -> ran.add("between disconnect"));
+            assertEquals(List.of("owed departure", "closed disconnect", "between disconnect"), ran,
+                    "the shutdown disconnect finds nothing parked");
+            TestListener late = (TestListener) f.player().connection;
+            ReconfigurationDeparture.noteTickOwed(late);
+            ReconfigurationDeparture.run(f.server, late, () -> ran.add("request during the stop"), server -> List.of());
+            assertEquals(4, ran.size(), "a request during the stop does not wait for a tick");
+            for (TestListener listener : List.of(owed, between, closed, late)) {
+                assertFalse(ReconfigurationDeparture.parkBehind(listener, () -> {}), "nothing left parked");
+            }
+        }
+    }
+
+    /**
+     * Review R2 / seam finding 1: a region worker's request and Main's disconnect of the same
+     * listener race. Whichever is accepted first runs first; the departure never runs after the
+     * disconnect. The window (between admission and the Main handoff) has no hook, so this is a
+     * bounded stress test: probabilistic, it may pass on a racy build.
+     */
+    @Test
+    void workerRequestRacingADisconnectNeverRunsAfterIt() throws Exception {
+        try (Fixture f = new Fixture()) {
+            int afterDisconnect = 0;
+            for (int round = 0; round < 4000 && afterDisconnect == 0; round++) {
+                TestListener listener = (TestListener) f.player().connection;
+                List<String> ran = java.util.Collections.synchronizedList(new ArrayList<>());
+                java.util.concurrent.CountDownLatch go = new java.util.concurrent.CountDownLatch(1);
+                Thread worker = new RegionWorkerThread(() -> {
+                    try {
+                        go.await();
+                    } catch (InterruptedException interrupted) {
+                        throw new AssertionError(interrupted);
+                    }
+                    ReconfigurationDeparture.run(f.server, listener, () -> ran.add("departure"), server -> List.of());
+                }, "fabrolia-test-region-worker");
+                worker.start();
+                go.countDown();
+                for (int spin = round % 64; spin > 0; spin--) Thread.onSpinWait();
+                ReconfigurationDeparture.disconnect(listener, () -> ran.add("disconnect"));
+                worker.join();
+                ReconfigurationDeparture.releaseParkedAtPostTickBoundary(f.server);
+                if (ran.equals(List.of("disconnect", "departure"))) afterDisconnect++;
+                else assertTrue(ran.equals(List.of("departure", "disconnect")) || ran.equals(List.of("disconnect")),
+                        "unexpected order " + ran);
+            }
+            assertEquals(0, afterDisconnect, "a departure ran after its listener's disconnect");
+        }
+    }
+
+    /**
+     * Review R3: a Carpet fake player ticks through {@code doTick} only; its listener's
+     * {@code tickPlayer} (where the tick count advances) never runs, and its embedded channel stays
+     * open. After a Nether transfer it owes no listener tick, so a departure runs at once instead of
+     * waiting forever.
+     */
+    @Test
+    void carpetFakeOwesNoListenerTickAfterANetherTransfer() throws Exception {
+        try (Fixture f = new Fixture()) {
+            ServerPlayer fake = f.fake();
+            TestListener listener = (TestListener) fake.connection;
+            List<String> ran = new ArrayList<>();
+            ReconfigurationDeparture.noteTickOwed(listener);
+            ReconfigurationDeparture.run(f.server, listener, () -> ran.add("departure"), server -> List.of());
+            assertEquals(List.of("departure"), ran);
+            assertFalse(ReconfigurationDeparture.parkBehind(listener, () -> {}), "nothing parked");
+        }
+    }
+
+    /**
+     * Review R4: a mod hook inside the first player's removal (Fabric's ENTITY_UNLOAD fires inside
+     * {@code PlayerList.remove}) may reconfigure another player; vanilla runs it there. It runs
+     * nested, under the same fence; the first player's removal scope is restored after it. The
+     * same player asked again from inside its own departure is dropped (it is already leaving).
+     */
+    @Test
+    void reconfigurationNestedInAnotherPlayersDepartureRuns() throws Exception {
+        try (Fixture f = new Fixture()) {
+            GuardedPlayer first = f.player();
+            GuardedPlayer second = f.player();
+            List<String> ran = new ArrayList<>();
+            ReconfigurationDeparture.run(f.server, first.connection, () -> {
+                ran.add("first");
+                ReconfigurationDeparture.run(f.server, second.connection, () -> {
+                    ran.add("second");
+                    assertTrue(ReconfigurationDeparture.commitsRemovalNow(second));
+                    assertTrue(ReconfigurationDeparture.commitsRemovalNow(first), "both are leaving");
+                }, server -> List.of());
+                ReconfigurationDeparture.run(f.server, first.connection, () -> ran.add("first again"),
+                        server -> List.of());
+                assertTrue(ReconfigurationDeparture.commitsRemovalNow(first), "the first scope is restored");
+                assertFalse(ReconfigurationDeparture.commitsRemovalNow(second), "the nested scope ended");
+            }, server -> List.of());
+            assertEquals(List.of("first", "second"), ran);
+            assertFalse(ReconfigurationDeparture.commitsRemovalNow(first));
+        }
+    }
+
+    /**
+     * Review R5: {@code disconnectNonBlocking} posts the close and returns; a packet sent right after
+     * it (from the shutdown {@code onDisconnect}) must stay behind the close, as in vanilla's Netty
+     * FIFO. Unit tests run without mixins, so this pins the seam: the non-blocking close takes its
+     * place in the outbox ({@code offerChannelOperation}); the blocking close keeps publishing first.
+     */
+    @Test
+    void nonBlockingCloseTakesItsPlaceInTheOutbox() throws Exception {
+        String connection = source("mixin/network/ConnectionIslandPlayerMixin.java");
+        int wrap = connection.indexOf("@WrapOperation(method = \"disconnectNonBlocking(Lnet/minecraft/network/DisconnectionDetails;)V\"");
+        int close = connection.indexOf("target = \"Lio/netty/channel/Channel;close()Lio/netty/channel/ChannelFuture;\"", wrap);
+        int offered = connection.indexOf("fabrolia$outbox.offerChannelOperation(", close);
+        assertTrue(wrap > 0 && close > wrap && offered > close, "the non-blocking close goes through the outbox FIFO");
+        int published = connection.indexOf("private void fabrolia$publishBeforeClose(");
+        String inject = connection.substring(connection.lastIndexOf("@Inject(", published), published);
+        assertTrue(inject.contains("\"disconnect(Lnet/minecraft/network/DisconnectionDetails;)V\"")
+                        && !inject.contains("disconnectNonBlocking"),
+                "only the blocking close publishes before it");
+    }
+
     /** Control: outside the leaving viewer's reconfiguration the same removal is staged. */
     @Test
     void outsideItsReconfigurationTheSameRemovalIsStaged() throws Exception {
@@ -794,6 +962,19 @@ class ReconfigurationDepartureTest {
             listener.player = player;
             player.connection = listener;
             return player;
+        }
+
+        /** A Carpet fake player (by its exact class name) with a listener like {@link #player()}'s. */
+        ServerPlayer fake() throws Exception {
+            var fake = (carpet.patches.EntityPlayerMPFake) unsafe.allocateInstance(carpet.patches.EntityPlayerMPFake.class);
+            field(Entity.class, "level").set(fake, level);
+            field(Entity.class, "passengers").set(fake, ImmutableList.of());
+            fake.lease = new EntityTickLease();
+            var listener = (TestListener) unsafe.allocateInstance(TestListener.class);
+            listener.connected = true;
+            listener.player = fake;
+            fake.connection = listener;
+            return fake;
         }
 
         /** Binds an A5 player state to the listener. */
