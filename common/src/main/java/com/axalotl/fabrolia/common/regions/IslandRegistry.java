@@ -3,8 +3,6 @@ package com.axalotl.fabrolia.common.regions;
 import it.unimi.dsi.fastutil.longs.Long2LongOpenHashMap;
 import it.unimi.dsi.fastutil.longs.LongArrayList;
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -57,7 +55,6 @@ public final class IslandRegistry {
      *  ambiguous). Set once by the owning RegionizedServer. */
     volatile String dim = "?";
 
-    private static final Logger LOGGER = LoggerFactory.getLogger("Fabrolia-Islands");
     private static final long TICK_BUDGET_NANOS = 50_000_000L;
     /** Shared empty snapshot for {@link PIsland#servercoreRandomTickChunks}. */
     public static final it.unimi.dsi.fastutil.longs.LongArrayList NO_CHUNKS =
@@ -786,24 +783,14 @@ public final class IslandRegistry {
      * Diffs against the previous assignment, emits merge/split/born/retire
      * events, keeps identities stable, then verifies 1:1 coverage.
      */
-    /** Lead of the rebuild in progress (Main only, see {@link #applyRebuild(List, long, long)}). */
+    /** Lead of the rebuild in progress (Main only, see {@link #applyRebuild(List, long, long, long)}). */
     private long birthLead;
     /** First deadline of an island born in the rebuild in progress (0: its first unit anchors its grid). */
     private long birthDeadline;
 
-    public void applyRebuild(List<RegionizedServer.Island> bfsIslands, long gameTime) {
-        applyRebuild(bfsIslands, gameTime, 0L);
-    }
-
     /**
      * {@code birthLead}: Design 12 (P3) ticks added to the clock of an island born in this rebuild
      * ({@link BirthClock}); 0 keeps {@code L = gameTime}.
-     */
-    public void applyRebuild(List<RegionizedServer.Island> bfsIslands, long gameTime, long birthLead) {
-        applyRebuild(bfsIslands, gameTime, birthLead, 0L);
-    }
-
-    /**
      * FIX11 c2 (A): {@code birthDeadline}, the deadline of a newborn island's first unit on Main's tick
      * grid ({@link BirthClock#firstDeadline}), so units L of all islands share Main tick L's slot.
      */
