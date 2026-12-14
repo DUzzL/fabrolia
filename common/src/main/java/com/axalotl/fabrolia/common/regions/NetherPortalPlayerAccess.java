@@ -1116,7 +1116,11 @@ public final class NetherPortalPlayerAccess {
                     deliveringDisconnect = disconnect.listener;
                 }
                 try {
-                    RegionScheduler.runSuccessBodyIfHealthy(disconnect.body);
+                    // Behind a departure delivered earlier and parked for a listener tick, a later
+                    // exit of the same listener waits too (acceptance order).
+                    if (!ReconfigurationDeparture.parkBehind(disconnect.listener, disconnect.body)) {
+                        RegionScheduler.runSuccessBodyIfHealthy(disconnect.body);
+                    }
                 } finally {
                     synchronized (this) { deliveringDisconnect = null; }
                 }
