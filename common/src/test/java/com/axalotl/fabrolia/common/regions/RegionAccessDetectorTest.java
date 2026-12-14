@@ -1,6 +1,5 @@
 package com.axalotl.fabrolia.common.regions;
 
-import com.axalotl.fabrolia.common.config.FabroliaConfig;
 import net.minecraft.core.BlockPos;
 import net.minecraft.server.level.ServerLevel;
 import org.junit.jupiter.api.Test;
@@ -87,7 +86,7 @@ class RegionAccessDetectorTest {
         RegionizedServer runtime = new RegionizedServer(level, new RegionGrid(3));
         Map<ServerLevel, RegionizedServer> levels =
                 (Map<ServerLevel, RegionizedServer>) field(RegionScheduler.class, "PER_LEVEL").get(null);
-        boolean debug = FabroliaConfig.fabroliaDebugRegionAccess;
+        boolean asyncLive = field(RegionScheduler.class, "asyncLive").getBoolean(null);
         boolean active = field(RegionScheduler.class, "active").getBoolean(null);
         AtomicLong logged = (AtomicLong) field(RegionAccessDetector.class, "LOGGED").get(null);
         long loggedBefore = logged.get();
@@ -95,22 +94,21 @@ class RegionAccessDetectorTest {
         try {
             levels.put(level, runtime);
             field(RegionScheduler.class, "active").setBoolean(null, true);
-            FabroliaConfig.fabroliaDebugRegionAccess = true;
+            field(RegionScheduler.class, "asyncLive").setBoolean(null, true);
             // Lockstep view: only the claim classification is under test here.
             runtime.asyncActive = false;
             Region writer = runtime.regionizer().regionForGridKey(runtime.regionizer().grid.keyFor(0, 0));
             Region target = runtime.regionizer().regionForGridKey(runtime.regionizer().grid.keyFor(8, 0));
-            AtomicLong unsafe = (AtomicLong) field(RegionAccessDetector.class, "CROSS_UNSAFE").get(null);
             AtomicReference<Throwable> failure = new AtomicReference<>();
             long[] delta = new long[1];
             RegionWorkerThread worker = new RegionWorkerThread(() -> {
                 try {
                     if (kind == HolderKind.WRITER) setHolder(target, Thread.currentThread());
                     else if (kind == HolderKind.OTHER_THREAD) setHolder(target, other);
-                    long before = unsafe.get();
+                    logged.set(0L);
                     // A block of region (8, 0) written while the worker ticks region (0, 0).
                     RegionAccessDetector.onBlockWrite(level, new BlockPos(8 * 16, 64, 0));
-                    delta[0] = unsafe.get() - before;
+                    delta[0] = logged.get();
                 } catch (Throwable thrown) {
                     failure.set(thrown);
                 } finally {
@@ -129,7 +127,7 @@ class RegionAccessDetectorTest {
             return delta[0];
         } finally {
             levels.remove(level);
-            FabroliaConfig.fabroliaDebugRegionAccess = debug;
+            field(RegionScheduler.class, "asyncLive").setBoolean(null, asyncLive);
             field(RegionScheduler.class, "active").setBoolean(null, active);
             // Keep the production log budget of other tests intact.
             logged.set(loggedBefore);

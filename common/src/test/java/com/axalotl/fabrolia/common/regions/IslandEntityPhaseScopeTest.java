@@ -432,11 +432,11 @@ class IslandEntityPhaseScopeTest {
         try (Fixture f = new Fixture()) {
             var pool = new RegionWorkerPool(1);
             Object previousPool = get(RegionScheduler.class, null, "pool");
-            boolean previousDebug = FabroliaConfig.fabroliaDebugRegionAccess;
+            Object previousAsyncLive = get(RegionScheduler.class, null, "asyncLive");
             pool.start();
             try {
                 set(RegionScheduler.class, null, "pool", pool);
-                FabroliaConfig.fabroliaDebugRegionAccess = true;
+                set(RegionScheduler.class, null, "asyncLive", true);
                 onWorker(() -> {
                     RegionWorkerThread worker = (RegionWorkerThread) Thread.currentThread();
                     f.claimUnit(worker);
@@ -485,7 +485,7 @@ class IslandEntityPhaseScopeTest {
                     pool.stop(() -> pool.drainMainSafeAll(true));
                 } finally {
                     set(RegionScheduler.class, null, "pool", previousPool);
-                    FabroliaConfig.fabroliaDebugRegionAccess = previousDebug;
+                    set(RegionScheduler.class, null, "asyncLive", previousAsyncLive);
                 }
             }
         }
