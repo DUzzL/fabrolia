@@ -57,7 +57,13 @@ class NetherChunkMapMetadataWiringTest {
         String src = source();
         assertDefersInOrderOrRunsInline(
                 handler(src, "updatePlayerStatus", "@WrapMethod(method = \"move\")"),
-                "deferPlayerStatus", "original.call(player, added);");
+                "deferPlayerStatus", "fabrolia$membershipBody(player, added, original);");
+        // The membership body begins chunk delivery, then runs the wrapped status change.
+        int body = src.indexOf("private void fabrolia$membershipBody(");
+        assertTrue(body > 0);
+        String membership = src.substring(body, src.indexOf("\n    }\n", body));
+        int begin = membership.indexOf("if (added) ChunkDelivery.beginTrackingLevel(player, this.level);");
+        assertTrue(begin > 0 && membership.indexOf("original.call(player, added);") > begin);
         assertDefersInOrderOrRunsInline(handler(src, "move", null), "deferPlayerMove", "original.call(player);");
     }
 
