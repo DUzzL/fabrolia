@@ -6,7 +6,6 @@ import com.axalotl.fabrolia.common.platform.PlatformUtils;
 import com.axalotl.fabrolia.common.regions.Region;
 import com.axalotl.fabrolia.common.regions.RegionGrid;
 import com.axalotl.fabrolia.common.regions.RegionScheduler;
-import com.axalotl.fabrolia.common.regions.RegionViz;
 import com.axalotl.fabrolia.common.regions.RegionizedServer;
 import com.axalotl.fabrolia.common.regions.FailStops;
 import com.axalotl.fabrolia.common.regions.MainFallbackStats;
@@ -517,8 +516,6 @@ public final class RegionCommand {
                             return 1;
                         }));
         dbg.then(literal("dump").executes(ctx -> { dump(ctx.getSource()); return 1; }));
-        dbg.then(literal("show").requires(PlatformPermission.require("command.regions.show", 2))
-                        .executes(ctx -> { show(ctx.getSource()); return 1; }));
         dbg.then(literal("temporal").executes(ctx -> {
                     for (net.minecraft.server.level.ServerLevel lvl : ctx.getSource().getServer().getAllLevels()) {
                         var rsT = com.axalotl.fabrolia.common.regions.RegionScheduler.forLevel(lvl);
@@ -1330,16 +1327,6 @@ public final class RegionCommand {
                 src.sendSuccess(() -> line, false);
             }
         }
-    }
-
-    private static void show(CommandSourceStack src) throws com.mojang.brigadier.exceptions.CommandSyntaxException {
-        ServerPlayer player = src.getPlayerOrException();
-        boolean on = RegionViz.toggle(player);
-        MutableComponent msg = prefix.copy().append(Component.literal(
-                on ? "Region boundary particles ON — red dust walls = grid lines, flame columns = cell corners (radius 96)"
-                   : "Region boundary particles OFF")
-                .withStyle(on ? ChatFormatting.GREEN : ChatFormatting.YELLOW));
-        src.sendSuccess(() -> msg, false);
     }
 
     private static boolean requireActive(CommandSourceStack src) {
