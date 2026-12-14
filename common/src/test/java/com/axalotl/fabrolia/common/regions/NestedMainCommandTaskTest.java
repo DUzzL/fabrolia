@@ -205,6 +205,52 @@ final class NestedMainCommandTaskTest {
     }
 
     /**
+     * Review finding 1: A's respawn runs as a handler of A's Main ingress task (no command task below
+     * it), A's command marker is queued behind it, and the respawn's wait for its spawn chunk pumps
+     * the server queue. A's command task waits for the handler. Then A disconnects inside the same
+     * wait (a mod's synchronous teardown in another queued task); its marker moves to the terminal
+     * FIFO and the command task is published again, still inside the wait. It must wait for the
+     * handler again, and run once, after the respawn: the drain publishes it on its disconnected
+     * return.
+     */
+    @Test
+    void aRetainedCommandWaitsForTheHandlerOfItsListenerAcrossADisconnect() throws Exception {
+        try (Fixture f = new Fixture()) {
+            f.withIngressMain(() -> {
+                List<String> effects = new ArrayList<>();
+                List<Throwable> pumped = new ArrayList<>();
+                f.enqueue(f.a, new InboundPacket(new InProcess(() -> {
+                    effects.add("A respawn waits");
+                    f.pump(pumped);
+                    effects.add("A respawn done");
+                }), f.a.connection));
+                // The command's first stage ran on A's island after the respawn reached Main's FIFO.
+                f.schedule(f.publishCommand(f.a, () -> effects.add("A command")));
+                MinecraftServer server = f.level.getServer();
+                server.schedule(new TickTask(server.getTickCount(), () ->
+                        AsyncIslandPlayerTicks.runPhysicalMainDisconnect(f.a.connection, server,
+                                () -> effects.add("A disconnect"))));
+                long deferralsBefore = AsyncIslandPlayerTicks.NESTED_COMMAND_DEFERRALS.sum();
+
+                f.runAll(pumped);
+
+                assertEquals(List.of("A respawn waits", "A disconnect", "A respawn done", "A command"),
+                        effects, "the retained command runs once, after the respawn");
+                assertEquals(List.of(), pumped);
+                assertEquals(2L, AsyncIslandPlayerTicks.NESTED_COMMAND_DEFERRALS.sum() - deferralsBefore,
+                        "the queued wait and the terminal wait inside the handler");
+                assertDoesNotThrow(RegionScheduler::throwWorkerFailureIfAny);
+                assertTrue(f.mainTasks.isEmpty());
+                synchronized (f.a.state) {
+                    assertEquals(IslandPlayerTurnSession.Phase.DISCONNECTED, f.a.state.session.view().phase());
+                    assertTrue(f.a.state.terminalMainCommands.isEmpty(), "the retained command consumed");
+                    assertFalse(f.a.state.mainIngressHandlerActive);
+                }
+            });
+        }
+    }
+
+    /**
      * Review finding 2: a Main-owned player's listener tick runs directly on Main under its execution
      * lease (no ingress handler). An End exit inside it waits for the spawn chunk
      * ({@code ServerPlayer.adjustSpawnLocation}, a vanilla managed block). The player's own packets
