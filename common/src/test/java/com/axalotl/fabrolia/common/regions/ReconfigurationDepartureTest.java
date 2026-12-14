@@ -196,19 +196,22 @@ class ReconfigurationDepartureTest {
         }
     }
 
-    /** A later switchToConfig of the same listener queues behind a parked departure instead of overtaking it. */
+    /**
+     * Review R6 (gap 1): a departure parked for its owed tick is released at the boundary once the
+     * channel closed, without any tick and without a disconnect call.
+     */
     @Test
-    void laterReconfigurationQueuesBehindAParkedDeparture() throws Exception {
+    void owedTickParkIsReleasedWhenTheChannelCloses() throws Exception {
         try (Fixture f = new Fixture()) {
-            GuardedPlayer leaving = f.player();
-            TestListener listener = (TestListener) leaving.connection;
+            TestListener listener = (TestListener) f.player().connection;
             List<String> ran = new ArrayList<>();
-            ReconfigurationDeparture.park(f.server, listener, () -> ran.add("first"));
-            ReconfigurationDeparture.run(f.server, listener, () -> ran.add("second"), server -> List.of());
-            assertTrue(ran.isEmpty(), "the later departure does not overtake");
-            listener.ticks++;
+            ReconfigurationDeparture.noteTickOwed(listener);
+            ReconfigurationDeparture.run(f.server, listener, () -> ran.add("departure"), server -> List.of());
             ReconfigurationDeparture.releaseParkedAtPostTickBoundary(f.server);
-            assertEquals(List.of("first", "second"), ran);
+            assertTrue(ran.isEmpty(), "still owed and open");
+            listener.connected = false;
+            ReconfigurationDeparture.releaseParkedAtPostTickBoundary(f.server);
+            assertEquals(List.of("departure"), ran);
         }
     }
 
