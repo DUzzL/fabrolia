@@ -112,12 +112,6 @@ public abstract class CommandsMixin {
                     () -> original.call(source, command));
             return;
         }
-        // Design 12: a command-state-only command runs under the command-state
-        // write lock instead of the all-island fence (bounded wait, else fence).
-        if (com.axalotl.fabrolia.common.regions.CommandState.tryMainInline(
-                command, () -> original.call(source, command))) {
-            return;
-        }
         boolean took = cleanMainRoot
                 ? IslandCommands.quiesceAllExcept(null)
                 : IslandCommands.quiesceAllExcept(null, FENCE_TRY_NANOS);
@@ -188,10 +182,6 @@ public abstract class CommandsMixin {
             }
             RegionScheduler.runSuccessBodyIfHealthy(
                     () -> original.call(source, parsed, command));
-            return;
-        }
-        if (com.axalotl.fabrolia.common.regions.CommandState.tryMainInline(
-                command, () -> original.call(source, parsed, command))) {
             return;
         }
         boolean took = cleanPlayerRoot

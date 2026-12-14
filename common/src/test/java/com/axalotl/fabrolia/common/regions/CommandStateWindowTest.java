@@ -126,9 +126,11 @@ class CommandStateWindowTest {
     }
 
     @Test
-    void theMainCommandPathStaysOffByDefaultAndFunctionsAreOn() throws Exception {
+    void theMainCommandPathIsAbsentAndFunctionsAreOn() throws Exception {
         String state = source("regions/CommandState.java");
-        assertTrue(state.contains("System.getProperty(\"fabrolia.d12.main\", \"false\")"));
+        String mixin = source("mixin/commands/CommandsMixin.java");
+        assertFalse(state.contains("tryMainInline"));
+        assertFalse(mixin.contains("tryMainInline"));
         assertTrue(state.contains("System.getProperty(\"fabrolia.d12.functions\", \"true\")"));
         assertTrue(state.contains("System.getProperty(\"fabrolia.d12.levelOrder\", \"true\")")
                 || source("regions/CommandLevelOrder.java").contains(
