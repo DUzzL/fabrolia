@@ -18,7 +18,7 @@ final class CommandMainPublicationFailStopWiringTest {
             throws Exception {
         String source = source("common/commands/RegionCommand.java");
         String command = section(source, "literal(\"wedgemain\")",
-                "literal(\"claims\")");
+                "literal(\"softcutlate\")");
         int scheduleCut = command.indexOf("RegionScheduler.runSuccessBodyIfHealthy");
         int schedule = command.indexOf("server.schedule(new net.minecraft.server.TickTask(");
         int callback = command.indexOf("fabrolia$runWedgeMainTask(ms)", schedule);

@@ -110,33 +110,6 @@ class OrderIdWiringTest {
     }
 
     /**
-     * The claims command prints its own call stack. With the feature off its frame must read as in
-     * the base build, {@code lambda$register$80(RegionCommand.java:676)}: no order command may add
-     * a lambda or a line to RegionCommand ahead of it.
-     */
-    @Test
-    void claimsCommandFrameKeepsItsBaseLambdaNameAndLine() throws Exception {
-        var command = compiled(com.axalotl.fabrolia.common.commands.RegionCommand.class);
-        var claims = command.methods.stream().filter(method -> {
-            for (var instruction : method.instructions) {
-                if (instruction instanceof org.objectweb.asm.tree.MethodInsnNode call
-                        && call.name.equals("claimsDump")) return true;
-            }
-            return false;
-        }).toList();
-        assertEquals(1, claims.size());
-        assertEquals("lambda$register$80", claims.getFirst().name);
-        int line = -1;
-        for (var instruction : claims.getFirst().instructions) {
-            if (instruction instanceof org.objectweb.asm.tree.LineNumberNode number) {
-                line = number.line;
-                break;
-            }
-        }
-        assertEquals(676, line);
-    }
-
-    /**
      * FIX10 write landing, feature off: no base class calls the landing gate. Every hook is an
      * order-ID mixin (not applied with {@code -Dfabrolia.orderIds=false}, see the plugin test
      * above), the gate is never constructed, and the pacer, fence, unit and command code runs as

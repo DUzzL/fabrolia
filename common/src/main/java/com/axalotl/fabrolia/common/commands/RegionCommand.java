@@ -4,7 +4,6 @@ import com.axalotl.fabrolia.common.config.FabroliaConfig;
 import com.axalotl.fabrolia.common.platform.PlatformPermission;
 import com.axalotl.fabrolia.common.platform.PlatformUtils;
 import com.axalotl.fabrolia.common.regions.Region;
-import com.axalotl.fabrolia.common.regions.RegionGrid;
 import com.axalotl.fabrolia.common.regions.RegionScheduler;
 import com.axalotl.fabrolia.common.regions.RegionizedServer;
 import com.axalotl.fabrolia.common.regions.FailStops;
@@ -53,8 +52,6 @@ import static net.minecraft.commands.Commands.literal;
 public final class RegionCommand {
 
     private RegionCommand() {}
-
-    private static final int LIST_TOP = 15;
 
     /**
      * Fault-injection and stress subcommands under {@code regions debug} (wedgemain,
@@ -477,7 +474,6 @@ public final class RegionCommand {
                         }));
         LiteralArgumentBuilder<CommandSourceStack> dbg = literal("debug")
                 .requires(PlatformPermission.require("command.regions.toggle", 4));
-        dbg.then(literal("regionlist").executes(ctx -> { list(ctx.getSource()); return 1; }));
         dbg.then(literal("islandsummary").executes(ctx -> { islands(ctx.getSource()); return 1; }));
         dbg.then(literal("islandsraw").requires(PlatformPermission.require("command.regions", 0))
                         .executes(ctx -> {
@@ -515,17 +511,6 @@ public final class RegionCommand {
                             org.slf4j.LoggerFactory.getLogger("fabrolia").info("ISLANDS\n" + out);
                             return 1;
                         }));
-        dbg.then(literal("dump").executes(ctx -> { dump(ctx.getSource()); return 1; }));
-        dbg.then(literal("temporal").executes(ctx -> {
-                    for (net.minecraft.server.level.ServerLevel lvl : ctx.getSource().getServer().getAllLevels()) {
-                        var rsT = com.axalotl.fabrolia.common.regions.RegionScheduler.forLevel(lvl);
-                        if (rsT != null && rsT.asyncActive) {
-                            send(ctx, lvl.dimension().identifier() + ": ",
-                                    com.axalotl.fabrolia.common.regions.TemporalControl.status(rsT), false);
-                        }
-                    }
-                    return 1;
-                }));
         if (DEBUG_COMMANDS) dbg.then(literal("wedgemain").requires(PlatformPermission.require("command.regions", 2))
                 .then(net.minecraft.commands.Commands.argument("ms",
                         net.minecraft.commands.arguments.IntegerArgument.integer(1, 120000))
@@ -544,18 +529,6 @@ public final class RegionCommand {
                                             () -> fabrolia$runWedgeMainTask(ms))));
                             return 1;
                         })));
-        dbg.then(literal("claims").requires(PlatformPermission.require("command.regions", 0))
-                        .executes(ctx -> {
-                            // task #25: retained-claim state on demand — fence
-                            // marks, reentrancy-ledger sizes, full forensics
-                            // (holder identity/aliveness/live stack, site, age)
-                            // for every island whose flag is set.
-                            // The dump prints this frame, including its line number (OrderIdWiringTest).
-                            String out = com.axalotl.fabrolia.common.regions.IslandCommands.claimsDump();
-                            send(ctx, "", out, false);
-                            org.slf4j.LoggerFactory.getLogger("fabrolia").info("[claims]\n{}", out);
-                            return 1;
-                        }));
         if (DEBUG_COMMANDS) dbg.then(literal("failunittail").requires(PlatformPermission.require("command.regions", 2))
                 .then(net.minecraft.commands.Commands.argument("n",
                         net.minecraft.commands.arguments.IntegerArgument.integer(0, 64))
@@ -659,34 +632,6 @@ public final class RegionCommand {
                             send(ctx, "islanddebug: ", hit > 0 ? ("island#" + id + " artificial cost " + ms + "ms") : "island id not found", false);
                             return hit;
                         }))));
-        if (DEBUG_COMMANDS) dbg.then(literal("crossdomain").requires(PlatformPermission.require("command.regions.toggle", 4))
-                        .executes(ctx -> {
-                            // TEST HARNESS ONLY: schedules a deliberately
-                            // ownership-violating block write (island A's
-                            // coordinator writing into island B) to prove the
-                            // detector + fail-closed path end to end.
-                            var server = ctx.getSource().getServer();
-                            for (net.minecraft.server.level.ServerLevel lvl : server.getAllLevels()) {
-                                var rs = com.axalotl.fabrolia.common.regions.RegionScheduler.forLevel(lvl);
-                                if (rs == null || !rs.asyncActive) continue;
-                                var isles = new java.util.ArrayList<>(rs.islandRegistry.islands());
-                                if (isles.size() < 2) continue;
-                                var a = isles.get(0);
-                                var b = isles.get(1);
-                                long bCell = b.cells.iterator().nextLong();
-                                int shift = rs.regionizer().grid.shift + 4;
-                                int bx = ((int) bCell) << shift;
-                                int bz = ((int) (bCell >>> 32)) << shift;
-                                final net.minecraft.core.BlockPos target =
-                                        new net.minecraft.core.BlockPos(bx + 2, 150, bz + 2);
-                                com.axalotl.fabrolia.common.regions.CommandShards.enqueueIslandTask(a, null,
-                                        () -> lvl.setBlock(target, net.minecraft.world.level.block.Blocks.BEDROCK.defaultBlockState(), 3));
-                                send(ctx, "debugcrossdomain: ", "violation scheduled island#" + a.id + " -> island#" + b.id, false);
-                                return 1;
-                            }
-                            send(ctx, "debugcrossdomain: ", "need async + 2 islands", false);
-                            return 0;
-                        }));
         dbg.then(boolToggle("eviction", "idle-region eviction",
                         () -> FabroliaConfig.fabroliaRegionEviction,
                         v -> FabroliaConfig.fabroliaRegionEviction = v));
@@ -1097,83 +1042,6 @@ public final class RegionCommand {
             out.append(InfoText.text(" · " + tag, ChatFormatting.LIGHT_PURPLE));
         }
         return out;
-    }
-
-    private static void list(CommandSourceStack src) {
-        if (requireActive(src)) return;
-        RegionGrid grid = RegionScheduler.grid();
-        int blockShift = (grid != null ? grid.shift : RegionGrid.DEFAULT_SHIFT) + 4;
-
-        for (ServerLevel lvl : src.getServer().getAllLevels()) {
-            RegionizedServer rs = RegionScheduler.forLevel(lvl);
-            if (rs == null) continue;
-            List<Region> regions = rs.snapshot();
-            regions.removeIf(r -> r.entityCount.get() == 0 && r.queue().isEmpty());
-            if (regions.isEmpty()) continue;
-            java.util.IdentityHashMap<Object, Long> entK = new java.util.IdentityHashMap<>();
-            for (Region r : regions) entK.put(r, r.entityCount.get());
-            regions.sort((a, b) -> Long.compare(entK.get(b), entK.get(a)));
-
-            int shown = Math.min(LIST_TOP, regions.size());
-            MutableComponent header = prefix.copy()
-                    .append(Component.literal(lvl.dimension().identifier().toString()).withStyle(ChatFormatting.WHITE))
-                    .append(Component.literal(" — top " + shown + " of " + regions.size()
-                            + " active regions by entities:").withStyle(ChatFormatting.GRAY));
-            src.sendSuccess(() -> header, false);
-
-            for (int i = 0; i < shown; i++) {
-                Region r = regions.get(i);
-                int rx = grid != null ? grid.regionX(r.gridKey) : 0;
-                int rz = grid != null ? grid.regionZ(r.gridKey) : 0;
-                Thread worker = r.currentWorker();
-                long entities = r.entityCount.get();
-
-                MutableComponent line = Component.literal("  #" + r.id).withStyle(ChatFormatting.DARK_AQUA)
-                        .append(Component.literal("  cell[" + rx + "," + rz + "]").withStyle(ChatFormatting.GRAY))
-                        .append(Component.literal(" @ " + (rx << blockShift) + "," + (rz << blockShift))
-                                .withStyle(ChatFormatting.DARK_GRAY))
-                        .append(Component.literal("  " + entities + " ent").withStyle(ChatFormatting.GOLD))
-                        .append(Component.literal("  q" + r.queue().size()).withStyle(ChatFormatting.GRAY))
-                        .append(worker != null
-                                ? Component.literal("  \u2699 " + worker.getName()).withStyle(ChatFormatting.GREEN)
-                                : Component.empty());
-                src.sendSuccess(() -> line, false);
-            }
-        }
-    }
-
-    private static void dump(CommandSourceStack src) {
-        if (requireActive(src)) return;
-        for (ServerLevel lvl : src.getServer().getAllLevels()) {
-            RegionizedServer rs = RegionScheduler.forLevel(lvl);
-            if (rs == null) continue;
-            for (Region r : rs.snapshot()) {
-                long[] chunks = r.snapshotObservedChunks();
-                StringBuilder sb = new StringBuilder();
-                int max = Math.min(chunks.length, 8);
-                for (int i = 0; i < max; i++) {
-                    long pc = chunks[i];
-                    if (i > 0) sb.append(", ");
-                    sb.append('(').append((int) pc).append(',').append((int) (pc >> 32)).append(')');
-                }
-                if (chunks.length > max) sb.append(", …+").append(chunks.length - max);
-                MutableComponent line = Component.literal(
-                        "  " + lvl.dimension().identifier() + " #" + r.id
-                                + " key=" + Long.toHexString(r.gridKey)
-                                + " ent=" + r.entityCount.get()
-                                + " chunks=" + chunks.length
-                                + " [" + sb + "]").withStyle(ChatFormatting.GRAY);
-                src.sendSuccess(() -> line, false);
-            }
-        }
-    }
-
-    private static boolean requireActive(CommandSourceStack src) {
-        if (RegionScheduler.isActive()) return false;
-        src.sendFailure(prefix.copy().append(
-                Component.literal("Region scheduler dormant — enable with /fabrolia regions on")
-                        .withStyle(ChatFormatting.YELLOW)));
-        return true;
     }
 
     /** Physical-Main debug task: atomic entry, then no normal diagnostic tail

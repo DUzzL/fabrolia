@@ -2600,51 +2600,6 @@ public final class IslandCommands {
         return any;
     }
 
-    /** Operator dump for {@code regions debug claims} (task #25): global fence
-     *  marks and reentrancy-ledger sizes, then full forensics for every island
-     *  whose claim flag is currently SET. A healthy idle instant prints only
-     *  transient unit/lane holds; a wedged server prints the leaked claim with
-     *  its holder identity and liveness. */
-    public static String claimsDump() {
-        StringBuilder sb = new StringBuilder(512);
-        GlobalFenceFrame frame = ACTIVE_FENCE;
-        sb.append("MAIN_HELD.size=").append(safeSize(MAIN_HELD));
-        if (frame == null) {
-            sb.append(" globalFence=IDLE");
-        } else {
-            sb.append(" globalFence=").append(frame.phase)
-              .append(" owner=").append(frame.owner.getName())
-              .append(" ownerId=").append(frame.owner.threadId())
-              .append(" claims=").append(safeSize(frame.claims))
-              .append(" intentLevels=").append(safeSize(frame.intentLevels))
-              .append(" ownedLevels=").append(safeSize(frame.ownedLevels));
-        }
-        for (RegionizedServer rs : RegionScheduler.allLevels()) {
-            sb.append('\n').append(rs.level.dimension().identifier())
-              .append(" asyncActive=").append(rs.asyncActive)
-              .append(" mainHoldsAllClaims=").append(rs.mainHoldsAllClaims());
-            int held = 0;
-            for (IslandRegistry.PIsland p : rs.islandRegistry.islands()) {
-                if (p.unitClaim.get()) {
-                    held++;
-                    sb.append("\n  CLAIMED ").append(claimForensics(p));
-                }
-            }
-            if (held == 0) {
-                sb.append(" — no island claims held");
-            }
-        }
-        return sb.toString();
-    }
-
-    private static int safeSize(java.util.ArrayList<?> l) {
-        try {
-            return l.size();
-        } catch (Throwable t) {
-            return -1;
-        }
-    }
-
     /** Publish immediately so no waiter can run a successor before Main sees
      * the first failure. Publication cleanup may be suppressed, never replace
      * the primary which made this generation divergent. */
