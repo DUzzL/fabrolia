@@ -529,43 +529,48 @@ class ReconfigurationDepartureTest {
     }
 
     /**
-     * Seam finding 2A: a departure parked for its late half at {@code /stop}. The late half's
-     * replay waits in the server queue; the settling runs that queue first, so the late half
-     * closes and the departure runs (in vanilla it never waited), followed by the disconnect.
+     * Round-4 review F1 / F3: the stop settling, with a player inside its island turn, runs none
+     * of the unrelated work in the server queue. There the region runtime is already stopped: a
+     * queued task that needs it (a command or a mod's island-API task, here {@code executeAt},
+     * which finds no live flat owner) fail-stops and aborts the settling; a task that re-queues
+     * itself spins while {@code blockingCount} is raised. Vanilla's stop leaves both to its own
+     * later pump. Only A5's own work of the unsettled players is settled; the parked chains run.
      */
     @Test
-    void stopClosesTheLateHalfThroughTheServerQueueAndRunsTheDeparture() throws Exception {
-        try (Fixture f = new Fixture()) {
-            List<String> ran = new ArrayList<>();
-            TestListener between = (TestListener) f.player().connection;
-            f.a5(between).pendingRealLate = f.pendingLate();
-            ReconfigurationDeparture.run(f.server, between, () -> ran.add("departure"), server -> List.of());
-            assertTrue(ran.isEmpty(), "parked behind the late half");
-            serverQueue(f.server).add(new net.minecraft.server.TickTask(0, () -> {
-                ran.add("late half");
-                f.a5(between).pendingRealLate = null;
-            }));
-            long dropped = ReconfigurationDeparture.DROPPED.sum();
-            ReconfigurationDeparture.settleAtServerStop(f.server);
-            assertEquals(List.of("late half", "departure"), ran);
-            assertEquals(dropped, ReconfigurationDeparture.DROPPED.sum(), "nothing dropped");
-            ReconfigurationDeparture.disconnect(between, () -> ran.add("disconnect"));
-            assertEquals(List.of("late half", "departure", "disconnect"), ran);
-        }
-    }
-
-    /** A stop with no player inside a turn and no retained disconnect leaves the queue to vanilla. */
-    @Test
-    void stopWithNothingOpenLeavesTheServerQueueToVanilla() throws Exception {
+    void stopSettlingRunsNoUnrelatedQueuedTask() throws Exception {
         try (Fixture f = new Fixture()) {
             List<String> ran = new ArrayList<>();
             TestListener owed = (TestListener) f.player().connection;
             ReconfigurationDeparture.noteTickOwed(owed);
-            ReconfigurationDeparture.run(f.server, owed, () -> ran.add("departure"), server -> List.of());
-            serverQueue(f.server).add(new net.minecraft.server.TickTask(0, () -> ran.add("mod task")));
+            ReconfigurationDeparture.run(f.server, owed, () -> ran.add("owed departure"), server -> List.of());
+            TestListener between = (TestListener) f.player().connection;
+            f.a5(between).pendingRealLate = f.pendingLate();
+            ReconfigurationDeparture.run(f.server, between, () -> ran.add("between departure"), server -> List.of());
+            java.util.Queue<Runnable> queue = serverQueue(f.server);
+            java.util.concurrent.atomic.AtomicInteger spins = new java.util.concurrent.atomic.AtomicInteger();
+            Runnable[] requeue = new Runnable[1];
+            requeue[0] = () -> {
+                spins.incrementAndGet();
+                queue.add(new net.minecraft.server.TickTask(0, requeue[0]));
+            };
+            queue.add(new net.minecraft.server.TickTask(0, requeue[0]));
+            queue.add(new net.minecraft.server.TickTask(0, () -> {
+                ran.add("island-API task");
+                RegionScheduler.executeAt(f.level, new net.minecraft.world.level.ChunkPos(0, 0),
+                        () -> ran.add("island-API body"));
+            }));
+
             ReconfigurationDeparture.settleAtServerStop(f.server);
-            assertEquals(List.of("departure"), ran, "the queued task waits for vanilla's own stop pump");
-            assertEquals(1, serverQueue(f.server).size());
+
+            Throwable fatal = RegionScheduler.workerFailureOrNull();
+            org.junit.jupiter.api.Assertions.assertAll(
+                    () -> assertEquals(0, spins.get(), "a self-requeueing task does not spin at the stop"),
+                    () -> assertFalse(ran.contains("island-API task"),
+                            "a task needing the stopped runtime does not run"),
+                    () -> assertNull(fatal, "no fail-stop at the stop"),
+                    () -> assertEquals(List.of("owed departure"), ran,
+                            "the owed chain runs; the late half of the fake turn cannot close, so its departure drops"),
+                    () -> assertEquals(2, queue.size(), "both tasks stay for vanilla's own stop"));
         }
     }
 
