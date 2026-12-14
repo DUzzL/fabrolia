@@ -1602,8 +1602,7 @@ public final class IslandCommands {
             Long.getLong("fabrolia.d12.leaseIdleMicros", 1_000L) * 1_000L;
     static final long LEASE_MAX_NANOS =
             Long.getLong("fabrolia.d12.leaseMaxMicros", 10_000L) * 1_000L;
-    static final long LEASE_END_WAIT_NANOS =
-            Long.getLong("fabrolia.d12.leaseEndWaitMicros", 500L) * 1_000L;
+    static final long LEASE_END_WAIT_NANOS = 500_000L;
     /** The lessee spins this long for its body before it parks (Main unparks it). */
     private static final long LEASE_SPIN_NANOS = 10_000L;
 
