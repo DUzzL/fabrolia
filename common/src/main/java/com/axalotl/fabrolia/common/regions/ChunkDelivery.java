@@ -403,6 +403,10 @@ public final class ChunkDelivery {
 
     record PIslandRef(IslandRegistry.PIsland island) {}
 
+    /** A committed send whose loader event is still owed, with the player it was sent to:
+     *  a respawn keeps the listener's session, but not the predecessor's sends. */
+    record SentChunk(LevelChunk chunk, ServerPlayer recipient) {}
+
     // ------------------------------------------------------------------
     // per-player state
     // ------------------------------------------------------------------
@@ -428,7 +432,7 @@ public final class ChunkDelivery {
         final ArrayDeque<Batch> outstanding = new ArrayDeque<>();
         /** Main-only: chunks whose send committed and whose loader event
          *  (NeoForge ChunkWatchEvent.Sent) still waits for the owner's claim. */
-        final ArrayList<LevelChunk> pendingChunkSent = new ArrayList<>();
+        final ArrayList<SentChunk> pendingChunkSent = new ArrayList<>();
         /** At most one offered batch awaits real EventLoop completion/Main commit. */
         volatile BatchPublication activePublication;
         volatile boolean closed;
@@ -517,6 +521,8 @@ public final class ChunkDelivery {
         private static final int DISCARDED = 8;
 
         final PlayerState owner;
+        /** The listener's player when this batch was selected (sendNextChunks). */
+        final ServerPlayer recipient;
         final Reservation[] reservations;
         final Reservation[] admitted;
         final Rec[] admittedRecords;
@@ -526,9 +532,10 @@ public final class ChunkDelivery {
         int state = PREPARED;
         Throwable failure;
 
-        BatchPublication(PlayerState owner, Reservation[] reservations,
+        BatchPublication(PlayerState owner, ServerPlayer recipient, Reservation[] reservations,
                          boolean injectStartFailure, boolean injectFullFailure) {
             this.owner = owner;
+            this.recipient = recipient;
             this.reservations = reservations;
             this.admitted = new Reservation[reservations.length];
             this.admittedRecords = new Rec[reservations.length];
@@ -812,7 +819,9 @@ public final class ChunkDelivery {
                         owner.bytesEnqueued += bytesCommit;
                         owner.lastFullSendNanos = nanosCommit;
                         owner.batches++;
-                        for (LevelChunk sent : sentChunks) owner.pendingChunkSent.add(sent);
+                        for (LevelChunk sent : sentChunks) {
+                            owner.pendingChunkSent.add(new SentChunk(sent, recipient));
+                        }
                         state = APPLIED;
                         owner.activePublication = null;
                     });
@@ -916,13 +925,21 @@ public final class ChunkDelivery {
     // Stage 1: tracking decisions (main thread, from the sender mixin)
     // ------------------------------------------------------------------
     /**
-     * The listener's session, created atomically on first use. Main's ready
-     * callback and an island's move can both be first for a fresh login; a
-     * plain get-then-put would let the later put discard the earlier marks.
+     * Session lifecycle (one session per play listener):
+     * <ul>
+     * <li>Created only by {@link #beginTrackingLevel} on physical Main, at the
+     *     listener's first ChunkMap membership. Every vanilla mark path
+     *     (applyChunkTrackingView, onChunkReadyToSend, move) needs that
+     *     membership first, so a mark never creates a session.</li>
+     * <li>Retired by {@link #quit} (onDisconnect, reconfiguration, server stop),
+     *     which sets the listener's tombstone before removing the session.</li>
+     * <li>Every other entry point only looks the session up. No session means a
+     *     late callback of a retired listener (ignored) or a broken invariant
+     *     (fail loud); the tombstone tells the two apart.</li>
+     * </ul>
      */
-    public static PlayerState join(ServerPlayer p) {
-        return PLAYERS.computeIfAbsent(p.connection,
-                ignored -> new PlayerState(p, CONN_GENS.incrementAndGet()));
+    private static boolean retired(ServerGamePacketListenerImpl listener) {
+        return ((FabroliaDeliveryListener) listener).fabrolia$deliveryRetired();
     }
 
     /**
@@ -937,10 +954,24 @@ public final class ChunkDelivery {
         quit(p);
     }
 
+    /**
+     * The listener's teardown. It retires the session of {@code p.connection}
+     * whichever player that session is bound to: a session belongs to its
+     * listener, and a teardown that skipped a mismatching player would leak it
+     * (e.g. a respawn that failed after the replacement joined its map, then
+     * disconnected with the listener still naming the old player). A successor
+     * listener under the same UUID keeps its own session.
+     */
     public static void quit(ServerPlayer p) {
-        // Only this listener's own session: a successor under the same UUID is not ours.
-        PlayerState ps = PLAYERS.remove(p.connection);
+        ServerGamePacketListenerImpl listener = p.connection;
+        // Tombstone first: whoever observes the removal below also observes it.
+        ((FabroliaDeliveryListener) listener).fabrolia$markDeliveryRetired();
+        PlayerState ps = PLAYERS.remove(listener);
         if (ps == null) return;
+        retireSession(ps);
+    }
+
+    private static void retireSession(PlayerState ps) {
         ps.closed = true;
         BatchPublication publication = ps.activePublication;
         if (publication != null) {
@@ -950,7 +981,8 @@ public final class ChunkDelivery {
         // arbitrates against concurrent reservation/enqueue; refs release on
         // the winning edge only. A currently running EventLoop publication
         // observes closed at its terminal edge and releases its retained
-        // reservation references without publishing a success intent.
+        // reservation references without publishing a success intent. A mark
+        // racing this sweep re-checks closed after its insert (track).
         for (Rec r : ps.records.values()) {
             retire(r, St.CANCELLED);
         }
@@ -959,48 +991,55 @@ public final class ChunkDelivery {
         ps.outstanding.clear(); // connection gone: obligations die with it
     }
 
-    /** null only for a late callback of a session that already left the world
-     *  (disconnect or reconfiguration); such a player must not create a state. */
-    private static PlayerState ps(ServerPlayer p) {
-        PlayerState ps = PLAYERS.get(p.connection);
-        if (ps != null) return ps;
-        if (!p.hasDisconnected()) diag("session created by a mark, not by beginTrackingLevel", p);
-        return p.hasDisconnected() ? null : join(p);
-    }
-
-    // DIAG (p5cx): report paths that a lookup-only design would have to reject.
-    private static final java.util.Set<Object> DIAG_SEEN = ConcurrentHashMap.newKeySet();
-
-    private static void diag(String what, ServerPlayer p) {
-        if (DIAG_SEEN.add(what + '|' + System.identityHashCode(p.connection))) {
-            LOGGER.warn("[p5cx-diag] {} player={} thread={}", what, p.getName().getString(),
-                    Thread.currentThread().getName(), new Throwable("p5cx-diag stack"));
+    /**
+     * Server stop (SERVER_STOPPING, also after a fail-stopped stop): retire every
+     * session and the stress harness. Carpet's fake players never reach
+     * onDisconnect at shutdown (their connection has no packet listener), and a
+     * stop that fails before vanilla's disconnects leaves real ones behind too;
+     * without this the static map would pin listener, player, level and server
+     * across an in-JVM restart. Vanilla's later shutdown disconnects find the
+     * tombstone and change nothing.
+     */
+    public static void retireAllForServerStop() {
+        stressPlayer = null;
+        for (ServerGamePacketListenerImpl listener : PLAYERS.keySet()) {
+            ((FabroliaDeliveryListener) listener).fabrolia$markDeliveryRetired();
+            PlayerState ps = PLAYERS.remove(listener);
+            if (ps != null) retireSession(ps);
         }
     }
 
     /**
-     * Publish the destination before releasing the player's ordered handoff. The join's
-     * view update can be deferred or find no ready chunks; the first mark may then be
-     * a teleport acknowledgement replayed by the island. Respawn keeps the sender.
+     * The listener's ChunkMap membership (updatePlayerStatus(player, true), in the
+     * membership body; a captured Nether join reaches it in the ordered Main tail).
+     * Creates the session on its first call, and on later calls publishes the
+     * destination before releasing the player's ordered handoff. The join's view
+     * update can be deferred or find no ready chunks; the first mark may then be a
+     * teleport acknowledgement replayed by the island. Respawn keeps the listener,
+     * so it keeps the session and rebinds it to the new player here.
      */
     public static void beginTrackingLevel(ServerPlayer player, ServerLevel level) {
-        if (player.level() != level) {
-            diag(PLAYERS.get(player.connection) == null
-                    ? "beginTrackingLevel level mismatch without a session"
-                    : "beginTrackingLevel level mismatch with a session", player);
-            return;
-        }
-        // Membership is the session's first Main edge: create it here, before any mark.
-        if (PLAYERS.get(player.connection) == null) {
-            if (player.hasDisconnected()) diag("beginTrackingLevel creates a session for a disconnected player", player);
+        ServerGamePacketListenerImpl listener = player.connection;
+        // Vanilla would fail on the first mark of a player without a listener;
+        // there is nothing to deliver to.
+        if (listener == null) return;
+        PlayerState ps = PLAYERS.get(listener);
+        if (ps == null) {
+            // A membership replayed after the listener left the world (disconnect,
+            // reconfiguration, stop), e.g. from a Nether reservation's outbox, must not
+            // resurrect it. Its marks find the tombstone (or the disconnected player).
+            if (retired(listener) || player.hasDisconnected()) return;
             if (!RegionalPlayerEntityTicksV2.isPhysicalServerThread(level.getServer())) {
-                diag("beginTrackingLevel creates a session off physical Main", player);
+                throw new IllegalStateException("chunk-delivery session created off physical Main");
             }
+            // Born in the player's level, also when this membership is not that level.
+            ps = PLAYERS.computeIfAbsent(listener,
+                    ignored -> new PlayerState(player, CONN_GENS.incrementAndGet()));
         }
-        PlayerState ps = join(player);
+        if (player.level() != level) return;
         if (ps.level != level) changeLevel(ps, level);
         ps.player = player;
-        if (player.connection != null && (Object) player.connection.chunkSender instanceof FabroliaSenderPlayer sender) {
+        if ((Object) listener.chunkSender instanceof FabroliaSenderPlayer sender) {
             sender.fabrolia$setPlayer(player);
         }
     }
@@ -1034,9 +1073,15 @@ public final class ChunkDelivery {
 
     /** Same-level marks are per-key transactions; only physical Main may switch levels. */
     public static void track(ServerPlayer p, LevelChunk chunk) {
-        PlayerState ps = ps(p);
-        // Stale only: a retired session, or a respawned player's predecessor.
-        if (ps == null || ps.closed || ps.player != p) return;
+        PlayerState ps = PLAYERS.get(p.connection);
+        if (ps == null) {
+            // A late callback of a retired listener: nothing to deliver to.
+            if (retired(p.connection)) return;
+            throw new IllegalStateException("chunk-delivery mark for a listener whose ChunkMap membership"
+                    + " never began a session: player " + p.getUUID() + " at " + chunk.getPos());
+        }
+        // Stale only: a retiring session, or a respawned player's predecessor.
+        if (ps.closed || ps.player != p) return;
         ServerLevel lvl = (ServerLevel) chunk.getLevel();
         if (ps.level != lvl) {
             // A late ready notification from the previous map cannot switch the epoch back.
@@ -1060,6 +1105,14 @@ public final class ChunkDelivery {
             return next;
         });
         ps.candidates.changed();
+        if (ps.closed) {
+            // quit's sweep may have passed this key before the insert: retire the
+            // record here (retire() is exactly-once, so a sweep that saw it is fine).
+            retire(r, St.CANCELLED);
+            ps.records.compute(key, (ignored, current) -> current == r ? null : current);
+            ps.candidates.changed();
+            return;
+        }
         if (replacedLive[0]) {
             ps.replaced.incrementAndGet();
         }
@@ -1086,7 +1139,14 @@ public final class ChunkDelivery {
     private static boolean untrack(ServerPlayer p, long chunkKey, ChunkPos forgetPos) {
         PlayerState ps = PLAYERS.get(p.connection);
         if (ps == null) return false;
-        if (ps.player != p) diag("drop for a player that is not the session's player", p);
+        if (ps.player != p) {
+            // Vanilla 26.4 drops only from applyChunkTrackingView; a respawn removes the
+            // old player from its map (all its drops) before the replacement exists and
+            // rebinds here. A later drop of the predecessor would cancel the new
+            // player's record (and Forget it while the old player is alive).
+            throw new IllegalStateException("chunk-delivery drop for a respawned player's predecessor: player "
+                    + p.getUUID() + " at " + (forgetPos != null ? forgetPos : ChunkPos.unpack(chunkKey)));
+        }
         ClientboundForgetLevelChunkPacket forget = forgetPos != null && p.isAlive()
                 ? new ClientboundForgetLevelChunkPacket(forgetPos) : null;
         boolean[] removed = new boolean[1];
@@ -1125,12 +1185,15 @@ public final class ChunkDelivery {
     /** Movement burst boundary: one generation per tracking update batch. */
     public static void bumpTrackingGen(ServerPlayer p) {
         PlayerState ps = PLAYERS.get(p.connection);
-        if (ps != null) ps.trackingGen.incrementAndGet();
+        // Only the stress harness calls this; a respawned predecessor no longer owns the view.
+        if (ps != null && ps.player == p) ps.trackingGen.incrementAndGet();
     }
 
     /** Vanilla isPending gate: excluded from increment broadcasts until the
      *  receipt-gated full batch is ordered ahead of them (the enqueue flip +
-     *  generation fence make that hand-off lossless). */
+     *  generation fence make that hand-off lossless). Listener-scoped like
+     *  vanilla's {@code PlayerChunkSender.isPending(long)}, which has no player:
+     *  {@code p} only names the sender's listener, so no player identity check. */
     public static boolean isPending(ServerPlayer p, long chunkKey) {
         PlayerState ps = PLAYERS.get(p.connection);
         if (ps == null || ps.awaitingAdmission.get() == 0) return false;
@@ -1411,14 +1474,17 @@ public final class ChunkDelivery {
      * chunk's block entities). Fired in send order under the chunk owner's claim,
      * taken only when free: a busy island keeps the rest for the next pass, so
      * the sender never waits for a running unit (audit A-12). A chunk the player
-     * no longer tracks is dropped.
+     * no longer tracks is dropped, and so is one sent to a respawned player's
+     * predecessor: the respawn retired that view, and the new player gets the
+     * event with its own send.
      */
     private static void fireChunkSentEvents(PlayerState ps, ServerPlayer p, ServerLevel level) {
         RegionizedServer rs = RegionScheduler.forLevel(level);
         while (!ps.pendingChunkSent.isEmpty()) {
-            LevelChunk chunk = ps.pendingChunkSent.getFirst();
+            SentChunk sent = ps.pendingChunkSent.getFirst();
+            LevelChunk chunk = sent.chunk();
             long key = chunk.getPos().pack();
-            if (chunk.getLevel() != level || !ps.records.containsKey(key)) {
+            if (sent.recipient() != p || chunk.getLevel() != level || !ps.records.containsKey(key)) {
                 ps.pendingChunkSent.removeFirst();
                 continue;
             }
@@ -1504,7 +1570,7 @@ public final class ChunkDelivery {
         BatchPublication[] publicationSlot = new BatchPublication[1];
         try {
             RegionScheduler.runSuccessBodyIfHealthy(() ->
-                    publicationSlot[0] = new BatchPublication(ps,
+                    publicationSlot[0] = new BatchPublication(ps, p,
                             reservations.toArray(Reservation[]::new),
                             fault("failstart"), fault("failenqueue")));
         } catch (Throwable constructionFailure) {
@@ -1835,11 +1901,14 @@ public final class ChunkDelivery {
     private static long baseCancelled, baseCreated, baseEnqueued, baseBatches;
 
     public static String stressStart(ServerPlayer p, int blocksPerSec, int seconds, long seed) {
+        PlayerState ps = PLAYERS.get(p.connection);
+        if (ps == null || ps.closed || ps.player != p) {
+            return "stresstp: " + p.getUUID() + " has no chunk-delivery session";
+        }
         stressPlayer = p;
         stressSeed = seed;
         stressTicksLeft = seconds * 20;
         stressBlocksPerTick = Math.max(1, blocksPerSec / 20);
-        PlayerState ps = ps(p);
         baseCancelled = ps.cancelled.get();
         baseCreated = ps.created.get();
         baseEnqueued = ps.enqueued;
