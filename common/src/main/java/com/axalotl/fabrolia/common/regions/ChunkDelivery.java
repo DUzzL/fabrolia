@@ -964,7 +964,18 @@ public final class ChunkDelivery {
     private static PlayerState ps(ServerPlayer p) {
         PlayerState ps = PLAYERS.get(p.connection);
         if (ps != null) return ps;
+        if (!p.hasDisconnected()) diag("session created by a mark, not by beginTrackingLevel", p);
         return p.hasDisconnected() ? null : join(p);
+    }
+
+    // DIAG (p5cx): report paths that a lookup-only design would have to reject.
+    private static final java.util.Set<Object> DIAG_SEEN = ConcurrentHashMap.newKeySet();
+
+    private static void diag(String what, ServerPlayer p) {
+        if (DIAG_SEEN.add(what + '|' + System.identityHashCode(p.connection))) {
+            LOGGER.warn("[p5cx-diag] {} player={} thread={}", what, p.getName().getString(),
+                    Thread.currentThread().getName(), new Throwable("p5cx-diag stack"));
+        }
     }
 
     /**
@@ -973,8 +984,19 @@ public final class ChunkDelivery {
      * a teleport acknowledgement replayed by the island. Respawn keeps the sender.
      */
     public static void beginTrackingLevel(ServerPlayer player, ServerLevel level) {
-        if (player.level() != level) return;
+        if (player.level() != level) {
+            diag(PLAYERS.get(player.connection) == null
+                    ? "beginTrackingLevel level mismatch without a session"
+                    : "beginTrackingLevel level mismatch with a session", player);
+            return;
+        }
         // Membership is the session's first Main edge: create it here, before any mark.
+        if (PLAYERS.get(player.connection) == null) {
+            if (player.hasDisconnected()) diag("beginTrackingLevel creates a session for a disconnected player", player);
+            if (!RegionalPlayerEntityTicksV2.isPhysicalServerThread(level.getServer())) {
+                diag("beginTrackingLevel creates a session off physical Main", player);
+            }
+        }
         PlayerState ps = join(player);
         if (ps.level != level) changeLevel(ps, level);
         ps.player = player;
@@ -1064,6 +1086,7 @@ public final class ChunkDelivery {
     private static boolean untrack(ServerPlayer p, long chunkKey, ChunkPos forgetPos) {
         PlayerState ps = PLAYERS.get(p.connection);
         if (ps == null) return false;
+        if (ps.player != p) diag("drop for a player that is not the session's player", p);
         ClientboundForgetLevelChunkPacket forget = forgetPos != null && p.isAlive()
                 ? new ClientboundForgetLevelChunkPacket(forgetPos) : null;
         boolean[] removed = new boolean[1];
