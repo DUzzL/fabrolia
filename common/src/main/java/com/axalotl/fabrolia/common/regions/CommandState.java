@@ -341,7 +341,7 @@ public final class CommandState {
      * <ol>
      *   <li>Landing ({@link LandingGate#commandStateLandingBegins}): a head write (scheduled
      *   function) or tail write (marked Main command) lands on a common island boundary as in
-     *   FIX10 (W2 sync, at most {@code fabrolia.landing.syncMs}); a Main-resident {@code #tick}
+     *   FIX10 (W2 sync, at most {@link LandingGate#SYNC_NANOS}); a Main-resident {@code #tick}
      *   root lands as a head write without W2 (FIX11 c2 B, {@link LandingGate}).</li>
      *   <li>Claims: every island that can run command-state commands inline, i.e. each level's
      *   command island ({@link CouplingGroups#isCommandIsland}) and every island that ran one in
