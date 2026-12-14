@@ -328,6 +328,19 @@ public final class NetherPortalPlayerAccess {
         return deferListenerExit(listener, reconfiguration, true);
     }
 
+    /** True while a disconnect of {@code listener} waits in its entered Nether transfer. */
+    static boolean disconnectDeferred(ServerGamePacketListenerImpl listener) {
+        if (!(listener instanceof AsyncIslandListenerAccess access)) return false;
+        var state = access.fabrolia$asyncIslandPlayerState();
+        if (state == null) return false;
+        PlayerReservation token;
+        synchronized (state) { token = state.netherReservation; }
+        if (token == null) return false;
+        synchronized (token.reservation) {
+            return token.reservation.disconnectAccepted(listener);
+        }
+    }
+
     private static boolean deferListenerExit(ServerGamePacketListenerImpl listener, Runnable body,
                                              boolean reconfiguration) {
         if (!(listener instanceof AsyncIslandListenerAccess access)) return false;
@@ -1090,7 +1103,9 @@ public final class NetherPortalPlayerAccess {
          * Caller holds this monitor. Accepts a listener's disconnect or reconfiguration body for
          * delivery after the metadata tail, or returns false when it must run now: the
          * reservation is terminal or not yet entered, or this exact listener's deferred body is
-         * being delivered (its re-entry). A second body of the same kind fails loud.
+         * being delivered (its re-entry). A second body of the same kind fails loud: a second
+         * reconfiguration request is dropped before it ({@code ReconfigurationDeparture.admit}), and a
+         * listener disconnects once.
          */
         boolean acceptListenerExit(ServerGamePacketListenerImpl listener, Runnable body,
                                    boolean reconfiguration) {
@@ -1108,6 +1123,11 @@ public final class NetherPortalPlayerAccess {
             }
             disconnectOrder.add(deferred);
             return true;
+        }
+
+        /** Caller holds this monitor. */
+        boolean disconnectAccepted(ServerGamePacketListenerImpl listener) {
+            return disconnects.containsKey(listener);
         }
 
         private void deliverDisconnects() {

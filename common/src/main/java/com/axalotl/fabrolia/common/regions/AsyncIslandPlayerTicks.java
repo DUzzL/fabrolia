@@ -1590,6 +1590,26 @@ public final class AsyncIslandPlayerTicks {
                 && state.mainDisconnectOrigin == MainDisconnectOrigin.PHYSICAL_MAIN;
     }
 
+    /**
+     * ReconfigurationDeparture: true while {@code listener}'s player is between the early and the
+     * late half of an island turn (through any Main replay of that late half). Read-only.
+     */
+    static boolean lateHalfPending(ServerGamePacketListenerImpl listener) {
+        if (!(listener instanceof AsyncIslandListenerAccess access)) return false;
+        PlayerState state = access.fabrolia$asyncIslandPlayerState();
+        if (state == null) return false;
+        synchronized (state) {
+            return state.pendingRealLate != null;
+        }
+    }
+
+    /** ReconfigurationDeparture: true once a Main disconnect of {@code listener} was accepted. Read-only. */
+    static boolean disconnectPending(ServerGamePacketListenerImpl listener) {
+        if (!(listener instanceof AsyncIslandListenerAccess access)) return false;
+        PlayerState state = access.fabrolia$asyncIslandPlayerState();
+        return state != null && state.mainDisconnectPending;
+    }
+
     /** Main must not enter the same tracker while an island/handoff owns it. */
     static boolean shouldDeferTrackingPublication(ServerPlayer player,
                                                    IslandRegistry.PIsland island) {
