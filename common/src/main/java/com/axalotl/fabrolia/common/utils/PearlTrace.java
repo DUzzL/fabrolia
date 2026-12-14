@@ -74,6 +74,18 @@ public final class PearlTrace {
         return n;
     }
 
+    private static final java.util.function.Predicate<net.minecraft.world.level.entity.EntitySection<?>>
+            HAS_LIVE_PEARL = PearlTrace::hasLivePearl;
+
+    private static boolean hasLivePearl(net.minecraft.world.level.entity.EntitySection<?> section) {
+        for (Object ea : ((PearlSectionScan.Section) section).fabrolia$entities()) {
+            if (ea instanceof ThrownEnderpearl pearl && !pearl.isRemoved()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /** Live (loaded, not removed) pearl in the chunk's section storage —
      *  the liveness source for {@code PearlTicketHold}. Early-exit; never
      *  throws. Section storage (not the owner's pearl registry) is the
@@ -91,16 +103,8 @@ public final class PearlTrace {
                 .fabrolia$entityManager();
         var storage = ((com.axalotl.fabrolia.common.parallelised.utils.TickingChunksAccess) em)
                 .fabrolia$sectionStorage();
-        for (var section : storage.getExistingSectionsInChunk(packedChunkPos).toList()) {
-            var found = new boolean[1];
-            section.getEntities().forEach(ea -> {
-                if (!found[0] && ea instanceof ThrownEnderpearl pearl && !pearl.isRemoved()) {
-                    found[0] = true;
-                }
-            });
-            if (found[0]) {
-                return true;
-            }
+        if (((PearlSectionScan.Storage) storage).fabrolia$anySectionInChunk(packedChunkPos, HAS_LIVE_PEARL)) {
+            return true;
         }
         // A clean weak section-list miss can still happen during a concurrent
         // section transfer. The successful-PESM-add index is maintained through
@@ -120,16 +124,21 @@ public final class PearlTrace {
                     .fabrolia$entityManager();
             var storage = ((com.axalotl.fabrolia.common.parallelised.utils.TickingChunksAccess) em)
                     .fabrolia$sectionStorage();
+            var scan = (PearlSectionScan.Storage) storage;
+            // The normal case: no live pearl. The capture-free test allocates no list or stream.
+            if (!scan.fabrolia$anySectionInChunk(packedChunkPos, HAS_LIVE_PEARL)) {
+                return "";
+            }
             StringBuilder sb = new StringBuilder();
             int[] found = {0};
-            for (var section : storage.getExistingSectionsInChunk(packedChunkPos).toList()) {
-                section.getEntities().forEach(ea -> {
+            scan.fabrolia$anySectionInChunk(packedChunkPos, section -> {
+                for (Object ea : ((PearlSectionScan.Section) section).fabrolia$entities()) {
                     if (!(ea instanceof ThrownEnderpearl pearl) || pearl.isRemoved()) {
-                        return;
+                        continue;
                     }
                     found[0]++;
                     if (found[0] > MAX_LISTED) {
-                        return;
+                        continue;
                     }
                     String owner;
                     try {
@@ -142,8 +151,9 @@ public final class PearlTrace {
                             .append(pearl.getUUID())
                             .append('@').append(pearl.blockPosition().toShortString())
                             .append("(owner ").append(owner).append(')');
-                });
-            }
+                }
+                return false;
+            });
             if (found[0] > MAX_LISTED) {
                 sb.append(" (+").append(found[0] - MAX_LISTED).append(" more)");
             }
