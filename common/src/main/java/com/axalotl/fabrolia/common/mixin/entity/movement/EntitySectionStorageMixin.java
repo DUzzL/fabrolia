@@ -4,13 +4,16 @@ import com.axalotl.fabrolia.api.fastutil.ConcurrentLongSortedSet;
 import com.axalotl.fabrolia.api.fastutil.Long2ObjectConcurrentHashMap;
 import com.axalotl.fabrolia.common.regions.CopperSectionAccess;
 import com.axalotl.fabrolia.common.regions.DiskSectionAttachments;
+import com.axalotl.fabrolia.common.utils.PearlSectionScan;
 import com.llamalad7.mixinextras.injector.ModifyExpressionValue;
 import com.llamalad7.mixinextras.injector.ModifyReturnValue;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import it.unimi.dsi.fastutil.longs.Long2ObjectMap;
+import it.unimi.dsi.fastutil.longs.LongIterator;
 import it.unimi.dsi.fastutil.longs.LongSortedSet;
 import net.minecraft.core.SectionPos;
+import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.entity.EntityAccess;
 import net.minecraft.world.level.entity.EntitySection;
 import net.minecraft.world.level.entity.EntitySectionStorage;
@@ -24,11 +27,13 @@ import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 import java.util.Objects;
+import java.util.function.Predicate;
 import java.util.stream.LongStream;
 import java.util.stream.Stream;
 
 @Mixin(value = EntitySectionStorage.class)
-public abstract class EntitySectionStorageMixin<T extends EntityAccess> implements DiskSectionAttachments.Access {
+public abstract class EntitySectionStorageMixin<T extends EntityAccess>
+        implements DiskSectionAttachments.Access, PearlSectionScan.Storage {
 
     @Shadow
     @Final
@@ -61,6 +66,21 @@ public abstract class EntitySectionStorageMixin<T extends EntityAccess> implemen
         ConcurrentLongSortedSet newIds = new ConcurrentLongSortedSet();
         newIds.addAll(this.sectionIds);
         this.sectionIds = newIds;
+    }
+
+    @Override
+    public boolean fabrolia$anySectionInChunk(long packedChunkPos, Predicate<EntitySection<?>> test) {
+        int x = ChunkPos.getX(packedChunkPos);
+        int z = ChunkPos.getZ(packedChunkPos);
+        LongIterator it = this.sectionIds.subSet(SectionPos.asLong(x, 0, z), SectionPos.asLong(x, -1, z) + 1L)
+                .iterator();
+        while (it.hasNext()) {
+            EntitySection<T> section = this.sections.get(it.nextLong());
+            if (section != null && test.test(section)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     @ModifyReturnValue(method = "createSection", at = @At("RETURN"), require = 1)

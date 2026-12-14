@@ -3,6 +3,7 @@ package com.axalotl.fabrolia.common.mixin.entity.movement;
 import com.axalotl.fabrolia.common.parallelised.utils.SpawnIndex;
 import com.axalotl.fabrolia.common.regions.CopperSectionAccess;
 import com.axalotl.fabrolia.common.regions.RegionizedServer;
+import com.axalotl.fabrolia.common.utils.PearlSectionScan;
 import com.llamalad7.mixinextras.injector.ModifyReturnValue;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.util.ClassInstanceMultiMap;
@@ -38,7 +39,8 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
  * Removal stays event-driven (stopTracking + census purge).
  */
 @Mixin(value = EntitySection.class, priority = 900)
-public abstract class EntitySectionAddIndexMixin<T extends EntityAccess> implements CopperSectionAccess {
+public abstract class EntitySectionAddIndexMixin<T extends EntityAccess>
+        implements CopperSectionAccess, PearlSectionScan.Section {
 
     @Shadow
     private Visibility chunkStatus;
@@ -50,6 +52,11 @@ public abstract class EntitySectionAddIndexMixin<T extends EntityAccess> impleme
     // Null in every section that has never contained a server copper golem. Do not walk or
     // populate a native class bucket on a visibility change in those sections.
     @Unique private ServerLevel fabrolia$copperLevel;
+
+    @Override
+    public Iterable<?> fabrolia$entities() {
+        return this.storage;
+    }
 
     @Inject(method = "<init>", at = @At("RETURN"))
     private void fabrolia$initCopperLock(CallbackInfo ci) {
