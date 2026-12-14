@@ -262,6 +262,19 @@ public abstract class ChunkMapTrackedEntityMixin
     }
 
     @Override
+    public synchronized void fabrolia$commitStagedPairingNow(ServerPlayer viewer) {
+        com.axalotl.fabrolia.common.regions.IslandPendingPairing pending =
+                this.fabrolia$pendingIslandPairings.remove(viewer);
+        if (pending == null) return;
+        this.fabrolia$publishStagedMembershipWork();
+        // A staged add is dropped: the viewer leaves before it was ever shown the entity.
+        if (pending.intent() == com.axalotl.fabrolia.common.regions.IslandPendingPairing.Intent.REMOVE
+                && pending.matchesRemovalPlayer(viewer)) {
+            this.fabrolia$removeCapturedPairing(pending);
+        }
+    }
+
+    @Override
     public synchronized void fabrolia$commitIslandPairings() {
         // Nothing staged: provably a no-op. Do not publish an in-flight commit,
         // which would make every tail publication defeat the tracker tick's filter.

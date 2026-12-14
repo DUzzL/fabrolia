@@ -33,6 +33,13 @@ public interface IslandTrackedEntityAccess {
     /** Cancels an uncommitted viewer even though it was never in seenBy. */
     void fabrolia$cancelIslandPairing(ServerPlayer player);
 
+    /**
+     * Applies {@code viewer}'s staged record at once instead of at the owner's tail: a REMOVE runs
+     * the transformed vanilla removePlayer now, a PRESENT is dropped. Only for a viewer leaving for
+     * the configuration phase, on physical Main inside its all-island fence.
+     */
+    void fabrolia$commitStagedPairingNow(ServerPlayer viewer);
+
     /** Refresh cache first, then atomically expose viewer and send its bundle. */
     void fabrolia$commitIslandPairings();
 
