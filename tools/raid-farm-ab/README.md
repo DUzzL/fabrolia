@@ -19,7 +19,7 @@ timing.
   job-site memories, path candidates, activities and selected raid). Codec loads
   compare registry encounter order with a fresh native fastutil table populated
   from the same serialized IDs. It changes no behaviour.
-- `wireclient.py`: thread-based client on top of `tools/stand/perf-wire-client.py`
+- `wireclient.py`: thread-based client on top of `perf_wire_client.py`
   (adds attack, interact, punch and entity tracking).
 - `run_farm_ab.py`: builds `build/raid-farm-ab/NAME`, flips the farm lever with a
   short-lived Carpet bot, logs the client in, operates the farm and samples

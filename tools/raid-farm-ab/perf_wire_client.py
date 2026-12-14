@@ -1,52 +1,11 @@
 #!/usr/bin/env python3
-"""Disposable 26.3/protocol 777 TCP client. Standard library; no physics engine.
-
-Only launch as a child of native-controller.py's isolated _control process.
-Requires FABROLIA_NATIVE_BURST_ISOLATED=loopback-only, literal localhost or
-127.0.0.1, port 25935. Always connects numerically to 127.0.0.1 (no DNS).
-
-stdin: one JSON object per line, with cmd and optional correlation id.
-  {"cmd":"ready"} -> current received teleport position, or not_ready.
-  {"cmd":"move","kind":"PosRot","x":0,"y":80,"z":0,"yaw":0,
-   "pitch":0,"onGround":false,"horizontalCollision":false}
-  kind is exactly Pos, Rot, PosRot, or StatusOnly. Only relevant numeric fields
-  are required. Both booleans are always required; no hidden movement defaults.
-  {"cmd":"input","forward":true} (other six input bits default false)
-  {"cmd":"use-item","hand":"MAIN_HAND","sequence":1,"yaw":0,"pitch":0}
-  {"cmd":"release-use-item","sequence":2} emits native PLAYER_ACTION RELEASE_USE_ITEM.
-  {"cmd":"use-on-block","hand":"MAIN_HAND","sequence":2,
-   "blockX":0,"blockY":79,"blockZ":0,"face":"UP",
-   "hitX":0.5,"hitY":1.0,"hitZ":0.5,"inside":false,"worldBorderHit":false}
-  hitXYZ are block-relative offsets, exactly the native wire float fields.
-  {"cmd":"tick-end"} emits the native unit packet, not a simulated tick.
-  {"cmd":"close"} closes transport; stdin EOF also closes transport.
-
-Explicit malformed movement/use float test: add "malformed":true and encode
-"NaN", "Infinity", or "-Infinity" as JSON strings. Bare nonstandard JSON
-NaN/Infinity is rejected. Finite fields are never clamped/normalized.
-
-Every sent record means ONLY sendall completed, never gameplay success.
-ready means play LOGIN + PLAYER_POSITION received and corresponding teleport
-confirmation (with the resulting pose) and PLAYER_LOADED sent. There is no server teleport-confirm
-ACK packet and no movement ACK. native_position is the latest server teleport,
-NOT a claim that subsequent movement was accepted. Relative teleports resolve
-against client_reference (last finite commanded pose), with raw values retained.
-Probe callbacks/server receipts, not this client, prove gameplay and scheduling.
-
-Exact primary evidence and complete registration map: native-wire-*.javap.txt
-and native-wire-map.json alongside this file (not required at runtime).
-"""
-import argparse
+"""Minimal 26.3/protocol 777 TCP codec and handshake client for raid-farm-ab."""
 import base64
 import hashlib
 import json
 import math
-import os
-import re
-import select
 import socket
 import struct
-import sys
 import time
 import uuid
 import zlib
@@ -100,7 +59,7 @@ QUIET_EVENTS = {'received', 'sent'}
 # 26.3 play ids: 6 BLOCK_ENTITY_DATA, 7 BLOCK_EVENT, 8 BLOCK_UPDATE, 86 SECTION_BLOCKS_UPDATE
 BLOCK_PACKET_IDS = (6, 7, 8, 86)
 BLOCK_COUNTS = {}
-BLOCK_LAST = [0.0]  # perf stand: per-packet events would flood stdout
+BLOCK_LAST = [0.0]
 
 
 def emit(event, **fields):
@@ -175,35 +134,6 @@ class Reader:
             raise ValueError('Unconsumed bytes in implemented native codec')
 
 
-def boolean(command, field, default=None):
-    value = command.get(field, default)
-    if type(value) is not bool:
-        raise ValueError(field + ' must be a JSON boolean')
-    return value
-
-
-def number(command, field):
-    value = command[field]
-    if isinstance(value, str) and value in ('NaN', 'Infinity', '-Infinity'):
-        if command.get('malformed') is not True:
-            raise ValueError('Nonfinite encoding requires malformed:true')
-        return float(value)
-    if type(value) not in (int, float) or not math.isfinite(value):
-        raise ValueError(field + ' must be finite or an explicitly guarded nonfinite string')
-    return float(value)
-
-
-def integer(command, field, low, high):
-    value = command[field]
-    if type(value) is not int or not low <= value <= high:
-        raise ValueError(field + ' integer outside exact native range')
-    return value
-
-
-def reject_constant(value):
-    raise ValueError('Use guarded string for malformed ' + value)
-
-
 class Client:
     def __init__(self, args):
         self.args = args
@@ -211,7 +141,6 @@ class Client:
         self.state = 'handshake'
         self.compression = None
         self.buffer = bytearray()
-        self.stdin_buffer = bytearray()
         self.sent_serial = 0
         self.received_serial = 0
         self.native_position = None
@@ -481,156 +410,3 @@ class Client:
                 else:
                     packet = encoded
             self.packet(packet)
-
-    def command(self, command):
-        if not isinstance(command, dict):
-            raise ValueError('Command must be a JSON object')
-        cmd = command['cmd']
-        command_id = command.get('id')
-        if 'malformed' in command:
-            boolean(command, 'malformed')
-        if cmd == 'close':
-            self.closed = True
-            emit('close_requested', command_id=command_id, native_removal_asserted=False)
-            return
-        if cmd == 'ready':
-            self.ready(command_id)
-            return
-        if self.state != 'play' or not self.loaded:
-            raise ValueError('Gameplay command before received native play login/teleport')
-        if cmd == 'move':
-            kinds = {'Pos': ('MOVE_PLAYER_POS', 'ddd', ('x', 'y', 'z')),
-                     'Rot': ('MOVE_PLAYER_ROT', 'ff', ('yaw', 'pitch')),
-                     'PosRot': ('MOVE_PLAYER_POS_ROT', 'dddff', ('x', 'y', 'z', 'yaw', 'pitch')),
-                     'StatusOnly': ('MOVE_PLAYER_STATUS_ONLY', '', ())}
-            name, fmt, fields = kinds[command['kind']]
-            values = [number(command, field) for field in fields]
-            flags = int(boolean(command, 'onGround')) | (int(boolean(command, 'horizontalCollision')) << 1)
-            payload = struct.pack('>' + fmt + 'B', *values, flags)
-            # Track the wire-rounded finite client reference, not accepted state.
-            wire_values = struct.unpack('>' + fmt + 'B', payload)[:-1]
-            self.send(name, payload, command_id, fields=dict(zip(fields, wire_values)),
-                      onGround=bool(flags & 1), horizontalCollision=bool(flags & 2),
-                      malformed=command.get('malformed', False))
-            for field, value in zip(fields, wire_values):
-                if math.isfinite(value):
-                    self.client_reference[field] = value
-        elif cmd == 'input':
-            fields = ('forward', 'backward', 'left', 'right', 'jump', 'shift', 'sprint')
-            bits = sum(int(boolean(command, field, False)) << bit for bit, field in enumerate(fields))
-            self.send('PLAYER_INPUT', bytes([bits]), command_id, input_bits=bits)
-        elif cmd in ('use-item', 'use-on-block'):
-            hand = {'MAIN_HAND': 0, 'OFF_HAND': 1}[command['hand']]
-            sequence = integer(command, 'sequence', 0, (1 << 31) - 1)
-            payload = varint(hand)
-            if cmd == 'use-item':
-                payload += varint(sequence) + struct.pack('>ff', number(command, 'yaw'), number(command, 'pitch'))
-                name = 'USE_ITEM'
-            else:
-                x = integer(command, 'blockX', -(1 << 25), (1 << 25) - 1)
-                y = integer(command, 'blockY', -(1 << 11), (1 << 11) - 1)
-                z = integer(command, 'blockZ', -(1 << 25), (1 << 25) - 1)
-                packed = ((x & 0x3ffffff) << 38) | ((z & 0x3ffffff) << 12) | (y & 0xfff)
-                face = {'DOWN': 0, 'UP': 1, 'NORTH': 2, 'SOUTH': 3, 'WEST': 4, 'EAST': 5}[command['face']]
-                payload += struct.pack('>Q', packed) + varint(face)
-                payload += struct.pack('>fff??', number(command, 'hitX'), number(command, 'hitY'),
-                                       number(command, 'hitZ'), boolean(command, 'inside'),
-                                       boolean(command, 'worldBorderHit')) + varint(sequence)
-                name = 'USE_ITEM_ON'
-            self.send(name, payload, command_id, sequence=sequence,
-                      malformed=command.get('malformed', False))
-        elif cmd == 'release-use-item':
-            sequence = integer(command, 'sequence', 0, (1 << 31) - 1)
-            # Native enum ordinal 6 (26.3 inserted CHANGE_DESTROY_DIRECTION at 1),
-            # BlockPos.ZERO, Direction.DOWN, then VarInt sequence.
-            # handlePlayerAction RELEASE_USE_ITEM does not inspect the block position.
-            payload = varint(6) + struct.pack('>QB', 0, 0) + varint(sequence)
-            self.send('PLAYER_ACTION', payload, command_id, action='RELEASE_USE_ITEM',
-                      sequence=sequence)
-        elif cmd == 'tick-end':
-            self.send('CLIENT_TICK_END', command_id=command_id)
-        else:
-            raise ValueError('Unknown command: ' + str(cmd))
-
-    def stdin(self):
-        data = os.read(sys.stdin.fileno(), 65536)
-        if not data:
-            if self.stdin_buffer:
-                raise ValueError('stdin EOF before command newline')
-            self.closed = True
-            emit('stdin_eof', native_removal_asserted=False)
-            return
-        self.stdin_buffer.extend(data)
-        if len(self.stdin_buffer) > 1048576:
-            raise ValueError('stdin command buffer exceeds 1 MiB')
-        while b'\n' in self.stdin_buffer and not self.closed:
-            line, _, remaining = self.stdin_buffer.partition(b'\n')
-            self.stdin_buffer = bytearray(remaining)
-            command = None
-            try:
-                command = json.loads(line.decode('utf-8'), parse_constant=reject_constant)
-                self.command(command)
-            except (ValueError, KeyError, TypeError, OverflowError, struct.error) as exc:
-                emit('command_error', command_id=command.get('id') if isinstance(command, dict) else None,
-                     error=type(exc).__name__ + ': ' + str(exc), sent_serial=self.sent_serial)
-
-    def run(self):
-        if (os.environ.get('FABROLIA_NATIVE_BURST_ISOLATED') != 'loopback-only' or
-                self.args.host not in ('localhost', '127.0.0.1') or self.args.port != 25935):
-            raise PermissionError('Refusing outside isolated literal localhost:25935 contract')
-        if not re.fullmatch(r'[A-Za-z0-9_]{1,16}', self.args.name):
-            raise ValueError('Offline player name must be 1..16 ASCII word characters')
-        self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        try:
-            self.sock.settimeout(10)
-            self.sock.connect(('127.0.0.1', 25935))
-            self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            emit('connected', endpoint=['127.0.0.1', 25935], protocol=PROTOCOL,
-                 name=self.args.name, transport_only=True)
-            self.send('CLIENT_INTENTION', varint(PROTOCOL) + utf('localhost') + struct.pack('>H', 25935) + varint(2))
-            self.transition('login')
-            offline = uuid.UUID(bytes=hashlib.md5(('OfflinePlayer:' + self.args.name).encode()).digest(), version=3)
-            self.send('HELLO', utf(self.args.name) + offline.bytes, profile_id=str(offline))
-            while not self.closed:
-                now = time.monotonic()
-                if now - self.started > self.args.max_seconds:
-                    raise TimeoutError('Client sandbox lifetime exceeded')
-                if self.native_position is None and now - self.join_started > self.args.join_timeout:
-                    raise TimeoutError('No native spawn/teleport before join timeout')
-                if now - self.last_received > self.args.idle_timeout:
-                    raise TimeoutError('No native transport traffic before idle timeout')
-                readable, _, _ = select.select([self.sock, sys.stdin.fileno()], [], [], 0.25)
-                # Process received teleports before an already-buffered user move.
-                if self.sock in readable:
-                    self.receive()
-                if sys.stdin.fileno() in readable:
-                    self.stdin()
-            return 0
-        finally:
-            self.sock.close()
-            emit('local_closed', requested=self.closed, state=self.state,
-                 sent_serial=self.sent_serial, received_serial=self.received_serial,
-                 native_removal_asserted=False)
-
-
-def main():
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('--host', default='localhost')
-    parser.add_argument('--port', type=int, default=25935)
-    parser.add_argument('--name', default='NativeWire')
-    parser.add_argument('--join-timeout', type=float, default=240)
-    parser.add_argument('--idle-timeout', type=float, default=90)
-    parser.add_argument('--max-seconds', type=float, default=1200)
-    args = parser.parse_args()
-    try:
-        if any(not math.isfinite(value) or value <= 0 for value in
-               (args.join_timeout, args.idle_timeout, args.max_seconds)):
-            raise ValueError('Timeouts must be finite positive seconds')
-        return Client(args).run()
-    except (Exception, KeyboardInterrupt) as exc:
-        emit('error', error=type(exc).__name__ + ': ' + str(exc), native_gameplay_asserted=False)
-        return 1
-
-
-if __name__ == '__main__':
-    raise SystemExit(main())
