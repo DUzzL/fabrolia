@@ -52,14 +52,6 @@ public class FabroliaConfig {
     // synchronous mode) was removed 2026-10-11: its entry point returned early
     // unless async islands were active, where slotPartitionedAsync always takes
     // the lane first, so the partitioned body could never run.
-    /** F2 — synchronous region threading only (async islands tick their own
-     *  block entities): island-partitioned block-entity ticks. Each island's
-     *  loaded chunks dispatch their {@code LevelChunk.tickersInLevel} entries
-     *  to one worker; islands are spatially separated by ≥16 unloaded chunks
-     *  so cross-island side effects (hopper pulls, piston pushes, comparator
-     *  reads) are impossible by construction. Heaviest island stays on main.
-     *  &lt;2 islands → vanilla serial path. */
-    public static boolean fabroliaIslandBlockEntityTicks = true;
     // The LOCAL per-player mob cap can be driven by a registered LocalCapBridge provider
     // (the external Rustmi mod's off-heap arena). Ownership + toggle live in that mod;
     // Fabrolia only exposes the seam. No provider → Java LocalMobCapCalculator (correct
