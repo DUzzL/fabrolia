@@ -526,86 +526,6 @@ public final class RegionCommand {
                     }
                     return 1;
                 }));
-        dbg.then(literal("regtop").requires(PlatformPermission.require("command.regions", 0))
-                        .executes(ctx -> {
-                            var server = ctx.getSource().getServer();
-                            StringBuilder sb = new StringBuilder();
-                            for (net.minecraft.server.level.ServerLevel lvl : server.getAllLevels()) {
-                                var rs = com.axalotl.fabrolia.common.regions.RegionScheduler.forLevel(lvl);
-                                if (rs == null) continue;
-                                var regions = new java.util.ArrayList<>(rs.snapshot());
-                                regions.removeIf(r -> r.emaPhaseNanos == 0);
-                                java.util.IdentityHashMap<Object, Long> emaK = new java.util.IdentityHashMap<>();
-                                for (var r : regions) emaK.put(r, r.emaPhaseNanos);
-                                regions.sort((a, b) -> Long.compare(emaK.get(b), emaK.get(a)));
-                                for (int i = 0; i < Math.min(8, regions.size()); i++) {
-                                    var r = regions.get(i);
-                                    int rx = (int) r.gridKey, rz = (int) (r.gridKey >>> 32);
-                                    sb.append(String.format("%s cell(%d,%d) ent=%d ema=%.2fms last=%.2fms%n",
-                                            lvl.dimension().identifier(), rx, rz, r.entityCount.get(),
-                                            r.emaPhaseNanos / 1e6, r.lastPhaseNanos / 1e6));
-                                }
-                            }
-                            sb.append(String.format("main-steal: %d help batches, %.1f ms total",
-                                    com.axalotl.fabrolia.common.regions.RegionWorkerPool.MAIN_HELP_BATCHES.get(),
-                                    com.axalotl.fabrolia.common.regions.RegionWorkerPool.MAIN_HELP_NANOS.get() / 1e6));
-                            send(ctx, "", sb.toString(), false);
-                            org.slf4j.LoggerFactory.getLogger("fabrolia").info("REGTOP\n" + sb);
-                            return 1;
-                        }));
-        dbg.then(literal("beindex").requires(PlatformPermission.require("command.regions", 0))
-                        .executes(ctx -> {
-                            var server = ctx.getSource().getServer();
-                            StringBuilder sb = new StringBuilder();
-                            for (net.minecraft.server.level.ServerLevel lvl : server.getAllLevels()) {
-                                var rs = com.axalotl.fabrolia.common.regions.RegionScheduler.forLevel(lvl);
-                                if (rs != null) {
-                                    if (sb.length() > 0) sb.append('\n');
-                                    sb.append(lvl.dimension().identifier()).append(' ').append(rs.beIndexVerify());
-                                }
-                            }
-                            String out = sb.length() == 0 ? "beindex: region scheduler inactive" : sb.toString();
-                            send(ctx, "", out, false);
-                            return 1;
-                        }));
-        dbg.then(literal("popcheck").requires(PlatformPermission.require("command.regions", 0))
-                        .executes(ctx -> {
-                            var server = ctx.getSource().getServer();
-                            StringBuilder sb = new StringBuilder();
-                            for (net.minecraft.server.level.ServerLevel lvl : server.getAllLevels()) {
-                                var rs = com.axalotl.fabrolia.common.regions.RegionScheduler.forLevel(lvl);
-                                if (rs != null) {
-                                    if (sb.length() > 0) sb.append('\n');
-                                    sb.append(lvl.dimension().identifier()).append(' ').append(rs.popCheck());
-                                }
-                            }
-                            String out = sb.length() == 0 ? "popcheck: inactive" : sb.toString();
-                            send(ctx, "", out, false);
-                            org.slf4j.LoggerFactory.getLogger("fabrolia").info("POPCHECK " + out);
-                            return 1;
-                        }));
-        dbg.then(literal("spawncap").requires(PlatformPermission.require("command.regions", 0))
-                        .then(net.minecraft.commands.Commands.argument("cx", net.minecraft.commands.arguments.IntegerArgument.integer())
-                        .then(net.minecraft.commands.Commands.argument("cz", net.minecraft.commands.arguments.IntegerArgument.integer())
-                        .executes(ctx -> {
-                            int cx = net.minecraft.commands.arguments.IntegerArgument.getInteger(ctx, "cx");
-                            int cz = net.minecraft.commands.arguments.IntegerArgument.getInteger(ctx, "cz");
-                            var lvl = ctx.getSource().getServer().overworld();
-                            var st = lvl.getChunkSource().getLastSpawnState();
-                            String out;
-                            if (st == null) {
-                                out = "SPAWNCAP no lastSpawnState";
-                            } else {
-                                Object calc = ((com.axalotl.fabrolia.api.spawn.FabroliaSpawnStateView) (Object) st).fabrolia$localCalc();
-                                out = "SPAWNCAP chunk[" + cx + "," + cz + "] "
-                                        + (calc == null ? "no calc"
-                                        : ((com.axalotl.fabrolia.api.spawn.FabroliaLocalCapView) calc)
-                                                .fabrolia$debugReport(net.minecraft.world.level.ChunkPos.pack(cx, cz)));
-                            }
-                            send(ctx, "", out, false);
-                            org.slf4j.LoggerFactory.getLogger("fabrolia").info(out);
-                            return 1;
-                        }))));
         if (DEBUG_COMMANDS) dbg.then(literal("wedgemain").requires(PlatformPermission.require("command.regions", 2))
                 .then(net.minecraft.commands.Commands.argument("ms",
                         net.minecraft.commands.arguments.IntegerArgument.integer(1, 120000))
@@ -703,33 +623,6 @@ public final class RegionCommand {
                             }, "fabrolia-offmainpkt-test");
                             t.start();
                             send(ctx, "", "off-main use-item dispatched — check log for requeue verdict", false);
-                            return 1;
-                        }));
-        dbg.then(literal("xfer").requires(PlatformPermission.require("command.regions", 0))
-                        .executes(ctx -> {
-                            // task #26: cross-dimension arrival pipeline
-                            // counters + queued PTM handoffs.
-                            String out = com.axalotl.fabrolia.common.regions.CrossDimArrivals.status()
-                                    + " ptmPending=" + com.axalotl.fabrolia.common.regions.NetherPortalTransfers.pendingCount();
-                            send(ctx, "", out, false);
-                            org.slf4j.LoggerFactory.getLogger("fabrolia").info("[xfer]\n{}", out);
-                            return 1;
-                        }));
-        dbg.then(literal("navstats").requires(PlatformPermission.require("command.regions", 0))
-                        .executes(ctx -> {
-                            StringBuilder sb = new StringBuilder();
-                            for (net.minecraft.server.level.ServerLevel lvl : ctx.getSource().getServer().getAllLevels()) {
-                                if (sb.length() > 0) sb.append('\n');
-                                sb.append(lvl.dimension().identifier()).append(' ');
-                                if (lvl instanceof com.axalotl.fabrolia.common.parallelised.utils.FabroliaNavAudit audit) {
-                                    sb.append(audit.fabrolia$navStats());
-                                } else {
-                                    sb.append("no lithium nav path");
-                                }
-                            }
-                            String out = sb.toString();
-                            send(ctx, "", out, false);
-                            org.slf4j.LoggerFactory.getLogger("fabrolia").info(out);
                             return 1;
                         }));
         dbg.then(literal("fallbacks").requires(PlatformPermission.require("command.regions.toggle", 4))

@@ -97,30 +97,6 @@ public abstract class LithiumServerLevel extends Level implements WorldGenLevel,
         if (nav != null) fabrolia$navigationState.deactivate(nav);
     }
 
-    @Override
-    public String fabrolia$navStats() {
-        List<PathNavigation> navs = fabrolia$navigationState.activeSnapshot();
-        int total = navs.size();
-        int removed = 0;
-        int sectionLeak = 0;
-        int liveActive = 0;
-        net.minecraft.server.level.ServerLevel selfLvl = (net.minecraft.server.level.ServerLevel) (Object) this;
-        for (PathNavigation nav : navs) {
-            net.minecraft.world.entity.Mob mob = ((FabroliaSafeNavigation) nav).fabrolia$navMob();
-            if (mob == null || mob.isRemoved()) {
-                removed++;
-            } else if (com.axalotl.fabrolia.common.parallelised.utils.NavAuditSupport.gone(selfLvl, mob)) {
-                sectionLeak++;
-            } else {
-                liveActive++;
-            }
-        }
-        return "navs total=" + total + " live=" + liveActive
-                + " removedLeak=" + removed + " sectionLeak=" + sectionLeak
-                + " setSize=" + fabrolia$navigationState.activeSnapshot().size()
-                + " pendingRecompute=" + fabrolia$navigationState.pendingCount();
-    }
-
     /** Leak sweep (task #24 watchdog wedges): the lithium-compat active set
      *  only shrinks via the stop-navigation seam, which the c2me chunk system
      *  skips on unload (same class as the census phantom purges) — leaked

@@ -2987,12 +2987,6 @@ public final class RegionWorkerPool {
         }
     }
 
-    /** /fabrolia regions top: cumulative main-thread help-batch steals. */
-    public static final java.util.concurrent.atomic.AtomicLong MAIN_HELP_BATCHES =
-            new java.util.concurrent.atomic.AtomicLong();
-    public static final java.util.concurrent.atomic.AtomicLong MAIN_HELP_NANOS =
-            new java.util.concurrent.atomic.AtomicLong();
-
     /**
      * One non-blocking barrier-pump step. Physical Main consumes only its two
      * explicit Main lanes; autonomous ready/help work remains visible to region
@@ -3109,13 +3103,10 @@ public final class RegionWorkerPool {
             Runnable help = detachHelpForLiveClaim(
                     r, rsPeek, claimDomain, claimEpoch);
             if (help != null && help != LIVE_CLAIM_WITHOUT_HELP) {
-                long ht0 = System.nanoTime();
                 // Run the accepted receipt immediately after detach; it closes itself
                 // without entering the body when the generation W won first.
                 help.run();
                 throwIfFailed();
-                long elapsed = System.nanoTime() - ht0;
-                commitMainHelpMetrics(elapsed);
                 if (!r.helpQueue.isEmpty() || !r.queue().isEmpty()) {
                     publishReady(r);
                 }
@@ -3194,18 +3185,6 @@ public final class RegionWorkerPool {
         }
         if (failure != null) FailStops.<RuntimeException>rethrow(failure);
         return true;
-    }
-
-    private void commitMainHelpMetrics(long elapsedNanos) {
-        try {
-            commitSuccessIfHealthy(() -> {
-                MAIN_HELP_BATCHES.incrementAndGet();
-                MAIN_HELP_NANOS.addAndGet(elapsedNanos);
-            });
-        } catch (Throwable completionFailure) {
-            FailStops.<RuntimeException>rethrow(
-                    publishAndSelectFatal(completionFailure));
-        }
     }
 
     /**

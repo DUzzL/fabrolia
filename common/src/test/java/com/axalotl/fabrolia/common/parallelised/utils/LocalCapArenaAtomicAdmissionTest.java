@@ -29,7 +29,7 @@ import static org.junit.jupiter.api.Assertions.*;
 /** Executes the real mixin entries and arena retirement; no transformed-world claim. */
 @ResourceLock("LocalCapBridge.provider")
 final class LocalCapArenaAtomicAdmissionTest {
-    private enum Operation { CAN_SPAWN, ADD_MOB, RESERVE, RELEASE, DIAGNOSTIC }
+    private enum Operation { CAN_SPAWN, ADD_MOB, RESERVE, RELEASE }
 
     @Test
     void capturedArenaCannotEnterProviderAfterDetachForEveryNativeDoor() throws Exception {
@@ -54,16 +54,14 @@ final class LocalCapArenaAtomicAdmissionTest {
             } else if (operation == Operation.RESERVE) {
                 assertEquals(0, result);
                 assertEquals(1, calculator.nearQueries);
-            } else if (operation == Operation.RELEASE) {
-                assertEquals(0, calculator.nearQueries, "native token must not debit Java shadow");
             } else {
-                assertTrue(((String) result).contains("handle=0 provider=false"));
+                assertEquals(0, calculator.nearQueries, "native token must not debit Java shadow");
             }
         }
     }
 
     @Test
-    void activeOperationsIncludingDiagnosticsKeepArenaAliveUntilFinalReaderReturns() throws Exception {
+    void activeOperationsKeepArenaAliveUntilFinalReaderReturns() throws Exception {
         for (Operation operation : Operation.values()) {
             Provider provider = new Provider(42L);
             LocalCapBridge.Arena arena = allocate(provider);
@@ -83,11 +81,9 @@ final class LocalCapArenaAtomicAdmissionTest {
             }
             Object result = reader.get(5, TimeUnit.SECONDS);
             assertEquals(1, provider.frees.get(), "final unload needs no later build to reclaim");
-            assertEquals(operation == Operation.DIAGNOSTIC ? 2 : 1, provider.calls.get());
+            assertEquals(1, provider.calls.get());
             if (operation == Operation.RESERVE) {
                 assertEquals(3 | FabroliaLocalCapView.FABROLIA_NATIVE_RESERVATION, result);
-            } else if (operation == Operation.DIAGNOSTIC) {
-                assertTrue(((String) result).contains("nativeCanSpawn[monster]=1"));
             }
         }
     }
@@ -122,7 +118,7 @@ final class LocalCapArenaAtomicAdmissionTest {
             LocalCapBridge.register(second);
             for (Operation operation : Operation.values()) invokeOperation(calculator, operation);
             retire(old, calculator, null);
-            assertEquals(6, first.calls.get());
+            assertEquals(4, first.calls.get());
             assertEquals(1, first.frees.get());
             assertEquals(0, second.calls.get());
             assertEquals(0, second.frees.get());
@@ -267,7 +263,6 @@ final class LocalCapArenaAtomicAdmissionTest {
                         3 | FabroliaLocalCapView.FABROLIA_NATIVE_RESERVATION);
                 yield null;
             }
-            case DIAGNOSTIC -> calculator.fabrolia$debugReport(pos.pack());
         };
     }
 

@@ -105,7 +105,5 @@ class BlockEntityTickerPositionIndexTest {
         assertTrue(serverSource.contains(
                         "RegionScheduler.resolveBlockEntityTickerPosition(t)"),
                 "bulk rebuilds must use the registration fallback");
-        assertTrue(serverSource.contains("misroutedPosless"),
-                "beindex must expose any routable ticker that regresses into the main lane");
     }
 }
