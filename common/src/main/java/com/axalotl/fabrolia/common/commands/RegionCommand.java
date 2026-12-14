@@ -58,7 +58,7 @@ public final class RegionCommand {
 
     /**
      * Fault-injection and stress subcommands under {@code regions debug} (wedgemain,
-     * failunittail, offmainpkt, chunksender inject/stresstp) are registered only when the
+     * failunittail, offmainpkt) are registered only when the
      * JVM runs with {@code -Dfabrolia.debugCommands=true}.
      */
     private static final boolean DEBUG_COMMANDS = Boolean.getBoolean("fabrolia.debugCommands");
@@ -749,60 +749,6 @@ public final class RegionCommand {
                             org.slf4j.LoggerFactory.getLogger("fabrolia").info("CMDSTATS " + out);
                             return 1;
                         }));
-        LiteralArgumentBuilder<CommandSourceStack> chunkSender = literal("chunksender")
-                        .requires(PlatformPermission.require("command.regions.toggle", 4))
-                        .then(literal("status")
-                                .executes(ctx -> {
-                                    send(ctx, "", com.axalotl.fabrolia.common.regions.ChunkDelivery.status(null), false);
-                                    return 1;
-                                })
-                                .then(net.minecraft.commands.Commands.argument("player", net.minecraft.commands.arguments.StringArgument.word())
-                                        .executes(ctx -> {
-                                            var pl = ctx.getSource().getServer().getPlayerList().getPlayerByName(
-                                                    net.minecraft.commands.arguments.StringArgument.getString(ctx, "player"));
-                                            send(ctx, "", com.axalotl.fabrolia.common.regions.ChunkDelivery.status(pl), false);
-                                            return 1;
-                                        })))
-                        .then(literal("trace")
-                                .then(net.minecraft.commands.Commands.argument("player", net.minecraft.commands.arguments.StringArgument.word())
-                                .then(net.minecraft.commands.Commands.argument("cx", net.minecraft.commands.arguments.IntegerArgument.integer())
-                                .then(net.minecraft.commands.Commands.argument("cz", net.minecraft.commands.arguments.IntegerArgument.integer())
-                                        .executes(ctx -> {
-                                            var pl = ctx.getSource().getServer().getPlayerList().getPlayerByName(
-                                                    net.minecraft.commands.arguments.StringArgument.getString(ctx, "player"));
-                                            send(ctx, "", com.axalotl.fabrolia.common.regions.ChunkDelivery.traceCmd(pl,
-                                                    net.minecraft.commands.arguments.IntegerArgument.getInteger(ctx, "cx"),
-                                                    net.minecraft.commands.arguments.IntegerArgument.getInteger(ctx, "cz")), false);
-                                            return 1;
-                                        })))));
-        // Fault injection and teleport stress: only with -Dfabrolia.debugCommands=true.
-        if (DEBUG_COMMANDS) {
-            chunkSender
-                        .then(literal("inject")
-                                .then(net.minecraft.commands.Commands.argument("faults", net.minecraft.commands.arguments.StringArgument.word())
-                                        .executes(ctx -> {
-                                            String f = net.minecraft.commands.arguments.StringArgument.getString(ctx, "faults");
-                                            com.axalotl.fabrolia.common.regions.ChunkDelivery.faults = "none".equals(f) ? "" : f;
-                                            send(ctx, "delivery faults: ", "'" + com.axalotl.fabrolia.common.regions.ChunkDelivery.faults + "'", false);
-                                            return 1;
-                                        })))
-                        .then(literal("stresstp")
-                                .then(net.minecraft.commands.Commands.argument("player", net.minecraft.commands.arguments.StringArgument.word())
-                                .then(net.minecraft.commands.Commands.argument("blocksPerSec", net.minecraft.commands.arguments.IntegerArgument.integer(1, 100000))
-                                .then(net.minecraft.commands.Commands.argument("seconds", net.minecraft.commands.arguments.IntegerArgument.integer(1, 600))
-                                .then(net.minecraft.commands.Commands.argument("seed", net.minecraft.commands.arguments.LongArgument.longArg())
-                                        .executes(ctx -> {
-                                            var pl = ctx.getSource().getServer().getPlayerList().getPlayerByName(
-                                                    net.minecraft.commands.arguments.StringArgument.getString(ctx, "player"));
-                                            if (pl == null) { send(ctx, "stresstp: ", "player not found", false); return 0; }
-                                            send(ctx, "stresstp: ", com.axalotl.fabrolia.common.regions.ChunkDelivery.stressStart(pl,
-                                                    net.minecraft.commands.arguments.IntegerArgument.getInteger(ctx, "blocksPerSec"),
-                                                    net.minecraft.commands.arguments.IntegerArgument.getInteger(ctx, "seconds"),
-                                                    net.minecraft.commands.arguments.LongArgument.getLong(ctx, "seed")), false);
-                                            return 1;
-                                        }))))));
-        }
-        dbg.then(chunkSender);
         dbg.then(literal("islanddebug").requires(PlatformPermission.require("command.regions.toggle", 4))
                         .then(net.minecraft.commands.Commands.argument("id", net.minecraft.commands.arguments.LongArgument.longArg(0))
                         .then(net.minecraft.commands.Commands.argument("ms", net.minecraft.commands.arguments.IntegerArgument.integer(0, 10_000))

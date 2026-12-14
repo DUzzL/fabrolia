@@ -16,7 +16,6 @@ import org.slf4j.LoggerFactory;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -187,8 +186,6 @@ public final class ChunkDelivery {
             }
             Entry e = entry;
             if (e == null) {
-                INVALID_PAYLOAD.incrementAndGet();
-                owner.nullEntryRecoveries++;
                 IllegalStateException failure = new IllegalStateException(
                         "RESERVED chunk-delivery record has no payload: player="
                                 + owner.player.getUUID() + " chunk=["
@@ -438,15 +435,11 @@ public final class ChunkDelivery {
         volatile boolean closed;
         volatile ServerLevel level;
         // metrics mutated by trackers (any thread):
-        final AtomicLong created = new AtomicLong(), cancelled = new AtomicLong(),
-                replaced = new AtomicLong();
+        final AtomicLong cancelled = new AtomicLong();
         // metrics owned by the main batcher/ack path:
-        long enqueued, acked, retriesFence,
-                escalations, coalesced, staleAcks, batches;
-        long nullEntryRecoveries, enqueueFails, cancelledInBatch, requestedTimeouts;
+        long enqueued, acked, retriesFence, staleAcks, batches, requestedTimeouts;
         volatile long lastFullSendNanos;
         long lastAckNanos, lastLivenessReportNanos;
-        long bytesEnqueued;
 
         PlayerState(ServerPlayer p, long gen) {
             this.player = p;
@@ -524,21 +517,16 @@ public final class ChunkDelivery {
         final Reservation[] reservations;
         final Reservation[] admitted;
         final Rec[] admittedRecords;
-        final boolean injectStartFailure;
-        final boolean injectFullFailure;
         int admittedCount;
         int state = PREPARED;
         Throwable failure;
 
-        BatchPublication(PlayerState owner, ServerPlayer recipient, Reservation[] reservations,
-                         boolean injectStartFailure, boolean injectFullFailure) {
+        BatchPublication(PlayerState owner, ServerPlayer recipient, Reservation[] reservations) {
             this.owner = owner;
             this.recipient = recipient;
             this.reservations = reservations;
             this.admitted = new Reservation[reservations.length];
             this.admittedRecords = new Rec[reservations.length];
-            this.injectStartFailure = injectStartFailure;
-            this.injectFullFailure = injectFullFailure;
         }
 
         void publish(ServerPlayer player) {
@@ -594,14 +582,10 @@ public final class ChunkDelivery {
                                     if (demoteReady(reservation.rec)) {
                                         reservation.rec.fenceFails++;
                                         owner.retriesFence++;
-                                        FENCE_RETRIES.incrementAndGet();
                                     }
                                 });
                             } else {
-                                RegionScheduler.runSuccessBodyIfHealthy(() -> {
-                                    reservation.abandonCancelled();
-                                    owner.cancelledInBatch++;
-                                });
+                                RegionScheduler.runSuccessBodyIfHealthy(reservation::abandonCancelled);
                             }
                         } catch (Throwable resultFailure) {
                             publicationFailure = publishFatalPreserving(resultFailure);
@@ -610,13 +594,6 @@ public final class ChunkDelivery {
                     }
                 }
 
-                if (publicationFailure == null
-                        && (injectStartFailure || injectFullFailure)
-                        && admittedCount == 0) {
-                    publicationFailure = publishFatalPreserving(
-                            new IllegalStateException(
-                                    "injected batch failure without an admitted snapshot"));
-                }
                 if (publicationFailure == null) {
                     try {
                         RegionScheduler.commitSuccessIfHealthy(() -> {
@@ -714,19 +691,11 @@ public final class ChunkDelivery {
             }
 
             try {
-                RegionScheduler.runSuccessBodyIfHealthy(() -> {
-                    if (injectStartFailure) {
-                        throw new IllegalStateException("injected failstart");
-                    }
-                    sender.send(ClientboundChunkBatchStartPacket.INSTANCE);
-                });
+                RegionScheduler.runSuccessBodyIfHealthy(() ->
+                        sender.send(ClientboundChunkBatchStartPacket.INSTANCE));
                 for (int i = 0; i < admittedCount; i++) {
                     int entry = i;
                     RegionScheduler.runSuccessBodyIfHealthy(() -> {
-                        if (injectFullFailure
-                                && entry == Math.min(1, admittedCount - 1)) {
-                            throw new IllegalStateException("injected failenqueue");
-                        }
                         sender.send(admitted[entry].entry.packet);
                         admitted[entry].markRealSendSucceeded();
                     });
@@ -784,26 +753,19 @@ public final class ChunkDelivery {
                 Batch completedBatch = null;
                 Batch[] completedSlot = new Batch[1];
                 long[] completedNanos = new long[1];
-                long[] completedBytes = new long[1];
                 try {
                     RegionScheduler.runSuccessBodyIfHealthy(() -> {
                         Batch prepared = new Batch(BATCH_IDS.incrementAndGet(),
                                 admittedRecords, admittedCount);
-                        long bytes = 0L;
-                        for (int i = 0; i < admittedCount; i++) {
-                            bytes += admitted[i].entry.bytes;
-                        }
                         // Fallible deque growth happens while the Batch receipt
                         // is OFFERING. ACK cannot consume it before the commit.
                         owner.outstanding.addLast(prepared);
                         completedSlot[0] = prepared;
                         completedNanos[0] = System.nanoTime();
-                        completedBytes[0] = bytes;
                     });
                     completedBatch = completedSlot[0];
                     final Batch batchCommit = completedBatch;
                     final long nanosCommit = completedNanos[0];
-                    final long bytesCommit = completedBytes[0];
                     final LevelChunk[] sentChunks = new LevelChunk[
                             com.axalotl.fabrolia.common.platform.PlatformUtils.firesChunkSent() ? admittedCount : 0];
                     for (int i = 0; i < sentChunks.length; i++) sentChunks[i] = admitted[i].entry.chunk;
@@ -814,7 +776,6 @@ public final class ChunkDelivery {
                             reservation.releaseReservationReference();
                         }
                         owner.enqueued += admittedCount;
-                        owner.bytesEnqueued += bytesCommit;
                         owner.lastFullSendNanos = nanosCommit;
                         owner.batches++;
                         for (LevelChunk sent : sentChunks) {
@@ -876,23 +837,6 @@ public final class ChunkDelivery {
     private static final ConcurrentHashMap<ServerLevel, ConcurrentHashMap<Long, Entry>> CACHE =
             new ConcurrentHashMap<>();
     private static final AtomicLong CACHE_BYTES = new AtomicLong();
-    // aggregate metrics
-    public static final AtomicLong SEALS = new AtomicLong();
-    public static final AtomicLong SEAL_NANOS = new AtomicLong();
-    public static final AtomicLong INLINE_BUILDS = new AtomicLong();
-    public static final AtomicLong FENCE_RETRIES = new AtomicLong();
-    public static final AtomicLong ESCALATED = new AtomicLong();
-    public static final AtomicLong REUSED = new AtomicLong();
-    public static final AtomicLong REROUTED = new AtomicLong();
-    public static final AtomicLong INVALID_PAYLOAD = new AtomicLong();
-    public static final AtomicLong REQUESTED_TIMEOUTS = new AtomicLong();
-    /** rate-limited log gate: key → last emit nanos */
-    private static long livenessEmaNanos;
-    // trace
-    private static volatile long traceKey = Long.MIN_VALUE;
-    private static final ConcurrentLinkedQueue<String> TRACE = new ConcurrentLinkedQueue<>();
-    // fault injection (test-only, /fabrolia regions chunksender inject)
-    public static volatile String faults = "";
 
     private ChunkDelivery() {}
 
@@ -909,15 +853,6 @@ public final class ChunkDelivery {
     // vanilla ChunkMap/VMP watching structures are main-owned — that boundary
     // belongs to player-session ownership, not to this class.)
     // ------------------------------------------------------------------
-
-    static boolean fault(String f) {
-        return !faults.isEmpty() && faults.contains(f);
-    }
-
-    private static void trace(String msg) {
-        TRACE.add(System.nanoTime() / 1_000_000 + "ms " + msg);
-        while (TRACE.size() > 256) TRACE.poll();
-    }
 
     // ------------------------------------------------------------------
     // Stage 1: tracking decisions (main thread, from the sender mixin)
@@ -1011,7 +946,7 @@ public final class ChunkDelivery {
 
     /**
      * Server stop (SERVER_STOPPING, also after a fail-stopped stop): retire every
-     * session and the stress harness. Carpet's fake players never reach
+     * session. Carpet's fake players never reach
      * onDisconnect at shutdown (their connection has no packet listener), and a
      * stop that fails before vanilla's disconnects leaves real ones behind too;
      * without this the static map would pin listener, player, level and server
@@ -1029,7 +964,6 @@ public final class ChunkDelivery {
      * with the retained runtime. A later dropLevelCache finds nothing to remove.</p>
      */
     public static void retireAllForServerStop() {
-        stressPlayer = null;
         for (ServerGamePacketListenerImpl listener : PLAYERS.keySet()) {
             retireListener(listener);
         }
@@ -1166,7 +1100,6 @@ public final class ChunkDelivery {
         }
         long key = chunk.getPos().pack();
         long trackingGen = ps.trackingGen.get();
-        boolean[] replacedLive = new boolean[1];
         Rec r = ps.records.compute(key, (ignored, old) -> {
             Rec next = new Rec(ps, key, trackingGen);
             if (old != null) {
@@ -1175,7 +1108,6 @@ public final class ChunkDelivery {
                 // retire() serializes against an old full-task offer on that
                 // exact Rec; a later drop of `next` therefore still sends the
                 // one Forget required by the older lifecycle.
-                replacedLive[0] = !old.isTerminal();
                 next.clientMayHaveChunk = retire(old, St.REPLACED);
             }
             return next;
@@ -1186,13 +1118,7 @@ public final class ChunkDelivery {
             // record here (retire() is exactly-once, so a sweep that saw it is fine).
             // The terminal record stays in the retired session, which nothing reaches.
             retire(r, St.CANCELLED);
-            return;
         }
-        if (replacedLive[0]) {
-            ps.replaced.incrementAndGet();
-        }
-        ps.created.incrementAndGet();
-        if (traceKey == key) trace("(" + p.getName().getString() + ") TRACKED gen=" + r.trackingGen);
     }
 
     /**
@@ -1204,11 +1130,6 @@ public final class ChunkDelivery {
      */
     public static boolean untrack(ServerPlayer p, ChunkPos pos) {
         return untrack(p, pos.pack(), pos);
-    }
-
-    /** Internal cancellation seam used before a packet can have been offered. */
-    private static boolean untrack(ServerPlayer p, long chunkKey) {
-        return untrack(p, chunkKey, null);
     }
 
     private static boolean untrack(ServerPlayer p, long chunkKey, ChunkPos forgetPos) {
@@ -1259,13 +1180,6 @@ public final class ChunkDelivery {
         return clientMayHaveChunk[0];
     }
 
-    /** Movement burst boundary: one generation per tracking update batch. */
-    public static void bumpTrackingGen(ServerPlayer p) {
-        PlayerState ps = PLAYERS.get(p.connection);
-        // Only the stress harness calls this; a respawned predecessor no longer owns the view.
-        if (ps != null && ps.player == p) ps.trackingGen.incrementAndGet();
-    }
-
     /** Vanilla isPending gate: excluded from increment broadcasts until the
      *  receipt-gated full batch is ordered ahead of them (the enqueue flip +
      *  generation fence make that hand-off lossless). Listener-scoped like
@@ -1312,8 +1226,6 @@ public final class ChunkDelivery {
                     cached.refs.decrementAndGet(); // retired concurrently
                     return;
                 }
-                r.owner.coalesced++;
-                REUSED.incrementAndGet();
                 return;
             }
         }
@@ -1322,14 +1234,10 @@ public final class ChunkDelivery {
             // Ownerless / sync: main IS the executor of the global domain —
             // building here is the vanilla path (zero fence gap by
             // construction, exactly like sendNextChunks always did).
-            if (fault("failinline")) return;
-            long t0 = System.nanoTime();
             Entry e = new Entry(live, ((FabroliaWriteGen) live).fabrolia$writeGen(),
                     new ClientboundLevelChunkWithLightPacket(live,
                             level.getLightEngine(), null, null),
                     island == null ? 0 : island.logicalTick, island);
-            INLINE_BUILDS.incrementAndGet();
-            SEAL_NANOS.addAndGet(System.nanoTime() - t0);
             publish(level, key, e);
             e.refs.incrementAndGet();
             r.entry = e;
@@ -1347,8 +1255,6 @@ public final class ChunkDelivery {
             // (37-100 ms in production) on every chunk a hopper or furnace dirties
             // between seal and send (audit A-11). A busy island keeps the normal
             // lease below and is tried again on the next pass; the sender never spins.
-            ESCALATED.incrementAndGet();
-            r.owner.escalations++;
             boolean took = !heldByMain;
             Throwable failure = null;
             try {
@@ -1398,7 +1304,6 @@ public final class ChunkDelivery {
         if (island.pendingChunkSnapshots.isEmpty()) return;
         ServerLevel level = rs.level;
         int budget = SEALS_PER_UNIT;
-        ArrayList<Long> notReady = new ArrayList<>();
         int[] outcome = new int[1]; // 0=empty, 1=consumed, 2=sealed
         while (budget > 0) {
             outcome[0] = 0;
@@ -1414,7 +1319,6 @@ public final class ChunkDelivery {
                 island.pendingSnapshotKeys.remove(k);
                 // fire-time validation: still owned by THIS island?
                 if (rs.islandOwnerOfChunk(k) != island) {
-                    REROUTED.incrementAndGet();
                     requeueToCurrentOwner(rs, k); // owner moved: re-lease, never lost
                     return;
                 }
@@ -1426,27 +1330,15 @@ public final class ChunkDelivery {
                     // NOT by per-tick recollection through the sender
                     return;
                 }
-                if (fault("delayseal") && (k & 1) == 0) {
-                    notReady.add(k);
-                    return;
-                }
-                long t0 = System.nanoTime();
                 Entry e = new Entry(chunk, ((FabroliaWriteGen) chunk).fabrolia$writeGen(),
                         new ClientboundLevelChunkWithLightPacket(chunk,
                                 level.getLightEngine(), null, null),
                         island.logicalTick + 1, island); // unit runs AT L+1 (unitGameTime)
                 publish(level, k, e);
-                SEALS.incrementAndGet();
-                SEAL_NANOS.addAndGet(System.nanoTime() - t0);
                 outcome[0] = 2;
             });
             if (outcome[0] == 0) break;
             if (outcome[0] == 2) budget--;
-        }
-        for (Long k : notReady) {
-            RegionScheduler.runSuccessBodyIfHealthy(() -> {
-                if (island.pendingSnapshotKeys.add(k)) island.pendingChunkSnapshots.add(k);
-            });
         }
     }
 
@@ -1458,12 +1350,9 @@ public final class ChunkDelivery {
         Entry prev = cache(level).put(key, e);
         if (prev != null) CACHE_BYTES.addAndGet(-prev.bytes);
         CACHE_BYTES.addAndGet(e.bytes);
-        long budget = fault("tinybudget") ? 2L * 1024 * 1024 : CACHE_BYTE_BUDGET;
-        if (CACHE_BYTES.get() > budget) {
+        if (CACHE_BYTES.get() > CACHE_BYTE_BUDGET) {
             evict(level);
         }
-        if (traceKey == key) trace("SEALED L=" + e.sealL + " island="
-                + (e.ownerRef.island() == null ? "-" : e.ownerRef.island().id));
     }
 
     private static void evict(ServerLevel level) {
@@ -1479,7 +1368,7 @@ public final class ChunkDelivery {
                     && map.remove(en.getKey(), e)) {
                 CACHE_BYTES.addAndGet(-e.bytes);
             }
-            if (CACHE_BYTES.get() <= (fault("tinybudget") ? 1L * 1024 * 1024 : CACHE_BYTE_BUDGET / 2)) break;
+            if (CACHE_BYTES.get() <= CACHE_BYTE_BUDGET / 2) break;
         }
     }
 
@@ -1627,20 +1516,6 @@ public final class ChunkDelivery {
             return 0;
         }
         if (reservations.isEmpty()) return 0;
-        if (RegionScheduler.callSuccessBooleanIfHealthy(
-                () -> fault("cancelmidbatch"))) {
-            // deterministic test hook: re-entrant cancellation between
-            // selection and enqueue (the production drain re-entrancy)
-            try {
-                RegionScheduler.runSuccessBodyIfHealthy(() ->
-                        untrack(p, reservations.get(0).rec.chunkKey));
-            } catch (Throwable cancellationFailure) {
-                Throwable failure = publishFatalPreserving(cancellationFailure);
-                failure = terminalizeReservations(reservations, failure);
-                FailStops.<RuntimeException>rethrow(
-                        publishFatalPreserving(failure));
-            }
-        }
         // 2) Offer one receipt-gated transaction. The EventLoop cannot enter
         // Start until publish() has either admitted every exact snapshot or
         // terminalized the complete reservation set with W.
@@ -1648,8 +1523,7 @@ public final class ChunkDelivery {
         try {
             RegionScheduler.runSuccessBodyIfHealthy(() ->
                     publicationSlot[0] = new BatchPublication(ps, p,
-                            reservations.toArray(Reservation[]::new),
-                            fault("failstart"), fault("failenqueue")));
+                            reservations.toArray(Reservation[]::new)));
         } catch (Throwable constructionFailure) {
             Throwable failure = publishFatalPreserving(constructionFailure);
             failure = terminalizeReservations(reservations, failure);
@@ -1684,7 +1558,6 @@ public final class ChunkDelivery {
                 && r.cas(St.REQUESTED, St.TRACKED)) {
             r.fenceFails = ESCALATE_AFTER;
             r.owner.requestedTimeouts++;
-            REQUESTED_TIMEOUTS.incrementAndGet();
             lease(level, rs, r);
         }
         if (r.st != St.READY) {
@@ -1708,7 +1581,6 @@ public final class ChunkDelivery {
             if (demoteReady(r)) {
                 r.fenceFails++;
                 ps.retriesFence++;
-                FENCE_RETRIES.incrementAndGet();
             }
             return;
         }
@@ -1767,7 +1639,6 @@ public final class ChunkDelivery {
     public static void onAck(ServerPlayer p) {
         PlayerState ps = PLAYERS.get(p.connection);
         if (ps == null) return;
-        if (fault("dropack")) return;
         Batch b = ps.outstanding.pollFirst();
         if (b == null) {
             ps.staleAcks++;
@@ -1819,9 +1690,8 @@ public final class ChunkDelivery {
      *  every ~30s via its own backoff field — never by mutating metrics).
      *  Non-ack-capable players (carpet bots) are expected to park at the
      *  vanilla batch cap: excluded from WARNs, surfaced once as an aggregate
-     *  DEBUG when the count changes (≥60s apart) and in chunksender status. */
+     *  DEBUG when the count changes (≥60s apart). */
     public static void liveness() {
-        long t0 = System.nanoTime();
         int fakeCapped = 0;
         for (PlayerState ps : PLAYERS.values()) {
             if (ps.records.isEmpty()) continue;
@@ -1896,151 +1766,10 @@ public final class ChunkDelivery {
             lastFakeSummaryNanos = now;
             if (fakeCapped > 0) {
                 LOGGER.debug("Chunk delivery: {} non-acknowledging fake players are paused at the "
-                        + "vanilla batch cap (expected carpet behavior; details in chunksender status)",
+                        + "vanilla batch cap (expected carpet behavior)",
                         fakeCapped);
             }
         }
-        livenessEmaNanos = (livenessEmaNanos * 7 + (System.nanoTime() - t0)) >> 3;
-    }
-
-    public static String status(ServerPlayer one) {
-        StringBuilder sb = new StringBuilder(256);
-        sb.append("delivery: seals=").append(SEALS.get())
-          .append(" sealMs=").append(SEAL_NANOS.get() / 1_000_000)
-          .append(" inline=").append(INLINE_BUILDS.get())
-          .append(" reuse=").append(REUSED.get())
-          .append(" fenceRetries=").append(FENCE_RETRIES.get())
-          .append(" escalated=").append(ESCALATED.get())
-          .append(" rerouted=").append(REROUTED.get())
-          .append(" cacheBytes=").append(CACHE_BYTES.get() / 1024).append("k")
-          .append(" invalidPayload=").append(INVALID_PAYLOAD.get())
-          .append(" requestedTimeouts=").append(REQUESTED_TIMEOUTS.get())
-          .append(" livenessUs=").append(livenessEmaNanos / 1_000)
-          .append(" fakeCapped=").append(Math.max(0, lastFakeCapped))
-          .append(" faults='").append(faults).append('\'');
-        for (PlayerState ps : PLAYERS.values()) {
-            if (one != null && ps.player != one) continue;
-            int[] byState = new int[St.values().length];
-            Rec oldest = null;
-            for (Rec r : ps.records.values()) {
-                byState[r.st.ordinal()]++;
-                if (r.st.ordinal() < St.ENQUEUED.ordinal()
-                        && (oldest == null || r.stateNanos < oldest.stateNanos)) oldest = r;
-            }
-            long now = System.nanoTime();
-            sb.append("\n ").append(ps.player.getName().getString())
-              .append(ackCapable(ps) ? " [real]" : " [fake:no-ack]")
-              .append(" connGen=").append(ps.connGen)
-              .append(" trackGen=").append(ps.trackingGen.get())
-              .append(" recs=").append(ps.records.size());
-            for (St s : St.values()) {
-                if (byState[s.ordinal()] > 0) sb.append(' ').append(s).append('=').append(byState[s.ordinal()]);
-            }
-            sb.append(" | created=").append(ps.created.get())
-              .append(" cancelled=").append(ps.cancelled.get())
-              .append(" replaced=").append(ps.replaced.get())
-              .append(" enqueued=").append(ps.enqueued)
-              .append(" acked=").append(ps.acked)
-              .append(" batches=").append(ps.batches)
-              .append(" outstanding=").append(ps.outstanding.size())
-              .append(" fenceRetries=").append(ps.retriesFence)
-              .append(" escalations=").append(ps.escalations)
-              .append(" coalesced=").append(ps.coalesced)
-              .append(" staleAcks=").append(ps.staleAcks)
-              .append(" nullEntryRecov=").append(ps.nullEntryRecoveries)
-              .append(" enqueueFails=").append(ps.enqueueFails)
-              .append(" cancelledInBatch=").append(ps.cancelledInBatch)
-              .append(" requestedTimeouts=").append(ps.requestedTimeouts)
-              .append(" kB=").append(ps.bytesEnqueued / 1024)
-              .append(" lastSend=").append(ps.lastFullSendNanos == 0 ? "-" : (now - ps.lastFullSendNanos) / 1_000_000 + "ms")
-              .append(" lastAck=").append(ps.lastAckNanos == 0 ? "-" : (now - ps.lastAckNanos) / 1_000_000 + "ms");
-            if (oldest != null) {
-                sb.append(" | oldestPending=[").append(net.minecraft.world.level.ChunkPos.getX(oldest.chunkKey))
-                  .append(',').append(net.minecraft.world.level.ChunkPos.getZ(oldest.chunkKey))
-                  .append("] ").append(oldest.st).append(' ')
-                  .append((now - oldest.stateNanos) / 1_000_000).append("ms");
-            }
-        }
-        return sb.toString();
-    }
-
-    // ------------------------------------------------------------------
-    // deterministic extreme-displacement harness (2026-07-14: the Lunge-255
-    // incident moved ~5000 blocks in ~1s — far beyond elytra; the state
-    // machine must survive tracking-window replacement storms). Seeded PRNG
-    // path, fixed step cadence, per-second metrics; assertions run on stop.
-    // ------------------------------------------------------------------
-    private static ServerPlayer stressPlayer;
-    private static long stressSeed;
-    private static int stressTicksLeft;
-    private static int stressBlocksPerTick;
-    private static long stressLastReport;
-    private static long baseCancelled, baseCreated, baseEnqueued, baseBatches;
-
-    public static String stressStart(ServerPlayer p, int blocksPerSec, int seconds, long seed) {
-        PlayerState ps = PLAYERS.get(p.connection);
-        if (ps == null || ps.closed || ps.player != p) {
-            return p.getUUID() + " has no chunk-delivery session";
-        }
-        stressPlayer = p;
-        stressSeed = seed;
-        stressTicksLeft = seconds * 20;
-        stressBlocksPerTick = Math.max(1, blocksPerSec / 20);
-        baseCancelled = ps.cancelled.get();
-        baseCreated = ps.created.get();
-        baseEnqueued = ps.enqueued;
-        baseBatches = ps.batches;
-        return "stresstp armed: " + blocksPerSec + " blocks/s for " + seconds + "s seed=" + seed
-                + " (" + stressBlocksPerTick + " blocks/tick)";
-    }
-
-    /** Main tick hook. */
-    public static void stressTick() {
-        ServerPlayer p = stressPlayer;
-        if (p == null) return;
-        if (stressTicksLeft-- <= 0 || p.isRemoved()) {
-            PlayerState ps = PLAYERS.get(p.connection);
-            stressPlayer = null;
-            if (ps != null) {
-                LOGGER.info("[stresstp] DONE created={} cancelled={} enqueued={} batches={} outstanding={} "
-                        + "recs={} fenceRetries={} escalations={} — nonterminal-stuck={}",
-                        ps.created.get() - baseCreated, ps.cancelled.get() - baseCancelled,
-                        ps.enqueued - baseEnqueued, ps.batches - baseBatches,
-                        ps.outstanding.size(), ps.records.size(), ps.retriesFence, ps.escalations,
-                        countStuck(ps));
-            }
-            return;
-        }
-        // xorshift on the seed → deterministic direction changes, incl. full
-        // reversals (the production incident's worst pattern)
-        stressSeed ^= stressSeed << 13;
-        stressSeed ^= stressSeed >>> 7;
-        stressSeed ^= stressSeed << 17;
-        int dir = (int) (stressSeed & 3);
-        double dx = dir == 0 ? stressBlocksPerTick : dir == 1 ? -stressBlocksPerTick : 0;
-        double dz = dir == 2 ? stressBlocksPerTick : dir == 3 ? -stressBlocksPerTick : 0;
-        p.teleportTo(p.getX() + dx, 200, p.getZ() + dz);
-        bumpTrackingGen(p);
-        long now = System.nanoTime();
-        if (now - stressLastReport > 1_000_000_000L) {
-            stressLastReport = now;
-            PlayerState ps = PLAYERS.get(p.connection);
-            if (ps != null) {
-                LOGGER.info("[stresstp] t-{}s recs={} created={} cancelled={} enq={} out={} trackGen={}",
-                        stressTicksLeft / 20, ps.records.size(), ps.created.get() - baseCreated,
-                        ps.cancelled.get() - baseCancelled, ps.enqueued - baseEnqueued,
-                        ps.outstanding.size(), ps.trackingGen.get());
-            }
-        }
-    }
-
-    private static int countStuck(PlayerState ps) {
-        long now = System.nanoTime();
-        int stuck = 0;
-        for (Rec r : ps.records.values()) {
-            if (r.st.ordinal() < St.ENQUEUED.ordinal() && now - r.stateNanos > 30_000_000_000L) stuck++;
-        }
-        return stuck;
     }
 
     private static Throwable terminalizeReservations(
@@ -2108,22 +1837,5 @@ public final class ChunkDelivery {
      * the exact simulation/transport primary. */
     private static Throwable publishFatalPreserving(Throwable primary) {
         return RegionScheduler.publishFatalAndSelectWinner(primary);
-    }
-
-    public static String traceCmd(ServerPlayer p, int cx, int cz) {
-        traceKey = net.minecraft.world.level.ChunkPos.pack(cx, cz);
-        StringBuilder sb = new StringBuilder("trace armed for [" + cx + "," + cz + "]; recent:");
-        PlayerState ps = p == null ? null : PLAYERS.get(p.connection);
-        if (ps != null) {
-            Rec r = ps.records.get(traceKey);
-            if (r != null) {
-                sb.append("\n live record: state=").append(r.st)
-                  .append(" fenceFails=").append(r.fenceFails)
-                  .append(" trackGen=").append(r.trackingGen)
-                  .append(" entry=").append(r.entry == null ? "-" : "L" + r.entry.sealL);
-            }
-        }
-        for (String s : TRACE) sb.append("\n ").append(s);
-        return sb.toString();
     }
 }

@@ -80,7 +80,6 @@ final class RegionizedSuccessReceiptWiringTest {
                 "() -> TpsHud.tick(level.getServer(), level)",
                 "TemporalControl::tickAcks",
                 "CrossDimLinks::mainTick",
-                "ChunkDelivery::stressTick",
                 "ChunkDelivery::liveness",
                 "() -> IslandBlockEntityTicks.preUnitMaintenance(level, this)")) {
             int call = drive.indexOf(admittedCall);
