@@ -197,7 +197,7 @@ public final class AsyncIslandPlayerTicks {
     static final LongAdder OWN_LEASE_COMMAND_TASKS = new LongAdder();
     /**
      * Main ingress drains and command tasks of a listener that a managed block inside the listener's own
-     * direct Main body pumped, and that wait until that body's lease ends ({@link #resumeAfterOwnMainLease}).
+     * direct Main body pumped, and that wait until that body's lease ends ({@link #resumeAfterOwnMainLeaseLocked}).
      */
     static final LongAdder OWN_LEASE_WAITS = new LongAdder();
     /**
@@ -360,7 +360,7 @@ public final class AsyncIslandPlayerTicks {
          * inside the listener's own direct Main body (held lease, no handler active) and waits for it. Vanilla
          * keeps the player's play packets in {@code PacketProcessor} until the next tick there, so they must
          * not run inside the player's own tick. The last lease to end resumes the listener
-         * ({@link #resumeAfterOwnMainLease}).
+         * ({@link #resumeAfterOwnMainLeaseLocked}).
          */
         boolean mainIngressLeaseParked;
         int routedIngressCount;
@@ -725,7 +725,7 @@ public final class AsyncIslandPlayerTicks {
             }
             finished = true;
             if (!runOriginal || state == null) return primary;
-            boolean resume = false;
+            ServerGamePacketListenerImpl commandListener = null;
             synchronized (state) {
                 if (state.mainExecutionLeases <= 0) {
                     return publishFatalFailure(FailStops.mergeFailure(primary, new IllegalStateException(
@@ -735,12 +735,22 @@ public final class AsyncIslandPlayerTicks {
                 if (state.mainExecutionLeases == 0 && state.mainIngressLeaseParked) {
                     state.mainIngressLeaseParked = false;
                     // A failed body is already the fail-stop winner; nothing runs after it.
-                    resume = primary == null;
+                    if (primary == null) {
+                        // Decide and reschedule in the same cut as the last lease's end, so no
+                        // other body observes the released lease before the parked work is armed.
+                        try {
+                            commandListener = resumeAfterOwnMainLeaseLocked(state);
+                        } catch (Throwable resumeFailure) {
+                            return publishFatalFailure(FailStops.mergeFailure(primary, resumeFailure));
+                        }
+                    }
                 }
             }
-            if (resume) {
+            if (commandListener != null) {
+                // It rereads the FIFO under the state lock and publishes the deferred task outside
+                // it, as every caller does.
                 try {
-                    resumeAfterOwnMainLease(state);
+                    scheduleFirstDeferredMainCommand(state, commandListener);
                 } catch (Throwable resumeFailure) {
                     return publishFatalFailure(FailStops.mergeFailure(primary, resumeFailure));
                 }
@@ -7799,7 +7809,7 @@ public final class AsyncIslandPlayerTicks {
      * while a body of this listener runs further up the stack ({@link #ownListenerBodyBelowLocked}).
      * The deferred task is scheduled again when that body ends: a drain's end
      * ({@link #scheduleFirstDeferredMainCommand}) or the end of the listener's own Main lease
-     * ({@link #resumeAfterOwnMainLease}).
+     * ({@link #resumeAfterOwnMainLeaseLocked}).
      */
     private static boolean exactMainCommandMustWaitLocked(
             PlayerState state, ServerGamePacketListenerImpl listener,
@@ -7841,31 +7851,39 @@ public final class AsyncIslandPlayerTicks {
      * ends with the first deferred command. A command task that met the lease is scheduled through
      * {@link #scheduleFirstDeferredMainCommand}, also after a disconnect during the lease. As vanilla
      * runs the packets that arrived during a tick in the next one, this runs them after the body.
+     * Runs in the state cut that released the last lease ({@link MainExecutionLease#finish}); returns
+     * the listener whose first deferred command the caller schedules after leaving the lock, or null
+     * when the rescheduled drain owns that command.
      */
-    private static void resumeAfterOwnMainLease(PlayerState state) {
-        ServerGamePacketListenerImpl listener;
-        synchronized (state) {
-            listener = state.listenerGate;
-            if (listener == null) {
-                throw new IllegalStateException("A5 Main work parked behind a lease lost its listener gate");
-            }
-            IslandPlayerTurnSession.Phase phase = state.session.view().phase();
-            if (phase == IslandPlayerTurnSession.Phase.MAIN) {
-                if (state.mainIngressHandlerActive) {
-                    throw new IllegalStateException(
-                            "A5 Main ingress handler active when its listener's lease ended");
-                }
-                if (state.mainIngressScheduled && state.queuedIngressTask == null) {
-                    scheduleMainIngressTaskLocked(state, listener);
-                    return;
-                }
-            } else if (phase != IslandPlayerTurnSession.Phase.DISCONNECTED) {
-                // A lease holds MAIN against island attach; only a disconnect ends it meanwhile.
-                throw new IllegalStateException(
-                        "A5 Main work parked behind a lease found phase " + phase);
-            }
+    private static ServerGamePacketListenerImpl resumeAfterOwnMainLeaseLocked(PlayerState state) {
+        if (!Thread.holdsLock(state)) {
+            throw new IllegalStateException("A5 lease resume without state lock");
         }
-        scheduleFirstDeferredMainCommand(state, listener);
+        ServerGamePacketListenerImpl listener = state.listenerGate;
+        if (listener == null) {
+            throw new IllegalStateException("A5 Main work parked behind a lease lost its listener gate");
+        }
+        IslandPlayerTurnSession.Phase phase = state.session.view().phase();
+        if (phase == IslandPlayerTurnSession.Phase.MAIN) {
+            if (state.mainIngressHandlerActive) {
+                throw new IllegalStateException(
+                        "A5 Main ingress handler active when its listener's lease ended");
+            }
+            if (state.mainIngressScheduled && state.queuedIngressTask == null) {
+                scheduleMainIngressTaskLocked(state, listener);
+                return null;
+            }
+        } else if (phase != IslandPlayerTurnSession.Phase.DISCONNECTED) {
+            // Work parks behind a lease only when a body under that lease pumped a task of this
+            // listener (a managed block). The listener-tick lease exists only in MAIN and holds
+            // MAIN against island attach, so only a disconnect ends MAIN meanwhile.
+            // tryRunMainTrackingView also takes a lease in ISLAND_READY, but its body
+            // (ChunkMap.updateChunkTracking) never pumps the task queue, so nothing parks behind
+            // it. Parked work in any other phase is a broken invariant.
+            throw new IllegalStateException(
+                    "A5 Main work parked behind a lease found phase " + phase);
+        }
+        return listener;
     }
 
     /** The original/deferred tagged TickTask itself is the retained drain owner. */
@@ -8255,7 +8273,7 @@ public final class AsyncIslandPlayerTicks {
                     // End exit's wait for the spawn chunk) pumped this drain. Vanilla keeps the player's
                     // packets in PacketProcessor meanwhile; they must not run inside the player's own
                     // tick. The marker stays closed with no queued task, the lease's end schedules the
-                    // drain again (resumeAfterOwnMainLease). A lease of a handler of this drain itself
+                    // drain again (resumeAfterOwnMainLeaseLocked). A lease of a handler of this drain itself
                     // (a replayed listener tick) has the handler active and never parks.
                     leaseParked = true;
                     break;
