@@ -957,8 +957,8 @@ public final class PlayerTickOrder {
                 + AsyncIslandPlayerTicks.LATE_RELEASED_SUCCESSORS_ON_SOURCE.sum()
                 + " d12RetainedDisconnectIslandKeeps="
                 + AsyncIslandPlayerTicks.RETAINED_DISCONNECT_ISLAND_KEEPS.sum()
-                + " d12RetainedDisconnectShields="
-                + AsyncIslandPlayerTicks.RETAINED_DISCONNECT_SHIELDS.sum()
+                + " d12RetainedDisconnectShieldStops="
+                + AsyncIslandPlayerTicks.RETAINED_DISCONNECT_SHIELD_STOPS.sum()
                 + " d12ChatStageTwoAtHead=" + AsyncIslandPlayerTicks.CHAT_STAGE_TWO_AT_HEAD.sum()
                 + " d12NestedCommandDeferrals=" + AsyncIslandPlayerTicks.NESTED_COMMAND_DEFERRALS.sum()
                 + " d12NestedCommandTasks=" + AsyncIslandPacketContinuations.NESTED_COMMAND_TASKS.sum()

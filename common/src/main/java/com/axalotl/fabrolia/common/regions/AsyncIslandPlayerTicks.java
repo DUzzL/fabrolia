@@ -800,8 +800,6 @@ public final class AsyncIslandPlayerTicks {
         private boolean releaseGlobalFence;
         private boolean terminalizationArmed;
         private boolean skipBody;
-        /** Under the fence: the disconnect was retained behind an already transferred tick. */
-        private boolean shieldTransferredTracker;
         private boolean closed;
 
         private MainDisconnectScope(PlayerState state,
@@ -815,10 +813,6 @@ public final class AsyncIslandPlayerTicks {
             Objects.requireNonNull(body, "body");
             Throwable failure = null;
             try {
-                if (shieldTransferredTracker) {
-                    RegionScheduler.runSuccessBodyIfHealthy(() -> IslandEntityTracking
-                            .shieldTransferredRetainedDisconnect(state, listener));
-                }
                 if (!skipBody) RegionScheduler.runSuccessBodyIfHealthy(body);
             } catch (Throwable thrown) {
                 failure = state == null ? thrown : publishFatalFailure(thrown);
@@ -1290,69 +1284,6 @@ public final class AsyncIslandPlayerTicks {
         state.lifecycleInvalidated = true;
     }
 
-    /**
-     * Pre-5 (review p5cf finding 1): a physical disconnect retained behind a listener tick
-     * that an earlier late slot already transferred to Main (the {@code transferred} branch of
-     * {@link #beginPhysicalMainDisconnect}). The player is disconnecting: from here vanilla
-     * publishes nothing more for it, and its retained body removes it after that listener
-     * tick. Installs the SUPPRESSED gap receipt the island close installs; returns whether the
-     * caller must detach the tracker from its island cadence. A retired generation needs no
-     * shield, and an existing receipt only turns SUPPRESSED. Caller owns tracker -> state and
-     * runs on physical Main under the disconnect's fence.
-     */
-    static boolean shieldTransferredRetainedDisconnectLocked(
-            PlayerState state, ServerGamePacketListenerImpl listener, ServerPlayer player,
-            IslandTrackedEntityAccess tracker) {
-        if (tracker == null || !Thread.holdsLock(tracker) || !Thread.holdsLock(state)) {
-            throw new IllegalStateException(
-                    "A5 retained-disconnect tracker shield without tracker -> state lock");
-        }
-        PendingLate pending = state.pendingRealLate;
-        if (!physicalDisconnectRetainedLocked(state) || pending == null
-                || pending.mainListenerMarker == null || pending.listener != listener
-                || state.listenerGate != listener || listener.player != player) {
-            throw new IllegalStateException(
-                    "A5 retained-disconnect tracker shield lost its queued listener tick");
-        }
-        if (tracker.fabrolia$islandTrackingState() != IslandTrackedEntityAccess.TRACKING_ACTIVE) {
-            return false;
-        }
-        TrackingTopologyGap existing = state.trackingTopologyGap;
-        if (existing != null) {
-            if (existing.state != state || existing.player != player
-                    || existing.listener != listener || existing.tracker != tracker) {
-                throw new IllegalStateException(
-                        "A5 retained-disconnect tracker shield crossed an existing receipt");
-            }
-            existing.publicationDisposition = TrackingPublicationDisposition.SUPPRESSED;
-            return false;
-        }
-        IslandPlayerTurnSession.View view = state.session.view();
-        IslandPlayerTurnSession.OwnerStamp owner = view.owner();
-        long sessionEpoch;
-        if (isMainHandoffPhase(view.phase())) {
-            if (owner == null || !owner.matchesExactly(pending.owner)
-                    || !state.trackingPublication.matches(tracker, owner)) {
-                throw new IllegalStateException(
-                        "A5 retained-disconnect tracker shield lost its handoff binding");
-            }
-            sessionEpoch = owner.sessionEpoch();
-            state.eligible = false;
-            state.lifecycleInvalidated = true;
-        } else if (view.phase() == IslandPlayerTurnSession.Phase.MAIN && owner == null
-                && state.trackingPublication.tracker() == null
-                && state.trackingPublication.sessionEpoch() == -1L) {
-            sessionEpoch = pending.owner.sessionEpoch();
-        } else {
-            throw new IllegalStateException(
-                    "A5 retained-disconnect tracker shield observed phase " + view.phase());
-        }
-        state.trackingTopologyGap = new TrackingTopologyGap(state, player, listener, tracker,
-                sessionEpoch, TrackingPublicationDisposition.SUPPRESSED);
-        RETAINED_DISCONNECT_SHIELDS.increment();
-        return true;
-    }
-
     /** Exact receipt shield while its accepted Main closer owns publication. */
     static boolean ownsTrackingTopologyGap(
             ServerPlayer player, IslandTrackedEntityAccess tracker) {
@@ -1437,11 +1368,6 @@ public final class AsyncIslandPlayerTicks {
                 throw new IllegalStateException(
                         "A5 suppressed topology-gap lost its terminal Main binding");
             }
-            // Pre-5 (review p5cf finding 1): a retained physical disconnect runs its body
-            // only after the queued listener tick. Until that body removes the player (its
-            // tracker retirement or the terminalization clears this receipt), Main must not
-            // publish the disconnecting player: keep the shield installed.
-            if (physicalDisconnectRetainedLocked(receipt.state)) return true;
             receipt.state.trackingTopologyGap = null;
             return true;
         }
@@ -1603,10 +1529,15 @@ public final class AsyncIslandPlayerTicks {
 
     /**
      * A physical disconnect retained behind an entered late slot that the source island
-     * still owns (EARLY_DONE or LATE_RUNNING, no Main marker): Main has not started any
-     * teardown, the island will run the owed listener tick and close the turn, and the
-     * retained callback runs only after that. Until then the island keeps the self
-     * tracker's cadence; a Main publication would detach it under the running turn.
+     * still owns (EARLY_DONE or LATE_RUNNING): Main has not started any teardown, the island
+     * runs or transfers the owed listener tick and closes the turn, and the retained callback
+     * runs only after that. Until then the island keeps the self tracker's cadence; a Main
+     * publication would detach it under the running turn.
+     *
+     * <p>Pre-5 (review p5cf2-gemini finding 1): whatever the slot's Main marker says. The
+     * marker is queued while the island still holds the slot (by the slot's own transfer, or
+     * by {@code markMainFallback} in EARLY_DONE), so it does not mean the island let go of
+     * the tracker; only the session leaving EARLY_DONE/LATE_RUNNING does.
      * Caller owns the state.
      */
     static boolean disconnectRetainedBehindIslandLateLocked(PlayerState state) {
@@ -1616,9 +1547,33 @@ public final class AsyncIslandPlayerTicks {
         PendingLate pending = state.pendingRealLate;
         return physicalDisconnectRetainedLocked(state)
                 && pending != null
-                && pending.mainListenerMarker == null
                 && (state.session.isAwaitingRealLate(pending.permit)
                 || state.session.isRunningRealLate(pending.permit));
+    }
+
+    /**
+     * Pre-5 (review p5cf2-gemini): the retained-disconnect shield. A physical disconnect is
+     * retained until its {@link DeferredPhysicalDisconnect} body runs (vanilla's onDisconnect,
+     * which removes the player). From the retention on vanilla publishes nothing more for the
+     * player, so no Main or island path may publish, pair, schedule or hand over any self
+     * tracker of it: the bound generation, a successor a cross-dimension move or a respawn
+     * registered, before or after the late slot left the island. The one exception is the
+     * bound tracker of a late slot the island still holds: that slot keeps its cadence and
+     * closes it ({@link #disconnectRetainedBehindIslandLateLocked}). The shield is a property
+     * of the listener-bound state, not a receipt: nothing installs it, so no tracker
+     * generation, owner stamp or phase can fall out of step with it. The body's own removal
+     * (once {@code deferredPhysicalDisconnect} is consumed) retires the tracker.
+     * Caller owns the tracker, then the state.
+     */
+    static boolean retainedDisconnectShieldsLocked(PlayerState state,
+                                                   IslandTrackedEntityAccess tracker) {
+        if (tracker == null || !Thread.holdsLock(tracker) || !Thread.holdsLock(state)) {
+            throw new IllegalStateException("A5 retained-disconnect shield without tracker -> state lock");
+        }
+        if (!physicalDisconnectRetainedLocked(state)) return false;
+        PendingLate pending = state.pendingRealLate;
+        return !(disconnectRetainedBehindIslandLateLocked(state)
+                && state.trackingPublication.matches(tracker, pending.owner));
     }
 
     /**
@@ -2195,9 +2150,6 @@ public final class AsyncIslandPlayerTicks {
                 if (mainLateTransfer) {
                     // No island body: the turn closes through the ordinary handoff.
                     handOwedListenerTickToMain(pending);
-                    // A retained disconnect leaves the turn here as the island's own close
-                    // does: its self tracker leaves the island under a SUPPRESSED gap receipt.
-                    IslandEntityTracking.shieldRetainedDisconnectAtLateTransfer(pending, island);
                 } else {
                     TURN.set(context);
                     // Keep the complete listener state machine on one owner. Splitting
@@ -2458,11 +2410,12 @@ public final class AsyncIslandPlayerTicks {
      */
     static final LongAdder RETAINED_DISCONNECT_ISLAND_KEEPS = new LongAdder();
     /**
-     * Pre-5 (review p5cf finding 1, diagnosis): self trackers of a retained physical disconnect
-     * that left their island under a SUPPRESSED gap receipt outside the island's own close:
-     * at a late slot transferred to Main, or behind a listener tick an earlier slot transferred.
+     * Pre-5 (review p5cf2-gemini, diagnosis): tracking calls the retained-disconnect shield
+     * ({@link #retainedDisconnectShieldsLocked}) stopped: a Main route, staging, scheduled
+     * publication or reroute of a self tracker of a player whose retained disconnect body has
+     * not run. Counts calls, not distinct disconnects.
      */
-    static final LongAdder RETAINED_DISCONNECT_SHIELDS = new LongAdder();
+    static final LongAdder RETAINED_DISCONNECT_SHIELD_STOPS = new LongAdder();
 
     /**
      * Pre-5 (crash "real-player late publication lost its admitted cadence", run
@@ -3945,10 +3898,6 @@ public final class AsyncIslandPlayerTicks {
                     state.mainDisconnectPending = true;
                     state.eligible = false;
                     scope.skipBody = true;
-                    // A parked island still owns its entered turn and keeps the tracker until
-                    // its late slot closes it. A transferred tick already left the island:
-                    // shield the tracker now, under this disconnect's fence.
-                    scope.shieldTransferredTracker = transferred;
                     return scope;
                 }
                 if (entered) {
