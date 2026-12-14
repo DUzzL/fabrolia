@@ -966,16 +966,14 @@ public final class NetherPortalTransfers {
     }
 
     private static final class Claims implements AutoCloseable {
-        final List<NetherPortalPreparation.ChunkRef> footprint;
         final ArrayList<IslandRegistry.PIsland> owners = new ArrayList<>();
         final ArrayList<IslandRegistry.PIsland> acquired = new ArrayList<>();
         final boolean quiescent;
-        private Claims(List<NetherPortalPreparation.ChunkRef> footprint, boolean quiescent) {
-            this.footprint = List.copyOf(footprint);
+        private Claims(boolean quiescent) {
             this.quiescent = quiescent;
         }
         static Claims tryAcquire(List<NetherPortalPreparation.ChunkRef> footprint, boolean quiescent) {
-            Claims claims = new Claims(footprint, quiescent);
+            Claims claims = new Claims(quiescent);
             if (quiescent) return claims;
             IdentityHashMap<IslandRegistry.PIsland, Boolean> unique = new IdentityHashMap<>();
             for (NetherPortalPreparation.ChunkRef chunk : footprint) {

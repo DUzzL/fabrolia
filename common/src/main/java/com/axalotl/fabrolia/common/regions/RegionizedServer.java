@@ -770,25 +770,21 @@ public final class RegionizedServer {
         final RegionizedServer runtime;
         final Object allClaimsReceipt;
         final Thread owner;
-        final long generation;
         final TrackerTopologySnapshot<IslandTrackedEntityAccess, IslandRegistry.PIsland> cadences;
 
         TrackingTopologyTransitionReceipt(
                 RegionizedServer runtime, Object allClaimsReceipt,
-                Thread owner, long generation,
+                Thread owner,
                 TrackerTopologySnapshot<IslandTrackedEntityAccess, IslandRegistry.PIsland> cadences) {
             this.runtime = runtime;
             this.allClaimsReceipt = allClaimsReceipt;
             this.owner = owner;
-            this.generation = generation;
             this.cadences = cadences;
         }
     }
 
     /** One volatile edge publishes the complete immutable transition identity. */
     private volatile TrackingTopologyTransitionReceipt trackingTopologyTransition;
-    /** Main/closed-writer-phase only; zero is never a valid generation. */
-    private long trackingTopologyTransitionGeneration;
 
     /** Server-wide admission fence used while one level establishes an exact
      * global-sprint boundary. Unlike TickRateManager's live sprint bit, this
@@ -911,14 +907,9 @@ public final class RegionizedServer {
                 throw new IllegalStateException(
                         "tracking topology transition already active");
             }
-            long generation = ++trackingTopologyTransitionGeneration;
-            if (generation <= 0L) {
-                throw new IllegalStateException(
-                        "tracking topology transition generation overflow");
-            }
             TrackingTopologyTransitionReceipt receipt =
                     new TrackingTopologyTransitionReceipt(
-                            this, claims.receipt, claims.owner, generation,
+                            this, claims.receipt, claims.owner,
                             TrackerTopologySnapshot.capture(
                                     islandRegistry.islands(), island -> island.pendingEntityUpdates));
             trackingTopologyTransition = receipt;

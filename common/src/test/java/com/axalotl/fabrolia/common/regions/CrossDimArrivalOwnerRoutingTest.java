@@ -173,7 +173,7 @@ class CrossDimArrivalOwnerRoutingTest {
         try (Fixture f = new Fixture(true)) {
             Field transition = field(RegionizedServer.class, "trackingTopologyTransition");
             transition.set(f.runtime, new RegionizedServer.TrackingTopologyTransitionReceipt(
-                    f.runtime, new Object(), Thread.currentThread(), 1L, null));
+                    f.runtime, new Object(), Thread.currentThread(), null));
             try {
                 f.onSource(() -> {
                     f.stage(A, "inherited-regen", f.b);

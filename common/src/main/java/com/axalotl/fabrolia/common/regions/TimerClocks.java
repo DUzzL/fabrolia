@@ -32,7 +32,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
-import java.util.concurrent.atomic.LongAdder;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.LivingEntity;
@@ -166,9 +165,6 @@ public final class TimerClocks {
     public static final long STROLL_TO_POI_LIST_MAX_LEAD = 100L;
     public static final long STROLL_AROUND_POI_MAX_LEAD = 180L;
 
-    /** Retired-island bases resolved (diagnostic; see the class deviations). */
-    public static final LongAdder RETIRED_BASIS_READS = new LongAdder();
-
     private TimerClocks() {}
 
     // ------------------------------------------------------------ clocks
@@ -190,7 +186,6 @@ public final class TimerClocks {
     static long now(IslandRegistry.PIsland basis, long wall) {
         if (basis == null) return wall;
         if (basis.retired) {
-            RETIRED_BASIS_READS.increment();
             return basis.logicalTick + Math.max(0L, wall - basis.retiredWallTime);
         }
         return VibrationDomains.domainNow(basis.logicalTick, basis.domain.unitGameTime);
