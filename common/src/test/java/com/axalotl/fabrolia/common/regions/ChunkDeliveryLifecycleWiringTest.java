@@ -41,6 +41,9 @@ class ChunkDeliveryLifecycleWiringTest {
             "com/axalotl/fabrolia/common/mixin/server/FabroliaPlayerChunkSenderMixin";
     private static final String CHUNK_MAP_MIXIN =
             "com/axalotl/fabrolia/common/mixin/server/ChunkMapMixin";
+    private static final String NETHER_MAP_MIXIN =
+            "com/axalotl/fabrolia/common/mixin/server/NetherChunkMapMetadataMixin";
+    private static final String OPERATION = "com/llamalad7/mixinextras/injector/wrapoperation/Operation";
     private static final String DELIVERY = "com/axalotl/fabrolia/common/regions/ChunkDelivery";
     private static final String DELIVERY_LISTENER =
             "com/axalotl/fabrolia/common/regions/FabroliaDeliveryListener";
@@ -196,15 +199,28 @@ class ChunkDeliveryLifecycleWiringTest {
                         + "Lorg/spongepowered/asm/mixin/injection/callback/CallbackInfo;)V");
         assertEquals(1, callCount(untrack, DELIVERY, "untrack"));
 
-        // The membership hook sits in updatePlayerStatus's body, before vanilla's marks.
-        ClassNode chunkMapMixin = readClass(CHUNK_MAP_MIXIN);
-        MethodNode membership = chunkMapMixin.methods.stream()
-                .filter(method -> method.name.equals("fabrolia$beginDeliveryLevel"))
+        // The membership begins inside the Nether capture's updatePlayerStatus wrap, before the
+        // wrapped body: VMP's HEAD handler on that body marks the joining view immediately, so a
+        // HEAD injection would come after the first marks (seen live with VMP 26.4 beta.7.239).
+        ClassNode netherMap = readClass(NETHER_MAP_MIXIN);
+        MethodNode wrap = netherMap.methods.stream()
+                .filter(method -> method.name.equals("fabrolia$orderedWatchedPlayerStatus"))
                 .findFirst().orElseThrow();
-        List<String> annotations = annotationStrings(membership);
+        List<String> annotations = annotationStrings(wrap);
+        assertTrue(annotations.contains("Lcom/llamalad7/mixinextras/injector/wrapmethod/WrapMethod;"));
         assertTrue(annotations.contains("updatePlayerStatus"));
-        assertTrue(annotations.contains("HEAD"));
-        assertEquals(1, callCount(membership, DELIVERY, "beginTrackingLevel"));
+        MethodNode body = netherMap.methods.stream()
+                .filter(method -> method.name.equals("fabrolia$membershipBody"))
+                .findFirst().orElseThrow();
+        int begin = callIndex(body, DELIVERY, "beginTrackingLevel");
+        int original = callIndex(body, OPERATION, "call");
+        assertTrue(begin >= 0 && begin < original, "membership begins before the wrapped body");
+        assertEquals(1, callCount(body, DELIVERY, "beginTrackingLevel"));
+        int sites = 0;
+        for (String owner : List.of(CHUNK_MAP_MIXIN, NETHER_MAP_MIXIN)) {
+            for (MethodNode method : readClass(owner).methods) sites += callCount(method, DELIVERY, "beginTrackingLevel");
+        }
+        assertEquals(1, sites, "one membership site");
     }
 
     private static void assertDiscardThen(MethodNode hook, String retirement) {

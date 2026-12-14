@@ -770,13 +770,6 @@ public abstract class ChunkMapMixin extends SimpleRegionStorage implements Chunk
         return com.axalotl.fabrolia.common.regions.PlayerMoveReadSnapshot.skipOr(live);
     }
 
-    // Inject in the actual membership body, inside both WrapMethods. A captured
-    // Nether join reaches this point in the ordered Main tail, not on the worker.
-    @Inject(method = "updatePlayerStatus", at = @At("HEAD"), require = 1, allow = 1)
-    private void fabrolia$beginDeliveryLevel(ServerPlayer player, boolean added, CallbackInfo ci) {
-        if (added) com.axalotl.fabrolia.common.regions.ChunkDelivery.beginTrackingLevel(player, this.level);
-    }
-
     /**
      * Keep the multi-structure membership write under ChunkMap's outer monitor. The
      * component indexes provide their own coherent read snapshots: vanilla PlayerMap is

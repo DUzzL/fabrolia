@@ -1,11 +1,16 @@
 package com.axalotl.fabrolia.common.mixin.server;
 
+import com.axalotl.fabrolia.common.regions.ChunkDelivery;
 import com.axalotl.fabrolia.common.regions.NetherPortalPlayerAccess;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import net.minecraft.server.level.ChunkMap;
+import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
+import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Shadow;
+import org.spongepowered.asm.mixin.Unique;
 
 /**
  * A player's ChunkMap membership is Main-only metadata of a captured Nether transfer: the
@@ -19,17 +24,32 @@ import org.spongepowered.asm.mixin.Mixin;
  * ahead of the dimension change) runs inline, at its vanilla position against the map the
  * player is still in; deferred, it would replay on Main with the destination position against
  * the source map.
+ *
+ * <p>The ordered membership body also begins the player's chunk-delivery membership
+ * ({@link ChunkDelivery#beginTrackingLevel}), the only place a delivery session is created.
+ * It runs here, inside the capture (a captured Nether join reaches it in the ordered Main
+ * tail) and under ChunkMap's monitor, but before the vanilla body: an injection at the body's
+ * HEAD would run after VMP's own HEAD handler, whose area map marks the joining player's view
+ * ({@code markChunkPendingToSend}) right away.</p>
  */
 @Mixin(ChunkMap.class)
 public abstract class NetherChunkMapMetadataMixin {
+    @Shadow @Final ServerLevel level;
+
     @WrapMethod(method = "updatePlayerStatus")
     private void fabrolia$orderedWatchedPlayerStatus(ServerPlayer player, boolean added, Operation<Void> original) {
         if (!NetherPortalPlayerAccess.capturesMetadata()
                 || !NetherPortalPlayerAccess.deferPlayerStatus(player, () -> {
-                    synchronized (this) { original.call(player, added); }
+                    synchronized (this) { fabrolia$membershipBody(player, added, original); }
                 })) {
-            original.call(player, added);
+            fabrolia$membershipBody(player, added, original);
         }
+    }
+
+    @Unique
+    private void fabrolia$membershipBody(ServerPlayer player, boolean added, Operation<Void> original) {
+        if (added) ChunkDelivery.beginTrackingLevel(player, this.level);
+        original.call(player, added);
     }
 
     @WrapMethod(method = "move")
