@@ -1679,8 +1679,7 @@ final class AsyncIslandPlayerLifecycleWiringTest {
                         try {
                             set(MinecraftServer.class, server, "tickRateManager",
                                     unsafe().allocateInstance(net.minecraft.server.ServerTickRateManager.class));
-                            ReconfigurationDeparture.class.getMethod("settleAtServerStop", MinecraftServer.class)
-                                    .invoke(null, server);
+                            ReconfigurationDeparture.settleAtServerStop(server, List.of(listener));
                             assertEquals(List.of("L", "remove"), effects,
                                     "the owed listener tick, then the one removal, at the stop");
                             assertEquals(IslandPlayerTurnSession.Phase.DISCONNECTED,
