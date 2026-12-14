@@ -935,6 +935,9 @@ public final class NetherPortalPlayerAccess {
                 if (canceled || failure != null) return;
                 finish();
             }
+            // The transfer teleported these players outside their tick; each listener's next tick
+            // owes the teleport's resend, and a departure must not precede it.
+            for (PlayerReservation token : players) ReconfigurationDeparture.noteTickOwed(token.listener);
             deliverDisconnects();
             RegionScheduler.runSuccessBodyIfHealthy(() -> {
                 synchronized (this) {

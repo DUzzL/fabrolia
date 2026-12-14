@@ -142,6 +142,8 @@ public final class RegionScheduler {
         if (mcServer == null) throw new NullPointerException("mcServer");
         requireDeferredLifecycleBoundary(mcServer);
         NetherPortalTransfers.serviceMain(mcServer);
+        // Player reconfigurations parked behind an owed listener tick: no claim or fence is held here.
+        ReconfigurationDeparture.releaseParkedAtPostTickBoundary(mcServer);
         // Islands stopped by a MAIN_SYNC service request since the last entity
         // phase are served here, ahead of the tracker publications (pump/tail order).
         // Parked island waiters (escalated function heads, routed commands):
