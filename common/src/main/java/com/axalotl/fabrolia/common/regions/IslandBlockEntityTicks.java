@@ -1,6 +1,5 @@
 package com.axalotl.fabrolia.common.regions;
 
-import com.axalotl.fabrolia.common.config.FabroliaConfig;
 import net.minecraft.core.BlockPos;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.ChunkPos;
@@ -314,13 +313,12 @@ public final class IslandBlockEntityTicks {
         RegionizedServer rs = RegionScheduler.forLevel(sl);
         if (rs == null) return false;
         // A2: with async islands live, this path MUST handle the phase no
-        // matter the island count or the F2 flag — island cells were already
+        // matter the island count — island cells were already
         // ticked inside their units this tick, and the vanilla fallback would
         // tick them a second time from the flat list. (Frozen tick rate falls
         // through: units skip their BE pass then too, and vanilla's own body
         // gates itself — nothing double-ticks.)
         if (!rs.asyncActive) {
-            if (!FabroliaConfig.fabroliaIslandBlockEntityTicks) return false;
             if (rs.islands().size() < 2) return false;
         } else if (IslandCommands.hasRoutedPending()) {
             // A8 third batch point: by the BE slot every fast unit that hit a
