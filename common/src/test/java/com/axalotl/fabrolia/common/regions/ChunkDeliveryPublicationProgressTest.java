@@ -368,6 +368,11 @@ class ChunkDeliveryPublicationProgressTest {
             field(ServerPlayer.class, "disconnected").setBoolean(gone, true);
             ChunkDelivery.beginTrackingLevel(gone, fixture.level);
             assertNull(fixture.players().get(gone.connection));
+            assertTrue(((TestListener) gone.connection).deliveryRetired, "the declined listener is retired");
+            ChunkDelivery.track(gone, fixture.chunk);
+            assertNull(field(RegionScheduler.class, "orphanFatalFailure").get(null),
+                    "vanilla's marks after the declined membership are ignored, not fatal");
+            assertNull(fixture.players().get(gone.connection));
         }
     }
 
