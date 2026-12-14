@@ -145,7 +145,7 @@ class ChunkDeliveryLifecycleWiringTest {
     }
 
     @Test
-    void onlyMembershipCreatesASessionAndRetirementSetsTheTombstoneFirst() throws Exception {
+    void onlyOpenSessionCreatesASessionAndRetirementSetsTheTombstoneFirst() throws Exception {
         ClassNode delivery = readClass(DELIVERY);
         List<String> creators = new ArrayList<>();
         for (MethodNode method : delivery.methods) {
@@ -242,6 +242,12 @@ class ChunkDeliveryLifecycleWiringTest {
         assertEquals(1, callCount(stopAll, "java/util/concurrent/atomic/AtomicLong", "set"), "CACHE_BYTES.set(0)");
         assertTrue(fieldIndex(stopAll, Opcodes.GETSTATIC, DELIVERY, "CACHE") >= 0);
         assertTrue(fieldIndex(stopAll, Opcodes.GETSTATIC, DELIVERY, "CACHE_BYTES") >= 0);
+        // Island units publish into the cache off Main; after a pre-quiescence stop failure
+        // their workers still run, so the cache is dropped only behind the termination check.
+        int terminated = callIndex(stopAll, SCHEDULER, "workerPoolsTerminated");
+        assertTrue(terminated >= 0, "the cache drop is gated on terminated worker pools");
+        assertTrue(terminated < callIndex(stopAll, "java/util/concurrent/ConcurrentHashMap", "clear"));
+        assertTrue(terminated < callIndex(stopAll, "java/util/concurrent/atomic/AtomicLong", "set"));
     }
 
     @Test
