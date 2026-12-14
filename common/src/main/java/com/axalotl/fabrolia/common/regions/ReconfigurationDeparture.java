@@ -69,8 +69,12 @@ public final class ReconfigurationDeparture {
             return;
         }
         // Its re-entry at delivery is not deferred again (the reservation delivers this listener).
-        if (NetherPortalPlayerAccess.deferReconfiguration(listener, () -> run(server, listener, body))) return;
+        if (NetherPortalPlayerAccess.deferReconfiguration(listener, () -> run(server, listener, body))) {
+            if (ReconfigSendDiag.ENABLED) ReconfigSendDiag.departure("deferred behind a Nether transfer", listener.player);
+            return;
+        }
         ServerPlayer leaving = listener.player;
+        if (ReconfigSendDiag.ENABLED) ReconfigSendDiag.departure("body starts", leaving);
         boolean tookFence = false;
         Throwable failure = null;
         try {
