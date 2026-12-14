@@ -26,7 +26,9 @@ import org.spongepowered.asm.mixin.Unique;
  * the source map.
  *
  * <p>The ordered membership body also begins the player's chunk-delivery membership
- * ({@link ChunkDelivery#beginTrackingLevel}), the only place a delivery session is created.
+ * ({@link ChunkDelivery#beginTrackingLevel}). A session is opened there or, for a mark on
+ * physical Main that comes before the membership (Carpet's fake-player teleport inside
+ * placeNewPlayer), by that first mark; never anywhere else.
  * It runs here, inside the capture (a captured Nether join reaches it in the ordered Main
  * tail) and under ChunkMap's monitor, but before the vanilla body: an injection at the body's
  * HEAD would run after VMP's own HEAD handler, whose area map marks the joining player's view
