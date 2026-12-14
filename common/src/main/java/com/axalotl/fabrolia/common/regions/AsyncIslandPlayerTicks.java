@@ -183,12 +183,18 @@ public final class AsyncIslandPlayerTicks {
     /** Command tasks that a handler body of the same listener pumped, deferred until it ended. */
     static final LongAdder NESTED_COMMAND_DEFERRALS = new LongAdder();
     /**
-     * Diagnostic (review finding 2): Main ingress handler bodies and Main command tasks of a listener
+     * Diagnostic (review finding 2): Main ingress handler bodies and Main command bodies of a listener
      * that started while a Main execution lease of the same listener was held further up the stack
-     * (its direct listener tick, whose vanilla managed block pumped the server queue).
+     * (its direct listener tick, whose vanilla managed block pumped the server queue). Both stay 0:
+     * such a drain or command task waits for the lease ({@link #OWN_LEASE_WAITS}).
      */
     static final LongAdder OWN_LEASE_INGRESS_HANDLERS = new LongAdder();
     static final LongAdder OWN_LEASE_COMMAND_TASKS = new LongAdder();
+    /**
+     * Main ingress drains and command tasks of a listener that a managed block inside the listener's own
+     * direct Main body pumped, and that wait until that body's lease ends ({@link #resumeAfterOwnMainLease}).
+     */
+    static final LongAdder OWN_LEASE_WAITS = new LongAdder();
     /**
      * FIX11 26.4 (owner question 12): the cut skip queued the listener tick on Main instead of leaving
      * it to the island, because Main had already run or queued the player's entity body of the tick
@@ -344,6 +350,14 @@ public final class AsyncIslandPlayerTicks {
         /** State lock: from early completion through the late slot (including any Main replay). */
         PendingLate pendingRealLate;
         int mainExecutionLeases;
+        /**
+         * State lock: a Main ingress drain or a command task of this listener was pumped by a managed block
+         * inside the listener's own direct Main body (held lease, no handler active) and waits for it. Vanilla
+         * keeps the player's play packets in {@code PacketProcessor} until the next tick there, so they must
+         * not run inside the player's own tick. The last lease to end resumes the listener
+         * ({@link #resumeAfterOwnMainLease}).
+         */
+        boolean mainIngressLeaseParked;
         int routedIngressCount;
         long nextRoutedSequence = 1L;
         long causalRoutedCutoff;
@@ -706,12 +720,25 @@ public final class AsyncIslandPlayerTicks {
             }
             finished = true;
             if (!runOriginal || state == null) return primary;
+            boolean resume = false;
             synchronized (state) {
                 if (state.mainExecutionLeases <= 0) {
                     return publishFatalFailure(FailStops.mergeFailure(primary, new IllegalStateException(
                             "A5 Main execution lease accounting underflow")));
                 }
                 state.mainExecutionLeases--;
+                if (state.mainExecutionLeases == 0 && state.mainIngressLeaseParked) {
+                    state.mainIngressLeaseParked = false;
+                    // A failed body is already the fail-stop winner; nothing runs after it.
+                    resume = primary == null;
+                }
+            }
+            if (resume) {
+                try {
+                    resumeAfterOwnMainLease(state);
+                } catch (Throwable resumeFailure) {
+                    return publishFatalFailure(FailStops.mergeFailure(primary, resumeFailure));
+                }
             }
             return primary;
         }
@@ -7651,18 +7678,76 @@ public final class AsyncIslandPlayerTicks {
 
     /**
      * The command waits for its FIFO predecessors ({@link #exactMainCommandBlockedLocked}), and also
-     * while a handler body of this listener runs further up the stack: a vanilla managed block inside
-     * that handler (a respawn's wait for its spawn chunk) pumps the server's task queue, and the
-     * command task must not open a second handler body under it. The same holds for a command task of
-     * this listener further up the stack (its body's managed block pumped this one). The deferred task
-     * is scheduled again when that drain ends ({@link #scheduleFirstDeferredMainCommand}).
+     * while a body of this listener runs further up the stack ({@link #ownListenerBodyBelowLocked}).
+     * The deferred task is scheduled again when that body ends: a drain's end
+     * ({@link #scheduleFirstDeferredMainCommand}) or the end of the listener's own Main lease
+     * ({@link #resumeAfterOwnMainLease}).
      */
     private static boolean exactMainCommandMustWaitLocked(
             PlayerState state, ServerGamePacketListenerImpl listener,
             Packet<?> packet) {
         boolean blocked = exactMainCommandBlockedLocked(state, listener, packet);
-        return blocked || state.mainIngressHandlerActive
+        return blocked || ownListenerBodyBelowLocked(state, listener, packet);
+    }
+
+    /**
+     * State lock, inside the exact command task of {@code packet}: a body of this listener runs further
+     * up the stack, and a vanilla managed block inside it (a respawn's or an End exit's wait for its spawn
+     * chunk, {@code /reload}) pumped this command task. That body is a handler of the listener's Main
+     * ingress, a command task of the listener (its body waits), or the listener's own direct Main body
+     * under its execution lease (a Main-owned player's listener tick, which runs the player's portal). The
+     * command must not open a second body of the listener under it.
+     */
+    private static boolean ownListenerBodyBelowLocked(
+            PlayerState state, ServerGamePacketListenerImpl listener, Packet<?> packet) {
+        return state.mainIngressHandlerActive || state.mainExecutionLeases > 0
                 || AsyncIslandPacketContinuations.exactMainCommandListenerTaskBelow(packet, listener);
+    }
+
+    /**
+     * State lock: the wait is for the listener's own direct Main body alone (a held lease, no handler of
+     * the listener's ingress). No drain end reschedules it, so the lease's end must
+     * ({@link #mainIngressLeaseParked}).
+     */
+    private static boolean parkBehindOwnMainLeaseLocked(PlayerState state) {
+        if (state.mainExecutionLeases <= 0 || state.mainIngressHandlerActive) return false;
+        state.mainIngressLeaseParked = true;
+        OWN_LEASE_WAITS.increment();
+        return true;
+    }
+
+    /**
+     * Physical Main, after the last Main execution lease of the listener ended with work parked behind it
+     * ({@link PlayerState#mainIngressLeaseParked}): a drain that met the lease left its marker
+     * ({@code mainIngressScheduled}) closed without a queued task, so the drain is scheduled again; it
+     * ends with the first deferred command. A command task that met the lease is scheduled through
+     * {@link #scheduleFirstDeferredMainCommand}, also after a disconnect during the lease. As vanilla
+     * runs the packets that arrived during a tick in the next one, this runs them after the body.
+     */
+    private static void resumeAfterOwnMainLease(PlayerState state) {
+        ServerGamePacketListenerImpl listener;
+        synchronized (state) {
+            listener = state.listenerGate;
+            if (listener == null) {
+                throw new IllegalStateException("A5 Main work parked behind a lease lost its listener gate");
+            }
+            IslandPlayerTurnSession.Phase phase = state.session.view().phase();
+            if (phase == IslandPlayerTurnSession.Phase.MAIN) {
+                if (state.mainIngressHandlerActive) {
+                    throw new IllegalStateException(
+                            "A5 Main ingress handler active when its listener's lease ended");
+                }
+                if (state.mainIngressScheduled && state.queuedIngressTask == null) {
+                    scheduleMainIngressTaskLocked(state, listener);
+                    return;
+                }
+            } else if (phase != IslandPlayerTurnSession.Phase.DISCONNECTED) {
+                // A lease holds MAIN against island attach; only a disconnect ends it meanwhile.
+                throw new IllegalStateException(
+                        "A5 Main work parked behind a lease found phase " + phase);
+            }
+        }
+        scheduleFirstDeferredMainCommand(state, listener);
     }
 
     /** The original/deferred tagged TickTask itself is the retained drain owner. */
@@ -7755,11 +7840,13 @@ public final class AsyncIslandPlayerTicks {
                         "A5 terminal Main command lost its retained order receipt");
                 return;
             }
-            // An older retained command first; or this listener's command task runs further up the
-            // stack (its body's managed block pumped this task): wait until it ended.
-            if (state.terminalMainCommands.peekFirst() != packet
-                    || AsyncIslandPacketContinuations.exactMainCommandListenerTaskBelow(
-                    packet, listener)) {
+            // An older retained command first; or this listener's command task or its own direct Main
+            // body under its lease runs further up the stack (its managed block pumped this task): wait
+            // until it ended. A command task reschedules it when it completes, the lease when it ends.
+            boolean nested = AsyncIslandPacketContinuations.exactMainCommandListenerTaskBelow(
+                    packet, listener) || state.mainExecutionLeases > 0;
+            if (state.terminalMainCommands.peekFirst() != packet || nested) {
+                if (nested) parkBehindOwnMainLeaseLocked(state);
                 AsyncIslandPacketContinuations.deferExactMainCommandTask(
                         packet, listener);
                 return;
@@ -7809,10 +7896,10 @@ public final class AsyncIslandPlayerTicks {
             queued = ownership > 0;
             terminallyRetained = terminalOwnership > 0;
             corrupt = ownership < 0 || terminalOwnership < 0;
-            if (state.mainExecutionLeases > 0) OWN_LEASE_COMMAND_TASKS.increment();
             if (queued) retainExactMainCommandDrainLocked(state, listener);
             blocked = queued
                     && exactMainCommandMustWaitLocked(state, listener, packet);
+            if (queued && !blocked && state.mainExecutionLeases > 0) OWN_LEASE_COMMAND_TASKS.increment();
             // The unblocked tagged task is itself the drain owner. A blocked
             // command still needs the older decision to process its prefix.
             if (queued && !blocked) state.queuedIngressTask = null;
@@ -7837,6 +7924,7 @@ public final class AsyncIslandPlayerTicks {
                     return;
                 }
                 if (state.mainIngressHandlerActive) NESTED_COMMAND_DEFERRALS.increment();
+                parkBehindOwnMainLeaseLocked(state);
                 AsyncIslandPacketContinuations.deferExactMainCommandTask(
                         packet, listener);
             }
@@ -7877,6 +7965,7 @@ public final class AsyncIslandPlayerTicks {
                                 "A5 exact Main command blocker changed before late deferral");
                         return;
                     }
+                    parkBehindOwnMainLeaseLocked(state);
                     AsyncIslandPacketContinuations.deferExactMainCommandTask(
                             packet, listener);
                 }
@@ -7997,6 +8086,7 @@ public final class AsyncIslandPlayerTicks {
         // before every exit of the loop.
         IslandRegistry.PIsland venueClaim = null;
         boolean disconnectedReturn = false;
+        boolean leaseParked = false;
         if (ClockTrace.ENABLED) ClockTrace.ingress(listener.player, state.mainIngress.size());
         try {
         while (true) {
@@ -8032,6 +8122,16 @@ public final class AsyncIslandPlayerTicks {
                             new IllegalStateException(
                                     "A5 Main ingress overtook its MAIN ownership edge: "
                                             + phase)));
+                    break;
+                }
+                if (parkBehindOwnMainLeaseLocked(state)) {
+                    // A managed block inside the listener's own direct Main body (its listener tick: an
+                    // End exit's wait for the spawn chunk) pumped this drain. Vanilla keeps the player's
+                    // packets in PacketProcessor meanwhile; they must not run inside the player's own
+                    // tick. The marker stays closed with no queued task, the lease's end schedules the
+                    // drain again (resumeAfterOwnMainLease). A lease of a handler of this drain itself
+                    // (a replayed listener tick) has the handler active and never parks.
+                    leaseParked = true;
                     break;
                 }
                 if (!state.mainIngress.isEmpty()
@@ -8248,6 +8348,10 @@ public final class AsyncIslandPlayerTicks {
             failure = publishFatalFailure(FailStops.mergeFailure(failure, releaseFailure));
         }
         if (disconnectedReturn) {
+            if (failure != null) FailStops.rethrow(publishFatalFailure(failure));
+            return;
+        }
+        if (leaseParked) {
             if (failure != null) FailStops.rethrow(publishFatalFailure(failure));
             return;
         }

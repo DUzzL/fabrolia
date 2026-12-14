@@ -64,9 +64,13 @@ class ChatStageTwoOrderWiringTest {
         assertEquals(0, count(drain, "exactMainCommandBlockedLocked("));
         String mustWait = section(a5, "private static boolean exactMainCommandMustWaitLocked(",
                 "The original/deferred tagged TickTask itself is the retained drain owner.");
-        assertTrue(mustWait.contains("return blocked || state.mainIngressHandlerActive\n"
+        assertTrue(mustWait.contains("return blocked || ownListenerBodyBelowLocked(state, listener, packet);"));
+        String below = section(a5, "private static boolean ownListenerBodyBelowLocked(",
+                "private static boolean parkBehindOwnMainLeaseLocked(");
+        assertTrue(below.contains("return state.mainIngressHandlerActive || state.mainExecutionLeases > 0\n"
                 + "                || AsyncIslandPacketContinuations.exactMainCommandListenerTaskBelow(packet, listener);"),
-                "a handler body or a command task of the same listener further up the stack");
+                "a handler body, the listener's own leased Main body or a command task of the same listener"
+                        + " further up the stack");
     }
 
     private static int count(String text, String needle) {
