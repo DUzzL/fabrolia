@@ -208,7 +208,7 @@ public final class ReconfigurationDeparture {
         }
         if (main && leaving(listener)) {
             // A hook inside this player's own departure asks again: it is already leaving.
-            drop(listener, "dropped: already leaving");
+            drop(listener);
             return;
         }
         Runnable again = () -> depart(server, listener, body, trackers, true);
@@ -222,7 +222,6 @@ public final class ReconfigurationDeparture {
             } else if (!admit(server, listener, again)) {
                 return;
             }
-            if (ReconfigSendDiag.ENABLED) ReconfigSendDiag.departure("parked: " + Wait.MAIN, listener.player);
             MainFallbackStats.HANDOFFS.increment("reconfiguration from a region worker");
             return;
         }
@@ -232,7 +231,6 @@ public final class ReconfigurationDeparture {
         // The reservation delivers it again after the transfer's metadata tail (its re-entry is not
         // deferred twice); it then parks below.
         if (NetherPortalPlayerAccess.deferReconfiguration(listener, again)) {
-            if (ReconfigSendDiag.ENABLED) ReconfigSendDiag.departure("deferred behind a Nether transfer", listener.player);
             return;
         }
         if (owesTick(server, listener)) {
@@ -275,7 +273,7 @@ public final class ReconfigurationDeparture {
             // the departure, while every disconnect behind it still runs.
             LOGGER.warn("Reconfiguration of {} dropped at server stop: its island turn never closed",
                     leaving == null ? listener : leaving.getScoreboardName());
-            drop(listener, "dropped: the server stops between the halves of its turn");
+            drop(listener);
         } else if (betweenHalves) {
             enqueue(server, listener, again, Wait.LATE_HALF);
         }
@@ -288,7 +286,6 @@ public final class ReconfigurationDeparture {
         synchronized (PARKED) {
             REQUESTED.remove(listener);
         }
-        if (ReconfigSendDiag.ENABLED) ReconfigSendDiag.departure("body starts", leaving);
         Throwable failure = null;
         ArrayList<ServerGamePacketListenerImpl> scope = LEAVING.get();
         if (scope == null) {
@@ -328,29 +325,23 @@ public final class ReconfigurationDeparture {
         // DISCONNECTED under the monitor before it runs.
         boolean disconnected = AsyncIslandPlayerTicks.disconnectPending(listener)
                 || NetherPortalPlayerAccess.disconnectDeferred(listener);
-        String dropped;
         synchronized (PARKED) {
-            if (disconnected || DISCONNECTED.containsKey(listener)) {
-                dropped = "dropped: its disconnect was accepted";
-            } else if (REQUESTED.putIfAbsent(listener, Boolean.TRUE) != null) {
-                dropped = "dropped: already leaving";
-            } else {
+            if (!disconnected && !DISCONNECTED.containsKey(listener)
+                    && REQUESTED.putIfAbsent(listener, Boolean.TRUE) == null) {
                 if (handOff != null) enqueueLocked(server, listener, handOff, Wait.MAIN);
                 return true;
             }
         }
         DROPPED.increment();
-        if (ReconfigSendDiag.ENABLED) ReconfigSendDiag.departure(dropped, listener.player);
         return false;
     }
 
     /** An accepted request that will not run; the listener may ask again later. */
-    private static void drop(ServerGamePacketListenerImpl listener, String why) {
+    private static void drop(ServerGamePacketListenerImpl listener) {
         synchronized (PARKED) {
             REQUESTED.remove(listener);
         }
         DROPPED.increment();
-        if (ReconfigSendDiag.ENABLED) ReconfigSendDiag.departure(why, listener.player);
     }
 
     private static boolean stopping(MinecraftServer server) {
@@ -426,7 +417,6 @@ public final class ReconfigurationDeparture {
         synchronized (PARKED) {
             enqueueLocked(server, listener, departure, wait);
         }
-        if (ReconfigSendDiag.ENABLED) ReconfigSendDiag.departure("parked: " + wait, listener.player);
     }
 
     private static void enqueueLocked(MinecraftServer server, ServerGamePacketListenerImpl listener,
