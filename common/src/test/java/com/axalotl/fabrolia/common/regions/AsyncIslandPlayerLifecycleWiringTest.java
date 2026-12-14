@@ -1166,9 +1166,9 @@ final class AsyncIslandPlayerLifecycleWiringTest {
      * the retained disconnect for a teardown, detached the tracker, and the flush failed stop
      * with "real-player late publication lost its admitted cadence". Main's active-owner handoff
      * now asks {@code disconnectRetainedBehindIslandLateLocked}: true from the retention until the
-     * island closes its late slot, false once that slot left the island. This fixture's player
-     * is not an exact ServerPlayer: its late slot can close only through the Main transfer (a
-     * soft move off the island here), and Main's tracking route itself is checked live.
+     * island closes its late slot, false once that slot left the island. Here the slot leaves
+     * through the Main transfer (a soft move off the island); the tests after this one drive
+     * Main's route and reroute in the window that follows it (review p5cf finding 1).
      */
     @Test
     void aRetainedDisconnectLeavesTheTurnToItsIslandUntilItsLateSlotLeaves() throws Exception {
@@ -1251,6 +1251,359 @@ final class AsyncIslandPlayerLifecycleWiringTest {
             } finally {
                 channel.finishAndReleaseAll();
             }
+        }
+    }
+
+    /** A lifecycle cut that a routed Main body (a cart's command) makes between the halves. */
+    enum BetweenHalvesCut {
+        /** A mount, a dismount or a /tp within the island: SOFT_HANDOFF, the player stays on it. */
+        SOFT_ON_ISLAND,
+        /** A same-level /tp into a chunk that no island owns. */
+        SOFT_OFF_ISLAND,
+        /** ServerPlayer.die: the DEATH edge; the player stays in place. */
+        DEATH
+    }
+
+    private static void cutBetweenHalves(Fixture f, BetweenHalvesCut cut) {
+        try {
+            switch (cut) {
+                case SOFT_ON_ISLAND -> {
+                    AsyncIslandPlayerTicks.invalidateForLifecycleMutation(
+                            f.player, RegionalPlayerEntityTicksV2.LifecycleMutationKind.SOFT_HANDOFF);
+                    f.player.fabrolia$bumpPlayerLifecycleEpoch();
+                }
+                case SOFT_OFF_ISLAND -> f.moveOffSource();
+                case DEATH -> {
+                    f.player.dead = true;
+                    AsyncIslandPlayerTicks.invalidateForLifecycleMutation(
+                            f.player, RegionalPlayerEntityTicksV2.LifecycleMutationKind.DEATH);
+                    f.player.fabrolia$bumpPlayerLifecycleEpoch();
+                }
+            }
+        } catch (Exception e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    /**
+     * The window of review finding 1 (p5cf): the island's early half, then one routed Main
+     * body that makes a non-retiring cut and a synchronous physical disconnect (in either
+     * order), then the island's flush and late slot. The disconnect is retained behind that
+     * slot, the cut sends the slot to the Main transfer. Returns on Main before Main polls
+     * any task. {@code channelStaysOpen}: the disconnect callback ran with the channel still
+     * open (a mod calling onDisconnect itself), so the slot queues the owed listener tick
+     * and closes into MAIN_HANDOFF; otherwise it skips that tick and closes to ISLAND_READY.
+     */
+    private static void retainDisconnectAcrossALateTransfer(Fixture f, Connection wire,
+            BetweenHalvesCut cut, boolean disconnectFirst, boolean channelStaysOpen)
+            throws Exception {
+        long t = 100L;
+        MainClock.publishForTest(t, 0L, 50_000_000L);
+        var state = f.player.state;
+        long transfers = AsyncIslandPlayerTicks.MAIN_LATE_TRANSFERS.sum();
+        long shields = AsyncIslandPlayerTicks.RETAINED_DISCONNECT_SHIELDS.sum();
+        var worker = f.submitWorker(owner -> f.withCoordinatorClaim(owner, () -> {
+            var early = f.publishEarly(t);
+            assertTrue(IslandCommands.routeFencedIslandBody(f.runtime, f.island,
+                    "retained disconnect with a cut", () -> {
+                        if (!disconnectFirst) cutBetweenHalves(f, cut);
+                        if (channelStaysOpen) {
+                            f.player.connection.onDisconnect(
+                                    new DisconnectionDetails(Component.literal("kicked")));
+                        } else {
+                            wire.disconnect(new DisconnectionDetails(Component.literal("kicked")));
+                            wire.handleDisconnection();
+                        }
+                        if (disconnectFirst) cutBetweenHalves(f, cut);
+                        synchronized (state) {
+                            assertTrue(state.session.isAwaitingRealLate(early));
+                            assertTrue(AsyncIslandPlayerTicks
+                                    .disconnectRetainedBehindIslandLateLocked(state));
+                        }
+                        return true;
+                    }));
+            IslandEntityTracking.flush(f.runtime, f.island);
+            AsyncIslandPlayerTicks.runLate(f.island);
+            assertEquals(early.turnToken(), state.session.view().ledger().lastTerminalToken());
+        }));
+        drainRoutedUntilDone(worker);
+        assertEquals(transfers + 1, AsyncIslandPlayerTicks.MAIN_LATE_TRANSFERS.sum(),
+                "the cut sent the late slot to the Main transfer");
+        assertEquals(shields + 1, AsyncIslandPlayerTicks.RETAINED_DISCONNECT_SHIELDS.sum(),
+                "the transfer shielded the tracker of the retained disconnect");
+        synchronized (state) {
+            assertTrue(state.mainDisconnectPending);
+            assertFalse(AsyncIslandPlayerTicks.disconnectRetainedBehindIslandLateLocked(state),
+                    "the late slot left the island: the retained predicate no longer holds");
+        }
+        assertEquals(channelStaysOpen ? IslandPlayerTurnSession.Phase.MAIN_HANDOFF
+                        : IslandPlayerTurnSession.Phase.ISLAND_READY,
+                state.session.view().phase());
+    }
+
+    private static void drainRoutedUntilDone(CompletableFuture<Void> worker) throws Exception {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while (!worker.isDone() && System.nanoTime() < deadline) {
+            if (IslandCommands.hasRoutedPending()) IslandCommands.drainRoutedBatch();
+            Thread.onSpinWait();
+        }
+        worker.get(5, TimeUnit.SECONDS);
+    }
+
+    /** Runs Main's player work one task at a time, up to the handoff closer publishing MAIN. */
+    private static void runUntilTheCloserReachesMain(Fixture f) {
+        for (int i = 0; i < 16; i++) {
+            if (f.player.state.session.view().phase() == IslandPlayerTurnSession.Phase.MAIN) return;
+            TickTask task = f.mainTasks.poll();
+            if (task != null) task.run();
+            else if (!RegionScheduler.drainReadyMainSyncTicks()) break;
+        }
+        assertEquals(IslandPlayerTurnSession.Phase.MAIN, f.player.state.session.view().phase());
+    }
+
+    /** vanilla PlayerList.remove -> ChunkMap.removeEntity: the remove packet, then retirement. */
+    private static void removeAsChunkMapDoes(TestPlayerTracker tracker, List<String> effects) {
+        effects.add("remove");
+        synchronized (tracker) {
+            tracker.trackingState = IslandTrackedEntityAccess.TRACKING_RETIRED;
+            IslandEntityTracking.retire(tracker);
+        }
+    }
+
+    /** Main's ChunkMap.sendEntityChanges reaching this tracker: the exact route decision. */
+    private static IslandEntityTracking.Route mainRoute(Fixture f, TestPlayerTracker tracker) {
+        synchronized (tracker) {
+            return IslandEntityTracking.route(tracker, f.player);
+        }
+    }
+
+    /** A topology rebuild on Main that leaves the player's chunk without an island. */
+    private static void rerouteIntoAGap(Fixture f, TestPlayerTracker tracker) throws Exception {
+        f.position(128, 0, f.source.gridKey);
+        assertTrue(IslandCommands.quiesceAllExcept(null));
+        try {
+            IslandEntityTracking.reroute(f.runtime, tracker);
+        } finally {
+            IslandCommands.releaseAllExcept();
+        }
+    }
+
+    /** The tracker carries the island close's shield: detached, SUPPRESSED gap receipt. */
+    private static void assertShielded(Fixture f, TestPlayerTracker tracker) {
+        assertNull(tracker.fabrolia$islandTrackingOwner(), "the tracker left the island's cadence");
+        assertFalse(f.island.pendingEntityUpdates.contains(tracker));
+        synchronized (tracker) {
+            assertTrue(AsyncIslandPlayerTicks.ownsTrackingTopologyGap(f.player, tracker),
+                    "a gap receipt shields the tracker until the disconnect body retires it");
+        }
+    }
+
+    /**
+     * Review finding 1 (p5cf): a retained physical disconnect plus a non-retiring cut between
+     * the halves sends the late slot to the Main transfer, which used to leave the self tracker
+     * on the island without the island close's shield. Main's route then detached it and
+     * published the disconnected player on Main (an entity update before the remove packet).
+     * Now the transfer detaches it under a SUPPRESSED gap receipt, as the island close does.
+     */
+    @ParameterizedTest
+    @CsvSource({"SOFT_ON_ISLAND,false", "SOFT_OFF_ISLAND,false", "DEATH,false",
+            "SOFT_ON_ISLAND,true", "SOFT_OFF_ISLAND,true", "DEATH,true"})
+    void mainRoutingAfterARetainedDisconnectsLateTransferPublishesNothing(
+            BetweenHalvesCut cut, boolean disconnectFirst) throws Exception {
+        AsyncIslandPlayerTicks.classifyAsRealPlayerForTest(TestPlayer.class);
+        try (Fixture f = new Fixture()) {
+            var channel = new EmbeddedChannel();
+            try {
+                f.withIngressMain(() -> withTestClock(() -> {
+                    Connection wire = f.bindWire(channel);
+                    TestListener listener = (TestListener) f.player.connection;
+                    var effects = new ArrayList<String>();
+                    TestPlayerTracker tracker = f.admittedTracker(effects);
+                    listener.tickBody = () -> effects.add("L");
+                    listener.disconnectBody = () -> removeAsChunkMapDoes(tracker, effects);
+                    try {
+                        retainDisconnectAcrossALateTransfer(f, wire, cut, disconnectFirst, false);
+                        assertEquals(IslandEntityTracking.Route.DROP, mainRoute(f, tracker),
+                                "Main publishes nothing for a player whose disconnect is retained");
+                        assertShielded(f, tracker);
+                        f.drainPlayerWork();
+                        assertEquals(List.of("remove"), effects,
+                                "no entity update, the closed channel skipped the listener tick, one removal");
+                        assertEquals(IslandPlayerTurnSession.Phase.DISCONNECTED,
+                                f.player.state.session.view().phase());
+                    } finally {
+                        IslandEntityTracking.unregisterPlayerTracker(tracker);
+                    }
+                }));
+            } finally {
+                channel.finishAndReleaseAll();
+            }
+        } finally {
+            AsyncIslandPlayerTicks.classifyAsRealPlayerForTest(null);
+        }
+    }
+
+    /**
+     * Review finding 1 (p5cf), the crash: RegionizedServer rebuilds right after the routed
+     * drain, with no task poll in between. Rerouting the unshielded tracker into a chunk
+     * without an island failed stop with "A5 topology-gap handoff lost its exact
+     * player/session binding: mainDisconnectPending ...". The shield keeps reroute away.
+     */
+    @ParameterizedTest
+    @ValueSource(strings = {"SOFT_ON_ISLAND", "SOFT_OFF_ISLAND", "DEATH"})
+    void aRebuildAfterARetainedDisconnectsLateTransferKeepsTheShield(BetweenHalvesCut cut)
+            throws Exception {
+        AsyncIslandPlayerTicks.classifyAsRealPlayerForTest(TestPlayer.class);
+        try (Fixture f = new Fixture()) {
+            var channel = new EmbeddedChannel();
+            try {
+                f.withIngressMain(() -> withTestClock(() -> {
+                    Connection wire = f.bindWire(channel);
+                    TestListener listener = (TestListener) f.player.connection;
+                    var effects = new ArrayList<String>();
+                    TestPlayerTracker tracker = f.admittedTracker(effects);
+                    listener.tickBody = () -> effects.add("L");
+                    listener.disconnectBody = () -> removeAsChunkMapDoes(tracker, effects);
+                    try {
+                        retainDisconnectAcrossALateTransfer(f, wire, cut, false, false);
+                        rerouteIntoAGap(f, tracker);
+                        assertShielded(f, tracker);
+                        assertEquals(IslandEntityTracking.Route.DROP, mainRoute(f, tracker));
+                        f.drainPlayerWork();
+                        assertEquals(List.of("remove"), effects);
+                        assertEquals(IslandPlayerTurnSession.Phase.DISCONNECTED,
+                                f.player.state.session.view().phase());
+                    } finally {
+                        IslandEntityTracking.unregisterPlayerTracker(tracker);
+                    }
+                }));
+            } finally {
+                channel.finishAndReleaseAll();
+            }
+        } finally {
+            AsyncIslandPlayerTicks.classifyAsRealPlayerForTest(null);
+        }
+    }
+
+    /**
+     * Review finding 1 (p5cf), MAIN_HANDOFF: the channel was still open at the late slot, so
+     * the transfer queued the owed listener tick and closed into MAIN_HANDOFF. The shield must
+     * hold there, through the closer into MAIN, until the retained disconnect body runs after
+     * the replayed listener tick.
+     */
+    @ParameterizedTest
+    @ValueSource(strings = {"SOFT_ON_ISLAND", "SOFT_OFF_ISLAND", "DEATH"})
+    void aRetainedDisconnectsMainHandoffStaysShieldedUntilItsBodyRuns(BetweenHalvesCut cut)
+            throws Exception {
+        AsyncIslandPlayerTicks.classifyAsRealPlayerForTest(TestPlayer.class);
+        try (Fixture f = new Fixture()) {
+            var channel = new EmbeddedChannel();
+            try {
+                f.withIngressMain(() -> withTestClock(() -> {
+                    Connection wire = f.bindWire(channel);
+                    TestListener listener = (TestListener) f.player.connection;
+                    var effects = new ArrayList<String>();
+                    TestPlayerTracker tracker = f.admittedTracker(effects);
+                    listener.tickBody = () -> effects.add("L");
+                    listener.disconnectBody = () -> removeAsChunkMapDoes(tracker, effects);
+                    try {
+                        retainDisconnectAcrossALateTransfer(f, wire, cut, false, true);
+                        assertEquals(IslandEntityTracking.Route.DROP, mainRoute(f, tracker));
+                        rerouteIntoAGap(f, tracker);
+                        assertShielded(f, tracker);
+                        // The handoff closer alone: MAIN, the listener tick not yet replayed.
+                        runUntilTheCloserReachesMain(f);
+                        assertEquals(List.of(), effects);
+                        assertEquals(IslandEntityTracking.Route.DROP, mainRoute(f, tracker),
+                                "the shield outlives the closer while the disconnect is retained");
+                        f.drainPlayerWork();
+                        assertEquals(List.of("L", "remove"), effects,
+                                "the owed listener tick, then one removal; no entity update");
+                        assertEquals(IslandPlayerTurnSession.Phase.DISCONNECTED,
+                                f.player.state.session.view().phase());
+                    } finally {
+                        IslandEntityTracking.unregisterPlayerTracker(tracker);
+                    }
+                }));
+            } finally {
+                channel.finishAndReleaseAll();
+            }
+        } finally {
+            AsyncIslandPlayerTicks.classifyAsRealPlayerForTest(null);
+        }
+    }
+
+    /**
+     * Review finding 1 (p5cf), the other MAIN_HANDOFF shape: a same-level /tp off the island
+     * between the halves transferred the late slot (the owed listener tick is queued), then a
+     * physical disconnect reaches Main (a socket close in Main's connection loop, or a routed
+     * body) and is retained behind that queued tick (the {@code transferred} branch). Main must
+     * publish nothing for the player from then on, in MAIN_HANDOFF and, after the closer, in
+     * MAIN. Only a cut off the island transfers without a disconnect: on the island, a soft cut
+     * or a death keeps the listener tick on the island and queues no tick.
+     */
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void aDisconnectRetainedBehindATransferredListenerTickIsShielded(boolean closerFirst)
+            throws Exception {
+        AsyncIslandPlayerTicks.classifyAsRealPlayerForTest(TestPlayer.class);
+        try (Fixture f = new Fixture()) {
+            var channel = new EmbeddedChannel();
+            try {
+                f.withIngressMain(() -> withTestClock(() -> {
+                    long t = 100L;
+                    MainClock.publishForTest(t, 0L, 50_000_000L);
+                    Connection wire = f.bindWire(channel);
+                    TestListener listener = (TestListener) f.player.connection;
+                    var effects = new ArrayList<String>();
+                    TestPlayerTracker tracker = f.admittedTracker(effects);
+                    listener.tickBody = () -> effects.add("L");
+                    listener.disconnectBody = () -> removeAsChunkMapDoes(tracker, effects);
+                    var state = f.player.state;
+                    try {
+                        var worker = f.submitWorker(owner -> f.withCoordinatorClaim(owner, () -> {
+                            f.publishEarly(t);
+                            assertTrue(IslandCommands.routeFencedIslandBody(f.runtime, f.island,
+                                    "tp off the island between the halves", () -> {
+                                        cutBetweenHalves(f, BetweenHalvesCut.SOFT_OFF_ISLAND);
+                                        return true;
+                                    }));
+                            IslandEntityTracking.flush(f.runtime, f.island);
+                            AsyncIslandPlayerTicks.runLate(f.island);
+                        }));
+                        drainRoutedUntilDone(worker);
+                        assertEquals(IslandPlayerTurnSession.Phase.MAIN_HANDOFF,
+                                state.session.view().phase());
+                        if (closerFirst) {
+                            runUntilTheCloserReachesMain(f);
+                            assertEquals(List.of(), effects, "the queued listener tick has not run");
+                        }
+                        long shields = AsyncIslandPlayerTicks.RETAINED_DISCONNECT_SHIELDS.sum();
+                        wire.disconnect(new DisconnectionDetails(Component.literal("kicked")));
+                        wire.handleDisconnection();
+                        synchronized (state) {
+                            assertTrue(state.mainDisconnectPending);
+                            assertNotNull(state.deferredPhysicalDisconnect,
+                                    "retained behind the queued listener tick");
+                        }
+                        assertEquals(shields + 1, AsyncIslandPlayerTicks.RETAINED_DISCONNECT_SHIELDS.sum());
+                        assertEquals(IslandEntityTracking.Route.DROP, mainRoute(f, tracker));
+                        rerouteIntoAGap(f, tracker);
+                        assertShielded(f, tracker);
+                        f.drainPlayerWork();
+                        assertEquals(List.of("L", "remove"), effects,
+                                "the owed listener tick, then one removal; no entity update");
+                        assertEquals(IslandPlayerTurnSession.Phase.DISCONNECTED,
+                                state.session.view().phase());
+                    } finally {
+                        IslandEntityTracking.unregisterPlayerTracker(tracker);
+                    }
+                }));
+            } finally {
+                channel.finishAndReleaseAll();
+            }
+        } finally {
+            AsyncIslandPlayerTicks.classifyAsRealPlayerForTest(null);
         }
     }
 

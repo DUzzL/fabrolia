@@ -1647,7 +1647,20 @@ public final class AsyncIslandPlayerTicks {
         Class<?> type = player.getClass();
         if (type == ServerPlayer.class) return IslandPlayerTurnSession.PlayerKind.REAL;
         if (CARPET_FAKE.equals(type.getName())) return IslandPlayerTurnSession.PlayerKind.CARPET;
+        if (type == realPlayerTypeForTest) return IslandPlayerTurnSession.PlayerKind.REAL;
         return null;
+    }
+
+    /**
+     * Unit fixtures only: mixins are not applied in unit tests, so a fixture player is a
+     * ServerPlayer subclass carrying the mixin interfaces. Naming it here lets a test drive
+     * the exact-real-player paths (Main tracking routes, topology reroutes). Always null in
+     * a server.
+     */
+    private static volatile Class<?> realPlayerTypeForTest;
+
+    static void classifyAsRealPlayerForTest(Class<? extends ServerPlayer> type) {
+        realPlayerTypeForTest = type;
     }
 
 
