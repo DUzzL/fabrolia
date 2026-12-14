@@ -2,6 +2,7 @@ package com.axalotl.fabrolia.common.parallelised.advancement;
 
 import com.axalotl.fabrolia.common.ParallelProcessor;
 import com.axalotl.fabrolia.common.regions.IslandCommands;
+import com.axalotl.fabrolia.common.regions.MainFallbackStats;
 import com.axalotl.fabrolia.common.regions.RegionScheduler;
 import com.axalotl.fabrolia.common.regions.RegionizedServer;
 import net.minecraft.SharedConstants;
@@ -120,6 +121,8 @@ final class AdvancementOwnerRoutingTest {
         try (Fixture fixture = new Fixture()) {
             fixture.publishAsyncLevel();
             assertTrue(IslandCommands.requiresMainFence());
+            // Every taken all-island fence records one wait event; a borrowed or absent one does not.
+            long fences = MainFallbackStats.FENCE_WAITS.events();
 
             assertTrue(AdvancementBuffer.beginTickHeadWindow(false));
             assertFalse(IslandCommands.fenceWindowHeld(), "an empty window holds no fence");
@@ -127,7 +130,7 @@ final class AdvancementOwnerRoutingTest {
             AdvancementBuffer.applyDeferred();
             AdvancementBuffer.drainBeforeRemoval(fixture.player());
 
-            assertFalse(IslandCommands.fenceWindowHeld(), "no advancement site quiesced");
+            assertEquals(fences, MainFallbackStats.FENCE_WAITS.events(), "no advancement site quiesced");
             assertFalse(AdvancementBatchScope.active());
         }
     }
@@ -157,6 +160,7 @@ final class AdvancementOwnerRoutingTest {
                     "removal without quiescent ownership must not save around routed work");
             assertEquals(2, fixture.routed.size());
 
+            long fences = MainFallbackStats.FENCE_WAITS.events();
             fixture.holdAllClaims();
             // The removal is reached from inside a running command (a kick).
             ThreadLocal<Object> commandContext = commandExecutionContext();
@@ -175,7 +179,7 @@ final class AdvancementOwnerRoutingTest {
                     "routed work runs as its own execution, not queued behind the enclosing command");
             assertTrue(fixture.routed.isEmpty());
             assertFalse(AdvancementBuffer.hasBacklog(advancements));
-            assertTrue(IslandCommands.fenceWindowHeld(), "the removal fence was borrowed");
+            assertEquals(fences, MainFallbackStats.FENCE_WAITS.events(), "the removal fence was borrowed");
             assertFalse(AdvancementBatchScope.active());
         }
     }
