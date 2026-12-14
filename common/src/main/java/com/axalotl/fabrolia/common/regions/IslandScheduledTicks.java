@@ -284,7 +284,6 @@ public final class IslandScheduledTicks {
         final LevelTicksIslandAccess<T> access;
         final SliceRegistry registry;
         final long clockIsland;
-        final long clockGen;
         final Object state = new Object();
         final ArrayDeque<ScheduledTick<T>> toRun = new ArrayDeque<>();
         final ArrayList<ScheduledTick<T>> alreadyRun = new ArrayList<>();
@@ -292,11 +291,10 @@ public final class IslandScheduledTicks {
                 new ObjectOpenCustomHashSet<>(ScheduledTick.UNIQUE_TICK_HASH);
 
         SliceExecution(LevelTicksIslandAccess<T> access, SliceRegistry registry,
-                       long clockIsland, long clockGen) {
+                       long clockIsland) {
             this.access = access;
             this.registry = registry;
             this.clockIsland = clockIsland;
-            this.clockGen = clockGen;
         }
     }
 
@@ -332,7 +330,7 @@ public final class IslandScheduledTicks {
         SliceRegistry registry = access.fabrolia$sliceRegistry();
         ClockStamp clock = currentClockStamp();
         SliceExecution<T> execution = new SliceExecution<>(
-                access, registry, clock.island, clock.gen);
+                access, registry, clock.island);
         synchronized (registry.membership) {
             registry.active.add(execution);
         }
@@ -1839,33 +1837,5 @@ public final class IslandScheduledTicks {
 
     private static void rethrowIfPresent(Throwable failure) {
         if (failure != null) FailStops.<RuntimeException>rethrow(failure);
-    }
-
-    /** Island of a chunk via the LIVE region map; freshly-populated (post-rebuild)
-     *  chunks join their single adjacent island (two are impossible — separation
-     *  invariant). The hot partition paths now use the equivalent
-     *  {@link RegionizedServer#islandForCell} table (rebuilt at tick HEAD together
-     *  with the islands — this method is its reference semantics). Kept public for
-     *  external callers and for contexts where the table may be stale. */
-    public static int islandOfChunk(RegionizedServer rs, long chunkPos) {
-        ThreadedRegionizer regionizer = rs.regionizer();
-        long gridKey = regionizer.grid.keyFor(chunkPos);
-        Region r = regionizer.peekByGridKey(gridKey);
-        if (r != null && r.islandId >= 0) {
-            return r.islandId;
-        }
-        int rx = (int) gridKey;
-        int rz = (int) (gridKey >>> 32);
-        for (int dx = -1; dx <= 1; dx++) {
-            for (int dz = -1; dz <= 1; dz++) {
-                if (dx == 0 && dz == 0) continue;
-                long key = ((rx + dx) & 0xFFFFFFFFL) | (((long) (rz + dz) & 0xFFFFFFFFL) << 32);
-                Region nb = regionizer.peekByGridKey(key);
-                if (nb != null && nb.islandId >= 0) {
-                    return nb.islandId;
-                }
-            }
-        }
-        return -1;
     }
 }

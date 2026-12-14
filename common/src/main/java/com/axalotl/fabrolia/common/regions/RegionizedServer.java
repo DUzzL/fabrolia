@@ -620,8 +620,7 @@ public final class RegionizedServer {
 
     /**
      * gridKey → islandId lookup table, rebuilt together with {@link #islands} in
-     * {@link #rebuildIslandsIfDirty}. Faithful replica of
-     * {@link IslandScheduledTicks#islandOfChunk} over the rebuild-time state: every
+     * {@link #rebuildIslandsIfDirty}. Over the rebuild-time state, every
      * populated region's own cell maps to its island, and each of its 8 neighbour
      * cells joins the same island (unambiguous — two populated cells adjacent to the
      * same empty cell are Chebyshev ≤2 apart, hence one island by construction).
