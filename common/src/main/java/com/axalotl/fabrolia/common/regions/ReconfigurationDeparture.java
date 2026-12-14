@@ -1,10 +1,15 @@
 package com.axalotl.fabrolia.common.regions;
 
 import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.level.ChunkMap;
+import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.network.ServerGamePacketListenerImpl;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Objects;
+import java.util.function.Function;
 
 /**
  * A player's departure into the configuration phase ({@code ServerGamePacketListenerImpl.switchToConfig}:
@@ -28,7 +33,9 @@ import java.util.Objects;
  *       after the switch; the configuration encoder rejects them ("Sending unknown packet") and the
  *       connection closes. Inside this scope Main owns every island, so the leaving viewer's removals
  *       commit at once ({@link #commitsRemovalNow}), in vanilla's place before
- *       {@code StartConfiguration}.</li>
+ *       {@code StartConfiguration}. Records of this viewer staged before the departure (a
+ *       dimension change leaves them on the old level's trackers, which the body never visits) are
+ *       applied first, as vanilla sent them when they happened.</li>
  * </ul>
  * A disconnect needs no removal change: its channel is closed, so a later removal packet never
  * reaches it.
@@ -56,6 +63,12 @@ public final class ReconfigurationDeparture {
      * inside it is Main-only. Deferred instead while the player is in an entered Nether transfer.
      */
     public static void run(MinecraftServer server, ServerGamePacketListenerImpl listener, Runnable body) {
+        run(server, listener, body, ReconfigurationDeparture::trackersOf);
+    }
+
+    /** {@link #run(MinecraftServer, ServerGamePacketListenerImpl, Runnable)} with its tracker source (tests). */
+    static void run(MinecraftServer server, ServerGamePacketListenerImpl listener, Runnable body,
+                    Function<MinecraftServer, List<IslandTrackedEntityAccess>> trackers) {
         Objects.requireNonNull(listener, "listener");
         Objects.requireNonNull(body, "body");
         if (!RegionalPlayerEntityTicksV2.isPhysicalServerThread(server)) {
@@ -69,7 +82,7 @@ public final class ReconfigurationDeparture {
             return;
         }
         // Its re-entry at delivery is not deferred again (the reservation delivers this listener).
-        if (NetherPortalPlayerAccess.deferReconfiguration(listener, () -> run(server, listener, body))) {
+        if (NetherPortalPlayerAccess.deferReconfiguration(listener, () -> run(server, listener, body, trackers))) {
             if (ReconfigSendDiag.ENABLED) ReconfigSendDiag.departure("deferred behind a Nether transfer", listener.player);
             return;
         }
@@ -88,6 +101,13 @@ public final class ReconfigurationDeparture {
                 if (tookFence) MainFallbackStats.FENCES.increment("player reconfiguration");
             }
             LEAVING.set(leaving);
+            // Removals of this viewer staged before the departure (a dimension change, a tracker
+            // leaving range) wait for an island tail that would write them after the switch,
+            // possibly in a level the body's removeEntity never visits. Vanilla sent them when
+            // they happened, so they go out now, ahead of everything the body sends.
+            for (IslandTrackedEntityAccess tracker : trackers.apply(server)) {
+                RegionScheduler.runSuccessBodyIfHealthy(() -> tracker.fabrolia$commitStagedPairingNow(leaving));
+            }
             RegionScheduler.runSuccessBodyIfHealthy(body);
         } catch (Throwable thrown) {
             failure = RegionScheduler.publishFatalAndSelectWinner(thrown);
@@ -96,6 +116,18 @@ public final class ReconfigurationDeparture {
         }
         if (tookFence) failure = IslandCommands.releaseAllExcept(failure);
         if (failure != null) IslandCommands.publishAndPropagate(failure);
+    }
+
+    /** Every live entity tracker of every level, snapshotted on physical Main. */
+    private static List<IslandTrackedEntityAccess> trackersOf(MinecraftServer server) {
+        ArrayList<IslandTrackedEntityAccess> trackers = new ArrayList<>();
+        for (ServerLevel level : server.getAllLevels()) {
+            ChunkMap chunkMap = level.getChunkSource().chunkMap;
+            for (ChunkMap.TrackedEntity tracker : ((TrackedEntityMapAccess) chunkMap).fabrolia$trackedEntities()) {
+                trackers.add((IslandTrackedEntityAccess) (Object) tracker);
+            }
+        }
+        return trackers;
     }
 
     /**

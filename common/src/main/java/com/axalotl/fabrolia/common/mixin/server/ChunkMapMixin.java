@@ -40,6 +40,7 @@ import com.axalotl.fabrolia.common.regions.FailStops;
 public abstract class ChunkMapMixin extends SimpleRegionStorage implements ChunkHolder.PlayerProvider,
         com.axalotl.fabrolia.common.regions.RegionTickingAccess,
         com.axalotl.fabrolia.common.regions.LevelAccess,
+        com.axalotl.fabrolia.common.regions.TrackedEntityMapAccess,
         com.axalotl.fabrolia.common.regions.NewlyTickingChunks.Access {
 
     /** FIX11 26.4 (owner question 11): this level's stamps for chunks that start ticking. Set in the constructor. */
@@ -494,6 +495,11 @@ public abstract class ChunkMapMixin extends SimpleRegionStorage implements Chunk
     @Shadow
     @Final
     private PlayerMap playerMap;
+
+    @Override
+    public java.util.Collection<ChunkMap.TrackedEntity> fabrolia$trackedEntities() {
+        return this.entityMap.values();
+    }
 
     @Shadow
     protected abstract boolean skipPlayer(ServerPlayer player);
