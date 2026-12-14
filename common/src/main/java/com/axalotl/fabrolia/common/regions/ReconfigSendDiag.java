@@ -35,7 +35,10 @@ public final class ReconfigSendDiag {
             LOG.warn("[reconfig-diag] start_configuration on {}", Thread.currentThread().getName());
             return;
         }
-        if (!Boolean.TRUE.equals(SWITCHED.get(connection)) || BUDGET.decrementAndGet() < 0) return;
+        // Game-protocol packets only: the configuration phase's own packets are expected after the switch.
+        if (!Boolean.TRUE.equals(SWITCHED.get(connection))
+                || !packet.getClass().getPackageName().endsWith(".protocol.game")
+                || BUDGET.decrementAndGet() < 0) return;
         LOG.warn("[reconfig-diag] after switch: {} on {}", packet.type(), Thread.currentThread().getName(),
                 new Throwable("issuer"));
     }
