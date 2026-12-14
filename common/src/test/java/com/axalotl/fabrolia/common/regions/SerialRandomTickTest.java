@@ -24,8 +24,12 @@ final class SerialRandomTickTest {
         int next = text.indexOf("@Unique", positions + 1);
         assertTrue(positions >= 0 && serial > positions && serial < next,
                 "a region's random-tick positions run serially");
-        assertTrue(text.contains("fabrolia$submitPerRegion(tickChunks, tickingChunkConsumer, true)"),
+        assertTrue(text.contains("fabrolia$submitPerRegion(tickChunks, tickingChunkConsumer)"),
                 "the ServerCore random-tick path submits serial regions");
+        int group = text.indexOf("private CompletableFuture<Void> fabrolia$groupAndSubmit");
+        int groupSerial = text.indexOf("fabrolia$runChunksSerial(list, action);", group);
+        assertTrue(group >= 0 && groupSerial > group,
+                "fabrolia$groupAndSubmit always runs chunks serially");
         int flat = text.indexOf("Random ticks of the flat (region threading off) path run serially");
         int loop = text.indexOf("for (LevelChunk c : fabrolia$mainOwnedOnly(collected))", flat);
         assertTrue(flat >= 0 && loop > flat, "the flat path ticks random-tick chunks on Main");
