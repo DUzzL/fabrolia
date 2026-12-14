@@ -70,10 +70,10 @@ class HealDirtySetTest {
         }
 
         /** Dispatched queue-only global epoch. */
-        void arm(EpochDomain d, long epoch) {
+        void arm(EpochDomain d, long epoch) throws Exception {
             d.epoch = epoch;
             d.dispatchedEpoch = epoch;
-            runtime.queueOnlyEntityEpoch = epoch;
+            field(RegionizedServer.class, "queueOnlyEntityEpoch").setLong(runtime, epoch);
         }
 
         Region region(int rx, int rz, EpochDomain d, long grouped, long entity, long done) {
