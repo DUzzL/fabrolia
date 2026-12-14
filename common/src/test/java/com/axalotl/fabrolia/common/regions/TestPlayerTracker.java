@@ -41,6 +41,7 @@ final class TestPlayerTracker implements IslandTrackedEntityAccess {
         return true;
     }
     @Override public void fabrolia$cancelIslandPairing(ServerPlayer viewer) { throw new AssertionError(); }
+    @Override public void fabrolia$commitStagedPairingNow(ServerPlayer viewer) { throw new AssertionError(); }
     @Override public void fabrolia$commitIslandPairings() { pairingCommits++; pairingsPending = false; }
     @Override public IslandRegistry.PIsland fabrolia$islandTrackingOwner() { return owner; }
     @Override public void fabrolia$setIslandTrackingOwner(IslandRegistry.PIsland island) { owner = island; }
