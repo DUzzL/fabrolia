@@ -2624,8 +2624,7 @@ public final class RegionScheduler {
      * whose island is idle run immediately), then, for islands still busy, one
      * claim-waiter announcement to all of them at once and a blocking claim per
      * island (Main waits for the longest running unit, not the sum).
-     * {@link #flushReady} is the non-blocking pass alone; {@link #flushOverdue}
-     * waits only for islands with overdue work; {@link #flushReadyRequestingService}
+     * {@link #flushReady} is the non-blocking pass alone; {@link #flushReadyRequestingService}
      * never waits and leaves a standing service request with each busy island
      * whose work is overdue. A waiter's interest is announced only while Main is
      * actually waiting; a standing request is owned and reconciled by its
@@ -2635,7 +2634,7 @@ public final class RegionScheduler {
      * {@code cancel} and rethrows.
      */
     static final class IslandBuckets<T> {
-        /** {@link #flushOverdue} waits for an island whose oldest queued task is this old. */
+        /** An island whose oldest queued task is this old is overdue. */
         static final long STALE_NANOS = 50_000_000L;
         /** {@link #waitForRemaining} starts its liveness sweep once a wait is this old. */
         static final long HEAL_AFTER_WAIT_NANOS = 50_000_000L;
@@ -2649,18 +2648,6 @@ public final class RegionScheduler {
         private final java.util.ArrayDeque<T> unclaimed = new java.util.ArrayDeque<>();
         /** Nullable: a matching task (and the rest of its bucket) waits for a later drain. */
         private java.util.function.Predicate<T> postpone;
-
-        IslandBuckets(java.util.function.Consumer<T> body,
-                      java.util.function.BiFunction<T, Throwable, Throwable> cancel) {
-            this(body, cancel, null, null, null);
-        }
-
-        IslandBuckets(java.util.function.Consumer<T> body,
-                      java.util.function.BiFunction<T, Throwable, Throwable> cancel,
-                      java.util.function.ToLongFunction<T> publishedNanos,
-                      java.util.function.Predicate<T> urgent) {
-            this(body, cancel, publishedNanos, urgent, null);
-        }
 
         /**
          * {@code publishedNanos} (nullable) makes a task overdue once older than
@@ -2783,46 +2770,6 @@ public final class RegionScheduler {
             out.addAll(unclaimed);
             unclaimed.clear();
             return out;
-        }
-
-        /**
-         * Pass 1, then the blocking pass for islands whose work is overdue; the
-         * other busy islands stay registered. Legal only where Main may service
-         * routed batches (no Main claim held, no global-lane body running).
-         * @return ran anything
-         */
-        boolean flushOverdue() {
-            if (isEmpty()) return false;
-            Throwable failure = null;
-            boolean ran = false;
-            java.util.LinkedHashMap<IslandRegistry.PIsland, java.util.ArrayDeque<T>> onTime =
-                    new java.util.LinkedHashMap<>();
-            try {
-                ran = !unclaimed.isEmpty();
-                runQueue(unclaimed);
-                ran |= runIdle(false);
-                long now = System.nanoTime();
-                var it = buckets.entrySet().iterator();
-                while (it.hasNext()) {
-                    var entry = it.next();
-                    if (!overdue(entry.getValue(), now)) {
-                        onTime.put(entry.getKey(), entry.getValue());
-                        it.remove();
-                    }
-                }
-                if (!buckets.isEmpty()) {
-                    waitForRemaining(true);
-                    ran = true;
-                }
-            } catch (Throwable thrown) {
-                failure = publishFatalAndSelectWinner(thrown);
-            } finally {
-                // Registered again (after any unfinished overdue island) so an
-                // abort cancels them and drainRemaining returns them in order.
-                buckets.putAll(onTime);
-            }
-            if (failure != null) abort(failure);
-            return ran;
         }
 
         private boolean runIdle(boolean ownLevel) {
@@ -3406,10 +3353,6 @@ public final class RegionScheduler {
      * are monotonic, so a refusal re-read as still owned is a real lifecycle
      * rejection and stays loud.
      */
-    static boolean tryEnqueueReady(Region r) {
-        return tryRearmReady(r, null, -1L);
-    }
-
     static boolean tryRearmReady(Region r, EpochDomain source, long sourceEpoch) {
         RegionizedServer owner = PER_LEVEL.get(r.level);
         if (owner == null) {
