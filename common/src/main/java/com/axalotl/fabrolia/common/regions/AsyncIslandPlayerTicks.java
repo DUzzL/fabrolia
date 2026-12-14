@@ -1616,6 +1616,52 @@ public final class AsyncIslandPlayerTicks {
         }
     }
 
+    /**
+     * ReconfigurationDeparture (server stop: physical Main, region runtime stopped, packet
+     * ingress closed). Finishes {@code listener}'s own A5 work that the stopped runtime left in
+     * the server queue, without running anything else queued there:
+     * <ul>
+     *   <li>while its turn is still handed to Main, its published closer lands first
+     *       ({@code landEarly}, as {@code landSkipHandoffs} does on a tick); the queued copy then
+     *       skips;</li>
+     *   <li>its queued Main-ingress drain runs now; it replays the late half handed to Main (the
+     *       owed listener tick), while queued play packets and owed entity ordinals retire as
+     *       in any drain after the packet processor closed. The queued copy of the task finds
+     *       itself no longer installed and returns;</li>
+     *   <li>a physical disconnect retained behind that late half then runs its body; its
+     *       published task, if any, finds the body claimed and returns.</li>
+     * </ul>
+     * A late half whose drain is not this listener's queued task (a tagged Main command owns it,
+     * or nothing is queued) stays open; the caller reports it.
+     */
+    static void settleOwnWorkAtStop(ServerGamePacketListenerImpl listener) {
+        if (!(listener instanceof AsyncIslandListenerAccess access)) return;
+        PlayerState state = access.fabrolia$asyncIslandPlayerState();
+        if (state == null) return;
+        MainHandoffContinuation closer;
+        synchronized (state) {
+            closer = state.pendingRealLate != null && isMainHandoffPhase(state.session.view().phase())
+                    ? state.publishedCloser : null;
+        }
+        // Still handing the turn to Main: its published closer lands first, as on a tick
+        // (landSkipHandoffs); it arms the ingress drain the late half's replay waits in.
+        if (closer != null && !closer.landEarly(PlayerTickOrder.WAIT_NANOS)) {
+            LOGGER.warn("Main handoff of {} did not land at server stop", listener.player == null
+                    ? listener : listener.player.getScoreboardName());
+        }
+        MainIngressTask ingress;
+        synchronized (state) {
+            ingress = state.pendingRealLate != null ? state.queuedIngressTask : null;
+        }
+        if (ingress != null) ingress.run();
+        DeferredPhysicalDisconnect retained;
+        synchronized (state) {
+            retained = state.pendingRealLate == null && physicalDisconnectRetainedLocked(state)
+                    ? state.deferredPhysicalDisconnect : null;
+        }
+        if (retained != null) retained.runOnce();
+    }
+
     /** ReconfigurationDeparture: true once a Main disconnect of {@code listener} was accepted. Read-only. */
     static boolean disconnectPending(ServerGamePacketListenerImpl listener) {
         if (!(listener instanceof AsyncIslandListenerAccess access)) return false;
@@ -3823,12 +3869,27 @@ public final class AsyncIslandPlayerTicks {
         }
     }
 
+    /**
+     * {@code claimed}: the body is entered once, by its published task or by the server stop's
+     * settling ({@link #settleOwnWorkAtStop}); the other one finds it taken and returns.
+     */
     private record DeferredPhysicalDisconnect(PlayerState state, ServerGamePacketListenerImpl listener,
-                                               MinecraftServer server, Runnable body) {
+                                               MinecraftServer server, Runnable body,
+                                               java.util.concurrent.atomic.AtomicBoolean claimed) {
+        DeferredPhysicalDisconnect(PlayerState state, ServerGamePacketListenerImpl listener,
+                                   MinecraftServer server, Runnable body) {
+            this(state, listener, server, body, new java.util.concurrent.atomic.AtomicBoolean());
+        }
+
         void publish() {
             RegionScheduler.runSuccessBodyIfHealthy(() -> server.schedule(new TickTask(
-                    server.getTickCount(), () -> runFailStopMainTask(
-                    () -> runPhysicalMainDisconnect(listener, server, body, this)))));
+                    server.getTickCount(), this::runOnce)));
+        }
+
+        /** Physical Main: the retained body, unless the other path entered it already. */
+        void runOnce() {
+            if (!claimed.compareAndSet(false, true)) return;
+            runFailStopMainTask(() -> runPhysicalMainDisconnect(listener, server, body, this));
         }
     }
 
