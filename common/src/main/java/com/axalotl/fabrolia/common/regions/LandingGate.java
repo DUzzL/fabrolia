@@ -54,9 +54,9 @@ public final class LandingGate {
     public static final boolean ENABLED = OrderIds.ENABLED
             && Boolean.parseBoolean(System.getProperty("fabrolia.landing", "true"));
     /** Longest hold of an island at a stretch (fence time excluded), and the size of its budget. */
-    static final long HOLD_CAP_NANOS = Long.getLong("fabrolia.landing.holdMs", 100) * 1_000_000L;
+    static final long HOLD_CAP_NANOS = 100_000_000L;
     /** Longest time Main waits for islands to complete below a boundary. */
-    static final long SYNC_NANOS = Long.getLong("fabrolia.landing.syncMs", 150) * 1_000_000L;
+    static final long SYNC_NANOS = 150_000_000L;
     static final long HOLD_RETRY_NANOS = 250_000L;
     /** An island counts as holding a daylight detector this long after one ticked in it. */
     static final long DETECTOR_RECENT_NANOS = 2_000_000_000L;
