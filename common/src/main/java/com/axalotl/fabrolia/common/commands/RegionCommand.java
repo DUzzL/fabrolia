@@ -781,24 +781,6 @@ public final class RegionCommand {
                             org.slf4j.LoggerFactory.getLogger("fabrolia").info(out);
                             return 1;
                         }));
-        dbg.then(literal("spawncensus").requires(PlatformPermission.require("command.regions", 0))
-                        .executes(ctx -> {
-                            var server = ctx.getSource().getServer();
-                            StringBuilder sb = new StringBuilder();
-                            for (net.minecraft.server.level.ServerLevel lvl : server.getAllLevels()) {
-                                if (sb.length() > 0) sb.append('\n');
-                                sb.append(lvl.dimension().identifier()).append(' ');
-                                try {
-                                    sb.append(com.axalotl.fabrolia.common.parallelised.utils.SpawnCensusDiag.report(lvl));
-                                } catch (Throwable t) {
-                                    sb.append("report failed: ").append(t);
-                                }
-                            }
-                            String out = sb.toString();
-                            send(ctx, "", out, false);
-                            org.slf4j.LoggerFactory.getLogger("fabrolia").info(out);
-                            return 1;
-                        }));
         dbg.then(literal("fallbacks").requires(PlatformPermission.require("command.regions.toggle", 4))
                         .executes(ctx -> {
                             ctx.getSource().sendSystemMessage(fallbackReport());
