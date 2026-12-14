@@ -166,14 +166,14 @@ final class NewlyTickingChunksTest {
                 "block lane: a stamped chunk is refused before it can be admitted");
         assertFalse(ticks.substring(refuse, admit).contains("markHold"), "the refusal never holds the unit");
 
-        int slice = ticks.indexOf("PreparedIslandLane<T> diagnostics,\n"
+        int slice = ticks.indexOf("BiConsumer<BlockPos, T> ticker,\n"
                 + "                                     NewlyTickingChunks stamps) {");
         int sliceCheck = ticks.indexOf("boolean exact = tickCheck.test(chunkPos)\n"
                 + "                        && (stamps == null || stamps.schedTicksAt(chunkPos, gameTime));", slice);
         assertTrue(slice > 0 && sliceCheck > slice, "fluid lane: the stamp joins vanilla's refusal");
-        assertTrue(ticks.contains("runSlice(access, due, unitTime, budget, tickerRaw, lane, NewlyTickingChunks.ofOrNull(rs.level));"),
+        assertTrue(ticks.contains("runSlice(access, due, unitTime, budget, tickerRaw, NewlyTickingChunks.ofOrNull(rs.level));"),
                 "the island's vanilla lane reads its level's stamps");
-        assertTrue(ticks.contains("runSlice(access, dueChunks, gameTime, budget, ticker, null, null);"),
+        assertTrue(ticks.contains("runSlice(access, dueChunks, gameTime, budget, ticker, null);"),
                 "Main's ownerless lane reads vanilla's inputs only");
     }
 

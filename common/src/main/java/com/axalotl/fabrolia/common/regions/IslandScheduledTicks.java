@@ -42,6 +42,8 @@ public final class IslandScheduledTicks {
 
     private static final Logger LOGGER = LoggerFactory.getLogger("Fabrolia-IslandTicks");
     private static final long HOLD_LOG_INTERVAL_NANOS = 10_000_000_000L;
+    private static final java.util.concurrent.atomic.LongAdder SCHEDULED_HOLDS =
+            new java.util.concurrent.atomic.LongAdder();
     private static final AtomicLong HOLDS_REPORTED = new AtomicLong();
     private static final AtomicLong HOLD_LAST_LOG_NANOS = new AtomicLong();
     /**
@@ -97,10 +99,6 @@ public final class IslandScheduledTicks {
         long holdChunk = Long.MIN_VALUE;
         ScheduledTick<?> holdHead;
         String holdReason;
-        long maxOverdue;
-        long overdueChunk;
-        long dormantRefused;
-        long dormantMaxAge;
 
         PreparedIslandLane(LevelTicksIslandAccess<T> access,
                            BiConsumer<BlockPos, T> ticker,
@@ -179,12 +177,11 @@ public final class IslandScheduledTicks {
                 + " head=" + describeHead(lane.holdHead)
                 + describeChunkReadiness(level, lane.holdChunk)
                 + " -> still holding; the refused leg above is the bug to fix";
-        FlightRecorder.record(message);
         LOGGER.warn("[scheduled-ticks] {}", message);
     }
 
     /** Every input of vanilla's exact check plus the simulation level, so a log
-     *  line says WHICH leg refused (same probe shape as PortalStuckProbe).
+     *  line says WHICH leg refused.
      *
      *  <p>Each leg is read on its own: one unreadable leg must not hide the
      *  others. The loading level is taken from the holder's ticket level, not
@@ -224,14 +221,14 @@ public final class IslandScheduledTicks {
     /** Always-on but flood-safe evidence that a whole unit stayed at the same L. */
     private static void reportHold(ServerLevel level, long islandId, long unitTime,
                                    PreparedIslandLane<?> lane) {
-        FlightRecorder.SCHEDULED_HOLDS.increment();
+        SCHEDULED_HOLDS.increment();
         long now = System.nanoTime();
         while (true) {
             long last = HOLD_LAST_LOG_NANOS.get();
             if (last != 0L && now - last < HOLD_LOG_INTERVAL_NANOS) return;
             if (HOLD_LAST_LOG_NANOS.compareAndSet(last, now)) break;
         }
-        long total = FlightRecorder.SCHEDULED_HOLDS.sum();
+        long total = SCHEDULED_HOLDS.sum();
         long sinceLast = Math.max(0L, total - HOLDS_REPORTED.getAndSet(total));
         String head = describeHead(lane.holdHead);
         String message = "SCHEDULED-HOLD total=" + total + " sinceLast=" + sinceLast
@@ -243,7 +240,6 @@ public final class IslandScheduledTicks {
                 + "," + ChunkPos.getZ(lane.holdChunk) + "]"
                 + " reason=" + lane.holdReason + " head=" + head
                 + describeChunkReadiness(level, lane.holdChunk);
-        FlightRecorder.record(message);
         LOGGER.warn("[scheduled-ticks] {}", message);
     }
 
@@ -723,15 +719,13 @@ public final class IslandScheduledTicks {
         if (d.owner != null) clearHoldStreak(d.owner);
 
         runCollectedIslandLane(block, blockExecution);
-        RegionScheduler.runSuccessBodyIfHealthy(
-                () -> applyLaneDiagnosticsSafely(rs, d, unitTime, block));
 
         // Vanilla lane timing: collect fluid only AFTER every block handler.
         // It uses the ordinary exact predicate/refusal skip and can therefore
         // see delay-0 fluid ticks scheduled by the block lane. Fluid never
         // defers an already-partially-executed island unit.
         runVanillaIslandLane(rs, d, unitTime, rs.fluidTicksAccess, rs.fluidTicker,
-                new AtomicInteger(65536), false);
+                new AtomicInteger(65536));
         return true;
     }
 
@@ -765,18 +759,14 @@ public final class IslandScheduledTicks {
     private static void runVanillaIslandLane(
             RegionizedServer rs, EpochDomain d, long unitTime,
             Object accessObj, java.util.function.BiConsumer tickerRaw,
-            AtomicInteger budget, boolean blockLane) {
+            AtomicInteger budget) {
         if (accessObj == null || tickerRaw == null) return;
         LevelTicksIslandAccess access = (LevelTicksIslandAccess) accessObj;
         Long2LongMap nextTick = access.fabrolia$nextTickForContainer();
         if (nextTick.isEmpty()) return;
         LongArrayList due = discoverIslandDueChunks(rs, d, unitTime, access, nextTick, true);
         if (due == null) return;
-        PreparedIslandLane lane = new PreparedIslandLane(
-                access, tickerRaw, budget, blockLane, due);
-        runSlice(access, due, unitTime, budget, tickerRaw, lane, NewlyTickingChunks.ofOrNull(rs.level));
-        RegionScheduler.runSuccessBodyIfHealthy(
-                () -> applyLaneDiagnosticsSafely(rs, d, unitTime, lane));
+        runSlice(access, due, unitTime, budget, tickerRaw, NewlyTickingChunks.ofOrNull(rs.level));
     }
 
     @SuppressWarnings({"rawtypes"})
@@ -1060,11 +1050,6 @@ public final class IslandScheduledTicks {
             }
             if (exact) {
                 lane.prepared.add(new PreparedChunk<>(chunkPos, container, peek, true));
-                long overdue = gameTime - peek.triggerTick();
-                if (overdue > 32 && overdue > lane.maxOverdue) {
-                    lane.maxOverdue = overdue;
-                    lane.overdueChunk = chunkPos;
-                }
                 continue;
             }
             lane.prepared.add(new PreparedChunk<>(chunkPos, container, peek, false));
@@ -1078,12 +1063,6 @@ public final class IslandScheduledTicks {
             if (decision == ScheduledTickIslandAdmission.Decision.HOLD) {
                 markHold(lane, chunkPos, peek,
                         "pulse-sensitive-exact-refusal/dm-true");
-            } else {
-                long overdue = gameTime - peek.triggerTick();
-                if (overdue > 32) {
-                    lane.dormantRefused++;
-                    lane.dormantMaxAge = Math.max(lane.dormantMaxAge, overdue);
-                }
             }
             // DORMANT retains only this refused container as vanilla does.
             // HOLD is reserved for a due pulse-sensitive tick: the caller runs
@@ -1202,65 +1181,6 @@ public final class IslandScheduledTicks {
         return failure;
     }
 
-    /** Apply overdue/dormant diagnostic state only after the lane's scheduler
-     *  state is safe. Same-L rejected attempts must not look completed. */
-    @SuppressWarnings({"unchecked", "rawtypes"})
-    private static void applyPreparedDiagnostics(RegionizedServer rs, EpochDomain d,
-                                                 long unitTime,
-                                                 PreparedIslandLane<?> rawLane) {
-        PreparedIslandLane lane = rawLane;
-        if (lane.access == null || lane.dueChunks == null) return;
-        if (lane.dormantRefused > 0) {
-            FlightRecorder.DORMANT_REFUSED.add(lane.dormantRefused);
-            FlightRecorder.noteDormantAge(lane.dormantMaxAge);
-        }
-        if (lane.maxOverdue <= 32) {
-            if (lane.blockLane) { d.overdueStreakB = 0; d.overdueStreakChunkB = 0; }
-            else { d.overdueStreakF = 0; d.overdueStreakChunkF = 0; }
-            return;
-        }
-
-        boolean stuck;
-        if (lane.blockLane) {
-            stuck = d.overdueStreakChunkB == lane.overdueChunk && ++d.overdueStreakB >= 3;
-            if (d.overdueStreakChunkB != lane.overdueChunk) {
-                d.overdueStreakChunkB = lane.overdueChunk;
-                d.overdueStreakB = 1;
-            }
-        } else {
-            stuck = d.overdueStreakChunkF == lane.overdueChunk && ++d.overdueStreakF >= 3;
-            if (d.overdueStreakChunkF != lane.overdueChunk) {
-                d.overdueStreakChunkF = lane.overdueChunk;
-                d.overdueStreakF = 1;
-            }
-        }
-        String dim = rs.level.dimension().identifier().toString();
-        if (FlightRecorder.DEBUG) {
-            FlightRecorder.record("OVERDUE-BURST " + dim + " island#"
-                    + (d.owner != null ? d.owner.id : -1) + " L=" + unitTime
-                    + " maxOverdue=" + lane.maxOverdue
-                    + " dueContainers=" + (lane.dueChunks == null ? 0 : lane.dueChunks.size())
-                    + " lane=" + (lane.blockLane ? "block" : "fluid"));
-            Object cObj = lane.access.fabrolia$allContainers().get(lane.overdueChunk);
-            if (stuck && cObj instanceof LevelChunkTicks<?> c) {
-                ScheduledTick<?> h = c.peek();
-                FlightRecorder.record("OVERDUE-CONTAINER " + dim
-                        + " chunk=[" + ChunkPos.getX(lane.overdueChunk)
-                        + "," + ChunkPos.getZ(lane.overdueChunk) + "]"
-                        + " island#" + (d.owner != null ? d.owner.id : -1)
-                        + " count=" + c.count() + " L=" + unitTime
-                        + " head=" + describeHead(h)
-                        + " overdue=" + lane.maxOverdue
-                        + " lane=" + (lane.blockLane ? "block" : "fluid"));
-            }
-        }
-        if (stuck) {
-            FlightRecorder.dump("TICKABLE container stuck overdue " + lane.maxOverdue
-                    + " ticks across 3+ consecutive completed units on island#"
-                    + (d.owner != null ? d.owner.id : -1) + " (" + dim + ")");
-        }
-    }
-
     /** Drain the committed block frontier into a local handler queue. This
      *  also restores every leftover nextTick index. */
     @SuppressWarnings({"unchecked", "rawtypes"})
@@ -1278,47 +1198,6 @@ public final class IslandScheduledTicks {
         PreparedIslandLane lane = rawLane;
         if (lane.access == null || lane.dueChunks == null) return;
         runCollectedSlice((SliceExecution) rawExecution, lane.ticker);
-    }
-
-    /** Budget diagnostics run only after this lane's scheduler state is safe. */
-    @SuppressWarnings({"rawtypes"})
-    private static void applyBudgetDiagnostics(RegionizedServer rs, EpochDomain d,
-                                               long unitTime,
-                                               PreparedIslandLane<?> lane) {
-        if (lane.access == null || lane.dueChunks == null) return;
-        if (lane.budget.get() <= 0) {
-            FlightRecorder.record("BUDGET-EXHAUSTED " + rs.level.dimension().identifier()
-                    + " island#" + (d.owner != null ? d.owner.id : -1)
-                    + " L=" + unitTime + " lane=" + (lane.blockLane ? "block" : "fluid")
-                    + " dueContainers=" + lane.dueChunks.size());
-            if (++d.budgetExhaustStreak >= 5) {
-                d.budgetExhaustStreak = 0;
-                FlightRecorder.dump("budget exhausted 5+ consecutive units on island#"
-                        + (d.owner != null ? d.owner.id : -1)
-                        + " (" + rs.level.dimension().identifier()
-                        + ") — fresh machine ticks are being starved behind a backlog");
-            }
-        } else {
-            d.budgetExhaustStreak = 0;
-        }
-    }
-
-    /** Diagnostics are observational: they cannot strand a collected queue or
-     *  mask a scheduled handler failure. */
-    private static void applyLaneDiagnosticsSafely(
-            RegionizedServer rs, EpochDomain d, long unitTime,
-            PreparedIslandLane<?> lane) {
-        try {
-            applyPreparedDiagnostics(rs, d, unitTime, lane);
-            applyBudgetDiagnostics(rs, d, unitTime, lane);
-        } catch (Throwable diagnostic) {
-            try {
-                LOGGER.error("[scheduled-ticks] post-lane diagnostic failed (contained)",
-                        diagnostic);
-            } catch (Throwable ignored) {
-                // Simulation state is already safe; diagnostics stay optional.
-            }
-        }
     }
 
     @SuppressWarnings({"unchecked", "rawtypes"})
@@ -1386,15 +1265,14 @@ public final class IslandScheduledTicks {
     private static <T> void runSlice(LevelTicksIslandAccess<T> access, LongArrayList dueChunks,
                                      long gameTime, AtomicInteger budget,
                                      BiConsumer<BlockPos, T> ticker) {
-        runSlice(access, dueChunks, gameTime, budget, ticker, null, null);
+        runSlice(access, dueChunks, gameTime, budget, ticker, null);
     }
 
-    /** Ordinary slice with optional post-safe-state island diagnostics. {@code stamps} (island lanes only; null on
-     *  Main) refuses a chunk below its scheduled-tick stamp as vanilla's tick check does (FIX11 26.4 step 6). */
+    /** Ordinary slice. {@code stamps} (island lanes only; null on Main) refuses
+     *  a chunk below its scheduled-tick stamp as vanilla's tick check does (FIX11 26.4 step 6). */
     private static <T> void runSlice(LevelTicksIslandAccess<T> access, LongArrayList dueChunks,
                                      long gameTime, AtomicInteger budget,
                                      BiConsumer<BlockPos, T> ticker,
-                                     PreparedIslandLane<T> diagnostics,
                                      NewlyTickingChunks stamps) {
         RegionScheduler.throwWorkerFailureIfAny();
         SliceRegistry registry = access.fabrolia$sliceRegistry();
@@ -1419,26 +1297,7 @@ public final class IslandScheduledTicks {
             } else {
                 boolean exact = tickCheck.test(chunkPos)
                         && (stamps == null || stamps.schedTicksAt(chunkPos, gameTime));
-                if (exact) {
-                    prepared.add(new PreparedChunk<>(chunkPos, container, peek, true));
-                    if (diagnostics != null) {
-                        long overdue = gameTime - peek.triggerTick();
-                        if (overdue > 32 && overdue > diagnostics.maxOverdue) {
-                            diagnostics.maxOverdue = overdue;
-                            diagnostics.overdueChunk = chunkPos;
-                        }
-                    }
-                } else {
-                    prepared.add(new PreparedChunk<>(chunkPos, container, peek, false));
-                    if (diagnostics != null) {
-                        long overdue = gameTime - peek.triggerTick();
-                        if (overdue > 32) {
-                            diagnostics.dormantRefused++;
-                            diagnostics.dormantMaxAge = Math.max(
-                                    diagnostics.dormantMaxAge, overdue);
-                        }
-                    }
-                }
+                prepared.add(new PreparedChunk<>(chunkPos, container, peek, exact));
             }
         }
 

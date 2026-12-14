@@ -577,11 +577,6 @@ public final class TickDomains {
         }
         if (moved > 0) {
             CONSUMER_HEALS.incrementAndGet();
-            FlightRecorder.record("TICKDOMAIN-HEAL " + level.dimension().identifier()
-                    + " chunk=[" + net.minecraft.world.level.ChunkPos.getX(chunkKey)
-                    + "," + net.minecraft.world.level.ChunkPos.getZ(chunkKey) + "] -> "
-                    + (laneIslandId == FabroliaTickDomain.WALL ? "WALL" : "island#" + laneIslandId)
-                    + " now=" + laneNow + " ticks=" + moved);
         }
         return newNext;
     }
@@ -615,8 +610,7 @@ public final class TickDomains {
         }
     }
 
-    /** Per-lane collapse. INFO = one compact summary line; per-container detail
-     *  only under the diagnostics flag (/fabrolia regions async debug on).
+    /** Per-lane collapse. INFO = one compact summary line.
      *  Failures are never quiet: any container whose tag cannot be resolved
      *  still ERRORs with full forensics via resolveNow, and one left
      *  island-tagged after the pass is reported as an ERROR here. Wording is
@@ -637,13 +631,6 @@ public final class TickDomains {
             // the two disagree whenever a queue holds duplicates. Nothing
             // below branches on it: every container is rebased unconditionally.
             int n = c.count();
-            if (n > 0 && FlightRecorder.DEBUG) {
-                LOGGER.info("[tick-domains] collapse detail: {} chunk=[{},{}] {} island#{} -> wall ticks={}",
-                        level.dimension().identifier(),
-                        net.minecraft.world.level.ChunkPos.getX(e.getLongKey()),
-                        net.minecraft.world.level.ChunkPos.getZ(e.getLongKey()),
-                        lane, tag.fabrolia$domainIsland(), n);
-            }
             rebaseTo(level, c, FabroliaTickDomain.WALL, -1, wall, e.getLongKey(), lane);
             if (tag.fabrolia$domainIsland() != FabroliaTickDomain.WALL) {
                 leftTagged++;

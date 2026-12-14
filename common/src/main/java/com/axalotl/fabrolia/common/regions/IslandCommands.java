@@ -2171,15 +2171,8 @@ public final class IslandCommands {
         return sb.toString();
     }
 
-    /** Main claim accounting: claims taken, contended claims, parked nanos (flightrec status). */
+    /** Main claim counter (read by async island player lifecycle wiring tests). */
     static final java.util.concurrent.atomic.LongAdder MAIN_CLAIMS = new java.util.concurrent.atomic.LongAdder();
-    static final java.util.concurrent.atomic.LongAdder MAIN_CLAIMS_CONTENDED = new java.util.concurrent.atomic.LongAdder();
-    static final java.util.concurrent.atomic.LongAdder MAIN_CLAIM_WAIT_NANOS = new java.util.concurrent.atomic.LongAdder();
-
-    public static String claimStatus() {
-        return "mainClaims=" + MAIN_CLAIMS.sum() + " contended=" + MAIN_CLAIMS_CONTENDED.sum()
-                + " waitMs=" + MAIN_CLAIM_WAIT_NANOS.sum() / 1_000_000;
-    }
 
     /** Blocking, batch-aware single-island claim from MAIN. Pair with
      *  {@link #mainRelease}.
@@ -2213,7 +2206,6 @@ public final class IslandCommands {
                     spinStart = System.nanoTime();
                     waitStart = spinStart;
                     contended = true;
-                    MAIN_CLAIMS_CONTENDED.increment();
                 }
                 if (hasRoutedPending() && (owner.hasRoutedWaiter() || owner.playerOrderPark() != null)
                         && runnableRoutedQueued(System.nanoTime())) {
@@ -2250,7 +2242,6 @@ public final class IslandCommands {
             owner.withdrawClaimInterest();
             if (contended) {
                 long waited = System.nanoTime() - waitStart;
-                MAIN_CLAIM_WAIT_NANOS.add(waited);
                 MainFallbackStats.CLAIM_WAITS.record(waited);
             }
         }

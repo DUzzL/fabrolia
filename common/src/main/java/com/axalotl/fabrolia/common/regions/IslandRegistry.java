@@ -757,18 +757,9 @@ public final class IslandRegistry {
     }
 
     private void logEvent(long gameTime, String type, long survivor, long[] others, int cells, String reason) {
-        StringBuilder lbl = new StringBuilder();
-        PIsland sv = islands.get(survivor);
-        lbl.append(sv != null && sv.labelCache != null ? sv.labelCache : ("island#" + survivor));
-        for (long o : others) {
-            PIsland po = islands.get(o);
-            lbl.append(" + ").append(po != null && po.labelCache != null ? po.labelCache : ("island#" + o));
-        }
-        FlightRecorder.record("TOPO " + dim + " " + type + " [" + lbl + "] island#" + survivor + " others="
-                + java.util.Arrays.toString(others) + " cells=" + cells + " gt=" + gameTime + " (" + reason + ")");
         // Topology changed: force label recompute on next display (rebuild-time
-        // only — never the unit hot path). The ring record above keeps the OLD
-        // composition; the next list/HUD line shows the new one.
+        // only — never the unit hot path).
+        PIsland sv = islands.get(survivor);
         if (sv != null) sv.labelCache = null;
         for (long o : others) {
             PIsland po = islands.get(o);
@@ -871,10 +862,6 @@ public final class IslandRegistry {
                         // onto the survivor's clock exactly (newTrigger =
                         // trigger + Lsurvivor − Lgone) — negative deltas are
                         // fine: relative delays are preserved either way.
-                        FlightRecorder.record("MERGE-CLOCK " + dim + " survivor#" + survivor.id
-                                + " L=" + survivor.logicalTick + " keeps clock; absorbed#"
-                                + gone.id + " L=" + gone.logicalTick
-                                + " delta=" + (survivor.logicalTick - gone.logicalTick));
                         if (CouplingGroups.ENABLED) {
                             CouplingGroups.noteMergeClock(survivor.logicalTick - gone.logicalTick);
                         }

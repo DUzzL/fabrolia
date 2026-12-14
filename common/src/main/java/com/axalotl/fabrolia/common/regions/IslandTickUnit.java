@@ -1052,12 +1052,6 @@ public final class IslandTickUnit {
                     // consume via the task-#31 lane enforcement; entity
                     // tick-token dedup is domain-prefix-unique, so no
                     // cross-domain token collision is possible.
-                    FlightRecorder.record("STALE-DOMAIN-HEAL island#" + island.id
-                            + "/g" + island.gen + " cell=" + Long.toHexString(cellKey)
-                            + " oldDomain=" + (r.domain == null ? "null"
-                                    : (r.domain.owner == null ? "global"
-                                    : "island#" + r.domain.owner.id + "/g" + r.domain.owner.gen))
-                            + " entities=" + r.entities.size());
                     // Exact safe-point adoption: close stale claim
                     // admission, reset every epoch gate to E-1, and
                     // publish the new domain last. A delayed ready
@@ -1295,10 +1289,6 @@ public final class IslandTickUnit {
                 // MACHINE INVARIANT: L may move only through this unit's
                 // successful complete(). Any mid-unit write is fatal.
                 if (island.logicalTick != lAtStart) {
-                    FlightRecorder.record("CLOCK-DISCONTINUITY island#" + island.id
-                            + " L " + lAtStart + " -> " + island.logicalTick + " mid-unit");
-                    FlightRecorder.dump("island#" + island.id + " logical clock changed mid-unit ("
-                            + lAtStart + " -> " + island.logicalTick + ")");
                     throw new IllegalStateException("island logical clock changed mid-unit: "
                             + lAtStart + " -> " + island.logicalTick);
                 }
@@ -1795,9 +1785,6 @@ public final class IslandTickUnit {
                       .append(holder == null ? "" : " holder=" + holder.getName())
                       .append(']');
                 }
-                FlightRecorder.record(fb.toString());
-                FlightRecorder.dump("island#" + island.id
-                        + " entity barrier leaked a contribution (state above)");
                 throw new IllegalStateException(
                         "entity barrier lost a contribution: " + fb);
             }
@@ -2150,7 +2137,6 @@ public final class IslandTickUnit {
                 for (int f = 0; f < Math.min(st.length, 14); f++) {
                     sb.append(" <- ").append(st[f]);
                 }
-                FlightRecorder.record(sb.toString());
                 LOGGER.warn("[async-islands] entity phase stalled in-flight (holding, not forcing): {}", sb);
             }
         }

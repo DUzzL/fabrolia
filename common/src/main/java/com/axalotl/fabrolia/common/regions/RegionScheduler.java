@@ -2849,7 +2849,6 @@ public final class RegionScheduler {
                 long spinStart = System.nanoTime();
                 long waitedSince = spinStart;
                 final long healFrom = spinStart + HEAL_AFTER_WAIT_NANOS;
-                IslandCommands.MAIN_CLAIMS_CONTENDED.add(announced.size());
                 while (!buckets.isEmpty()) {
                     boolean progressed = false;
                     var round = buckets.entrySet().iterator();
@@ -2860,7 +2859,6 @@ public final class RegionScheduler {
                         if (!inherited && !IslandCommands.tryMainClaim(owner)) continue;
                         // Waiting ends here for this island.
                         long now = System.nanoTime();
-                        IslandCommands.MAIN_CLAIM_WAIT_NANOS.add(now - waitedSince);
                         waited += now - waitedSince;
                         waitedSince = now;
                         if (announced.remove(owner)) owner.withdrawClaimInterest();
