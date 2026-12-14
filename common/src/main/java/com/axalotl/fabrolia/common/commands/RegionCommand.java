@@ -248,17 +248,6 @@ public final class RegionCommand {
                     return 1;
                 })));
 
-        // The live mode flip is the A/B control for "is this bug async-specific?":
-        // it exists only with -Dfabrolia.debugCommands=true and is never saved.
-        // A server started with the synchronous diagnostic stays in that mode.
-        if (DEBUG_COMMANDS) {
-            regionsCmd.then(literal("async")
-                    .requires(PlatformPermission.require("command.regions.toggle", 4))
-                    .executes(ctx -> setAsyncIslands(ctx, !FabroliaConfig.asyncIslands))
-                    .then(literal("on").executes(ctx -> setAsyncIslands(ctx, true)))
-                    .then(literal("off").executes(ctx -> setAsyncIslands(ctx, false))));
-        }
-
         regionsCmd.then(literal("playerticks")
                 .requires(PlatformPermission.require("command.regions.toggle", 4))
                 .executes(ctx -> {
@@ -1127,29 +1116,6 @@ public final class RegionCommand {
     /** Debug control: applied live at the next level-tick HEAD (the per-level
      *  mode latch — between drives, forced rebuild before any dispatch stamps).
      *  Not persisted; a restart returns to the -Dfabrolia.syncMode default. */
-    private static int setAsyncIslands(
-            com.mojang.brigadier.context.CommandContext<net.minecraft.commands.CommandSourceStack> ctx,
-            boolean turningOn) {
-        if (!com.axalotl.fabrolia.common.regions.RegionalPlayerEntityTicksV2
-                .isPhysicalServerThread(ctx.getSource().getServer())) {
-            send(ctx, "async islands: ",
-                    "REFUSED — scheduler modes may only change on the server thread", false);
-            return 0;
-        }
-        if (turningOn && !FabroliaConfig.ALLOW_INDEPENDENT_CLOCKS) {
-            send(ctx, "async islands: ", "REFUSED — this server started with a shared clock", false);
-            return 0;
-        }
-        if (turningOn && (!FabroliaConfig.regionEventScheduler || !FabroliaConfig.useRegionColorGate())) {
-            send(ctx, "async islands: ", "requires the event scheduler + color gate (both on by default)", false);
-            return 0;
-        }
-        FabroliaConfig.asyncIslands = turningOn;
-        send(ctx, "async islands: ", (turningOn ? "ON" : "OFF")
-                + " (applies at next tick; not saved)", true);
-        return 1;
-    }
-
     private static int setPlayerEntityTicks(
             com.mojang.brigadier.context.CommandContext<net.minecraft.commands.CommandSourceStack> ctx,
             boolean turningOn) {
@@ -1209,15 +1175,10 @@ public final class RegionCommand {
                     .publishAndPropagate(transitionFailure);
             throw new AssertionError("fatal player transition publication returned");
         }
-        boolean asyncVenue = com.axalotl.fabrolia.common.regions.RegionScheduler.anyAsyncActive()
-                || FabroliaConfig.asyncIslands;
         send(ctx, "regional player entity ticks: ", turningOn
-                ? (asyncVenue
-                    ? "ON — supported real players and exact Carpet fake players are owned by their autonomous island; "
-                      + "island-safe packets, entity tick and real listener/tickPlayer use the island FIFO; block use runs on Main; "
-                      + "saved and restored automatically after restart"
-                    : "ON — async is currently off, so players tick on physical main; "
-                      + "switching async on changes venue at the next safe island boundary; saved for restart")
+                ? "ON — supported real players and exact Carpet fake players are owned by their autonomous island; "
+                  + "island-safe packets, entity tick and real listener/tickPlayer use the island FIFO; block use runs on Main; "
+                  + "saved and restored automatically after restart"
                 : "off — island player ownership is disabled; "
                   + "players return to MAIN_SYNC at the next safe boundary; saved for restart",
                 true);
@@ -1322,7 +1283,7 @@ public final class RegionCommand {
     }
 
     private static int applyRate(net.minecraft.commands.CommandSourceStack src, Object[] t, float tps) {
-        if (!FabroliaConfig.asyncIslands || t != null
+        if (t != null
                 && !((com.axalotl.fabrolia.common.regions.RegionizedServer) t[0]).asyncActive) {
             src.sendFailure(net.minecraft.network.chat.Component.literal(
                     "Island rate unavailable with a shared clock; /tick rate changes the whole server."));
@@ -1351,7 +1312,7 @@ public final class RegionCommand {
     }
 
     private static int applySprint(net.minecraft.commands.CommandSourceStack src, Object[] t, long ticks) {
-        if (!FabroliaConfig.asyncIslands || t != null
+        if (t != null
                 && !((com.axalotl.fabrolia.common.regions.RegionizedServer) t[0]).asyncActive) {
             src.sendFailure(net.minecraft.network.chat.Component.literal(
                     "Island sprint unavailable with a shared clock; /tick sprint advances the whole server."));

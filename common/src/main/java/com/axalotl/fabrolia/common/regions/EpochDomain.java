@@ -9,8 +9,8 @@ import java.util.concurrent.atomic.AtomicLong;
  *
  * <p>Every {@link Region} belongs to exactly one domain ({@link Region#domain});
  * ALL eligibility, completion and barrier bookkeeping compare the region's
- * epoch stamps against ITS domain — never a global counter. Sync mode
- * (asyncIslands off): a single instance per level
+ * epoch stamps against ITS domain — never a global counter. Sync state
+ * (no async latch, e.g. regions off or between transitions): a single instance per level
  * ({@code RegionizedServer.globalDomain}) — field-for-field the state that
  * used to live directly on RegionizedServer, so behavior is identical.
  * Async mode: each persistent island ({@link IslandRegistry.PIsland#domain})

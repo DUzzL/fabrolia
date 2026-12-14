@@ -85,11 +85,6 @@ public class FabroliaConfig {
     // same per-region [spawn][random][entities] FIFO and serial entity order. false = legacy
     // group dispatch (rollback lever).
     public static boolean regionEventScheduler = true;
-    /** Opt-in synchronous diagnostic; independent island clocks are the startup default. */
-    public static final String SYNC_MODE_PROPERTY = "fabrolia.syncMode";
-    public static final boolean ALLOW_INDEPENDENT_CLOCKS =
-            !Boolean.getBoolean(SYNC_MODE_PROPERTY);
-    public static volatile boolean asyncIslands = ALLOW_INDEPENDENT_CLOCKS;
     /** Split dense entity calculations on the shared workers. Both modes commit in
      *  EntityTickList order. Sampled once per island unit, before its queue join. */
     public static volatile boolean islandEntityParallel = true;

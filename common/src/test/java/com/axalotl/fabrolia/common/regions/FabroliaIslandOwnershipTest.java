@@ -13,7 +13,6 @@ import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.BaseCommandBlock;
 import net.minecraft.world.level.Level;
 import org.junit.jupiter.api.BeforeAll;
-import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 
 import java.lang.reflect.Field;
@@ -388,31 +387,6 @@ class FabroliaIslandOwnershipTest {
     }
 
     @Test
-    @Tag("shared-clock")
-    void sharedClockCallbacksWaitForTheExclusiveTurnAndKeepReadModifyWriteOrder() throws Exception {
-        try (Fixture fixture = new Fixture(false)) {
-            set(MinecraftServer.class, fixture.server, "levels", Map.of(Level.OVERWORLD, fixture.level));
-            var values = new java.util.ArrayList<Integer>();
-            FlatOwnerTasks.start(fixture.server);
-            try {
-                withForeignClaim(fixture.ownRegion, () -> onThread(false, () -> {
-                    for (int delta : new int[]{5, -2}) {
-                        FabroliaIslandApi.executeOnOwner(fixture.level, OWN, () -> {
-                            assertTrue(fixture.owns(OWN));
-                            values.add((values.isEmpty() ? 0 : values.getLast()) + delta);
-                        });
-                    }
-                }));
-                assertTrue(values.isEmpty(), "submission did not borrow the worker's claim");
-                drainSharedOnMain(fixture);
-                org.junit.jupiter.api.Assertions.assertEquals(java.util.List.of(5, 3), values);
-            } finally {
-                closeFlatFixture(null);
-            }
-        }
-    }
-
-    @Test
     void unloadedFlatTargetCannotWriteIntoItsReplacementOrCancelTheNextWorldsWork() throws Exception {
         MinecraftServer server = serverOwnedBy(Thread.currentThread());
         TestLevel old = TestLevel.create(server);
@@ -491,79 +465,6 @@ class FabroliaIslandOwnershipTest {
             closeFlatFixture(winner);
             set(RegionScheduler.class, null, "orphanFatalFailure", previous);
         }
-    }
-
-    @Test
-    @Tag("shared-clock")
-    void flatSubmissionReroutesAfterRegionsStartRatherThanBorrowingMain() throws Exception {
-        try (Fixture fixture = new Fixture(false)) {
-            set(MinecraftServer.class, fixture.server, "levels", Map.of(Level.OVERWORLD, fixture.level));
-            var writes = new java.util.concurrent.CompletableFuture<Boolean>();
-            FlatOwnerTasks.start(fixture.server);
-            try {
-                set(RegionScheduler.class, null, "active", false);
-                set(RegionScheduler.class, null, "server", null);
-                onThread(false, () -> FabroliaIslandApi.executeOnOwner(fixture.level, OWN,
-                        () -> writes.complete(fixture.owns(OWN))));
-                set(RegionScheduler.class, null, "server", fixture.server);
-                set(RegionScheduler.class, null, "active", true);
-                var shared = new java.util.ArrayList<String>();
-                onThread(false, () -> FabroliaIslandApi.executeOnOwner(fixture.level, OWN, () -> shared.add("shared")));
-                drainSharedOnMain(fixture);
-                org.junit.jupiter.api.Assertions.assertEquals(java.util.List.of("shared"), shared);
-                assertFalse(writes.isDone(), "the shared cut must not steal a callback from vanilla's FIFO");
-                withForeignClaim(fixture.ownRegion, () -> {
-                    nativeTasks(fixture.server).remove().run();
-                    assertFalse(writes.isDone(), "physical Main did not acquire the occupied region");
-                });
-                drainSharedOnMain(fixture);
-                assertTrue(writes.get(5, TimeUnit.SECONDS), "the eventual write must own its target");
-            } finally {
-                closeFlatFixture(null);
-            }
-        }
-    }
-
-    @Test
-    @Tag("shared-clock")
-    void nativeReceiptReroutedToSharedStillFollowsTheEntityWhenItsFirstLevelUnloads() throws Exception {
-        try (Fixture f = new Fixture(false)) {
-            TestLevel destination = f.otherLevel;
-            destination.key = Level.NETHER;
-            f.levels.put(destination, new RegionizedServer(destination, new RegionGrid(3)));
-            FlatOwnerTasks.start(f.server);
-            try {
-                set(MinecraftServer.class, f.server, "levels", Map.of(Level.OVERWORLD, f.level, Level.NETHER, destination));
-                var entity = (net.minecraft.world.entity.item.ItemEntity) unsafe().allocateInstance(
-                        net.minecraft.world.entity.item.ItemEntity.class);
-                var type = net.minecraft.world.entity.Entity.class;
-                set(type, entity, "level", f.level);
-                set(type, entity, "chunkPosition", net.minecraft.world.level.ChunkPos.containing(OWN));
-                var writes = new java.util.ArrayList<ServerLevel>();
-                set(RegionScheduler.class, null, "active", false);
-                set(RegionScheduler.class, null, "server", null);
-                onThread(false, () -> FabroliaIslandApi.executeOnOwner(entity, () -> {
-                    assertTrue(FabroliaIslandApi.ownsCurrentContext(destination, OWN));
-                    writes.add((ServerLevel) entity.level());
-                }));
-                set(RegionScheduler.class, null, "server", f.server);
-                set(RegionScheduler.class, null, "active", true);
-                nativeTasks(f.server).remove().run();
-                assertTrue(writes.isEmpty());
-                set(type, entity, "level", destination);
-                set(MinecraftServer.class, f.server, "levels", Map.of(Level.NETHER, destination));
-                drainSharedOnMain(f);
-                org.junit.jupiter.api.Assertions.assertEquals(java.util.List.of(destination), writes);
-            } finally {
-                try { closeFlatFixture(null); } finally { f.levels.remove(destination); }
-            }
-        }
-    }
-
-    private static void drainSharedOnMain(Fixture fixture) {
-        fixture.pool.pauseExactTurnAndAwait(() -> {});
-        try { FlatOwnerTasks.drainSharedAtTickBoundary(fixture.server); }
-        finally { fixture.pool.resumeExactTurn(); }
     }
 
     private static void closeFlatFixture(Throwable failure) {
