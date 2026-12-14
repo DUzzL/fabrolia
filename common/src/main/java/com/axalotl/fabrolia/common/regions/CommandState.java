@@ -63,14 +63,6 @@ import java.util.function.Supplier;
 public final class CommandState {
     public static final boolean ENABLED = CouplingGroups.ENABLED
             && Boolean.parseBoolean(System.getProperty("fabrolia.d12.inline", "true"));
-    /**
-     * Main commands of command-state shape under the write lock instead of the fence. Off by
-     * default: vanilla runs console and RCON commands between ticks, and FIX10 reproduces that by
-     * landing them on a common island boundary inside the fence (the write-landing gate). Skipping the fence
-     * skips the landing, so such a write could fall between two command blocks of one island tick.
-     */
-    public static final boolean MAIN_ENABLED = ENABLED
-            && Boolean.parseBoolean(System.getProperty("fabrolia.d12.main", "false"));
 
     /**
      * FIX11 step 3: a datapack function whose whole call closure is command state runs in the Main
@@ -146,7 +138,6 @@ public final class CommandState {
 
     // Diagnostics (read by the orderids debug line).
     static final LongAdder ISLAND_INLINE = new LongAdder();
-    static final LongAdder MAIN_INLINE = new LongAdder();
     static final LongAdder NOT_STATE = new LongAdder();
     static final LongAdder HOLDER_ROUTED = new LongAdder();
     static final LongAdder WRITE_CONTENDED = new LongAdder();
@@ -344,26 +335,6 @@ public final class CommandState {
     static void notePassHold(long nanos) {
         PASS_HOLDS.increment();
         PASS_HOLD_MAX_NANOS.accumulateAndGet(nanos, Math::max);
-    }
-
-    /**
-     * Physical Main, outside any fence: true when {@code command} was run in the Main window
-     * instead of the all-island fence. Main has no island, so a command that names a block routes.
-     */
-    public static boolean tryMainInline(String command, Runnable body) {
-        if (!MAIN_ENABLED || command == null) return false;
-        Plan plan = plan(command);
-        if (!plan.ok()) {
-            reject("main:" + plan.reason());
-            return false;
-        }
-        if (plan.blockCoords().length != 0) {
-            reject("main:block");
-            return false;
-        }
-        if (!runMainWindow("main:", plan.holders(), plan.storages(), 1L, body)) return false;
-        MAIN_INLINE.increment();
-        return true;
     }
 
     /**
@@ -1122,9 +1093,8 @@ public final class CommandState {
 
     public static String diagnostics() {
         if (!ENABLED) return " d12=false" + IslandCommands.leaseDiagnostics();
-        StringBuilder b = new StringBuilder(" d12=true d12main=").append(MAIN_ENABLED);
+        StringBuilder b = new StringBuilder(" d12=true");
         b.append(" d12IslandInline=").append(ISLAND_INLINE.sum())
-                .append(" d12MainInline=").append(MAIN_INLINE.sum())
                 .append(" d12NotState=").append(NOT_STATE.sum())
                 .append(" d12HolderRouted=").append(HOLDER_ROUTED.sum())
                 .append(" d12WriteContended=").append(WRITE_CONTENDED.sum())
