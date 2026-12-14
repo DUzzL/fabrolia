@@ -86,8 +86,8 @@ import java.util.concurrent.atomic.LongAdder;
  * powered or gets an observing command, a first routed observing body: it is not an observer yet,
  * so the players of that one tick do not wait for it).
  *
- * <p>Bounded, counted, with a fallback: every wait lasts at most {@link #WAIT_NANOS} (default 50 ms,
- * {@code fabrolia.d12.playerOrderWaitMicros}), checked in the waiting loop itself, then the waiter
+ * <p>Bounded, counted, with a fallback: every wait lasts at most {@link #WAIT_NANOS} (50 ms),
+ * checked in the waiting loop itself, then the waiter
  * goes on (counted as a timeout; the order of that tick is c2's). A park ends at most one global-fence
  * frame after the bound (inside a frame the island is held by Main's fence in any case; the park time
  * without frames is counted separately). FIX11 26.4 (item 2, owner question 9's rule): a stall of the
@@ -104,15 +104,14 @@ import java.util.concurrent.atomic.LongAdder;
 public final class PlayerTickOrder {
     static final boolean ENABLED = CommandState.ENABLED
             && Boolean.parseBoolean(System.getProperty("fabrolia.d12.playerOrder", "true"));
-    static final long WAIT_NANOS = Long.getLong("fabrolia.d12.playerOrderWaitMicros", 50_000L) * 1_000L;
+    static final long WAIT_NANOS = 50_000_000L;
     /**
      * FIX11 26.4 (item 2): a gap between two clock reads of the player park longer than this is a
      * stall of the parked coordinator (as {@code CommandLevelOrder.STALL_NANOS} for the order token).
      */
-    static final long PARK_STALL_NANOS = Long.getLong("fabrolia.d12.playerParkStallMicros", 1_000L) * 1_000L;
+    static final long PARK_STALL_NANOS = 1_000_000L;
     /** FIX11 26.4 (item 2): hard bound of one player park outside frames, stalls included. */
-    static final long PARK_WALL_CAP_NANOS = Math.max(WAIT_NANOS,
-            Long.getLong("fabrolia.d12.playerParkWallCapMicros", 140_000L) * 1_000L);
+    static final long PARK_WALL_CAP_NANOS = 140_000_000L;
     /** An island that ran a command this recently observes players. */
     static final long OBSERVER_KEEP_NANOS = 60_000_000_000L;
     /** An observer whose clock lags the needed tick by more than this is not waited for. */
