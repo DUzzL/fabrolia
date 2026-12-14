@@ -1676,10 +1676,21 @@ final class AsyncIslandPlayerLifecycleWiringTest {
                         set(RegionScheduler.class, null, "pool", null);
                         set(RegionScheduler.class, null, "active", false);
                         f.levels.remove(f.level, f.runtime);
+                        // Round-4 review F1 / F3: unrelated work in the same queue stays untouched.
+                        var spins = new java.util.concurrent.atomic.AtomicInteger();
+                        Runnable[] requeue = new Runnable[1];
+                        requeue[0] = () -> {
+                            spins.incrementAndGet();
+                            f.mainTasks.add(new TickTask(0, requeue[0]));
+                        };
+                        TickTask unrelated = new TickTask(0, requeue[0]);
+                        f.mainTasks.add(unrelated);
                         try {
                             set(MinecraftServer.class, server, "tickRateManager",
                                     unsafe().allocateInstance(net.minecraft.server.ServerTickRateManager.class));
                             ReconfigurationDeparture.settleAtServerStop(server, List.of(listener));
+                            assertEquals(0, spins.get(), "no unrelated queued task ran at the stop");
+                            assertTrue(f.mainTasks.remove(unrelated));
                             assertEquals(List.of("L", "remove"), effects,
                                     "the owed listener tick, then the one removal, at the stop");
                             assertEquals(IslandPlayerTurnSession.Phase.DISCONNECTED,
@@ -1695,6 +1706,76 @@ final class AsyncIslandPlayerLifecycleWiringTest {
                         }
                         f.drainPlayerWork();
                         assertEquals(List.of("L", "remove"), effects, "nothing ran twice");
+                    } finally {
+                        IslandEntityTracking.unregisterPlayerTracker(tracker);
+                    }
+                }));
+            } finally {
+                channel.finishAndReleaseAll();
+            }
+        } finally {
+            AsyncIslandPlayerTicks.classifyAsRealPlayerForTest(null);
+        }
+    }
+
+    /**
+     * Seam finding 2A: a departure parked behind a late half handed to Main at {@code /stop}.
+     * The stop settling closes that late half from A5's own queued ingress task, so the
+     * departure runs after the owed listener tick instead of being dropped.
+     */
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void theStopRunsADepartureParkedBehindATransferredLateHalf(boolean closerFirst) throws Exception {
+        AsyncIslandPlayerTicks.classifyAsRealPlayerForTest(TestPlayer.class);
+        try (Fixture f = new Fixture()) {
+            var channel = new EmbeddedChannel();
+            try {
+                f.withIngressMain(() -> withTestClock(() -> {
+                    long t = 100L;
+                    MainClock.publishForTest(t, 0L, 50_000_000L);
+                    f.bindWire(channel);
+                    TestListener listener = (TestListener) f.player.connection;
+                    var effects = new ArrayList<String>();
+                    TestPlayerTracker tracker = f.admittedTracker(effects);
+                    listener.tickBody = () -> effects.add("L");
+                    MinecraftServer server = f.level.getServer();
+                    try {
+                        var worker = f.submitWorker(owner -> f.withCoordinatorClaim(owner, () -> {
+                            f.publishEarly(t);
+                            assertTrue(IslandCommands.routeFencedIslandBody(f.runtime, f.island,
+                                    "tp off the island between the halves", () -> {
+                                        cutBetweenHalves(f, BetweenHalvesCut.SOFT_OFF_ISLAND);
+                                        return true;
+                                    }));
+                            IslandEntityTracking.flush(f.runtime, f.island);
+                            AsyncIslandPlayerTicks.runLate(f.island);
+                        }));
+                        drainRoutedUntilDone(worker);
+                        if (closerFirst) runUntilTheCloserReachesMain(f);
+                        while (RegionScheduler.drainMainSyncTicks()) {
+                            // RegionScheduler.stop drains its own Main lanes
+                        }
+                        Object pool = get(RegionScheduler.class, null, "pool");
+                        set(RegionScheduler.class, null, "pool", null);
+                        set(RegionScheduler.class, null, "active", false);
+                        f.levels.remove(f.level, f.runtime);
+                        try {
+                            set(MinecraftServer.class, server, "tickRateManager",
+                                    unsafe().allocateInstance(net.minecraft.server.ServerTickRateManager.class));
+                            ReconfigurationDeparture.run(server, listener, () -> effects.add("departure"),
+                                    current -> List.of());
+                            assertEquals(List.of(), effects, "parked behind the late half");
+                            ReconfigurationDeparture.settleAtServerStop(server, List.of(listener));
+                            assertEquals(List.of("L", "departure"), effects,
+                                    "the owed listener tick closes the turn, then the departure runs");
+                        } finally {
+                            ReconfigurationDeparture.forgetAtServerStop(server);
+                            f.levels.put(f.level, f.runtime);
+                            set(RegionScheduler.class, null, "active", true);
+                            set(RegionScheduler.class, null, "pool", pool);
+                        }
+                        f.drainPlayerWork();
+                        assertEquals(List.of("L", "departure"), effects, "nothing ran twice");
                     } finally {
                         IslandEntityTracking.unregisterPlayerTracker(tracker);
                     }
@@ -2983,7 +3064,8 @@ final class AsyncIslandPlayerLifecycleWiringTest {
     }
 
     private static final class TestListener extends ServerGamePacketListenerImpl
-            implements AsyncIslandListenerAccess, ServerCommonPacketListenerAccessor {
+            implements AsyncIslandListenerAccess, ServerCommonPacketListenerAccessor,
+            ReconfigurationDeparture.ListenerTicks {
         AsyncIslandPlayerTicks.PlayerState state;
         MinecraftServer testServer;
         Connection testConnection;
@@ -2993,6 +3075,9 @@ final class AsyncIslandPlayerLifecycleWiringTest {
         @Override public MinecraftServer fabrolia$getServer() { return testServer; }
         @Override public Connection fabrolia$getConnection() { return testConnection; }
         @Override public void tick() { tickBody.run(); }
+        // The departure's duck (a mixin in production): no Nether tick is owed in these fixtures.
+        @Override public int fabrolia$listenerTickCount() { return 0; }
+        @Override public boolean fabrolia$listenerConnected() { return true; }
         @Override public void onDisconnect(DisconnectionDetails details) {
             AsyncIslandPlayerTicks.runPhysicalMainDisconnect(this, testServer, disconnectBody);
         }
