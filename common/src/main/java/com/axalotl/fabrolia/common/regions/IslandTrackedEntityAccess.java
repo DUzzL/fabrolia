@@ -34,9 +34,10 @@ public interface IslandTrackedEntityAccess {
     void fabrolia$cancelIslandPairing(ServerPlayer player);
 
     /**
-     * Applies {@code viewer}'s staged record at once instead of at the owner's tail: a REMOVE runs
-     * the transformed vanilla removePlayer now, a PRESENT is dropped. Only for a viewer leaving for
-     * the configuration phase, on physical Main inside its all-island fence.
+     * Applies every staged record for {@code viewer}'s client at once instead of at the owner's
+     * tail, in queue order: the viewer's own and one a respawn's predecessor left on the same
+     * listener. A REMOVE runs the transformed vanilla removePlayer now, a PRESENT is dropped. Only
+     * for a viewer leaving for the configuration phase, on physical Main inside its all-island fence.
      */
     void fabrolia$commitStagedPairingNow(ServerPlayer viewer);
 

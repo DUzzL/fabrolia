@@ -292,11 +292,13 @@ public final class ReconfigurationDeparture {
     }
 
     /**
-     * True while this thread runs {@code viewer}'s own {@code switchToConfig} body: the caller is
-     * physical Main and holds every island (or no island needs a fence), so a tracker removal of
-     * that viewer runs now instead of being staged for an island tail.
+     * True while this thread runs the {@code switchToConfig} body of {@code viewer}'s listener: the
+     * caller is physical Main and holds every island (or no island needs a fence), so a tracker
+     * removal for that client runs now instead of being staged for an island tail. Matched by
+     * listener, so a respawn's predecessor (same client, older player object) is covered too.
      */
     public static boolean commitsRemovalNow(ServerPlayer viewer) {
-        return viewer != null && LEAVING.get() == viewer;
+        ServerPlayer leaving = LEAVING.get();
+        return viewer != null && leaving != null && viewer.connection == leaving.connection;
     }
 }

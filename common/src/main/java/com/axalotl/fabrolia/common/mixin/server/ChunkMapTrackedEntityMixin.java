@@ -263,14 +263,29 @@ public abstract class ChunkMapTrackedEntityMixin
 
     @Override
     public synchronized void fabrolia$commitStagedPairingNow(ServerPlayer viewer) {
-        com.axalotl.fabrolia.common.regions.IslandPendingPairing pending =
-                this.fabrolia$pendingIslandPairings.remove(viewer);
-        if (pending == null) return;
+        if (this.fabrolia$pendingIslandPairings.isEmpty()) return;
+        // Every record for this client, in queue order: the viewer's own, and a predecessor's
+        // that a respawn or the End exit left keyed by the old player object on the same listener.
+        net.minecraft.server.network.ServerGamePacketListenerImpl client = viewer.connection;
+        java.util.ArrayList<ServerPlayer> matched = null;
+        for (var entry : this.fabrolia$pendingIslandPairings.entrySet()) {
+            com.axalotl.fabrolia.common.regions.IslandPendingPairing pending = entry.getValue();
+            if (entry.getKey() == viewer || client != null && pending.listener() == client) {
+                if (matched == null) matched = new java.util.ArrayList<>(2);
+                matched.add(entry.getKey());
+            }
+        }
+        if (matched == null) return;
+        java.util.ArrayList<com.axalotl.fabrolia.common.regions.IslandPendingPairing> records =
+                new java.util.ArrayList<>(matched.size());
+        for (ServerPlayer key : matched) records.add(this.fabrolia$pendingIslandPairings.remove(key));
         this.fabrolia$publishStagedMembershipWork();
-        // A staged add is dropped: the viewer leaves before it was ever shown the entity.
-        if (pending.intent() == com.axalotl.fabrolia.common.regions.IslandPendingPairing.Intent.REMOVE
-                && pending.matchesRemovalPlayer(viewer)) {
-            this.fabrolia$removeCapturedPairing(pending);
+        for (com.axalotl.fabrolia.common.regions.IslandPendingPairing pending : records) {
+            // A staged add is dropped: the client leaves before it was ever shown the entity.
+            if (pending.intent() == com.axalotl.fabrolia.common.regions.IslandPendingPairing.Intent.REMOVE
+                    && pending.matchesRemovalPlayer(pending.player())) {
+                this.fabrolia$removeCapturedPairing(pending);
+            }
         }
     }
 
