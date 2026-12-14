@@ -114,14 +114,6 @@ public final class CommandState {
      */
     static volatile boolean RUN_HOLD = Boolean.parseBoolean(System.getProperty("fabrolia.d12.runHold", "true"));
     /**
-     * Off by default (0). When set, a run that has held the write side this long while another
-     * thread waits for the lock gives it up at its next inline command (counted as a yield). That
-     * bounds a reader's wait for one long chain, but a reader or writer that gets in then sees the
-     * chain half done, which vanilla never shows (f11_atomic with the level order off: one record
-     * of 177 broken at 2000 µs), so it is not the default.
-     */
-    static volatile long RUN_YIELD_NANOS = Long.getLong("fabrolia.d12.runYieldMicros", 0L) * 1_000L;
-    /**
      * A reader that has not got the read side after this long fails the server (fail-stop instead
      * of a hang). Every writer holds the write side for one command, one run (one chain, which a
      * vanilla tick runs whole) or one Main window (one function, which a
@@ -162,7 +154,6 @@ public final class CommandState {
     static final LongAdder RUN_HOLD_NANOS = new LongAdder();
     static final java.util.concurrent.atomic.AtomicLong RUN_HOLD_MAX_NANOS = new java.util.concurrent.atomic.AtomicLong();
     static final LongAdder RUN_SPLITS = new LongAdder();
-    static final LongAdder RUN_YIELDS = new LongAdder();
     static final java.util.concurrent.atomic.AtomicLong READ_WAIT_MAX_NANOS = new java.util.concurrent.atomic.AtomicLong();
     static final java.util.concurrent.atomic.AtomicLong WRITE_WAIT_MAX_NANOS = new java.util.concurrent.atomic.AtomicLong();
     /** Island function head passes that held the read side, and the longest such hold. */
@@ -218,23 +209,11 @@ public final class CommandState {
         long l = d.unitGameTime;
         RegionWorkerThread w = (RegionWorkerThread) Thread.currentThread();
         boolean inRun = w.commandStateRunDepth > 0;
-        // FIX11 c2 (B1): only with the optional yield (off by default, RUN_YIELD_NANOS): a run
-        // that has held the write side past it while others wait gives it up here, between two of
-        // its commands, and takes it again below.
-        long yieldNanos = RUN_YIELD_NANOS;
-        boolean yielded = false;
-        if (yieldNanos > 0 && w.commandStateRunHeld && System.nanoTime() - w.commandStateRunHeldSince > yieldNanos
-                && LOCK.hasQueuedThreads()) {
-            endRunHold(w);
-            RUN_YIELDS.increment();
-            yielded = true;
-        }
         boolean reused = w.commandStateRunHeld;
         if (!reused) {
             // FIX11 step 7: vanilla's level order against the command islands of other levels.
             CommandLevelOrder.beforeInline(island, l);
-            // After a yield the run queues behind the waiters instead of barging past them.
-            if (!lockWrite(ISLAND_WAIT_NANOS, yielded)) return null;
+            if (!lockWrite(ISLAND_WAIT_NANOS)) return null;
         }
         boolean entered = false;
         try {
@@ -556,13 +535,8 @@ public final class CommandState {
     }
 
     private static boolean lockWrite(long waitNanos) {
-        return lockWrite(waitNanos, false);
-    }
-
-    /** {@code fair}: no barging first attempt (the timed attempt honours the lock's fairness). */
-    private static boolean lockWrite(long waitNanos, boolean fair) {
         ReentrantReadWriteLock.WriteLock wl = LOCK.writeLock();
-        if (!(fair && LOCK.hasQueuedThreads()) && wl.tryLock()) return true;
+        if (wl.tryLock()) return true;
         // A thread that holds the read lock cannot upgrade; its command keeps the old path.
         if (LOCK.getReadHoldCount() > 0) {
             reject("read-held");
@@ -1110,7 +1084,6 @@ public final class CommandState {
                 .append(" d12RunHoldUs=").append(RUN_HOLD_NANOS.sum() / 1_000)
                 .append(" d12RunHoldMaxUs=").append(RUN_HOLD_MAX_NANOS.get() / 1_000)
                 .append(" d12RunSplits=").append(RUN_SPLITS.sum())
-                .append(" d12RunYields=").append(RUN_YIELDS.sum())
                 .append(" d12PassHolds=").append(PASS_HOLDS.sum())
                 .append(" d12PassHoldMaxUs=").append(PASS_HOLD_MAX_NANOS.get() / 1_000)
                 .append(" d12functions=").append(FUNCTIONS_ENABLED)
