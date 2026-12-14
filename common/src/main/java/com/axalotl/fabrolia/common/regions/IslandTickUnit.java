@@ -1881,14 +1881,14 @@ public final class IslandTickUnit {
             // late one returns to L = W together with Main instead of losing the ticks for good.
             CATCH_UP_UNITS.increment();
         } else if (end - next >= tickNanos) {
-            // ≥1 FULL tick behind beyond the catch-up bound (or catch-up off): count it and re-run
+            // ≥1 FULL tick behind beyond the catch-up bound: count it and re-run
             // ASAP (deadline = completion time, still due at the next drive;
             // only this island slips). Sub-tick drift deliberately keeps the
             // rolled phase: a healthy unit completes ε after the 20Hz drive
             // point, and re-anchoring on that ε made the deadline oscillate
             // around the drive grid — the quiet-island starvation of the
             // 2026-07-12 a2lag run (offset=345, miss=262 on an EMPTY island).
-            if (CATCH_UP) CATCH_UP_SKIPS.increment();
+            CATCH_UP_SKIPS.increment();
             nextMissedDeadlines++;
             nextLagNanos += end - next;
             next = end;
@@ -1945,12 +1945,6 @@ public final class IslandTickUnit {
                 nextMissedDeadlines, nextLagNanos, next, observedPacingGen);
     }
 
-    /**
-     * FIX11 c2 (A): islands catch up late units like vanilla's Main
-     * ({@code -Dfabrolia.islandCatchUp=false}: the c1 rule, a unit a full tick late re-anchors the
-     * island's grid at its completion and the missed ticks are lost).
-     */
-    static final boolean CATCH_UP = Boolean.parseBoolean(System.getProperty("fabrolia.islandCatchUp", "true"));
     /** Units run while at least one full tick behind (kept grid), and backlogs given up. */
     static final java.util.concurrent.atomic.LongAdder CATCH_UP_UNITS = new java.util.concurrent.atomic.LongAdder();
     static final java.util.concurrent.atomic.LongAdder CATCH_UP_SKIPS = new java.util.concurrent.atomic.LongAdder();
@@ -1971,11 +1965,11 @@ public final class IslandTickUnit {
 
     /** The c2 rule on the wall-clock grid (Main clock off, or before Main published a tick). */
     static boolean wallCatchUp(long behindNanos, long tickNanos) {
-        return CATCH_UP && behindNanos <= 1_000_000_000L + 20L * tickNanos;
+        return behindNanos <= 1_000_000_000L + 20L * tickNanos;
     }
 
     static String catchUpDiagnostics() {
-        return " islandCatchUp=" + CATCH_UP + " catchUpUnits=" + CATCH_UP_UNITS.sum()
+        return " catchUpUnits=" + CATCH_UP_UNITS.sum()
                 + " catchUpSkips=" + CATCH_UP_SKIPS.sum();
     }
 
