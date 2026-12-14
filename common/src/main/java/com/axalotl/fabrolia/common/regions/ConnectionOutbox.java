@@ -2,6 +2,8 @@ package com.axalotl.fabrolia.common.regions;
 
 import io.netty.channel.ChannelFutureListener;
 import io.netty.util.concurrent.AbstractEventExecutor;
+import io.netty.util.concurrent.Future;
+import io.netty.util.concurrent.Promise;
 import io.netty.util.internal.PlatformDependent;
 import io.netty.util.internal.logging.InternalLogger;
 import io.netty.util.internal.logging.InternalLoggerFactory;
@@ -12,6 +14,7 @@ import java.lang.invoke.VarHandle;
 import java.util.ArrayList;
 import java.util.Queue;
 import java.util.concurrent.Executor;
+import java.util.function.Supplier;
 
 /**
  * One connection's ordered off-loop transport FIFO in front of its Netty event loop.
@@ -140,19 +143,19 @@ public final class ConnectionOutbox {
 
     /**
      * Called right before a Channel operation that posts itself to the loop outside this
-     * FIFO (close, protocol switch, Connection.tick's flush): a drain is queued now, so
-     * every operation appended before this call, held ones included, runs before that
-     * operation. It queues its own drain rather than trusting {@code state}: a concurrent
-     * scheduler may have won the state but not have posted yet. The drain is queued
-     * lazily; the direct operation behind it wakes the loop (VMP may redirect the tick
-     * flush away, and then nothing here needs a wakeup).
+     * FIFO (close, Connection.tick's flush): a drain is queued now, so every operation
+     * appended before this call, held ones included, runs before that operation. It queues
+     * its own drain rather than trusting {@code state}: a concurrent scheduler may have won
+     * the state but not have posted yet. The drain is queued lazily; the direct operation
+     * behind it wakes the loop (VMP may redirect the tick flush away, and then nothing here
+     * needs a wakeup).
      *
      * <p>An operation appended after this call may still be run by a drain queued ahead of
-     * the direct operation. That never inverts a causal pair at the three callers: a
-     * protocol switch is synchronous (its caller waits for the loop); after a close the
-     * Connection reports itself disconnected, so a later send, direct or from an ordered
-     * task, goes to its pending queue instead of the channel; and a flush that writes
-     * more than vanilla's flush did only puts bytes on the wire earlier.
+     * the direct operation. That never inverts a causal pair at the two callers: after a
+     * close the Connection reports itself disconnected, so a later send, direct or from an
+     * ordered task, goes to its pending queue instead of the channel; and a flush that
+     * writes more than vanilla's flush did only puts bytes on the wire earlier. A protocol
+     * switch has no such argument and goes through {@link #offerChannelOperation} instead.
      */
     public void publishBeforeDirect(Executor loop) {
         if (operations.isEmpty()) return;
@@ -161,6 +164,42 @@ public final class ConnectionOutbox {
         } else {
             loop.execute(drain);
         }
+    }
+
+    /**
+     * Appends an off-loop Channel operation that vanilla issues as its own loop task and
+     * whose place among this connection's packets matters: the pipeline task of
+     * {@code Connection.setupOutboundProtocol} / {@code setupInboundProtocol}. Since 26.4
+     * vanilla posts that write and returns without waiting for it, so a packet sent right
+     * after the switch (a command's feedback after {@code switchToConfig}) is queued behind
+     * it, and every packet sent before it is ahead of it. In this FIFO the operation keeps
+     * exactly that place: after every operation appended before this call, before every
+     * operation appended after it. Published at once with a wakeup, never held.
+     * {@code promise} completes as the operation's own future; an operation that throws
+     * fails the promise and then behaves as a failed loop task.
+     */
+    public void offerChannelOperation(Executor loop,
+                                      Supplier<? extends Future<Void>> operation,
+                                      Promise<Void> promise) {
+        offer(loop, () -> {
+            Future<Void> done;
+            try {
+                done = operation.get();
+            } catch (Throwable failure) {
+                promise.tryFailure(failure);
+                FailStops.<RuntimeException>rethrow(failure);
+                return;
+            }
+            done.addListener((Future<Void> f) -> {
+                if (f.isSuccess()) {
+                    promise.trySuccess(null);
+                } else if (f.isCancelled()) {
+                    promise.cancel(false);
+                } else {
+                    promise.tryFailure(f.cause());
+                }
+            });
+        }, true, false);
     }
 
     private void schedule(Executor loop, boolean wake) {
