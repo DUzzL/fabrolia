@@ -31,8 +31,15 @@ import org.spongepowered.asm.mixin.Unique;
  * tail) and under ChunkMap's monitor, but before the vanilla body: an injection at the body's
  * HEAD would run after VMP's own HEAD handler, whose area map marks the joining player's view
  * ({@code markChunkPendingToSend}) right away.</p>
+ *
+ * <p>Wrap order: MixinExtras nests the {@code @WrapMethod}s of one target by mixin priority,
+ * a higher priority outside a lower one (seen live: {@code ChunkMapMixin}'s 1500 monitor wrap
+ * outside this one). Priority 1499 keeps these wraps inside {@code ChunkMapMixin}'s monitor and
+ * outside every default-priority (1000) mod wrap of the same methods, so the membership begins
+ * before any such wrap can mark the joining view, and a deferred status change or move replays
+ * those wraps with the vanilla body. A mod wrap above 1499 would still sit outside.</p>
  */
-@Mixin(ChunkMap.class)
+@Mixin(value = ChunkMap.class, priority = 1499)
 public abstract class NetherChunkMapMetadataMixin {
     @Shadow @Final ServerLevel level;
 

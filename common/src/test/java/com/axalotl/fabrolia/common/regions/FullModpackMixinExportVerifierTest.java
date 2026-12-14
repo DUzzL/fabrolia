@@ -356,6 +356,105 @@ class FullModpackMixinExportVerifierTest {
                 carpetThreadValue);
     }
 
+    /**
+     * The chunk-delivery membership's place among ChunkMap's {@code @WrapMethod}s, on a fresh
+     * export of any mod set (also run by the full-modpack task). MixinExtras nests the wraps of
+     * one target by mixin priority, the higher one outside: ChunkMapMixin's monitor (1500), then
+     * the Nether capture with the membership (1499), then every lower-priority (default 1000)
+     * mod wrap and the body's injections. A wrap outside the membership could mark the joining
+     * view before its session exists.
+     */
+    @Test
+    void verifiesChunkMapMembershipWrapChainOfAFreshExport() throws Exception {
+        String configured = System.getProperty(EXPORT_ROOT_PROPERTY);
+        Assumptions.assumeTrue(configured != null && !configured.isBlank(),
+                "use :common:verifyFullModpackMixinExport with "
+                        + "-PfabroliaMixinExportRoot=/path/to/.mixin.out");
+        verifyChunkMapMembershipWrapChain(loadFreshExportType(Path.of(configured), CHUNK_MAP));
+    }
+
+    private static void verifyChunkMapMembershipWrapChain(ClassNode chunkMap) {
+        String playerDesc = "L" + SERVER_PLAYER + ";";
+        assertMembershipWraps(chunkMap, "updatePlayerStatus", "(" + playerDesc + "Z)V",
+                "fabrolia$syncPlayerMapMembership", "fabrolia$orderedWatchedPlayerStatus");
+        assertMembershipWraps(chunkMap, "move", "(" + playerDesc + ")V",
+                "fabrolia$syncPlayerMove", "fabrolia$orderedWatchedPlayerMove");
+    }
+
+    private static void assertMembershipWraps(ClassNode owner, String name, String desc,
+                                              String monitor, String membership) {
+        WrapChain chain = wrapChain(owner, name, desc);
+        assertEquals(0, chain.handlers().indexOf(monitor),
+                name + ": ChunkMapMixin's monitor wrap must be outermost, chain " + chain.handlers());
+        assertEquals(1, chain.handlers().indexOf(membership),
+                name + ": the membership wrap must sit right inside the monitor, chain " + chain.handlers());
+        // Inject handlers (VMP's HEAD handler marks the joining view) live in the woven body only.
+        for (MethodNode level : chain.levels()) {
+            if (level == chain.body()) continue;
+            assertEquals(List.of(), calls(level).stream()
+                            .filter(call -> call.owner.equals(owner.name) && call.name.startsWith("handler$"))
+                            .map(call -> call.name).toList(),
+                    name + ": an injection outside the wrap chain's body in " + level.name);
+        }
+    }
+
+    private record WrapChain(List<String> handlers, List<MethodNode> levels, MethodNode body) {}
+
+    /** The {@code @WrapMethod} handlers around {@code name}, outermost first, and the woven body. */
+    private static WrapChain wrapChain(ClassNode owner, String name, String desc) {
+        List<String> handlers = new ArrayList<>();
+        List<MethodNode> levels = new ArrayList<>();
+        MethodNode current = uniqueMethod(owner,
+                candidate -> candidate.name.equals(name) && candidate.desc.equals(desc),
+                owner.name + "." + name + desc);
+        String bridgePrefix = "mixinextras$bridge$" + name + "$mixinextras$wrapped$";
+        for (int depth = 0; depth < 32; depth++) {
+            levels.add(current);
+            List<MethodInsnNode> wraps = calls(current).stream()
+                    .filter(call -> call.owner.equals(owner.name) && call.name.startsWith("wrapMethod$"))
+                    .toList();
+            if (wraps.isEmpty()) return new WrapChain(handlers, levels, current);
+            assertEquals(1, wraps.size(), current.name + " calls " + methodNames(wraps));
+            handlers.add(wraps.getFirst().name.replaceFirst("^wrapMethod\\$[^$]+\\$", ""));
+            List<String> bridges = new ArrayList<>();
+            for (AbstractInsnNode instruction : current.instructions) {
+                if (!(instruction instanceof InvokeDynamicInsnNode dynamic)) continue;
+                for (Object argument : dynamic.bsmArgs) {
+                    if (argument instanceof Handle handle && handle.getOwner().equals(owner.name)
+                            && handle.getName().startsWith(bridgePrefix)) bridges.add(handle.getName());
+                }
+            }
+            assertEquals(1, bridges.size(), current.name + ": operation bridges " + bridges);
+            MethodNode bridge = uniqueMethod(owner, candidate -> candidate.name.equals(bridges.getFirst()),
+                    owner.name + "." + bridges.getFirst());
+            List<MethodInsnNode> wrapped = calls(bridge).stream()
+                    .filter(call -> call.owner.equals(owner.name)
+                            && call.name.startsWith(name + "$mixinextras$wrapped$"))
+                    .toList();
+            assertEquals(1, wrapped.size(), bridge.name + " calls " + methodNames(wrapped));
+            current = uniqueMethod(owner,
+                    candidate -> candidate.name.equals(wrapped.getFirst().name) && candidate.desc.equals(desc),
+                    owner.name + "." + wrapped.getFirst().name + desc);
+        }
+        throw new AssertionError(owner.name + "." + name + ": wrap chain deeper than 32");
+    }
+
+    /** One transformed class of a fresh export (written after the deployed Fabrolia jar). */
+    private static ClassNode loadFreshExportType(Path configuredRoot, String internalName) throws IOException {
+        Path root = configuredRoot.toAbsolutePath().normalize();
+        Path classFile = root.resolve("class").resolve(internalName + ".class");
+        assertTrue(Files.isRegularFile(classFile), "missing transformed class: " + classFile);
+        Path artifact = resolveDeployedArtifact(root);
+        assertTrue(Files.isRegularFile(artifact), "missing deployed Fabrolia artifact: " + artifact);
+        Instant floor = Files.getLastModifiedTime(artifact).toInstant().minus(FILESYSTEM_MTIME_TOLERANCE);
+        assertFalse(Files.getLastModifiedTime(classFile).toInstant().isBefore(floor),
+                "stale transformed class " + classFile + " predates deployed artifact " + artifact);
+        ClassNode node = new ClassNode();
+        new ClassReader(Files.readAllBytes(classFile)).accept(node, 0);
+        assertEquals(internalName, node.name);
+        return node;
+    }
+
     private static void verifyLevelTicksConstructorQueues(ClassNode levelTicks) {
         MethodNode constructor = method(levelTicks, "<init>",
                 "(Ljava/util/function/LongPredicate;)V");
