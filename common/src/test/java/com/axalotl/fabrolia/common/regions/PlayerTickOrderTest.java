@@ -398,8 +398,13 @@ class PlayerTickOrderTest {
                 "the players' doTick is published after their late turn");
         String head = Files.readString(Path.of(
                 "src/main/java/com/axalotl/fabrolia/common/regions/IslandFunctionHead.java"));
+        // The observer note sits on the escalation path: after the no-escalation return and
+        // before the fenced Main remainder.
         int esc = head.indexOf("if (esc == null || esc == Escalation.STALE)");
-        assertTrue(esc > 0 && head.indexOf("PlayerTickOrder.noteObserver(island);", esc) > esc,
+        int noEscReturn = head.indexOf("return;", esc);
+        int observer = head.indexOf("PlayerTickOrder.noteObserver(island);", esc);
+        int fenced = head.indexOf("IslandCommands.routeFencedIslandBody(rs, island, \"function head from \"", esc);
+        assertTrue(esc > 0 && noEscReturn > esc && observer > noEscReturn && fenced > observer,
                 "an escalated function pass makes an observer");
         String order2 = Files.readString(Path.of(
                 "src/main/java/com/axalotl/fabrolia/common/regions/PlayerTickOrder.java"));
