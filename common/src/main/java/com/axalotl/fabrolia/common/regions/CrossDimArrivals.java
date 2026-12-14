@@ -316,13 +316,8 @@ public final class CrossDimArrivals {
 
     /** Stage one destination-side op on the CURRENT execution context's
      *  domain buffer (worker: its island/current domain; main: the source
-     *  level's global domain). Order within a domain buffer is preserved. */
-    public static void stage(ServerLevel dest, long chunkKey, Runnable op, String kind) {
-        stage(dest, chunkKey, op, kind, null);
-    }
-
-    /** As {@link #stage(ServerLevel, long, Runnable, String)}, additionally
-     *  carrying the arrival entity so the End-platform handoff gate can
+     *  level's global domain). Order within a domain buffer is preserved.
+     *  Carries the arrival entity so the End-platform handoff gate can
      *  recognize falling-block cohorts ({@link EndPlatformHandoff}). */
     public static void stage(ServerLevel dest, long chunkKey, Runnable op, String kind,
                              Entity entity) {
