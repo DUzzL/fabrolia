@@ -1290,6 +1290,73 @@ public final class IslandEntityTracking {
     }
 
     /**
+     * Pre-5 (review p5cf finding 1): a physical disconnect retained behind this late slot,
+     * plus a lifecycle cut between the halves that this island cannot serve (a same-level
+     * teleport, a mount or dismount, a death), sends the slot to the Main transfer. The
+     * island's own close would detach the self tracker under a SUPPRESSED gap receipt in its
+     * post-physics step; the transfer skips that step, and the retained predicate ends with
+     * this slot. Without the receipt, Main's route published the disconnecting player before
+     * its removal, and a rebuild that rerouted the tracker into a gap failed stop on the
+     * pending disconnect. Give it the island close's treatment: detach + SUPPRESSED receipt,
+     * which the retained body's tracker retirement (or its terminalization) clears. A retired
+     * or replaced generation needs no receipt; a bound live tracker off this island is
+     * corruption. Caller runs this exact LATE_RUNNING permit on its island.
+     */
+    static void shieldRetainedDisconnectAtLateTransfer(
+            AsyncIslandPlayerTicks.PendingLate pending, IslandRegistry.PIsland island) {
+        IslandTrackedEntityAccess tracker = PLAYER_TRACKERS.get(
+                IdentityKey.lookup(pending.player));
+        if (tracker == null) return;
+        synchronized (tracker) {
+            synchronized (pending.state) {
+                if (!AsyncIslandPlayerTicks.physicalDisconnectRetainedLocked(pending.state)) return;
+                if (PLAYER_TRACKERS.get(IdentityKey.lookup(pending.player)) != tracker
+                        || !currentLivePlayerTrackerLocked(tracker, pending.player)
+                        || !pending.state.trackingPublication.matches(tracker, pending.owner)) {
+                    return;
+                }
+                if (tracker.fabrolia$islandTrackingOwner() != island
+                        || !island.pendingEntityUpdates.contains(tracker)) {
+                    throw new IllegalStateException(
+                            "A5 late transfer of a retained disconnect found its bound self "
+                                    + "tracker off its island: trackerOwner="
+                                    + (tracker.fabrolia$islandTrackingOwner() == null ? "none"
+                                    : tracker.fabrolia$islandTrackingOwner().id)
+                                    + " island=" + island.id);
+                }
+                detachForPostPhysicsHandoffLocked(pending, tracker, true);
+            }
+        }
+    }
+
+    /**
+     * Pre-5 (review p5cf finding 1): the same shield for a physical disconnect retained behind
+     * a listener tick that an earlier late slot already transferred to Main (MAIN_HANDOFF or
+     * MAIN). Runs on physical Main under that disconnect's fence, so no island publishes or
+     * moves the tracker meanwhile. No registered self tracker: nothing Main could publish.
+     */
+    static void shieldTransferredRetainedDisconnect(
+            AsyncIslandPlayerTicks.PlayerState state, ServerGamePacketListenerImpl listener) {
+        ServerPlayer player = listener.player;
+        IslandTrackedEntityAccess tracker = player == null ? null
+                : PLAYER_TRACKERS.get(IdentityKey.lookup(player));
+        if (tracker == null) return;
+        synchronized (tracker) {
+            if (PLAYER_TRACKERS.get(IdentityKey.lookup(player)) != tracker
+                    || tracker.fabrolia$trackedEntity() != player) {
+                throw new IllegalStateException(
+                        "A5 retained-disconnect tracker shield lost its self tracker");
+            }
+            synchronized (state) {
+                if (AsyncIslandPlayerTicks.shieldTransferredRetainedDisconnectLocked(
+                        state, listener, player, tracker)) {
+                    detach(tracker);
+                }
+            }
+        }
+    }
+
+    /**
      * Caller owns the exact source tracker and PlayerState. Publish the route
      * shield before releasing tracker cadence to the ordered Main handoff.
      */
