@@ -76,10 +76,10 @@ class ChunkDeliveryPublicationProgressTest {
 
             Class<?> publicationType = Class.forName(ChunkDelivery.class.getName() + "$BatchPublication");
             Constructor<?> constructor = publicationType.getDeclaredConstructor(
-                    ChunkDelivery.PlayerState.class, ChunkDelivery.Reservation[].class,
+                    ChunkDelivery.PlayerState.class, ServerPlayer.class, ChunkDelivery.Reservation[].class,
                     boolean.class, boolean.class);
             constructor.setAccessible(true);
-            Object publication = constructor.newInstance(fixture.state,
+            Object publication = constructor.newInstance(fixture.state, fixture.player,
                     selected.toArray(ChunkDelivery.Reservation[]::new), false, false);
             field(ChunkDelivery.PlayerState.class, "activePublication").set(fixture.state, publication);
 
@@ -208,7 +208,7 @@ class ChunkDeliveryPublicationProgressTest {
             // reconfiguration re-entry, or a duplicate-login / Carpet shadow replacement
             // that places the new player before the old onDisconnect runs.
             TestPlayer returning = fixture.returningPlayer(fixture.allocateListener());
-            ChunkDelivery.beginTrackingLevel(returning, fixture.level);
+            fixture.begin(returning);
             ChunkDelivery.track(returning, fixture.chunk);
             long key = fixture.chunk.position.pack();
             assertTrue(ChunkDelivery.isPending(returning, key), "the new listener must not starve");
@@ -252,7 +252,7 @@ class ChunkDeliveryPublicationProgressTest {
 
             TestListener returningListener = fixture.allocateListener();
             TestPlayer returning = fixture.returningPlayer(returningListener);
-            ChunkDelivery.beginTrackingLevel(returning, fixture.level);
+            fixture.begin(returning);
             ChunkDelivery.PlayerState session = fixture.players().get(returningListener);
             assertNotNull(session);
             assertNotSame(fixture.state, session);
@@ -281,36 +281,127 @@ class ChunkDeliveryPublicationProgressTest {
     }
 
     @Test
-    void concurrentFirstMarksOfAFreshLoginShareOneSession() throws Exception {
+    void concurrentFirstMarksOfAFreshLoginLandInTheSessionItsMembershipBegan() throws Exception {
         try (Fixture fixture = new Fixture()) {
-            // A fresh login whose membership view found nothing ready: no state yet.
-            ChunkDelivery.quit(fixture.player);
-            TestChunk second = fixture.allocate(TestChunk.class);
-            second.localLevel = fixture.level;
-            second.position = new ChunkPos(-3, 4);
-            second.fence = new ChunkWriteEnqueueFence();
+            TestChunk second = fixture.chunkAt(-3, 4);
             var executor = java.util.concurrent.Executors.newFixedThreadPool(2);
             try {
                 for (int round = 0; round < 2_000; round++) {
+                    // A fresh login: its membership creates the session on Main before any
+                    // mark, then Main's ready callback and an island's move race as first marks.
+                    TestPlayer login = fixture.returningPlayer(fixture.allocateListener());
+                    ChunkDelivery.PlayerState session = fixture.begin(login);
+                    assertNotNull(session);
                     var start = new java.util.concurrent.CyclicBarrier(2);
-                    // Main's ready callback and an island's move, both first for this login.
                     Future<?> main = executor.submit(() -> {
                         start.await();
-                        ChunkDelivery.track(fixture.player, fixture.chunk);
+                        ChunkDelivery.track(login, fixture.chunk);
                         return null;
                     });
                     Future<?> island = executor.submit(() -> {
                         start.await();
-                        ChunkDelivery.track(fixture.player, second);
+                        ChunkDelivery.track(login, second);
                         return null;
                     });
                     main.get(5, TimeUnit.SECONDS);
                     island.get(5, TimeUnit.SECONDS);
-                    assertTrue(ChunkDelivery.isPending(fixture.player, fixture.chunk.position.pack()),
-                            "round " + round + ": the first mark was dropped by a second session");
-                    assertTrue(ChunkDelivery.isPending(fixture.player, second.position.pack()),
-                            "round " + round + ": the second mark was dropped by a second session");
-                    ChunkDelivery.quit(fixture.player);
+                    assertSame(session, fixture.players().get(login.connection), "round " + round);
+                    assertTrue(ChunkDelivery.isPending(login, fixture.chunk.position.pack()),
+                            "round " + round + ": the first mark was dropped");
+                    assertTrue(ChunkDelivery.isPending(login, second.position.pack()),
+                            "round " + round + ": the second mark was dropped");
+                    ChunkDelivery.quit(login);
+                }
+            } finally {
+                executor.shutdownNow();
+            }
+        }
+    }
+
+    @Test
+    void aMarkCreatesNoSessionAndOneWithoutMembershipFailsLoud() throws Exception {
+        try (Fixture fixture = new Fixture()) {
+            TestPlayer stranger = fixture.returningPlayer(fixture.allocateListener());
+            var failure = assertThrows(IllegalStateException.class,
+                    () -> ChunkDelivery.track(stranger, fixture.chunk));
+            assertTrue(failure.getMessage().contains("never began a session"), failure.getMessage());
+            assertNull(fixture.players().get(stranger.connection), "a mark must not create a session");
+            // Creation is a Main edge: the fixture level has no server thread here.
+            assertThrows(IllegalStateException.class,
+                    () -> ChunkDelivery.beginTrackingLevel(stranger, fixture.level));
+            assertNull(fixture.players().get(stranger.connection));
+            // A player without a listener (vanilla would fail on its first mark) is ignored.
+            TestPlayer detached = fixture.allocate(TestPlayer.class);
+            detached.localLevel = fixture.level;
+            ChunkDelivery.beginTrackingLevel(detached, fixture.level);
+        }
+    }
+
+    @Test
+    void membershipAfterRetirementCreatesNoSession() throws Exception {
+        try (Fixture fixture = new Fixture()) {
+            fixture.physicalMain(fixture.level);
+            // Disconnect: a deferred membership (Nether outbox, mod callback) after quit.
+            ChunkDelivery.quit(fixture.player);
+            assertTrue(fixture.listener.deliveryRetired);
+            ChunkDelivery.beginTrackingLevel(fixture.player, fixture.level);
+            assertNull(fixture.players().get(fixture.listener), "quit's session came back");
+            ChunkDelivery.track(fixture.player, fixture.chunk);
+            assertNull(fixture.players().get(fixture.listener), "a late mark of a retired listener is ignored");
+            assertFalse(ChunkDelivery.untrack(fixture.player, fixture.chunk.position));
+            assertFalse(ChunkDelivery.isPending(fixture.player, fixture.chunk.position.pack()));
+
+            // Reconfiguration: the same after leaveForConfiguration.
+            TestPlayer returning = fixture.returningPlayer(fixture.allocateListener());
+            assertNotNull(fixture.begin(returning));
+            field(ServerPlayer.class, "disconnected").setBoolean(returning, true);
+            ChunkDelivery.leaveForConfiguration(returning);
+            ChunkDelivery.beginTrackingLevel(returning, fixture.level);
+            ChunkDelivery.track(returning, fixture.chunk);
+            assertNull(fixture.players().get(returning.connection), "leaveForConfiguration's session came back");
+
+            // A disconnected player whose listener never began a session (no tombstone).
+            TestPlayer gone = fixture.returningPlayer(fixture.allocateListener());
+            field(ServerPlayer.class, "disconnected").setBoolean(gone, true);
+            ChunkDelivery.beginTrackingLevel(gone, fixture.level);
+            assertNull(fixture.players().get(gone.connection));
+        }
+    }
+
+    @Test
+    void trackRacingQuitLeavesNeitherASessionNorALiveRecord() throws Exception {
+        try (Fixture fixture = new Fixture()) {
+            List<TestChunk> chunks = new ArrayList<>();
+            for (int i = 0; i < 16; i++) chunks.add(fixture.chunkAt(100 + i, -7));
+            var executor = java.util.concurrent.Executors.newFixedThreadPool(2);
+            try {
+                for (int round = 0; round < 2_000; round++) {
+                    TestPlayer login = fixture.returningPlayer(fixture.allocateListener());
+                    ChunkDelivery.PlayerState session = fixture.begin(login);
+                    List<ChunkDelivery.Rec> seen = java.util.Collections.synchronizedList(new ArrayList<>());
+                    var start = new java.util.concurrent.CyclicBarrier(2);
+                    Future<?> island = executor.submit(() -> {
+                        start.await();
+                        for (TestChunk chunk : chunks) {
+                            ChunkDelivery.track(login, chunk);
+                            ChunkDelivery.Rec rec = session.records.get(chunk.position.pack());
+                            if (rec != null) seen.add(rec);
+                        }
+                        return null;
+                    });
+                    Future<?> main = executor.submit(() -> {
+                        start.await();
+                        ChunkDelivery.quit(login);
+                        return null;
+                    });
+                    island.get(5, TimeUnit.SECONDS);
+                    main.get(5, TimeUnit.SECONDS);
+                    assertNull(fixture.players().get(login.connection), "round " + round + ": session came back");
+                    assertTrue(session.closed);
+                    assertTrue(session.records.isEmpty(), "round " + round + ": a mark outlived the sweep");
+                    for (ChunkDelivery.Rec rec : seen) {
+                        assertTrue(rec.isTerminal(), "round " + round + ": unretired record " + rec.st);
+                    }
                 }
             } finally {
                 executor.shutdownNow();
@@ -333,6 +424,84 @@ class ChunkDeliveryPublicationProgressTest {
             ChunkDelivery.track(fixture.player, fixture.chunk);
             assertSame(live, fixture.state.records.get(fixture.chunk.position.pack()));
             assertTrue(ChunkDelivery.isPending(replacement, fixture.chunk.position.pack()));
+        }
+    }
+
+    @Test
+    void aRespawnedPredecessorCannotDropTheNewPlayersChunks() throws Exception {
+        try (Fixture fixture = new Fixture()) {
+            ChunkDelivery.Rec sentToOld = fixture.ready();
+            fixture.listener.release.countDown();
+            ChunkDelivery.sendNextChunks(fixture.player, fixture.level, 1);
+            fixture.awaitReceipts();
+
+            TestPlayer replacement = fixture.allocate(TestPlayer.class);
+            replacement.localLevel = fixture.level;
+            replacement.connection = fixture.listener;
+            field(Entity.class, "uuid").set(replacement, fixture.player.getUUID());
+            field(Entity.class, "chunkPosition").set(replacement, fixture.chunk.position);
+            // Vanilla's removal dropped the old view, then the replacement joined its map.
+            assertTrue(ChunkDelivery.untrack(fixture.player, fixture.chunk.position));
+            assertTrue(sentToOld.isTerminal());
+            ChunkDelivery.beginTrackingLevel(replacement, fixture.level);
+            fixture.listener.player = replacement;
+            ChunkDelivery.track(replacement, fixture.chunk);
+            long key = fixture.chunk.position.pack();
+            ChunkDelivery.Rec live = fixture.state.records.get(key);
+            assertNotNull(live);
+
+            var failure = assertThrows(IllegalStateException.class,
+                    () -> ChunkDelivery.untrack(fixture.player, fixture.chunk.position));
+            assertTrue(failure.getMessage().contains("predecessor"), failure.getMessage());
+            assertSame(live, fixture.state.records.get(key), "the new player's record survives");
+            assertFalse(live.isTerminal());
+
+            long generation = fixture.state.trackingGen.get();
+            ChunkDelivery.bumpTrackingGen(fixture.player);
+            assertEquals(generation, fixture.state.trackingGen.get(), "a predecessor no longer owns the view");
+            // isPending is listener-scoped, like vanilla's player-less isPending(long).
+            assertTrue(ChunkDelivery.isPending(fixture.player, key));
+
+            // A loader chunk-sent event owed to the predecessor is not fired for the new player.
+            fixture.state.pendingChunkSent.add(new ChunkDelivery.SentChunk(fixture.chunk, fixture.player));
+            ChunkDelivery.sendNextChunks(replacement, fixture.level, 0);
+            assertTrue(fixture.state.pendingChunkSent.isEmpty());
+
+            // The teardown is the listener's: even naming the predecessor it retires the session.
+            ChunkDelivery.quit(fixture.player);
+            assertTrue(fixture.state.closed);
+            assertNull(fixture.players().get(fixture.listener));
+            assertTrue(live.isTerminal());
+        }
+    }
+
+    @Test
+    void serverStopRetiresEverySessionAndTheStressPlayer() throws Exception {
+        try (Fixture fixture = new Fixture()) {
+            ChunkDelivery.Rec ready = fixture.ready();
+            TestPlayer other = fixture.returningPlayer(fixture.allocateListener());
+            ChunkDelivery.PlayerState otherSession = fixture.begin(other);
+            ChunkDelivery.track(other, fixture.chunk);
+            Field stress = field(ChunkDelivery.class, "stressPlayer");
+            stress.set(null, fixture.player);
+
+            fixture.physicalMain(fixture.level);
+            ChunkDelivery.retireAllForServerStop();
+            assertNull(stress.get(null));
+            assertNull(fixture.players().get(fixture.listener));
+            assertNull(fixture.players().get(other.connection));
+            assertTrue(fixture.state.closed);
+            assertTrue(otherSession.closed);
+            assertTrue(ready.isTerminal());
+            assertTrue(fixture.listener.deliveryRetired);
+            // Vanilla's shutdown disconnects and late marks come afterwards.
+            ChunkDelivery.track(fixture.player, fixture.chunk);
+            ChunkDelivery.beginTrackingLevel(other, fixture.level);
+            ChunkDelivery.quit(other);
+            assertNull(fixture.players().get(fixture.listener));
+            assertNull(fixture.players().get(other.connection));
+            assertTrue(ChunkDelivery.stressStart(fixture.player, 20, 1, 1L).contains("no chunk-delivery session"));
+            assertNull(stress.get(null));
         }
     }
 
@@ -590,7 +759,7 @@ class ChunkDeliveryPublicationProgressTest {
             field(RegionScheduler.class, "transitionPool").set(null, null);
             field(RegionScheduler.class, "orphanFatalFailure").set(null, null);
             ChunkDelivery.faults = "";
-            state = ChunkDelivery.join(player);
+            state = begin(player);
             assertFalse(eventLoop.inEventLoop(), "Main is not the connection EventLoop");
         }
 
@@ -617,6 +786,27 @@ class ChunkDeliveryPublicationProgressTest {
             returning.connection = next;
             next.player = returning;
             return returning;
+        }
+
+        /** The listener's first ChunkMap membership, on physical Main: creates its session. */
+        ChunkDelivery.PlayerState begin(TestPlayer who) throws Exception {
+            Field server = field(ServerLevel.class, "server");
+            Object previous = server.get(level);
+            if (previous == null) physicalMain(level);
+            try {
+                ChunkDelivery.beginTrackingLevel(who, level);
+            } finally {
+                if (previous == null) server.set(level, null);
+            }
+            return players().get(who.connection);
+        }
+
+        TestChunk chunkAt(int x, int z) throws Exception {
+            TestChunk next = allocate(TestChunk.class);
+            next.localLevel = level;
+            next.position = new ChunkPos(x, z);
+            next.fence = new ChunkWriteEnqueueFence();
+            return next;
         }
 
         void physicalMain(TestLevel target) throws Exception {
@@ -728,7 +918,8 @@ class ChunkDeliveryPublicationProgressTest {
     }
 
     private static final class TestListener extends ServerGamePacketListenerImpl
-            implements FabroliaFullChunkPublisher, FabroliaChunkForgetPublisher {
+            implements FabroliaFullChunkPublisher, FabroliaChunkForgetPublisher, FabroliaDeliveryListener {
+        volatile boolean deliveryRetired;
         DefaultEventLoop eventLoop;
         CountDownLatch release;
         List<Packet<?>> packets;
@@ -737,6 +928,9 @@ class ChunkDeliveryPublicationProgressTest {
         Runnable onForgetOffer;
 
         private TestListener() { super(null, null, null, null); }
+
+        @Override public void fabrolia$markDeliveryRetired() { deliveryRetired = true; }
+        @Override public boolean fabrolia$deliveryRetired() { return deliveryRetired; }
 
         @Override
         public void fabrolia$enqueueChunkForget(ClientboundForgetLevelChunkPacket packet) {

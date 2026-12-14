@@ -346,10 +346,19 @@ class ChunkBatchAckOwnershipTest {
         // Worker refusal and FIFO retention across a real level change are exercised
         // by ChunkDeliveryPublicationProgressTest, independent of where the cut lives.
 
-        MethodNode quit = method(delivery, "quit",
-                "(Lnet/minecraft/server/level/ServerPlayer;)V");
-        assertEquals(1, callCount(quit, "java/util/ArrayDeque", "clear"),
+        // Connection teardown (onDisconnect, reconfiguration, server stop) shares one
+        // session retirement; nothing else clears the obligation FIFO.
+        MethodNode retireSession = method(delivery, "retireSession",
+                "(L" + DELIVERY + "$PlayerState;)V");
+        assertEquals(1, callCount(retireSession, "java/util/ArrayDeque", "clear"),
                 "only connection teardown destroys outstanding ACK obligations");
+        assertEquals(1, delivery.methods.stream()
+                        .filter(m -> callCount(m, "java/util/ArrayDeque", "clear") > 0).count(),
+                "only connection teardown destroys outstanding ACK obligations");
+        assertEquals(1, callCount(method(delivery, "quit",
+                "(Lnet/minecraft/server/level/ServerPlayer;)V"), DELIVERY, "retireSession"));
+        assertEquals(1, callCount(method(delivery, "retireAllForServerStop", "()V"),
+                DELIVERY, "retireSession"));
 
         ClassNode batchNode = readClass(batch);
         assertTrue(batchNode.fields.stream().anyMatch(field ->
