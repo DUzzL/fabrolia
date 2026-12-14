@@ -64,19 +64,6 @@ public final class ParallelProcessor {
         default boolean fabrolia$mayBePortalCaptured() { return true; }
         default void fabrolia$setPortalCaptured(boolean captured) {}
 
-        /** task #26 stuck-in-portal probe: {@code System.nanoTime()} of this
-         *  entity's most recent tick (setOldPosAndRot head), so `regions debug
-         *  portalstuck` can tell a still-ticking-but-physically-trapped cart
-         *  (ms-ago ≈ one epoch) from a stranded/unticked one (ms-ago large).
-         *  Wall-clock nanos, NOT game-time — immune to the island-L-vs-wall
-         *  offset that would make a healthy island-driven cart look stalled.
-         *  0 = never ticked. One volatile write per entity tick. */
-        default long fabrolia$lastTickNanos() { return 0L; }
-
-        /** task #26 stuck-in-portal probe: portal cooldown + portalProcess
-         *  entry/expiry, the "portal-entry state" discriminator. */
-        default String fabrolia$portalStateInfo() { return "?"; }
-
         EntityTickLease fabrolia$tickLease();
         default boolean fabrolia$tryBeginTick() { return fabrolia$tickLease().tryBegin(); }
         default void fabrolia$endTick() { fabrolia$tickLease().end(); }
