@@ -387,7 +387,6 @@ public final class IslandBlockEvents {
         }
         Long2ByteOpenHashMap tickable = new Long2ByteOpenHashMap(16);
         ArrayList<BlockEventData> resched = new ArrayList<>();
-        int executed = 0;
         while (true) {
             BlockEventData ev;
             synchronized (acc.fabrolia$blockEventLock()) {
@@ -403,7 +402,6 @@ public final class IslandBlockEvents {
             }
             if (gate == 1) {
                 boolean shouldBroadcast = level.doBlockEvent(ev);
-                executed++;
                 if (shouldBroadcast) broadcast(level, ev);
             } else {
                 resched.add(ev);
@@ -419,17 +417,6 @@ public final class IslandBlockEvents {
                     }
                 }
             }
-        }
-        // DIAGNOSTIC (debug-gated): an abnormal pile of block events in one
-        // unit = compressed pulses. Threshold 512 — a large TNT flying
-        // machine legitimately runs 68-80 events per unit, every unit
-        // (production 2026-07-16: the old 64 threshold flooded the log with
-        // one full ring dump per minute during normal machine operation).
-        if (FlightRecorder.DEBUG && executed > 512) {
-            FlightRecorder.record("EVENT-BURST island#" + island.id
-                    + " L=" + d.unitGameTime + " executed=" + executed);
-            FlightRecorder.dump("block-event burst (" + executed
-                    + ") on island#" + island.id);
         }
     }
 

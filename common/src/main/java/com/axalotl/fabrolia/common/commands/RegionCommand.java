@@ -40,8 +40,6 @@ import static net.minecraft.commands.Commands.literal;
  *   /fabrolia regions list               — per-island rows (tps, mspt, lag)
  *   /fabrolia regions top [count]        — heaviest islands
  *   /fabrolia regions async              — toggle async islands
- *   /fabrolia regions async debug on|off — diagnostics gate (burst detectors,
- *                                          invariant ring dumps; default OFF)
  *   /fabrolia regions rate|sprint|name … — temporal control / island naming
  *   /fabrolia regions crossdim [on|off]  — Overworld↔Nether link listing +
  *                                          cadence-coupling toggle
@@ -50,10 +48,7 @@ import static net.minecraft.commands.Commands.literal;
  *                                          ticks players on physical main
  *   /fabrolia regions tps                — action-bar TPS HUD (player)
  *   /fabrolia regions on|off|toggle      — master region-threading switch
- *   /fabrolia regions debug …            — everything diagnostic: flightrec,
- *                                          chunksender, islanddebug,
- *                                          crossdomain, popcheck, beindex,
- *                                          feature flags, fail-closed drill
+ *   /fabrolia regions debug …            — diagnostic commands
  * </pre>
  */
 public final class RegionCommand {
@@ -260,33 +255,16 @@ public final class RegionCommand {
                     return 1;
                 })));
 
-        LiteralArgumentBuilder<CommandSourceStack> asyncCmd = literal("async")
-                .requires(PlatformPermission.require("command.regions.toggle", 4))
-                .then(literal("debug")
-                        .executes(ctx -> {
-                            send(ctx, "diagnostics: ", com.axalotl.fabrolia.common.regions.FlightRecorder.DEBUG
-                                    ? "ON (burst detectors + invariant ring dumps)" : "OFF", false);
-                            return 1;
-                        })
-                        .then(literal("on").executes(ctx -> {
-                            com.axalotl.fabrolia.common.regions.FlightRecorder.DEBUG = true;
-                            send(ctx, "diagnostics: ", "ON — burst detectors + invariant ring dumps enabled", true);
-                            return 1;
-                        }))
-                        .then(literal("off").executes(ctx -> {
-                            com.axalotl.fabrolia.common.regions.FlightRecorder.DEBUG = false;
-                            send(ctx, "diagnostics: ", "OFF — corrective actions still log one concise line", true);
-                            return 1;
-                        })));
         // The live mode flip is the A/B control for "is this bug async-specific?":
         // it exists only with -Dfabrolia.debugCommands=true and is never saved.
         // A server started with the synchronous diagnostic stays in that mode.
         if (DEBUG_COMMANDS) {
-            asyncCmd.executes(ctx -> setAsyncIslands(ctx, !FabroliaConfig.asyncIslands))
+            regionsCmd.then(literal("async")
+                    .requires(PlatformPermission.require("command.regions.toggle", 4))
+                    .executes(ctx -> setAsyncIslands(ctx, !FabroliaConfig.asyncIslands))
                     .then(literal("on").executes(ctx -> setAsyncIslands(ctx, true)))
-                    .then(literal("off").executes(ctx -> setAsyncIslands(ctx, false)));
+                    .then(literal("off").executes(ctx -> setAsyncIslands(ctx, false))));
         }
-        regionsCmd.then(asyncCmd);
 
         regionsCmd.then(literal("playerticks")
                 .requires(PlatformPermission.require("command.regions.toggle", 4))
@@ -828,19 +806,6 @@ public final class RegionCommand {
                                         }))))));
         }
         dbg.then(chunkSender);
-        dbg.then(literal("flightrec").requires(PlatformPermission.require("command.regions.toggle", 4))
-                        .then(literal("status").executes(ctx -> {
-                            send(ctx, "flightrec: ", com.axalotl.fabrolia.common.regions.FlightRecorder.status(), false);
-                            return 1;
-                        }))
-                        .then(literal("dump").executes(ctx -> {
-                            send(ctx, "flightrec: ", com.axalotl.fabrolia.common.regions.FlightRecorder.dumpNow(), false);
-                            return 1;
-                        }))
-                        .then(literal("clear").executes(ctx -> {
-                            send(ctx, "flightrec: ", com.axalotl.fabrolia.common.regions.FlightRecorder.clear(), false);
-                            return 1;
-                        })));
         dbg.then(literal("islanddebug").requires(PlatformPermission.require("command.regions.toggle", 4))
                         .then(net.minecraft.commands.Commands.argument("id", net.minecraft.commands.arguments.LongArgument.longArg(0))
                         .then(net.minecraft.commands.Commands.argument("ms", net.minecraft.commands.arguments.IntegerArgument.integer(0, 10_000))

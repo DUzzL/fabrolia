@@ -270,12 +270,6 @@ final class EpochDomain {
      *  real game time. */
     volatile long unitGameTime;
 
-    // Flight-recorder streak state (coordinator-only writes, one unit at a time):
-    // strong-signal gating so production never dumps for expected fringe aging.
-    long overdueStreakChunkB; int overdueStreakB;
-    long overdueStreakChunkF; int overdueStreakF;
-    int budgetExhaustStreak;
-
     /** The island this timeline belongs to (null = the global domain). Lets
      *  registration-time seams route by execution context (e.g. mid-unit BE
      *  registrations into the island's same-tick pending list).

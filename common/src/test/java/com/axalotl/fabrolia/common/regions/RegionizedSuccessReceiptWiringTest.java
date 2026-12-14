@@ -109,14 +109,14 @@ final class RegionizedSuccessReceiptWiringTest {
                         && ensure > perIslandGate,
                 "each ordinary island drive must win a fresh body permit");
 
-        int adoption = drive.indexOf("FlightRecorder.record(\"GAP-DOMAIN-ADOPT ");
+        int adoption = drive.indexOf("if (r.domain != null && r.domain.owner != null");
         int adoptionGate = drive.lastIndexOf(
                 "RegionScheduler.runSuccessBodyIfHealthy", adoption);
         int migration = drive.indexOf("assignDomain(r, globalDomain)", adoption);
         int membership = drive.indexOf("globals.add(r)", migration);
         assertTrue(adoptionGate >= 0 && adoption > adoptionGate
                         && migration > adoption && membership > migration,
-                "each stale-domain adoption must preserve record -> migration -> membership "
+                "each stale-domain adoption must preserve check -> migration -> membership "
                         + "inside one admitted body");
     }
 

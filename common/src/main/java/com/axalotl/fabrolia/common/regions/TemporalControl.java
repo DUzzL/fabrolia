@@ -1555,11 +1555,7 @@ public final class TemporalControl {
                     if (expanded == null) {
                         expanded = new LongOpenHashSet(s.cells);
                     }
-                    boolean grew = expanded.addAll(p.cells);
-                    if (grew) {
-                        FlightRecorder.record("TEMPORAL session#" + s.id + " (" + s.label
-                                + ") expanded onto island#" + p.id + " (merge lineage)");
-                    }
+                    expanded.addAll(p.cells);
                 }
             }
             if (expanded != null) {

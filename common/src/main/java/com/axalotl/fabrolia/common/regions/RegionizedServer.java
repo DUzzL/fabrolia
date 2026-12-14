@@ -2495,7 +2495,6 @@ public final class RegionizedServer {
         long targetId = d.owner != null ? d.owner.id
                 : com.axalotl.fabrolia.common.regions.FabroliaTickDomain.WALL;
         long targetGen = d.owner != null ? d.owner.gen : -1;
-        int moved = 0;
         {
             LevelTicksIslandAccess<?> blocks = (LevelTicksIslandAccess<?>) r.level.getBlockTicks();
             LevelTicksIslandAccess<?> fluids = (LevelTicksIslandAccess<?>) r.level.getFluidTicks();
@@ -2504,18 +2503,13 @@ public final class RegionizedServer {
                 long chunkKey = itc.nextLong();
                 Object bc = blocks.fabrolia$allContainers().get(chunkKey);
                 if (bc instanceof net.minecraft.world.ticks.LevelChunkTicks<?> c) {
-                    moved += TickDomains.rebaseTo(r.level, c, targetId, targetGen, newNow);
+                    TickDomains.rebaseTo(r.level, c, targetId, targetGen, newNow);
                 }
                 Object fc = fluids.fabrolia$allContainers().get(chunkKey);
                 if (fc instanceof net.minecraft.world.ticks.LevelChunkTicks<?> c) {
-                    moved += TickDomains.rebaseTo(r.level, c, targetId, targetGen, newNow);
+                    TickDomains.rebaseTo(r.level, c, targetId, targetGen, newNow);
                 }
             }
-        }
-        if (moved > 0) {
-            FlightRecorder.record("REBASE " + r.level.dimension().identifier() + " region=" + Long.toHexString(r.gridKey)
-                    + " -> " + (d.owner != null ? "island#" + d.owner.id : "global")
-                    + "(now=" + newNow + ") ticks=" + moved);
         }
     }
 
@@ -3527,15 +3521,6 @@ public final class RegionizedServer {
                         }
                         if (r.domain != null && r.domain.owner != null
                                 && !r.domain.owner.retired) return;
-                        FlightRecorder.record("GAP-DOMAIN-ADOPT "
-                                + level.dimension().identifier()
-                                + " cell=" + Long.toHexString(r.gridKey)
-                                + " oldDomain=" + (r.domain == null ? "null"
-                                : (r.domain.owner == null ? "<ownerless>"
-                                : "island#" + r.domain.owner.id + "/g"
-                                + r.domain.owner.gen
-                                + (r.domain.owner.retired ? "(retired)" : "(LIVE?)")))
-                                + " entities=" + r.entityCount.get());
                         assignDomain(r, globalDomain);
                         globals.add(r);
                     });
@@ -4296,6 +4281,8 @@ public final class RegionizedServer {
     }
 
     private static final long OWN_CHUNK_GATE_LOG_INTERVAL_NANOS = 10_000_000_000L;
+    private static final java.util.concurrent.atomic.LongAdder OWN_CHUNK_GATE_SKIPS =
+            new java.util.concurrent.atomic.LongAdder();
     private static final java.util.concurrent.atomic.AtomicLong OWN_CHUNK_GATE_LOG_NANOS =
             new java.util.concurrent.atomic.AtomicLong();
     private static final java.util.concurrent.atomic.AtomicLong OWN_CHUNK_GATE_REPORTED =
@@ -4305,12 +4292,12 @@ public final class RegionizedServer {
      *  the hang signature. Count always, report at most every 10 s so a ticket
      *  regression near players is visible instead of silently freezing mobs. */
     private static void noteOwnChunkGateSkip(ServerLevel level, Entity e, long packed) {
-        FlightRecorder.OWN_CHUNK_GATE_SKIPS.increment();
+        OWN_CHUNK_GATE_SKIPS.increment();
         long now = System.nanoTime();
         long last = OWN_CHUNK_GATE_LOG_NANOS.get();
         if (last != 0L && now - last < OWN_CHUNK_GATE_LOG_INTERVAL_NANOS) return;
         if (!OWN_CHUNK_GATE_LOG_NANOS.compareAndSet(last, now)) return;
-        long total = FlightRecorder.OWN_CHUNK_GATE_SKIPS.sum();
+        long total = OWN_CHUNK_GATE_SKIPS.sum();
         long sinceLast = Math.max(0L, total - OWN_CHUNK_GATE_REPORTED.getAndSet(total));
         LOGGER.warn("[region-tick] own-chunk gate skipped {} entity tick(s) since last report (total={}); "
                         + "latest {} #{} in {} chunk [{},{}] whose holder is below FULL while the ticket view says entity-ticking",
