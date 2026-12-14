@@ -950,9 +950,9 @@ public final class IslandEntityTracking {
                 try {
                     if (handoffMainPublicationToActiveOwnerLocked(tracker, entity)) {
                         // Source turns and their ordered Main handoffs retain this
-                        // cadence, including real players without a PendingLate.
-                        // Only admission, topology, or the post-physics tail may
-                        // carry it; a foreign cadence pass cannot detach or move it.
+                        // cadence (also real players without a PendingLate); only
+                        // admission, topology or the post-physics tail move it. A
+                        // retained-disconnect shield returns here after its own detach.
                         return false;
                     }
                 } finally {
