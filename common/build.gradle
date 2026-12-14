@@ -24,9 +24,6 @@ dependencies {
     implementation project(":api")
     implementation project(":scheduler")
 
-    // task #26: unit coverage for the MC-free concurrency primitives (the
-    // transfer-visibility barrier). Everything that touches Minecraft types
-    // still needs an in-game rig — see TransferVisibilityBarrierTest's header.
     testImplementation "org.junit.jupiter:junit-jupiter:5.9.1"
     testRuntimeOnly "org.junit.platform:junit-platform-launcher"
     // Task #31 production-path tests: ServerLevel/ChunkAccess load in the test
@@ -47,8 +44,8 @@ tasks.named('test') {
         inputs.file(artifact).withPathSensitivity(PathSensitivity.NONE)
         systemProperty 'fabrolia.carpetArtifact', artifact.absolutePath
     }
-    // DocumentationReferencesTest reads these; rerun when they change.
-    inputs.files(rootProject.file('docs/CODEMAP.md'), rootProject.file('AGENTS.md'))
+    // DocumentationReferencesTest reads this; rerun when it changes.
+    inputs.file(rootProject.file('AGENTS.md'))
             .withPathSensitivity(PathSensitivity.RELATIVE)
     testLogging {
         events "passed", "failed", "skipped"

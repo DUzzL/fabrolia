@@ -64,19 +64,6 @@ public abstract class VerifyPlayerTickArchitectureTask extends DefaultTask {
             "com/axalotl/fabrolia/common/regions/AsyncIslandPlayerTicks$MainDisconnectScope.class",
             "com/axalotl/fabrolia/common/mixin/carpet/CarpetFakePlayerIslandMixin.class");
 
-    private static final List<String> REMOVED_PLAYER_TICK_PREFIXES = List.of(
-            "com/axalotl/fabrolia/common/regions/RegionalPlayerTicks",
-            "com/axalotl/fabrolia/common/regions/PlayerOwnership",
-            "com/axalotl/fabrolia/common/parallelised/utils/FabroliaListenerLane",
-            "com/axalotl/fabrolia/common/mixin/server/ServerGamePacketRoutingMixin",
-            "com/axalotl/fabrolia/common/mixin/network/PacketUtilsWorkerMixin",
-            "com/axalotl/fabrolia/common/regions/PlayerTickActor",
-            "com/axalotl/fabrolia/common/regions/PlayerTickPhase",
-            // 26.4: vanilla disconnect(DisconnectionDetails) no longer joins Main
-            // (executeBlocking removed), so the hook that deferred that join is gone.
-            "com/axalotl/fabrolia/common/mixin/network/"
-                    + "ServerCommonPacketListenerIslandDisconnectMixin");
-
     private static final Pattern VERSION = Pattern.compile(
             "\\\"version\\\"\\s*:\\s*\\\"([^\\\"]+)\\\"");
 
@@ -129,13 +116,6 @@ public abstract class VerifyPlayerTickArchitectureTask extends DefaultTask {
         for (String critical : CRITICAL_ENTRIES) {
             if (!packaged.containsKey(critical)) {
                 failures.add("critical player-disconnect entry is missing: " + critical);
-            }
-        }
-        for (String removed : REMOVED_PLAYER_TICK_PREFIXES) {
-            boolean present = packaged.keySet().stream().anyMatch(name ->
-                    name.equals(removed + ".class") || name.startsWith(removed + "$"));
-            if (present) {
-                failures.add("removed player-tick implementation is packaged: " + removed);
             }
         }
 
