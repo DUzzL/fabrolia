@@ -529,6 +529,36 @@ class ReconfigurationDepartureTest {
         }
     }
 
+    /**
+     * The unit tests take no fence, so they cannot tell a fenced late-half check from an unfenced
+     * one: pin that the departure asks for the late half only after its fence, that the boundary
+     * re-enters a late-half park instead of sampling the flag, and that a disconnect always runs the
+     * chain (a departure parked again keeps it behind).
+     */
+    @Test
+    void lateHalfIsAskedUnderTheDeparturesFence() throws Exception {
+        String departure = source("regions/ReconfigurationDeparture.java");
+        int depart = departure.indexOf("private static void depart(");
+        int fence = departure.indexOf("tookFence = IslandCommands.quiesceAllExcept(null);", depart);
+        int asked = departure.indexOf("betweenHalves = AsyncIslandPlayerTicks.lateHalfPending(listener);", depart);
+        int body = departure.indexOf("if (failure == null && !betweenHalves) failure = runBody(", depart);
+        int released = departure.indexOf("if (tookFence) failure = IslandCommands.releaseAllExcept(failure);", depart);
+        int parked = departure.indexOf("if (betweenHalves) enqueue(server, listener, again, Wait.LATE_HALF);", depart);
+        assertTrue(depart > 0 && fence > depart && asked > fence && body > asked && released > body && parked > released,
+                "fence, then the late-half question, then the body or a park after the fence is released");
+        assertEquals(1, departure.split("AsyncIslandPlayerTicks.lateHalfPending\\(", -1).length - 1,
+                "the late half is asked in one place only, under the fence");
+        int releasedCheck = departure.indexOf("private static boolean released(");
+        assertTrue(departure.indexOf("case LATE_HALF, MAIN -> true;", releasedCheck) > releasedCheck,
+                "the boundary re-enters a late-half park and asks again under its own fence");
+        int disconnect = departure.indexOf("public static void disconnect(");
+        int end = departure.indexOf("private static void runParked(", disconnect);
+        String disconnectBody = departure.substring(disconnect, end);
+        assertTrue(disconnectBody.contains("runParked(listener, parked);")
+                        && !disconnectBody.contains("released("),
+                "a disconnect runs the chain; the departure re-checks and keeps the disconnect behind it");
+    }
+
     /** The mixins are not applied in unit tests: pin that both seams are installed. */
     @Test
     void switchToConfigAndTheProtocolSwitchUseTheOrderedSeams() throws Exception {
