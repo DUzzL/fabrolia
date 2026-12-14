@@ -404,6 +404,14 @@ public final class IslandEntityTracking {
         if (tracker == null || viewer == null
                 || tracker.fabrolia$islandTrackingState()
                 == IslandTrackedEntityAccess.TRACKING_RETIRED) return false;
+        if (ReconfigurationDeparture.commitsRemovalNow(viewer)) {
+            // The viewer leaves for the configuration phase; Main holds every island. Its
+            // remove_entities must reach the wire before StartConfiguration, as in vanilla:
+            // an island tail would write them after the protocol switch. Drop a staged
+            // record of this viewer (desired-absent is what the vanilla body now applies).
+            tracker.fabrolia$cancelIslandPairing(viewer);
+            return false;
+        }
         Entity entity = tracker.fabrolia$trackedEntity();
         if (entity == null || viewer.connection == null) return false;
         RegionizedServer runtime = runtime(entity);

@@ -2,6 +2,7 @@ package com.axalotl.fabrolia.common.mixin.server;
 
 import com.axalotl.fabrolia.common.regions.AsyncIslandPlayerTicks;
 import com.axalotl.fabrolia.common.regions.AsyncIslandListenerAccess;
+import com.axalotl.fabrolia.common.regions.ReconfigurationDeparture;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import net.minecraft.network.DisconnectionDetails;
@@ -44,6 +45,23 @@ public abstract class ServerGamePacketListenerIslandMixin implements AsyncIsland
                 ((com.axalotl.fabrolia.common.mixin.network.ServerCommonPacketListenerAccessor) this)
                         .fabrolia$getServer(),
                 () -> original.call(details));
+    }
+
+    /**
+     * Reconfiguration leaves the world without {@code onDisconnect}. Run the complete vanilla
+     * body ({@code removePlayerFromWorld}, {@code StartConfiguration}, the outbound protocol
+     * switch) as one step under the all-island fence, with the leaving viewer's tracker
+     * removals committed in it: see {@link ReconfigurationDeparture}.
+     */
+    @WrapMethod(method = "switchToConfig()V", require = 1, allow = 1)
+    private void fabrolia$scopeReconfiguration(Operation<Void> original) {
+        ServerGamePacketListenerImpl listener =
+                (ServerGamePacketListenerImpl) (Object) this;
+        ReconfigurationDeparture.run(
+                ((com.axalotl.fabrolia.common.mixin.network.ServerCommonPacketListenerAccessor) this)
+                        .fabrolia$getServer(),
+                listener.player,
+                () -> original.call());
     }
 
     @Override
