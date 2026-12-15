@@ -220,6 +220,12 @@ class PredictedBlockCorrectionWiringTest {
                 "(Lcom/llamalad7/mixinextras/injector/wrapoperation/Operation;)"
                         + "Ljava/util/Collection;");
         int monitorEnter = opcodeIndexAfter(snapshot, Opcodes.MONITORENTER, -1);
+        int emptyCheck = fieldIndex(snapshot, Opcodes.GETFIELD, SERVER_LEVEL_MIXIN, "fabrolia$dragonPartsBacking");
+        assertTrue(emptyCheck >= 0 && emptyCheck < monitorEnter,
+                "the lock-free empty answer must read the guarded backing map, before the monitor");
+        int backingWrite = fieldIndex(init, Opcodes.PUTFIELD, SERVER_LEVEL_MIXIN, "fabrolia$dragonPartsBacking");
+        assertTrue(backingWrite >= 0 && backingWrite < synchronize,
+                "the backing map must be the one the synchronized wrapper guards");
         int original = callIndex(snapshot,
                 "com/llamalad7/mixinextras/injector/wrapoperation/Operation", "call",
                 "([Ljava/lang/Object;)Ljava/lang/Object;");
