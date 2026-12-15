@@ -24,7 +24,6 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.parallel.Isolated;
 
-import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -32,6 +31,9 @@ import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.unsafe;
+import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.get;
+import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.set;
 
 /**
  * 3.3.0 pre-release 4, two players: the dead player A sent a chat command and then its respawn.
@@ -848,21 +850,5 @@ final class NestedMainCommandTaskTest {
             state = null;
             return true;
         }
-    }
-
-    private static sun.misc.Unsafe unsafe() throws Exception {
-        return (sun.misc.Unsafe) get(sun.misc.Unsafe.class, null, "theUnsafe");
-    }
-
-    private static Object get(Class<?> type, Object target, String name) throws Exception {
-        Field field = type.getDeclaredField(name);
-        field.setAccessible(true);
-        return field.get(target);
-    }
-
-    private static void set(Class<?> type, Object target, String name, Object value) throws Exception {
-        Field field = type.getDeclaredField(name);
-        field.setAccessible(true);
-        field.set(target, value);
     }
 }

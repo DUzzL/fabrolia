@@ -13,6 +13,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import com.axalotl.fabrolia.common.testsupport.TestUnsafe;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -305,7 +306,7 @@ class RegionPreparationPauseTest {
     // No lifecycle flags or active-step counts are written: the entered bodies
     // above own real accepted permits and causal tokens throughout the races.
     private static void deferRoot(RegionWorkerPool pool, Runnable root) {
-        synchronized (field(RegionWorkerPool.class, pool, "lifecycleLock")) {
+        synchronized (TestUnsafe.getUnchecked(RegionWorkerPool.class, pool, "lifecycleLock")) {
             try {
                 Method method = RegionWorkerPool.class.getDeclaredMethod("deferExactRootLocked", Runnable.class);
                 method.setAccessible(true);
@@ -329,8 +330,8 @@ class RegionPreparationPauseTest {
     private static void awaitReplayClosing(RegionWorkerPool pool) {
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
         while (true) {
-            synchronized (field(RegionWorkerPool.class, pool, "lifecycleLock")) {
-                if (Boolean.TRUE.equals(field(RegionWorkerPool.class, pool, "exactReplayClosing"))) return;
+            synchronized (TestUnsafe.getUnchecked(RegionWorkerPool.class, pool, "lifecycleLock")) {
+                if (Boolean.TRUE.equals(TestUnsafe.getUnchecked(RegionWorkerPool.class, pool, "exactReplayClosing"))) return;
             }
             assertTrue(System.nanoTime() < deadline, "abort never reached the replay closing seam");
             Thread.onSpinWait();
@@ -346,16 +347,6 @@ class RegionPreparationPauseTest {
         }
     }
 
-    private static Object field(Class<?> owner, Object target, String name) {
-        try {
-            Field field = owner.getDeclaredField(name);
-            field.setAccessible(true);
-            return field.get(target);
-        } catch (ReflectiveOperationException failure) {
-            throw new AssertionError(failure);
-        }
-    }
-
     private static void setScheduler(String name, Object value) {
         try {
             Field field = RegionScheduler.class.getDeclaredField(name);
@@ -368,10 +359,10 @@ class RegionPreparationPauseTest {
 
     private static final class AbortFixture implements AutoCloseable {
         final RegionWorkerPool pool = workerlessPool();
-        final Object previousPool = field(RegionScheduler.class, null, "pool");
-        final Object previousServer = field(RegionScheduler.class, null, "server");
-        final Object previousActive = field(RegionScheduler.class, null, "active");
-        final Object previousFailure = field(RegionScheduler.class, null, "orphanFatalFailure");
+        final Object previousPool = TestUnsafe.getUnchecked(RegionScheduler.class, null, "pool");
+        final Object previousServer = TestUnsafe.getUnchecked(RegionScheduler.class, null, "server");
+        final Object previousActive = TestUnsafe.getUnchecked(RegionScheduler.class, null, "active");
+        final Object previousFailure = TestUnsafe.getUnchecked(RegionScheduler.class, null, "orphanFatalFailure");
         final List<Thread> bodies = new CopyOnWriteArrayList<>();
         final List<CountDownLatch> releases = new CopyOnWriteArrayList<>();
         final AtomicReference<Throwable> failure = new AtomicReference<>();

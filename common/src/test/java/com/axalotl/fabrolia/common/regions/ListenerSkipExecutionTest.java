@@ -10,7 +10,6 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
-import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
@@ -22,6 +21,7 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.field;
 
 /**
  * FIX11 26.4 (18.14 items 5 and 6 of c5): executing tests of the listener ticks Main's connection tick
@@ -507,12 +507,6 @@ class ListenerSkipExecutionTest {
             if (e.getCause() instanceof Exception x) throw x;
             throw (Error) e.getCause();
         }
-    }
-
-    private static Field field(Class<?> owner, String name) throws Exception {
-        Field f = owner.getDeclaredField(name);
-        f.setAccessible(true);
-        return f;
     }
 
     /**

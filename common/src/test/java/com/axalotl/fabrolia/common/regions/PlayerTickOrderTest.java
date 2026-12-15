@@ -4,7 +4,6 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
-import java.lang.reflect.Field;
 import java.nio.file.Files;
 import java.nio.file.Path;
 
@@ -14,6 +13,7 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
+import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.unsafe;
 
 /**
  * FIX11 c3 (C): the players of an island tick L after the observer islands ran their command phases
@@ -31,12 +31,6 @@ class PlayerTickOrderTest {
     @AfterEach
     void reset() {
         PlayerTickOrder.resetForTest();
-    }
-
-    private static sun.misc.Unsafe unsafe() throws Exception {
-        Field field = sun.misc.Unsafe.class.getDeclaredField("theUnsafe");
-        field.setAccessible(true);
-        return (sun.misc.Unsafe) field.get(null);
     }
 
     private static IslandRegistry.PIsland island(long id, long completed) {

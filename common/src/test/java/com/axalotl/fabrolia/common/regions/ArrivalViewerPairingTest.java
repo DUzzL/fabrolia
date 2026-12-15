@@ -20,9 +20,6 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.parallel.Isolated;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
-import java.lang.reflect.Field;
-import java.lang.reflect.InvocationTargetException;
-import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -30,6 +27,8 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentLinkedQueue;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.invoke;
+import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.field;
 
 /**
  * Executes the production mixin wrapper, pending queue, token storage and MainTrackingTask.
@@ -481,21 +480,5 @@ class ArrivalViewerPairingTest {
                 field(RegionScheduler.class, "orphanFatalFailure").set(null, priorFailure);
             }
         }
-    }
-
-    private static Object invoke(Method method, Object target, Object... args) throws Exception {
-        method.setAccessible(true);
-        try { return method.invoke(target, args); }
-        catch (InvocationTargetException wrapper) {
-            if (wrapper.getCause() instanceof Exception failure) throw failure;
-            if (wrapper.getCause() instanceof Error failure) throw failure;
-            throw new AssertionError(wrapper.getCause());
-        }
-    }
-
-    private static Field field(Class<?> owner, String name) throws ReflectiveOperationException {
-        Field field = owner.getDeclaredField(name);
-        field.setAccessible(true);
-        return field;
     }
 }

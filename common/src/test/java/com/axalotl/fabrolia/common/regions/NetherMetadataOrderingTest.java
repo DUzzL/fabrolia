@@ -10,7 +10,6 @@ import net.minecraft.world.entity.item.ItemEntity;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
-import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
 import java.util.ArrayList;
 import java.util.List;
@@ -19,6 +18,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.field;
 
 /** Exercises the real metadata queue cut, not a simulated Minecraft transfer. */
 class NetherMetadataOrderingTest {
@@ -136,11 +136,5 @@ class NetherMetadataOrderingTest {
         public void close() throws Exception {
             field(RegionScheduler.class, "orphanFatalFailure").set(null, previousOrphan);
         }
-    }
-
-    private static Field field(Class<?> owner, String name) throws ReflectiveOperationException {
-        Field field = owner.getDeclaredField(name);
-        field.setAccessible(true);
-        return field;
     }
 }

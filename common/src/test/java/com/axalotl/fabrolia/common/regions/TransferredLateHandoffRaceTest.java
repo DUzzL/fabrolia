@@ -16,7 +16,6 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.parallel.Isolated;
 
-import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
@@ -29,6 +28,8 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.get;
+import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.set;
 
 /**
  * Pre-4 P2 (crash run f264-p4h5-cutdc-2): a teleport between the two halves of an
@@ -236,17 +237,5 @@ class TransferredLateHandoffRaceTest {
         Method method = target.getClass().getDeclaredMethod(name);
         method.setAccessible(true);
         return method.invoke(target);
-    }
-
-    private static Object get(Class<?> owner, Object target, String name) throws Exception {
-        Field field = owner.getDeclaredField(name);
-        field.setAccessible(true);
-        return field.get(target);
-    }
-
-    private static void set(Class<?> owner, Object target, String name, Object value) throws Exception {
-        Field field = owner.getDeclaredField(name);
-        field.setAccessible(true);
-        field.set(target, value);
     }
 }

@@ -18,13 +18,15 @@ import net.minecraft.world.phys.Vec3;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
-import java.lang.reflect.Field;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.set;
+import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.field;
+import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.unsafe;
 
 /**
  * A pet whose owner stands on another island must leave the worker lane:
@@ -202,20 +204,6 @@ final class PetOwnerTeleportFenceTest {
         LivingEntity owner;
         private Pet() { super(null, null); }
         @Override public LivingEntity getOwner() { return owner; }
-    }
-
-    private static void set(Class<?> owner, Object target, String name, Object value) throws Exception {
-        field(owner, name).set(target, value);
-    }
-
-    private static Field field(Class<?> owner, String name) throws Exception {
-        Field field = owner.getDeclaredField(name);
-        field.setAccessible(true);
-        return field;
-    }
-
-    private static sun.misc.Unsafe unsafe() throws Exception {
-        return (sun.misc.Unsafe) field(sun.misc.Unsafe.class, "theUnsafe").get(null);
     }
 
     private static String source(String relative) throws Exception {

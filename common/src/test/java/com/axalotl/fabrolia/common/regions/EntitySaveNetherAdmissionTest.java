@@ -27,7 +27,6 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.parallel.Isolated;
 
-import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.util.List;
@@ -40,6 +39,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.field;
 
 /** The production save wrapper and lifecycle entry, with an already-held local save claim. */
 @Isolated
@@ -329,11 +329,5 @@ class EntitySaveNetherAdmissionTest {
         private TestLevel() { super(null, null, null, null, null, null, null, false); }
         @Override public ResourceKey<Level> dimension() { return Level.OVERWORLD; }
         @Override public PersistentEntitySectionManager<Entity> fabrolia$entityManager() { return null; }
-    }
-
-    private static Field field(Class<?> type, String name) throws ReflectiveOperationException {
-        Field field = type.getDeclaredField(name);
-        field.setAccessible(true);
-        return field;
     }
 }

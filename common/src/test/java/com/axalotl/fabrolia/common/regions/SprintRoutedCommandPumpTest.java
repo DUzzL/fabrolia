@@ -8,7 +8,6 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
-import java.lang.reflect.Field;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
@@ -18,6 +17,10 @@ import java.util.concurrent.locks.LockSupport;
 
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import com.axalotl.fabrolia.common.testsupport.TestUnsafe;
+import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.UNSAFE;
+import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.setStatic;
+import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.setField;
 
 /**
  * Task #33 regression pin — the 2026-07-28 production `/tick sprint` wedge,
@@ -39,43 +42,11 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  */
 class SprintRoutedCommandPumpTest {
 
-    private static final sun.misc.Unsafe UNSAFE;
-
-    static {
-        try {
-            Field f = sun.misc.Unsafe.class.getDeclaredField("theUnsafe");
-            f.setAccessible(true);
-            UNSAFE = (sun.misc.Unsafe) f.get(null);
-        } catch (ReflectiveOperationException e) {
-            throw new ExceptionInInitializerError(e);
-        }
-    }
 
     @BeforeAll
     static void bootstrapMinecraft() {
         net.minecraft.SharedConstants.tryDetectVersion();
         net.minecraft.server.Bootstrap.bootStrap();
-    }
-
-    private static void setStatic(Class<?> owner, String name, Object value)
-            throws ReflectiveOperationException {
-        Field f = owner.getDeclaredField(name);
-        f.setAccessible(true);
-        f.set(null, value);
-    }
-
-    @SuppressWarnings("unchecked")
-    private static <T> T getStatic(Class<?> owner, String name) throws ReflectiveOperationException {
-        Field f = owner.getDeclaredField(name);
-        f.setAccessible(true);
-        return (T) f.get(null);
-    }
-
-    private static void setField(Object target, Class<?> owner, String name, Object value)
-            throws ReflectiveOperationException {
-        Field f = owner.getDeclaredField(name);
-        f.setAccessible(true);
-        f.set(target, value);
     }
 
 
@@ -86,7 +57,7 @@ class SprintRoutedCommandPumpTest {
         setStatic(ParallelProcessor.class, "server", null);
         setStatic(RegionScheduler.class, "server", null);
         setStatic(RegionScheduler.class, "active", false);
-        SprintRoutedCommandPumpTest.<Map<ServerLevel, RegionizedServer>>getStatic(
+        TestUnsafe.<Map<ServerLevel, RegionizedServer>>getStatic(
                 RegionScheduler.class, "PER_LEVEL").clear();
         FabroliaConfig.enableRegionThreading = savedRegionThreading;
         IslandCommands.releaseAllExcept();
@@ -109,7 +80,7 @@ class SprintRoutedCommandPumpTest {
         setField(rs, RegionizedServer.class, "islandRegistry", new IslandRegistry());
         setField(rs, RegionizedServer.class, "regionizer", new ThreadedRegionizer(level, new RegionGrid(3)));
         setStatic(RegionScheduler.class, "active", true);
-        SprintRoutedCommandPumpTest.<Map<ServerLevel, RegionizedServer>>getStatic(
+        TestUnsafe.<Map<ServerLevel, RegionizedServer>>getStatic(
                 RegionScheduler.class, "PER_LEVEL").put(level, rs);
 
         // The routed command a unit's command block already published. Its

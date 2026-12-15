@@ -8,7 +8,6 @@ import net.minecraft.stats.Stats;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
-import java.lang.reflect.Field;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
@@ -17,6 +16,7 @@ import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.unsafe;
 
 /** Audit D-12: an off-owner stat change is routed and applied to the player on the drain. */
 final class RoutedStatTest {
@@ -56,12 +56,6 @@ final class RoutedStatTest {
         private Recorder() { super(null, null, null, null); }
         @Override public void awardStat(Stat<?> stat, int count) { calls.add("award " + stat + " " + count); }
         @Override public void resetStat(Stat<?> stat) { calls.add("reset " + stat); }
-    }
-
-    private static sun.misc.Unsafe unsafe() throws Exception {
-        Field field = sun.misc.Unsafe.class.getDeclaredField("theUnsafe");
-        field.setAccessible(true);
-        return (sun.misc.Unsafe) field.get(null);
     }
 
     private static String source(String relative) throws Exception {

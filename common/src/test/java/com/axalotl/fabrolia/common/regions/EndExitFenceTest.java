@@ -17,13 +17,14 @@ import net.minecraft.world.level.block.Portal;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
-import java.lang.reflect.Field;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.set;
+import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.unsafe;
 
 /** Audit X-04: a non-player leaving the End through the exit portal ticks under the global fence. */
 final class EndExitFenceTest {
@@ -76,18 +77,6 @@ final class EndExitFenceTest {
 
     private static void passengers(Entity root, Entity... passengers) throws Exception {
         set(Entity.class, root, "passengers", ImmutableList.copyOf(passengers));
-    }
-
-    private static void set(Class<?> owner, Object target, String name, Object value) throws Exception {
-        Field field = owner.getDeclaredField(name);
-        field.setAccessible(true);
-        field.set(target, value);
-    }
-
-    private static sun.misc.Unsafe unsafe() throws Exception {
-        Field field = sun.misc.Unsafe.class.getDeclaredField("theUnsafe");
-        field.setAccessible(true);
-        return (sun.misc.Unsafe) field.get(null);
     }
 
     private static String source(String relative) throws Exception {

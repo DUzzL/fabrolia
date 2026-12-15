@@ -16,6 +16,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.unsafe;
 
 /**
  * Audit B-05: deferred cross-region effects collected from the islands at a
@@ -79,11 +80,5 @@ final class RebuildDeferredOpsReplayTest {
             if (Files.isRegularFile(viaCommon)) return Files.readString(viaCommon);
         }
         throw new AssertionError("source tree not available");
-    }
-
-    private static sun.misc.Unsafe unsafe() throws Exception {
-        Field field = sun.misc.Unsafe.class.getDeclaredField("theUnsafe");
-        field.setAccessible(true);
-        return (sun.misc.Unsafe) field.get(null);
     }
 }

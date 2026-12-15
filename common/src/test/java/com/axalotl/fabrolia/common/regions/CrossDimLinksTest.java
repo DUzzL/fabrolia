@@ -12,7 +12,6 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
-import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
@@ -30,6 +29,11 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import com.axalotl.fabrolia.common.testsupport.TestUnsafe;
+import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.UNSAFE;
+import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.setStatic;
+import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.getStatic;
+import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.setField;
 
 /**
  * Task #43 — cross-dimension link detection + deadline-anchor cadence
@@ -48,17 +52,6 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  */
 class CrossDimLinksTest {
 
-    private static final sun.misc.Unsafe UNSAFE;
-
-    static {
-        try {
-            Field f = sun.misc.Unsafe.class.getDeclaredField("theUnsafe");
-            f.setAccessible(true);
-            UNSAFE = (sun.misc.Unsafe) f.get(null);
-        } catch (ReflectiveOperationException e) {
-            throw new ExceptionInInitializerError(e);
-        }
-    }
 
     @BeforeAll
     static void bootstrapMinecraft() {
@@ -103,27 +96,6 @@ class CrossDimLinksTest {
     static DimensionType dimType(double coordinateScale) {
         return new DimensionType(false, false, false, false, coordinateScale,
                 0, 16, 16, null, 0f, null, null, null, null, null, Optional.empty());
-    }
-
-    private static void setStatic(Class<?> owner, String name, Object value)
-            throws ReflectiveOperationException {
-        Field f = owner.getDeclaredField(name);
-        f.setAccessible(true);
-        f.set(null, value);
-    }
-
-    @SuppressWarnings("unchecked")
-    private static <T> T getStatic(Class<?> owner, String name) throws ReflectiveOperationException {
-        Field f = owner.getDeclaredField(name);
-        f.setAccessible(true);
-        return (T) f.get(null);
-    }
-
-    private static void setField(Object target, Class<?> owner, String name, Object value)
-            throws ReflectiveOperationException {
-        Field f = owner.getDeclaredField(name);
-        f.setAccessible(true);
-        f.set(target, value);
     }
 
     private static RegionizedServer allocRs(LinkLevel level) throws Exception {
@@ -205,7 +177,7 @@ class CrossDimLinksTest {
     @AfterEach
     void tearDown() throws Exception {
         CrossDimLinks.reset();
-        CrossDimLinksTest.<Map<ServerLevel, RegionizedServer>>getStatic(
+        TestUnsafe.<Map<ServerLevel, RegionizedServer>>getStatic(
                 RegionScheduler.class, "PER_LEVEL").clear();
         setStatic(RegionScheduler.class, "active", false);
         FabroliaConfig.fabroliaCrossDimCoupling = savedCoupling;

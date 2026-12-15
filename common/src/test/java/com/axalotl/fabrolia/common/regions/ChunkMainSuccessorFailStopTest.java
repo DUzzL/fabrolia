@@ -18,6 +18,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import com.axalotl.fabrolia.common.testsupport.TestAsm;
+import com.axalotl.fabrolia.common.testsupport.TestUnsafe;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -35,8 +36,8 @@ final class ChunkMainSuccessorFailStopTest {
 
     @Test
     void queuedChunkRequestRefusalTerminalizesItsReceiptWithExactW() throws Exception {
-        Field poolField = field(RegionScheduler.class, "pool");
-        Field orphanField = field(RegionScheduler.class, "orphanFatalFailure");
+        Field poolField = TestUnsafe.field(RegionScheduler.class, "pool");
+        Field orphanField = TestUnsafe.field(RegionScheduler.class, "orphanFatalFailure");
         Object previousPool = poolField.get(null);
         Object previousOrphan = orphanField.get(null);
         Method queuedBody = chunkRequestBody();
@@ -63,8 +64,8 @@ final class ChunkMainSuccessorFailStopTest {
     @Test
     void enqueueThenThrowReleasesDetachedLambdaOnlyAfterExactReceiptTerminal() {
         assertTimeoutPreemptively(Duration.ofSeconds(3), () -> {
-            Field poolField = field(RegionScheduler.class, "pool");
-            Field orphanField = field(RegionScheduler.class, "orphanFatalFailure");
+            Field poolField = TestUnsafe.field(RegionScheduler.class, "pool");
+            Field orphanField = TestUnsafe.field(RegionScheduler.class, "orphanFatalFailure");
             Object previousPool = poolField.get(null);
             Object previousOrphan = orphanField.get(null);
             Class<?> publicationType = Class.forName(
@@ -128,8 +129,8 @@ final class ChunkMainSuccessorFailStopTest {
     @Test
     void peerWinnerDuringEnteredChunkRequestTerminalizesWithoutDeadlock() {
         assertTimeoutPreemptively(Duration.ofSeconds(3), () -> {
-            Field poolField = field(RegionScheduler.class, "pool");
-            Field orphanField = field(RegionScheduler.class, "orphanFatalFailure");
+            Field poolField = TestUnsafe.field(RegionScheduler.class, "pool");
+            Field orphanField = TestUnsafe.field(RegionScheduler.class, "orphanFatalFailure");
             Object previousPool = poolField.get(null);
             Object previousOrphan = orphanField.get(null);
             RegionWorkerPool generation = new RegionWorkerPool(1);
@@ -215,13 +216,6 @@ final class ChunkMainSuccessorFailStopTest {
                 "fabrolia$runChunkMainRequest", CompletableFuture.class, Runnable.class);
         method.setAccessible(true);
         return method;
-    }
-
-    private static Field field(Class<?> owner, String name)
-            throws ReflectiveOperationException {
-        Field field = owner.getDeclaredField(name);
-        field.setAccessible(true);
-        return field;
     }
 
     private static void assertExceptionalCause(

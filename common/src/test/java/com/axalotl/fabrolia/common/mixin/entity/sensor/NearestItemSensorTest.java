@@ -29,6 +29,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.function.Predicate;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.allocate;
 
 /** Runs the actual mixin body; only the query result and the externally observable hooks are supplied. */
 class NearestItemSensorTest {
@@ -238,10 +239,6 @@ class NearestItemSensorTest {
                 throw new AssertionError(unexpected);
             }
         }
-    }
-
-    private static <T> T allocate(Class<T> type) throws InstantiationException {
-        return type.cast(unsafe.allocateInstance(type));
     }
 
     private static final class Level extends ServerLevel {

@@ -25,7 +25,6 @@ import org.junit.jupiter.api.parallel.Isolated;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 import java.lang.reflect.Constructor;
-import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
@@ -36,6 +35,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.field;
 
 /** Real source capture, custody publication and consumption gates with controlled mutation bodies. */
 @Isolated
@@ -472,12 +472,6 @@ class NetherPickupReservationAdmissionTest {
         @Override public Pose getPose() { return Pose.STANDING; }
         @Override public boolean fabrolia$isPortalPending() { return pending; }
         @Override public void fabrolia$setPortalPending(boolean value) { pending = value; }
-    }
-
-    private static Field field(Class<?> type, String name) throws Exception {
-        Field field = type.getDeclaredField(name);
-        field.setAccessible(true);
-        return field;
     }
 
     private static Method method(Class<?> type, String name, Class<?>... parameters) {

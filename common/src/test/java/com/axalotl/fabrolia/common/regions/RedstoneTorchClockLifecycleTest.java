@@ -13,6 +13,7 @@ import java.util.List;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.field;
 
 @Isolated
 class RedstoneTorchClockLifecycleTest {
@@ -68,12 +69,6 @@ class RedstoneTorchClockLifecycleTest {
             if (previous == null) levels.remove(level);
             else levels.put(level, previous);
         }
-    }
-
-    private static Field field(Class<?> type, String name) throws Exception {
-        Field field = type.getDeclaredField(name);
-        field.setAccessible(true);
-        return field;
     }
 
     private static final class TestLevel extends ServerLevel {

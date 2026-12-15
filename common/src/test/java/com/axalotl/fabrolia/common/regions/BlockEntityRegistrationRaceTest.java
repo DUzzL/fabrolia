@@ -15,6 +15,7 @@ import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
+import com.axalotl.fabrolia.common.testsupport.TestUnsafe;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -43,7 +44,7 @@ class BlockEntityRegistrationRaceTest {
             f.register(early);
             if (!cold) IslandBlockEntityTicks.preUnitMaintenance(f.level, f.runtime);
             SnapshotList pending = new SnapshotList();
-            set(f.level, Level.class, "pendingBlockEntityTickers", pending);
+            TestUnsafe.setField(f.level, Level.class, "pendingBlockEntityTickers", pending);
             // Ensure addAll obtains a nonempty snapshot in both warm and cold cases.
             if (cold) pending.add(early);
             else f.register(new CounterTicker(new BlockPos(3, 64, 1), f.level.lock));
@@ -356,8 +357,8 @@ class BlockEntityRegistrationRaceTest {
             level = (TestLevel) unsafe.allocateInstance(TestLevel.class);
             level.lock = new Object();
             level.rate = new ServerTickRateManager(null);
-            set(level, Level.class, "blockEntityTickers", new ArrayList<TickingBlockEntity>());
-            set(level, Level.class, "pendingBlockEntityTickers", new ArrayList<TickingBlockEntity>());
+            TestUnsafe.setField(level, Level.class, "blockEntityTickers", new ArrayList<TickingBlockEntity>());
+            TestUnsafe.setField(level, Level.class, "pendingBlockEntityTickers", new ArrayList<TickingBlockEntity>());
             runtime = new RegionizedServer(level, new RegionGrid(2));
             runtime.asyncActive = true;
             Region region = runtime.regionizer().regionForChunk(0L);
@@ -379,12 +380,6 @@ class BlockEntityRegistrationRaceTest {
         return new Thread(() -> {
             try { body.run(); } catch (Throwable t) { failure.set(t); }
         }, "be-maintenance-race");
-    }
-
-    private static void set(Object target, Class<?> owner, String name, Object value) throws Exception {
-        Field field = owner.getDeclaredField(name);
-        field.setAccessible(true);
-        field.set(target, value);
     }
 
     private static void await(CountDownLatch latch) {

@@ -21,6 +21,7 @@ import java.nio.file.Paths;
 
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.unsafe;
 
 /**
  * A non-player using an End gateway must leave the worker lane: vanilla's
@@ -87,12 +88,6 @@ final class EndGatewayFenceTest {
         Field field = Entity.class.getDeclaredField("passengers");
         field.setAccessible(true);
         field.set(root, ImmutableList.copyOf(passengers));
-    }
-
-    private static sun.misc.Unsafe unsafe() throws Exception {
-        Field field = sun.misc.Unsafe.class.getDeclaredField("theUnsafe");
-        field.setAccessible(true);
-        return (sun.misc.Unsafe) field.get(null);
     }
 
     private static String source(String relative) throws Exception {

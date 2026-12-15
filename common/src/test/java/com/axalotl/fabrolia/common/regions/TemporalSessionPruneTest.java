@@ -12,6 +12,7 @@ import static com.axalotl.fabrolia.common.regions.CrossDimProjection.cellKey;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.UNSAFE;
 
 /**
  * A sprint session whose ticks are used up stays in the per-level list unless
@@ -21,17 +22,6 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  */
 class TemporalSessionPruneTest {
 
-    private static final sun.misc.Unsafe UNSAFE;
-
-    static {
-        try {
-            Field f = sun.misc.Unsafe.class.getDeclaredField("theUnsafe");
-            f.setAccessible(true);
-            UNSAFE = (sun.misc.Unsafe) f.get(null);
-        } catch (ReflectiveOperationException e) {
-            throw new ExceptionInInitializerError(e);
-        }
-    }
 
     @BeforeAll
     static void bootstrapMinecraft() {

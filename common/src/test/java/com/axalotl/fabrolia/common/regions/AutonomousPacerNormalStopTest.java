@@ -22,6 +22,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.field;
 
 @Isolated
 class AutonomousPacerNormalStopTest {
@@ -120,12 +121,6 @@ class AutonomousPacerNormalStopTest {
         } finally {
             if (interrupted) Thread.currentThread().interrupt();
         }
-    }
-
-    private static Field field(Class<?> type, String name) throws ReflectiveOperationException {
-        Field field = type.getDeclaredField(name);
-        field.setAccessible(true);
-        return field;
     }
 
     /** The real daemon runs an arm at its queue boundary; no production hooks are installed. */

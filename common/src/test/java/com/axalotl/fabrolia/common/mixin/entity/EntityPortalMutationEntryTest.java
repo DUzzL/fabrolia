@@ -30,6 +30,7 @@ import java.util.ArrayList;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.method;
 
 /** Real entry guards with stateful mutation bodies; not a transformed server/drop-engine test. */
 class EntityPortalMutationEntryTest {
@@ -228,12 +229,6 @@ class EntityPortalMutationEntryTest {
     private static ItemStack stack(Item item, int count) {
         return new ItemStack(new Holder.Direct<>(item, DataComponentMap.builder()
                 .set(DataComponents.MAX_STACK_SIZE, 64).build()), count);
-    }
-
-    private static Method method(Class<?> owner, String name, Class<?>... parameters) throws NoSuchMethodException {
-        Method method = owner.getDeclaredMethod(name, parameters);
-        method.setAccessible(true);
-        return method;
     }
 
     private static <T> T allocate(Class<T> type) throws Exception {

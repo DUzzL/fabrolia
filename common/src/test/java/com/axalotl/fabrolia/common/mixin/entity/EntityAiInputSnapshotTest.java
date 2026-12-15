@@ -27,7 +27,6 @@ import org.junit.jupiter.api.Test;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
-import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.List;
@@ -38,6 +37,9 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.field;
+import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.method;
+import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.allocate;
 
 /** Exercises production capture/guard handlers with deterministic owner-memory interleavings. */
 class EntityAiInputSnapshotTest {
@@ -197,22 +199,6 @@ class EntityAiInputSnapshotTest {
     private static void await(CountDownLatch latch) {
         try { assertTrue(latch.await(5, TimeUnit.SECONDS)); }
         catch (InterruptedException exception) { Thread.currentThread().interrupt(); throw new AssertionError(exception); }
-    }
-
-    private static Field field(Class<?> owner, String name) throws Exception {
-        Field field = owner.getDeclaredField(name);
-        field.setAccessible(true);
-        return field;
-    }
-
-    private static Method method(Class<?> owner, String name, Class<?>... parameters) throws Exception {
-        Method method = owner.getDeclaredMethod(name, parameters);
-        method.setAccessible(true);
-        return method;
-    }
-
-    private static <T> T allocate(Class<T> type) throws Exception {
-        return type.cast(((sun.misc.Unsafe) field(sun.misc.Unsafe.class, "theUnsafe").get(null)).allocateInstance(type));
     }
 
     private static final class ErasingBrain extends Brain<LivingEntity> {
