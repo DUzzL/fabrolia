@@ -13,11 +13,13 @@ import net.minecraft.world.level.ChunkPos;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
-import java.lang.reflect.Field;
 import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.set;
+import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.field;
+import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.unsafe;
 
 /**
  * A sleeper whose remembered bed lies in another island's domain must leave the
@@ -116,19 +118,5 @@ final class RemoteSleeperFenceTest {
 
     private static void passengers(Entity root, Entity... passengers) throws Exception {
         field(Entity.class, "passengers").set(root, ImmutableList.copyOf(passengers));
-    }
-
-    private static void set(Class<?> owner, Object target, String name, Object value) throws Exception {
-        field(owner, name).set(target, value);
-    }
-
-    private static Field field(Class<?> owner, String name) throws Exception {
-        Field field = owner.getDeclaredField(name);
-        field.setAccessible(true);
-        return field;
-    }
-
-    private static sun.misc.Unsafe unsafe() throws Exception {
-        return (sun.misc.Unsafe) field(sun.misc.Unsafe.class, "theUnsafe").get(null);
     }
 }

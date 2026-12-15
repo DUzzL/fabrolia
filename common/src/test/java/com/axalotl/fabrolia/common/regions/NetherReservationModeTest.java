@@ -18,12 +18,13 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.parallel.Isolated;
 
-import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.Optional;
 import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.field;
+import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.set;
 
 /**
  * The reservation mode is fixed by {@link NetherPortalPlayerAccess#reserve}
@@ -177,15 +178,5 @@ class NetherReservationModeTest {
         public void close() {
             leaveBody();
         }
-    }
-
-    private static Field field(Class<?> type, String name) throws ReflectiveOperationException {
-        Field field = type.getDeclaredField(name);
-        field.setAccessible(true);
-        return field;
-    }
-
-    private static void set(Class<?> type, Object target, String name, Object value) throws ReflectiveOperationException {
-        field(type, name).set(target, value);
     }
 }

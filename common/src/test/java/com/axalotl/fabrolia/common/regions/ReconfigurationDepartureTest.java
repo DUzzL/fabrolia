@@ -17,9 +17,6 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.parallel.Isolated;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
-import java.lang.reflect.Field;
-import java.lang.reflect.InvocationTargetException;
-import java.lang.reflect.Method;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -35,6 +32,8 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.invoke;
+import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.field;
 
 /**
  * A player's departure into the configuration phase ({@code switchToConfig}) is one step on
@@ -1102,22 +1101,5 @@ class ReconfigurationDepartureTest {
                 drainScheduled.set(priorDrainScheduled);
             }
         }
-    }
-
-    private static Object invoke(Method method, Object target, Object... args) throws Exception {
-        method.setAccessible(true);
-        try {
-            return method.invoke(target, args);
-        } catch (InvocationTargetException wrapper) {
-            if (wrapper.getCause() instanceof Exception failure) throw failure;
-            if (wrapper.getCause() instanceof Error failure) throw failure;
-            throw new AssertionError(wrapper.getCause());
-        }
-    }
-
-    private static Field field(Class<?> owner, String name) throws ReflectiveOperationException {
-        Field field = owner.getDeclaredField(name);
-        field.setAccessible(true);
-        return field;
     }
 }

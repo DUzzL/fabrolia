@@ -15,12 +15,13 @@ import net.minecraft.world.level.chunk.status.ChunkStatus;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
-import java.lang.reflect.Field;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicReferenceArray;
 
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.set;
+import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.unsafe;
 
 /**
  * The region owner's live own-chunk gate must agree with vanilla tick-list
@@ -106,17 +107,5 @@ final class OwnChunkFullGateTest {
             set(GenerationChunkHolder.class, holder, "highestAllowedStatus", highest);
             visible.put(POS, holder);
         }
-    }
-
-    private static void set(Class<?> owner, Object target, String name, Object value) throws Exception {
-        Field field = owner.getDeclaredField(name);
-        field.setAccessible(true);
-        field.set(target, value);
-    }
-
-    private static sun.misc.Unsafe unsafe() throws Exception {
-        Field field = sun.misc.Unsafe.class.getDeclaredField("theUnsafe");
-        field.setAccessible(true);
-        return (sun.misc.Unsafe) field.get(null);
     }
 }

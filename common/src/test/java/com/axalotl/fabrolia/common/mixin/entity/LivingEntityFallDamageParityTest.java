@@ -23,6 +23,7 @@ import java.lang.reflect.Method;
 import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.field;
 
 /** Fabrolia's own causeFallDamage handlers, applied to an entity landing in a ladder cell. */
 @Isolated
@@ -98,11 +99,5 @@ class LivingEntityFallDamageParityTest {
         @Override public BlockState getBlockState(BlockPos pos) {
             return Blocks.LADDER.defaultBlockState();
         }
-    }
-
-    private static Field field(Class<?> owner, String name) throws Exception {
-        Field field = owner.getDeclaredField(name);
-        field.setAccessible(true);
-        return field;
     }
 }

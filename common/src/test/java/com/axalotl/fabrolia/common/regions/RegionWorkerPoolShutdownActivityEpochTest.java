@@ -9,6 +9,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import com.axalotl.fabrolia.common.testsupport.TestUnsafe;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
@@ -163,19 +164,8 @@ class RegionWorkerPoolShutdownActivityEpochTest {
     private static void activateWithoutWorkers(RegionWorkerPool pool) {
         Object lifecycleLock = lifecycleLock(pool);
         synchronized (lifecycleLock) {
-            setBooleanField(pool, "running", true);
-            setBooleanField(pool, "accepting", true);
-        }
-    }
-
-    private static void setBooleanField(
-            RegionWorkerPool pool, String fieldName, boolean value) {
-        try {
-            var field = RegionWorkerPool.class.getDeclaredField(fieldName);
-            field.setAccessible(true);
-            field.setBoolean(pool, value);
-        } catch (ReflectiveOperationException reflectionFailure) {
-            throw new AssertionError(reflectionFailure);
+            TestUnsafe.setBooleanUnchecked(RegionWorkerPool.class, pool, "running", true);
+            TestUnsafe.setBooleanUnchecked(RegionWorkerPool.class, pool, "accepting", true);
         }
     }
 

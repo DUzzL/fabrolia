@@ -11,6 +11,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.field;
 
 /** The pearl's retained Main gameplay lane accepts a live producer after the stop cut. */
 class PearlContinuationShutdownTest {
@@ -71,11 +72,5 @@ class PearlContinuationShutdownTest {
                 orphanField.set(null, previousOrphan);
             }
         }
-    }
-
-    private static Field field(Class<?> type, String name) throws Exception {
-        Field field = type.getDeclaredField(name);
-        field.setAccessible(true);
-        return field;
     }
 }

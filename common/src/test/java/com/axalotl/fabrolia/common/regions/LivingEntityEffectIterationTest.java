@@ -19,7 +19,6 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
-import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
@@ -34,6 +33,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.field;
 
 /** Actual mixin initialization/lock and vanilla effect loop; world and notifications are substituted. */
 @Timeout(15)
@@ -376,12 +376,6 @@ class LivingEntityEffectIterationTest {
     private static final class TestLevel extends ServerLevel {
         private TestLevel() { super(null, null, null, null, null, null, null, false); }
         @Override public int getNextEntityId() { return 1; }
-    }
-
-    private static Field field(Class<?> owner, String name) throws Exception {
-        Field field = owner.getDeclaredField(name);
-        field.setAccessible(true);
-        return field;
     }
 
     private static void await(CountDownLatch latch) {

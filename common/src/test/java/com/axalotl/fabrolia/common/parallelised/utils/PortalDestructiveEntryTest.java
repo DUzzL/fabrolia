@@ -15,6 +15,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.method;
 
 /** Invokes real mixin entry guards; no transformed world or vanilla drop engine is claimed. */
 class PortalDestructiveEntryTest {
@@ -86,12 +87,6 @@ class PortalDestructiveEntryTest {
         source.pending = false;
         explode.invoke(source, null, 100D, explosion);
         assertEquals(1, explosions.get());
-    }
-
-    private static Method method(Class<?> owner, String name, Class<?>... parameters) throws Exception {
-        Method method = owner.getDeclaredMethod(name, parameters);
-        method.setAccessible(true);
-        return method;
     }
 
     private static final class Vehicle extends VehiclePortalReservationMixin implements PortalReservation {

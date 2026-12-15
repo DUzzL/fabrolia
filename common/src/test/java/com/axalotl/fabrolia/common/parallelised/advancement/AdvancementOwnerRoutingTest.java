@@ -40,7 +40,6 @@ import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.parallel.Isolated;
 
 import java.lang.reflect.Constructor;
-import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -53,6 +52,7 @@ import java.util.Queue;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import com.axalotl.fabrolia.common.testsupport.TestUnsafe;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -229,18 +229,17 @@ final class AdvancementOwnerRoutingTest {
             ServerPlayer died = fixture.player();
             ServerPlayer respawned = fixture.player();
             java.util.UUID uuid = java.util.UUID.randomUUID();
-            set(net.minecraft.world.entity.Entity.class, died, "uuid", uuid);
-            set(net.minecraft.world.entity.Entity.class, respawned, "uuid", uuid);
+            TestUnsafe.setUnchecked(net.minecraft.world.entity.Entity.class, died, "uuid", uuid);
+            TestUnsafe.setUnchecked(net.minecraft.world.entity.Entity.class, respawned, "uuid", uuid);
             PlayerList players = fixture.dedicatedPlayerList();
-            set(PlayerList.class, players, "playersByUUID", new HashMap<>(Map.of(uuid, respawned)));
-            set(MinecraftServer.class, fixture.server, "playerList", players);
+            TestUnsafe.setUnchecked(PlayerList.class, players, "playersByUUID", new HashMap<>(Map.of(uuid, respawned)));
+            TestUnsafe.setUnchecked(MinecraftServer.class, fixture.server, "playerList", players);
 
             assertTrue(AdvancementBuffer.currentPlayer(died) == died, "a live player is rewarded itself");
-            set(net.minecraft.world.entity.Entity.class, died, "removalReason",
-                    net.minecraft.world.entity.Entity.RemovalReason.KILLED);
+            TestUnsafe.setUnchecked(net.minecraft.world.entity.Entity.class, died, "removalReason", net.minecraft.world.entity.Entity.RemovalReason.KILLED);
             assertTrue(AdvancementBuffer.currentPlayer(died) == respawned,
                     "work routed before a respawn rewards the player list's current object");
-            set(PlayerList.class, players, "playersByUUID", new HashMap<>());
+            TestUnsafe.setUnchecked(PlayerList.class, players, "playersByUUID", new HashMap<>());
             assertTrue(AdvancementBuffer.currentPlayer(died) == died,
                     "without a successor the captured object is kept");
         }
@@ -445,7 +444,7 @@ final class AdvancementOwnerRoutingTest {
 
     @SuppressWarnings("unchecked")
     private static ThreadLocal<Object> commandExecutionContext() {
-        return (ThreadLocal<Object>) get(net.minecraft.commands.Commands.class, null, "CURRENT_EXECUTION_CONTEXT");
+        return (ThreadLocal<Object>) TestUnsafe.getUnchecked(net.minecraft.commands.Commands.class, null, "CURRENT_EXECUTION_CONTEXT");
     }
 
     /** Records the announcement together with the award state it observed. */
@@ -473,10 +472,10 @@ final class AdvancementOwnerRoutingTest {
         final MinecraftServer server;
         private final sun.misc.Unsafe unsafe;
         private final Queue<TickTask> tasks = new ConcurrentLinkedQueue<>();
-        private final Object previousServer = get(ParallelProcessor.class, null, "server");
-        private final Object previousPool = get(RegionScheduler.class, null, "pool");
-        private final Object previousFailure = get(RegionScheduler.class, null, "orphanFatalFailure");
-        private final Object previousFence = get(IslandCommands.class, null, "ACTIVE_FENCE");
+        private final Object previousServer = TestUnsafe.getUnchecked(ParallelProcessor.class, null, "server");
+        private final Object previousPool = TestUnsafe.getUnchecked(RegionScheduler.class, null, "pool");
+        private final Object previousFailure = TestUnsafe.getUnchecked(RegionScheduler.class, null, "orphanFatalFailure");
+        private final Object previousFence = TestUnsafe.getUnchecked(IslandCommands.class, null, "ACTIVE_FENCE");
         private final Map<Object, Object> levels;
         private final Map<Object, Object> previousLevels;
         final Queue<?> routed;
@@ -485,24 +484,24 @@ final class AdvancementOwnerRoutingTest {
 
         @SuppressWarnings("unchecked")
         Fixture() throws Exception {
-            unsafe = (sun.misc.Unsafe) get(sun.misc.Unsafe.class, null, "theUnsafe");
+            unsafe = (sun.misc.Unsafe) TestUnsafe.getUnchecked(sun.misc.Unsafe.class, null, "theUnsafe");
             server = (MinecraftServer) unsafe.allocateInstance(
                     com.axalotl.fabrolia.common.regions.TestDedicatedServer.class);
-            set(MinecraftServer.class, server, "serverThread", Thread.currentThread());
-            set(MinecraftServer.class, server, "levels", Map.of());
-            set(BlockableEventLoop.class, server, "pendingRunnables", tasks);
-            levels = (Map<Object, Object>) get(RegionScheduler.class, null, "PER_LEVEL");
+            TestUnsafe.setUnchecked(MinecraftServer.class, server, "serverThread", Thread.currentThread());
+            TestUnsafe.setUnchecked(MinecraftServer.class, server, "levels", Map.of());
+            TestUnsafe.setUnchecked(BlockableEventLoop.class, server, "pendingRunnables", tasks);
+            levels = (Map<Object, Object>) TestUnsafe.getUnchecked(RegionScheduler.class, null, "PER_LEVEL");
             previousLevels = new HashMap<>(levels);
-            routed = (Queue<?>) get(AdvancementBuffer.class, null, "ROUTED");
-            backlog = (Map<?, ?>) get(AdvancementBuffer.class, null, "BACKLOG");
+            routed = (Queue<?>) TestUnsafe.getUnchecked(AdvancementBuffer.class, null, "ROUTED");
+            backlog = (Map<?, ?>) TestUnsafe.getUnchecked(AdvancementBuffer.class, null, "BACKLOG");
             if (!routed.isEmpty() || !backlog.isEmpty()) {
                 throw new IllegalStateException("another test retained advancement work");
             }
             levels.clear();
-            set(ParallelProcessor.class, null, "server", server);
-            set(RegionScheduler.class, null, "pool", null);
-            set(RegionScheduler.class, null, "orphanFatalFailure", null);
-            set(IslandCommands.class, null, "ACTIVE_FENCE", null);
+            TestUnsafe.setUnchecked(ParallelProcessor.class, null, "server", server);
+            TestUnsafe.setUnchecked(RegionScheduler.class, null, "pool", null);
+            TestUnsafe.setUnchecked(RegionScheduler.class, null, "orphanFatalFailure", null);
+            TestUnsafe.setUnchecked(IslandCommands.class, null, "ACTIVE_FENCE", null);
         }
 
         /** An async level whose fence classification is live; no claims held yet. */
@@ -517,29 +516,27 @@ final class AdvancementOwnerRoutingTest {
             Class<?> ownership = Class.forName(RegionizedServer.class.getName() + "$MainAllClaimsOwnership");
             Constructor<?> constructor = ownership.getDeclaredConstructor(Object.class, Thread.class, boolean.class);
             constructor.setAccessible(true);
-            set(RegionizedServer.class, runtime, "mainAllClaimsOwnership",
-                    constructor.newInstance(new Object(), Thread.currentThread(), false));
+            TestUnsafe.setUnchecked(RegionizedServer.class, runtime, "mainAllClaimsOwnership", constructor.newInstance(new Object(), Thread.currentThread(), false));
         }
 
         /** A player no listener or island session has reached (constructor-time shape). */
         ServerPlayer player() throws Exception {
             ServerPlayer player = (ServerPlayer) unsafe.allocateInstance(ServerPlayer.class);
-            set(net.minecraft.world.entity.player.Player.class, player, "gameProfile",
-                    new com.mojang.authlib.GameProfile(java.util.UUID.randomUUID(), "Owner"));
+            TestUnsafe.setUnchecked(net.minecraft.world.entity.player.Player.class, player, "gameProfile", new com.mojang.authlib.GameProfile(java.util.UUID.randomUUID(), "Owner"));
             return player;
         }
 
         PlayerAdvancements advancements(ServerPlayer player) throws Exception {
             PlayerAdvancements advancements =
                     (PlayerAdvancements) unsafe.allocateInstance(PlayerAdvancements.class);
-            set(PlayerAdvancements.class, advancements, "progress", new LinkedHashMap<>());
-            set(PlayerAdvancements.class, advancements, "visible", new HashSet<>());
-            set(PlayerAdvancements.class, advancements, "progressChanged", new HashSet<>());
-            set(PlayerAdvancements.class, advancements, "rootsToUpdate", new HashSet<>());
-            set(PlayerAdvancements.class, advancements, "activeTriggers", new IdentityHashMap<>());
-            set(PlayerAdvancements.class, advancements, "tree", new AdvancementTree());
-            set(PlayerAdvancements.class, advancements, "player", player);
-            set(ServerPlayer.class, player, "advancements", advancements);
+            TestUnsafe.setUnchecked(PlayerAdvancements.class, advancements, "progress", new LinkedHashMap<>());
+            TestUnsafe.setUnchecked(PlayerAdvancements.class, advancements, "visible", new HashSet<>());
+            TestUnsafe.setUnchecked(PlayerAdvancements.class, advancements, "progressChanged", new HashSet<>());
+            TestUnsafe.setUnchecked(PlayerAdvancements.class, advancements, "rootsToUpdate", new HashSet<>());
+            TestUnsafe.setUnchecked(PlayerAdvancements.class, advancements, "activeTriggers", new IdentityHashMap<>());
+            TestUnsafe.setUnchecked(PlayerAdvancements.class, advancements, "tree", new AdvancementTree());
+            TestUnsafe.setUnchecked(PlayerAdvancements.class, advancements, "player", player);
+            TestUnsafe.setUnchecked(ServerPlayer.class, player, "advancements", advancements);
             return advancements;
         }
 
@@ -572,31 +569,11 @@ final class AdvancementOwnerRoutingTest {
                 clearRouted();
                 levels.clear();
                 levels.putAll(previousLevels);
-                set(IslandCommands.class, null, "ACTIVE_FENCE", previousFence);
-                set(RegionScheduler.class, null, "pool", previousPool);
-                set(RegionScheduler.class, null, "orphanFatalFailure", previousFailure);
-                set(ParallelProcessor.class, null, "server", previousServer);
+                TestUnsafe.setUnchecked(IslandCommands.class, null, "ACTIVE_FENCE", previousFence);
+                TestUnsafe.setUnchecked(RegionScheduler.class, null, "pool", previousPool);
+                TestUnsafe.setUnchecked(RegionScheduler.class, null, "orphanFatalFailure", previousFailure);
+                TestUnsafe.setUnchecked(ParallelProcessor.class, null, "server", previousServer);
             }
-        }
-    }
-
-    private static Object get(Class<?> type, Object target, String name) {
-        try {
-            Field field = type.getDeclaredField(name);
-            field.setAccessible(true);
-            return field.get(target);
-        } catch (ReflectiveOperationException failure) {
-            throw new AssertionError(failure);
-        }
-    }
-
-    private static void set(Class<?> type, Object target, String name, Object value) {
-        try {
-            Field field = type.getDeclaredField(name);
-            field.setAccessible(true);
-            field.set(target, value);
-        } catch (ReflectiveOperationException failure) {
-            throw new AssertionError(failure);
         }
     }
 }

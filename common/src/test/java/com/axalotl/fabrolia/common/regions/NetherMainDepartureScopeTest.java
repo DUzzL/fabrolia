@@ -17,6 +17,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.field;
 
 /** The fake-removal view belongs to the source stack, not the pending transport. */
 @Isolated
@@ -79,11 +80,5 @@ class NetherMainDepartureScopeTest {
             departures.set(previous);
             serverField.set(null, oldServer);
         }
-    }
-
-    private static Field field(Class<?> type, String name) throws ReflectiveOperationException {
-        Field field = type.getDeclaredField(name);
-        field.setAccessible(true);
-        return field;
     }
 }

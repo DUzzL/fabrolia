@@ -25,7 +25,6 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
-import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -34,6 +33,9 @@ import java.util.Map;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.UNSAFE;
+import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.getStatic;
+import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.setStatic;
 
 /**
  * PRODUCTION-PATH pins for the per-position scheduled-tick operator tools
@@ -60,17 +62,6 @@ class TickInspectorProductionPathTest {
     // Harness
     // ------------------------------------------------------------------
 
-    private static final sun.misc.Unsafe UNSAFE;
-
-    static {
-        try {
-            Field f = sun.misc.Unsafe.class.getDeclaredField("theUnsafe");
-            f.setAccessible(true);
-            UNSAFE = (sun.misc.Unsafe) f.get(null);
-        } catch (ReflectiveOperationException e) {
-            throw new ExceptionInInitializerError(e);
-        }
-    }
 
     /** REAL vanilla container + the mixin's domain-tag duck. As of audit15
      *  there is no packed-ticks duck anywhere — the production code touches
@@ -228,19 +219,6 @@ class TickInspectorProductionPathTest {
 
     // ---- global-state plumbing (test-only setup; the code under test reads
     //      this state through its normal accessors) ----
-
-    @SuppressWarnings("unchecked")
-    private static <T> T getStatic(Class<?> owner, String name) throws ReflectiveOperationException {
-        Field f = owner.getDeclaredField(name);
-        f.setAccessible(true);
-        return (T) f.get(null);
-    }
-
-    private static void setStatic(Class<?> owner, String name, Object value) throws ReflectiveOperationException {
-        Field f = owner.getDeclaredField(name);
-        f.setAccessible(true);
-        f.set(null, value);
-    }
 
     @AfterEach
     void resetGlobalState() throws ReflectiveOperationException {

@@ -26,6 +26,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.unsafe;
 
 /** The real 26.3 list supplies the order and birth-cut oracle, not entity IDs. */
 @Isolated
@@ -276,12 +277,6 @@ class EntityPhaseMembershipParityTest {
         passengers.set(entity, com.google.common.collect.ImmutableList.of());
         entity.setId(id);
         return entity;
-    }
-
-    private static sun.misc.Unsafe unsafe() throws Exception {
-        Field field = sun.misc.Unsafe.class.getDeclaredField("theUnsafe");
-        field.setAccessible(true);
-        return (sun.misc.Unsafe) field.get(null);
     }
 
     private static List<Integer> ids(List<Entity> entities) {

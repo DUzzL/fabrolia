@@ -14,6 +14,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.UNSAFE;
 
 /**
  * Task #40 (audit finding #2) regression pins for the owner-routed
@@ -35,17 +36,6 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  */
 class NavStopRoutingTest {
 
-    private static final sun.misc.Unsafe UNSAFE;
-
-    static {
-        try {
-            Field f = sun.misc.Unsafe.class.getDeclaredField("theUnsafe");
-            f.setAccessible(true);
-            UNSAFE = (sun.misc.Unsafe) f.get(null);
-        } catch (ReflectiveOperationException e) {
-            throw new ExceptionInInitializerError(e);
-        }
-    }
 
     private static PathNavigation nav() throws InstantiationException {
         // Real vanilla type, Unsafe-allocated (no ctor, no field init): the

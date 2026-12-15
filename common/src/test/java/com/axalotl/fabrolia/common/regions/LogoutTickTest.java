@@ -2,14 +2,13 @@ package com.axalotl.fabrolia.common.regions;
 
 import net.minecraft.network.Connection;
 import org.junit.jupiter.api.Test;
-import sun.misc.Unsafe;
 
-import java.lang.reflect.Field;
 import java.nio.file.Files;
 import java.nio.file.Path;
 
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.unsafe;
 
 /**
  * FIX11 26.4 (owner question 13, the logout tick): a listener tick outside vanilla's connection loop
@@ -180,12 +179,6 @@ class LogoutTickTest {
                         && order.contains("\" d12ClosedTurnTimeouts=\"")
                         && order.contains("\" d12ClosedTurnLagging=\""),
                 "the counters reach the d12 diagnostics line");
-    }
-
-    private static Unsafe unsafe() throws Exception {
-        Field field = Unsafe.class.getDeclaredField("theUnsafe");
-        field.setAccessible(true);
-        return (Unsafe) field.get(null);
     }
 
     private static String source(String name) throws Exception {

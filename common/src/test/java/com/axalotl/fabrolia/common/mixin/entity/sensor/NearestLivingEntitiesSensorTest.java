@@ -28,6 +28,7 @@ import java.util.List;
 import java.util.function.Predicate;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.allocate;
 
 class NearestLivingEntitiesSensorTest {
     private static MethodHandle tick;
@@ -171,10 +172,6 @@ class NearestLivingEntitiesSensorTest {
         Piglin entity = allocate(Piglin.class);
         position.set(entity, new Vec3(x, 0, 0));
         return entity;
-    }
-
-    private static <T> T allocate(Class<T> type) throws InstantiationException {
-        return type.cast(unsafe.allocateInstance(type));
     }
 
     private static final class Fixture {

@@ -29,6 +29,7 @@ import java.util.ArrayList;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.allocate;
 
 @Isolated
 class FlatSerialEntityCutTest {
@@ -168,11 +169,5 @@ class FlatSerialEntityCutTest {
         @Override protected ChunkHolder updateChunkScheduling(long pos, int level, ChunkHolder chunk, int oldLevel) {
             throw new AssertionError();
         }
-    }
-
-    private static <T> T allocate(Class<T> type) throws Exception {
-        var field = sun.misc.Unsafe.class.getDeclaredField("theUnsafe");
-        field.setAccessible(true);
-        return type.cast(((sun.misc.Unsafe) field.get(null)).allocateInstance(type));
     }
 }
