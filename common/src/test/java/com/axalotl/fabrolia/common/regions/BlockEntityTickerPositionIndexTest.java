@@ -6,11 +6,11 @@ import org.junit.jupiter.api.Test;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.Paths;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static com.axalotl.fabrolia.common.testsupport.TestSources.findSource;
 
 /**
  * Regression policy for the 2026-08-21 universal-crafter race: Lithium's
@@ -19,17 +19,6 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * main/posless lane.
  */
 class BlockEntityTickerPositionIndexTest {
-
-    private static Path findSource(String rel) {
-        Path p = Paths.get("").toAbsolutePath();
-        for (int i = 0; i < 6 && p != null; i++, p = p.getParent()) {
-            Path direct = p.resolve(rel);
-            if (Files.exists(direct)) return direct;
-            Path viaCommon = p.resolve("common").resolve(rel);
-            if (Files.exists(viaCommon)) return viaCommon;
-        }
-        return null;
-    }
 
     @Test
     void sleepingWrapperFallsBackToRegistrationPosition() {

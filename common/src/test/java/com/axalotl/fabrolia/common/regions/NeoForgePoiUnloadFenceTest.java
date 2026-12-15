@@ -5,6 +5,7 @@ import org.junit.jupiter.api.Test;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import com.axalotl.fabrolia.common.testsupport.TestSources;
 
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -13,13 +14,13 @@ final class NeoForgePoiUnloadFenceTest {
 
     @Test
     void commonHooksUnloadIsRoutedThroughTheColumnFence() throws Exception {
-        String mixin = source("neoforge/src/main/java/com/axalotl/fabrolia/neoforge/mixin/world/CommonHooksPoiUnloadMixin.java");
+        String mixin = TestSources.repoSource("neoforge/src/main/java/com/axalotl/fabrolia/neoforge/mixin/world/CommonHooksPoiUnloadMixin.java");
         assertTrue(mixin.contains("@Mixin(CommonHooks.class)"));
         assertTrue(mixin.contains("@WrapMethod(method = \"onChunkUnload(Lnet/minecraft/world/entity/ai/village/poi/PoiManager;\""));
         assertTrue(mixin.contains("((FabroliaPoiLoadGate) poiManager).fabrolia$unloadPoiColumn(")
                 && mixin.contains("() -> original.call(poiManager, chunk)"),
                 "flush and remove both run as the fenced unload body");
-        String config = source("neoforge/src/main/resources/fabrolia.neoforge.mixins.json");
+        String config = TestSources.repoSource("neoforge/src/main/resources/fabrolia.neoforge.mixins.json");
         assertTrue(config.contains("\"world.CommonHooksPoiUnloadMixin\"") && config.contains("\"defaultRequire\": 1"),
                 "registered with require 1, so a renamed hook fails loud");
         String hooks = neoForgeHooks();
@@ -35,7 +36,7 @@ final class NeoForgePoiUnloadFenceTest {
                 "net.neoforged", "neoforge");
         if (!Files.isDirectory(cache)) return null;
         var versions = new java.util.Properties();
-        try (var input = new java.io.StringReader(source("gradle.properties"))) {
+        try (var input = new java.io.StringReader(TestSources.repoSource("gradle.properties"))) {
             versions.load(input);
         }
         Path version = cache.resolve(versions.getProperty("neoforge_version"));
@@ -50,14 +51,5 @@ final class NeoForgePoiUnloadFenceTest {
                         java.nio.charset.StandardCharsets.UTF_8);
             }
         }
-    }
-
-    private static String source(String relative) throws Exception {
-        Path root = Paths.get("").toAbsolutePath();
-        for (int i = 0; i < 6 && root != null; i++, root = root.getParent()) {
-            Path candidate = root.resolve(relative);
-            if (Files.isRegularFile(candidate)) return Files.readString(candidate);
-        }
-        throw new AssertionError("source tree not available");
     }
 }

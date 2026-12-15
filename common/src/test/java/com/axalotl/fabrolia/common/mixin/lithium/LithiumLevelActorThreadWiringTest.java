@@ -41,6 +41,7 @@ import static com.axalotl.fabrolia.common.testsupport.TestAsm.method;
 import static com.axalotl.fabrolia.common.testsupport.TestAsm.opcodeCount;
 import static com.axalotl.fabrolia.common.testsupport.TestAsm.opcodeIndexAfter;
 import static com.axalotl.fabrolia.common.testsupport.TestAsm.readClass;
+import static com.axalotl.fabrolia.common.testsupport.TestSources.occurrences;
 
 /** Pins Lithium 0.27.0's identical level seams in the NeoForge and Fabric artifacts. */
 class LithiumLevelActorThreadWiringTest {
@@ -339,12 +340,6 @@ class LithiumLevelActorThreadWiringTest {
         assertNotNull(annotation);
         Object configured = annotationValue(annotation, "priority");
         return configured instanceof Integer priority ? priority : DEFAULT_MIXIN_PRIORITY;
-    }
-
-    private static int occurrences(String text, String needle) {
-        int count = 0;
-        for (int at = 0; (at = text.indexOf(needle, at)) >= 0; at += needle.length()) count++;
-        return count;
     }
 
     private static String sha256(byte[] bytes) throws Exception {

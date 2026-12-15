@@ -5,11 +5,11 @@ import net.minecraft.world.entity.item.FallingBlockEntity;
 import org.junit.jupiter.api.Test;
 
 import java.lang.reflect.Field;
-import java.nio.file.Files;
-import java.nio.file.Path;
+import com.axalotl.fabrolia.common.testsupport.TestSources;
 
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static com.axalotl.fabrolia.common.testsupport.TestSources.section;
 
 /**
  * 2026-10-18 production crash: a minecart picked up a horse with its rider during
@@ -21,7 +21,7 @@ final class ForeignPlayerPassengerDeferralTest {
 
     @Test
     void passengerGuardHandsOverBeforeTakingTheTickLease() throws Exception {
-        String level = source("common/mixin/world/ServerLevelMixin.java");
+        String level = TestSources.fabroliaSourceOrThrow("common/mixin/world/ServerLevelMixin.java");
         String passenger = section(level, "private void fabrolia$guardTickPassenger",
                 "tickPassenger has removal/vehicle gates");
         int arrival = passenger.indexOf("isArrivalPending()) return;");
@@ -37,7 +37,7 @@ final class ForeignPlayerPassengerDeferralTest {
 
     @Test
     void handOverUsesThePlayerOwnershipAuthorityOfTheAdvancementFlush() throws Exception {
-        String scheduler = source("common/regions/RegionScheduler.java");
+        String scheduler = TestSources.fabroliaSourceOrThrow("common/regions/RegionScheduler.java");
         String defer = section(scheduler,
                 "public static boolean deferForeignPlayerPassenger(",
                 "static void queueMainSyncGuardedTick(");
@@ -48,13 +48,13 @@ final class ForeignPlayerPassengerDeferralTest {
         assertTrue(worker >= 0 && foreign > worker && queue > foreign);
         assertTrue(defer.contains("!PlayerTurnOwnership.currentThreadOwns(player)"),
                 "the hand-over must trigger exactly where flushDirty's owner check would fail");
-        assertTrue(source("common/parallelised/advancement/AdvancementOwnership.java")
+        assertTrue(TestSources.fabroliaSourceOrThrow("common/parallelised/advancement/AdvancementOwnership.java")
                 .contains("return PlayerTurnOwnership.currentThreadOwns(player);"));
     }
 
     @Test
     void handedOverBodyIsVanillasPassengerTickWithoutCheckDespawn() throws Exception {
-        String scheduler = source("common/regions/RegionScheduler.java");
+        String scheduler = TestSources.fabroliaSourceOrThrow("common/regions/RegionScheduler.java");
         String run = section(scheduler, "private record MainSyncTask(",
                 "static void queueMainSyncTick(Entity e)");
         int branch = run.indexOf("if (vehicle != null) {");
@@ -69,7 +69,7 @@ final class ForeignPlayerPassengerDeferralTest {
                 "the passenger branch must run the vanilla passenger tick and return");
         assertTrue(despawn > branchEnd, "vanilla's tickPassenger has no checkDespawn");
 
-        String processor = source("common/ParallelProcessor.java");
+        String processor = TestSources.fabroliaSourceOrThrow("common/ParallelProcessor.java");
         String guarded = section(processor, "public static void tickPassengerVanillaGuarded(",
                 "private static void tickVanillaGuarded(");
         assertTrue(guarded.contains("ServerLevelTickPassengerInvoker"));
@@ -119,26 +119,5 @@ final class ForeignPlayerPassengerDeferralTest {
         Field field = Entity.class.getDeclaredField("vehicle");
         field.setAccessible(true);
         field.set(passenger, vehicle);
-    }
-
-    private static String section(String text, String startNeedle, String endNeedle) {
-        int start = text.indexOf(startNeedle);
-        int end = text.indexOf(endNeedle, Math.max(0, start + startNeedle.length()));
-        assertTrue(start >= 0 && end > start,
-                () -> "source section not found: " + startNeedle + " .. " + endNeedle);
-        return text.substring(start, end);
-    }
-
-    private static String source(String relative) throws Exception {
-        Path root = Path.of("").toAbsolutePath();
-        while (root != null) {
-            Path direct = root.resolve("src/main/java/com/axalotl/fabrolia").resolve(relative);
-            Path common = root.resolve("common/src/main/java/com/axalotl/fabrolia")
-                    .resolve(relative);
-            if (Files.isRegularFile(direct)) return Files.readString(direct);
-            if (Files.isRegularFile(common)) return Files.readString(common);
-            root = root.getParent();
-        }
-        throw new IllegalStateException("cannot locate source: " + relative);
     }
 }

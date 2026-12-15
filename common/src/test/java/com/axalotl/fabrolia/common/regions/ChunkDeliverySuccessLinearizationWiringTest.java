@@ -7,18 +7,12 @@ import java.nio.file.Path;
 
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static com.axalotl.fabrolia.common.testsupport.TestSources.section;
 
 class ChunkDeliverySuccessLinearizationWiringTest {
 
     private static String source() throws Exception {
         return Files.readString(Path.of("src/main/java/com/axalotl/fabrolia/common/regions/ChunkDelivery.java"));
-    }
-
-    private static String section(String source, String start, String end) {
-        int from = source.indexOf(start);
-        int to = source.indexOf(end, from + start.length());
-        assertTrue(from >= 0 && to > from, "source section not found: " + start);
-        return source.substring(from, to);
     }
 
     @Test

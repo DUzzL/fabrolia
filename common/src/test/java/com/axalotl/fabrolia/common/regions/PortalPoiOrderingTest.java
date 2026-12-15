@@ -2,9 +2,7 @@ package com.axalotl.fabrolia.common.regions;
 
 import org.junit.jupiter.api.Test;
 
-import java.nio.file.Files;
-import java.nio.file.Path;
-import java.nio.file.Paths;
+import com.axalotl.fabrolia.common.testsupport.TestSources;
 
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -16,7 +14,7 @@ final class PortalPoiOrderingTest {
 
     @Test
     void nonPortalCallbackWaitsBehindAQueuedPortalPublication() throws Exception {
-        String text = source("common/mixin/world/ServerLevelPortalPreparationMixin.java");
+        String text = TestSources.fabroliaSource("common/mixin/world/ServerLevelPortalPreparationMixin.java");
         int method = text.indexOf("private void fabrolia$trackPortalPublication(");
         int nonPortal = text.indexOf("if (!poiType.is(PoiTypes.NETHER_PORTAL)) {", method);
         int pending = text.indexOf("this.fabrolia$pendingPortalPositions.containsKey(key)", nonPortal);
@@ -28,16 +26,5 @@ final class PortalPoiOrderingTest {
         assertTrue(method >= 0 && nonPortal > method && pending > nonPortal && queued > pending
                         && inline > queued && count > inline && release > count && submit > release,
                 "pending check before inline execution; portal publications count their position until done");
-    }
-
-    private static String source(String relative) throws Exception {
-        Path root = Paths.get("").toAbsolutePath();
-        for (int i = 0; i < 6 && root != null; i++, root = root.getParent()) {
-            Path direct = root.resolve("src/main/java/com/axalotl/fabrolia").resolve(relative);
-            Path viaCommon = root.resolve("common/src/main/java/com/axalotl/fabrolia").resolve(relative);
-            if (Files.isRegularFile(direct)) return Files.readString(direct);
-            if (Files.isRegularFile(viaCommon)) return Files.readString(viaCommon);
-        }
-        throw new AssertionError("source tree not available");
     }
 }

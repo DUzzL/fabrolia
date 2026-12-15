@@ -6,11 +6,9 @@ import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
-import java.nio.file.Files;
-import java.nio.file.Path;
-import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.List;
+import com.axalotl.fabrolia.common.testsupport.TestSources;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
@@ -52,7 +50,7 @@ final class RebuildDeferredOpsReplayTest {
 
     @Test
     void rebuildCollectsIslandOpsInsteadOfMovingThemToTheGlobalQueue() throws Exception {
-        String text = source("common/regions/RegionizedServer.java");
+        String text = TestSources.fabroliaSource("common/regions/RegionizedServer.java");
         int body = text.indexOf("private void rebuildIslandsBody()");
         int poll = text.indexOf("while ((op = p.domain.deferredOps.poll()) != null)", body);
         int collect = text.indexOf("unstashedOps.add(op);", poll);
@@ -69,16 +67,5 @@ final class RebuildDeferredOpsReplayTest {
         Method method = RegionizedServer.class.getDeclaredMethod("replayIslandOpsUnderQuiesce", List.class);
         method.setAccessible(true);
         method.invoke(runtime, ops);
-    }
-
-    private static String source(String relative) throws Exception {
-        Path root = Paths.get("").toAbsolutePath();
-        for (int i = 0; i < 6 && root != null; i++, root = root.getParent()) {
-            Path direct = root.resolve("src/main/java/com/axalotl/fabrolia").resolve(relative);
-            Path viaCommon = root.resolve("common/src/main/java/com/axalotl/fabrolia").resolve(relative);
-            if (Files.isRegularFile(direct)) return Files.readString(direct);
-            if (Files.isRegularFile(viaCommon)) return Files.readString(viaCommon);
-        }
-        throw new AssertionError("source tree not available");
     }
 }

@@ -6,12 +6,12 @@ import net.minecraft.nbt.IntTag;
 import net.minecraft.nbt.ListTag;
 import org.junit.jupiter.api.Test;
 
-import java.nio.file.Files;
-import java.nio.file.Path;
+import com.axalotl.fabrolia.common.testsupport.TestSources;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static com.axalotl.fabrolia.common.testsupport.TestSources.section;
 
 /** FIX11: storage bound, level order and the shape of the Main command-state window. */
 class CommandStateWindowTest {
@@ -83,22 +83,9 @@ class CommandStateWindowTest {
 
     // ------------------------------------------------------------------ window shape (steps 3, 5)
 
-    private static String source(String relative) throws Exception {
-        Path root = Path.of("src/main/java/com/axalotl/fabrolia/common");
-        if (!Files.isDirectory(root)) root = Path.of("common").resolve(root);
-        return Files.readString(root.resolve(relative));
-    }
-
-    private static String section(String source, String start, String end) {
-        int s = source.indexOf(start);
-        int e = source.indexOf(end, s + start.length());
-        assertTrue(s >= 0 && e > s, "section " + start);
-        return source.substring(s, e);
-    }
-
     @Test
     void theWindowLandsClaimsLocksAndChecksStorageBeforeTheBody() throws Exception {
-        String state = source("regions/CommandState.java");
+        String state = TestSources.commonSourceWithFallback("regions/CommandState.java");
         String window = section(state, "private static boolean runMainWindow(", "private static boolean claimWriters(");
         int holders = window.indexOf("holderOwnable(h)");
         int land = window.indexOf("LandingGate.commandStateLandingBegins()");
@@ -125,33 +112,33 @@ class CommandStateWindowTest {
 
     @Test
     void theMainCommandPathIsAbsentAndFunctionsAreOn() throws Exception {
-        String state = source("regions/CommandState.java");
-        String mixin = source("mixin/commands/CommandsMixin.java");
+        String state = TestSources.commonSourceWithFallback("regions/CommandState.java");
+        String mixin = TestSources.commonSourceWithFallback("mixin/commands/CommandsMixin.java");
         assertFalse(state.contains("tryMainInline"));
         assertFalse(mixin.contains("tryMainInline"));
         assertTrue(state.contains("System.getProperty(\"fabrolia.d12.functions\", \"true\")"));
         assertTrue(state.contains("System.getProperty(\"fabrolia.d12.levelOrder\", \"true\")")
-                || source("regions/CommandLevelOrder.java").contains(
+                || TestSources.commonSourceWithFallback("regions/CommandLevelOrder.java").contains(
                         "System.getProperty(\"fabrolia.d12.levelOrder\", \"true\")"));
     }
 
     @Test
     void noFenceAndNoBlockingClaimInsideTheWindow() throws Exception {
-        String commands = source("regions/IslandCommands.java");
+        String commands = TestSources.commonSourceWithFallback("regions/IslandCommands.java");
         String quiesce = section(commands, "public static boolean quiesceAllExcept(IslandRegistry.PIsland except, long spinBudgetNanos)",
                 "GlobalFenceFrame frame = null;");
         assertTrue(quiesce.contains("CommandState.forbidInMainWindow(\"all-island fence\")"));
         String claim = section(commands, "public static void mainClaim(IslandRegistry.PIsland owner)",
                 "if (mainHolds(owner) || mainFenceOwns(owner))");
         assertTrue(claim.contains("CommandState.forbidInMainWindow(\"blocking mainClaim\")"));
-        String mixin = source("mixin/commands/CommandsMixin.java");
-        assertEquals(2, count(mixin, "CommandState.nestedAllowed(command)"),
+        String mixin = TestSources.commonSourceWithFallback("mixin/commands/CommandsMixin.java");
+        assertEquals(2, TestSources.occurrences(mixin, "CommandState.nestedAllowed(command)"),
                 "both dispatch overloads check a command nested in the window");
     }
 
     @Test
     void functionsTakeTheWindowAfterTheNestedChecksAndBeforeTheFence() throws Exception {
-        String mixin = source("mixin/commands/ServerFunctionManagerMixin.java");
+        String mixin = TestSources.commonSourceWithFallback("mixin/commands/ServerFunctionManagerMixin.java");
         String fence = section(mixin, "fabrolia$fenceFunction(", "\n    }\n");
         int held = fence.indexOf("if (IslandCommands.fenceWindowHeld()) {");
         int nested = fence.indexOf("CommandState.mainWindowHeld()");
@@ -164,11 +151,5 @@ class CommandStateWindowTest {
         String tick = section(mixin, "private boolean fabrolia$mainResidentTicking(", "\n    }\n");
         assertTrue(tick.contains("resident == 1 && allCommandState"),
                 "only a single Main-resident command-state root skips the tick head's sticky fence");
-    }
-
-    private static int count(String text, String needle) {
-        int n = 0;
-        for (int i = text.indexOf(needle); i >= 0; i = text.indexOf(needle, i + needle.length())) n++;
-        return n;
     }
 }

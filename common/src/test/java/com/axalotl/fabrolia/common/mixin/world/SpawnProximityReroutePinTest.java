@@ -10,13 +10,13 @@ import org.objectweb.asm.tree.MethodNode;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.Paths;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static com.axalotl.fabrolia.common.testsupport.TestAsm.method;
 import static com.axalotl.fabrolia.common.testsupport.TestAsm.readResource;
+import static com.axalotl.fabrolia.common.testsupport.TestSources.findSource;
 
 /**
  * Task #40 (SyncAll audit finding #1) pins for the spawn-proximity wave drop:
@@ -55,17 +55,6 @@ class SpawnProximityReroutePinTest {
 
     private static final String TRACKER =
             "net/minecraft/server/level/DistanceManager$FixedPlayerDistanceChunkTracker";
-
-    private static Path findSource(String rel) {
-        Path p = Paths.get("").toAbsolutePath();
-        for (int i = 0; i < 6 && p != null; i++, p = p.getParent()) {
-            Path direct = p.resolve(rel);
-            if (Files.exists(direct)) return direct;
-            Path viaCommon = p.resolve("common").resolve(rel);
-            if (Files.exists(viaCommon)) return viaCommon;
-        }
-        return null;
-    }
 
     private static boolean callsTrackerMethod(MethodNode m, String name, String desc) {
         for (AbstractInsnNode insn = m.instructions.getFirst(); insn != null; insn = insn.getNext()) {

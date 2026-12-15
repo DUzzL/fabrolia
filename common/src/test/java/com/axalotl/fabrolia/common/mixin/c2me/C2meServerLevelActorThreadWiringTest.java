@@ -34,6 +34,7 @@ import static com.axalotl.fabrolia.common.testsupport.TestAsm.callIndex;
 import static com.axalotl.fabrolia.common.testsupport.TestAsm.method;
 import static com.axalotl.fabrolia.common.testsupport.TestAsm.opcodeCount;
 import static com.axalotl.fabrolia.common.testsupport.TestAsm.readClass;
+import static com.axalotl.fabrolia.common.testsupport.TestSources.occurrences;
 
 /**
  * Pins the complete C2ME entity-id wrapper we replace, the vanilla 26.2 seam,
@@ -250,12 +251,6 @@ class C2meServerLevelActorThreadWiringTest {
         Object selector = annotationValue(injector, "method");
         if (selector instanceof List<?> list) assertEquals(List.of(expected), list);
         else assertEquals(expected, selector);
-    }
-
-    private static int occurrences(String text, String needle) {
-        int count = 0;
-        for (int at = 0; (at = text.indexOf(needle, at)) >= 0; at += needle.length()) count++;
-        return count;
     }
 
     private static String sha256(byte[] bytes) throws Exception {

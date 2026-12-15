@@ -50,6 +50,7 @@ import static com.axalotl.fabrolia.common.testsupport.TestAsm.referenceCompareIn
 import static com.axalotl.fabrolia.common.testsupport.TestAsm.typeCount;
 import static com.axalotl.fabrolia.common.testsupport.TestAsm.typeIndex;
 import static com.axalotl.fabrolia.common.testsupport.TestAsm.uniqueMethod;
+import static com.axalotl.fabrolia.common.testsupport.TestSources.occurrences;
 
 /** Compiled-bytecode pins for Main-membership/island-publication entity tracking. */
 class IslandEntityTrackingWiringTest {
@@ -1103,14 +1104,6 @@ class IslandEntityTrackingWiringTest {
     
 
     
-
-    private static int occurrences(String text, String needle) {
-        int count = 0;
-        for (int at = 0; (at = text.indexOf(needle, at)) >= 0; at += needle.length()) {
-            count++;
-        }
-        return count;
-    }
 
     private static boolean mixinTargets(ClassNode type, String internalName) {
         AnnotationNode mixin = annotation(type, "Lorg/spongepowered/asm/mixin/Mixin;");

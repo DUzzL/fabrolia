@@ -8,6 +8,8 @@ import java.nio.file.Path;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static com.axalotl.fabrolia.common.testsupport.TestSources.occurrences;
+import static com.axalotl.fabrolia.common.testsupport.TestSources.section;
 
 /** Pins lifecycle cuts to fixed receipt/state writes, never future callbacks. */
 final class RegionizedSuccessReceiptWiringTest {
@@ -139,23 +141,5 @@ final class RegionizedSuccessReceiptWiringTest {
     private static String source() throws Exception {
         return Files.readString(Path.of(
                 "src/main/java/com/axalotl/fabrolia/common/regions/RegionizedServer.java"));
-    }
-
-    private static int occurrences(String source, String needle) {
-        int count = 0;
-        int from = 0;
-        while ((from = source.indexOf(needle, from)) >= 0) {
-            count++;
-            from += needle.length();
-        }
-        return count;
-    }
-
-    private static String section(String source, String start, String end) {
-        int from = source.indexOf(start);
-        int to = source.indexOf(end, from + start.length());
-        assertTrue(from >= 0 && to > from,
-                () -> "source section not found: " + start + " .. " + end);
-        return source.substring(from, to);
     }
 }
