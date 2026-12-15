@@ -6,6 +6,30 @@ import static org.junit.jupiter.api.Assertions.*;
 
 class DetectorOrderClockTest {
     @Test
+    void logicalClockUsesOnlyMatchingPublishedGameTicks() {
+        var clock = new DetectorOrderClock();
+        var previous = new DetectorOrderClock.Sample(100, 5f, 1);
+        var current = new DetectorOrderClock.Sample(120, 10f, 2);
+
+        clock.publishLogicalFrame(200, previous);
+        for (long tick = 201; tick < 220; tick++) {
+            assertEquals(-1, DetectorOrderClock.logicalEpoch(tick));
+            clock.publishLogicalFrame(tick, current);
+        }
+        assertNull(clock.logicalSample(11));
+        assertSame(previous, clock.logicalSample(10));
+
+        clock.publishLogicalFrame(220, current);
+        clock.publishLogicalFrame(220, previous); // Frozen ticks cannot change an existing sample.
+        assertEquals(11, DetectorOrderClock.logicalEpoch(220));
+        assertSame(current, clock.logicalSample(11));
+        assertSame(previous, clock.logicalSample(10));
+
+        clock.publishLogicalFrame(360, current);
+        assertNull(clock.logicalSample(10)); // Missing history cannot be reconstructed from live inputs.
+    }
+
+    @Test
     void steadyFramesUseVanillaGameTimeModuloTwenty() {
         var clock = new DetectorOrderClock();
         var sample = new DetectorOrderClock.Sample(0, 0f, 0);
