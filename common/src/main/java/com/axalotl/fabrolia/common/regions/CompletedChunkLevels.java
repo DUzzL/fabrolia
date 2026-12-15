@@ -41,10 +41,24 @@ public final class CompletedChunkLevels {
         return new CompletedChunkLevels(new Long2ObjectOpenHashMap<>(), defaultLevel);
     }
 
+    /** On a region worker the last page lookup is memoized per thread: a published snapshot never changes. */
     public int get(long chunkPos) {
         int x = (int) chunkPos;
         int z = (int) (chunkPos >>> 32);
-        byte[] page = pages.get(pageKey(x, z));
+        long key = pageKey(x, z);
+        byte[] page;
+        if (Thread.currentThread() instanceof RegionWorkerThread worker) {
+            if (worker.levelsMemoSnapshot == this && worker.levelsMemoPageKey == key) {
+                page = worker.levelsMemoPage;
+            } else {
+                page = pages.get(key);
+                worker.levelsMemoSnapshot = this;
+                worker.levelsMemoPageKey = key;
+                worker.levelsMemoPage = page;
+            }
+        } else {
+            page = pages.get(key);
+        }
         return page == null ? defaultLevel : page[slot(x, z)];
     }
 

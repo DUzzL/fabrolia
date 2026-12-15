@@ -30,6 +30,18 @@ public final class RegionWorkerThread extends Thread {
     /** Carrier-local level lookup only. Never grants a spatial or session claim. */
     RegionizedServer unitRuntime;
 
+    /** Thread-confined memo of this worker's last {@code VisibleChunkReadSnapshot.get}: the snapshot, the key and
+     *  the holder it answered. A snapshot never changes, so the memo answers exactly as the snapshot does. */
+    public Object visibleMemoSnapshot;
+    public long visibleMemoKey;
+    public Object visibleMemoValue;
+
+    /** Thread-confined memo of this worker's last {@link CompletedChunkLevels#get} page lookup (snapshot, page key,
+     *  page or null); published snapshots never change. */
+    CompletedChunkLevels levelsMemoSnapshot;
+    long levelsMemoPageKey;
+    byte[] levelsMemoPage;
+
     /** Coordinator-confined: a member group can execute from dispatch until the exact join.
      * Queue-only groups do not contribute to EpochDomain.entityPending. */
     boolean islandDispatchInFlight;
