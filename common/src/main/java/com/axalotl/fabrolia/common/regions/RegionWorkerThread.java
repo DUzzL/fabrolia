@@ -42,6 +42,14 @@ public final class RegionWorkerThread extends Thread {
     long levelsMemoPageKey;
     byte[] levelsMemoPage;
 
+    /** Thread-confined: this worker's {@code RegionWorkerPool} causal step token (the pool's ThreadLocal on other
+     *  threads). */
+    Object causalStep;
+
+    /** Thread-confined: this worker's order-id execution state, created on first use by its owner (a ThreadLocal
+     *  there on other threads). Opaque here. */
+    Object orderExecution;
+
     /** Coordinator-confined: a member group can execute from dispatch until the exact join.
      * Queue-only groups do not contribute to EpochDomain.entityPending. */
     boolean islandDispatchInFlight;

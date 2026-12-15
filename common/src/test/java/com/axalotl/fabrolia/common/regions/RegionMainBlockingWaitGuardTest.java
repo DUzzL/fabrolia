@@ -83,6 +83,38 @@ final class RegionMainBlockingWaitGuardTest {
     }
 
     @Test
+    void workerKeepsItsCausalTokenInItsOwnFieldNotTheThreadLocal() throws Exception {
+        Field causalField = RegionWorkerPool.class.getDeclaredField("CAUSAL_STEP");
+        causalField.setAccessible(true);
+        @SuppressWarnings("unchecked")
+        ThreadLocal<Object> causal = (ThreadLocal<Object>) causalField.get(null);
+        Class<?> tokenType = Class.forName(RegionWorkerPool.class.getName() + "$StepToken");
+        var constructor = tokenType.getDeclaredConstructor(RegionWorkerPool.class);
+        constructor.setAccessible(true);
+        Object token = constructor.newInstance(new RegionWorkerPool(1));
+        Field active = tokenType.getDeclaredField("active");
+        active.setAccessible(true);
+        active.setBoolean(token, true);
+
+        AtomicReference<Boolean> viaField = new AtomicReference<>();
+        AtomicReference<Boolean> viaThreadLocal = new AtomicReference<>();
+        RegionWorkerThread worker = new RegionWorkerThread(() -> {
+            RegionWorkerThread self = (RegionWorkerThread) Thread.currentThread();
+            self.causalStep = token;
+            viaField.set(RegionWorkerPool.currentThreadHasLiveCausalStep());
+            self.causalStep = null;
+            causal.set(token);
+            viaThreadLocal.set(RegionWorkerPool.currentThreadHasLiveCausalStep());
+            causal.remove();
+        }, "fabrolia-test-causal-field");
+        worker.start();
+        worker.join(5_000L);
+        assertFalse(worker.isAlive());
+        assertEquals(Boolean.TRUE, viaField.get());
+        assertEquals(Boolean.FALSE, viaThreadLocal.get());
+    }
+
+    @Test
     void participantPublishesAndThrowsExactExistingWinnerBeforeContinuation()
             throws Exception {
         Field activeField = RegionScheduler.class.getDeclaredField("active");
