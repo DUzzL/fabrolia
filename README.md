@@ -182,15 +182,17 @@ published together with the map it copies, so a lookup answers from the map the
 server holds at that moment. Each publication of a new chunk map copies it once
 more.
 
-Island daylight detectors use the inputs of their shared 20-slot boundary: the
-slot of Main's frame with world time divisible by 20, with the inputs of that
-frame, as in vanilla. Inside the boundary slot, work of different islands does
-not run in vanilla's order. An island that misses a boundary refreshes on its
-next unit. Detectors outside island units, dimensions with positional sun
-angles and islands without a retained boundary sample use the wall-epoch gate.
-With `-Dfabrolia.landing=false` the boundary is the slot after Main's frame,
-one slot after the wall-epoch gate, so that a clock a function starts keeps its
-tick parity to the detectors. `-Dfabrolia.orderIdSlotDetectors=false` selects
+Island daylight detectors use the inputs of their shared 20-tick boundary:
+Main's inputs of the tick with world time divisible by 20, as in vanilla. An
+island reads them in its own unit of that tick, also while it runs behind Main.
+Inside the boundary tick, work of different islands does not run in vanilla's
+order. An island that misses a boundary refreshes on its next unit. Detectors
+outside island units, dimensions with positional sun angles and islands without
+a retained boundary sample use the wall-epoch gate. With
+`-Dfabrolia.landing=false` islands keep their own clocks and the boundary is a
+20-slot boundary of the wall-time grid: the slot after Main's frame with world
+time divisible by 20, one slot after the wall-epoch gate, so that a clock a
+function starts keeps its tick parity to the detectors. `-Dfabrolia.orderIdSlotDetectors=false` selects
 the wall-epoch gate for all detectors.
 
 `-Dfabrolia.orderIds=false` omits the order hooks and their debug commands.
@@ -214,10 +216,8 @@ their ID gap from 1 to 2. Measured rates are in the release notes.
    ticks pass before Main ranks the slot), or queue overflow leaves the
    affected items on native IDs, so a circuit decodes its native gap.
    Ranking these items in time would need the island to wait for Main.
-2. **Slot membership.** Each island takes a unit's slot from its own deadline on
-   the shared wall-time grid. Each island's deadlines keep the phase within the
-   tick period that its start or its last overload left, so two islands
-   usually start their units at different moments of one slot. When a
+2. **Slot membership.** A unit's slot is its game tick, so every island's unit
+   of one tick shares a slot, also while Main runs behind its schedule. When a
    transmitter's allocation lands in another slot than the receiver's two, no
    rank puts it between them and the receiver decodes the transmitter-off gap.
    Two triggers do that:
@@ -228,24 +228,28 @@ their ID gap from 1 to 2. Measured rates are in the release notes.
      its own next unit instead; when such work lands between the two islands'
      unit starts, one island reacts in that slot and the other in the next,
      and a clock started that way stays split while it runs.
-   - Islands on the same tick of their own clocks fall into adjacent slots
-     when a slot boundary lies between their phases, so a clock pair that
-     started on the same tick can run one slot apart.
+   - An island that lags Main by three ticks or more can find the slot of
+     its tick closed and takes the oldest open slot, together with later ticks
+     of other islands. An island that runs ahead of Main (a local sprint)
+     shares Main's tick in rounds. With `-Dfabrolia.landing=false` islands
+     keep their own clocks and take a unit's slot from their own deadline on
+     the shared wall-time grid; islands on the same tick then fall into
+     adjacent slots when a slot boundary lies between their deadline phases,
+     and a lagging Main splits one tick between the moments the islands start
+     it.
 
-   Circuits triggered by island daylight detectors are not affected in the
-   punctual state: detectors refresh by slot, so both ends start in one slot
-   whatever the phases. Re-anchored deadlines (rate change, sprint, pause,
-   lost ticks) and an island that reads the grid in the instant a global sprint
-   starts can still put one tick of two islands into adjacent slots. An area's
-   unit in a slot where it already ran (an island's second unit there, or the
-   first unit after a split or merge in its predecessor's last slot) ranks
-   after the first unit of every island there. In the tests, native IDs alone
-   decoded these circuits as off in most cycles, and order IDs never decoded a
-   cycle wrong whose native IDs were right. One deadline phase on the
-   grid for every island would remove the second trigger for punctual islands,
-   but it changes the island scheduler of every server and is not built. One
-   shared slot per tick in every case needs islands that agree on their tick,
-   that is, wait for each other beyond the bounded landing waits.
+   Circuits triggered by island daylight detectors are not affected while no
+   island lags: both ends refresh in the same tick and slot. On the wall-time
+   grid, re-anchored deadlines (rate change, sprint, pause, lost ticks) and an
+   island that reads the grid in the instant a global sprint starts can still
+   put one tick of two islands into adjacent slots. An area's unit in a slot
+   where it already ran (an island's second unit there, or the first unit
+   after a split or merge in its predecessor's last slot) ranks after the
+   first unit of every island there. In the tests, native IDs alone decoded
+   these circuits as off in most cycles, and order IDs never decoded a cycle
+   wrong whose native IDs were right. Ranking a lagging island's unit in its
+   own tick would need Main to keep that slot open for it, which delays the
+   ranks of every island.
 3. **Cross-island order inside a slot.** Ranks reorder allocations within a
    slot, but each island's records there keep an anchor at their first native
    ID; there is no single ID sequence across islands. A circuit that compares
@@ -253,7 +257,7 @@ their ID gap from 1 to 2. Measured rates are in the release notes.
    from the native one, because each island's IDs are corrected on their own.
    Gaps between items of one island follow vanilla's step, within the limits
    of 5 and one exception: when another island's unit of the previous slot
-   (a slot boundary lies between the two units' starts) is still allocating
+   (an island one tick behind) is still allocating
    while this island's unit runs, those allocations keep their native width
    inside this island's gaps, so two items of one island in one slot can see
    a gap wider than vanilla's by that count. In one tick loop no allocation of
@@ -301,7 +305,8 @@ their ID gap from 1 to 2. Measured rates are in the release notes.
    published it fixes its input: an island without a detector, or a detector
    island whose wait ran out, reads the input of the frame before the boundary.
    A change Main publishes after that read, still before the boundary, reaches
-   detectors at the following boundary, 20 slots later, on every island alike.
+   detectors at the following boundary, 20 ticks later (20 slots of the
+   wall-time grid with `-Dfabrolia.landing=false`), on every island alike.
    A seal is never replaced by a reader of an earlier boundary: if Main falls
    more than eight boundaries behind while islands are eight boundaries apart,
    the lagging island reads that boundary's live input without a seal, so its
@@ -314,8 +319,8 @@ their ID gap from 1 to 2. Measured rates are in the release notes.
    time crosses a multiple of 20, with the inputs live at that read. That need
    not be the boundary slot of grid detectors: with write landing off, grid
    detectors refresh one slot after Main's frame, while Main's own detectors
-   refresh inside it. The relation of world time to the slot grid also drifts
-   with missed or slow Main frames.
+   refresh inside it. On the wall-time grid the relation of world time to the
+   slots also drifts with missed or slow Main frames.
 
 ### Flat ticks and owner callbacks
 

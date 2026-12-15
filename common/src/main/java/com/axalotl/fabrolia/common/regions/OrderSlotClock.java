@@ -11,6 +11,9 @@ package com.axalotl.fabrolia.common.regions;
  * one island into one slot. Islands whose deadlines lie at different phases of the period can take
  * adjacent slots for one tick of their clocks (README limit 2). Global sprint has no wall grid: one
  * slot per Main frame, shared by every island, starting after any slot an island could have taken.
+ *
+ * <p>On Main's clock (the default) island units and detector epochs use game ticks instead
+ * ({@link OrderIds#islandSlot}); the grid then serves write landing's boundaries and traces.
  */
 final class OrderSlotClock {
     static final long SLOT_NANOS = 50_000_000L;

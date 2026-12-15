@@ -108,6 +108,11 @@ public final class MainClock {
     }
 
     static void resetForTest() {
+        reset();
+    }
+
+    /** A new server: nothing published yet. */
+    static void reset() {
         published = null;
     }
 

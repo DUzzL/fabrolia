@@ -22,9 +22,9 @@ public final class DetectorOrderClock {
         return Math.floorDiv(slot, 20L);
     }
 
-    long epochAt(long wallSlot) {
+    long epochAt(long slot) {
         Live current = live;
-        return current == null ? -1 : epoch(wallSlot + current.phase);
+        return current == null ? -1 : epoch(slot + current.phase);
     }
 
     /**
@@ -42,6 +42,15 @@ public final class DetectorOrderClock {
             return;
         }
         publish(wallSlot, frameSlot, mainWorldTime - 1, inputs, false);
+    }
+
+    /**
+     * On Main's clock epochs count game ticks: Main publishes the inputs of game tick {@code tick}
+     * before islands may run it, and an epoch takes the inputs of its first tick, the one divisible
+     * by 20, as vanilla's detectors sample at game time divisible by 20.
+     */
+    void publishGameTick(long tick, Sample inputs) {
+        publish(tick, tick, tick, inputs, Math.floorMod(tick, 20L) == 0);
     }
 
     /** {@code slotGameTime} is the game time of {@code frameSlot}'s tick. */
