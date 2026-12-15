@@ -175,10 +175,6 @@ public final class TestAsm {
         return callCount(method, Type.getInternalName(owner), name);
     }
 
-    public static int callCount(ClassNode type, String owner, String name) {
-        return type.methods.stream().mapToInt(method -> callCount(method, owner, name)).sum();
-    }
-
     public static int callCount(MethodNode method, String owner, String name, String desc) {
         int count = 0;
         for (AbstractInsnNode instruction : method.instructions) {

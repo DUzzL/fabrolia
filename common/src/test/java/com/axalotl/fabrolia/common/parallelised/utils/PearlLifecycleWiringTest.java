@@ -1,11 +1,7 @@
 package com.axalotl.fabrolia.common.parallelised.utils;
 
-import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
 
-import java.nio.file.Files;
-import java.nio.file.Path;
-import java.nio.file.Paths;
 import com.axalotl.fabrolia.common.testsupport.TestSources;
 
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -194,17 +190,5 @@ class PearlLifecycleWiringTest {
                         + "drop a stale landing, and keep the endermite spawn and teleport inside it");
         assertFalse(pearl.substring(route).contains("throw new IllegalStateException"),
                 "a lifecycle change before the queued landing is vanilla 'no teleport', not a fail-stop");
-    }
-
-    private static String resource(String relative) throws Exception {
-        Path root = Paths.get("").toAbsolutePath();
-        for (int i = 0; i < 6 && root != null; i++, root = root.getParent()) {
-            Path direct = root.resolve("src/main/resources").resolve(relative);
-            Path viaCommon = root.resolve("common/src/main/resources").resolve(relative);
-            if (Files.isRegularFile(direct)) return Files.readString(direct);
-            if (Files.isRegularFile(viaCommon)) return Files.readString(viaCommon);
-        }
-        Assumptions.assumeTrue(false, "resource tree not available");
-        throw new AssertionError("unreachable");
     }
 }
