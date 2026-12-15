@@ -45,7 +45,8 @@ import org.slf4j.LoggerFactory;
  * <p>Island detectors of one epoch share one input: the last one Main published before the
  * wall-slot boundary or, when an island reaches the boundary before Main, the live input at that
  * island's read, which fixes the epoch for its peers. Main never seals a future epoch itself.
- * The owner never waits.
+ * The owner never waits. On Main's clock slots and detector epochs count game ticks: a unit of
+ * tick U ranks in slot U, and its detectors read Main's input of the epoch's first tick.
  *
  * <p>Topology. A split fragment, a merge survivor and a new island rank like any island: by
  * round, then phase key. A unit admitted in the slot of its predecessors' last unit is that
@@ -119,6 +120,8 @@ public final class OrderIds {
         private long topologySlot = -1;
         private long topologyRound;
         private OrderIdResolver.Unit unit;
+        // On Main's clock: the game tick the unit ranks and reads detectors in, fixed at admission.
+        private long unitTick;
         private volatile boolean active;
         private volatile boolean parallel;
         private int phase;
@@ -246,6 +249,9 @@ public final class OrderIds {
             ? new LandingGate(new LandingGate.ServerEnv(clock)) : null;
 
     public OrderIds() {
+        // Main's published tick belongs to one server: a world opened after another in the same
+        // process (an integrated server) starts from its own game time.
+        MainClock.reset();
         if (landing != null) LandingGate.install(landing);
     }
     // The tick period read at the head of processPacketsAndTick, before queued packets can
@@ -336,9 +342,19 @@ public final class OrderIds {
     }
 
     public void finishWallTick() {
-        // Close against the wall slot at the end of the frame: an island admits no slot more
-        // than two behind the wall slot it reads, so nothing closed here can still be admitted.
-        resolver.advance(clock.frame().wallSlot(System.nanoTime()));
+        long slot = closingSlot(MainClock.ENABLED, MainClock.tick(), clock.frame(), System.nanoTime());
+        if (slot != Long.MIN_VALUE) resolver.advance(slot);
+    }
+
+    /**
+     * The slot Main closes against at the end of its frame. On Main's clock it is Main's published tick
+     * ({@code Long.MIN_VALUE} before the first publish: nothing closes); a unit of an island that lags
+     * Main by more than two ticks takes the oldest open slot ({@code admissibleSlot}). Otherwise it is the
+     * wall slot: an island admits no slot more than two behind the wall slot it reads, so nothing closed
+     * here can still be admitted.
+     */
+    static long closingSlot(boolean gameTicks, long mainTick, OrderSlotClock.Frame frame, long now) {
+        return gameTicks ? mainTick : frame.wallSlot(now);
     }
 
     private static IslandState state(IslandRegistry.PIsland island) {
@@ -435,15 +451,39 @@ public final class OrderIds {
 
     private IslandUnit admitIsland(IslandRegistry.PIsland island, IslandState state, LevelState level,
                                    OrderIdResolver.Lane lane, long startNanos) {
-        var frame = clock.frame();
         long deadline = island.nextDeadlineNanos;
-        long slot = frame == null ? 0 : frame.islandSlot(state.floor(),
+        state.unitTick = gameTick(island.domain.unitGameTime, MainClock.tick());
+        long slot = islandSlot(MainClock.ENABLED, clock.frame(), state.floor(), state.unitTick,
                 deadline == 0 ? startNanos : deadline, System.nanoTime());
         slot = resolver.admissibleSlot(slot);
         var unit = new IslandUnit(slot, level.dimension, island, state.sequence, level.token);
         unit.repeat = state.nextRound(slot);
         resolver.admit(lane, unit);
         return unit;
+    }
+
+    /**
+     * The slot of an island's unit, never before {@code floor}. On Main's clock (the default) a unit takes
+     * its game tick ({@link #gameTick}) as its slot: every island's unit of one tick shares a slot at
+     * whatever wall time it runs, as every block and entity of a tick runs inside Main's tick in vanilla.
+     * The wall grid split one tick of two islands across adjacent slots whenever Main lagged its schedule:
+     * each island clamped the stale deadline to the wall slot of its own start. Islands on their own
+     * clocks keep the wall grid.
+     */
+    static long islandSlot(boolean gameTicks, OrderSlotClock.Frame frame, long floor, long gameTick,
+                           long deadline, long now) {
+        if (gameTicks) return Math.max(floor, gameTick);
+        return frame == null ? 0 : frame.islandSlot(floor, deadline, now);
+    }
+
+    /**
+     * The tick a unit of {@code unitGameTime} ranks and reads detectors in on Main's clock: its own, but
+     * never past Main's published tick. An island Main does not gate (a local sprint) runs ahead of Main;
+     * its units share Main's tick in rounds, as they shared one wall slot, instead of holding slots and
+     * sealing detector epochs Main reaches only later.
+     */
+    static long gameTick(long unitGameTime, long mainTick) {
+        return mainTick == Long.MIN_VALUE ? unitGameTime : Math.min(unitGameTime, mainTick);
     }
 
     /** Called under the existing topology quiesce claims, before the new owners are armed. */
@@ -665,7 +705,13 @@ public final class OrderIds {
         // uses the same dimension/time inputs as the vanilla positional call.
         float angle = environment.getValue(EnvironmentAttributes.SUN_ANGLE, (Vec3) null, null);
         var inputs = new DetectorOrderClock.Sample(level.getDefaultClockTime(), angle, darkness);
-        clock.publishMainFrame(frame.wallSlot(System.nanoTime()), frame.slot(), IslandClock.wallTime(level), inputs);
+        if (MainClock.ENABLED) {
+            // Islands read the epoch of their unit's game tick (detectorEpoch). Main publishes a tick's
+            // inputs here, before it publishes the tick to the islands (LandingGate.levelPublished).
+            clock.publishGameTick(IslandClock.wallTime(level), inputs);
+        } else {
+            clock.publishMainFrame(frame.wallSlot(System.nanoTime()), frame.slot(), IslandClock.wallTime(level), inputs);
+        }
     }
 
     public static long detectorEpoch(ServerLevel level) {
@@ -673,8 +719,10 @@ public final class OrderIds {
         var island = currentIsland(level);
         // Write landing: this island holds a daylight detector, so it waits for detector samples (W4).
         if (LandingGate.DETECTORS && island != null) state(island).landing.detectorSeen = island.nextDeadlineNanos;
-        return island == null ? -1
-                : ((LevelAccess) level).fabrolia$levelOrder().detector.epochAt(state(island).unit.slot);
+        if (island == null) return -1;
+        var detector = ((LevelAccess) level).fabrolia$levelOrder().detector;
+        // The tick fixed at admission: Main may publish while an island it does not gate runs its unit.
+        return detector.epochAt(MainClock.ENABLED ? state(island).unitTick : state(island).unit.slot);
     }
 
     public static DetectorOrderClock.Sample detectorSample(ServerLevel level, long epoch) {

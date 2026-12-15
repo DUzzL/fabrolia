@@ -76,7 +76,7 @@ class OrderIdWiringTest {
         assertTrue(island.contains("if (!state.active) return null;"));
         String epoch = source.substring(source.indexOf("public static long detectorEpoch("),
                 source.indexOf("public static DetectorOrderClock.Sample detectorSample("));
-        assertTrue(epoch.contains("island == null ? -1"));
+        assertTrue(epoch.contains("if (island == null) return -1;"));
         String mixin = Files.readString(root.resolve(
                 "java/com/axalotl/fabrolia/common/mixin/orderid/DaylightOrderMixin.java"));
         String wrap = mixin.substring(mixin.indexOf("if (epoch < 0) {"), mixin.indexOf("DetectorEpochHolder holder"));
@@ -338,6 +338,7 @@ class OrderIdWiringTest {
         String source = Files.readString(root.resolve("java/com/axalotl/fabrolia/common/regions/OrderIds.java"));
         String publisher = source.substring(source.indexOf("public static void publishDetector("),
                 source.indexOf("public static long detectorEpoch("));
+        assertTrue(publisher.contains("clock.publishGameTick(IslandClock.wallTime(level), inputs);"));
         assertTrue(publisher.contains("clock.publishMainFrame(frame.wallSlot(System.nanoTime()), frame.slot(), "
                 + "IslandClock.wallTime(level), inputs);"));
         assertFalse(publisher.contains("clock.publish("));
