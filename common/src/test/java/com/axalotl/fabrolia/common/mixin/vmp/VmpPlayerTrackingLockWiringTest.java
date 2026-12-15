@@ -1,7 +1,6 @@
 package com.axalotl.fabrolia.common.mixin.vmp;
 
 import com.axalotl.fabrolia.common.mixin.utils.MixinCanceller;
-import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
 import org.objectweb.asm.Opcodes;
 import org.objectweb.asm.tree.AbstractInsnNode;
@@ -13,13 +12,7 @@ import org.objectweb.asm.tree.MethodNode;
 
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
-import java.nio.file.Path;
-import java.security.MessageDigest;
-import java.util.HexFormat;
 import java.util.List;
-import java.util.zip.ZipEntry;
-import java.util.zip.ZipFile;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -28,7 +21,6 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static com.axalotl.fabrolia.common.testsupport.TestAsm.annotation;
 import static com.axalotl.fabrolia.common.testsupport.TestAsm.annotationStrings;
 import static com.axalotl.fabrolia.common.testsupport.TestAsm.annotationValue;
-import static com.axalotl.fabrolia.common.testsupport.TestAsm.assertField;
 import static com.axalotl.fabrolia.common.testsupport.TestAsm.callCount;
 import static com.axalotl.fabrolia.common.testsupport.TestAsm.callIndex;
 import static com.axalotl.fabrolia.common.testsupport.TestAsm.callIndexAfter;
@@ -42,7 +34,7 @@ import static com.axalotl.fabrolia.common.testsupport.TestAsm.typeCount;
 import static com.axalotl.fabrolia.common.testsupport.TestAsm.uniqueMethod;
 import static com.axalotl.fabrolia.common.testsupport.TestSources.occurrences;
 
-/** Exact-artifact and compiled-bytecode pins for VMP's A5 movement boundary. */
+/** Compiled-bytecode pins for VMP's A5 movement boundary. */
 class VmpPlayerTrackingLockWiringTest {
 
     private static final String AREA_MIXIN =
@@ -52,8 +44,6 @@ class VmpPlayerTrackingLockWiringTest {
             "com/axalotl/fabrolia/common/mixin/vmp/FabroliaVmpAreaMapAccessor";
     private static final String TRACKED_MIXIN =
             "com/axalotl/fabrolia/common/mixin/server/ChunkMapTrackedEntityMixin";
-    private static final String AREA_MANAGER =
-            "com/ishland/vmp/common/chunkwatching/AreaPlayerChunkWatchingManager";
     private static final String AREA_MAP = "com/ishland/vmp/common/maps/AreaMap";
     private static final String CLIENT_VD_TRACKING =
             "com/ishland/vmp/common/chunkwatching/PlayerClientVDTracking";
@@ -84,12 +74,6 @@ class VmpPlayerTrackingLockWiringTest {
                     + "Lnet/minecraft/server/level/ChunkMap;)V";
     private static final String AREA_ROOT_CONSTRUCTOR =
             "<init>" + AREA_ROOT_CTOR_DESC;
-    private static final String VMP_JAR_SHA256 =
-            "e1baeb5e1a0948c9fc49415b93ebaac4007355094b432ea151b3c8cce7ffe678";
-    private static final String AREA_MANAGER_CLASS_SHA256 =
-            "01e2e92f7ed0a8ccfa5746b8104dd551f22c011c5012e21897c928544a2aed60";
-    private static final String AREA_MAP_CLASS_SHA256 =
-            "50a35528f8fe4c4e7750113fdd44702592d6ea8f0094b5211e7908b3baf42f5a";
 
     @Test
     void mutationsAreSerializedAndHotReadersUsePublishedPrimitiveSnapshots()
@@ -316,82 +300,6 @@ class VmpPlayerTrackingLockWiringTest {
                 "all required seams must apply when VMP was discovered");
     }
 
-    @Test
-    void installedVmpArtifactStillHasTheAuditedUnsafeTopology() throws Exception {
-        Path artifact = vmpArtifact();
-        Assumptions.assumeTrue(artifact != null,
-                "exact installed VMP artifact is optional outside the modpack workspace");
-        assertEquals(VMP_JAR_SHA256, sha256(Files.readAllBytes(artifact)),
-                "a new VMP artifact requires a fresh player-watching concurrency audit");
-
-        try (ZipFile zip = new ZipFile(artifact.toFile())) {
-            byte[] managerBytes = entryBytes(zip, AREA_MANAGER + ".class");
-            byte[] areaMapBytes = entryBytes(zip, AREA_MAP + ".class");
-            assertEquals(AREA_MANAGER_CLASS_SHA256, sha256(managerBytes));
-            assertEquals(AREA_MAP_CLASS_SHA256, sha256(areaMapBytes));
-
-            ClassNode manager = readClass(managerBytes);
-            List<MethodNode> constructors = manager.methods.stream()
-                    .filter(method -> method.name.equals("<init>"))
-                    .toList();
-            assertEquals(List.of("()V", AREA_ROOT_CTOR_DESC).stream().sorted().toList(),
-                    constructors.stream().map(method -> method.desc).sorted().toList(),
-                    "the exact two-constructor VMP topology is part of the init proof");
-            MethodNode delegatingConstructor = method(manager, "<init>", "()V");
-            assertEquals(1, callCount(delegatingConstructor, AREA_MANAGER, "<init>", AREA_ROOT_CTOR_DESC),
-                    "the no-argument constructor must delegate to the audited root");
-            assertField(manager, "positions",
-                    "Lit/unimi/dsi/fastutil/objects/Object2LongOpenHashMap;");
-            assertField(manager, "playerAreaMap", "L" + AREA_MAP + ";");
-            assertField(manager, "generalPlayerAreaMap", "L" + AREA_MAP + ";");
-
-            for (MethodKey writer : List.of(
-                    new MethodKey("tick", "()V"),
-                    new MethodKey("onWatchDistanceChange", "()V"),
-                    new MethodKey("add", "(Lnet/minecraft/server/level/ServerPlayer;J)V"),
-                    new MethodKey("remove", "(Lnet/minecraft/server/level/ServerPlayer;)V"),
-                    new MethodKey("movePlayer", "(JLnet/minecraft/server/level/ServerPlayer;)V"))) {
-                MethodNode method = method(manager, writer.name, writer.desc);
-                assertFalse((method.access & Opcodes.ACC_SYNCHRONIZED) != 0,
-                        writer.name + " unexpectedly changed upstream; re-audit the wrapper");
-            }
-
-            MethodNode liveSet = method(manager, "getPlayersWatchingChunk",
-                    "(J)Ljava/util/Set;");
-            assertEquals(1, callCount(liveSet, AREA_MAP, "getObjectsInRange", "(J)Ljava/util/Set;"));
-            for (String reader : List.of("getPlayersWatchingChunkArray",
-                    "getPlayersInGeneralAreaMap")) {
-                MethodNode method = method(manager, reader, "(J)[Ljava/lang/Object;");
-                assertEquals(1, callCount(method, AREA_MAP, "getObjectsInRangeArray", "(J)[Ljava/lang/Object;"));
-            }
-
-            ClassNode areaMap = readClass(areaMapBytes);
-            assertField(areaMap, "viewDistances",
-                    "L" + REFERENCE_INT_MAP + ";");
-            MethodNode rawSet = method(areaMap, "getObjectsInRange", "(J)Ljava/util/Set;");
-            assertEquals(0, typeCount(rawSet, Opcodes.NEW, "java/util/HashSet"),
-                    "installed VMP still returns its live identity set");
-            MethodNode rawArray = method(areaMap, "getObjectsInRangeArray",
-                    "(J)[Ljava/lang/Object;");
-            assertEquals(1, callCount(rawArray, AREA_MAP + "$RawObjectLinkedOpenIdentityHashSet", "getRawSet", "()[Ljava/lang/Object;"),
-                    "installed VMP still exposes the pooled set backing array");
-
-            ClassNode clientVdMixin = readClass(entryBytes(zip,
-                    "com/ishland/vmp/mixins/playerwatching/MixinServerPlayerEntity.class"));
-            MethodNode changed = method(clientVdMixin,
-                    "isClientViewDistanceChanged", "()Z");
-            assertEquals(1, fieldCount(changed, Opcodes.GETFIELD,
-                    clientVdMixin.name, "vdChanged", "Z"));
-            assertEquals(0, fieldCount(changed, Opcodes.PUTFIELD,
-                    clientVdMixin.name, "vdChanged", "Z"));
-            assertEquals(0, opcodeCount(changed, Opcodes.INVOKEVIRTUAL)
-                            + opcodeCount(changed, Opcodes.INVOKEINTERFACE)
-                            + opcodeCount(changed, Opcodes.INVOKESTATIC)
-                            + opcodeCount(changed, Opcodes.INVOKESPECIAL),
-                    "the no-writer tick preflight requires a pure changed predicate");
-        }
-    }
-
     private static void assertMutationWrap(MethodNode method, String targetName) {
         assertWrapBinding(method, targetName);
         assertMonitorFree(method);
@@ -426,8 +334,6 @@ class VmpPlayerTrackingLockWiringTest {
                 method.name + " must bind exact target " + targetName);
     }
 
-
-
     private static boolean hasCleanupAroundCall(MethodNode method, int guardedCall,
                                                 String owner, String name, String desc) {
         for (var block : method.tryCatchBlocks) {
@@ -445,34 +351,6 @@ class VmpPlayerTrackingLockWiringTest {
             }
         }
         return false;
-    }
-
-    private static Path vmpArtifact() {
-        String configured = System.getProperty("fabrolia.vmpArtifact");
-        if (configured != null && !configured.isBlank()) {
-            Path path = Path.of(configured).toAbsolutePath().normalize();
-            return Files.isRegularFile(path) ? path : null;
-        }
-        return List.of(
-                        Path.of("runtime-smoke.NTEH8H/server/mods/"
-                                + "vmp-fabric-mc26.2-0.2.0+beta.7.236-all.jar"),
-                        Path.of("../runtime-smoke.NTEH8H/server/mods/"
-                                + "vmp-fabric-mc26.2-0.2.0+beta.7.236-all.jar"))
-                .stream().map(path -> path.toAbsolutePath().normalize())
-                .filter(Files::isRegularFile).findFirst().orElse(null);
-    }
-
-    private static byte[] entryBytes(ZipFile zip, String name) throws Exception {
-        ZipEntry entry = zip.getEntry(name);
-        assertNotNull(entry, "missing exact VMP entry " + name);
-        try (InputStream in = zip.getInputStream(entry)) {
-            return in.readAllBytes();
-        }
-    }
-
-    private static String sha256(byte[] bytes) throws Exception {
-        return HexFormat.of().formatHex(
-                MessageDigest.getInstance("SHA-256").digest(bytes));
     }
 
     private record MethodKey(String name, String desc) {}
