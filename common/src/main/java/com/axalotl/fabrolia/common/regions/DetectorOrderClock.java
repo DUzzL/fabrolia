@@ -22,6 +22,21 @@ public final class DetectorOrderClock {
         return Math.floorDiv(slot, 20L);
     }
 
+    /** Logical cadence is independent of wall-slot admissions or the real-time tick rate. */
+    static long logicalEpoch(long gameTime) {
+        return gameTime >= 0 && gameTime % 20L == 0 ? gameTime / 20L : -1;
+    }
+
+    void publishLogicalFrame(long gameTime, Sample inputs) {
+        long epoch = logicalEpoch(gameTime);
+        if (epoch >= 0) store(epoch, inputs);
+    }
+
+    Sample logicalSample(long epoch) {
+        EpochSample entry = history.get((int) epoch & (HISTORY - 1));
+        return entry != null && entry.epoch == epoch ? entry.sample : null;
+    }
+
     long epochAt(long wallSlot) {
         Live current = live;
         return current == null ? -1 : epoch(wallSlot + current.phase);

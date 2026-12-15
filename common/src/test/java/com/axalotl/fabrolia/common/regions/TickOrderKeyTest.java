@@ -26,6 +26,19 @@ class TickOrderKeyTest {
     }
 
     @Test
+    void blockEventDepthBreaksTiesBetweenParentsOnDifferentIslands() {
+        long prefix = TickOrderKey.prefix(10, OrderIds.BLOCK_TICKS, 1, 0);
+        var shallower = new TickOrderKey.Stamp(prefix, 0, 12, 1, 8);
+        var deeper = new TickOrderKey.Stamp(prefix, 0, 1, 2, 8);
+        var child = new TickOrderKey.Stamp(prefix, 0, 0);
+
+        assertTrue(new TickOrderKey.Tag(child, shallower, 20)
+                .compareTo(new TickOrderKey.Tag(child, deeper, 10)) < 0);
+        assertTrue(deeper.hasRecentBlockEvent(8 + TickOrderKey.MAX_AGE));
+        assertFalse(deeper.hasRecentBlockEvent(9 + TickOrderKey.MAX_AGE));
+    }
+
+    @Test
     void lowerPhaseWithinARoundKeepsItsMonotoneSchedulingPrefixAndParentOrder() {
         long higher = TickOrderKey.prefix(10, OrderIds.BLOCK_TICKS, 3, 0);
         long lower = TickOrderKey.prefix(10, OrderIds.BLOCK_TICKS, 1, 0);

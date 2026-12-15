@@ -144,6 +144,18 @@ Async island units assign item order IDs automatically. Only the resting-item
 movement gate reads the corrected ID. Native entity IDs, experience orbs and
 scheduled tick execution retain their usual behavior.
 
+With default pacing and detector write landing, the item order resolver uses
+game ticks as its slots. Units from different islands can join the same slot
+until Main closes admission three game ticks later. Work arriving after
+closure keeps its native IDs. Disabling Main-clock pacing or detector write
+landing keeps the wall-time slot clock.
+
+The default resolver carries the depth of a piston event through its follow-up
+scheduled ticks. When circuits use successive block events to stagger drops
+within a tick, the resolver can use that depth instead of relying only on local
+sequence numbers. The event queues and scheduled ticks still run on their
+own island workers.
+
 Within a slot, ranking replaces the placement of eligible foreign allocations
 and preserves native gaps left by other allocations. Consecutive units of the
 same island in a slot share an anchor, and the island's next slot continues
@@ -191,21 +203,19 @@ published together with the map it copies, so a lookup answers from the map the
 server holds at that moment. Each publication of a new chunk map copies it once
 more.
 
-Island daylight detectors use the inputs of their shared 20-slot boundary: the
-slot of Main's frame with world time divisible by 20, with the inputs of that
-frame, as in vanilla. An island holding a detector waits for those inputs (see
-write landing). Inside the boundary slot, work of different islands does not
-run in vanilla's order. An island ahead of or behind the grid reads the
-boundary at another tick of its own clock. An input published after a boundary
-reaches the next refresh. An island that reaches a boundary before Main has
-published it (a detector island whose wait ran out) fixes that boundary's
-input for every island with the input live at its read. An island that misses a boundary refreshes on
-its next unit. Detectors outside island units, dimensions with positional sun
-angles and islands without a retained boundary sample use the wall-epoch gate.
-With `-Dfabrolia.landing=false` the boundary is the slot after Main's frame,
-one slot after the wall-epoch gate, so that a clock a function starts keeps its
-tick parity to the detectors. `-Dfabrolia.orderIdSlotDetectors=false` selects
-the wall-epoch gate for all detectors.
+With default pacing, island daylight detectors sample on game ticks divisible
+by 20, using the inputs Main published for that level and tick. A slow server
+frame can delay a refresh in real time while preserving its position in the
+game tick sequence. An island can wait for its level's input through write
+landing. A refresh whose exact sample is unavailable or older than the eight
+retained boundaries is skipped. Detectors outside island units use vanilla's
+gate. Island detectors in dimensions with positional sun angles use the
+wall-epoch gate.
+
+Disabling Main-clock pacing or detector write landing restores wall-slot
+sampling. With `-Dfabrolia.landing=false` its boundary is the slot after Main's
+frame. `-Dfabrolia.orderIdSlotDetectors=false` selects the wall-epoch gate for
+island detectors.
 
 `-Dfabrolia.orderIds=false` omits the order hooks and their debug commands.
 With order IDs enabled, `/fabrolia regions debug orderids` reports resolver
@@ -229,8 +239,14 @@ their ID gap from 1 to 2. Measured rates are in the release notes.
    ticks pass before Main ranks the slot), or queue overflow leaves the
    affected items on native IDs, so a circuit decodes its native gap.
    Ranking these items in time would need the island to wait for Main.
-2. **Slot membership.** Each island takes a unit's slot from its own deadline on
-   the shared wall-time grid. Each island's deadlines keep the phase within the
+2. **Slot membership.** With default pacing, a unit's slot is its game tick.
+   Work that reaches the resolver after admission closes uses native IDs.
+   A write that reaches two islands on different game ticks can still split a
+   circuit's allocations across slots. A unit after a split or merge can share
+   a tick with its predecessor, in which case it ranks after the predecessor.
+
+   In wall-time mode each island takes a unit's slot from its own deadline on
+   the shared grid. Each island's deadlines keep the phase within the
    tick period that its start or its last overload left, so two islands
    usually start their units at different moments of one slot. When a
    transmitter's allocation lands in another slot than the receiver's two, no
@@ -247,16 +263,14 @@ their ID gap from 1 to 2. Measured rates are in the release notes.
      when a slot boundary lies between their phases, so a clock pair that
      started on the same tick can run one slot apart.
 
-   Circuits triggered by island daylight detectors are not affected in the
-   punctual state: detectors refresh by slot, so both ends start in one slot
+   In wall-time mode, punctual island daylight detectors refresh by slot,
+   so both ends start in one slot
    whatever the phases. Re-anchored deadlines (rate change, sprint, pause,
    lost ticks) and an island that reads the grid in the instant a global sprint
    starts can still put one tick of two islands into adjacent slots. An area's
    unit in a slot where it already ran (an island's second unit there, or the
    first unit after a split or merge in its predecessor's last slot) ranks
-   after the first unit of every island there. In the tests, native IDs alone
-   decoded these circuits as off in most cycles, and order IDs never decoded a
-   cycle wrong whose native IDs were right. One deadline phase on the
+   after the first unit of every island there. One deadline phase on the
    grid for every island would remove the second trigger for punctual islands,
    but it changes the island scheduler of every server and is not built. One
    shared slot per tick in every case needs islands that agree on their tick,
@@ -267,8 +281,8 @@ their ID gap from 1 to 2. Measured rates are in the release notes.
    IDs of items from two islands can see a gap that differs from vanilla's and
    from the native one, because each island's IDs are corrected on their own.
    Gaps between items of one island follow vanilla's step, within the limits
-   of 5 and one exception: when another island's unit of the previous slot
-   (a slot boundary lies between the two units' starts) is still allocating
+   of 5 and one exception: when another island's unit of the previous slot is
+   still allocating
    while this island's unit runs, those allocations keep their native width
    inside this island's gaps, so two items of one island in one slot can see
    a gap wider than vanilla's by that count. In one tick loop no allocation of
@@ -286,14 +300,12 @@ their ID gap from 1 to 2. Measured rates are in the release notes.
    vanilla. Periodic loads on several islands whose allocations share a slot
    with a circuit's records then put other allocation counts between the
    receiver's records than vanilla, where vanilla's equal counts cancel, and
-   the receiver decodes a wrong bit in some cycles; with the second trigger
-   of 2 and the exception of 3 the same can happen to loads started in one
+   the receiver decodes a wrong bit in some cycles. With the exception in 3,
+   the same can happen to loads started in one
    tick. Which cycles, and how many, changes from run to run, and the decoded
    values can be ones vanilla never shows. Loads that one function starts so
    that they allocate on other ticks than the circuit decoded like vanilla in
-   the tests. The same offset makes an island read the detector boundary at
-   another tick of its own clock. Equal offsets would need islands that wait
-   or skip ticks.
+   the tests. Equal offsets would need islands that wait or skip ticks.
 5. **Rotated anchors and the step between slots.** An item that read its
    movement gate while its rank was pending keeps that phase. When the in-slot
    gap then needs another phase for its island's first record in the slot, the
@@ -312,7 +324,7 @@ their ID gap from 1 to 2. Measured rates are in the release notes.
    flip a decision the item already acted on, taking the rotation over an early
    read would flip that read, and waiting for the earlier slot would make one
    slot wait for another.
-6. **Detector seal.** An island that reaches a detector boundary before Main
+6. **Detector seal with wall-slot sampling.** An island that reaches a detector boundary before Main
    published it fixes its input: an island without a detector, or a detector
    island whose wait ran out, reads the input of the frame before the boundary.
    A change Main publishes after that read, still before the boundary, reaches
@@ -323,7 +335,7 @@ their ID gap from 1 to 2. Measured rates are in the release notes.
    detectors of that boundary can read different inputs. These guarantees hold
    only within the eight retained boundaries. One input per boundary without
    an unbounded wait for Main means the first reader decides.
-7. **Wall-gate detectors.** Detectors outside island units, without a retained
+7. **Wall-gate detectors.** Island detectors without a retained wall-slot
    boundary sample, in dimensions with positional sun angles or with
    `-Dfabrolia.orderIdSlotDetectors=false` refresh when their own read of world
    time crosses a multiple of 20, with the inputs live at that read. That need

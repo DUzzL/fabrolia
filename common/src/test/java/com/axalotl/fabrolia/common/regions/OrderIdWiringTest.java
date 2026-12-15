@@ -62,6 +62,18 @@ class OrderIdWiringTest {
     }
 
     @Test
+    void defaultResolverUsesTheIslandGameTickAndClosesAgainstMainGameTime() throws Exception {
+        Path root = Path.of("src/main");
+        if (!Files.isDirectory(root)) root = Path.of("common").resolve(root);
+        String source = Files.readString(root.resolve("java/com/axalotl/fabrolia/common/regions/OrderIds.java"));
+        assertTrue(source.contains("if (unit.rejected && !logicalOrderClock())"));
+        assertTrue(source.contains("if (logical) {\n            slot = island.domain.unitGameTime;\n        } else {"));
+        assertTrue(source.contains("if (logical && slot < state.floor()) unit.fail();"));
+        assertTrue(source.contains("long publishedTick = MainClock.tick();\n"
+                + "            if (publishedTick != Long.MIN_VALUE) resolver.advance(publishedTick);"));
+    }
+
+    @Test
     void mainAndAuxiliaryThreadsHaveNoIslandOrderAndDetectorsOutsideUnitsKeepTheBaselineGate() throws Exception {
         Path root = Path.of("src/main");
         if (!Files.isDirectory(root)) root = Path.of("common").resolve(root);
@@ -74,7 +86,7 @@ class OrderIdWiringTest {
         assertTrue(island.contains("if (!state.active) return null;"));
         String epoch = source.substring(source.indexOf("public static long detectorEpoch("),
                 source.indexOf("public static DetectorOrderClock.Sample detectorSample("));
-        assertTrue(epoch.contains("island == null ? -1"));
+        assertTrue(epoch.contains("if (island == null) return USE_LEGACY_DETECTOR;"));
         String mixin = Files.readString(root.resolve(
                 "java/com/axalotl/fabrolia/common/mixin/orderid/DaylightOrderMixin.java"));
         String wrap = mixin.substring(mixin.indexOf("if (epoch < 0) {"), mixin.indexOf("DetectorEpochHolder holder"));
@@ -372,14 +384,15 @@ class OrderIdWiringTest {
         String mixin = Files.readString(mixinSource("LevelOrderMixin.java"));
         assertTrue(mixin.contains("args = \"stringValue=tickPending\""));
         assertTrue(mixin.contains("OrderIds.publishDetector((ServerLevel) (Object) this)"));
-        // The world time read after tickTime is Main's frame time; the clock maps it to the slot's tick.
+        // Both publication paths use the game time after vanilla's tickTime phase.
         Path root = Path.of("src/main");
         if (!Files.isDirectory(root)) root = Path.of("common").resolve(root);
         String source = Files.readString(root.resolve("java/com/axalotl/fabrolia/common/regions/OrderIds.java"));
         String publisher = source.substring(source.indexOf("public static void publishDetector("),
                 source.indexOf("public static long detectorEpoch("));
-        assertTrue(publisher.contains("clock.publishMainFrame(frame.wallSlot(System.nanoTime()), frame.slot(), "
-                + "IslandClock.wallTime(level), inputs);"));
+        assertTrue(publisher.contains("long wallTime = IslandClock.wallTime(level);"));
+        assertTrue(publisher.contains("clock.publishLogicalFrame(wallTime, inputs);"));
+        assertTrue(publisher.contains("clock.publishMainFrame(frame.wallSlot(System.nanoTime()), frame.slot(), wallTime, inputs);"));
         assertFalse(publisher.contains("clock.publish("));
     }
 

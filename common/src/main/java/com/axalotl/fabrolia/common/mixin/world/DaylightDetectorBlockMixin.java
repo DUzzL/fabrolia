@@ -36,8 +36,9 @@ public abstract class DaylightDetectorBlockMixin {
             Level lvl, net.minecraft.core.BlockPos pos,
             net.minecraft.world.level.block.state.BlockState state,
             net.minecraft.world.level.block.entity.DaylightDetectorBlockEntity be) {
-        if (!(level instanceof net.minecraft.server.level.ServerLevel sl)) {
-            return original.call(level); // client-side ticker: vanilla gate
+        if (!(level instanceof net.minecraft.server.level.ServerLevel sl)
+                || com.axalotl.fabrolia.common.regions.IslandClock.contextTime() < 0) {
+            return original.call(level); // client and global server ticks use vanilla's gate.
         }
         // wallTime unwraps DerivedLevelData, so NETHER/END detectors get the
         // wall-epoch reference too (the earlier RawGameTime-instanceof
