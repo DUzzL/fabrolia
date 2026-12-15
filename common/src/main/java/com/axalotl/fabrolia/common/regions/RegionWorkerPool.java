@@ -42,6 +42,21 @@ public final class RegionWorkerPool {
      *  2026-10-25 profile). */
     private static final ThreadLocal<StepToken> CAUSAL_STEP = new ThreadLocal<>();
 
+    /** This thread's causal step. A region worker keeps it in a plain field (a ThreadLocal probe on every admitted
+     *  body cost about 2 % of island worker time); every other thread uses {@link #CAUSAL_STEP}. */
+    private static StepToken causalStep() {
+        return Thread.currentThread() instanceof RegionWorkerThread worker
+                ? (StepToken) worker.causalStep : CAUSAL_STEP.get();
+    }
+
+    private static void setCausalStep(StepToken token) {
+        if (Thread.currentThread() instanceof RegionWorkerThread worker) {
+            worker.causalStep = token;
+        } else {
+            CAUSAL_STEP.set(token);
+        }
+    }
+
     private final Thread[] workers;
     private volatile boolean running;
     private boolean accepting;
@@ -293,7 +308,7 @@ public final class RegionWorkerPool {
                 throw new IllegalStateException(
                         "success-only body lost its accepted generation permit");
             }
-            previousAuthority = CAUSAL_STEP.get();
+            previousAuthority = causalStep();
             authorityScopeAttempted = true;
             installExternalCausalAuthority(permit, previousAuthority);
             body.run();
@@ -346,7 +361,7 @@ public final class RegionWorkerPool {
                 throw new IllegalStateException(
                         "success-only body lost its accepted generation permit");
             }
-            previousAuthority = CAUSAL_STEP.get();
+            previousAuthority = causalStep();
             authorityScopeAttempted = true;
             installExternalCausalAuthority(permit, previousAuthority);
             result = body.getAsBoolean();
@@ -392,7 +407,7 @@ public final class RegionWorkerPool {
     /** Atomic fatal-vs-entry cut for a body already owned by one live causal step. */
     private void beginCausalSuccessBodyIfHealthy(StepToken authority) {
         if (authority == null || authority.owner != this || !authority.active
-                || CAUSAL_STEP.get() != authority) {
+                || causalStep() != authority) {
             FailStops.<RuntimeException>rethrow(publishAndSelectFatal(
                     new IllegalStateException(
                             "causal success-only body lost its enclosing pool step")));
@@ -412,7 +427,7 @@ public final class RegionWorkerPool {
     private Throwable finishCausalSuccessBody(StepToken authority, Throwable primary) {
         Throwable result = primary;
         if (authority == null || authority.owner != this || !authority.active
-                || CAUSAL_STEP.get() != authority) {
+                || causalStep() != authority) {
             result = FailStops.mergeFailureCapped(result, new IllegalStateException(
                     "causal success-only body escaped its enclosing pool step"));
         }
@@ -435,11 +450,11 @@ public final class RegionWorkerPool {
             throw new IllegalStateException(
                     "synchronous success body crossed active pool generations");
         }
-        CAUSAL_STEP.set(authority);
+        setCausalStep(authority);
     }
 
     private static void restoreCausalAuthority(StepToken previousAuthority) {
-        CAUSAL_STEP.set(previousAuthority);
+        setCausalStep(previousAuthority);
     }
 
     boolean isTerminated() {
@@ -844,7 +859,7 @@ public final class RegionWorkerPool {
      */
     Runnable wrapCausalHandoff(Runnable body) {
         if (body == null) throw new NullPointerException("body");
-        StepToken token = CAUSAL_STEP.get();
+        StepToken token = causalStep();
         synchronized (lifecycleLock) {
             if (token == null || token.owner != this || !token.active) {
                 throw new IllegalStateException(
@@ -856,7 +871,7 @@ public final class RegionWorkerPool {
             boolean previousRead = false;
             Throwable failure = null;
             try {
-                previous = CAUSAL_STEP.get();
+                previous = causalStep();
                 previousRead = true;
                 if (previous != null && previous != token) {
                     throw new IllegalStateException(
@@ -871,7 +886,7 @@ public final class RegionWorkerPool {
             }
             if (previousRead) {
                 try {
-                    CAUSAL_STEP.set(previous);
+                    setCausalStep(previous);
                 } catch (Throwable cleanup) {
                     failure = publishAndSelectFatal(
                             FailStops.mergeFailureCapped(failure, cleanup));
@@ -2509,7 +2524,7 @@ public final class RegionWorkerPool {
             boolean authorityPublished = false;
             try {
                 if (causalExecution) {
-                    previous = CAUSAL_STEP.get();
+                    previous = causalStep();
                     if (previous != null && previous.owner != RegionWorkerPool.this) {
                         throw new IllegalStateException(
                                 "tracked foreign executor crossed pool generations");
@@ -2519,7 +2534,7 @@ public final class RegionWorkerPool {
                         executionAuthority.active = true;
                         authorityPublished = true;
                     }
-                    CAUSAL_STEP.set(executionAuthority);
+                    setCausalStep(executionAuthority);
                 }
                 body.run();
                 // RegionTaskFanIn records helper failure so its coordinator can
@@ -2532,7 +2547,7 @@ public final class RegionWorkerPool {
             } finally {
                 if (causalExecution) {
                     try {
-                        CAUSAL_STEP.set(previous);
+                        setCausalStep(previous);
                     } catch (Throwable cleanup) {
                         failure = publishAndSelectFatal(
                                 FailStops.mergeFailureCapped(failure, cleanup));
@@ -3583,7 +3598,7 @@ public final class RegionWorkerPool {
             }
             boolean worked = false;
             try {
-                CAUSAL_STEP.set(step);
+                setCausalStep(step);
                 me.outbound.open();
                 pollRetainedUnit(step, me, timerOnly);
                 if (!timerOnly) worked = workOnce(me, true);
@@ -3610,7 +3625,7 @@ public final class RegionWorkerPool {
                         synchronized (lifecycleLock) {
                             step.active = false;
                         }
-                        CAUSAL_STEP.set(null);
+                        setCausalStep(null);
                         me.finishIslandHeadStep(stepFailure != null ? stepFailure : fatalFailure);
                     }
                 } catch (Throwable cleanup) {
@@ -3632,7 +3647,7 @@ public final class RegionWorkerPool {
                         activeSteps.decrementAndGet();
                         signalLifecycleWaiters();
                     }
-                    if (!handoff) CAUSAL_STEP.set(null);
+                    if (!handoff) setCausalStep(null);
                     if (wakeHead) wake(1);
                 }
             }
@@ -3755,7 +3770,7 @@ public final class RegionWorkerPool {
     }
 
     private boolean hasLiveCausalStepLocked() {
-        StepToken token = CAUSAL_STEP.get();
+        StepToken token = causalStep();
         return token != null && token.owner == this && token.active;
     }
 
@@ -3766,7 +3781,7 @@ public final class RegionWorkerPool {
      * thread class alone therefore cannot replace this check.
      */
     static boolean currentThreadHasLiveCausalStep() {
-        StepToken token = CAUSAL_STEP.get();
+        StepToken token = causalStep();
         if (token == null) return false;
         synchronized (token.owner.lifecycleLock) {
             return token.active;
@@ -3789,7 +3804,7 @@ public final class RegionWorkerPool {
      * until that representation and this token retire.
      */
     static RegionWorkerPool currentThreadCausalOwnerOrNull() {
-        StepToken token = CAUSAL_STEP.get();
+        StepToken token = causalStep();
         return token != null && token.active ? token.owner : null;
     }
 
@@ -3804,7 +3819,7 @@ public final class RegionWorkerPool {
 
     /** Same-thread lookup used by the pool methods after scheduler causal routing. */
     private StepToken currentThreadCausalStepForThisPoolOrNull() {
-        StepToken token = CAUSAL_STEP.get();
+        StepToken token = causalStep();
         return token != null && token.owner == this && token.active ? token : null;
     }
 

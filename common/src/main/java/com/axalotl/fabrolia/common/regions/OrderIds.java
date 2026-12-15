@@ -73,6 +73,20 @@ public final class OrderIds {
 
     private static final ThreadLocal<Execution> EXECUTION = ThreadLocal.withInitial(Execution::new);
 
+    /** This thread's execution state. A region worker keeps it in a plain field (the ThreadLocal probe per entity
+     *  tick source cost about 1 % of island worker time); every other thread uses {@link #EXECUTION}. */
+    private static Execution execution() {
+        if (Thread.currentThread() instanceof RegionWorkerThread worker) {
+            Execution execution = (Execution) worker.orderExecution;
+            if (execution == null) {
+                execution = new Execution();
+                worker.orderExecution = execution;
+            }
+            return execution;
+        }
+        return EXECUTION.get();
+    }
+
     public interface IslandAccess {
         IslandState fabrolia$islandOrder();
     }
@@ -276,7 +290,11 @@ public final class OrderIds {
         if (landing != null) LandingGate.uninstall(landing);
         resolver.stop();
         producer.remove();
-        EXECUTION.remove();
+        if (Thread.currentThread() instanceof RegionWorkerThread worker) {
+            worker.orderExecution = null;
+        } else {
+            EXECUTION.remove();
+        }
     }
 
     /** Physical Main, at the head of processPacketsAndTick. */
@@ -507,25 +525,25 @@ public final class OrderIds {
     }
 
     public static ScheduledTick<?> enterScheduled(ScheduledTick<?> tick) {
-        Execution execution = EXECUTION.get();
+        Execution execution = execution();
         ScheduledTick<?> previous = execution.tick;
         execution.tick = tick;
         return previous;
     }
 
     public static void leaveScheduled(ScheduledTick<?> previous) {
-        EXECUTION.get().tick = previous;
+        execution().tick = previous;
     }
 
     public static boolean enterLoad() {
-        Execution execution = EXECUTION.get();
+        Execution execution = execution();
         boolean previous = execution.loading;
         execution.loading = true;
         return previous;
     }
 
     public static void leaveLoad(boolean previous) {
-        EXECUTION.get().loading = previous;
+        execution().loading = previous;
     }
 
     public static void tagScheduled(ServerLevel level, ScheduledTick<?> tick) {
@@ -533,7 +551,7 @@ public final class OrderIds {
         if (island == null) return;
         IslandState state = state(island);
         long slot = state.unit.slot;
-        ScheduledTick<?> parent = EXECUTION.get().tick;
+        ScheduledTick<?> parent = execution().tick;
         TickOrderKey.Tag parentTag = parent == null ? null : scheduleTag(parent);
         int priority = parent == null ? 0 : parent.priority().ordinal();
         int age = parent == null ? TickOrderKey.MAX_AGE : TickOrderKey.age(slot, parentTag);
@@ -561,18 +579,18 @@ public final class OrderIds {
         // coordinating a different island outside the joined member body.
         EpochDomain domain = worker.currentRegion == null ? worker.currentDomain : worker.currentRegion.domain;
         if (domain == null || domain.owner == null || state(domain.owner) != state) return Long.MAX_VALUE;
-        return EXECUTION.get().source;
+        return execution().source;
     }
 
     public static long enterSource(long source) {
-        Execution execution = EXECUTION.get();
+        Execution execution = execution();
         long previous = execution.source;
         execution.source = source;
         return previous;
     }
 
     public static void leaveSource(long previous) {
-        EXECUTION.get().source = previous;
+        execution().source = previous;
     }
 
     public static void record(Entity entity, ServerLevel level, int realId) {
@@ -580,7 +598,7 @@ public final class OrderIds {
         // allocations stay on the native ID lane, including normal disk IO.
         var island = currentIsland(level);
         if (island == null) return;
-        Execution execution = EXECUTION.get();
+        Execution execution = execution();
         if (execution.loading) return;
         IslandState state = state(island);
         var unit = state.unit;
@@ -664,14 +682,14 @@ public final class OrderIds {
     }
 
     public static DetectorScope enterDetector(DetectorScope scope) {
-        Execution execution = EXECUTION.get();
+        Execution execution = execution();
         var previous = execution.detector;
         execution.detector = scope;
         return previous;
     }
 
     public static DetectorOrderClock.Sample currentDetector(EnvironmentAttributeSystem environment, BlockPos pos) {
-        DetectorScope scope = EXECUTION.get().detector;
+        DetectorScope scope = execution().detector;
         return scope != null && scope.environment == environment && scope.pos.equals(pos)
                 ? scope.sample : null;
     }

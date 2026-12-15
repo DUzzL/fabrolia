@@ -157,8 +157,12 @@ final class RegionMainBlockingWaitGuardWiringTest {
 
         MethodNode causal = uniqueMethod(TestAsm.readClass(POOL, ClassReader.SKIP_DEBUG | ClassReader.SKIP_FRAMES),
                 "currentThreadHasLiveCausalStep", "()Z");
-        assertEquals(1, fieldCount(causal, Opcodes.GETSTATIC, POOL,
-                "CAUSAL_STEP"));
+        assertEquals(1, callCount(causal, POOL, "causalStep", "()L" + POOL + "$StepToken;"));
+        MethodNode step = uniqueMethod(TestAsm.readClass(POOL, ClassReader.SKIP_DEBUG | ClassReader.SKIP_FRAMES),
+                "causalStep", "()L" + POOL + "$StepToken;");
+        assertEquals(1, fieldCount(step, Opcodes.GETSTATIC, POOL, "CAUSAL_STEP"));
+        assertEquals(1, fieldCount(step, Opcodes.GETFIELD,
+                "com/axalotl/fabrolia/common/regions/RegionWorkerThread", "causalStep"));
         assertEquals(1, opcodeCount(causal, Opcodes.MONITORENTER),
                 "StepToken.active must be validated under its owner lifecycle lock");
 
