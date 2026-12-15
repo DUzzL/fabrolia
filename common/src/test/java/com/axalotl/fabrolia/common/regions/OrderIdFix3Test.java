@@ -29,10 +29,6 @@ class OrderIdFix3Test {
         return record;
     }
 
-    private static boolean pending(ItemOrderPhase item) {
-        return (item.read(0, 1) & ItemOrderPhase.PENDING) != 0;
-    }
-
     // D1: a unit that already failed must not hold its slot open.
     @Test
     void failedUnitDoesNotHoldItsSlotOpen() {

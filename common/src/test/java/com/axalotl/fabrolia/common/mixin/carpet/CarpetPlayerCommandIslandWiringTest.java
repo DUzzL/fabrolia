@@ -161,34 +161,6 @@ class CarpetPlayerCommandIslandWiringTest {
         return false;
     }
 
-    private static boolean throwableHandlerCovers(MethodNode method, int instruction) {
-        for (TryCatchBlockNode block : method.tryCatchBlocks) {
-            if (!"java/lang/Throwable".equals(block.type)) continue;
-            int start = method.instructions.indexOf(block.start);
-            int end = method.instructions.indexOf(block.end);
-            if (start <= instruction && end > instruction) return true;
-        }
-        return false;
-    }
-
-    private static boolean catchAllCleanupCovers(MethodNode method, int instruction,
-                                                 String owner, String name) {
-        for (TryCatchBlockNode block : method.tryCatchBlocks) {
-            int start = method.instructions.indexOf(block.start);
-            int end = method.instructions.indexOf(block.end);
-            int handler = method.instructions.indexOf(block.handler);
-            if (block.type != null || start < 0 || start > instruction
-                    || end <= instruction || handler < 0) continue;
-            int index = 0;
-            for (AbstractInsnNode candidate : method.instructions) {
-                if (index >= handler && candidate instanceof MethodInsnNode call
-                        && owner.equals(call.owner) && name.equals(call.name)) return true;
-                index++;
-            }
-        }
-        return false;
-    }
-
     private static int callIndex(MethodNode method, String owner, String name, int opcode) {
         int index = 0;
         for (AbstractInsnNode insn : method.instructions) {
@@ -197,18 +169,6 @@ class CarpetPlayerCommandIslandWiringTest {
             index++;
         }
         return -1;
-    }
-
-    private static boolean hasImmediateNullArguments(MethodNode method, int call,
-                                                     int argumentCount) {
-        int found = 0;
-        for (int index = call - 1; index >= 0; index--) {
-            int opcode = method.instructions.get(index).getOpcode();
-            if (opcode < 0) continue;
-            if (opcode != Opcodes.ACONST_NULL) return false;
-            if (++found == argumentCount) return true;
-        }
-        return false;
     }
 
     private static boolean localCovers(MethodNode method, int instruction,
@@ -221,14 +181,6 @@ class CarpetPlayerCommandIslandWiringTest {
             if (start <= instruction && end > instruction) return true;
         }
         return false;
-    }
-
-    private static int realInstructionCount(MethodNode method) {
-        int count = 0;
-        for (AbstractInsnNode insn : method.instructions) {
-            if (insn.getOpcode() >= 0) count++;
-        }
-        return count;
     }
 
     private static List<String> annotationStrings(ClassNode type) {

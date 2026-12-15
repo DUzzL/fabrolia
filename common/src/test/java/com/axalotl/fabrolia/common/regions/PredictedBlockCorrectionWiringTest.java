@@ -2,10 +2,8 @@ package com.axalotl.fabrolia.common.regions;
 
 import org.junit.jupiter.api.Test;
 import org.objectweb.asm.Opcodes;
-import org.objectweb.asm.tree.AbstractInsnNode;
 import org.objectweb.asm.tree.ClassNode;
 import org.objectweb.asm.tree.FieldNode;
-import org.objectweb.asm.tree.JumpInsnNode;
 import org.objectweb.asm.tree.MethodNode;
 
 import java.util.List;
@@ -234,14 +232,5 @@ class PredictedBlockCorrectionWiringTest {
                         + "publishing a lock-free collection snapshot");
         assertTrue(opcodeCount(snapshot, Opcodes.MONITOREXIT) >= 2,
                 "the synchronized snapshot must release its exact monitor normally and on throw");
-    }
-
-    private static boolean hasJumpBetween(MethodNode method, int from, int to) {
-        int index = 0;
-        for (AbstractInsnNode instruction : method.instructions) {
-            if (index > from && index < to && instruction instanceof JumpInsnNode) return true;
-            index++;
-        }
-        return false;
     }
 }

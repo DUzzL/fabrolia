@@ -21,7 +21,6 @@ import org.objectweb.asm.tree.MethodInsnNode;
 import org.objectweb.asm.tree.MethodNode;
 import org.objectweb.asm.tree.TableSwitchInsnNode;
 import org.objectweb.asm.tree.TryCatchBlockNode;
-import org.objectweb.asm.tree.TypeInsnNode;
 import org.objectweb.asm.tree.VarInsnNode;
 
 import java.io.InputStream;
@@ -506,19 +505,6 @@ class PlayerTickExperimentRemovalTest {
                                         int after, int before) {
         return (int) callIndices(method, owner, name).stream()
                 .filter(index -> index > after && index < before).count();
-    }
-
-    private static int onlyTypeIndexBetween(MethodNode method, int opcode, String type,
-                                            int after, int before) {
-        List<Integer> matches = new ArrayList<>();
-        int index = 0;
-        for (AbstractInsnNode insn : method.instructions) {
-            if (index > after && index < before && insn instanceof TypeInsnNode typed
-                    && typed.getOpcode() == opcode && typed.desc.equals(type)) matches.add(index);
-            index++;
-        }
-        assertEquals(1, matches.size(), "expected one type instruction " + opcode + " " + type);
-        return matches.getFirst();
     }
 
     private static int onlyOpcodeIndexBetween(MethodNode method, int opcode,

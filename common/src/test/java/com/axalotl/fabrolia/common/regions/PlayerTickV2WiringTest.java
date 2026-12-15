@@ -20,7 +20,6 @@ import org.objectweb.asm.tree.AbstractInsnNode;
 import org.objectweb.asm.tree.AnnotationNode;
 import org.objectweb.asm.tree.ClassNode;
 import org.objectweb.asm.tree.FieldNode;
-import org.objectweb.asm.tree.JumpInsnNode;
 import org.objectweb.asm.tree.MethodInsnNode;
 import org.objectweb.asm.tree.MethodNode;
 
@@ -632,24 +631,6 @@ class PlayerTickV2WiringTest {
                 handlerName + " must retain exactly one original operation");
     }
 
-
-    private static int nextRealOpcode(MethodNode method, int after) {
-        for (int index = after + 1; index < method.instructions.size(); index++) {
-            int opcode = method.instructions.get(index).getOpcode();
-            if (opcode >= 0) return opcode;
-        }
-        return -1;
-    }
-
-    private static int methodCallCount(MethodNode method) {
-        int count = 0;
-        for (AbstractInsnNode insn : method.instructions) {
-            if (insn instanceof MethodInsnNode) count++;
-        }
-        return count;
-    }
-
-
     private static boolean anyOwnerContains(ClassNode node, String text) {
         for (MethodNode method : node.methods) for (AbstractInsnNode insn : method.instructions) {
             if (insn instanceof MethodInsnNode call && call.owner.contains(text)) return true;
@@ -668,24 +649,6 @@ class PlayerTickV2WiringTest {
     private static boolean coveredTogether(MethodNode method, String type, int... indices) {
         return method.tryCatchBlocks.stream().anyMatch(block -> type.equals(block.type)
                 && java.util.Arrays.stream(indices).allMatch(index -> covers(method, block, index)));
-    }
-
-    private static JumpInsnNode firstJumpBetween(MethodNode method, int opcode,
-                                                 int after, int before) {
-        int index = 0;
-        for (AbstractInsnNode instruction : method.instructions) {
-            if (index > after && index < before && instruction instanceof JumpInsnNode jump
-                    && jump.getOpcode() == opcode) return jump;
-            index++;
-        }
-        return null;
-    }
-
-    private static boolean hasOpcode(ClassNode node, int opcode) {
-        for (MethodNode method : node.methods) for (AbstractInsnNode insn : method.instructions) {
-            if (insn.getOpcode() == opcode) return true;
-        }
-        return false;
     }
 
     private static void assertAt(AnnotationNode injection, String value, String target) {

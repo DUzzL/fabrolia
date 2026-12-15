@@ -2,9 +2,7 @@ package com.axalotl.fabrolia.common.regions;
 
 import org.junit.jupiter.api.Test;
 import org.objectweb.asm.Opcodes;
-import org.objectweb.asm.tree.AbstractInsnNode;
 import org.objectweb.asm.tree.ClassNode;
-import org.objectweb.asm.tree.MethodInsnNode;
 import org.objectweb.asm.tree.MethodNode;
 
 import java.util.List;
@@ -160,18 +158,5 @@ final class ChunkUnloadOwnershipWiringTest {
                                 && call.desc.equals("(JLjava/lang/Object;)Z"))
                         .count(),
                 "a stale deferred task may only remove its exact original holder");
-    }
-
-    private static int callIndexByName(MethodNode method, String name, int occurrence) {
-        int index = 0;
-        int seen = 0;
-        for (AbstractInsnNode instruction : method.instructions) {
-            if (instruction instanceof MethodInsnNode call && call.name.equals(name)
-                    && seen++ == occurrence) {
-                return index;
-            }
-            index++;
-        }
-        return -1;
     }
 }

@@ -8,18 +8,14 @@ import org.objectweb.asm.tree.AnnotationNode;
 import org.objectweb.asm.tree.ClassNode;
 import org.objectweb.asm.tree.FieldInsnNode;
 import org.objectweb.asm.tree.FieldNode;
-import org.objectweb.asm.tree.InvokeDynamicInsnNode;
 import org.objectweb.asm.tree.JumpInsnNode;
 import org.objectweb.asm.tree.LdcInsnNode;
 import org.objectweb.asm.tree.LookupSwitchInsnNode;
-import org.objectweb.asm.tree.MethodInsnNode;
 import org.objectweb.asm.tree.MethodNode;
 import org.objectweb.asm.tree.TableSwitchInsnNode;
 import org.objectweb.asm.tree.VarInsnNode;
 
 import java.io.InputStream;
-import java.nio.file.Files;
-import java.nio.file.Path;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
 
@@ -1137,41 +1133,6 @@ class IslandEntityTrackingWiringTest {
                 name + " must remain an inlinable interface state constant");
     }
 
-    private static int invokeDynamicCount(MethodNode method) {
-        int count = 0;
-        for (AbstractInsnNode instruction : method.instructions) {
-            if (instruction instanceof InvokeDynamicInsnNode) count++;
-        }
-        return count;
-    }
-
-    private static int lastCallIndexBefore(MethodNode method, String owner,
-                                           String name, int before) {
-        int found = -1;
-        int index = 0;
-        for (AbstractInsnNode instruction : method.instructions) {
-            if (index >= before) break;
-            if (instruction instanceof MethodInsnNode call
-                    && owner.equals(call.owner) && name.equals(call.name)) found = index;
-            index++;
-        }
-        return found;
-    }
-
-    private static int lastFieldOpcodeIndexBefore(MethodNode method, int opcode,
-                                                  String owner, String name, int before) {
-        int found = -1;
-        int index = 0;
-        for (AbstractInsnNode instruction : method.instructions) {
-            if (index >= before) break;
-            if (instruction instanceof FieldInsnNode field
-                    && field.getOpcode() == opcode && owner.equals(field.owner)
-                    && name.equals(field.name)) found = index;
-            index++;
-        }
-        return found;
-    }
-
     private static int referenceCompareCount(MethodNode method) {
         return opcodeCount(method, Opcodes.IF_ACMPEQ)
                 + opcodeCount(method, Opcodes.IF_ACMPNE);
@@ -1194,46 +1155,5 @@ class IslandEntityTrackingWiringTest {
             index++;
         }
         return false;
-    }
-
-    private static boolean hasConditionalJumpTargetBetween(
-            MethodNode method, int branchAfter, int branchBefore,
-            int targetAfter, int targetBefore) {
-        int index = 0;
-        for (AbstractInsnNode instruction : method.instructions) {
-            if (index > branchAfter && index < branchBefore
-                    && instruction instanceof JumpInsnNode jump
-                    && jump.getOpcode() != Opcodes.GOTO
-                    && jump.getOpcode() != Opcodes.JSR) {
-                int target = method.instructions.indexOf(jump.label);
-                if (target > targetAfter && target < targetBefore) return true;
-            }
-            index++;
-        }
-        return false;
-    }
-
-    private static AbstractInsnNode catchAllHandlerCovering(MethodNode method,
-                                                           int instructionIndex) {
-        for (var block : method.tryCatchBlocks) {
-            int start = method.instructions.indexOf(block.start);
-            int end = method.instructions.indexOf(block.end);
-            if (block.type == null && start <= instructionIndex
-                    && instructionIndex < end) {
-                return block.handler;
-            }
-        }
-        return null;
-    }
-
-    private static String productionSource(String relative) throws Exception {
-        Path root = Path.of("").toAbsolutePath();
-        Path direct = root.resolve("src/main/java/com/axalotl/fabrolia/common")
-                .resolve(relative);
-        Path viaCommon = root.resolve("common/src/main/java/com/axalotl/fabrolia/common")
-                .resolve(relative);
-        if (Files.isRegularFile(direct)) return Files.readString(direct);
-        if (Files.isRegularFile(viaCommon)) return Files.readString(viaCommon);
-        throw new AssertionError("missing production source " + relative);
     }
 }

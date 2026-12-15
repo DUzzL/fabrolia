@@ -3,9 +3,7 @@ package com.axalotl.fabrolia.common.regions;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
-import org.objectweb.asm.tree.AbstractInsnNode;
 import org.objectweb.asm.tree.ClassNode;
-import org.objectweb.asm.tree.MethodInsnNode;
 import org.objectweb.asm.tree.MethodNode;
 
 import java.lang.reflect.Field;
@@ -27,7 +25,6 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.junit.jupiter.api.Assertions.fail;
-import static com.axalotl.fabrolia.common.testsupport.TestAsm.callCount;
 import static com.axalotl.fabrolia.common.testsupport.TestAsm.callIndex;
 import static com.axalotl.fabrolia.common.testsupport.TestAsm.readClass;
 import static com.axalotl.fabrolia.common.testsupport.TestAsm.uniqueMethod;
@@ -274,29 +271,6 @@ class RegionTaskFanInTest {
 
 
     
-
-    private static void assertCoordinatorWiring(MethodNode method) {
-        int register = callIndex(method, FAN_IN, "register");
-        int submit = callIndex(method, FAN_IN, "submit");
-        int drain = callIndex(method, FAN_IN, "drainAndAwait");
-        assertEquals(1, callCount(method, FAN_IN, "register"),
-                method.name + " must register exactly its direct coordinator");
-        assertEquals(1, callCount(method, FAN_IN, "submit"),
-                method.name + " must use the exception-safe helper publication API");
-        assertTrue(register >= 0 && submit > register && drain > submit,
-                method.name + " lost coordinator/register-safe-submit/fan-in ordering");
-        assertEquals(1, callCount(method, FAN_IN, "drainAndAwait"));
-    }
-
-    private static int lastCallIndex(MethodNode method) {
-        int found = -1;
-        int index = 0;
-        for (AbstractInsnNode instruction : method.instructions) {
-            if (instruction instanceof MethodInsnNode) found = index;
-            index++;
-        }
-        return found;
-    }
 
     private static final class QueuedWrapper
             implements Runnable, RegionTaskFanIn.CancellableQueueEntry {

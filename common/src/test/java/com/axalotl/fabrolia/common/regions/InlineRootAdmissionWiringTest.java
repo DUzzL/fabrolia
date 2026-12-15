@@ -52,22 +52,6 @@ class InlineRootAdmissionWiringTest {
                 SCHEDULER, "failureGateLocked");
     }
 
-    private static void assertInlineCalls(ClassNode owner, String name, String desc,
-                                          int expected) {
-        MethodNode method = method(owner, name, desc);
-        assertEquals(expected, callCount(method, SCHEDULER, INLINE_HELPER),
-                name + desc + " lost an inline root admission");
-        assertEquals(0, callCount(method, "java/lang/Runnable", "run"),
-                name + desc + " contains a check-then-raw-body W race");
-    }
-
-    private static void assertRegionInlineCall(
-            ClassNode owner, String name, String desc) {
-        MethodNode method = method(owner, name, desc);
-        assertEquals(1, callCount(method, SCHEDULER, REGION_INLINE_HELPER),
-                name + desc + " lost its domain-rebase body receipt");
-    }
-
     private static void assertCallBefore(MethodNode method,
                                          String firstOwner, String firstName,
                                          String secondOwner, String secondName) {
