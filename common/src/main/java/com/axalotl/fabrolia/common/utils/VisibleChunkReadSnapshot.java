@@ -1,5 +1,6 @@
 package com.axalotl.fabrolia.common.utils;
 
+import com.axalotl.fabrolia.common.regions.RegionWorkerThread;
 import it.unimi.dsi.fastutil.longs.Long2ObjectMap;
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 
@@ -32,7 +33,19 @@ public final class VisibleChunkReadSnapshot<V> {
         return current == source;
     }
 
+    /** On a region worker the last answer is memoized per thread: consecutive block reads mostly hit one chunk. */
+    @SuppressWarnings("unchecked")
     public V get(long key) {
+        if (Thread.currentThread() instanceof RegionWorkerThread worker) {
+            if (worker.visibleMemoSnapshot == this && worker.visibleMemoKey == key) {
+                return (V) worker.visibleMemoValue;
+            }
+            V value = copy.get(key);
+            worker.visibleMemoSnapshot = this;
+            worker.visibleMemoKey = key;
+            worker.visibleMemoValue = value;
+            return value;
+        }
         return copy.get(key);
     }
 
