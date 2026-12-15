@@ -8,6 +8,8 @@ import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.api.parallel.Resources;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.readClass;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.uniqueMethod;
 
 class OrderIdWiringTest {
     @Test
@@ -166,19 +168,19 @@ class OrderIdWiringTest {
         assertTrue(pacerMixin.contains("TemporalControl.Pacer.landingFire(entry)")
                 && pacerMixin.contains(".landingPass();"));
 
-        var pacer = compiled(TemporalControl.Pacer.class);
-        assertEquals(1, count(method(pacer, "fire"), org.objectweb.asm.Opcodes.GETFIELD, "nextDeadlineNanos"),
+        var pacer = readClass(TemporalControl.Pacer.class);
+        assertEquals(1, count(uniqueMethod(pacer, "fire"), org.objectweb.asm.Opcodes.GETFIELD, "nextDeadlineNanos"),
                 "PacerLandingMixin admits at the one deadline read of fire");
-        assertEquals(1, count(method(pacer, "run"), org.objectweb.asm.Opcodes.INVOKEVIRTUAL, "pullReleasedClaimRetries"));
-        var commands = compiled(IslandCommands.class);
+        assertEquals(1, count(uniqueMethod(pacer, "run"), org.objectweb.asm.Opcodes.INVOKEVIRTUAL, "pullReleasedClaimRetries"));
+        var commands = readClass(IslandCommands.class);
         var quiesce = commands.methods.stream().filter(m -> m.name.equals("quiesceAllExcept")
                 && m.desc.equals("(Lcom/axalotl/fabrolia/common/regions/IslandRegistry$PIsland;J)Z")).toList();
         assertEquals(1, quiesce.size());
         assertEquals(1, count(quiesce.get(0), org.objectweb.asm.Opcodes.NEW, "IslandCommands$GlobalFenceFrame"));
         assertEquals(1, count(quiesce.get(0), org.objectweb.asm.Opcodes.PUTFIELD, "heldNanos"));
-        assertEquals(1, count(method(commands, "releaseGlobalFenceFrame"), org.objectweb.asm.Opcodes.PUTSTATIC, "ACTIVE_FENCE"));
-        assertEquals(1, count(method(commands, "rebaseScheduledTick"), org.objectweb.asm.Opcodes.INVOKESTATIC, "resolveNow"));
-        var completion = method(compiled(IslandTickUnit.class), "prepareCompletion");
+        assertEquals(1, count(uniqueMethod(commands, "releaseGlobalFenceFrame"), org.objectweb.asm.Opcodes.PUTSTATIC, "ACTIVE_FENCE"));
+        assertEquals(1, count(uniqueMethod(commands, "rebaseScheduledTick"), org.objectweb.asm.Opcodes.INVOKESTATIC, "resolveNow"));
+        var completion = uniqueMethod(readClass(IslandTickUnit.class), "prepareCompletion");
         assertEquals(1, count(completion, org.objectweb.asm.Opcodes.NEW, "IslandTickUnit$CompletionPlan"));
         for (String local : new String[] {"next", "end", "tickNanos", "chain"}) {
             assertEquals(1, completion.localVariables.stream().filter(v -> v.name.equals(local)).count(), local);
@@ -191,22 +193,16 @@ class OrderIdWiringTest {
                 "console and RCON commands both pass the console claim, the landing mixin's tail mark");
         assertTrue(commandsMixin.indexOf("PlayerCommandFenceScope.claimParsedCommand(")
                 < commandsMixin.lastIndexOf("IslandCommands.requiresMainFence()"));
-        assertEquals(1, method(compiled(ConsoleCommandFenceScope.class), "claimDedicatedConsolePrefixedCommand") != null ? 1 : 0);
-        assertNotNull(method(compiled(PlayerCommandFenceScope.class), "claimParsedCommand"));
-        assertNotNull(method(compiled(IslandFunctionHead.class), "beginTimerTick"));
-        assertNotNull(method(compiled(IslandFunctionHead.class), "endTimerTick"));
-        var regionized = compiled(RegionizedServer.class);
-        assertEquals(1, count(method(regionized, "quiesceAllIslandsInner"),
+        assertEquals(1, uniqueMethod(readClass(ConsoleCommandFenceScope.class), "claimDedicatedConsolePrefixedCommand") != null ? 1 : 0);
+        assertNotNull(uniqueMethod(readClass(PlayerCommandFenceScope.class), "claimParsedCommand"));
+        assertNotNull(uniqueMethod(readClass(IslandFunctionHead.class), "beginTimerTick"));
+        assertNotNull(uniqueMethod(readClass(IslandFunctionHead.class), "endTimerTick"));
+        var regionized = readClass(RegionizedServer.class);
+        assertEquals(1, count(uniqueMethod(regionized, "quiesceAllIslandsInner"),
                 org.objectweb.asm.Opcodes.INVOKESTATIC, "publishAllIslandClaimIntents"));
         var releaseAll = regionized.methods.stream().filter(m -> m.name.equals("releaseAllIslands")
                 && m.desc.equals("(Ljava/lang/Throwable;)Ljava/lang/Throwable;")).toList();
         assertEquals(1, releaseAll.size());
-    }
-
-    private static org.objectweb.asm.tree.MethodNode method(org.objectweb.asm.tree.ClassNode type, String name) {
-        var found = type.methods.stream().filter(m -> m.name.equals(name)).toList();
-        assertEquals(1, found.size(), type.name + "." + name);
-        return found.get(0);
     }
 
     private static int count(org.objectweb.asm.tree.MethodNode method, int opcode, String name) {
@@ -221,19 +217,10 @@ class OrderIdWiringTest {
         return n;
     }
 
-    private static org.objectweb.asm.tree.ClassNode compiled(Class<?> type) throws Exception {
-        try (var in = type.getResourceAsStream("/" + type.getName().replace('.', '/') + ".class")) {
-            assertNotNull(in, type.getName());
-            var node = new org.objectweb.asm.tree.ClassNode();
-            new org.objectweb.asm.ClassReader(in.readAllBytes()).accept(node, 0);
-            return node;
-        }
-    }
-
     // The scheduled order mixin targets a compiler-generated lambda.
     @Test
     void orderMixinTargetsInTheModsOwnClassesStillExist() throws Exception {
-        var scheduled = compiled(IslandScheduledTicks.class);
+        var scheduled = readClass(IslandScheduledTicks.class);
         var lambdas = scheduled.methods.stream().filter(method -> method.name.equals("lambda$runOneCollectedTick$0")).toList();
         assertEquals(1, lambdas.size(), "IslandScheduledOrderMixin targets lambda$runOneCollectedTick$0");
         int accepts = 0;
@@ -253,7 +240,7 @@ class OrderIdWiringTest {
     // on, and a second call site would open an order phase twice. This pins them.
     @Test
     void unitOrderMixinTargetsOfThePublicationStillExist() throws Exception {
-        var unit = compiled(IslandTickUnit.UnitPublication.class);
+        var unit = readClass(IslandTickUnit.UnitPublication.class);
         var island = unit.fields.stream().filter(field -> field.name.equals("island")).toList();
         assertEquals(1, island.size(), "@Shadow island");
         assertEquals("Lcom/axalotl/fabrolia/common/regions/IslandRegistry$PIsland;", island.get(0).desc);
@@ -264,9 +251,9 @@ class OrderIdWiringTest {
         assertEquals(0, start.get(0).access & (org.objectweb.asm.Opcodes.ACC_FINAL | org.objectweb.asm.Opcodes.ACC_STATIC),
                 "start is a mutable instance field");
 
-        var head = method(unit, "runHead");
-        var tail = method(unit, "runAfterBarrier");
-        var phases = method(unit, "completePhases");
+        var head = uniqueMethod(unit, "runHead");
+        var tail = uniqueMethod(unit, "runAfterBarrier");
+        var phases = uniqueMethod(unit, "completePhases");
         assertTrue(head.desc.endsWith(")Z"), "runHead returns the Boolean its handlers expect");
         assertTrue(tail.desc.endsWith(")V"), "runAfterBarrier returns void");
         assertTrue(phases.desc.endsWith(")Ljava/lang/Throwable;"), "completePhases returns the Throwable its handler expects");
@@ -284,7 +271,7 @@ class OrderIdWiringTest {
         assertTrue(blockEntities < late, "the tail opens its order phases in tick order");
 
         // The unit window opens with the start time the claim recorded, and closes once per started body.
-        var coordinated = method(unit, "runCoordinated");
+        var coordinated = uniqueMethod(unit, "runCoordinated");
         int startWrite = -1;
         for (var instruction : coordinated.instructions) {
             if (instruction instanceof org.objectweb.asm.tree.FieldInsnNode field
@@ -324,7 +311,7 @@ class OrderIdWiringTest {
 
     @Test
     void detectorPublicationFollowsVanillaSleepWeatherAndClockAdvance() throws Exception {
-        var level = compiled(net.minecraft.server.level.ServerLevel.class);
+        var level = readClass(net.minecraft.server.level.ServerLevel.class);
         var tick = level.methods.stream()
                 .filter(method -> method.name.equals("tick") && method.desc.equals("(Ljava/util/function/BooleanSupplier;)V"))
                 .findFirst().orElseThrow();

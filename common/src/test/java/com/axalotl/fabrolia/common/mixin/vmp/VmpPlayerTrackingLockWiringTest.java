@@ -3,23 +3,19 @@ package com.axalotl.fabrolia.common.mixin.vmp;
 import com.axalotl.fabrolia.common.mixin.utils.MixinCanceller;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
-import org.objectweb.asm.ClassReader;
 import org.objectweb.asm.Opcodes;
 import org.objectweb.asm.tree.AbstractInsnNode;
 import org.objectweb.asm.tree.AnnotationNode;
 import org.objectweb.asm.tree.ClassNode;
-import org.objectweb.asm.tree.FieldInsnNode;
 import org.objectweb.asm.tree.FieldNode;
 import org.objectweb.asm.tree.MethodInsnNode;
 import org.objectweb.asm.tree.MethodNode;
-import org.objectweb.asm.tree.TypeInsnNode;
 
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.MessageDigest;
-import java.util.ArrayList;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.zip.ZipEntry;
@@ -29,6 +25,21 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.annotation;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.annotationStrings;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.annotationValue;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.assertField;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.callCount;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.callIndex;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.callIndexAfter;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.fieldCount;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.firstAnnotationValue;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.hasAnnotation;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.method;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.opcodeCount;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.readClass;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.typeCount;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.uniqueMethod;
 
 /** Exact-artifact and compiled-bytecode pins for VMP's A5 movement boundary. */
 class VmpPlayerTrackingLockWiringTest {
@@ -120,7 +131,7 @@ class VmpPlayerTrackingLockWiringTest {
                     name + " must be safely constructor-published");
         }
 
-        MethodNode initialize = method(mixin, "fabrolia$initializePublishedAreaIndex");
+        MethodNode initialize = uniqueMethod(mixin, "fabrolia$initializePublishedAreaIndex");
         AnnotationNode inject = annotation(initialize, INJECT);
         assertNotNull(inject, "published-index initialization must remain an @Inject");
         assertEquals(List.of(AREA_ROOT_CONSTRUCTOR), annotationValue(inject, "method"));
@@ -130,21 +141,19 @@ class VmpPlayerTrackingLockWiringTest {
         assertNotNull(at);
         assertEquals(AT, at.desc);
         assertEquals("RETURN", annotationValue(at, "value"));
-        assertEquals(1, allocations(initialize, REENTRANT_LOCK));
-        assertEquals(1, calls(initialize, REENTRANT_LOCK, "<init>", "()V"));
-        assertEquals(2, allocations(initialize, PUBLISHED_MAP));
-        assertEquals(1, allocations(initialize,
-                "it/unimi/dsi/fastutil/objects/Reference2LongOpenHashMap"));
-        assertEquals(1, allocations(initialize,
-                "it/unimi/dsi/fastutil/objects/Reference2IntOpenHashMap"));
+        assertEquals(1, typeCount(initialize, Opcodes.NEW, REENTRANT_LOCK));
+        assertEquals(1, callCount(initialize, REENTRANT_LOCK, "<init>", "()V"));
+        assertEquals(2, typeCount(initialize, Opcodes.NEW, PUBLISHED_MAP));
+        assertEquals(1, typeCount(initialize, Opcodes.NEW, "it/unimi/dsi/fastutil/objects/Reference2LongOpenHashMap"));
+        assertEquals(1, typeCount(initialize, Opcodes.NEW, "it/unimi/dsi/fastutil/objects/Reference2IntOpenHashMap"));
         assertEquals(1, fieldCount(initialize, Opcodes.PUTFIELD, AREA_MIXIN,
                 "fabrolia$mutationLock", "L" + REENTRANT_LOCK + ";"));
 
         MethodNode accessor = method(mixin, "fabrolia$mutationLock",
                 "()L" + REENTRANT_LOCK + ";");
-        assertEquals(0, allocations(accessor, REENTRANT_LOCK),
+        assertEquals(0, typeCount(accessor, Opcodes.NEW, REENTRANT_LOCK),
                 "the writer-lock accessor must fail closed instead of allocating lazily");
-        assertEquals(1, allocations(accessor, "java/lang/IllegalStateException"));
+        assertEquals(1, typeCount(accessor, Opcodes.NEW, "java/lang/IllegalStateException"));
 
         List<WrapperKey> writerWrappers = List.of(
                 new WrapperKey("fabrolia$lockedWatchDistanceChange", "onWatchDistanceChange"),
@@ -152,30 +161,24 @@ class VmpPlayerTrackingLockWiringTest {
                 new WrapperKey("fabrolia$lockedRemove", "remove"),
                 new WrapperKey("fabrolia$lockedMovePlayer", "movePlayer"));
         for (WrapperKey key : writerWrappers) {
-            MethodNode wrapper = method(mixin, key.wrapperName);
+            MethodNode wrapper = uniqueMethod(mixin, key.wrapperName);
             assertMutationWrap(wrapper, key.targetName);
         }
 
         MethodNode appliedDistance = method(mixin,
                 "fabrolia$appliedViewDistance", APPLIED_DISTANCE_DESC);
-        assertEquals(1, calls(appliedDistance, AREA_MAP_ACCESSOR,
-                "fabrolia$getAppliedViewDistances", APPLIED_DISTANCES_DESC));
-        assertEquals(1, calls(appliedDistance, REFERENCE_INT_MAP,
-                "containsKey", "(Ljava/lang/Object;)Z"));
-        assertEquals(1, calls(appliedDistance, REFERENCE_INT_MAP,
-                "getInt", "(Ljava/lang/Object;)I"));
-        assertEquals(1, allocations(appliedDistance,
-                "java/lang/IllegalStateException"));
+        assertEquals(1, callCount(appliedDistance, AREA_MAP_ACCESSOR, "fabrolia$getAppliedViewDistances", APPLIED_DISTANCES_DESC));
+        assertEquals(1, callCount(appliedDistance, REFERENCE_INT_MAP, "containsKey", "(Ljava/lang/Object;)Z"));
+        assertEquals(1, callCount(appliedDistance, REFERENCE_INT_MAP, "getInt", "(Ljava/lang/Object;)I"));
+        assertEquals(1, typeCount(appliedDistance, Opcodes.NEW, "java/lang/IllegalStateException"));
         for (String wrapperName : List.of(
                 "fabrolia$lockedWatchDistanceChange",
                 "fabrolia$lockedAdd",
                 "fabrolia$lockedMovePlayer")) {
-            MethodNode wrapper = method(mixin, wrapperName);
-            assertEquals(1, calls(wrapper, AREA_MIXIN,
-                    "fabrolia$appliedViewDistance", APPLIED_DISTANCE_DESC),
+            MethodNode wrapper = uniqueMethod(mixin, wrapperName);
+            assertEquals(1, callCount(wrapper, AREA_MIXIN, "fabrolia$appliedViewDistance", APPLIED_DISTANCE_DESC),
                     wrapperName + " must use VMP's committed radius");
-            assertEquals(0, calls(wrapper, AREA_MIXIN, "getViewDistance",
-                    "(Lnet/minecraft/server/level/ServerPlayer;)I"),
+            assertEquals(0, callCount(wrapper, AREA_MIXIN, "getViewDistance", "(Lnet/minecraft/server/level/ServerPlayer;)I"),
                     wrapperName + " must not reread a concurrently mutable request");
             int originalCall = callIndex(
                     wrapper, OPERATION, "call", OPERATION_CALL);
@@ -186,18 +189,16 @@ class VmpPlayerTrackingLockWiringTest {
                     wrapperName + " must read the radius committed by the original");
         }
 
-        MethodNode tick = method(mixin, "fabrolia$lockedTick");
+        MethodNode tick = uniqueMethod(mixin, "fabrolia$lockedTick");
         assertWrapBinding(tick, "tick");
         assertMonitorFree(tick);
-        assertEquals(1, calls(tick, AREA_MIXIN, "fabrolia$mutationLock",
-                "()L" + REENTRANT_LOCK + ";"));
-        assertEquals(1, calls(tick, REENTRANT_LOCK, "lock", "()V"));
-        assertTrue(calls(tick, REENTRANT_LOCK, "unlock", "()V") >= 2);
+        assertEquals(1, callCount(tick, AREA_MIXIN, "fabrolia$mutationLock", "()L" + REENTRANT_LOCK + ";"));
+        assertEquals(1, callCount(tick, REENTRANT_LOCK, "lock", "()V"));
+        assertTrue(callCount(tick, REENTRANT_LOCK, "unlock", "()V") >= 2);
         assertEquals(1, fieldCount(tick, Opcodes.GETFIELD, AREA_MIXIN,
                 "positions", "Lit/unimi/dsi/fastutil/objects/Object2LongOpenHashMap;"));
-        assertEquals(1, calls(tick, CLIENT_VD_TRACKING,
-                "isClientViewDistanceChanged", "()Z"));
-        assertEquals(1, calls(tick, OPERATION, "call", OPERATION_CALL));
+        assertEquals(1, callCount(tick, CLIENT_VD_TRACKING, "isClientViewDistanceChanged", "()Z"));
+        assertEquals(1, callCount(tick, OPERATION, "call", OPERATION_CALL));
         int acquire = callIndex(tick, REENTRANT_LOCK, "lock", "()V");
         int predicate = callIndex(tick, CLIENT_VD_TRACKING,
                 "isClientViewDistanceChanged", "()Z");
@@ -209,40 +210,32 @@ class VmpPlayerTrackingLockWiringTest {
         assertTrue(hasCleanupAroundCall(
                 tick, original, REENTRANT_LOCK, "unlock", "()V"));
 
-        MethodNode setReader = method(mixin, "fabrolia$snapshotPlayersWatchingChunk");
+        MethodNode setReader = uniqueMethod(mixin, "fabrolia$snapshotPlayersWatchingChunk");
         assertMutationWrap(setReader, "getPlayersWatchingChunk");
-        assertEquals(1, allocations(setReader,
-                "it/unimi/dsi/fastutil/objects/ReferenceLinkedOpenHashSet"));
-        assertEquals(1, calls(setReader,
-                "it/unimi/dsi/fastutil/objects/ReferenceLinkedOpenHashSet", "addAll",
-                "(Ljava/util/Collection;)Z"));
+        assertEquals(1, typeCount(setReader, Opcodes.NEW, "it/unimi/dsi/fastutil/objects/ReferenceLinkedOpenHashSet"));
+        assertEquals(1, callCount(setReader, "it/unimi/dsi/fastutil/objects/ReferenceLinkedOpenHashSet", "addAll", "(Ljava/util/Collection;)Z"));
 
         for (PublishedReader reader : List.of(
                 new PublishedReader("fabrolia$publishedPlayersWatchingChunk",
                         "getPlayersWatchingChunkArray", "fabrolia$watchingSnapshots"),
                 new PublishedReader("fabrolia$publishedPlayersInGeneralArea",
                         "getPlayersInGeneralAreaMap", "fabrolia$generalSnapshots"))) {
-            MethodNode wrapper = method(mixin, reader.wrapperName);
+            MethodNode wrapper = uniqueMethod(mixin, reader.wrapperName);
             assertWrapBinding(wrapper, reader.targetName);
             assertMonitorFree(wrapper);
-            assertEquals(0, calls(wrapper, OPERATION, "call", OPERATION_CALL),
+            assertEquals(0, callCount(wrapper, OPERATION, "call", OPERATION_CALL),
                     reader.wrapperName + " must never touch live VMP storage");
-            assertEquals(0, calls(wrapper, REENTRANT_LOCK, "lock", "()V"),
+            assertEquals(0, callCount(wrapper, REENTRANT_LOCK, "lock", "()V"),
                     reader.wrapperName + " must not join the writer queue");
-            assertEquals(1, calls(wrapper, AREA_MIXIN, reader.accessorName,
-                    "()L" + PUBLISHED_MAP + ";"));
-            assertEquals(1, calls(wrapper, PUBLISHED_MAP, "get",
-                    "(J)Ljava/lang/Object;"));
+            assertEquals(1, callCount(wrapper, AREA_MIXIN, reader.accessorName, "()L" + PUBLISHED_MAP + ";"));
+            assertEquals(1, callCount(wrapper, PUBLISHED_MAP, "get", "(J)Ljava/lang/Object;"));
         }
 
-        MethodNode refreshCell = method(mixin, "fabrolia$refreshCell");
-        assertEquals(1, calls(refreshCell, AREA_MAP,
-                "getObjectsInRangeArray", "(J)[Ljava/lang/Object;"));
-        assertEquals(1, calls(refreshCell, "[Ljava/lang/Object;", "clone",
-                "()Ljava/lang/Object;"));
-        assertEquals(1, calls(refreshCell, PUBLISHED_MAP,
-                "put", "(JLjava/lang/Object;)V"));
-        assertEquals(1, calls(refreshCell, PUBLISHED_MAP, "remove", "(J)V"));
+        MethodNode refreshCell = uniqueMethod(mixin, "fabrolia$refreshCell");
+        assertEquals(1, callCount(refreshCell, AREA_MAP, "getObjectsInRangeArray", "(J)[Ljava/lang/Object;"));
+        assertEquals(1, callCount(refreshCell, "[Ljava/lang/Object;", "clone", "()Ljava/lang/Object;"));
+        assertEquals(1, callCount(refreshCell, PUBLISHED_MAP, "put", "(JLjava/lang/Object;)V"));
+        assertEquals(1, callCount(refreshCell, PUBLISHED_MAP, "remove", "(J)V"));
 
         long wraps = mixin.methods.stream()
                 .filter(method -> annotationStrings(method).contains(
@@ -251,8 +244,7 @@ class VmpPlayerTrackingLockWiringTest {
         assertEquals(8, wraps,
                 "five mutators, one exact set snapshot and two published readers");
         assertEquals(0, mixin.methods.stream().mapToInt(candidate ->
-                        allocations(candidate,
-                                "java/util/concurrent/locks/ReentrantReadWriteLock")).sum(),
+                        typeCount(candidate, Opcodes.NEW, "java/util/concurrent/locks/ReentrantReadWriteLock")).sum(),
                 "the reader-participating dimension-wide gate must be gone");
     }
 
@@ -284,7 +276,7 @@ class VmpPlayerTrackingLockWiringTest {
                         key.wrapperName + " must release it normally and exceptionally");
             }
             assertEquals(key.originalCalls,
-                    calls(wrapper, OPERATION, "call", OPERATION_CALL), key.wrapperName);
+                    callCount(wrapper, OPERATION, "call", OPERATION_CALL), key.wrapperName);
         }
 
         ClassNode vanilla = readClass("net/minecraft/server/level/ChunkMap$TrackedEntity");
@@ -337,7 +329,7 @@ class VmpPlayerTrackingLockWiringTest {
             assertEquals(AREA_MANAGER_CLASS_SHA256, sha256(managerBytes));
             assertEquals(AREA_MAP_CLASS_SHA256, sha256(areaMapBytes));
 
-            ClassNode manager = read(managerBytes);
+            ClassNode manager = readClass(managerBytes);
             List<MethodNode> constructors = manager.methods.stream()
                     .filter(method -> method.name.equals("<init>"))
                     .toList();
@@ -345,8 +337,7 @@ class VmpPlayerTrackingLockWiringTest {
                     constructors.stream().map(method -> method.desc).sorted().toList(),
                     "the exact two-constructor VMP topology is part of the init proof");
             MethodNode delegatingConstructor = method(manager, "<init>", "()V");
-            assertEquals(1, calls(delegatingConstructor, AREA_MANAGER,
-                    "<init>", AREA_ROOT_CTOR_DESC),
+            assertEquals(1, callCount(delegatingConstructor, AREA_MANAGER, "<init>", AREA_ROOT_CTOR_DESC),
                     "the no-argument constructor must delegate to the audited root");
             assertField(manager, "positions",
                     "Lit/unimi/dsi/fastutil/objects/Object2LongOpenHashMap;");
@@ -366,29 +357,25 @@ class VmpPlayerTrackingLockWiringTest {
 
             MethodNode liveSet = method(manager, "getPlayersWatchingChunk",
                     "(J)Ljava/util/Set;");
-            assertEquals(1, calls(liveSet, AREA_MAP, "getObjectsInRange",
-                    "(J)Ljava/util/Set;"));
+            assertEquals(1, callCount(liveSet, AREA_MAP, "getObjectsInRange", "(J)Ljava/util/Set;"));
             for (String reader : List.of("getPlayersWatchingChunkArray",
                     "getPlayersInGeneralAreaMap")) {
                 MethodNode method = method(manager, reader, "(J)[Ljava/lang/Object;");
-                assertEquals(1, calls(method, AREA_MAP, "getObjectsInRangeArray",
-                        "(J)[Ljava/lang/Object;"));
+                assertEquals(1, callCount(method, AREA_MAP, "getObjectsInRangeArray", "(J)[Ljava/lang/Object;"));
             }
 
-            ClassNode areaMap = read(areaMapBytes);
+            ClassNode areaMap = readClass(areaMapBytes);
             assertField(areaMap, "viewDistances",
                     "L" + REFERENCE_INT_MAP + ";");
             MethodNode rawSet = method(areaMap, "getObjectsInRange", "(J)Ljava/util/Set;");
-            assertEquals(0, allocations(rawSet, "java/util/HashSet"),
+            assertEquals(0, typeCount(rawSet, Opcodes.NEW, "java/util/HashSet"),
                     "installed VMP still returns its live identity set");
             MethodNode rawArray = method(areaMap, "getObjectsInRangeArray",
                     "(J)[Ljava/lang/Object;");
-            assertEquals(1, calls(rawArray,
-                    AREA_MAP + "$RawObjectLinkedOpenIdentityHashSet",
-                    "getRawSet", "()[Ljava/lang/Object;"),
+            assertEquals(1, callCount(rawArray, AREA_MAP + "$RawObjectLinkedOpenIdentityHashSet", "getRawSet", "()[Ljava/lang/Object;"),
                     "installed VMP still exposes the pooled set backing array");
 
-            ClassNode clientVdMixin = read(entryBytes(zip,
+            ClassNode clientVdMixin = readClass(entryBytes(zip,
                     "com/ishland/vmp/mixins/playerwatching/MixinServerPlayerEntity.class"));
             MethodNode changed = method(clientVdMixin,
                     "isClientViewDistanceChanged", "()Z");
@@ -407,12 +394,11 @@ class VmpPlayerTrackingLockWiringTest {
     private static void assertMutationWrap(MethodNode method, String targetName) {
         assertWrapBinding(method, targetName);
         assertMonitorFree(method);
-        assertEquals(1, calls(method, AREA_MIXIN, "fabrolia$mutationLock",
-                "()L" + REENTRANT_LOCK + ";"), method.name);
-        assertEquals(1, calls(method, REENTRANT_LOCK, "lock", "()V"), method.name);
-        assertTrue(calls(method, REENTRANT_LOCK, "unlock", "()V") >= 2,
+        assertEquals(1, callCount(method, AREA_MIXIN, "fabrolia$mutationLock", "()L" + REENTRANT_LOCK + ";"), method.name);
+        assertEquals(1, callCount(method, REENTRANT_LOCK, "lock", "()V"), method.name);
+        assertTrue(callCount(method, REENTRANT_LOCK, "unlock", "()V") >= 2,
                 method.name + " must unlock normally and exceptionally");
-        assertEquals(1, calls(method, OPERATION, "call", OPERATION_CALL), method.name);
+        assertEquals(1, callCount(method, OPERATION, "call", OPERATION_CALL), method.name);
         int acquire = callIndex(method, REENTRANT_LOCK, "lock", "()V");
         int original = callIndex(method, OPERATION, "call", OPERATION_CALL);
         int normalRelease = callIndexAfter(
@@ -439,48 +425,6 @@ class VmpPlayerTrackingLockWiringTest {
                 method.name + " must bind exact target " + targetName);
     }
 
-    private static void assertField(ClassNode type, String name, String desc) {
-        List<FieldNode> found = type.fields.stream()
-                .filter(field -> name.equals(field.name) && desc.equals(field.desc)).toList();
-        assertEquals(1, found.size(), "missing exact field " + type.name + "." + name + desc);
-    }
-
-    private static int calls(MethodNode method, String owner, String name, String desc) {
-        int count = 0;
-        for (AbstractInsnNode insn : method.instructions) {
-            if (insn instanceof MethodInsnNode call && owner.equals(call.owner)
-                    && name.equals(call.name) && desc.equals(call.desc)) count++;
-        }
-        return count;
-    }
-
-    private static int callIndex(MethodNode method, String owner, String name, String desc) {
-        return callIndexAfter(method, owner, name, desc, -1);
-    }
-
-    private static int callIndexAfter(MethodNode method, String owner, String name,
-                                      String desc, int after) {
-        int index = 0;
-        for (AbstractInsnNode insn : method.instructions) {
-            if (index > after && insn instanceof MethodInsnNode call
-                    && owner.equals(call.owner) && name.equals(call.name)
-                    && desc.equals(call.desc)) return index;
-            index++;
-        }
-        return -1;
-    }
-
-
-    private static int fieldCount(MethodNode method, int opcode, String owner,
-                                  String name, String desc) {
-        int count = 0;
-        for (AbstractInsnNode insn : method.instructions) {
-            if (insn instanceof FieldInsnNode field && field.getOpcode() == opcode
-                    && owner.equals(field.owner) && name.equals(field.name)
-                    && desc.equals(field.desc)) count++;
-        }
-        return count;
-    }
 
 
     private static boolean hasCleanupAroundCall(MethodNode method, int guardedCall,
@@ -500,23 +444,6 @@ class VmpPlayerTrackingLockWiringTest {
             }
         }
         return false;
-    }
-
-    private static int allocations(MethodNode method, String internalName) {
-        int count = 0;
-        for (AbstractInsnNode insn : method.instructions) {
-            if (insn instanceof TypeInsnNode type && type.getOpcode() == Opcodes.NEW
-                    && internalName.equals(type.desc)) count++;
-        }
-        return count;
-    }
-
-    private static int opcodeCount(MethodNode method, int opcode) {
-        int count = 0;
-        for (AbstractInsnNode insn : method.instructions) {
-            if (insn.getOpcode() == opcode) count++;
-        }
-        return count;
     }
 
     private static Path vmpArtifact() {
@@ -551,104 +478,6 @@ class VmpPlayerTrackingLockWiringTest {
         int count = 0;
         for (int at = 0; (at = value.indexOf(needle, at)) >= 0; at += needle.length()) count++;
         return count;
-    }
-
-    private static ClassNode readClass(String internalName) throws Exception {
-        try (InputStream in = VmpPlayerTrackingLockWiringTest.class.getClassLoader()
-                .getResourceAsStream(internalName + ".class")) {
-            assertNotNull(in, "missing class " + internalName);
-            return read(in.readAllBytes());
-        }
-    }
-
-    private static ClassNode read(byte[] bytes) {
-        ClassNode node = new ClassNode();
-        new ClassReader(bytes).accept(node, 0);
-        return node;
-    }
-
-    private static MethodNode method(ClassNode type, String name) {
-        List<MethodNode> found = type.methods.stream()
-                .filter(method -> name.equals(method.name)).toList();
-        assertEquals(1, found.size(), "expected one " + type.name + "." + name);
-        return found.getFirst();
-    }
-
-    private static MethodNode method(ClassNode type, String name, String desc) {
-        return type.methods.stream()
-                .filter(method -> name.equals(method.name) && desc.equals(method.desc))
-                .findFirst().orElseThrow(() -> new AssertionError(
-                        "missing exact method " + type.name + "." + name + desc));
-    }
-
-    private static boolean hasAnnotation(ClassNode type, String desc) {
-        return annotations(type.visibleAnnotations, type.invisibleAnnotations).stream()
-                .anyMatch(annotation -> desc.equals(annotation.desc));
-    }
-
-    private static AnnotationNode annotation(MethodNode method, String desc) {
-        return annotations(method.visibleAnnotations, method.invisibleAnnotations).stream()
-                .filter(candidate -> desc.equals(candidate.desc)).findFirst().orElse(null);
-    }
-
-    private static Object annotationValue(AnnotationNode annotation, String key) {
-        if (annotation == null || annotation.values == null) return null;
-        for (int index = 0; index + 1 < annotation.values.size(); index += 2) {
-            if (key.equals(annotation.values.get(index))) return annotation.values.get(index + 1);
-        }
-        return null;
-    }
-
-    private static AnnotationNode firstAnnotationValue(AnnotationNode annotation, String key) {
-        Object value = annotationValue(annotation, key);
-        if (value instanceof AnnotationNode nested) return nested;
-        if (value instanceof List<?> list && !list.isEmpty()
-                && list.getFirst() instanceof AnnotationNode nested) return nested;
-        return null;
-    }
-
-    private static List<String> annotationStrings(ClassNode type) {
-        ArrayList<String> out = new ArrayList<>();
-        collectAnnotations(type.visibleAnnotations, out);
-        collectAnnotations(type.invisibleAnnotations, out);
-        return out;
-    }
-
-    private static List<String> annotationStrings(MethodNode method) {
-        ArrayList<String> out = new ArrayList<>();
-        collectAnnotations(method.visibleAnnotations, out);
-        collectAnnotations(method.invisibleAnnotations, out);
-        return out;
-    }
-
-    private static List<AnnotationNode> annotations(List<AnnotationNode> first,
-                                                     List<AnnotationNode> second) {
-        ArrayList<AnnotationNode> out = new ArrayList<>();
-        if (first != null) out.addAll(first);
-        if (second != null) out.addAll(second);
-        return out;
-    }
-
-    @SuppressWarnings("unchecked")
-    private static void collectAnnotations(List<AnnotationNode> annotations,
-                                           List<String> out) {
-        if (annotations == null) return;
-        for (AnnotationNode annotation : annotations) {
-            out.add(annotation.desc);
-            collectValue(annotation.values, out);
-        }
-    }
-
-    private static void collectValue(Object value, List<String> out) {
-        if (value == null) return;
-        if (value instanceof String string) {
-            out.add(string);
-        } else if (value instanceof AnnotationNode annotation) {
-            out.add(annotation.desc);
-            collectValue(annotation.values, out);
-        } else if (value instanceof List<?> list) {
-            for (Object nested : list) collectValue(nested, out);
-        }
     }
 
     private record MethodKey(String name, String desc) {}

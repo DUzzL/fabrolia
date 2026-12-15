@@ -5,7 +5,6 @@ import org.junit.jupiter.api.Test;
 import org.objectweb.asm.ClassReader;
 import org.objectweb.asm.Opcodes;
 import org.objectweb.asm.tree.AbstractInsnNode;
-import org.objectweb.asm.tree.AnnotationNode;
 import org.objectweb.asm.tree.FieldNode;
 import org.objectweb.asm.tree.ClassNode;
 import org.objectweb.asm.tree.FieldInsnNode;
@@ -22,6 +21,7 @@ import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.hasAnnotation;
 
 /**
  * A {@code @Shadow} field initializer is merged into the target constructor.
@@ -139,14 +139,6 @@ final class MixinShadowStateOwnershipTest {
 
     private static boolean isMixin(ClassNode cls) {
         return hasAnnotation(cls.visibleAnnotations, MIXIN) || hasAnnotation(cls.invisibleAnnotations, MIXIN);
-    }
-
-    private static boolean hasAnnotation(List<AnnotationNode> annotations, String desc) {
-        if (annotations == null) return false;
-        for (AnnotationNode annotation : annotations) {
-            if (annotation.desc.equals(desc)) return true;
-        }
-        return false;
     }
 
     private static String simpleName(String internalName) {

@@ -1,8 +1,6 @@
 package com.axalotl.fabrolia.common.regions;
 
 import org.junit.jupiter.api.Test;
-import org.objectweb.asm.ClassReader;
-import org.objectweb.asm.Handle;
 import org.objectweb.asm.Opcodes;
 import org.objectweb.asm.Type;
 import org.objectweb.asm.tree.AbstractInsnNode;
@@ -17,7 +15,6 @@ import org.objectweb.asm.tree.LookupSwitchInsnNode;
 import org.objectweb.asm.tree.MethodInsnNode;
 import org.objectweb.asm.tree.MethodNode;
 import org.objectweb.asm.tree.TableSwitchInsnNode;
-import org.objectweb.asm.tree.TypeInsnNode;
 import org.objectweb.asm.tree.VarInsnNode;
 
 import java.io.InputStream;
@@ -30,6 +27,29 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.annotation;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.annotationValue;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.callCount;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.callCountByName;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.callIndex;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.callIndexAfter;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.callIndexByNameAfter;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.field;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.fieldCount;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.fieldIndex;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.fieldIndexAfter;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.firstNestedAnnotation;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.invokedynamicTargetCount;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.method;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.opcodeCount;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.opcodeIndex;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.opcodeIndexAfter;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.previousReal;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.readClass;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.referenceCompareIndexAfter;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.typeCount;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.typeIndex;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.uniqueMethod;
 
 /** Compiled-bytecode pins for Main-membership/island-publication entity tracking. */
 class IslandEntityTrackingWiringTest {
@@ -143,7 +163,7 @@ class IslandEntityTrackingWiringTest {
 
         MethodNode entity = method(tracker, "fabrolia$trackedEntity",
                 "()Lnet/minecraft/world/entity/Entity;");
-        assertEquals(1, fieldReadCount(entity, TRACKED_ENTITY_MIXIN, "entity"));
+        assertEquals(1, fieldCount(entity, Opcodes.GETFIELD, TRACKED_ENTITY_MIXIN, "entity"));
 
         MethodNode state = method(tracker, "fabrolia$islandTrackingState", "()I");
         MethodNode viewers = method(tracker, "fabrolia$hasIslandTrackingViewers", "()Z");
@@ -177,27 +197,21 @@ class IslandEntityTrackingWiringTest {
             assertTrue((guarded.access & Opcodes.ACC_SYNCHRONIZED) != 0,
                     guarded.name + " must share the tracker intrinsic monitor");
         }
-        assertEquals(1, fieldReadCount(viewers, TRACKED_ENTITY_MIXIN, "seenBy"));
+        assertEquals(1, fieldCount(viewers, Opcodes.GETFIELD, TRACKED_ENTITY_MIXIN, "seenBy"));
         assertEquals(1, callCount(viewers, "java/util/Set", "isEmpty"));
-        assertEquals(1, fieldReadCount(owner, TRACKED_ENTITY_MIXIN,
-                "fabrolia$islandTrackingOwner"));
-        assertEquals(1, fieldWriteCount(setOwner, TRACKED_ENTITY_MIXIN,
-                "fabrolia$islandTrackingOwner"));
-        int generationBefore = fieldReadIndex(publish, TRACKED_ENTITY_MIXIN,
-                "fabrolia$islandTrackingPublicationGeneration");
+        assertEquals(1, fieldCount(owner, Opcodes.GETFIELD, TRACKED_ENTITY_MIXIN, "fabrolia$islandTrackingOwner"));
+        assertEquals(1, fieldCount(setOwner, Opcodes.PUTFIELD, TRACKED_ENTITY_MIXIN, "fabrolia$islandTrackingOwner"));
+        int generationBefore = fieldIndex(publish, Opcodes.GETFIELD, TRACKED_ENTITY_MIXIN, "fabrolia$islandTrackingPublicationGeneration");
         int exactSend = callIndex(publish, SERVER_ENTITY, "sendChanges", "()V");
-        int generationAfter = fieldOpcodeIndexAfter(publish, Opcodes.GETFIELD,
-                TRACKED_ENTITY_MIXIN, "fabrolia$islandTrackingPublicationGeneration",
-                exactSend);
+        int generationAfter = fieldIndexAfter(publish, Opcodes.GETFIELD, TRACKED_ENTITY_MIXIN, "fabrolia$islandTrackingPublicationGeneration", exactSend);
         assertTrue(generationBefore >= 0 && exactSend > generationBefore
                         && generationAfter > exactSend
                         && opcodeCount(publish, Opcodes.LCMP) == 1,
                 "sendIslandChanges reports success only when the wrapped original increments "
                         + "the monotonic publication generation");
         assertEquals(1, callCount(publish, SERVER_ENTITY, "sendChanges"));
-        assertEquals(1, fieldReadCount(publish, TRACKED_ENTITY_MIXIN, "serverEntity"));
-        assertEquals(1, fieldReadCount(publish, TRACKED_ENTITY_MIXIN,
-                "fabrolia$islandTrackingState"));
+        assertEquals(1, fieldCount(publish, Opcodes.GETFIELD, TRACKED_ENTITY_MIXIN, "serverEntity"));
+        assertEquals(1, fieldCount(publish, Opcodes.GETFIELD, TRACKED_ENTITY_MIXIN, "fabrolia$islandTrackingState"));
 
         FieldNode lastMainTick = field(tracker, "fabrolia$lastMainTrackingServerTick");
         FieldNode publicationGeneration = field(tracker,
@@ -222,17 +236,14 @@ class IslandEntityTrackingWiringTest {
         assertEquals(Integer.valueOf(1), annotationValue(constructorInject, "require"),
                 "a missing runtime constructor seam must fail mixin application");
 
-        int activeWrite = fieldWriteIndex(constructorHook, TRACKED_ENTITY_MIXIN,
-                "fabrolia$islandTrackingState");
-        int initialTickWrite = fieldWriteIndex(constructorHook, TRACKED_ENTITY_MIXIN,
-                "fabrolia$lastMainTrackingServerTick");
+        int activeWrite = fieldIndex(constructorHook, Opcodes.PUTFIELD, TRACKED_ENTITY_MIXIN, "fabrolia$islandTrackingState");
+        int initialTickWrite = fieldIndex(constructorHook, Opcodes.PUTFIELD, TRACKED_ENTITY_MIXIN, "fabrolia$lastMainTrackingServerTick");
         AbstractInsnNode initialTick = previousReal(realInstructionAt(
                 constructorHook, initialTickWrite));
         int pendingAllocation = typeIndex(constructorHook, Opcodes.NEW, PENDING_QUEUE);
         int pendingConstructor = callIndexAfter(constructorHook,
                 PENDING_QUEUE, "<init>", "(I)V", pendingAllocation);
-        int pendingWrite = fieldWriteIndex(constructorHook, TRACKED_ENTITY_MIXIN,
-                "fabrolia$pendingIslandPairings");
+        int pendingWrite = fieldIndex(constructorHook, Opcodes.PUTFIELD, TRACKED_ENTITY_MIXIN, "fabrolia$pendingIslandPairings");
         int selfTrackerRegistration = callIndexAfter(constructorHook, TRACKING,
                 "registerPlayerTracker", "(L" + TRACKER_ACCESS + ";)V", pendingWrite);
         AbstractInsnNode pendingCapacity = previousReal(realInstructionAt(
@@ -250,25 +261,18 @@ class IslandEntityTrackingWiringTest {
         assertTrue(pendingCapacity != null && pendingCapacity.getOpcode() == Opcodes.ICONST_2,
                 "the first login must see the initialized bounded pairing queue");
         MethodNode discardedMixinConstructor = method(tracker, "<init>", "()V");
-        assertEquals(0, fieldWriteCount(discardedMixinConstructor,
-                TRACKED_ENTITY_MIXIN, "fabrolia$pendingIslandPairings"),
+        assertEquals(0, fieldCount(discardedMixinConstructor, Opcodes.PUTFIELD, TRACKED_ENTITY_MIXIN, "fabrolia$pendingIslandPairings"),
                 "tests must not rely on the mixin Java initializer discarded at transform time");
-        assertEquals(0, fieldWriteCount(discardedMixinConstructor,
-                TRACKED_ENTITY_MIXIN, "fabrolia$lastMainTrackingServerTick"));
-        int beginRead = fieldReadIndex(beginMain, TRACKED_ENTITY_MIXIN,
-                "fabrolia$lastMainTrackingServerTick");
-        int beginWrite = fieldWriteIndex(beginMain, TRACKED_ENTITY_MIXIN,
-                "fabrolia$lastMainTrackingServerTick");
+        assertEquals(0, fieldCount(discardedMixinConstructor, Opcodes.PUTFIELD, TRACKED_ENTITY_MIXIN, "fabrolia$lastMainTrackingServerTick"));
+        int beginRead = fieldIndex(beginMain, Opcodes.GETFIELD, TRACKED_ENTITY_MIXIN, "fabrolia$lastMainTrackingServerTick");
+        int beginWrite = fieldIndex(beginMain, Opcodes.PUTFIELD, TRACKED_ENTITY_MIXIN, "fabrolia$lastMainTrackingServerTick");
         assertTrue(beginRead >= 0 && beginWrite > beginRead
                         && hasBranchBetween(beginMain, beginRead, beginWrite),
                 "the exact tracker accepts at most one persistent Main publication stamp per "
                         + "server tick");
-        assertEquals(1, fieldReadCount(generation, TRACKED_ENTITY_MIXIN,
-                "fabrolia$islandTrackingPublicationGeneration"));
-        assertEquals(1, fieldReadCount(markPublished, TRACKED_ENTITY_MIXIN,
-                "fabrolia$islandTrackingPublicationGeneration"));
-        assertEquals(1, fieldWriteCount(markPublished, TRACKED_ENTITY_MIXIN,
-                "fabrolia$islandTrackingPublicationGeneration"));
+        assertEquals(1, fieldCount(generation, Opcodes.GETFIELD, TRACKED_ENTITY_MIXIN, "fabrolia$islandTrackingPublicationGeneration"));
+        assertEquals(1, fieldCount(markPublished, Opcodes.GETFIELD, TRACKED_ENTITY_MIXIN, "fabrolia$islandTrackingPublicationGeneration"));
+        assertEquals(1, fieldCount(markPublished, Opcodes.PUTFIELD, TRACKED_ENTITY_MIXIN, "fabrolia$islandTrackingPublicationGeneration"));
 
         FieldNode pendingField = field(tracker, "fabrolia$pendingIslandPairings");
         assertEquals("L" + PENDING_QUEUE + ";", pendingField.desc,
@@ -277,26 +281,22 @@ class IslandEntityTrackingWiringTest {
                 "the exact constructor hook, not a discarded final initializer, owns assignment");
         assertNotNull(pendingField.signature);
         assertTrue(pendingField.signature.contains("L" + PENDING_PAIRING + ";"));
-        assertEquals(1, fieldReadCount(pending, TRACKED_ENTITY_MIXIN,
-                "fabrolia$pendingIslandPairings"));
-        assertEquals(1, fieldReadCount(pending, TRACKED_ENTITY_MIXIN,
-                "fabrolia$pendingBulkPairingRefresh"),
+        assertEquals(1, fieldCount(pending, Opcodes.GETFIELD, TRACKED_ENTITY_MIXIN, "fabrolia$pendingIslandPairings"));
+        assertEquals(1, fieldCount(pending, Opcodes.GETFIELD, TRACKED_ENTITY_MIXIN, "fabrolia$pendingBulkPairingRefresh"),
                 "the one bulk token participates in pending-work lifecycle decisions");
         assertEquals(1, callCount(pending, PENDING_QUEUE, "isEmpty"));
 
         FieldNode bulkField = field(tracker, "fabrolia$pendingBulkPairingRefresh");
         assertEquals("Z", bulkField.desc,
                 "the all-player VMP burst must collapse to one tracker-local bit");
-        int bulkQueueState = fieldReadIndex(queueBulk, TRACKED_ENTITY_MIXIN,
-                "fabrolia$islandTrackingState");
-        int bulkQueueWrite = fieldWriteIndex(queueBulk, TRACKED_ENTITY_MIXIN,
-                "fabrolia$pendingBulkPairingRefresh");
+        int bulkQueueState = fieldIndex(queueBulk, Opcodes.GETFIELD, TRACKED_ENTITY_MIXIN, "fabrolia$islandTrackingState");
+        int bulkQueueWrite = fieldIndex(queueBulk, Opcodes.PUTFIELD, TRACKED_ENTITY_MIXIN, "fabrolia$pendingBulkPairingRefresh");
         assertTrue(bulkQueueState >= 0 && bulkQueueWrite > bulkQueueState,
                 "a live tracker publishes exactly one idempotent bulk-refresh obligation");
         assertEquals(0, typeCount(queueBulk, Opcodes.NEW, PENDING_PAIRING),
                 "bulk staging must never expand all players into per-session records");
 
-        int queuedEntity = fieldReadIndex(queue, TRACKED_ENTITY_MIXIN, "entity");
+        int queuedEntity = fieldIndex(queue, Opcodes.GETFIELD, TRACKED_ENTITY_MIXIN, "entity");
         int queuedSelfReject = referenceCompareIndexAfter(queue, queuedEntity);
         int queuedIntent = callIndex(queue, PENDING_PAIRING, "present",
                 "(Lnet/minecraft/server/level/ServerPlayer;)L" + PENDING_PAIRING + ";");
@@ -312,14 +312,12 @@ class IslandEntityTrackingWiringTest {
         assertEquals(1, callCount(queueRemoval, "java/util/Set", "contains"));
         assertEquals(1, typeCount(queueRemoval, Opcodes.NEW, PENDING_PAIRING));
         assertEquals(1, callCount(queueRemoval, PENDING_QUEUE, "put"));
-        assertEquals(1, fieldOpcodeCount(queueRemoval, Opcodes.GETSTATIC,
-                PAIRING_INTENT, "REMOVE"));
+        assertEquals(1, fieldCount(queueRemoval, Opcodes.GETSTATIC, PAIRING_INTENT, "REMOVE"));
 
         int retiredClear = callIndex(commit, PENDING_QUEUE, "clear", "()V");
         int bulkCommit = callIndex(commit, TRACKING, "commitBulkPairingRefresh",
                 "(L" + TRACKER_ACCESS + ";Ljava/lang/Runnable;)V");
-        int bulkClearAfterSuccess = fieldOpcodeIndexAfter(commit, Opcodes.PUTFIELD,
-                TRACKED_ENTITY_MIXIN, "fabrolia$pendingBulkPairingRefresh", bulkCommit);
+        int bulkClearAfterSuccess = fieldIndexAfter(commit, Opcodes.PUTFIELD, TRACKED_ENTITY_MIXIN, "fabrolia$pendingBulkPairingRefresh", bulkCommit);
         int entryAdmission = callIndexAfter(commit, REGION_SCHEDULER,
                 "callSuccessBooleanIfHealthy", null, bulkClearAfterSuccess);
         List<MethodNode> entryBodies = tracker.methods.stream()
@@ -350,8 +348,7 @@ class IslandEntityTrackingWiringTest {
                 "retired trackers clear all work; a live bulk bit clears only after successful "
                         + "transformed updatePlayers, then one admitted helper detaches, validates "
                         + "and enters each bounded intent");
-        assertEquals(2, fieldWriteCount(commit, TRACKED_ENTITY_MIXIN,
-                "fabrolia$pendingBulkPairingRefresh"),
+        assertEquals(2, fieldCount(commit, Opcodes.PUTFIELD, TRACKED_ENTITY_MIXIN, "fabrolia$pendingBulkPairingRefresh"),
                 "only retirement or a normally returned bulk commit may consume the bit");
         assertEquals(2, callCount(entryBody, TRACKING,
                         "commitPairingInAdmittedBody"),
@@ -427,8 +424,8 @@ class IslandEntityTrackingWiringTest {
                 "(Lnet/minecraft/server/level/ServerPlayer;)V", removeListener);
         int removePacket = typeIndex(directRemoval, Opcodes.NEW,
                 "net/minecraft/network/protocol/game/ClientboundRemoveEntitiesPacket");
-        int sendCaptured = callNameIndexAfter(directRemoval, "send", removePacket);
-        int dropCaptured = callNameIndexAfter(directRemoval, "dropEntity", sendCaptured);
+        int sendCaptured = callIndexByNameAfter(directRemoval, "send", removePacket);
+        int dropCaptured = callIndexByNameAfter(directRemoval, "dropEntity", sendCaptured);
         assertTrue(removeListener >= 0 && stopSeen > removeListener
                         && removePacket > stopSeen && sendCaptured > removePacket
                         && dropCaptured > sendCaptured,
@@ -442,8 +439,8 @@ class IslandEntityTrackingWiringTest {
         MethodNode updatePlayers = method(tracker, "fabrolia$stageBulkUpdatePlayers",
                 "(Ljava/util/List;"
                         + "Lcom/llamalad7/mixinextras/injector/wrapoperation/Operation;)V");
-        MethodNode remove = method(tracker, "fabrolia$removePlayer");
-        MethodNode teardown = method(tracker, "fabrolia$broadcastRemoved");
+        MethodNode remove = uniqueMethod(tracker, "fabrolia$removePlayer");
+        MethodNode teardown = uniqueMethod(tracker, "fabrolia$broadcastRemoved");
         assertTrue(opcodeIndex(update, Opcodes.MONITORENTER) >= 0,
                 "the full updatePlayer decision and original body need the tracker monitor");
         assertTrue(opcodeIndex(remove, Opcodes.MONITORENTER) >= 0,
@@ -474,16 +471,13 @@ class IslandEntityTrackingWiringTest {
         int commitReentry = callIndex(update, TRACKING, "isPairingCommit",
                 "(L" + TRACKER_ACCESS
                         + ";Lnet/minecraft/server/level/ServerPlayer;)Z");
-        int updateStateGate = fieldReadIndex(update, TRACKED_ENTITY_MIXIN,
-                "fabrolia$islandTrackingState");
+        int updateStateGate = fieldIndex(update, Opcodes.GETFIELD, TRACKED_ENTITY_MIXIN, "fabrolia$islandTrackingState");
         int selfViewerGate = referenceCompareIndexAfter(update, updateStateGate);
         int disconnectGate = callIndex(update,
                 "net/minecraft/server/level/ServerPlayer", "hasDisconnected", "()Z");
-        int listenerPlayerGate = fieldOpcodeIndexAfter(update, Opcodes.GETFIELD,
-                "net/minecraft/server/network/ServerGamePacketListenerImpl", "player",
-                disconnectGate);
-        int firstLevelGate = callNameIndexAfter(update, "level", listenerPlayerGate);
-        int secondLevelGate = callNameIndexAfter(update, "level", firstLevelGate);
+        int listenerPlayerGate = fieldIndexAfter(update, Opcodes.GETFIELD, "net/minecraft/server/network/ServerGamePacketListenerImpl", "player", disconnectGate);
+        int firstLevelGate = callIndexByNameAfter(update, "level", listenerPlayerGate);
+        int secondLevelGate = callIndexByNameAfter(update, "level", firstLevelGate);
         int levelIdentityGate = referenceCompareIndexAfter(update, secondLevelGate);
         assertTrue(updateStateGate > opcodeIndex(update, Opcodes.MONITORENTER)
                         && selfViewerGate > updateStateGate
@@ -496,9 +490,8 @@ class IslandEntityTrackingWiringTest {
                         && commitReentry > bulkUpdateReentry,
                 "under the tracker monitor, RETIRED/self/removed/disconnected/rebound/level-stale "
                         + "viewers must fail closed before either staged or vanilla pairing");
-        assertEquals(2, callNameCount(update, "isRemoved"));
-        assertEquals(2, fieldReadCount(update,
-                "net/minecraft/server/level/ServerPlayer", "connection"));
+        assertEquals(2, callCountByName(update, "isRemoved"));
+        assertEquals(2, fieldCount(update, Opcodes.GETFIELD, "net/minecraft/server/level/ServerPlayer", "connection"));
         int stage = callIndex(update, TRACKING, "stagePairingIfOwned",
                 "(L" + TRACKER_ACCESS
                         + ";Lnet/minecraft/server/level/ServerPlayer;)Z");
@@ -560,8 +553,7 @@ class IslandEntityTrackingWiringTest {
                 "fabrolia$cancelIslandPairing"),
                 "a visible removal may not be collapsed into cancellation");
 
-        int bulkStateGate = fieldReadIndex(updatePlayers, TRACKED_ENTITY_MIXIN,
-                "fabrolia$islandTrackingState");
+        int bulkStateGate = fieldIndex(updatePlayers, Opcodes.GETFIELD, TRACKED_ENTITY_MIXIN, "fabrolia$islandTrackingState");
         int bulkCommitReentry = callIndexAfter(updatePlayers, TRACKING,
                 "isBulkPairingCommit", "(L" + TRACKER_ACCESS + ";)Z", bulkStateGate);
         int bulkOriginal = callIndexAfter(updatePlayers,
@@ -633,15 +625,13 @@ class IslandEntityTrackingWiringTest {
                 "fabrolia$islandTrackingState", "()I");
         int retiredDetach = callIndex(route, TRACKING, "detach",
                 "(L" + TRACKER_ACCESS + ";)V");
-        int retiredDrop = fieldOpcodeIndexAfter(route, Opcodes.GETSTATIC,
-                TRACKING + "$Route", "DROP", retiredDetach);
+        int retiredDrop = fieldIndexAfter(route, Opcodes.GETSTATIC, TRACKING + "$Route", "DROP", retiredDetach);
         assertTrue(state >= 0 && retiredDetach > state && retiredDrop > retiredDetach,
                 "a stale retired generation must detach and DROP, never mutate ServerEntity again");
         int activeOwnerHandoff = callIndex(route, TRACKING,
                 "handoffMainPublicationToActiveOwnerLocked",
                 "(L" + TRACKER_ACCESS + ";Lnet/minecraft/world/entity/Entity;)Z");
-        int activeOwnerDrop = fieldOpcodeIndexAfter(route, Opcodes.GETSTATIC,
-                TRACKING + "$Route", "DROP", activeOwnerHandoff);
+        int activeOwnerDrop = fieldIndexAfter(route, Opcodes.GETSTATIC, TRACKING + "$Route", "DROP", activeOwnerHandoff);
         int runtimeRead = callIndex(route, TRACKING, "runtime",
                 "(Lnet/minecraft/world/entity/Entity;)L" + REGIONIZED_SERVER + ";");
         int routingAdmission = callIndexAfter(route, REGIONIZED_SERVER,
@@ -676,33 +666,24 @@ class IslandEntityTrackingWiringTest {
         assertEquals(4, callCount(route, TRACKING, "mainRouteOrSchedule"),
                 "quarantine, hard-Main type, forced player, and ineligible non-player all "
                         + "share one claim-aware Main publication gate");
-        assertTrue(fieldOpcodeCount(route, Opcodes.GETSTATIC,
-                        TRACKING + "$Route", "MAIN") >= 3
-                        && fieldOpcodeCount(route, Opcodes.GETSTATIC,
-                        TRACKING + "$Route", "ISLAND") >= 2
-                        && fieldOpcodeCount(route, Opcodes.GETSTATIC,
-                        TRACKING + "$Route", "DROP") >= 3,
+        assertTrue(fieldCount(route, Opcodes.GETSTATIC, TRACKING + "$Route", "MAIN") >= 3
+                        && fieldCount(route, Opcodes.GETSTATIC, TRACKING + "$Route", "ISLAND") >= 2
+                        && fieldCount(route, Opcodes.GETSTATIC, TRACKING + "$Route", "DROP") >= 3,
                 "route must retain distinct physical-Main, island, and stale/no-viewer outcomes");
-        assertEquals(1, fieldOpcodeCount(route, Opcodes.GETSTATIC,
-                TRACKING, "PUBLISHING"),
+        assertEquals(1, fieldCount(route, Opcodes.GETSTATIC, TRACKING, "PUBLISHING"),
                 "recursive island publication must re-enter the original under one bypass");
-        int pairingCommit = fieldOpcodeIndexAfter(route, Opcodes.GETSTATIC,
-                TRACKING, "PAIRING_COMMIT", state);
+        int pairingCommit = fieldIndexAfter(route, Opcodes.GETSTATIC, TRACKING, "PAIRING_COMMIT", state);
         int commitIntent = callIndexAfter(route, PENDING_PAIRING, "intent",
                 "()L" + PAIRING_INTENT + ";", pairingCommit);
-        int removeIntent = fieldOpcodeIndexAfter(route, Opcodes.GETSTATIC,
-                PAIRING_INTENT, "REMOVE", commitIntent);
-        int pairingDrop = fieldOpcodeIndexAfter(route, Opcodes.GETSTATIC,
-                TRACKING + "$Route", "DROP", removeIntent);
+        int removeIntent = fieldIndexAfter(route, Opcodes.GETSTATIC, PAIRING_INTENT, "REMOVE", commitIntent);
+        int pairingDrop = fieldIndexAfter(route, Opcodes.GETSTATIC, TRACKING + "$Route", "DROP", removeIntent);
         assertTrue(pairingCommit > state && commitIntent > pairingCommit
                         && removeIntent > commitIntent && pairingDrop > removeIntent
                         && activeOwnerHandoff > pairingDrop,
                 "ADD/REVALIDATE re-entry drops VMP's redundant refresh, while REMOVE is "
                         + "allowed to reach the transformed removal body");
-        int bulkCommitMarker = fieldOpcodeIndexAfter(route, Opcodes.GETSTATIC,
-                TRACKING, "BULK_PAIRING_COMMIT", pairingDrop);
-        int bulkCommitDrop = fieldOpcodeIndexAfter(route, Opcodes.GETSTATIC,
-                TRACKING + "$Route", "DROP", bulkCommitMarker);
+        int bulkCommitMarker = fieldIndexAfter(route, Opcodes.GETSTATIC, TRACKING, "BULK_PAIRING_COMMIT", pairingDrop);
+        int bulkCommitDrop = fieldIndexAfter(route, Opcodes.GETSTATIC, TRACKING + "$Route", "DROP", bulkCommitMarker);
         assertTrue(bulkCommitMarker > pairingDrop && bulkCommitDrop > bulkCommitMarker
                         && activeOwnerHandoff > bulkCommitDrop,
                 "the exact bulk transformed re-entry drops its redundant nested sendChanges");
@@ -760,8 +741,7 @@ class IslandEntityTrackingWiringTest {
                 portalEntity);
         int portalAttach = callIndexAfter(route, TRACKING, "attach",
                 "(L" + TRACKER_ACCESS + ";L" + P_ISLAND + ";)V", portalCompatible);
-        int portalDrop = fieldOpcodeIndexAfter(route, Opcodes.GETSTATIC,
-                TRACKING + "$Route", "DROP", portalAttach);
+        int portalDrop = fieldIndexAfter(route, Opcodes.GETSTATIC, TRACKING + "$Route", "DROP", portalAttach);
         assertTrue(portalRoot > firstAttach && portalEntity > portalRoot
                         && portalCompatible > portalEntity && portalAttach > portalCompatible
                         && portalDrop > portalAttach,
@@ -832,9 +812,7 @@ class IslandEntityTrackingWiringTest {
         MethodNode ownsLocked = method(a5, "ownsTrackingPublicationLocked",
                 "(L" + A5 + "$PlayerState;Lnet/minecraft/server/level/ServerPlayer;"
                         + "L" + P_ISLAND + ";)Z");
-        assertEquals(1, fieldOpcodeCount(ownsLocked, Opcodes.GETSTATIC,
-                "com/axalotl/fabrolia/common/regions/IslandPlayerTurnSession$Phase",
-                "ISLAND_READY"),
+        assertEquals(1, fieldCount(ownsLocked, Opcodes.GETSTATIC, "com/axalotl/fabrolia/common/regions/IslandPlayerTurnSession$Phase", "ISLAND_READY"),
                 "actual packet publication requires the stable ready phase");
         assertEquals(1, callCount(ownsLocked, "java/lang/Thread", "holdsLock"),
                 "the stable player predicate must reject an unlocked state read");
@@ -870,8 +848,7 @@ class IslandEntityTrackingWiringTest {
                 "mainHolds", "(L" + P_ISLAND + ";)Z", allClaims);
         int schedule = callIndexAfter(claimedMain, TRACKING,
                 "scheduleMainPublication", "(L" + TRACKER_ACCESS + ";)V", exactClaim);
-        int drop = fieldOpcodeIndexAfter(claimedMain, Opcodes.GETSTATIC,
-                TRACKING + "$Route", "DROP", schedule);
+        int drop = fieldIndexAfter(claimedMain, Opcodes.GETSTATIC, TRACKING + "$Route", "DROP", schedule);
         assertTrue(physicalMain >= 0 && owner > physicalMain && allClaims > owner
                         && exactClaim > allClaims && schedule > exactClaim && drop > schedule,
                 "an active async world may return MAIN only while physical Main owns all claims "
@@ -879,8 +856,7 @@ class IslandEntityTrackingWiringTest {
 
         MethodNode beginPublication = method(tracking, "beginMainPublication",
                 "(Ljava/lang/Object;Lnet/minecraft/world/entity/Entity;)Z");
-        int beginPublishing = fieldOpcodeIndexAfter(beginPublication, Opcodes.GETSTATIC,
-                TRACKING, "POST_PHYSICS_CROSSING_PUBLISHING", -1);
+        int beginPublishing = fieldIndexAfter(beginPublication, Opcodes.GETSTATIC, TRACKING, "POST_PHYSICS_CROSSING_PUBLISHING", -1);
         int beginPublishingGet = callIndexAfter(beginPublication,
                 "java/lang/ThreadLocal", "get", "()Ljava/lang/Object;", beginPublishing);
         int beginBypassBranch = opcodeIndexAfter(beginPublication,
@@ -969,8 +945,7 @@ class IslandEntityTrackingWiringTest {
 
         MethodNode isBulkCommit = method(tracking, "isBulkPairingCommit",
                 "(L" + TRACKER_ACCESS + ";)Z");
-        assertEquals(1, fieldOpcodeCount(isBulkCommit, Opcodes.GETSTATIC,
-                TRACKING, "BULK_PAIRING_COMMIT"));
+        assertEquals(1, fieldCount(isBulkCommit, Opcodes.GETSTATIC, TRACKING, "BULK_PAIRING_COMMIT"));
         assertEquals(1, callCount(isBulkCommit, "java/lang/ThreadLocal", "get"));
         assertTrue(referenceCompareCount(isBulkCommit) >= 1,
                 "bulk bypass authenticates the exact tracker identity");
@@ -994,11 +969,9 @@ class IslandEntityTrackingWiringTest {
         MethodNode exactCommit = method(tracking, "isPairingCommit",
                 "(L" + TRACKER_ACCESS
                         + ";Lnet/minecraft/server/level/ServerPlayer;)Z");
-        assertEquals(1, fieldOpcodeCount(exactCommit, Opcodes.GETSTATIC,
-                TRACKING, "PAIRING_COMMIT"));
+        assertEquals(1, fieldCount(exactCommit, Opcodes.GETSTATIC, TRACKING, "PAIRING_COMMIT"));
         assertEquals(1, callCount(exactCommit, PENDING_PAIRING, "intent"));
-        assertEquals(1, fieldOpcodeCount(exactCommit, Opcodes.GETSTATIC,
-                PAIRING_INTENT, "REMOVE"),
+        assertEquals(1, fieldCount(exactCommit, Opcodes.GETSTATIC, PAIRING_INTENT, "REMOVE"),
                 "only desired-PRESENT may re-enter updatePlayer");
         MethodNode exactSession = method(tracking, "pairingCommitStillCurrent",
                 "(L" + TRACKER_ACCESS
@@ -1008,8 +981,7 @@ class IslandEntityTrackingWiringTest {
         MethodNode removalCommit = method(tracking, "isRemovalCommit",
                 "(L" + TRACKER_ACCESS
                         + ";Lnet/minecraft/server/level/ServerPlayer;)Z");
-        assertEquals(1, fieldOpcodeCount(removalCommit, Opcodes.GETSTATIC,
-                PAIRING_INTENT, "REMOVE"));
+        assertEquals(1, fieldCount(removalCommit, Opcodes.GETSTATIC, PAIRING_INTENT, "REMOVE"));
         assertEquals(1, callCount(removalCommit, PENDING_PAIRING,
                 "matchesRemovalPlayer"),
                 "remove re-entry deliberately survives listener/player lifecycle rebinding");
@@ -1156,58 +1128,11 @@ class IslandEntityTrackingWiringTest {
         return false;
     }
 
-    private static Object annotationValue(AnnotationNode annotation, String name) {
-        if (annotation.values == null) return null;
-        for (int index = 0; index + 1 < annotation.values.size(); index += 2) {
-            if (name.equals(annotation.values.get(index))) {
-                return annotation.values.get(index + 1);
-            }
-        }
-        return null;
-    }
-
-    private static AnnotationNode firstNestedAnnotation(AnnotationNode annotation,
-                                                        String name) {
-        Object value = annotationValue(annotation, name);
-        if (value instanceof AnnotationNode nested) return nested;
-        if (value instanceof List<?> values && !values.isEmpty()
-                && values.getFirst() instanceof AnnotationNode nested) return nested;
-        throw new AssertionError("missing nested annotation " + name);
-    }
-
     private static boolean annotationValueContains(AnnotationNode annotation,
                                                    String name, String expected) {
         Object value = annotationValue(annotation, name);
         if (expected.equals(value)) return true;
         return value instanceof List<?> values && values.contains(expected);
-    }
-
-    private static AnnotationNode annotation(MethodNode method, String descriptor) {
-        AnnotationNode found = annotation(method.visibleAnnotations, descriptor);
-        return found != null ? found : annotation(method.invisibleAnnotations, descriptor);
-    }
-
-    private static AnnotationNode annotation(FieldNode field, String descriptor) {
-        AnnotationNode found = annotation(field.visibleAnnotations, descriptor);
-        return found != null ? found : annotation(field.invisibleAnnotations, descriptor);
-    }
-
-    private static AnnotationNode annotation(ClassNode type, String descriptor) {
-        AnnotationNode found = annotation(type.visibleAnnotations, descriptor);
-        return found != null ? found : annotation(type.invisibleAnnotations, descriptor);
-    }
-
-    private static AnnotationNode annotation(List<AnnotationNode> annotations,
-                                             String descriptor) {
-        if (annotations == null) return null;
-        return annotations.stream().filter(candidate -> descriptor.equals(candidate.desc))
-                .findFirst().orElse(null);
-    }
-
-    private static FieldNode field(ClassNode type, String name) {
-        return type.fields.stream().filter(candidate -> name.equals(candidate.name))
-                .findFirst().orElseThrow(() -> new AssertionError(
-                        "missing field " + type.name + "." + name));
     }
 
     private static void assertTrackingConstant(ClassNode access, String name, int value) {
@@ -1219,89 +1144,10 @@ class IslandEntityTrackingWiringTest {
                 name + " must remain an inlinable interface state constant");
     }
 
-    private static MethodNode method(ClassNode type, String name) {
-        List<MethodNode> methods = type.methods.stream()
-                .filter(candidate -> name.equals(candidate.name)).toList();
-        assertEquals(1, methods.size(), "expected one " + type.name + "." + name);
-        return methods.getFirst();
-    }
-
-    private static MethodNode method(ClassNode type, String name, String descriptor) {
-        return type.methods.stream()
-                .filter(candidate -> name.equals(candidate.name)
-                        && descriptor.equals(candidate.desc))
-                .findFirst().orElseThrow(() -> new AssertionError(
-                        "missing exact method " + type.name + "." + name + descriptor));
-    }
-
     private static int invokeDynamicCount(MethodNode method) {
         int count = 0;
         for (AbstractInsnNode instruction : method.instructions) {
             if (instruction instanceof InvokeDynamicInsnNode) count++;
-        }
-        return count;
-    }
-
-    private static int invokedynamicTargetCount(MethodNode method, String owner,
-                                                String name, String descriptor) {
-        int count = 0;
-        for (AbstractInsnNode instruction : method.instructions) {
-            if (!(instruction instanceof InvokeDynamicInsnNode dynamic)) continue;
-            for (Object argument : dynamic.bsmArgs) {
-                if (argument instanceof Handle target
-                        && owner.equals(target.getOwner())
-                        && name.equals(target.getName())
-                        && descriptor.equals(target.getDesc())) {
-                    count++;
-                }
-            }
-        }
-        return count;
-    }
-
-    private static int callCount(MethodNode method, String owner, String name) {
-        int count = 0;
-        for (AbstractInsnNode instruction : method.instructions) {
-            if (instruction instanceof MethodInsnNode call
-                    && owner.equals(call.owner) && name.equals(call.name)) count++;
-        }
-        return count;
-    }
-
-    private static int callIndex(MethodNode method, String owner, String name,
-                                 String descriptor) {
-        return callIndexAfter(method, owner, name, descriptor, -1);
-    }
-
-    private static int callIndexAfter(MethodNode method, String owner, String name,
-                                      String descriptor, int after) {
-        int index = 0;
-        for (AbstractInsnNode instruction : method.instructions) {
-            if (index > after && instruction instanceof MethodInsnNode call
-                    && owner.equals(call.owner) && name.equals(call.name)
-                    && (descriptor == null || descriptor.equals(call.desc))) {
-                return index;
-            }
-            index++;
-        }
-        return -1;
-    }
-
-    private static int callNameIndexAfter(MethodNode method, String name, int after) {
-        int index = 0;
-        for (AbstractInsnNode instruction : method.instructions) {
-            if (index > after && instruction instanceof MethodInsnNode call
-                    && name.equals(call.name)) return index;
-            index++;
-        }
-        return -1;
-    }
-
-    private static int callNameCount(MethodNode method, String name) {
-        int count = 0;
-        for (AbstractInsnNode instruction : method.instructions) {
-            if (instruction instanceof MethodInsnNode call
-                    && name.equals(call.name)) count++;
         }
         return count;
     }
@@ -1319,49 +1165,6 @@ class IslandEntityTrackingWiringTest {
         return found;
     }
 
-    private static int fieldReadCount(MethodNode method, String owner, String name) {
-        int count = 0;
-        for (AbstractInsnNode instruction : method.instructions) {
-            if (instruction instanceof FieldInsnNode field
-                    && field.getOpcode() == Opcodes.GETFIELD
-                    && owner.equals(field.owner) && name.equals(field.name)) count++;
-        }
-        return count;
-    }
-
-    private static int fieldWriteCount(MethodNode method, String owner, String name) {
-        int count = 0;
-        for (AbstractInsnNode instruction : method.instructions) {
-            if (instruction instanceof FieldInsnNode field
-                    && field.getOpcode() == Opcodes.PUTFIELD
-                    && owner.equals(field.owner) && name.equals(field.name)) count++;
-        }
-        return count;
-    }
-
-    private static int fieldOpcodeCount(MethodNode method, int opcode,
-                                        String owner, String name) {
-        int count = 0;
-        for (AbstractInsnNode instruction : method.instructions) {
-            if (instruction instanceof FieldInsnNode field
-                    && field.getOpcode() == opcode && owner.equals(field.owner)
-                    && name.equals(field.name)) count++;
-        }
-        return count;
-    }
-
-    private static int fieldOpcodeIndexAfter(MethodNode method, int opcode,
-                                             String owner, String name, int after) {
-        int index = 0;
-        for (AbstractInsnNode instruction : method.instructions) {
-            if (index > after && instruction instanceof FieldInsnNode field
-                    && field.getOpcode() == opcode && owner.equals(field.owner)
-                    && name.equals(field.name)) return index;
-            index++;
-        }
-        return -1;
-    }
-
     private static int lastFieldOpcodeIndexBefore(MethodNode method, int opcode,
                                                   String owner, String name, int before) {
         int found = -1;
@@ -1376,78 +1179,6 @@ class IslandEntityTrackingWiringTest {
         return found;
     }
 
-    private static int fieldReadIndex(MethodNode method, String owner, String name) {
-        int index = 0;
-        for (AbstractInsnNode instruction : method.instructions) {
-            if (instruction instanceof FieldInsnNode field
-                    && field.getOpcode() == Opcodes.GETFIELD
-                    && owner.equals(field.owner) && name.equals(field.name)) return index;
-            index++;
-        }
-        return -1;
-    }
-
-    private static int fieldWriteIndex(MethodNode method, String owner, String name) {
-        int index = 0;
-        for (AbstractInsnNode instruction : method.instructions) {
-            if (instruction instanceof FieldInsnNode field
-                    && field.getOpcode() == Opcodes.PUTFIELD
-                    && owner.equals(field.owner) && name.equals(field.name)) return index;
-            index++;
-        }
-        return -1;
-    }
-
-    private static int typeCount(MethodNode method, int opcode, String descriptor) {
-        int count = 0;
-        for (AbstractInsnNode instruction : method.instructions) {
-            if (instruction instanceof TypeInsnNode type
-                    && type.getOpcode() == opcode && descriptor.equals(type.desc)) count++;
-        }
-        return count;
-    }
-
-    private static int typeIndex(MethodNode method, int opcode, String descriptor) {
-        int index = 0;
-        for (AbstractInsnNode instruction : method.instructions) {
-            if (instruction instanceof TypeInsnNode type
-                    && type.getOpcode() == opcode && descriptor.equals(type.desc)) return index;
-            index++;
-        }
-        return -1;
-    }
-
-    private static int opcodeIndex(MethodNode method, int opcode) {
-        return opcodeIndexAfter(method, opcode, -1);
-    }
-
-    private static int opcodeIndexAfter(MethodNode method, int opcode, int after) {
-        int index = 0;
-        for (AbstractInsnNode instruction : method.instructions) {
-            if (index > after && instruction.getOpcode() == opcode) return index;
-            index++;
-        }
-        return -1;
-    }
-
-    private static int opcodeCount(MethodNode method, int opcode) {
-        int count = 0;
-        for (AbstractInsnNode instruction : method.instructions) {
-            if (instruction.getOpcode() == opcode) count++;
-        }
-        return count;
-    }
-
-    private static int referenceCompareIndexAfter(MethodNode method, int after) {
-        int index = 0;
-        for (AbstractInsnNode instruction : method.instructions) {
-            if (index > after && (instruction.getOpcode() == Opcodes.IF_ACMPEQ
-                    || instruction.getOpcode() == Opcodes.IF_ACMPNE)) return index;
-            index++;
-        }
-        return -1;
-    }
-
     private static int referenceCompareCount(MethodNode method) {
         return opcodeCount(method, Opcodes.IF_ACMPEQ)
                 + opcodeCount(method, Opcodes.IF_ACMPNE);
@@ -1455,15 +1186,6 @@ class IslandEntityTrackingWiringTest {
 
     private static AbstractInsnNode realInstructionAt(MethodNode method, int index) {
         return method.instructions.get(index);
-    }
-
-    private static AbstractInsnNode previousReal(AbstractInsnNode instruction) {
-        if (instruction == null) return null;
-        for (AbstractInsnNode previous = instruction.getPrevious(); previous != null;
-             previous = previous.getPrevious()) {
-            if (previous.getOpcode() >= 0) return previous;
-        }
-        return null;
     }
 
     private static boolean hasBranchBetween(MethodNode method, int from, int to) {
@@ -1520,15 +1242,5 @@ class IslandEntityTrackingWiringTest {
         if (Files.isRegularFile(direct)) return Files.readString(direct);
         if (Files.isRegularFile(viaCommon)) return Files.readString(viaCommon);
         throw new AssertionError("missing production source " + relative);
-    }
-
-    private static ClassNode readClass(String internalName) throws Exception {
-        try (InputStream input = IslandEntityTrackingWiringTest.class.getClassLoader()
-                .getResourceAsStream(internalName + ".class")) {
-            assertNotNull(input, "missing compiled class " + internalName);
-            ClassNode type = new ClassNode();
-            new ClassReader(input).accept(type, 0);
-            return type;
-        }
     }
 }

@@ -4,9 +4,7 @@ import com.axalotl.fabrolia.common.mixin.utils.MixinCanceller;
 import com.axalotl.fabrolia.common.regions.RegionalPlayerEntityTicksV2;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
-import org.objectweb.asm.ClassReader;
 import org.objectweb.asm.Opcodes;
-import org.objectweb.asm.Type;
 import org.objectweb.asm.tree.AbstractInsnNode;
 import org.objectweb.asm.tree.AnnotationNode;
 import org.objectweb.asm.tree.ClassNode;
@@ -27,6 +25,15 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.annotation;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.annotationValue;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.assertMixinTarget;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.atAnnotation;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.callCount;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.callIndex;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.method;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.opcodeCount;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.readClass;
 
 /**
  * Pins the complete C2ME entity-id wrapper we replace, the vanilla 26.2 seam,
@@ -239,96 +246,10 @@ class C2meServerLevelActorThreadWiringTest {
         }
     }
 
-    private static ClassNode readClass(Class<?> type) throws Exception {
-        try (InputStream input = type.getResourceAsStream("/" + internal(type) + ".class")) {
-            assertNotNull(input, type.getName());
-            return readClass(input.readAllBytes());
-        }
-    }
-
-    private static ClassNode readClass(byte[] bytes) {
-        ClassNode node = new ClassNode();
-        new ClassReader(bytes).accept(node, 0);
-        return node;
-    }
-
-    private static MethodNode method(ClassNode type, String name, String desc) {
-        return type.methods.stream().filter(method -> method.name.equals(name)
-                        && method.desc.equals(desc))
-                .findFirst().orElseThrow(() -> new AssertionError(type.name + "." + name + desc));
-    }
-
-    private static AnnotationNode annotation(ClassNode type, String desc) {
-        AnnotationNode found = annotation(type.visibleAnnotations, desc);
-        return found != null ? found : annotation(type.invisibleAnnotations, desc);
-    }
-
-    private static AnnotationNode annotation(MethodNode method, String desc) {
-        AnnotationNode found = annotation(method.visibleAnnotations, desc);
-        return found != null ? found : annotation(method.invisibleAnnotations, desc);
-    }
-
-    private static AnnotationNode annotation(List<AnnotationNode> annotations, String desc) {
-        if (annotations != null) {
-            for (AnnotationNode annotation : annotations) {
-                if (annotation.desc.equals(desc)) return annotation;
-            }
-        }
-        return null;
-    }
-
-    private static Object annotationValue(AnnotationNode annotation, String key) {
-        if (annotation.values == null) return null;
-        for (int i = 0; i < annotation.values.size(); i += 2) {
-            if (key.equals(annotation.values.get(i))) return annotation.values.get(i + 1);
-        }
-        return null;
-    }
-
-    private static AnnotationNode atAnnotation(AnnotationNode injector) {
-        Object raw = annotationValue(injector, "at");
-        if (raw instanceof AnnotationNode node) return node;
-        if (raw instanceof List<?> list && !list.isEmpty()) return (AnnotationNode) list.getFirst();
-        throw new AssertionError("missing @At on " + injector.desc);
-    }
-
     private static void assertSelector(AnnotationNode injector, String expected) {
         Object selector = annotationValue(injector, "method");
         if (selector instanceof List<?> list) assertEquals(List.of(expected), list);
         else assertEquals(expected, selector);
-    }
-
-    private static void assertMixinTarget(ClassNode mixin, String descriptor) {
-        AnnotationNode annotation = annotation(mixin, "Lorg/spongepowered/asm/mixin/Mixin;");
-        assertNotNull(annotation);
-        assertEquals(List.of(Type.getType(descriptor)), annotationValue(annotation, "value"));
-    }
-
-    private static int callIndex(MethodNode method, String owner, String name, String desc) {
-        int index = 0;
-        for (AbstractInsnNode instruction : method.instructions) {
-            if (instruction instanceof MethodInsnNode call && call.owner.equals(owner)
-                    && call.name.equals(name) && call.desc.equals(desc)) return index;
-            index++;
-        }
-        return -1;
-    }
-
-    private static int callCount(MethodNode method, String owner, String name, String desc) {
-        int count = 0;
-        for (AbstractInsnNode instruction : method.instructions) {
-            if (instruction instanceof MethodInsnNode call && call.owner.equals(owner)
-                    && call.name.equals(name) && call.desc.equals(desc)) count++;
-        }
-        return count;
-    }
-
-    private static int opcodeCount(MethodNode method, int opcode) {
-        int count = 0;
-        for (AbstractInsnNode instruction : method.instructions) {
-            if (instruction.getOpcode() == opcode) count++;
-        }
-        return count;
     }
 
     private static int occurrences(String text, String needle) {

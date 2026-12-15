@@ -1,16 +1,14 @@
 package com.axalotl.fabrolia.common.regions;
 
 import org.junit.jupiter.api.Test;
-import org.objectweb.asm.ClassReader;
 import org.objectweb.asm.tree.AbstractInsnNode;
 import org.objectweb.asm.tree.ClassNode;
 import org.objectweb.asm.tree.MethodInsnNode;
 
-import java.io.InputStream;
 
 import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.readClass;
 
 /** The old packet Runnable lane is quarantined; v2 must never recreate it. */
 class PacketLaneProductionPathTest {
@@ -25,7 +23,7 @@ class PacketLaneProductionPathTest {
                 "com/axalotl/fabrolia/common/mixin/network/PacketUtilsWorkerMixin.class"
         }) assertNull(loader.getResource(resource), resource);
 
-        ClassNode node = read(RegionalPlayerEntityTicksV2.class);
+        ClassNode node = readClass(RegionalPlayerEntityTicksV2.class);
         for (var method : node.methods) for (AbstractInsnNode insn : method.instructions) {
             if (!(insn instanceof MethodInsnNode call)) continue;
             assertFalse(call.owner.contains("PacketUtils"), call.owner + "." + call.name);
@@ -34,16 +32,6 @@ class PacketLaneProductionPathTest {
                     call.owner + "." + call.name);
             assertFalse(call.owner.equals("net/minecraft/server/level/ServerPlayer")
                     && call.name.equals("doTick"), call.owner + "." + call.name);
-        }
-    }
-
-    private static ClassNode read(Class<?> type) throws Exception {
-        String resource = "/" + type.getName().replace('.', '/') + ".class";
-        try (InputStream in = type.getResourceAsStream(resource)) {
-            assertNotNull(in, resource);
-            ClassNode node = new ClassNode();
-            new ClassReader(in.readAllBytes()).accept(node, 0);
-            return node;
         }
     }
 }

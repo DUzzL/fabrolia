@@ -5,7 +5,6 @@ import org.junit.jupiter.api.Test;
 import org.objectweb.asm.ClassReader;
 import org.objectweb.asm.tree.AnnotationNode;
 import org.objectweb.asm.tree.ClassNode;
-import org.objectweb.asm.tree.MethodInsnNode;
 import org.objectweb.asm.tree.MethodNode;
 
 import java.io.IOException;
@@ -18,6 +17,9 @@ import java.util.Objects;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.callCount;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.method;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.requireAnnotation;
 
 /**
  * Task #34 structural pins for shadow-bound chunk-bridge mixins. Source checks
@@ -114,8 +116,7 @@ class ChunkBridgeWiringTest {
                 "(Lnet/minecraft/world/level/Level;" + blockPos
                         + "Lcom/llamalad7/mixinextras/injector/wrapoperation/Operation;)"
                         + blockState);
-        AnnotationNode wrap = annotation(handler,
-                "Lcom/llamalad7/mixinextras/injector/wrapoperation/WrapOperation;");
+        AnnotationNode wrap = requireAnnotation(handler, "Lcom/llamalad7/mixinextras/injector/wrapoperation/WrapOperation;");
         assertEquals(List.of("updateNeighbourForOutputSignal"),
                 annotationValue(wrap, "method"));
         assertEquals(2, annotationValue(wrap, "require"));
@@ -148,43 +149,6 @@ class ChunkBridgeWiringTest {
             new ClassReader(in).accept(node, ClassReader.SKIP_FRAMES);
             return node;
         }
-    }
-
-    private static MethodNode method(ClassNode owner, String name, String desc) {
-        return owner.methods.stream()
-                .filter(candidate -> candidate.name.equals(name)
-                        && candidate.desc.equals(desc))
-                .findFirst()
-                .orElseThrow(() -> new AssertionError(
-                        owner.name + "." + name + desc + " not found"));
-    }
-
-    private static int callCount(MethodNode method, String owner, String name,
-                                 String desc) {
-        int count = 0;
-        for (var insn : method.instructions) {
-            if (insn instanceof MethodInsnNode call
-                    && call.owner.equals(owner)
-                    && call.name.equals(name)
-                    && call.desc.equals(desc)) {
-                count++;
-            }
-        }
-        return count;
-    }
-
-    private static AnnotationNode annotation(MethodNode method, String desc) {
-        return java.util.stream.Stream.concat(
-                        method.visibleAnnotations == null
-                                ? java.util.stream.Stream.empty()
-                                : method.visibleAnnotations.stream(),
-                        method.invisibleAnnotations == null
-                                ? java.util.stream.Stream.empty()
-                                : method.invisibleAnnotations.stream())
-                .filter(candidate -> candidate.desc.equals(desc))
-                .findFirst()
-                .orElseThrow(() -> new AssertionError(
-                        method.name + " lacks annotation " + desc));
     }
 
     private static Object annotationValue(AnnotationNode annotation, String key) {
