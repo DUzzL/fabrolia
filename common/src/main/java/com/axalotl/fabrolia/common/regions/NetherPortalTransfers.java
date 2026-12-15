@@ -167,7 +167,9 @@ public final class NetherPortalTransfers {
     }
 
     public static void completeTickLocalDeparture(Entity entity) {
-        DEPARTURES.get().clear();
+        // Runs after every entity tick; clear() rewrites the whole table even when empty.
+        IdentityHashMap<Entity, Transfer> departures = DEPARTURES.get();
+        if (!departures.isEmpty()) departures.clear();
     }
 
     public static void abortTickLocalTransfers() {
