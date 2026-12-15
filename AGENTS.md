@@ -55,7 +55,8 @@ export JAVA_HOME=/path/to/jdk-25              # the JDK named by java_version in
   test in the same commit. A red wiring test after a pure rename is expected; after a
   logic change it is a warning.
 - Mixins are not applied in unit tests. Tests that need a vanilla object without running
-  its constructor allocate it with `Unsafe.allocateInstance` and set fields reflectively.
+  its constructor allocate it with `Unsafe.allocateInstance` and set fields reflectively
+  (`TestUnsafe`).
 - Tests that need external jars (Carpet, Lithium, C2ME, VMP, a mixin export) skip when
   the jar is absent. `FullModpackMixinExportVerifierTest` checks the mixin-composed
   classes of a real mod set; it runs only with `-Dfabrolia.mixinExportRoot` (task
@@ -362,7 +363,7 @@ Cleanup failures are attached to the selected primary with `FailStops.mergeFailu
 
 ### Tests (`common/`, JUnit 5; `./gradlew :common:test`)
 - **Pure unit / model tests** exercise package-private classes directly. Examples: `IslandPlayerTurnSessionTest`, `ConnectionOutboxTest`, `SpawnCapLanesTest`, `T/save/AsyncSaveWriterTest`.
-- **Source-text "wiring" tests** read `src/main/java/...` with `Files.readString` and assert exact strings or call order. Each test has its own private `source()` / `section()` helper. A refactor that renames, reorders or moves a pinned call fails these tests, so update them deliberately and keep the asserted invariant. Main ones:
+- **Source-text "wiring" tests** read `src/main/java/...` with `Files.readString` and assert exact strings or call order. They read through the shared `TestSources` helpers (`fabroliaSource`, `commonSource`, `section`, `occurrences`, …). A refactor that renames, reorders or moves a pinned call fails these tests, so update them deliberately and keep the asserted invariant. Main ones:
   - `ResidualFailStopWiringTest`, `VanillaFailurePropagationWiringTest`, `SuccessTailFailStopWiringTest`, `WorldTailFailStopWiringTest`, `MainExecutorFailStopWiringTest`, `CommandMainPublicationFailStopWiringTest` (fail-stop shape)
   - `RegionizedSuccessReceiptWiringTest`, `IslandBarrierWatchdogTest` (RegionizedServer, RegionWorkerPool)
   - `ChunkDeliverySuccessLinearizationWiringTest`, `IslandBlockPublicationWiringTest` (unit tail order, block-update slot)
@@ -370,7 +371,7 @@ Cleanup failures are attached to the selected primary with `FailStops.mergeFailu
   - `TickContainerWriteShapedApiTest`, `CausalScheduledTickIndexWiringTest`
   - `T/parallelised/utils/PearlLifecycleWiringTest`, `PlayerTickExperimentRemovalTest` (config sources)
 - **Bytecode / jar tests** use ASM to read compiled classes, upstream jars or the mixin JSON. Examples: `T/mixin/utils/SynchronisePluginNavExemptionTest`, `T/mixin/utils/LithiumAiTaskCancellationTest`, `T/mixin/c2me/C2meServerLevelActorThreadWiringTest`, `T/mixin/lithium/LithiumLevelActorThreadWiringTest`, `T/mixin/vmp/VmpPlayerTrackingLockWiringTest`, `PlayerTickV2WiringTest`.
-- Test helper/fixture files that are not tests: `TestDedicatedServer`, `TestPlayerTracker`, `FunctionPlanFixture`, and the c2me stubs under `common/src/test/java/com/ishland/c2me/`.
+- Test helper/fixture files that are not tests: `TestDedicatedServer`, `TestPlayerTracker`, `FunctionPlanFixture`, the c2me stubs under `common/src/test/java/com/ishland/c2me/`, and the shared helpers in `T/testsupport/`: `TestSources` (source text), `TestAsm` (ASM class, call and annotation lookups) and `TestUnsafe` (`Unsafe` and reflection). Use them instead of new private copies; a helper whose search, failure or parsing behaviour differs stays private.
 
 ## 10. `C/regions/` package index (grouped by topic)
 
