@@ -14,6 +14,7 @@ import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static com.axalotl.fabrolia.common.testsupport.TestSources.section;
 
 /**
  * A Carpet fake player's connection is an {@link EmbeddedChannel}: its event loop runs a
@@ -168,14 +169,6 @@ class PassiveConnectionLoopsTest {
                 "private void fabrolia$orderedOffLoopSend(");
         assertOrdered(enqueue, "RegionScheduler.executeTrackedExternal(", "} finally {");
         assertOrdered(enqueue, "} finally {", "PassiveConnectionLoops.noteQueued(current);");
-    }
-
-    private static String section(String source, String start, String end) {
-        int from = source.indexOf(start);
-        assertTrue(from >= 0, "missing " + start);
-        int to = source.indexOf(end, from + start.length());
-        assertTrue(to > from, "missing " + end + " after " + start);
-        return source.substring(from, to);
     }
 
     private static void assertOrdered(String section, String first, String second) {

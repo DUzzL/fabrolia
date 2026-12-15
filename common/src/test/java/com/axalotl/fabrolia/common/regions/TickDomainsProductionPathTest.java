@@ -31,7 +31,6 @@ import net.minecraft.world.ticks.TickPriority;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 
-import java.lang.reflect.Field;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Map;
@@ -41,6 +40,9 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.UNSAFE;
+import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.getStatic;
+import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.setStatic;
 
 /**
  * PRODUCTION-PATH pins for the 2026-07-27 scheduled-tick clock-domain fixes.
@@ -79,17 +81,6 @@ class TickDomainsProductionPathTest {
     // Harness
     // ------------------------------------------------------------------
 
-    private static final sun.misc.Unsafe UNSAFE;
-
-    static {
-        try {
-            Field f = sun.misc.Unsafe.class.getDeclaredField("theUnsafe");
-            f.setAccessible(true);
-            UNSAFE = (sun.misc.Unsafe) f.get(null);
-        } catch (ReflectiveOperationException e) {
-            throw new ExceptionInInitializerError(e);
-        }
-    }
 
     /** REAL vanilla container + the mixin's tag duck. */
     static final class TaggedChunkTicks<T> extends LevelChunkTicks<T> implements FabroliaTickDomain {
@@ -216,19 +207,6 @@ class TickDomainsProductionPathTest {
 
     // ---- private-static plumbing (test-only setup; the code under test
     //      reads this state through its normal accessors) ----
-
-    @SuppressWarnings("unchecked")
-    private static <T> T getStatic(Class<?> owner, String name) throws ReflectiveOperationException {
-        Field f = owner.getDeclaredField(name);
-        f.setAccessible(true);
-        return (T) f.get(null);
-    }
-
-    private static void setStatic(Class<?> owner, String name, Object value) throws ReflectiveOperationException {
-        Field f = owner.getDeclaredField(name);
-        f.setAccessible(true);
-        f.set(null, value);
-    }
 
     /** Seed the retained final-clock snapshot ({@code TickDomains.FINAL_CLOCKS})
      *  for {@code level} — the production authority of last resort resolveNow

@@ -3,8 +3,7 @@ package com.axalotl.fabrolia.common.regions;
 import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
-import java.nio.file.Files;
-import java.nio.file.Path;
+import com.axalotl.fabrolia.common.testsupport.TestSources;
 
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -19,20 +18,16 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  */
 final class RaidOmenExpiryVenueWiringTest {
 
-    private static String source(String file) throws IOException {
-        return Files.readString(Path.of("src/main/java/com/axalotl/fabrolia/common/" + file));
-    }
-
     @Test
     void theExpiringTickKeepsItsIslandVenue() throws IOException {
-        String ticks = source("regions/AsyncIslandPlayerTicks.java");
+        String ticks = TestSources.commonSource("regions/AsyncIslandPlayerTicks.java");
         assertFalse(ticks.contains("RaidOwnership.expiresThisTurn"),
                 "an expiring Raid Omen must not make the player ineligible for its island tick");
     }
 
     @Test
     void theEffectTickTakesTheFenceWhereItRuns() throws IOException {
-        String living = source("mixin/entity/LivingEntityMixin.java");
+        String living = TestSources.commonSource("mixin/entity/LivingEntityMixin.java");
         assertTrue(living.contains("RaidOwnership.expiresThisTurn(player)"));
         assertTrue(living.contains("RaidOwnership.runFenced(player.level(), \"raid omen effect tick\""),
                 "the island coordinator routes the expiring effect tick to fenced Main and parks");

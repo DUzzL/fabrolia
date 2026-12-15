@@ -8,7 +8,6 @@ import net.minecraft.util.thread.BlockableEventLoop;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.parallel.Isolated;
 
-import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.util.Map;
@@ -19,6 +18,7 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import com.axalotl.fabrolia.common.testsupport.TestUnsafe;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -95,7 +95,7 @@ class CommandsDirectExecutionFenceTest {
         owner.setDaemon(true);
         owner.start();
         try (Fixture fixture = new Fixture(false)) {
-            set(MinecraftServer.class, fixture.server, "serverThread", owner);
+            TestUnsafe.setUnchecked(MinecraftServer.class, fixture.server, "serverThread", owner);
             AtomicInteger effects = new AtomicInteger();
             fixture.start(effects::incrementAndGet, false);
             await(fixture.published);
@@ -119,7 +119,7 @@ class CommandsDirectExecutionFenceTest {
             AtomicInteger effects = new AtomicInteger();
             fixture.start(() -> {
                 effects.incrementAndGet();
-                set(MinecraftServer.class, fixture.server, "stopped", true);
+                TestUnsafe.setUnchecked(MinecraftServer.class, fixture.server, "stopped", true);
             }, false);
             await(fixture.published);
             fixture.drain();
@@ -170,7 +170,7 @@ class CommandsDirectExecutionFenceTest {
                 AtomicInteger effects = new AtomicInteger();
                 fixture.start(effects::incrementAndGet, false);
                 await(fixture.published);
-                set(MinecraftServer.class, fixture.server, "stopped", true);
+                TestUnsafe.setUnchecked(MinecraftServer.class, fixture.server, "stopped", true);
                 // Main cancels the queued root while the original publisher is
                 // still inside schedule; schedule then throws and selects W.
                 fixture.tasks.remove().run();
@@ -204,27 +204,27 @@ class CommandsDirectExecutionFenceTest {
         };
         final MinecraftServer server;
         final RegionWorkerPool pool;
-        final Object priorPool = get(RegionScheduler.class, null, "pool");
-        final Object priorActive = get(RegionScheduler.class, null, "active");
-        final Object priorServer = get(RegionScheduler.class, null, "server");
-        final Object priorFailure = get(RegionScheduler.class, null, "orphanFatalFailure");
+        final Object priorPool = TestUnsafe.getUnchecked(RegionScheduler.class, null, "pool");
+        final Object priorActive = TestUnsafe.getUnchecked(RegionScheduler.class, null, "active");
+        final Object priorServer = TestUnsafe.getUnchecked(RegionScheduler.class, null, "server");
+        final Object priorFailure = TestUnsafe.getUnchecked(RegionScheduler.class, null, "orphanFatalFailure");
         Thread caller;
 
         Fixture(boolean active) throws Exception {
-            sun.misc.Unsafe unsafe = (sun.misc.Unsafe) get(sun.misc.Unsafe.class, null, "theUnsafe");
+            sun.misc.Unsafe unsafe = (sun.misc.Unsafe) TestUnsafe.getUnchecked(sun.misc.Unsafe.class, null, "theUnsafe");
             server = (MinecraftServer) unsafe.allocateInstance(com.axalotl.fabrolia.common.regions.TestDedicatedServer.class);
-            set(MinecraftServer.class, server, "serverThread", Thread.currentThread());
-            set(MinecraftServer.class, server, "levels", Map.of());
-            set(BlockableEventLoop.class, server, "pendingRunnables", tasks);
+            TestUnsafe.setUnchecked(MinecraftServer.class, server, "serverThread", Thread.currentThread());
+            TestUnsafe.setUnchecked(MinecraftServer.class, server, "levels", Map.of());
+            TestUnsafe.setUnchecked(BlockableEventLoop.class, server, "pendingRunnables", tasks);
             pool = active ? new RegionWorkerPool(1) : null;
             if (pool != null) {
-                set(RegionWorkerPool.class, pool, "running", true);
-                set(RegionWorkerPool.class, pool, "accepting", true);
+                TestUnsafe.setUnchecked(RegionWorkerPool.class, pool, "running", true);
+                TestUnsafe.setUnchecked(RegionWorkerPool.class, pool, "accepting", true);
             }
-            set(RegionScheduler.class, null, "pool", pool);
-            set(RegionScheduler.class, null, "active", active);
-            set(RegionScheduler.class, null, "server", server);
-            set(RegionScheduler.class, null, "orphanFatalFailure", null);
+            TestUnsafe.setUnchecked(RegionScheduler.class, null, "pool", pool);
+            TestUnsafe.setUnchecked(RegionScheduler.class, null, "active", active);
+            TestUnsafe.setUnchecked(RegionScheduler.class, null, "server", server);
+            TestUnsafe.setUnchecked(RegionScheduler.class, null, "orphanFatalFailure", null);
         }
 
         void start(Runnable body, boolean causal) {
@@ -256,8 +256,8 @@ class CommandsDirectExecutionFenceTest {
         public void close() throws Exception {
             try {
                 if (caller != null && caller.isAlive()) {
-                    set(MinecraftServer.class, server, "stopped", true);
-                    set(MinecraftServer.class, server, "serverThread", new Thread());
+                    TestUnsafe.setUnchecked(MinecraftServer.class, server, "stopped", true);
+                    TestUnsafe.setUnchecked(MinecraftServer.class, server, "serverThread", new Thread());
                     join();
                 }
                 tasks.clear();
@@ -272,10 +272,10 @@ class CommandsDirectExecutionFenceTest {
                     }
                 }
             } finally {
-                set(RegionScheduler.class, null, "pool", priorPool);
-                set(RegionScheduler.class, null, "active", priorActive);
-                set(RegionScheduler.class, null, "server", priorServer);
-                set(RegionScheduler.class, null, "orphanFatalFailure", priorFailure);
+                TestUnsafe.setUnchecked(RegionScheduler.class, null, "pool", priorPool);
+                TestUnsafe.setUnchecked(RegionScheduler.class, null, "active", priorActive);
+                TestUnsafe.setUnchecked(RegionScheduler.class, null, "server", priorServer);
+                TestUnsafe.setUnchecked(RegionScheduler.class, null, "orphanFatalFailure", priorFailure);
             }
         }
     }
@@ -305,26 +305,6 @@ class CommandsDirectExecutionFenceTest {
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
             throw new AssertionError(interrupted);
-        }
-    }
-
-    private static Object get(Class<?> type, Object target, String name) {
-        try {
-            Field field = type.getDeclaredField(name);
-            field.setAccessible(true);
-            return field.get(target);
-        } catch (ReflectiveOperationException failure) {
-            throw new AssertionError(failure);
-        }
-    }
-
-    private static void set(Class<?> type, Object target, String name, Object value) {
-        try {
-            Field field = type.getDeclaredField(name);
-            field.setAccessible(true);
-            field.set(target, value);
-        } catch (ReflectiveOperationException failure) {
-            throw new AssertionError(failure);
         }
     }
 

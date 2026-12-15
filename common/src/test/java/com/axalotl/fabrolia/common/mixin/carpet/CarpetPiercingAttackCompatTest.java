@@ -1,25 +1,31 @@
 package com.axalotl.fabrolia.common.mixin.carpet;
 
 import org.junit.jupiter.api.Test;
-import org.objectweb.asm.ClassReader;
 import org.objectweb.asm.Opcodes;
-import org.objectweb.asm.tree.AbstractInsnNode;
 import org.objectweb.asm.tree.AnnotationNode;
 import org.objectweb.asm.tree.ClassNode;
-import org.objectweb.asm.tree.FieldInsnNode;
-import org.objectweb.asm.tree.MethodInsnNode;
 import org.objectweb.asm.tree.MethodNode;
 
-import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
-import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.annotation;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.annotationValueNonNull;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.callCount;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.callIndex;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.fieldCount;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.fieldIndex;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.firstNestedAnnotation;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.hasAnnotation;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.method;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.previousRealOpcode;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.readClass;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.readClassBytes;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.readJarClass;
 
 /** Exact-artifact, wiring and cooldown-model proof for Carpet spear attacks. */
 class CarpetPiercingAttackCompatTest {
@@ -40,8 +46,8 @@ class CarpetPiercingAttackCompatTest {
         assertTrue(hasAnnotation(mixin, "Lorg/spongepowered/asm/mixin/Pseudo;"));
         AnnotationNode target = annotation(mixin, "Lorg/spongepowered/asm/mixin/Mixin;");
         assertEquals(List.of("carpet.helpers.EntityPlayerActionPack$ActionType$2"),
-                annotationValue(target, "targets"));
-        assertEquals(Boolean.FALSE, annotationValue(target, "remap"));
+                annotationValueNonNull(target, "targets"));
+        assertEquals(Boolean.FALSE, annotationValueNonNull(target, "remap"));
 
         MethodNode handler = method(mixin, "fabrolia$useCanonicalPiercingAttack",
                 "(Lnet/minecraft/server/level/ServerPlayer;Ljava/lang/Object;L" + CALLBACK
@@ -50,25 +56,25 @@ class CarpetPiercingAttackCompatTest {
                 "Lorg/spongepowered/asm/mixin/injection/Inject;");
         assertEquals(List.of("execute(Lnet/minecraft/server/level/ServerPlayer;"
                         + "Lcarpet/helpers/EntityPlayerActionPack$Action;)Z"),
-                annotationValue(inject, "method"));
-        assertEquals(Boolean.TRUE, annotationValue(inject, "cancellable"));
-        assertEquals(1, annotationValue(inject, "require"));
-        assertEquals(1, annotationValue(inject, "allow"));
+                annotationValueNonNull(inject, "method"));
+        assertEquals(Boolean.TRUE, annotationValueNonNull(inject, "cancellable"));
+        assertEquals(1, annotationValueNonNull(inject, "require"));
+        assertEquals(1, annotationValueNonNull(inject, "allow"));
 
         AnnotationNode at = firstNestedAnnotation(inject, "at");
-        assertEquals("FIELD", annotationValue(at, "value"));
+        assertEquals("FIELD", annotationValueNonNull(at, "value"));
         assertEquals("Lcarpet/helpers/EntityPlayerActionPack$Action;isContinuous:Z",
-                annotationValue(at, "target"));
-        assertEquals(Opcodes.GETFIELD, annotationValue(at, "opcode"));
-        assertEquals(0, annotationValue(at, "ordinal"));
-        assertEquals(Boolean.FALSE, annotationValue(at, "remap"));
+                annotationValueNonNull(at, "target"));
+        assertEquals(Opcodes.GETFIELD, annotationValueNonNull(at, "opcode"));
+        assertEquals(0, annotationValueNonNull(at, "ordinal"));
+        assertEquals(Boolean.FALSE, annotationValueNonNull(at, "remap"));
         assertTrue(hasParameterAnnotation(handler, 1,
                 "Lorg/spongepowered/asm/mixin/injection/Coerce;"),
                 "the absent optional Carpet Action argument must be @Coerce Object");
 
-        assertEquals(1, calls(handler, HELPER, "tryHandleAttack"));
-        assertEquals(1, calls(handler, CALLBACK, "setReturnValue"));
-        assertEquals(0, calls(handler, PLAYER, "attack"));
+        assertEquals(1, callCount(handler, HELPER, "tryHandleAttack"));
+        assertEquals(1, callCount(handler, CALLBACK, "setReturnValue"));
+        assertEquals(0, callCount(handler, PLAYER, "attack"));
     }
 
     @Test
@@ -94,11 +100,11 @@ class CarpetPiercingAttackCompatTest {
                 "piercing attacks must preserve activity, pass the vanilla gate, then attack");
         assertEquals(Opcodes.ICONST_5, previousRealOpcode(attack, gate),
                 "the canonical 26.2 piercing grace argument is five ticks");
-        assertEquals(1, calls(attack, PLAYER, "cannotAttackWithItem"));
-        assertEquals(1, calls(attack, PIERCING, "attack"));
-        assertEquals(0, calls(attack, PLAYER, "attack"));
-        assertEquals(0, calls(attack, PLAYER, "swing"));
-        assertEquals(0, calls(attack, PLAYER, "resetAttackStrengthTicker"),
+        assertEquals(1, callCount(attack, PLAYER, "cannotAttackWithItem"));
+        assertEquals(1, callCount(attack, PIERCING, "attack"));
+        assertEquals(0, callCount(attack, PLAYER, "attack"));
+        assertEquals(0, callCount(attack, PLAYER, "swing"));
+        assertEquals(0, callCount(attack, PLAYER, "resetAttackStrengthTicker"),
                 "a rejected stab must retain its accumulated cooldown");
     }
 
@@ -119,16 +125,14 @@ class CarpetPiercingAttackCompatTest {
             assertTrue(continuous >= 0 && playerAttack > continuous && swing > playerAttack
                             && resetAttack > swing && resetActivity > resetAttack,
                     "the exact entity arm changed; re-audit the pre-branch injection seam");
-            assertEquals(1, fields(execute, Opcodes.GETFIELD,
-                    "carpet/helpers/EntityPlayerActionPack$Action", "isContinuous"));
-            assertEquals(1, calls(execute, PLAYER, "attack"));
-            assertEquals(2, calls(execute, PLAYER, "swing"),
+            assertEquals(1, fieldCount(execute, Opcodes.GETFIELD, "carpet/helpers/EntityPlayerActionPack$Action", "isContinuous"));
+            assertEquals(1, callCount(execute, PLAYER, "attack"));
+            assertEquals(2, callCount(execute, PLAYER, "swing"),
                     "one swing belongs to the entity arm and one to the block arm");
-            assertEquals(1, calls(execute, PLAYER, "resetAttackStrengthTicker"));
-            assertEquals(0, calls(execute, PLAYER, "cannotAttackWithItem"));
-            assertEquals(0, calls(execute, PIERCING, "attack"));
-            assertEquals(0, fields(execute, Opcodes.GETSTATIC,
-                    "net/minecraft/core/component/DataComponents", "PIERCING_WEAPON"));
+            assertEquals(1, callCount(execute, PLAYER, "resetAttackStrengthTicker"));
+            assertEquals(0, callCount(execute, PLAYER, "cannotAttackWithItem"));
+            assertEquals(0, callCount(execute, PIERCING, "attack"));
+            assertEquals(0, fieldCount(execute, Opcodes.GETSTATIC, "net/minecraft/core/component/DataComponents", "PIERCING_WEAPON"));
         }
     }
 
@@ -182,75 +186,6 @@ class CarpetPiercingAttackCompatTest {
     private record Outcome(int piercingAttacks, int playerAttacks, int attempts) {
     }
 
-    private static ClassNode readJarClass(ZipFile zip, String internalName) throws Exception {
-        ZipEntry entry = zip.getEntry(internalName + ".class");
-        assertNotNull(entry, "missing Carpet class " + internalName);
-        try (InputStream in = zip.getInputStream(entry)) {
-            return readClass(in.readAllBytes());
-        }
-    }
-
-    private static byte[] readClassBytes(String internalName) throws Exception {
-        try (InputStream in = CarpetPiercingAttackCompatTest.class.getClassLoader()
-                .getResourceAsStream(internalName + ".class")) {
-            assertNotNull(in, "missing class " + internalName);
-            return in.readAllBytes();
-        }
-    }
-
-    private static ClassNode readClass(String internalName) throws Exception {
-        return readClass(readClassBytes(internalName));
-    }
-
-    private static ClassNode readClass(byte[] bytes) {
-        ClassNode node = new ClassNode();
-        new ClassReader(bytes).accept(node, 0);
-        return node;
-    }
-
-    private static MethodNode method(ClassNode type, String name, String desc) {
-        return type.methods.stream().filter(method -> name.equals(method.name)
-                        && desc.equals(method.desc)).findFirst()
-                .orElseThrow(() -> new AssertionError("missing " + type.name + "." + name + desc));
-    }
-
-    private static AnnotationNode annotation(ClassNode type, String desc) {
-        AnnotationNode visible = annotation(type.visibleAnnotations, desc);
-        return visible != null ? visible : annotation(type.invisibleAnnotations, desc);
-    }
-
-    private static AnnotationNode annotation(MethodNode method, String desc) {
-        AnnotationNode visible = annotation(method.visibleAnnotations, desc);
-        return visible != null ? visible : annotation(method.invisibleAnnotations, desc);
-    }
-
-    private static AnnotationNode annotation(List<AnnotationNode> annotations, String desc) {
-        if (annotations == null) return null;
-        return annotations.stream().filter(candidate -> desc.equals(candidate.desc))
-                .findFirst().orElse(null);
-    }
-
-    private static boolean hasAnnotation(ClassNode type, String desc) {
-        return annotation(type, desc) != null;
-    }
-
-    private static Object annotationValue(AnnotationNode annotation, String key) {
-        assertNotNull(annotation, "missing annotation carrying " + key);
-        if (annotation.values == null) return null;
-        for (int i = 0; i < annotation.values.size(); i += 2) {
-            if (key.equals(annotation.values.get(i))) return annotation.values.get(i + 1);
-        }
-        return null;
-    }
-
-    private static AnnotationNode firstNestedAnnotation(AnnotationNode annotation, String key) {
-        Object value = annotationValue(annotation, key);
-        if (value instanceof AnnotationNode nested) return nested;
-        if (value instanceof List<?> list && !list.isEmpty()
-                && list.getFirst() instanceof AnnotationNode nested) return nested;
-        throw new AssertionError("missing nested annotation " + key);
-    }
-
     private static boolean hasParameterAnnotation(MethodNode method, int parameter, String desc) {
         return hasParameterAnnotation(method.visibleParameterAnnotations, parameter, desc)
                 || hasParameterAnnotation(method.invisibleParameterAnnotations, parameter, desc);
@@ -260,51 +195,5 @@ class CarpetPiercingAttackCompatTest {
                                                   int parameter, String desc) {
         return annotations != null && parameter < annotations.length
                 && annotation(annotations[parameter], desc) != null;
-    }
-
-    private static int calls(MethodNode method, String owner, String name) {
-        int count = 0;
-        for (AbstractInsnNode instruction : method.instructions) {
-            if (instruction instanceof MethodInsnNode call
-                    && owner.equals(call.owner) && name.equals(call.name)) count++;
-        }
-        return count;
-    }
-
-    private static int callIndex(MethodNode method, String owner, String name) {
-        int index = 0;
-        for (AbstractInsnNode instruction : method.instructions) {
-            if (instruction instanceof MethodInsnNode call
-                    && owner.equals(call.owner) && name.equals(call.name)) return index;
-            index++;
-        }
-        return -1;
-    }
-
-    private static int fields(MethodNode method, int opcode, String owner, String name) {
-        int count = 0;
-        for (AbstractInsnNode instruction : method.instructions) {
-            if (instruction instanceof FieldInsnNode field && field.getOpcode() == opcode
-                    && owner.equals(field.owner) && name.equals(field.name)) count++;
-        }
-        return count;
-    }
-
-    private static int fieldIndex(MethodNode method, int opcode, String owner, String name) {
-        int index = 0;
-        for (AbstractInsnNode instruction : method.instructions) {
-            if (instruction instanceof FieldInsnNode field && field.getOpcode() == opcode
-                    && owner.equals(field.owner) && name.equals(field.name)) return index;
-            index++;
-        }
-        return -1;
-    }
-
-    private static int previousRealOpcode(MethodNode method, int before) {
-        for (int index = before - 1; index >= 0; index--) {
-            int opcode = method.instructions.get(index).getOpcode();
-            if (opcode >= 0) return opcode;
-        }
-        return -1;
     }
 }

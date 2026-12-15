@@ -13,13 +13,13 @@ import net.minecraft.world.ticks.TickPriority;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
-import java.lang.reflect.Field;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.field;
 
 class ScheduledFluidFrontierTest {
     @BeforeAll
@@ -257,11 +257,5 @@ class ScheduledFluidFrontierTest {
             field(RegionScheduler.class, "orphanFatalFailure").set(null, orphan);
             field(RegionScheduler.class, "active").setBoolean(null, active);
         }
-    }
-
-    private static Field field(Class<?> type, String name) throws Exception {
-        Field field = type.getDeclaredField(name);
-        field.setAccessible(true);
-        return field;
     }
 }

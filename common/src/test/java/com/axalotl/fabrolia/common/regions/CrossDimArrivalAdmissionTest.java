@@ -20,6 +20,7 @@ import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.field;
 
 @Isolated
 class CrossDimArrivalAdmissionTest {
@@ -76,12 +77,6 @@ class CrossDimArrivalAdmissionTest {
         } catch (ReflectiveOperationException failure) {
             throw new AssertionError(failure);
         }
-    }
-
-    private static Field field(Class<?> type, String name) throws Exception {
-        Field field = type.getDeclaredField(name);
-        field.setAccessible(true);
-        return field;
     }
 
     private static final class TestFallingBlock extends FallingBlockEntity {

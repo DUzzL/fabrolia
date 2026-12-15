@@ -11,7 +11,6 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.parallel.Isolated;
 
-import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -22,6 +21,7 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.field;
 
 /** Actual pool admission and vanilla FutureChain; no transformed listener or game launch. */
 @Isolated
@@ -290,11 +290,5 @@ class AsyncIslandContinuationRegistrationTest {
             state = null;
             return true;
         }
-    }
-
-    private static Field field(Class<?> owner, String name) throws Exception {
-        Field result = owner.getDeclaredField(name);
-        result.setAccessible(true);
-        return result;
     }
 }

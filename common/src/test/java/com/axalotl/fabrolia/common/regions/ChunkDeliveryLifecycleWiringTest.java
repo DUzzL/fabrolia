@@ -1,24 +1,26 @@
 package com.axalotl.fabrolia.common.regions;
 
 import org.junit.jupiter.api.Test;
-import org.objectweb.asm.ClassReader;
 import org.objectweb.asm.Opcodes;
 import org.objectweb.asm.tree.AbstractInsnNode;
 import org.objectweb.asm.tree.AnnotationNode;
 import org.objectweb.asm.tree.ClassNode;
-import org.objectweb.asm.tree.FieldInsnNode;
 import org.objectweb.asm.tree.FieldNode;
-import org.objectweb.asm.tree.MethodInsnNode;
 import org.objectweb.asm.tree.MethodNode;
-import org.objectweb.asm.tree.TypeInsnNode;
 
-import java.io.InputStream;
 import java.util.ArrayList;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.callCount;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.callIndex;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.fieldIndex;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.fieldIndexAfter;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.method;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.readClass;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.typeIndex;
 
 /**
  * Bytecode pins for the chunk-delivery session lifecycle: where a session is
@@ -344,23 +346,6 @@ class ChunkDeliveryLifecycleWiringTest {
         return false;
     }
 
-    private static ClassNode readClass(String internalName) throws Exception {
-        try (InputStream in = ChunkDeliveryLifecycleWiringTest.class.getClassLoader()
-                .getResourceAsStream(internalName + ".class")) {
-            if (in == null) throw new AssertionError("missing class: " + internalName);
-            ClassNode node = new ClassNode();
-            new ClassReader(in).accept(node, 0);
-            return node;
-        }
-    }
-
-    private static MethodNode method(ClassNode owner, String name, String desc) {
-        return owner.methods.stream()
-                .filter(method -> name.equals(method.name) && desc.equals(method.desc))
-                .findFirst()
-                .orElseThrow(() -> new AssertionError("missing " + owner.name + "." + name + desc));
-    }
-
     /** "owner.method" of every method in {@code in} that calls {@code owner.name}. */
     private static List<String> callers(ClassNode in, String owner, String name) {
         List<String> result = new ArrayList<>();
@@ -368,50 +353,6 @@ class ChunkDeliveryLifecycleWiringTest {
             if (callCount(method, owner, name) > 0) result.add(in.name + "." + method.name);
         }
         return result;
-    }
-
-    private static int callCount(MethodNode method, String owner, String name) {
-        int count = 0;
-        for (AbstractInsnNode instruction : method.instructions) {
-            if (instruction instanceof MethodInsnNode call
-                    && owner.equals(call.owner) && name.equals(call.name)) count++;
-        }
-        return count;
-    }
-
-    private static int callIndex(MethodNode method, String owner, String name) {
-        int index = 0;
-        for (AbstractInsnNode instruction : method.instructions) {
-            if (instruction instanceof MethodInsnNode call
-                    && owner.equals(call.owner) && name.equals(call.name)) return index;
-            index++;
-        }
-        return -1;
-    }
-
-    private static int typeIndex(MethodNode method, int opcode, String type) {
-        int index = 0;
-        for (AbstractInsnNode instruction : method.instructions) {
-            if (instruction instanceof TypeInsnNode node
-                    && node.getOpcode() == opcode && type.equals(node.desc)) return index;
-            index++;
-        }
-        return -1;
-    }
-
-    private static int fieldIndex(MethodNode method, int opcode, String owner, String name) {
-        return fieldIndexAfter(method, opcode, owner, name, -1);
-    }
-
-    private static int fieldIndexAfter(MethodNode method, int opcode, String owner, String name, int after) {
-        int index = 0;
-        for (AbstractInsnNode instruction : method.instructions) {
-            if (index > after && instruction instanceof FieldInsnNode field
-                    && field.getOpcode() == opcode
-                    && owner.equals(field.owner) && name.equals(field.name)) return index;
-            index++;
-        }
-        return -1;
     }
 
     private static List<String> annotationStrings(MethodNode method) {

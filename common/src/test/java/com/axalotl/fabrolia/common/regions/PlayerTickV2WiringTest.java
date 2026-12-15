@@ -15,19 +15,13 @@ import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.network.ServerCommonPacketListenerImpl;
 import org.junit.jupiter.api.Test;
-import org.objectweb.asm.ClassReader;
 import org.objectweb.asm.Opcodes;
-import org.objectweb.asm.Type;
 import org.objectweb.asm.tree.AbstractInsnNode;
 import org.objectweb.asm.tree.AnnotationNode;
 import org.objectweb.asm.tree.ClassNode;
-import org.objectweb.asm.tree.FieldInsnNode;
 import org.objectweb.asm.tree.FieldNode;
-import org.objectweb.asm.tree.JumpInsnNode;
 import org.objectweb.asm.tree.MethodInsnNode;
 import org.objectweb.asm.tree.MethodNode;
-import org.objectweb.asm.tree.TypeInsnNode;
-import org.objectweb.asm.tree.TryCatchBlockNode;
 
 import java.io.InputStream;
 import java.lang.reflect.Modifier;
@@ -43,6 +37,30 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.annotation;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.annotationValue;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.assertMixinTarget;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.atAnnotation;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.callCount;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.callIndex;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.callIndexAfter;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.callIndexByName;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.callIndices;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.covers;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.coversAny;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.fieldCount;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.fieldIndex;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.hasCall;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.instructionIndex;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.lastCallIndex;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.lastFieldIndex;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.lastOpcodeIndex;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.method;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.opcodeCount;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.opcodeIndex;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.opcodeIndexAfter;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.readClass;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.typeCount;
 
 class PlayerTickV2WiringTest {
 
@@ -92,10 +110,10 @@ class PlayerTickV2WiringTest {
     @Test
     void v2CallsGuardedEntityConsumerAndNeverDoTickOrPacketHandlers() throws Exception {
         ClassNode coordinator = readClass(RegionalPlayerEntityTicksV2.class);
-        assertFalse(calls(coordinator, internal(ParallelProcessor.class), "tickEntityVanillaGuarded"),
+        assertFalse(hasCall(coordinator, internal(ParallelProcessor.class), "tickEntityVanillaGuarded"),
                 "the removed post-fan-in player lane must not remain callable");
-        assertFalse(calls(coordinator, "net/minecraft/server/level/ServerPlayer", "tick"));
-        assertFalse(calls(coordinator, "net/minecraft/server/level/ServerPlayer", "doTick"));
+        assertFalse(hasCall(coordinator, "net/minecraft/server/level/ServerPlayer", "tick"));
+        assertFalse(hasCall(coordinator, "net/minecraft/server/level/ServerPlayer", "doTick"));
         assertFalse(anyOwnerContains(coordinator, "PacketUtils"));
         assertFalse(anyMethodNameStarts(coordinator, "handle"));
 
@@ -147,7 +165,7 @@ class PlayerTickV2WiringTest {
         assertEquals(2, callCount(admission,
                         internal(PlayerTickKnownModEnvelope.class) + "$Probe", "idle"),
                 "A5 admission must preserve both fail-closed Carpet and FSit probes");
-        assertTrue(calls(envelope, internal(PlayerTickKnownModPoseState.class), "idle"),
+        assertTrue(hasCall(envelope, internal(PlayerTickKnownModPoseState.class), "idle"),
                 "the FSit reflection probe must use the tested fresh-player pose predicate");
     }
 
@@ -172,7 +190,7 @@ class PlayerTickV2WiringTest {
     @Test
     void failureMergeAndQueueOnlyEpochAreWired() throws Exception {
         ClassNode coordinator = readClass(RegionalPlayerEntityTicksV2.class);
-        assertTrue(calls(coordinator, internal(FailStops.class), "mergeFailureCapped"),
+        assertTrue(hasCall(coordinator, internal(FailStops.class), "mergeFailureCapped"),
                 "actor cleanup must merge through the capped diagnostic suppression");
         MethodNode mergeFailure = method(readClass(FailStops.class), "mergeFailureCapped",
                 "(Ljava/lang/Throwable;Ljava/lang/Throwable;)Ljava/lang/Throwable;");
@@ -204,10 +222,8 @@ class PlayerTickV2WiringTest {
                 "commitSuccessIfHealthy"),
                 "queue-only and grouped epochs must publish in the shared success-vs-W cut");
         MethodNode dispatchCommit = regionizer.methods.stream()
-                .filter(candidate -> fieldAccessCount(candidate, Opcodes.PUTFIELD,
-                        internal(RegionizedServer.class), "queueOnlyEntityEpoch") > 0)
-                .filter(candidate -> fieldAccessCount(candidate, Opcodes.PUTFIELD,
-                        internal(Region.class), "groupedEpoch") > 0)
+                .filter(candidate -> fieldCount(candidate, Opcodes.PUTFIELD, internal(RegionizedServer.class), "queueOnlyEntityEpoch") > 0)
+                .filter(candidate -> fieldCount(candidate, Opcodes.PUTFIELD, internal(Region.class), "groupedEpoch") > 0)
                 .findFirst().orElseThrow();
         int queueOnlyStore = fieldIndex(dispatchCommit, Opcodes.PUTFIELD,
                 internal(RegionizedServer.class), "queueOnlyEntityEpoch");
@@ -227,10 +243,10 @@ class PlayerTickV2WiringTest {
         assertTrue(lastLevel >= 0 && connection > lastLevel);
 
         ClassNode mixin = readClass(MinecraftServerMixin.class);
-        assertTrue(calls(mixin, internal(RegionalPlayerEntityTicksV2.class), "beginServerTick"));
-        assertTrue(calls(mixin, internal(RegionalPlayerEntityTicksV2.class), "beforeConnections"));
-        assertTrue(calls(mixin, internal(RegionalPlayerEntityTicksV2.class), "finishServerTick"));
-        assertTrue(calls(mixin, internal(RegionalPlayerEntityTicksV2.class), "abortServerTick"));
+        assertTrue(hasCall(mixin, internal(RegionalPlayerEntityTicksV2.class), "beginServerTick"));
+        assertTrue(hasCall(mixin, internal(RegionalPlayerEntityTicksV2.class), "beforeConnections"));
+        assertTrue(hasCall(mixin, internal(RegionalPlayerEntityTicksV2.class), "finishServerTick"));
+        assertTrue(hasCall(mixin, internal(RegionalPlayerEntityTicksV2.class), "abortServerTick"));
     }
 
     @Test
@@ -386,10 +402,8 @@ class PlayerTickV2WiringTest {
     void onlyThePoolFenceAuthorizesExactExecution() throws Exception {
         ClassNode scheduler = readClass(RegionScheduler.class);
         MethodNode ownsExact = method(scheduler, "ownsExactExecutionTurn", "()Z");
-        assertTrue(calls(ownsExact, internal(RegionWorkerPool.class),
-                "ownsPausedExactTurn"), "physical main authority must come from the pool fence");
-        assertFalse(calls(ownsExact, internal(RegionalPlayerEntityTicksV2.class),
-                "inExactPlayerActor"), "the removed exact player actor must not return");
+        assertTrue(hasCall(ownsExact, internal(RegionWorkerPool.class), "ownsPausedExactTurn"), "physical main authority must come from the pool fence");
+        assertFalse(hasCall(ownsExact, internal(RegionalPlayerEntityTicksV2.class), "inExactPlayerActor"), "the removed exact player actor must not return");
         ClassNode coordinator = readClass(RegionalPlayerEntityTicksV2.class);
         assertFalse(coordinator.methods.stream().anyMatch(method ->
                         method.name.equals("inExactPlayerActor")
@@ -409,17 +423,15 @@ class PlayerTickV2WiringTest {
         assertMethodValue(packetModify, "isSameThread()Z");
         assertEquals(1, annotationValue(packetModify, "require"));
         assertAtValue(packetModify, "RETURN");
-        assertFalse(calls(packetThread, internal(RegionalPlayerEntityTicksV2.class),
-                "inExactPlayerActor"));
-        assertTrue(calls(packetThread, internal(AsyncIslandPlayerTicks.class),
-                "inPacketReplay"), "A5 packet replay remains inline on its island owner");
+        assertFalse(hasCall(packetThread, internal(RegionalPlayerEntityTicksV2.class), "inExactPlayerActor"));
+        assertTrue(hasCall(packetThread, internal(AsyncIslandPlayerTicks.class), "inPacketReplay"), "A5 packet replay remains inline on its island owner");
         MethodNode vanillaPacketThread = method(readClass(PacketProcessor.class),
                 "isSameThread", "()Z");
         assertEquals(1, opcodeCount(vanillaPacketThread, Opcodes.IRETURN),
                 "exact 26.2 PacketProcessor.isSameThread must keep one RETURN target");
 
         ClassNode flush = readClass(ServerCommonPacketListenerPlayerTickFlushMixin.class);
-        assertFalse(calls(flush, internal(AsyncIslandPlayerTicks.class), "inOwnerTurn"),
+        assertFalse(hasCall(flush, internal(AsyncIslandPlayerTicks.class), "inOwnerTurn"),
                 "autonomous A5 sends must retain vanilla off-main flush=true");
         assertFalse(flush.methods.stream().anyMatch(method ->
                         method.name.equals("fabrolia$preserveSuspendedFlush")),
@@ -447,7 +459,7 @@ class PlayerTickV2WiringTest {
     void fabroliaStillAddsNoDirectDoTickCaller() throws Exception {
         for (Class<?> type : List.of(RegionalPlayerEntityTicksV2.class, ParallelProcessor.class,
                 ServerPlayerMixin.class, ServerLevelMixin.class, MinecraftServerMixin.class)) {
-            assertFalse(calls(readClass(type), "net/minecraft/server/level/ServerPlayer", "doTick"),
+            assertFalse(hasCall(readClass(type), "net/minecraft/server/level/ServerPlayer", "doTick"),
                     "direct worker doTick returned in " + type.getName());
         }
     }
@@ -508,8 +520,8 @@ class PlayerTickV2WiringTest {
                 "master command must reject an open phase before mutation and persistence");
 
         MethodNode outside = method(scheduler, "stopOutsideLifecycleLock", "()V");
-        assertTrue(calls(outside, internal(RegionWorkerPool.class), "stop"));
-        assertTrue(calls(outside, internal(RegionWorkerPool.class), "isTerminated"));
+        assertTrue(hasCall(outside, internal(RegionWorkerPool.class), "stop"));
+        assertTrue(hasCall(outside, internal(RegionWorkerPool.class), "isTerminated"));
     }
 
     
@@ -543,8 +555,8 @@ class PlayerTickV2WiringTest {
                         + "Lcom/axalotl/fabrolia/common/regions/Region;)Z");
         assertTrue(fieldIndex(owns, Opcodes.GETSTATIC, internal(RegionScheduler.class), "active") >= 0);
         assertTrue(fieldIndex(owns, Opcodes.GETSTATIC, internal(RegionScheduler.class), "pool") >= 0);
-        assertTrue(calls(owns, internal(Region.class), "state"));
-        assertTrue(calls(owns, internal(RegionizedServer.class), "ownsRegion"));
+        assertTrue(hasCall(owns, internal(Region.class), "state"));
+        assertTrue(hasCall(owns, internal(RegionizedServer.class), "ownsRegion"));
 
         ClassNode regionizer = readClass(ThreadedRegionizer.class);
         MethodNode evict = method(regionizer, "evictIdle",
@@ -595,16 +607,6 @@ class PlayerTickV2WiringTest {
 
     private static String internal(Class<?> type) { return type.getName().replace('.', '/'); }
 
-    private static ClassNode readClass(Class<?> type) throws Exception {
-        String resource = "/" + internal(type) + ".class";
-        try (InputStream in = type.getResourceAsStream(resource)) {
-            assertNotNull(in, resource);
-            ClassNode node = new ClassNode();
-            new ClassReader(in.readAllBytes()).accept(node, 0);
-            return node;
-        }
-    }
-
     private static void assertAtomicTickChildrenStage(
             ClassNode mixin, String handlerName, String handlerDescriptor,
             String target) {
@@ -629,179 +631,6 @@ class PlayerTickV2WiringTest {
                 handlerName + " must retain exactly one original operation");
     }
 
-
-    private static MethodNode method(ClassNode node, String name, String desc) {
-        return node.methods.stream().filter(m -> m.name.equals(name) && m.desc.equals(desc))
-                .findFirst().orElseThrow(() -> new AssertionError(node.name + "." + name + desc));
-    }
-
-    private static boolean calls(ClassNode node, String owner, String name) {
-        return node.methods.stream().anyMatch(m -> calls(m, owner, name));
-    }
-
-    private static boolean calls(MethodNode method, String owner, String name) {
-        return callIndex(method, owner, name) >= 0;
-    }
-
-    private static int callIndex(MethodNode method, String owner, String name) {
-        int index = 0;
-        for (AbstractInsnNode insn : method.instructions) {
-            if (insn instanceof MethodInsnNode call && call.owner.equals(owner) && call.name.equals(name)) {
-                return index;
-            }
-            index++;
-        }
-        return -1;
-    }
-
-    private static int callIndexAfter(MethodNode method, String owner, String name, int after) {
-        int index = 0;
-        for (AbstractInsnNode insn : method.instructions) {
-            if (index > after && insn instanceof MethodInsnNode call
-                    && call.owner.equals(owner) && call.name.equals(name)) {
-                return index;
-            }
-            index++;
-        }
-        return -1;
-    }
-
-    private static int nextRealOpcode(MethodNode method, int after) {
-        for (int index = after + 1; index < method.instructions.size(); index++) {
-            int opcode = method.instructions.get(index).getOpcode();
-            if (opcode >= 0) return opcode;
-        }
-        return -1;
-    }
-
-    private static List<Integer> callIndices(MethodNode method, String owner, String name) {
-        ArrayList<Integer> found = new ArrayList<>();
-        int index = 0;
-        for (AbstractInsnNode insn : method.instructions) {
-            if (insn instanceof MethodInsnNode call
-                    && call.owner.equals(owner) && call.name.equals(name)) {
-                found.add(index);
-            }
-            index++;
-        }
-        return found;
-    }
-
-    private static int lastCallIndex(MethodNode method, String owner, String name) {
-        int found = -1;
-        int index = 0;
-        for (AbstractInsnNode insn : method.instructions) {
-            if (insn instanceof MethodInsnNode call && call.owner.equals(owner) && call.name.equals(name)) {
-                found = index;
-            }
-            index++;
-        }
-        return found;
-    }
-
-    private static int fieldIndex(MethodNode method, int opcode, String owner, String name) {
-        int index = 0;
-        for (AbstractInsnNode insn : method.instructions) {
-            if (insn instanceof FieldInsnNode field && field.getOpcode() == opcode
-                    && field.owner.equals(owner) && field.name.equals(name)) {
-                return index;
-            }
-            index++;
-        }
-        return -1;
-    }
-
-    private static int fieldAccessCount(
-            MethodNode method, int opcode, String owner, String name) {
-        int count = 0;
-        for (AbstractInsnNode instruction : method.instructions) {
-            if (instruction instanceof FieldInsnNode field
-                    && field.getOpcode() == opcode
-                    && field.owner.equals(owner) && field.name.equals(name)) {
-                count++;
-            }
-        }
-        return count;
-    }
-
-    private static int lastFieldIndex(MethodNode method, int opcode, String owner, String name) {
-        int found = -1;
-        int index = 0;
-        for (AbstractInsnNode insn : method.instructions) {
-            if (insn instanceof FieldInsnNode field && field.getOpcode() == opcode
-                    && field.owner.equals(owner) && field.name.equals(name)) {
-                found = index;
-            }
-            index++;
-        }
-        return found;
-    }
-
-    private static int opcodeIndex(MethodNode method, int opcode) {
-        int index = 0;
-        for (AbstractInsnNode insn : method.instructions) {
-            if (insn.getOpcode() == opcode) return index;
-            index++;
-        }
-        return -1;
-    }
-
-    private static int opcodeIndexAfter(MethodNode method, int opcode, int after) {
-        int index = 0;
-        for (AbstractInsnNode insn : method.instructions) {
-            if (index > after && insn.getOpcode() == opcode) return index;
-            index++;
-        }
-        return -1;
-    }
-
-    private static int lastOpcodeIndex(MethodNode method, int opcode) {
-        int found = -1;
-        int index = 0;
-        for (AbstractInsnNode insn : method.instructions) {
-            if (insn.getOpcode() == opcode) found = index;
-            index++;
-        }
-        return found;
-    }
-
-    private static int callCount(MethodNode method, String owner, String name) {
-        int count = 0;
-        for (AbstractInsnNode insn : method.instructions) {
-            if (insn instanceof MethodInsnNode call && call.owner.equals(owner) && call.name.equals(name)) count++;
-        }
-        return count;
-    }
-
-    private static int methodCallCount(MethodNode method) {
-        int count = 0;
-        for (AbstractInsnNode insn : method.instructions) {
-            if (insn instanceof MethodInsnNode) count++;
-        }
-        return count;
-    }
-
-    private static int opcodeCount(MethodNode method, int opcode) {
-        int count = 0;
-        for (AbstractInsnNode insn : method.instructions) {
-            if (insn.getOpcode() == opcode) count++;
-        }
-        return count;
-    }
-    private static int typeInstructionCount(
-            MethodNode method, int opcode, String internalName) {
-        int count = 0;
-        for (AbstractInsnNode instruction : method.instructions) {
-            if (instruction instanceof TypeInsnNode type
-                    && type.getOpcode() == opcode
-                    && type.desc.equals(internalName)) {
-                count++;
-            }
-        }
-        return count;
-    }
-
-
     private static boolean anyOwnerContains(ClassNode node, String text) {
         for (MethodNode method : node.methods) for (AbstractInsnNode insn : method.instructions) {
             if (insn instanceof MethodInsnNode call && call.owner.contains(text)) return true;
@@ -817,89 +646,9 @@ class PlayerTickV2WiringTest {
     }
 
 
-    private static boolean covers(MethodNode method, TryCatchBlockNode block, int index) {
-        return instructionIndex(method, block.start) <= index
-                && index < instructionIndex(method, block.end);
-    }
-
-    private static boolean coversAny(MethodNode method, int index, String type) {
-        return method.tryCatchBlocks.stream()
-                .anyMatch(block -> type.equals(block.type) && covers(method, block, index));
-    }
-
     private static boolean coveredTogether(MethodNode method, String type, int... indices) {
         return method.tryCatchBlocks.stream().anyMatch(block -> type.equals(block.type)
                 && java.util.Arrays.stream(indices).allMatch(index -> covers(method, block, index)));
-    }
-
-    private static int instructionIndex(MethodNode method, AbstractInsnNode instruction) {
-        int index = method.instructions.indexOf(instruction);
-        if (index < 0) throw new AssertionError(
-                "instruction is not in " + method.name + method.desc);
-        return index;
-    }
-
-    private static JumpInsnNode firstJumpBetween(MethodNode method, int opcode,
-                                                 int after, int before) {
-        int index = 0;
-        for (AbstractInsnNode instruction : method.instructions) {
-            if (index > after && index < before && instruction instanceof JumpInsnNode jump
-                    && jump.getOpcode() == opcode) return jump;
-            index++;
-        }
-        return null;
-    }
-
-    private static boolean hasOpcode(ClassNode node, int opcode) {
-        for (MethodNode method : node.methods) for (AbstractInsnNode insn : method.instructions) {
-            if (insn.getOpcode() == opcode) return true;
-        }
-        return false;
-    }
-
-    private static int callIndexByName(MethodNode method, String name) {
-        int index = 0;
-        for (AbstractInsnNode insn : method.instructions) {
-            if (insn instanceof MethodInsnNode call && call.name.equals(name)) return index;
-            index++;
-        }
-        return -1;
-    }
-
-    private static AnnotationNode annotation(MethodNode method, String descriptor) {
-        if (method.visibleAnnotations != null) {
-            for (AnnotationNode annotation : method.visibleAnnotations) {
-                if (descriptor.equals(annotation.desc)) return annotation;
-            }
-        }
-        if (method.invisibleAnnotations != null) {
-            for (AnnotationNode annotation : method.invisibleAnnotations) {
-                if (descriptor.equals(annotation.desc)) return annotation;
-            }
-        }
-        return null;
-    }
-
-    private static AnnotationNode annotation(ClassNode type, String descriptor) {
-        if (type.visibleAnnotations != null) {
-            for (AnnotationNode annotation : type.visibleAnnotations) {
-                if (descriptor.equals(annotation.desc)) return annotation;
-            }
-        }
-        if (type.invisibleAnnotations != null) {
-            for (AnnotationNode annotation : type.invisibleAnnotations) {
-                if (descriptor.equals(annotation.desc)) return annotation;
-            }
-        }
-        return null;
-    }
-
-    private static Object annotationValue(AnnotationNode annotation, String key) {
-        if (annotation.values == null) return null;
-        for (int i = 0; i < annotation.values.size(); i += 2) {
-            if (key.equals(annotation.values.get(i))) return annotation.values.get(i + 1);
-        }
-        return null;
     }
 
     private static void assertAt(AnnotationNode injection, String value, String target) {
@@ -913,23 +662,9 @@ class PlayerTickV2WiringTest {
         assertEquals(value, annotationValue(atAnnotation(injection), "value"));
     }
 
-    private static AnnotationNode atAnnotation(AnnotationNode injection) {
-        Object raw = annotationValue(injection, "at");
-        if (raw instanceof AnnotationNode node) return node;
-        if (raw instanceof List<?> list && !list.isEmpty()) return (AnnotationNode) list.getFirst();
-        throw new AssertionError("missing @At on " + injection.desc);
-    }
-
     private static void assertMethodValue(AnnotationNode annotation, String expected) {
         Object raw = annotationValue(annotation, "method");
         if (raw instanceof List<?> list) assertEquals(List.of(expected), list);
         else assertEquals(expected, raw);
-    }
-
-    private static void assertMixinTarget(ClassNode mixin, String descriptor) {
-        AnnotationNode annotation = annotation(mixin,
-                "Lorg/spongepowered/asm/mixin/Mixin;");
-        assertNotNull(annotation);
-        assertEquals(List.of(Type.getType(descriptor)), annotationValue(annotation, "value"));
     }
 }

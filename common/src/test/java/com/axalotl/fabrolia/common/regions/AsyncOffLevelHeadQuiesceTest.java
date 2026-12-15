@@ -13,7 +13,6 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.parallel.Isolated;
 
-import java.lang.reflect.Field;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
@@ -28,6 +27,8 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.get;
+import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.setStatic;
 
 /**
  * Live ASYNC→SYNC flip at the level head ({@code /fabrolia regions async off}
@@ -251,23 +252,11 @@ final class AsyncOffLevelHeadQuiesceTest {
         }
     }
 
-    private static Object get(Class<?> type, Object target, String name) throws Exception {
-        Field field = type.getDeclaredField(name);
-        field.setAccessible(true);
-        return field.get(target);
-    }
-
     private static Object getStatic(Class<?> type, String name) {
         try {
             return get(type, null, name);
         } catch (Exception e) {
             throw new IllegalStateException(e);
         }
-    }
-
-    private static void setStatic(Class<?> type, String name, Object value) throws Exception {
-        Field field = type.getDeclaredField(name);
-        field.setAccessible(true);
-        field.set(null, value);
     }
 }

@@ -2,11 +2,9 @@ package com.axalotl.fabrolia.common.regions;
 
 import org.junit.jupiter.api.Test;
 
-import java.nio.file.Files;
-import java.nio.file.Path;
-import java.nio.file.Paths;
 import java.util.OptionalInt;
 import java.util.concurrent.atomic.AtomicBoolean;
+import com.axalotl.fabrolia.common.testsupport.TestSources;
 
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -24,11 +22,11 @@ final class RaiderLoadClaimTest {
 
     @Test
     void loadClaimsTheRaidIslandOnMain() throws Exception {
-        String mixin = source("common/mixin/entity/RaiderMixin.java");
+        String mixin = TestSources.fabroliaSource("common/mixin/entity/RaiderMixin.java");
         assertTrue(mixin.contains("@WrapMethod(method = \"readAdditionalSaveData\")")
                 && mixin.contains("input.getInt(\"RaidId\")")
                 && mixin.contains("RaiderLoadClaim.runLoad(level,"));
-        String helper = source("common/regions/RaiderLoadClaim.java");
+        String helper = TestSources.fabroliaSource("common/regions/RaiderLoadClaim.java");
         int owner = helper.indexOf("rs.islandOwnerOfChunk(ChunkPos.pack(raid.getCenter()))");
         int held = helper.indexOf("IslandCommands.mainFenceOwns(owner)", owner);
         int claim = helper.indexOf("IslandCommands.mainClaim(owner);", held);
@@ -84,16 +82,5 @@ final class RaiderLoadClaimTest {
             claimed.clearClaim();
             claimed.unitClaim.set(false);
         }
-    }
-
-    private static String source(String relative) throws Exception {
-        Path root = Paths.get("").toAbsolutePath();
-        for (int i = 0; i < 6 && root != null; i++, root = root.getParent()) {
-            Path direct = root.resolve("src/main/java/com/axalotl/fabrolia").resolve(relative);
-            Path viaCommon = root.resolve("common/src/main/java/com/axalotl/fabrolia").resolve(relative);
-            if (Files.isRegularFile(direct)) return Files.readString(direct);
-            if (Files.isRegularFile(viaCommon)) return Files.readString(viaCommon);
-        }
-        throw new AssertionError("source tree not available");
     }
 }

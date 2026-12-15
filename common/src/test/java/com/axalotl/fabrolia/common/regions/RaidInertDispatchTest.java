@@ -15,6 +15,7 @@ import org.junit.jupiter.api.Test;
 import java.lang.reflect.Field;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.unsafe;
 
 /**
  * A raid no island owns is ticked by Main under the all-island fence. When vanilla's
@@ -145,11 +146,5 @@ class RaidInertDispatchTest {
         @Override public Difficulty getDifficulty() { return difficulty; }
         @Override public GameRules getGameRules() { return rules; }
         @Override public ResourceKey<Level> dimension() { return Level.OVERWORLD; }
-    }
-
-    private static sun.misc.Unsafe unsafe() throws Exception {
-        Field field = sun.misc.Unsafe.class.getDeclaredField("theUnsafe");
-        field.setAccessible(true);
-        return (sun.misc.Unsafe) field.get(null);
     }
 }

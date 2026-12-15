@@ -47,10 +47,12 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
+import com.axalotl.fabrolia.common.testsupport.TestUnsafe;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.unsafe;
 
 @Isolated
 class SpawnIndexStrikeLifecycleTest {
@@ -349,7 +351,7 @@ class SpawnIndexStrikeLifecycleTest {
         var withoutPlayers = new Long2ObjectOpenHashMap<List<ServerPlayer>>();
         withoutPlayers.put(ORIGIN.pack(), List.of());
         withoutPlayers.put(WEST.pack(), List.of());
-        setField(LocalMobCapCalculator.class, localCap, "playersNearChunk", withoutPlayers);
+        TestUnsafe.set(LocalMobCapCalculator.class, localCap, "playersNearChunk", withoutPlayers);
         NaturalSpawner.ChunkGetter getter = (key, accept) -> {
             // Admit both chunks so chunk filtering cannot mask a wrong visible-entity set.
             if (key == ORIGIN.pack()) accept.accept(level.origin);
@@ -363,9 +365,9 @@ class SpawnIndexStrikeLifecycleTest {
 
     private static CensusLevel censusLevel() throws Exception {
         var level = (CensusLevel) unsafe().allocateInstance(CensusLevel.class);
-        setField(ServerLevel.class, level, "entityManager", new CensusManager());
-        setField(ServerLevel.class, level, "waypointManager", new ServerWaypointManager());
-        setField(ServerLevel.class, level, "environmentAttributes", EnvironmentAttributeSystem.builder().build());
+        TestUnsafe.set(ServerLevel.class, level, "entityManager", new CensusManager());
+        TestUnsafe.set(ServerLevel.class, level, "waypointManager", new ServerWaypointManager());
+        TestUnsafe.set(ServerLevel.class, level, "environmentAttributes", EnvironmentAttributeSystem.builder().build());
         level.origin = spawnChunk(ORIGIN);
         level.west = spawnChunk(WEST);
         SpawnCensus.LevelCensus census = SpawnCensus.census(level);
@@ -376,7 +378,7 @@ class SpawnIndexStrikeLifecycleTest {
 
     private static LevelChunk spawnChunk(ChunkPos pos) throws Exception {
         var chunk = (LevelChunk) unsafe().allocateInstance(LevelChunk.class);
-        setField(ChunkAccess.class, chunk, "chunkPos", pos);
+        TestUnsafe.set(ChunkAccess.class, chunk, "chunkPos", pos);
         return chunk;
     }
 
@@ -392,7 +394,7 @@ class SpawnIndexStrikeLifecycleTest {
         mob.arriveIn(level);
         mob.setId(id);
         mob.setUUID(new UUID(0, id));
-        setField(Entity.class, mob, "passengers", ImmutableList.of());
+        TestUnsafe.set(Entity.class, mob, "passengers", ImmutableList.of());
         return mob;
     }
 
@@ -514,18 +516,5 @@ class SpawnIndexStrikeLifecycleTest {
         @Override public void fabrolia$setCensusChunk(long value) { chunk = value; }
         @Override public int fabrolia$censusState() { return state; }
         @Override public void fabrolia$setCensusState(int value) { state = value; }
-    }
-
-    private static void setField(Class<?> type, Object instance, String name, Object value)
-            throws ReflectiveOperationException {
-        Field field = type.getDeclaredField(name);
-        field.setAccessible(true);
-        field.set(instance, value);
-    }
-
-    private static sun.misc.Unsafe unsafe() throws ReflectiveOperationException {
-        Field field = sun.misc.Unsafe.class.getDeclaredField("theUnsafe");
-        field.setAccessible(true);
-        return (sun.misc.Unsafe) field.get(null);
     }
 }

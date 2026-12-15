@@ -2,9 +2,7 @@ package com.axalotl.fabrolia.common.regions;
 
 import org.junit.jupiter.api.Test;
 
-import java.nio.file.Files;
-import java.nio.file.Path;
-import java.nio.file.Paths;
+import com.axalotl.fabrolia.common.testsupport.TestSources;
 
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -13,7 +11,7 @@ final class PortalTicketReleaseDelayTest {
 
     @Test
     void activeReleaseWaitsOneFullBoundary() throws Exception {
-        String text = source("common/regions/NetherPortalPreparation.java");
+        String text = TestSources.fabroliaSource("common/regions/NetherPortalPreparation.java");
         int service = text.indexOf("public static void serviceMain(MinecraftServer server)");
         int releaseOld = text.indexOf("while ((released = RELEASE_AFTER_NEXT_TICK.poll()) != null) released.releaseTickets();", service);
         int delayNew = text.indexOf("while ((released = RELEASE.poll()) != null) RELEASE_AFTER_NEXT_TICK.add(released);", releaseOld);
@@ -22,16 +20,5 @@ final class PortalTicketReleaseDelayTest {
         int retained = text.indexOf("private static Set<Request> retainedRequests()");
         assertTrue(text.indexOf("requests.addAll(RELEASE_AFTER_NEXT_TICK);", retained) > retained,
                 "a stop still releases delayed tickets");
-    }
-
-    private static String source(String relative) throws Exception {
-        Path root = Paths.get("").toAbsolutePath();
-        for (int i = 0; i < 6 && root != null; i++, root = root.getParent()) {
-            Path direct = root.resolve("src/main/java/com/axalotl/fabrolia").resolve(relative);
-            Path viaCommon = root.resolve("common/src/main/java/com/axalotl/fabrolia").resolve(relative);
-            if (Files.isRegularFile(direct)) return Files.readString(direct);
-            if (Files.isRegularFile(viaCommon)) return Files.readString(viaCommon);
-        }
-        throw new AssertionError("source tree not available");
     }
 }

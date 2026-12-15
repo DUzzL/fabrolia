@@ -10,7 +10,6 @@ import org.junit.jupiter.api.Test;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.Paths;
 import java.util.AbstractCollection;
 import java.util.ArrayList;
 import java.util.Collection;
@@ -28,6 +27,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static com.axalotl.fabrolia.common.testsupport.TestSources.sourceRoot;
 
 /**
  * Task #41 — the two remaining Lithium {@code world.tick_scheduler} hazards.
@@ -254,17 +254,6 @@ class TickContainerWriteShapedApiTest {
     // ==================================================================
     // Source pins
     // ==================================================================
-
-    private static Path sourceRoot() {
-        Path root = Paths.get("").toAbsolutePath();
-        for (int i = 0; i < 6 && root != null; i++, root = root.getParent()) {
-            Path direct = root.resolve("src/main/java/com/axalotl/fabrolia");
-            Path viaCommon = root.resolve("common/src/main/java/com/axalotl/fabrolia");
-            if (Files.isDirectory(direct)) return direct;
-            if (Files.isDirectory(viaCommon)) return viaCommon;
-        }
-        return null;
-    }
 
     private static String source(String relative) throws Exception {
         Path src = sourceRoot();

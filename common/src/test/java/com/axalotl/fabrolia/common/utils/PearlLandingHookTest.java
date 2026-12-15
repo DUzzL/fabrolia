@@ -5,9 +5,7 @@ import com.axalotl.fabrolia.common.platform.PearlLanding;
 import net.minecraft.world.phys.Vec3;
 import org.junit.jupiter.api.Test;
 
-import java.nio.file.Files;
-import java.nio.file.Path;
-import java.nio.file.Paths;
+import com.axalotl.fabrolia.common.testsupport.TestSources;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -32,7 +30,7 @@ final class PearlLandingHookTest {
 
     @Test
     void continuationAsksTheLoaderBeforeTheEndermite() throws Exception {
-        String text = source("common/src/main/java/com/axalotl/fabrolia/common/mixin/entity/ThrownEnderpearlMixin.java");
+        String text = TestSources.repoSource("common/src/main/java/com/axalotl/fabrolia/common/mixin/entity/ThrownEnderpearlMixin.java");
         int allowed = text.indexOf("|| !fabrolia$ownerTeleportAllowed(player, level)) {");
         int hook = text.indexOf("PlatformUtils.onEnderPearlLand(", allowed);
         int cancel = text.indexOf("if (landing.canceled())", hook);
@@ -46,18 +44,9 @@ final class PearlLandingHookTest {
 
     @Test
     void neoForgeFiresTheEnderPearlEvent() throws Exception {
-        String text = source("neoforge/src/main/java/com/axalotl/fabrolia/neoforge/platform/NeoForgeMinecraftPlatform.java");
+        String text = TestSources.repoSource("neoforge/src/main/java/com/axalotl/fabrolia/neoforge/platform/NeoForgeMinecraftPlatform.java");
         assertTrue(text.contains("EventHooks.onEnderPearlLand(")
                 && text.contains("player, hitPosition.x, hitPosition.y, hitPosition.z, pearl, 5.0F, hitResult")
                 && text.contains("new PearlLanding(event.isCanceled(), event.getTarget(), event.getAttackDamage(), true)"));
-    }
-
-    private static String source(String relative) throws Exception {
-        Path root = Paths.get("").toAbsolutePath();
-        for (int i = 0; i < 6 && root != null; i++, root = root.getParent()) {
-            Path candidate = root.resolve(relative);
-            if (Files.isRegularFile(candidate)) return Files.readString(candidate);
-        }
-        throw new AssertionError("source tree not available");
     }
 }

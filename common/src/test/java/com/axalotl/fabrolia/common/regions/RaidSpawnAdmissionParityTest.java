@@ -23,6 +23,7 @@ import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.unsafe;
 
 /** The real 26.3 spawn search must respect existing chunk levels; raids add no tickets. */
 class RaidSpawnAdmissionParityTest {
@@ -116,12 +117,6 @@ class RaidSpawnAdmissionParityTest {
 
     private static int distance(int x, int z) {
         return Math.max(Math.abs(x >> 4), Math.abs(z >> 4));
-    }
-
-    private static sun.misc.Unsafe unsafe() throws Exception {
-        Field field = sun.misc.Unsafe.class.getDeclaredField("theUnsafe");
-        field.setAccessible(true);
-        return (sun.misc.Unsafe) field.get(null);
     }
 
     private static final class TestLevel extends ServerLevel {

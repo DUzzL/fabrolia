@@ -37,7 +37,6 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
-import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -45,8 +44,12 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
+import com.axalotl.fabrolia.common.testsupport.TestSources;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.unsafe;
+import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.get;
+import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.set;
 
 /** Exercises lifecycle authority against real region claims and session transitions. */
 @Isolated
@@ -2601,14 +2604,8 @@ final class AsyncIslandPlayerLifecycleWiringTest {
         int fail = tracking.indexOf("\"real-player late publication lost its admitted cadence: \"", ask);
         assertTrue(snapshot > 0 && legs > snapshot && ask > legs && fail > ask,
                 "the snapshot asks for a release only after the cadence legs failed, else fails stop");
-        assertEquals(2, countOf(a5, "lateSlotRouteLocked(pending, island)"),
+        assertEquals(2, TestSources.overlappingOccurrences(a5, "lateSlotRouteLocked(pending, island)"),
                 "exactly the late slot and the release call the route");
-    }
-
-    private static int countOf(String text, String needle) {
-        int count = 0;
-        for (int at = text.indexOf(needle); at >= 0; at = text.indexOf(needle, at + 1)) count++;
-        return count;
     }
 
     private static Throwable rootCause(Throwable failure) {
@@ -3316,21 +3313,5 @@ final class AsyncIslandPlayerLifecycleWiringTest {
         volatile boolean closed;
         TestPacketProcessor() { super(Thread.currentThread()); }
         @Override public boolean fabrolia$isClosed() { return closed; }
-    }
-
-    private static sun.misc.Unsafe unsafe() throws Exception {
-        return (sun.misc.Unsafe) get(sun.misc.Unsafe.class, null, "theUnsafe");
-    }
-
-    private static Object get(Class<?> type, Object target, String name) throws Exception {
-        Field field = type.getDeclaredField(name);
-        field.setAccessible(true);
-        return field.get(target);
-    }
-
-    private static void set(Class<?> type, Object target, String name, Object value) throws Exception {
-        Field field = type.getDeclaredField(name);
-        field.setAccessible(true);
-        field.set(target, value);
     }
 }

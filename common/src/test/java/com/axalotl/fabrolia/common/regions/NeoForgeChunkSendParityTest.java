@@ -3,9 +3,7 @@ package com.axalotl.fabrolia.common.regions;
 import com.axalotl.fabrolia.common.platform.MinecraftPlatform;
 import org.junit.jupiter.api.Test;
 
-import java.nio.file.Files;
-import java.nio.file.Path;
-import java.nio.file.Paths;
+import com.axalotl.fabrolia.common.testsupport.TestSources;
 
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -21,7 +19,7 @@ final class NeoForgeChunkSendParityTest {
 
     @Test
     void senderUsesTheLoaderPacketAndEvent() throws Exception {
-        String delivery = source("common/src/main/java/com/axalotl/fabrolia/common/regions/ChunkDelivery.java");
+        String delivery = TestSources.repoSource("common/src/main/java/com/axalotl/fabrolia/common/regions/ChunkDelivery.java");
         assertTrue(delivery.contains("this.packet = com.axalotl.fabrolia.common.platform.PlatformUtils.chunkPacket(chunk, packet);"),
                 "the sealed packet is the loader's packet");
         int commit = delivery.indexOf("owner.batches++;");
@@ -34,17 +32,8 @@ final class NeoForgeChunkSendParityTest {
         assertTrue(drain >= 0 && tryClaim > drain && fire > tryClaim && busy > fire,
                 "the event fires under the owner's claim, never waiting for it");
 
-        String neo = source("neoforge/src/main/java/com/axalotl/fabrolia/neoforge/platform/NeoForgeMinecraftPlatform.java");
+        String neo = TestSources.repoSource("neoforge/src/main/java/com/axalotl/fabrolia/neoforge/platform/NeoForgeMinecraftPlatform.java");
         assertTrue(neo.contains("chunk.getAuxLightManager(chunk.getPos()).sendLightDataTo(packet)")
                 && neo.contains("EventHooks.fireChunkSent(player, chunk, level)"));
-    }
-
-    private static String source(String relative) throws Exception {
-        Path root = Paths.get("").toAbsolutePath();
-        for (int i = 0; i < 6 && root != null; i++, root = root.getParent()) {
-            Path candidate = root.resolve(relative);
-            if (Files.isRegularFile(candidate)) return Files.readString(candidate);
-        }
-        throw new AssertionError("source tree not available");
     }
 }

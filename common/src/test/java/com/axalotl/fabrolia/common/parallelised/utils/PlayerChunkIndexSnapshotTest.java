@@ -17,6 +17,7 @@ import java.util.Iterator;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.unsafe;
 
 class PlayerChunkIndexSnapshotTest {
     @BeforeAll
@@ -152,12 +153,6 @@ class PlayerChunkIndexSnapshotTest {
         TestLevel level = (TestLevel) unsafe().allocateInstance(TestLevel.class);
         level.testPlayers = players;
         return level;
-    }
-
-    private static sun.misc.Unsafe unsafe() throws Exception {
-        Field field = sun.misc.Unsafe.class.getDeclaredField("theUnsafe");
-        field.setAccessible(true);
-        return (sun.misc.Unsafe) field.get(null);
     }
 
     private static final class TestPlayer extends ServerPlayer {

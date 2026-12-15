@@ -2,7 +2,6 @@ package com.axalotl.fabrolia.common.mixin.collective;
 
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
-import org.objectweb.asm.ClassReader;
 import org.objectweb.asm.Opcodes;
 import org.objectweb.asm.tree.AbstractInsnNode;
 import org.objectweb.asm.tree.AnnotationNode;
@@ -21,6 +20,9 @@ import java.util.zip.ZipFile;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.annotation;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.annotationValueNonNull;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.readClass;
 
 /** Wiring proof for the per-thread redirect of Collective's death-drop capture. */
 class CollectiveDeathDropCaptureMixinTest {
@@ -54,8 +56,8 @@ class CollectiveDeathDropCaptureMixinTest {
                 "Lorg/spongepowered/asm/mixin/Pseudo;"), "Collective is optional");
         AnnotationNode target = annotation(mixin.visibleAnnotations, mixin.invisibleAnnotations,
                 "Lorg/spongepowered/asm/mixin/Mixin;");
-        assertEquals(List.of(EVENTS.replace('/', '.')), annotationValue(target, "targets"));
-        assertEquals(Boolean.FALSE, annotationValue(target, "remap"));
+        assertEquals(List.of(EVENTS.replace('/', '.')), annotationValueNonNull(target, "targets"));
+        assertEquals(Boolean.FALSE, annotationValueNonNull(target, "remap"));
 
         assertThreadLocalRedirect(mixin, "fabrolia$threadDroppingLoot", STACK, STACK_DESC,
                 "fabrolia$droppingLoot");
@@ -109,19 +111,19 @@ class CollectiveDeathDropCaptureMixinTest {
 
         AnnotationNode redirect = annotation(handler.visibleAnnotations, handler.invisibleAnnotations,
                 "Lorg/spongepowered/asm/mixin/injection/Redirect;");
-        assertEquals(CAPTURE_METHODS, annotationValue(redirect, "method"));
-        assertEquals(3, annotationValue(redirect, "require"),
+        assertEquals(CAPTURE_METHODS, annotationValueNonNull(redirect, "method"));
+        assertEquals(3, annotationValueNonNull(redirect, "require"),
                 "a Collective without one of the three reads must fail at class load");
-        assertEquals(3, annotationValue(redirect, "allow"));
-        assertEquals(Boolean.FALSE, annotationValue(redirect, "remap"));
+        assertEquals(3, annotationValueNonNull(redirect, "allow"));
+        assertEquals(Boolean.FALSE, annotationValueNonNull(redirect, "remap"));
 
         // ASM hands a nested annotation over directly or as a one-element list.
-        Object nested = annotationValue(redirect, "at");
+        Object nested = annotationValueNonNull(redirect, "at");
         AnnotationNode at = nested instanceof List<?> list
                 ? (AnnotationNode) list.getFirst() : (AnnotationNode) nested;
-        assertEquals("FIELD", annotationValue(at, "value"));
-        assertEquals("L" + EVENTS + ";" + field + ":" + fieldDesc, annotationValue(at, "target"));
-        assertEquals(Opcodes.GETSTATIC, annotationValue(at, "opcode"));
+        assertEquals("FIELD", annotationValueNonNull(at, "value"));
+        assertEquals("L" + EVENTS + ";" + field + ":" + fieldDesc, annotationValueNonNull(at, "target"));
+        assertEquals(Opcodes.GETSTATIC, annotationValueNonNull(at, "opcode"));
 
         // The handler returns this thread's collection and nothing else.
         int threadLocalReads = 0;
@@ -159,39 +161,5 @@ class CollectiveDeathDropCaptureMixinTest {
                 Path.of("../build/bench/dl/collective-26.3.0-8.86.jar"));
         return candidates.stream().map(path -> path.toAbsolutePath().normalize())
                 .filter(Files::isRegularFile).findFirst().orElse(null);
-    }
-
-    private static ClassNode readClass(String internalName) throws Exception {
-        try (InputStream in = CollectiveDeathDropCaptureMixinTest.class.getClassLoader()
-                .getResourceAsStream(internalName + ".class")) {
-            assertNotNull(in, "missing class " + internalName);
-            return readClass(in.readAllBytes());
-        }
-    }
-
-    private static ClassNode readClass(byte[] bytes) {
-        ClassNode node = new ClassNode();
-        new ClassReader(bytes).accept(node, 0);
-        return node;
-    }
-
-    private static AnnotationNode annotation(List<AnnotationNode> visible, List<AnnotationNode> invisible,
-                                             String desc) {
-        for (List<AnnotationNode> annotations : java.util.Arrays.asList(visible, invisible)) {
-            if (annotations == null) continue;
-            for (AnnotationNode candidate : annotations) {
-                if (desc.equals(candidate.desc)) return candidate;
-            }
-        }
-        return null;
-    }
-
-    private static Object annotationValue(AnnotationNode annotation, String name) {
-        assertNotNull(annotation, "missing annotation for " + name);
-        if (annotation.values == null) return null;
-        for (int i = 0; i < annotation.values.size(); i += 2) {
-            if (name.equals(annotation.values.get(i))) return annotation.values.get(i + 1);
-        }
-        return null;
     }
 }

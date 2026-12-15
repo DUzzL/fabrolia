@@ -3,20 +3,19 @@ package com.axalotl.fabrolia.common.regions;
 import net.minecraft.server.network.ServerCommonPacketListenerImpl;
 import net.minecraft.server.network.ServerGamePacketListenerImpl;
 import org.junit.jupiter.api.Test;
-import org.objectweb.asm.ClassReader;
 import org.objectweb.asm.Opcodes;
 import org.objectweb.asm.tree.AbstractInsnNode;
 import org.objectweb.asm.tree.ClassNode;
 import org.objectweb.asm.tree.MethodInsnNode;
 import org.objectweb.asm.tree.MethodNode;
 
-import java.io.InputStream;
 import java.security.MessageDigest;
 import java.util.Map;
 import java.util.TreeMap;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.readClass;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.readClassBytes;
 
 /**
  * Exact Minecraft 26.3 packet-entry census. This is deliberately two-way:
@@ -106,12 +105,12 @@ class VanillaPacketHandlerCoverageTest {
 
     @Test
     void exactDeclaredHandlersAndThreadPoliciesMatchMinecraft263() throws Exception {
-        byte[] bytes = classBytes(ServerGamePacketListenerImpl.class);
+        byte[] bytes = readClassBytes(ServerGamePacketListenerImpl.class);
         assertEquals("77904e59bac5ec870a6bad205ce6caf9b75d04f991e141ed5d450dbad5c0f848",
                 hex(MessageDigest.getInstance("SHA-256").digest(bytes)),
                 "resolved ServerGamePacketListenerImpl is not the audited 26.4 class");
 
-        ClassNode node = read(bytes);
+        ClassNode node = readClass(bytes);
         Map<String, Expected> expected = parse(DECLARED);
         Map<String, MethodNode> actual = publicPacketHandlers(node);
         assertEquals(61, actual.size());
@@ -137,7 +136,7 @@ class VanillaPacketHandlerCoverageTest {
 
     @Test
     void privateHelpersAndEffectiveInheritedSurfaceAreAlsoPinned() throws Exception {
-        ClassNode game = read(classBytes(ServerGamePacketListenerImpl.class));
+        ClassNode game = readClass(readClassBytes(ServerGamePacketListenerImpl.class));
         Map<String, String> privateHandleMethods = new TreeMap<>();
         for (MethodNode method : game.methods) {
             if (method.name.startsWith("handle") && (method.access & Opcodes.ACC_PUBLIC) == 0) {
@@ -153,7 +152,7 @@ class VanillaPacketHandlerCoverageTest {
                 "handlePlayerPositionChange", "(DDDFFZZ)V"),
                 privateHandleMethods);
 
-        ClassNode common = read(classBytes(ServerCommonPacketListenerImpl.class));
+        ClassNode common = readClass(readClassBytes(ServerCommonPacketListenerImpl.class));
         Map<String, MethodNode> declared = publicPacketHandlers(game);
         Map<String, MethodNode> inherited = publicPacketHandlers(common);
         inherited.keySet().removeAll(declared.keySet());
@@ -203,20 +202,6 @@ class VanillaPacketHandlerCoverageTest {
             }
         }
         return false;
-    }
-
-    private static byte[] classBytes(Class<?> type) throws Exception {
-        String resource = "/" + type.getName().replace('.', '/') + ".class";
-        try (InputStream in = type.getResourceAsStream(resource)) {
-            assertNotNull(in, "missing " + resource);
-            return in.readAllBytes();
-        }
-    }
-
-    private static ClassNode read(byte[] bytes) {
-        ClassNode node = new ClassNode();
-        new ClassReader(bytes).accept(node, 0);
-        return node;
     }
 
     private static String hex(byte[] bytes) {

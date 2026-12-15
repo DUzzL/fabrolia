@@ -1,26 +1,32 @@
 package com.axalotl.fabrolia.common.regions;
 
 import org.junit.jupiter.api.Test;
-import org.objectweb.asm.ClassReader;
 import org.objectweb.asm.Opcodes;
 import org.objectweb.asm.tree.AbstractInsnNode;
-import org.objectweb.asm.tree.AnnotationNode;
 import org.objectweb.asm.tree.ClassNode;
-import org.objectweb.asm.tree.FieldInsnNode;
 import org.objectweb.asm.tree.IntInsnNode;
 import org.objectweb.asm.tree.LdcInsnNode;
-import org.objectweb.asm.tree.MethodInsnNode;
 import org.objectweb.asm.tree.MethodNode;
 
-import java.io.InputStream;
 import java.util.ArrayDeque;
-import java.util.ArrayList;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.annotationStrings;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.callCount;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.callIndex;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.callIndexAfter;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.callIndexByName;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.calls;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.fieldCount;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.fieldIndex;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.fieldIndexAfter;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.method;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.opcodeCount;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.readClass;
 
 /**
  * Exact 26.2 bytecode pins plus a state model for the island-to-Main
@@ -496,103 +502,6 @@ class ChunkBatchAckOwnershipTest {
         }
     }
 
-    private static ClassNode readClass(String internalName) throws Exception {
-        try (InputStream in = ChunkBatchAckOwnershipTest.class.getClassLoader()
-                .getResourceAsStream(internalName + ".class")) {
-            if (in == null) throw new AssertionError("missing class: " + internalName);
-            ClassNode node = new ClassNode();
-            new ClassReader(in).accept(node, 0);
-            return node;
-        }
-    }
-
-    private static MethodNode method(ClassNode owner, String name, String desc) {
-        return owner.methods.stream()
-                .filter(method -> name.equals(method.name) && desc.equals(method.desc))
-                .findFirst()
-                .orElseThrow(() -> new AssertionError("missing " + owner.name + "." + name + desc));
-    }
-
-    private static List<MethodInsnNode> calls(MethodNode method) {
-        ArrayList<MethodInsnNode> result = new ArrayList<>();
-        for (AbstractInsnNode instruction : method.instructions) {
-            if (instruction instanceof MethodInsnNode call) result.add(call);
-        }
-        return result;
-    }
-
-    private static int callCount(MethodNode method, String owner, String name) {
-        return (int) calls(method).stream()
-                .filter(call -> owner.equals(call.owner) && name.equals(call.name))
-                .count();
-    }
-
-    private static int callIndex(MethodNode method, String owner, String name) {
-        int index = 0;
-        for (AbstractInsnNode instruction : method.instructions) {
-            if (instruction instanceof MethodInsnNode call
-                    && owner.equals(call.owner) && name.equals(call.name)) return index;
-            index++;
-        }
-        return -1;
-    }
-
-    private static int callIndexByName(MethodNode method, String name) {
-        int index = 0;
-        for (AbstractInsnNode instruction : method.instructions) {
-            if (instruction instanceof MethodInsnNode call && name.equals(call.name)) return index;
-            index++;
-        }
-        return -1;
-    }
-
-    private static int callIndexAfter(MethodNode method, String owner,
-                                      String name, int after) {
-        int index = 0;
-        for (AbstractInsnNode instruction : method.instructions) {
-            if (index > after && instruction instanceof MethodInsnNode call
-                    && owner.equals(call.owner) && name.equals(call.name)) return index;
-            index++;
-        }
-        return -1;
-    }
-
-    private static int fieldCount(MethodNode method, int opcode,
-                                  String owner, String name) {
-        int count = 0;
-        for (AbstractInsnNode instruction : method.instructions) {
-            if (instruction instanceof FieldInsnNode field
-                    && field.getOpcode() == opcode
-                    && owner.equals(field.owner) && name.equals(field.name)) count++;
-        }
-        return count;
-    }
-
-    private static int fieldIndex(MethodNode method, int opcode,
-                                  String owner, String name) {
-        return fieldIndexAfter(method, opcode, owner, name, -1);
-    }
-
-    private static int fieldIndexAfter(MethodNode method, int opcode,
-                                       String owner, String name, int after) {
-        int index = 0;
-        for (AbstractInsnNode instruction : method.instructions) {
-            if (index > after && instruction instanceof FieldInsnNode field
-                    && field.getOpcode() == opcode
-                    && owner.equals(field.owner) && name.equals(field.name)) return index;
-            index++;
-        }
-        return -1;
-    }
-
-    private static int opcodeCount(MethodNode method, int opcode) {
-        int count = 0;
-        for (AbstractInsnNode instruction : method.instructions) {
-            if (instruction.getOpcode() == opcode) count++;
-        }
-        return count;
-    }
-
     private static int integerConstantCount(MethodNode method, int wanted) {
         int count = 0;
         for (AbstractInsnNode instruction : method.instructions) {
@@ -611,40 +520,5 @@ class ChunkBatchAckOwnershipTest {
             if (value == wanted) count++;
         }
         return count;
-    }
-
-    private static List<String> annotationStrings(MethodNode method) {
-        ArrayList<String> result = new ArrayList<>();
-        collectAnnotations(result, method.visibleAnnotations);
-        collectAnnotations(result, method.invisibleAnnotations);
-        return result;
-    }
-
-    private static void collectAnnotations(List<String> result,
-                                           List<AnnotationNode> annotations) {
-        if (annotations == null) return;
-        for (AnnotationNode annotation : annotations) {
-            result.add(annotation.desc);
-            collectAnnotationValues(result, annotation.values);
-        }
-    }
-
-    private static void collectAnnotationValues(List<String> result, List<Object> values) {
-        if (values == null) return;
-        for (Object value : values) {
-            if (value instanceof String string) result.add(string);
-            else if (value instanceof AnnotationNode annotation) {
-                result.add(annotation.desc);
-                collectAnnotationValues(result, annotation.values);
-            } else if (value instanceof List<?> list) {
-                for (Object nested : list) {
-                    if (nested instanceof String string) result.add(string);
-                    else if (nested instanceof AnnotationNode annotation) {
-                        result.add(annotation.desc);
-                        collectAnnotationValues(result, annotation.values);
-                    }
-                }
-            }
-        }
     }
 }

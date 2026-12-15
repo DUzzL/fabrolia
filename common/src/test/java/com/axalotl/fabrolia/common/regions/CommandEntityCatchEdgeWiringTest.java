@@ -2,18 +2,18 @@ package com.axalotl.fabrolia.common.regions;
 
 import org.junit.jupiter.api.Test;
 
-import java.nio.file.Files;
-import java.nio.file.Path;
+import com.axalotl.fabrolia.common.testsupport.TestSources;
 
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static com.axalotl.fabrolia.common.testsupport.TestSources.section;
 
 /** Pins publication-before-cleanup at wrappers which enter vanilla/Fabric bodies. */
 final class CommandEntityCatchEdgeWiringTest {
 
     @Test
     void functionBodiesPublishBeforeMarkerOrFenceCleanup() throws Exception {
-        String source = source("common/mixin/commands/ServerFunctionManagerMixin.java");
+        String source = TestSources.fabroliaSourceOrThrow("common/mixin/commands/ServerFunctionManagerMixin.java");
         assertBodyCatchBeforeCleanup(source, "fabrolia$markTickTag(",
                 "original.call()", "fabrolia$inTickTag = false");
         int tick = source.indexOf("fabrolia$markTickTag(");
@@ -39,7 +39,7 @@ final class CommandEntityCatchEdgeWiringTest {
 
     @Test
     void spawnPackFailurePublishesBeforeReturningItsReservation() throws Exception {
-        String source = source("common/mixin/entity/spawn/NaturalSpawnerMixin.java");
+        String source = TestSources.fabroliaSourceOrThrow("common/mixin/entity/spawn/NaturalSpawnerMixin.java");
         String body = section(source, "fabrolia$releasePackAfterSpawn(", "\n    }\n");
         int noToken = body.indexOf("if (token == 0)");
         int noTokenAdmission = body.indexOf(
@@ -78,7 +78,7 @@ final class CommandEntityCatchEdgeWiringTest {
 
     @Test
     void sleepWakeBodyIsAtomicAndFenceCleanupCannotHideW() throws Exception {
-        String source = source("common/mixin/world/SleepWakeMixin.java");
+        String source = TestSources.fabroliaSourceOrThrow("common/mixin/world/SleepWakeMixin.java");
         String body = section(source, "fabrolia$ownerSafeWake(", "\n    }\n");
         int quiesce = body.indexOf("rs.quiesceAllIslands()");
         int admission = body.indexOf(
@@ -104,7 +104,7 @@ final class CommandEntityCatchEdgeWiringTest {
 
     @Test
     void hereCommandsDoNotConvertEnteredFailuresIntoResults() throws Exception {
-        String source = source("common/commands/RegionCommand.java");
+        String source = TestSources.fabroliaSourceOrThrow("common/commands/RegionCommand.java");
         assertHereCommandCatchesOnlyPlayerLookup(source, "islandRateHere(", "applyRate(");
         assertHereCommandCatchesOnlyPlayerLookup(source, "islandSprintHere(", "applySprint(");
 
@@ -142,7 +142,7 @@ final class CommandEntityCatchEdgeWiringTest {
     @Test
     void configReloadNeverConvertsRuntimeOrResponseFailuresIntoCommandSuccess()
             throws Exception {
-        String source = source("common/commands/ConfigCommand.java");
+        String source = TestSources.fabroliaSourceOrThrow("common/commands/ConfigCommand.java");
         int reloadCommand = source.indexOf("private static LiteralArgumentBuilder<CommandSourceStack> buildReloadCommand()");
         int reload = source.indexOf("PlatformUtils.reloadConfig()", reloadCommand);
         int apply = source.indexOf(".RegionalPlayerEntityTicksV2.applyConfiguredPreference(", reload);
@@ -163,7 +163,7 @@ final class CommandEntityCatchEdgeWiringTest {
 
     @Test
     void runtimeTransitionCommandsPublishExactWBeforePreferenceRollback() throws Exception {
-        String source = source("common/commands/RegionCommand.java");
+        String source = TestSources.fabroliaSourceOrThrow("common/commands/RegionCommand.java");
         int threading = source.indexOf("private static void setEnabled(");
         int transitionCatch = source.indexOf("catch (Throwable failure)", threading);
         int transitionWinner = source.indexOf(
@@ -218,27 +218,5 @@ final class CommandEntityCatchEdgeWiringTest {
                         && cleanupStart > bodyStart && bodyCatch < cleanupStart
                         && fatal > bodyCatch && fatal < cleanupStart,
                 "entered body must publish the authoritative fatal before cleanup: " + method);
-    }
-
-    private static String section(String source, String startNeedle, String endNeedle) {
-        int start = source.indexOf(startNeedle);
-        int end = source.indexOf(endNeedle,
-                Math.max(0, start + startNeedle.length()));
-        assertTrue(start >= 0 && end > start,
-                "source section not found: " + startNeedle);
-        return source.substring(start, end);
-    }
-
-    private static String source(String relative) throws Exception {
-        Path root = Path.of("").toAbsolutePath();
-        while (root != null) {
-            Path direct = root.resolve("src/main/java/com/axalotl/fabrolia").resolve(relative);
-            Path common = root.resolve("common/src/main/java/com/axalotl/fabrolia")
-                    .resolve(relative);
-            if (Files.isRegularFile(direct)) return Files.readString(direct);
-            if (Files.isRegularFile(common)) return Files.readString(common);
-            root = root.getParent();
-        }
-        throw new IllegalStateException("cannot locate source: " + relative);
     }
 }
