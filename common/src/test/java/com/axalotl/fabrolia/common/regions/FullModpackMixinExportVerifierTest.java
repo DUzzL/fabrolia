@@ -33,6 +33,7 @@ import java.util.function.Predicate;
 import java.util.jar.JarFile;
 import java.util.jar.JarInputStream;
 import java.util.stream.Stream;
+import com.axalotl.fabrolia.common.testsupport.TestAsm;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -40,6 +41,22 @@ import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.callCount;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.callIndex;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.callIndexAfter;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.calls;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.fieldCount;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.fieldIndex;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.fieldIndexAfter;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.invokedynamicTargetCount;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.lastCallIndex;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.lastOpcodeIndex;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.opcodeCount;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.opcodeIndex;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.opcodeIndexAfter;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.previousRealOpcode;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.typeCount;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.typeIndex;
 
 /**
  * Verifies the final, post-composition bytecode exported by Mixin in the real
@@ -459,8 +476,7 @@ class FullModpackMixinExportVerifierTest {
     }
 
     private static void verifyLevelTicksConstructorQueues(ClassNode levelTicks) {
-        MethodNode constructor = method(levelTicks, "<init>",
-                "(Ljava/util/function/LongPredicate;)V");
+        MethodNode constructor = TestAsm.uniqueMethod(levelTicks, "<init>", "(Ljava/util/function/LongPredicate;)V");
         assertEquals(1, fieldCount(constructor, Opcodes.PUTFIELD, LEVEL_TICKS,
                         "toRunThisTick", "Ljava/util/Queue;"),
                 "Mixin composition must not overwrite vanilla's live toRunThisTick queue");
@@ -615,13 +631,12 @@ class FullModpackMixinExportVerifierTest {
     }
 
     private static void verifyMinecraftServer(ClassNode server) {
-        MethodNode getRunningThread = method(server, "getRunningThread", THREAD_DESC);
+        MethodNode getRunningThread = TestAsm.uniqueMethod(server, "getRunningThread", THREAD_DESC);
         assertEquals(0, generatedCallCount(getRunningThread, server.name,
                 "$fabrolia$logicalPlayerActorThread"),
                 "MinecraftServer.getRunningThread must stay the physical server thread");
 
-        MethodNode outer = method(server, "tickChildren",
-                "(Ljava/util/function/BooleanSupplier;)V");
+        MethodNode outer = TestAsm.uniqueMethod(server, "tickChildren", "(Ljava/util/function/BooleanSupplier;)V");
         assertEquals(1, generatedCallCount(outer, server.name,
                 "$fabrolia$regionalPlayerServerPhase"),
                 "tickChildren must retain exactly one Fabrolia server-turn wrapper");
@@ -745,7 +760,7 @@ class FullModpackMixinExportVerifierTest {
     }
 
     private static void verifyServerFunctionManager(ClassNode functions) {
-        MethodNode outer = method(functions, "tick", "()V");
+        MethodNode outer = TestAsm.uniqueMethod(functions, "tick", "()V");
         assertEquals(1, generatedCallCount(outer, functions.name,
                 "$fabrolia$markTickTag"));
         MethodNode handler = generatedMethod(functions, "$fabrolia$markTickTag");
@@ -768,8 +783,7 @@ class FullModpackMixinExportVerifierTest {
                 .filter(candidate -> candidate.name.contains("fabrolia$markTickTag"))
                 .toList();
         assertEquals(0, tickTagFamily.stream()
-                        .mapToInt(candidate -> callCountByName(candidate,
-                                advancementBuffer, "drainMainFrameless"))
+                        .mapToInt(candidate -> TestAsm.callCount(candidate, advancementBuffer, "drainMainFrameless"))
                         .sum(),
                 "the raw advancement drain may not bypass the tick-head window");
         assertEquals(1, tickTagFamily.stream()
@@ -789,7 +803,7 @@ class FullModpackMixinExportVerifierTest {
 
         String executeDesc = "(Lnet/minecraft/commands/functions/CommandFunction;"
                 + "Lnet/minecraft/commands/CommandSourceStack;)V";
-        MethodNode execute = method(functions, "execute", executeDesc);
+        MethodNode execute = TestAsm.uniqueMethod(functions, "execute", executeDesc);
         assertEquals(1, generatedCallCount(execute, functions.name,
                 "$fabrolia$fenceFunction"),
                 "Fabrolia must remain the one outer function-execution fence");
@@ -864,7 +878,7 @@ class FullModpackMixinExportVerifierTest {
 
     private static void verifyServerLevel(ClassNode level, ClassNode baseLevel) {
         String tickDesc = "(Ljava/util/function/BooleanSupplier;)V";
-        MethodNode outerTick = method(level, "tick", tickDesc);
+        MethodNode outerTick = TestAsm.uniqueMethod(level, "tick", tickDesc);
         assertEquals(1, generatedCallCount(outerTick, level.name,
                 "$fabrolia$exactPlayerLevelTurn"));
         MethodNode levelTurn = generatedMethod(level,
@@ -905,8 +919,7 @@ class FullModpackMixinExportVerifierTest {
                 "(Ljava/util/function/Consumer;)V"));
         MethodNode entityListHandler = generatedMethod(level,
                 "$fabrolia$overwriteEntityTicking");
-        assertEquals(0, callCountByName(entityListHandler, PLAYER_TICKS,
-                "beginExactLevelIteration"),
+        assertEquals(0, TestAsm.callCount(entityListHandler, PLAYER_TICKS, "beginExactLevelIteration"),
                 "the removed exact-player iteration must not return");
 
         assertServerLevelStageComposition(level, tickBody,
@@ -983,7 +996,7 @@ class FullModpackMixinExportVerifierTest {
         String lambdaDesc = "(Lnet/minecraft/world/TickRateManager;"
                 + "Lnet/minecraft/util/profiling/ProfilerFiller;"
                 + "Lnet/minecraft/world/entity/Entity;)V";
-        MethodNode lambda = method(level, "lambda$tick$0", lambdaDesc);
+        MethodNode lambda = TestAsm.uniqueMethod(level, "lambda$tick$0", lambdaDesc);
         int despawn = callIndex(lambda, "net/minecraft/world/entity/Entity",
                 "checkDespawn", "()V");
         int ordinalWrapper = generatedCallIndex(lambda, level.name,
@@ -1004,15 +1017,14 @@ class FullModpackMixinExportVerifierTest {
                 "(Ljava/util/function/Consumer;Lnet/minecraft/world/entity/Entity;)V"));
         MethodNode ordinalHandler = generatedMethod(level,
                 "$fabrolia$exactOrdinalPlayerBody");
-        assertEquals(1, callCountByName(ordinalHandler, REGION_SCHEDULER,
-                "runSuccessBodyIfHealthy"),
+        assertEquals(1, TestAsm.callCount(ordinalHandler, REGION_SCHEDULER, "runSuccessBodyIfHealthy"),
                 "the canonical guard body must keep its W-vs-entry admission");
 
         verifyC2meCollisionReplacement(level, baseLevel);
     }
 
     private static void verifyServerPlayer(ClassNode player) {
-        MethodNode tick = method(player, "tick", "()V");
+        MethodNode tick = TestAsm.uniqueMethod(player, "tick", "()V");
         assertEquals(1, generatedCallCount(tick, player.name,
                 "$fabrolia$accountPlayerTick"));
 
@@ -1047,15 +1059,14 @@ class FullModpackMixinExportVerifierTest {
 
     private static void verifyServerChunkCache(ClassNode cache, ClassNode executor) {
 
-        MethodNode getRunningThread = method(executor, "getRunningThread", THREAD_DESC);
+        MethodNode getRunningThread = TestAsm.uniqueMethod(executor, "getRunningThread", THREAD_DESC);
         assertEquals(0, generatedCallCount(getRunningThread, executor.name,
                 "$fabrolia$logicalPlayerActorThread"),
                 "MainThreadExecutor.getRunningThread must stay the physical main thread");
 
         // Portal read/generation scopes must route a chunk read before any other
         // HEAD callback answers it (Fabrolia's off-Main bridge, c2me's shortcut).
-        MethodNode getChunk = method(cache, "getChunk",
-                "(IILnet/minecraft/world/level/chunk/status/ChunkStatus;Z)"
+        MethodNode getChunk = TestAsm.uniqueMethod(cache, "getChunk", "(IILnet/minecraft/world/level/chunk/status/ChunkStatus;Z)"
                         + "Lnet/minecraft/world/level/chunk/ChunkAccess;");
         assertEquals(1, generatedCallCount(getChunk, cache.name, "$fabrolia$ownedPortalRead"));
         int portal = generatedCallIndex(getChunk, cache.name, "$fabrolia$ownedPortalRead");
@@ -1108,7 +1119,7 @@ class FullModpackMixinExportVerifierTest {
 
 
     private static void verifyPacketProcessor(ClassNode processor) {
-        MethodNode sameThread = method(processor, "isSameThread", "()Z");
+        MethodNode sameThread = TestAsm.uniqueMethod(processor, "isSameThread", "()Z");
         int current = callIndex(sameThread, THREAD, "currentThread", THREAD_DESC);
         int physical = fieldIndex(sameThread, Opcodes.GETFIELD, processor.name,
                 "runningThread", "Ljava/lang/Thread;");
@@ -1126,7 +1137,7 @@ class FullModpackMixinExportVerifierTest {
 
     private static void verifyConnectionA5(ClassNode connection) {
         String tickableListener = "net/minecraft/network/TickablePacketListener";
-        MethodNode connectionTick = method(connection, "tick", "()V");
+        MethodNode connectionTick = TestAsm.uniqueMethod(connection, "tick", "()V");
         assertEquals(1, generatedCallCount(connectionTick, connection.name,
                 "$fabrolia$islandOwnPlayListenerTick"),
                 "Connection transport shell must contain one complete-listener A5 decision");
@@ -1146,7 +1157,7 @@ class FullModpackMixinExportVerifierTest {
                 + "Lnet/minecraft/network/protocol/Packet;)V";
         String genericsDesc = "(Lnet/minecraft/network/protocol/Packet;"
                 + "Lnet/minecraft/network/PacketListener;)V";
-        MethodNode ingress = method(connection, "channelRead0", ingressDesc);
+        MethodNode ingress = TestAsm.uniqueMethod(connection, "channelRead0", ingressDesc);
         assertEquals(1, generatedCallCount(ingress, connection.name,
                 "$fabrolia$enqueueIslandPlayerPacket"),
                 "Connection must contain one exact A5 decoded-packet interception");
@@ -1173,12 +1184,9 @@ class FullModpackMixinExportVerifierTest {
         assertTrue(listener.fields.stream().anyMatch(field ->
                         field.desc.equals("Ljava/util/concurrent/atomic/AtomicReference;")),
                 "transformed listener must retain its atomic A5 PlayerState binding");
-        MethodNode stateRead = method(listener, "fabrolia$asyncIslandPlayerState",
-                "()L" + A5_PLAYER_TICKS + "$PlayerState;");
-        MethodNode stateBind = method(listener, "fabrolia$bindAsyncIslandPlayerState",
-                "(L" + A5_PLAYER_TICKS + "$PlayerState;)Z");
-        MethodNode stateUnbind = method(listener, "fabrolia$unbindAsyncIslandPlayerState",
-                "(L" + A5_PLAYER_TICKS + "$PlayerState;)Z");
+        MethodNode stateRead = TestAsm.uniqueMethod(listener, "fabrolia$asyncIslandPlayerState", "()L" + A5_PLAYER_TICKS + "$PlayerState;");
+        MethodNode stateBind = TestAsm.uniqueMethod(listener, "fabrolia$bindAsyncIslandPlayerState", "(L" + A5_PLAYER_TICKS + "$PlayerState;)Z");
+        MethodNode stateUnbind = TestAsm.uniqueMethod(listener, "fabrolia$unbindAsyncIslandPlayerState", "(L" + A5_PLAYER_TICKS + "$PlayerState;)Z");
         assertEquals(1, callCount(stateRead, "java/util/concurrent/atomic/AtomicReference",
                 "get", "()Ljava/lang/Object;"));
         assertEquals(1, callCount(stateBind, "java/util/concurrent/atomic/AtomicReference",
@@ -1188,7 +1196,7 @@ class FullModpackMixinExportVerifierTest {
 
         String onDisconnectDesc =
                 "(Lnet/minecraft/network/DisconnectionDetails;)V";
-        MethodNode disconnect = method(listener, "onDisconnect", onDisconnectDesc);
+        MethodNode disconnect = TestAsm.uniqueMethod(listener, "onDisconnect", onDisconnectDesc);
         assertEquals(1, generatedCallCount(disconnect, listener.name,
                 "$fabrolia$scopePhysicalMainDisconnect"),
                 "the complete remote/direct disconnect must enter one A5 terminal scope");
@@ -1226,11 +1234,11 @@ class FullModpackMixinExportVerifierTest {
         assertEquals(1, callCount(vanillaDisconnect,
                 listener.name, "removePlayerFromWorld", "()V"),
                 "the wrapped vanilla body must preserve its one player-removal call");
-        MethodNode playerRemoval = method(listener, "removePlayerFromWorld", "()V");
+        MethodNode playerRemoval = TestAsm.uniqueMethod(listener, "removePlayerFromWorld", "()V");
         assertEquals(1, callCount(playerRemoval, SERVER_PLAYER, "disconnect", "()V"),
                 "the player detach write must survive exactly once inside the scoped call chain");
 
-        MethodNode tick = method(listener, "tick", "()V");
+        MethodNode tick = TestAsm.uniqueMethod(listener, "tick", "()V");
         assertEquals(1, callCount(tick, listener.name, "tickPlayer", "()Z"),
                 "the complete listener state machine must retain its one private tickPlayer "
                         + "call; ownership is decided outside it in Connection.tick");
@@ -1292,13 +1300,12 @@ class FullModpackMixinExportVerifierTest {
                         method.name.contains("$fabrolia$routeTextFilterPlayerRead")),
                 "read-only filter terminalization must remain vanilla and unwrapped");
 
-        MethodNode filterTerminal = method(listener, "lambda$filterTextPacket$0",
-                "(Ljava/lang/Object;)Ljava/lang/Object;");
+        MethodNode filterTerminal = TestAsm.uniqueMethod(listener, "lambda$filterTextPacket$0", "(Ljava/lang/Object;)Ljava/lang/Object;");
         assertEquals(1, callCount(filterTerminal, listener.name,
                 "isAcceptingMessages", "()Z"));
         assertEquals(0, fieldWriteCount(filterTerminal),
                 "the intentionally unwrapped async filter terminal must remain read-only");
-        MethodNode accepting = method(listener, "isAcceptingMessages", "()Z");
+        MethodNode accepting = TestAsm.uniqueMethod(listener, "isAcceptingMessages", "()Z");
         assertEquals(1, callCount(accepting, "net/minecraft/network/Connection",
                 "isConnected", "()Z"));
         assertEquals(1, fieldCount(accepting, Opcodes.GETFIELD, listener.name,
@@ -1310,7 +1317,7 @@ class FullModpackMixinExportVerifierTest {
     private static void verifyDeferredContinuationRoute(
             ClassNode listener, String targetName, String targetDesc, String handlerSuffix,
             String wrappedOwner, String wrappedName, String wrappedDesc) {
-        MethodNode target = method(listener, targetName, targetDesc);
+        MethodNode target = TestAsm.uniqueMethod(listener, targetName, targetDesc);
         assertEquals(1, generatedCallCount(target, listener.name, handlerSuffix),
                 targetName + " must route through one exact deferred-continuation handler");
         assertEquals(0, callCount(target, wrappedOwner, wrappedName, wrappedDesc),
@@ -1341,8 +1348,8 @@ class FullModpackMixinExportVerifierTest {
         String prefixedDesc = "(Lnet/minecraft/commands/CommandSourceStack;"
                 + "Ljava/lang/String;)V";
         String parsedDesc = "(Lcom/mojang/brigadier/ParseResults;Ljava/lang/String;)V";
-        MethodNode prefixed = method(commands, "performPrefixedCommand", prefixedDesc);
-        MethodNode parsed = method(commands, "performCommand", parsedDesc);
+        MethodNode prefixed = TestAsm.uniqueMethod(commands, "performPrefixedCommand", prefixedDesc);
+        MethodNode parsed = TestAsm.uniqueMethod(commands, "performCommand", parsedDesc);
         assertEquals(1, generatedCallCount(prefixed, commands.name,
                 "$fabrolia$fenceMainCommands"));
         assertEquals(1, generatedCallCount(parsed, commands.name,
@@ -1369,8 +1376,7 @@ class FullModpackMixinExportVerifierTest {
                         "(Ljava/lang/Object;Ljava/lang/Runnable;)V"))
                 .sum(), "the final exact tickConnection edge must install one root marker");
 
-        MethodNode tickConnection = method(dedicatedServer,
-                "tickConnection", "()V");
+        MethodNode tickConnection = TestAsm.uniqueMethod(dedicatedServer, "tickConnection", "()V");
         assertEquals(1, generatedCallCount(tickConnection, dedicatedServer.name,
                 "$fabrolia$frameExactTickConnectionEntry"));
         MethodNode tickEntryHandler = generatedMethod(dedicatedServer,
@@ -1399,7 +1405,7 @@ class FullModpackMixinExportVerifierTest {
                 "runDedicatedConsoleInputs",
                 "(Ljava/lang/Object;Ljava/lang/Runnable;)V"));
 
-        MethodNode console = method(dedicatedServer, "handleConsoleInputs", "()V");
+        MethodNode console = TestAsm.uniqueMethod(dedicatedServer, "handleConsoleInputs", "()V");
         assertEquals(1, generatedCallCount(console, dedicatedServer.name,
                 "$fabrolia$frameExactConsoleInputEntry"));
         MethodNode consoleEntryHandler = generatedMethod(dedicatedServer,
@@ -1528,10 +1534,8 @@ class FullModpackMixinExportVerifierTest {
         assertFalse(commands.methods.stream().anyMatch(methodNode ->
                         methodNode.name.contains("fabrolia$deferParsedFenced")),
                 "the transformed command path must own no later-tick retry helper");
-        MethodNode unsigned = method(listener, "performUnsignedChatCommand",
-                "(Ljava/lang/String;)V");
-        MethodNode signed = method(listener, "performSignedChatCommand",
-                "(Lnet/minecraft/network/protocol/game/ServerboundChatCommandSignedPacket;"
+        MethodNode unsigned = TestAsm.uniqueMethod(listener, "performUnsignedChatCommand", "(Ljava/lang/String;)V");
+        MethodNode signed = TestAsm.uniqueMethod(listener, "performSignedChatCommand", "(Lnet/minecraft/network/protocol/game/ServerboundChatCommandSignedPacket;"
                         + "Lnet/minecraft/network/chat/LastSeenMessages;)V");
         verifyExactPlayerCommandFence(listener, unsigned,
                 "$fabrolia$frameUnsignedPlayerCommand",
@@ -1572,7 +1576,7 @@ class FullModpackMixinExportVerifierTest {
         String serverInterface = "net/minecraft/server/ServerInterface";
         String commandDesc = "(Ljava/lang/String;)Ljava/lang/String;";
 
-        MethodNode clientRun = method(rconClient, "run", "()V");
+        MethodNode clientRun = TestAsm.uniqueMethod(rconClient, "run", "()V");
         assertEquals(1, generatedCallCount(clientRun, rconClient.name,
                 "$fabrolia$markExactRconClientCommand"));
         assertEquals(0, callCount(clientRun, serverInterface,
@@ -1589,8 +1593,7 @@ class FullModpackMixinExportVerifierTest {
                                 "runCommand", commandDesc)).sum(),
                 "MixinExtras must retain exactly one raw authenticated RCON bridge");
 
-        MethodNode runCommand = method(dedicatedServer,
-                "runCommand", commandDesc);
+        MethodNode runCommand = TestAsm.uniqueMethod(dedicatedServer, "runCommand", commandDesc);
         assertEquals(1, generatedCallCount(runCommand, dedicatedServer.name,
                 "$fabrolia$frameExactRconRunCommand"));
         MethodNode runCommandEntry = generatedMethod(dedicatedServer,
@@ -1636,8 +1639,7 @@ class FullModpackMixinExportVerifierTest {
                 "the transformed class must retain one raw executeBlocking bridge");
 
         String lambdaDesc = "(Ljava/lang/String;)V";
-        MethodNode rconLambda = method(dedicatedServer,
-                "lambda$runCommand$0", lambdaDesc);
+        MethodNode rconLambda = TestAsm.uniqueMethod(dedicatedServer, "lambda$runCommand$0", lambdaDesc);
         assertEquals(1, generatedCallCount(rconLambda, dedicatedServer.name,
                 "$fabrolia$frameExactRconLambda"));
         assertEquals(0, callCount(rconLambda, commands.name,
@@ -1682,8 +1684,7 @@ class FullModpackMixinExportVerifierTest {
 
         String spinDesc =
                 "(Ljava/util/concurrent/atomic/AtomicReference;)V";
-        MethodNode spinRoot = method(minecraftServer,
-                "lambda$spin$0", spinDesc);
+        MethodNode spinRoot = TestAsm.uniqueMethod(minecraftServer, "lambda$spin$0", spinDesc);
         assertEquals(1, generatedCallCount(spinRoot, minecraftServer.name,
                 "$fabrolia$markExactServerLoopRoot"));
         assertEquals(0, callCount(spinRoot, minecraftServer.name,
@@ -1699,7 +1700,7 @@ class FullModpackMixinExportVerifierTest {
                                 "runServer", "()V")).sum(),
                 "the exact spin wrapper must retain one vanilla runServer bridge");
 
-        MethodNode runServer = method(minecraftServer, "runServer", "()V");
+        MethodNode runServer = TestAsm.uniqueMethod(minecraftServer, "runServer", "()V");
         assertEquals(1, generatedCallCount(runServer, minecraftServer.name,
                 "$fabrolia$frameExactServerLoopEntry"));
         MethodNode runServerEntry = generatedMethod(minecraftServer,
@@ -1723,8 +1724,7 @@ class FullModpackMixinExportVerifierTest {
                 "runServerWaitUntilNextTick",
                 "(Ljava/lang/Object;Ljava/lang/Runnable;)V"));
 
-        MethodNode wait = method(minecraftServer,
-                "waitUntilNextTick", "()V");
+        MethodNode wait = TestAsm.uniqueMethod(minecraftServer, "waitUntilNextTick", "()V");
         assertEquals(1, generatedCallCount(wait, minecraftServer.name,
                 "$fabrolia$frameExactTopLevelWaitEntry"));
         MethodNode waitEntry = generatedMethod(minecraftServer,
@@ -1782,13 +1782,11 @@ class FullModpackMixinExportVerifierTest {
         assertTrue(reentrantEventLoop.interfaces.contains(
                         REENTRANT_EVENT_LOOP_ACCESSOR),
                 "the final event loop must implement Fabrolia's exact depth accessor");
-        MethodNode depthAccessor = method(reentrantEventLoop,
-                "fabrolia$getReentrantCount", "()I");
+        MethodNode depthAccessor = TestAsm.uniqueMethod(reentrantEventLoop, "fabrolia$getReentrantCount", "()I");
         assertEquals(1, fieldCount(depthAccessor, Opcodes.GETFIELD,
                 reentrantEventLoop.name, "reentrantCount", "I"));
         assertEquals(1, opcodeCount(depthAccessor, Opcodes.IRETURN));
-        MethodNode doRunTask = method(reentrantEventLoop,
-                "doRunTask", "(Ljava/lang/Runnable;)V");
+        MethodNode doRunTask = TestAsm.uniqueMethod(reentrantEventLoop, "doRunTask", "(Ljava/lang/Runnable;)V");
         String blockableEventLoopName =
                 "net/minecraft/util/thread/BlockableEventLoop";
         int enterDepth = fieldIndex(doRunTask, Opcodes.PUTFIELD,
@@ -1837,8 +1835,7 @@ class FullModpackMixinExportVerifierTest {
                 + "Ljava/util/concurrent/CompletableFuture;";
         String completableFuture = "java/util/concurrent/CompletableFuture";
 
-        MethodNode executeBlocking = method(blockableEventLoop,
-                "executeBlocking", runnableDesc);
+        MethodNode executeBlocking = TestAsm.uniqueMethod(blockableEventLoop, "executeBlocking", runnableDesc);
         MethodInsnNode waitGuardDispatch = generatedHandlerCall(
                 executeBlocking, blockableEventLoop,
                 "$failBeforeCausalServerMainWait");
@@ -1862,8 +1859,7 @@ class FullModpackMixinExportVerifierTest {
                 "executeBlocking must check causal Main-wait safety before its "
                         + "native isSameThread -> submitAsync/join branch");
 
-        MethodNode waitGuardHandler = method(blockableEventLoop,
-                waitGuardDispatch.name, waitGuardDispatch.desc);
+        MethodNode waitGuardHandler = TestAsm.uniqueMethod(blockableEventLoop, waitGuardDispatch.name, waitGuardDispatch.desc);
         int serverFilter = typeIndex(waitGuardHandler,
                 Opcodes.INSTANCEOF, MINECRAFT_SERVER);
         int logicalMain = callIndex(waitGuardHandler, MINECRAFT_SERVER,
@@ -1891,8 +1887,7 @@ class FullModpackMixinExportVerifierTest {
                         || waitGuardHandler.tryCatchBlocks.isEmpty(),
                 "the server Main-wait guard must not suppress a fatal failure");
 
-        MethodNode submit = method(blockableEventLoop,
-                "submitAsync", futureDesc);
+        MethodNode submit = TestAsm.uniqueMethod(blockableEventLoop, "submitAsync", futureDesc);
         String submitLambdaDesc =
                 "(Ljava/lang/Runnable;)Ljava/lang/Void;";
         int capture = invokedynamicTargetIndex(submit, blockableEventLoop.name,
@@ -1910,13 +1905,11 @@ class FullModpackMixinExportVerifierTest {
         assertTrue(capture >= 0 && supply > capture,
                 "submitAsync must capture the exact Runnable in one supplier before "
                         + "offering that supplier to this event loop");
-        MethodNode submitLambda = method(blockableEventLoop,
-                "lambda$submitAsync$0", submitLambdaDesc);
+        MethodNode submitLambda = TestAsm.uniqueMethod(blockableEventLoop, "lambda$submitAsync$0", submitLambdaDesc);
         assertEquals(1, callCount(submitLambda,
                 "java/lang/Runnable", "run", "()V"));
 
-        MethodNode execute = method(blockableEventLoop,
-                "execute", runnableDesc);
+        MethodNode execute = TestAsm.uniqueMethod(blockableEventLoop, "execute", runnableDesc);
         int wrap = callIndex(execute, blockableEventLoop.name,
                 "wrapRunnable",
                 "(Ljava/lang/Runnable;)Ljava/lang/Runnable;");
@@ -1940,8 +1933,7 @@ class FullModpackMixinExportVerifierTest {
                 "Executor.execute must wrap exactly once, then choose FIFO schedule or "
                         + "same-thread execution without replacing the task");
 
-        MethodNode enqueue = method(blockableEventLoop,
-                "schedule", runnableDesc);
+        MethodNode enqueue = TestAsm.uniqueMethod(blockableEventLoop, "schedule", runnableDesc);
         int queue = fieldIndex(enqueue, Opcodes.GETFIELD,
                 blockableEventLoop.name, "pendingRunnables", "Ljava/util/Queue;");
         int add = callIndex(enqueue, "java/util/Queue",
@@ -1967,8 +1959,7 @@ class FullModpackMixinExportVerifierTest {
                 "the wrapped task must enter the one vanilla FIFO before the exact "
                         + "running thread is resolved and unparked");
 
-        MethodNode runAllTasks = method(blockableEventLoop,
-                "runAllTasks", "()V");
+        MethodNode runAllTasks = TestAsm.uniqueMethod(blockableEventLoop, "runAllTasks", "()V");
         // The generic drain is not framed per poll: its one native poll result
         // alone decides whether the drain repeats. The RCON edge is claimed by the
         // waitUntilNextTick runAllTasks wrapper, not inside this loop.
@@ -1993,8 +1984,7 @@ class FullModpackMixinExportVerifierTest {
                 "doRunTask", runnableDesc));
         assertEquals(0, callCount(runAllTasks,
                 "java/lang/Runnable", "run", "()V"));
-        MethodNode pollTask = method(blockableEventLoop,
-                "pollTask", "()Z");
+        MethodNode pollTask = TestAsm.uniqueMethod(blockableEventLoop, "pollTask", "()Z");
         int peek = callIndex(pollTask, "java/util/Queue",
                 "peek", "()Ljava/lang/Object;");
         int remove = callIndex(pollTask, "java/util/Queue",
@@ -2011,8 +2001,7 @@ class FullModpackMixinExportVerifierTest {
                 "Main must remove the FIFO head only when it is about to enter that "
                         + "same task through doRunTask");
 
-        MethodNode managedBlock = method(blockableEventLoop,
-                "managedBlock", "(Ljava/util/function/BooleanSupplier;)V");
+        MethodNode managedBlock = TestAsm.uniqueMethod(blockableEventLoop, "managedBlock", "(Ljava/util/function/BooleanSupplier;)V");
         int done = callIndex(managedBlock,
                 "java/util/function/BooleanSupplier", "getAsBoolean", "()Z");
         int managedPoll = callIndex(managedBlock, blockableEventLoop.name,
@@ -2033,22 +2022,18 @@ class FullModpackMixinExportVerifierTest {
                 "the top-level managedBlock may pump only through the same FIFO poll "
                         + "path, then wait only when that poll found no runnable task");
 
-        MethodNode baseDoRunTask = method(blockableEventLoop,
-                "doRunTask", runnableDesc);
+        MethodNode baseDoRunTask = TestAsm.uniqueMethod(blockableEventLoop, "doRunTask", runnableDesc);
 
-        MethodNode wrapRunnable = method(minecraftServer,
-                "wrapRunnable",
-                "(Ljava/lang/Runnable;)Lnet/minecraft/server/TickTask;");
+        MethodNode wrapRunnable = TestAsm.uniqueMethod(minecraftServer, "wrapRunnable", "(Ljava/lang/Runnable;)Lnet/minecraft/server/TickTask;");
         assertEquals(1, typeCount(wrapRunnable, Opcodes.NEW, TICK_TASK));
         assertEquals(1, callCount(wrapRunnable, TICK_TASK,
                 "<init>", "(ILjava/lang/Runnable;)V"));
-        MethodNode genericWrapRunnable = method(minecraftServer,
-                "wrapRunnable", "(Ljava/lang/Runnable;)Ljava/lang/Runnable;");
+        MethodNode genericWrapRunnable = TestAsm.uniqueMethod(minecraftServer, "wrapRunnable", "(Ljava/lang/Runnable;)Ljava/lang/Runnable;");
         assertEquals(1, callCount(genericWrapRunnable, minecraftServer.name,
                 "wrapRunnable",
                 "(Ljava/lang/Runnable;)Lnet/minecraft/server/TickTask;"));
 
-        MethodNode minecraftPollTask = method(minecraftServer, "pollTask", "()Z");
+        MethodNode minecraftPollTask = TestAsm.uniqueMethod(minecraftServer, "pollTask", "()Z");
         assertFalse(minecraftServer.methods.stream().anyMatch(candidate ->
                         candidate.name.startsWith("pollTask$mixinextras$wrapped$")),
                 "the Main poll must stay one native body, not a framed receipt");
@@ -2068,24 +2053,20 @@ class FullModpackMixinExportVerifierTest {
         assertTrue(failStop >= 0 && pollInternal > failStop,
                 "Main must observe Fabrolia's exact W before it asks the vanilla queue "
                         + "path to remove or run another task");
-        MethodNode failStopHandler = method(minecraftServer,
-                failStopDispatch.name, failStopDispatch.desc);
+        MethodNode failStopHandler = TestAsm.uniqueMethod(minecraftServer, failStopDispatch.name, failStopDispatch.desc);
         assertEquals(1, callCount(failStopHandler, REGION_SCHEDULER,
                 "throwWorkerFailureIfAny", "()V"));
         assertTrue(failStopHandler.tryCatchBlocks == null
                         || failStopHandler.tryCatchBlocks.isEmpty(),
                 "the pre-poll W gate must not suppress the selected failure");
-        MethodNode minecraftPollInternal = method(minecraftServer,
-                "pollTaskInternal", "()Z");
+        MethodNode minecraftPollInternal = TestAsm.uniqueMethod(minecraftServer, "pollTaskInternal", "()Z");
         assertEquals(1, callCount(minecraftPollInternal,
                 reentrantEventLoop.name, "pollTask", "()Z"));
 
-        MethodNode minecraftDoRunTask = method(minecraftServer,
-                "doRunTask", "(Lnet/minecraft/server/TickTask;)V");
+        MethodNode minecraftDoRunTask = TestAsm.uniqueMethod(minecraftServer, "doRunTask", "(Lnet/minecraft/server/TickTask;)V");
         assertEquals(1, callCount(minecraftDoRunTask,
                 reentrantEventLoop.name, "doRunTask", runnableDesc));
-        MethodNode genericMinecraftDoRunTask = method(minecraftServer,
-                "doRunTask", runnableDesc);
+        MethodNode genericMinecraftDoRunTask = TestAsm.uniqueMethod(minecraftServer, "doRunTask", runnableDesc);
         assertEquals(1, typeCount(genericMinecraftDoRunTask,
                 Opcodes.CHECKCAST, TICK_TASK));
         assertEquals(1, callCount(genericMinecraftDoRunTask,
@@ -2129,9 +2110,7 @@ class FullModpackMixinExportVerifierTest {
 
         assertTrue(areaMap.interfaces.contains(VMP_AREA_MAP_ACCESSOR),
                 "final VMP AreaMap must implement the public applied-radius accessor");
-        MethodNode appliedDistances = method(areaMap,
-                "fabrolia$getAppliedViewDistances",
-                "()L" + REFERENCE_2_INT_OPEN_HASH_MAP + ";");
+        MethodNode appliedDistances = TestAsm.uniqueMethod(areaMap, "fabrolia$getAppliedViewDistances", "()L" + REFERENCE_2_INT_OPEN_HASH_MAP + ";");
         assertTrue((appliedDistances.access & Opcodes.ACC_PUBLIC) != 0);
         assertEquals(1, fieldCount(appliedDistances, Opcodes.GETFIELD,
                 areaMap.name, "viewDistances",
@@ -2162,8 +2141,8 @@ class FullModpackMixinExportVerifierTest {
         assertEquals(List.of("()V", VMP_AREA_ROOT_CTOR).stream().sorted().toList(),
                 constructors.stream().map(candidate -> candidate.desc).sorted().toList(),
                 "the audited VMP manager has exactly its delegating and root constructors");
-        MethodNode rootConstructor = method(area, "<init>", VMP_AREA_ROOT_CTOR);
-        MethodNode delegatingConstructor = method(area, "<init>", "()V");
+        MethodNode rootConstructor = TestAsm.uniqueMethod(area, "<init>", VMP_AREA_ROOT_CTOR);
+        MethodNode delegatingConstructor = TestAsm.uniqueMethod(area, "<init>", "()V");
         int objectConstructor = callIndex(rootConstructor,
                 "java/lang/Object", "<init>", "()V");
         int initializeCall = generatedCallIndex(rootConstructor, area.name,
@@ -2241,7 +2220,7 @@ class FullModpackMixinExportVerifierTest {
                                 REJECTED_READ_WRITE_LOCK)).sum(),
                 "hot readers must not participate in a dimension-wide RW gate");
 
-        MethodNode tickTarget = method(area, "tick", "()V");
+        MethodNode tickTarget = TestAsm.uniqueMethod(area, "tick", "()V");
         MethodNode lockedTick = uniqueMethod(area, candidate ->
                         candidate.name.endsWith("fabrolia$lockedTick")
                                 && candidate.desc.contains("L" + OPERATION + ";")
@@ -2348,7 +2327,7 @@ class FullModpackMixinExportVerifierTest {
     private static MethodNode assertReentrantOperationRoute(
             ClassNode owner, String targetName, String targetDesc, String handlerSuffix,
             MethodNode lockAccessor) {
-        MethodNode target = method(owner, targetName, targetDesc);
+        MethodNode target = TestAsm.uniqueMethod(owner, targetName, targetDesc);
         assertMonitorFree(target);
         MethodNode handler = uniqueMethod(owner, candidate ->
                         candidate.name.endsWith(handlerSuffix)
@@ -2379,7 +2358,7 @@ class FullModpackMixinExportVerifierTest {
     private static MethodNode assertPublishedArrayRoute(
             ClassNode owner, String targetName, String targetDesc, String handlerSuffix,
             MethodNode snapshotAccessor) {
-        MethodNode target = method(owner, targetName, targetDesc);
+        MethodNode target = TestAsm.uniqueMethod(owner, targetName, targetDesc);
         assertMonitorFree(target);
         MethodNode handler = uniqueMethod(owner, candidate ->
                         candidate.name.endsWith(handlerSuffix)
@@ -2413,7 +2392,7 @@ class FullModpackMixinExportVerifierTest {
     private static void verifyEntityTrackingComposition(
             ClassNode serverEntity, ClassNode tracker, ClassNode nearby,
             ClassNode tracking, ClassNode regionizedServer, ClassNode pendingLate) {
-        MethodNode send = method(serverEntity, "sendChanges", "()V");
+        MethodNode send = TestAsm.uniqueMethod(serverEntity, "sendChanges", "()V");
         MethodNode route = generatedMethod(serverEntity,
                 "$fabrolia$routeAutonomousEntityPublication");
         assertEquals(1, callCount(send, serverEntity.name, route.name, route.desc),
@@ -2440,8 +2419,7 @@ class FullModpackMixinExportVerifierTest {
                         + "membership/cadence in that order");
         assertEquals(1, callCount(route, OPERATION, "call", OPERATION_CALL_DESC));
 
-        MethodNode beginPublication = method(tracking, "beginMainPublication",
-                "(Ljava/lang/Object;Lnet/minecraft/world/entity/Entity;)Z");
+        MethodNode beginPublication = TestAsm.uniqueMethod(tracking, "beginMainPublication", "(Ljava/lang/Object;Lnet/minecraft/world/entity/Entity;)Z");
         int beginIsland = fieldIndex(beginPublication, Opcodes.GETSTATIC,
                 ISLAND_ENTITY_TRACKING, "POST_PHYSICS_CROSSING_PUBLISHING",
                 "Ljava/lang/ThreadLocal;");
@@ -2464,8 +2442,7 @@ class FullModpackMixinExportVerifierTest {
         assertEquals(0, fieldCount(beginPublication, Opcodes.GETSTATIC,
                 ISLAND_ENTITY_TRACKING, "PUBLISHING", "Ljava/lang/ThreadLocal;"),
                 "ordinary island/fallback publication must retain Main stamp semantics");
-        MethodNode finishPublication = method(tracking, "finishMainPublication",
-                "(Ljava/lang/Object;)V");
+        MethodNode finishPublication = TestAsm.uniqueMethod(tracking, "finishMainPublication", "(Ljava/lang/Object;)V");
         int finishIsland = fieldIndex(finishPublication, Opcodes.GETSTATIC,
                 ISLAND_ENTITY_TRACKING, "POST_PHYSICS_CROSSING_PUBLISHING",
                 "Ljava/lang/ThreadLocal;");
@@ -2473,8 +2450,7 @@ class FullModpackMixinExportVerifierTest {
                 "()Ljava/lang/Object;");
         int finishBranch = opcodeIndexAfter(finishPublication, Opcodes.IF_ACMPNE, finishGet);
         int finishReturn = opcodeIndexAfter(finishPublication, Opcodes.RETURN, finishBranch);
-        MethodNode finishEntered = method(tracking, "finishMainPublicationEntered",
-                "(L" + ISLAND_TRACKED_ENTITY_ACCESS + ";)V");
+        MethodNode finishEntered = TestAsm.uniqueMethod(tracking, "finishMainPublicationEntered", "(L" + ISLAND_TRACKED_ENTITY_ACCESS + ";)V");
         MethodNode finishBody = uniqueMethod(tracking,
                 candidate -> callCount(candidate, tracking.name,
                         "finishMainPublicationEntered",
@@ -2508,8 +2484,7 @@ class FullModpackMixinExportVerifierTest {
                     "transformed tracker authority field " + field);
         }
         // 26.3 passes the tracker cadence as an UpdateInterval instead of an int.
-        MethodNode constructor = method(tracker, "<init>",
-                "(Lnet/minecraft/server/level/ChunkMap;"
+        MethodNode constructor = TestAsm.uniqueMethod(tracker, "<init>", "(Lnet/minecraft/server/level/ChunkMap;"
                         + "Lnet/minecraft/world/entity/Entity;I"
                         + "Lnet/minecraft/world/entity/UpdateInterval;Z)V");
         MethodNode initialize = generatedMethod(tracker,
@@ -2540,8 +2515,7 @@ class FullModpackMixinExportVerifierTest {
                 "fabrolia$pendingIslandPairings", "L" + PENDING_PAIRING_QUEUE + ";");
         int registerSelf = callIndex(initialize, ISLAND_ENTITY_TRACKING,
                 "registerPlayerTracker", "(L" + ISLAND_TRACKED_ENTITY_ACCESS + ";)V");
-        assertEquals(1, callCountByName(initialize, ISLAND_ENTITY_TRACKING,
-                        "registerPlayerTracker"),
+        assertEquals(1, TestAsm.callCount(initialize, ISLAND_ENTITY_TRACKING, "registerPlayerTracker"),
                 "the completed tracker constructor must register one exact player self publisher");
         assertTrue(activeInit >= 0 && pendingInit > activeInit && registerSelf > pendingInit,
                 "self registration must observe explicit ACTIVE state and initialized uniques");
@@ -2569,30 +2543,23 @@ class FullModpackMixinExportVerifierTest {
         MethodNode teardown = generatedMethod(tracker,
                 "$fabrolia$broadcastRemoved");
         assertEquals(1, opcodeCount(update, Opcodes.MONITORENTER));
-        assertEquals(1, callCountByName(update, ISLAND_ENTITY_TRACKING,
-                "stagePairingIfOwned"));
-        assertEquals(0, callCountByName(update, tracker.name,
-                "fabrolia$removeCapturedPairingDirect"),
+        assertEquals(1, TestAsm.callCount(update, ISLAND_ENTITY_TRACKING, "stagePairingIfOwned"));
+        assertEquals(0, TestAsm.callCount(update, tracker.name, "fabrolia$removeCapturedPairingDirect"),
                 "a failed transformed ADD must propagate without compensating publication");
         assertFalse(update.tryCatchBlocks.stream().anyMatch(block ->
                         "java/lang/RuntimeException".equals(block.type)
                                 || "java/lang/Error".equals(block.type)),
                 "unchecked pairing failures must not enter rollback/retry bodies");
-        assertEquals(1, callCountByName(update, ISLAND_ENTITY_TRACKING,
-                "registerFromPairing"));
+        assertEquals(1, TestAsm.callCount(update, ISLAND_ENTITY_TRACKING, "registerFromPairing"));
         assertEquals(1, opcodeCount(bulk, Opcodes.MONITORENTER));
-        assertEquals(1, callCountByName(bulk, ISLAND_ENTITY_TRACKING,
-                "stageBulkPairingRefreshIfOwned"));
+        assertEquals(1, TestAsm.callCount(bulk, ISLAND_ENTITY_TRACKING, "stageBulkPairingRefreshIfOwned"));
         assertEquals(2, callCount(bulk, OPERATION, "call", OPERATION_CALL_DESC),
                 "bulk commit and non-island fallback are the only immediate list bodies");
         assertEquals(1, opcodeCount(remove, Opcodes.MONITORENTER));
-        assertEquals(1, callCountByName(remove, ISLAND_ENTITY_TRACKING,
-                "stageRemovalIfOwned"));
-        assertEquals(0, callCountByName(remove, tracker.name,
-                "fabrolia$finishFailedRemoval"),
+        assertEquals(1, TestAsm.callCount(remove, ISLAND_ENTITY_TRACKING, "stageRemovalIfOwned"));
+        assertEquals(0, TestAsm.callCount(remove, tracker.name, "fabrolia$finishFailedRemoval"),
                 "a failed vanilla removal must not run recovery/destroy successors");
-        assertEquals(2, callCountByName(remove, ISLAND_ENTITY_TRACKING,
-                "unregisterIfIdle"));
+        assertEquals(2, TestAsm.callCount(remove, ISLAND_ENTITY_TRACKING, "unregisterIfIdle"));
         assertEquals(1, callCount(remove, OPERATION, "call", OPERATION_CALL_DESC),
                 "the exact vanilla removal body must have one entry and no retry");
         assertTrue((teardown.access & Opcodes.ACC_SYNCHRONIZED) != 0);
@@ -2604,8 +2571,7 @@ class FullModpackMixinExportVerifierTest {
         assertTrue(retire >= 0 && detach > retire && teardownBody > detach,
                 "the exact tracker generation must retire before vanilla remove packets");
 
-        MethodNode stage = method(tracking, "stageBulkPairingRefreshIfOwned",
-                "(L" + ISLAND_TRACKED_ENTITY_ACCESS + ";)Z");
+        MethodNode stage = TestAsm.uniqueMethod(tracking, "stageBulkPairingRefreshIfOwned", "(L" + ISLAND_TRACKED_ENTITY_ACCESS + ";)Z");
         int bulkStageMonitor = opcodeIndex(stage, Opcodes.MONITORENTER);
         int bulkStageState = callIndexAfter(stage, ISLAND_TRACKED_ENTITY_ACCESS,
                 "fabrolia$islandTrackingState", "()I", bulkStageMonitor);
@@ -2624,8 +2590,7 @@ class FullModpackMixinExportVerifierTest {
         assertEquals(1, opcodeCount(stage, Opcodes.MONITORENTER));
         assertEquals(1, callCount(stage, ISLAND_TRACKED_ENTITY_ACCESS,
                 "fabrolia$queueIslandBulkPairingRefresh", "()Z"));
-        MethodNode bulkScope = method(tracking, "commitBulkPairingRefresh",
-                "(L" + ISLAND_TRACKED_ENTITY_ACCESS + ";Ljava/lang/Runnable;)V");
+        MethodNode bulkScope = TestAsm.uniqueMethod(tracking, "commitBulkPairingRefresh", "(L" + ISLAND_TRACKED_ENTITY_ACCESS + ";Ljava/lang/Runnable;)V");
         int lockProof = callIndex(bulkScope, "java/lang/Thread", "holdsLock",
                 "(Ljava/lang/Object;)Z");
         int set = callIndex(bulkScope, "java/lang/ThreadLocal", "set",
@@ -2634,16 +2599,14 @@ class FullModpackMixinExportVerifierTest {
         assertTrue(lockProof >= 0 && set > lockProof && clear > set,
                 "bulk commit must authenticate the exact tracker before publishing its "
                         + "capability and retain thread-local cleanup");
-        MethodNode hardTypes = method(tracking, "mainOwnedEntityType",
-                "(Lnet/minecraft/world/entity/Entity;)Z");
+        MethodNode hardTypes = TestAsm.uniqueMethod(tracking, "mainOwnedEntityType", "(Lnet/minecraft/world/entity/Entity;)Z");
         for (String type : List.of(
                 "net/minecraft/world/entity/boss/wither/WitherBoss",
                 "net/minecraft/world/entity/boss/enderdragon/EnderDragon")) {
             assertEquals(1, typeCount(hardTypes, Opcodes.INSTANCEOF, type),
                     "persistent physical-Main tracker type " + type);
         }
-        MethodNode routeState = method(tracking, "route",
-                "(Ljava/lang/Object;Lnet/minecraft/world/entity/Entity;)L"
+        MethodNode routeState = TestAsm.uniqueMethod(tracking, "route", "(Ljava/lang/Object;Lnet/minecraft/world/entity/Entity;)L"
                         + ISLAND_ENTITY_TRACKING + "$Route;");
         String topologyReceipt = REGIONIZED_SERVER
                 + "$TrackingTopologyTransitionReceipt";
@@ -2669,8 +2632,7 @@ class FullModpackMixinExportVerifierTest {
                         REGIONIZED_SERVER, "exitTrackingTopologyRouting", "()V"),
                 "route must release topology admission when handoff/receipt routing throws");
 
-        MethodNode pairingRegister = method(tracking, "registerFromPairing",
-                "(L" + ISLAND_TRACKED_ENTITY_ACCESS + ";)V");
+        MethodNode pairingRegister = TestAsm.uniqueMethod(tracking, "registerFromPairing", "(L" + ISLAND_TRACKED_ENTITY_ACCESS + ";)V");
         int registerMonitor = opcodeIndex(pairingRegister, Opcodes.MONITORENTER);
         int registerAdmission = callIndexAfter(pairingRegister, REGIONIZED_SERVER,
                 "enterTrackingTopologyRouting", "()V", registerMonitor);
@@ -2709,8 +2671,7 @@ class FullModpackMixinExportVerifierTest {
                         REGIONIZED_SERVER, "exitTrackingTopologyRouting", "()V"),
                 "pairing registration must release topology admission on every failure");
 
-        MethodNode idleUnregister = method(tracking, "unregisterIfIdle",
-                "(L" + ISLAND_TRACKED_ENTITY_ACCESS + ";)V");
+        MethodNode idleUnregister = TestAsm.uniqueMethod(tracking, "unregisterIfIdle", "(L" + ISLAND_TRACKED_ENTITY_ACCESS + ";)V");
         int unregisterMonitor = opcodeIndex(idleUnregister, Opcodes.MONITORENTER);
         int unregisterAdmission = callIndexAfter(idleUnregister, REGIONIZED_SERVER,
                 "enterTrackingTopologyRouting", "()V", unregisterMonitor);
@@ -2737,19 +2698,14 @@ class FullModpackMixinExportVerifierTest {
                 "enterTrackingTopologyRouting", "()V"));
         assertEquals(1, callCount(idleUnregister, REGIONIZED_SERVER,
                 "trackingTopologyTransitionReceipt", topologyReceiptReadDesc));
-        assertEquals(0, callCountByName(idleUnregister,
-                ISLAND_ENTITY_TRACKING, "scheduleMainPublication"));
+        assertEquals(0, TestAsm.callCount(idleUnregister, ISLAND_ENTITY_TRACKING, "scheduleMainPublication"));
         assertTrue(hasCatchAllCleanupAroundCall(idleUnregister, unregisterReceipt,
                         REGIONIZED_SERVER, "exitTrackingTopologyRouting", "()V"),
                 "idle unregistration must release topology admission on every failure");
 
-        MethodNode persistentType = method(tracking,
-                "requiresPersistentMainPublisher",
-                "(Lnet/minecraft/world/entity/Entity;)Z");
-        assertEquals(1, callCountByName(persistentType, A5_PLAYER_TICKS,
-                "hasAttachedOwner"));
-        assertEquals(2, callCountByName(persistentType, A5_PLAYER_TICKS,
-                "supportsIslandPlayerType"));
+        MethodNode persistentType = TestAsm.uniqueMethod(tracking, "requiresPersistentMainPublisher", "(Lnet/minecraft/world/entity/Entity;)Z");
+        assertEquals(1, TestAsm.callCount(persistentType, A5_PLAYER_TICKS, "hasAttachedOwner"));
+        assertEquals(2, TestAsm.callCount(persistentType, A5_PLAYER_TICKS, "supportsIslandPlayerType"));
 
         List<FieldNode> topologyAdmissionFields = regionizedServer.fields.stream()
                 .filter(field -> field.name.equals("trackingTopologyAdmission")
@@ -2770,8 +2726,7 @@ class FullModpackMixinExportVerifierTest {
         assertEquals(1, callCount(topologyAdmissionConstructor,
                 TRACKING_TOPOLOGY_ADMISSION_GATE, "<init>", "()V"));
 
-        MethodNode enterTopologyRouting = method(regionizedServer,
-                "enterTrackingTopologyRouting", "()V");
+        MethodNode enterTopologyRouting = TestAsm.uniqueMethod(regionizedServer, "enterTrackingTopologyRouting", "()V");
         int enterReadAcquire = callIndex(enterTopologyRouting,
                 TRACKING_TOPOLOGY_ADMISSION_GATE, "readLock", "()V");
         assertTrue(enterReadAcquire >= 0,
@@ -2780,8 +2735,7 @@ class FullModpackMixinExportVerifierTest {
                 REGIONIZED_SERVER, "trackingTopologyAdmission",
                 "L" + TRACKING_TOPOLOGY_ADMISSION_GATE + ";"));
 
-        MethodNode exitTopologyRouting = method(regionizedServer,
-                "exitTrackingTopologyRouting", "()V");
+        MethodNode exitTopologyRouting = TestAsm.uniqueMethod(regionizedServer, "exitTrackingTopologyRouting", "()V");
         int exitReadRelease = callIndex(exitTopologyRouting,
                 TRACKING_TOPOLOGY_ADMISSION_GATE, "readUnlock", "()V");
         assertTrue(exitReadRelease >= 0,
@@ -2790,8 +2744,7 @@ class FullModpackMixinExportVerifierTest {
                 REGIONIZED_SERVER, "trackingTopologyAdmission",
                 "L" + TRACKING_TOPOLOGY_ADMISSION_GATE + ";"));
 
-        MethodNode observeTopologyReceipt = method(regionizedServer,
-                "trackingTopologyTransitionReceipt", topologyReceiptReadDesc);
+        MethodNode observeTopologyReceipt = TestAsm.uniqueMethod(regionizedServer, "trackingTopologyTransitionReceipt", topologyReceiptReadDesc);
         int observeReceipt = fieldIndex(observeTopologyReceipt, Opcodes.GETFIELD,
                 REGIONIZED_SERVER, "trackingTopologyTransition",
                 "L" + topologyReceipt + ";");
@@ -2811,8 +2764,7 @@ class FullModpackMixinExportVerifierTest {
                 "the exact receipt may be observed only under this thread's read admission, "
                         + "or by its physical-Main all-claims owner");
 
-        MethodNode beginTopologyTransition = method(regionizedServer,
-                "beginTrackingTopologyTransition", topologyReceiptReadDesc);
+        MethodNode beginTopologyTransition = TestAsm.uniqueMethod(regionizedServer, "beginTrackingTopologyTransition", topologyReceiptReadDesc);
         int beginWriteAcquire = callIndex(beginTopologyTransition,
                 TRACKING_TOPOLOGY_ADMISSION_GATE, "writeLock", "()V");
         int beginReceiptPublish = fieldIndexAfter(beginTopologyTransition,
@@ -2833,8 +2785,7 @@ class FullModpackMixinExportVerifierTest {
                 "transition begin must release W if receipt construction/publication fails");
 
         String topologyReceiptArgDesc = "(L" + topologyReceipt + ";)V";
-        MethodNode completeTopologyTransition = method(regionizedServer,
-                "completeTrackingTopologyTransition", topologyReceiptArgDesc);
+        MethodNode completeTopologyTransition = TestAsm.uniqueMethod(regionizedServer, "completeTrackingTopologyTransition", topologyReceiptArgDesc);
         int completeWriteAcquire = callIndex(completeTopologyTransition,
                 TRACKING_TOPOLOGY_ADMISSION_GATE, "writeLock", "()V");
         int completeReceiptClear = fieldIndexAfter(completeTopologyTransition,
@@ -2852,13 +2803,10 @@ class FullModpackMixinExportVerifierTest {
         assertEquals(2, callCount(completeTopologyTransition,
                 TRACKING_TOPOLOGY_ADMISSION_GATE, "writeUnlock", "()V"),
                 "transition completion must release W on success and failure");
-        assertEquals(0, callCountByName(beginTopologyTransition,
-                REGIONIZED_SERVER, "mainHoldsAllClaims"));
-        assertEquals(0, callCountByName(completeTopologyTransition,
-                REGIONIZED_SERVER, "mainHoldsAllClaims"));
+        assertEquals(0, TestAsm.callCount(beginTopologyTransition, REGIONIZED_SERVER, "mainHoldsAllClaims"));
+        assertEquals(0, TestAsm.callCount(completeTopologyTransition, REGIONIZED_SERVER, "mainHoldsAllClaims"));
 
-        MethodNode rebuildEntry = method(regionizedServer,
-                "rebuildIslandsIfDirty", "()V");
+        MethodNode rebuildEntry = TestAsm.uniqueMethod(regionizedServer, "rebuildIslandsIfDirty", "()V");
         MethodNode rebuildTransaction = uniqueMethod(regionizedServer,
                 candidate -> callCount(candidate, REGIONIZED_SERVER,
                         "beginTrackingTopologyTransition", topologyReceiptReadDesc) == 1
@@ -2913,9 +2861,7 @@ class FullModpackMixinExportVerifierTest {
                                 topologyReceiptArgDesc)).sum(),
                 "the packaged runtime must contain only one topology-transition completion caller");
 
-        MethodNode pendingFallback = method(tracking,
-                "fallbackPendingPairingsOnMain",
-                "(L" + ISLAND_TRACKED_ENTITY_ACCESS + ";)V");
+        MethodNode pendingFallback = TestAsm.uniqueMethod(tracking, "fallbackPendingPairingsOnMain", "(L" + ISLAND_TRACKED_ENTITY_ACCESS + ";)V");
         int fallbackMonitor = opcodeIndex(pendingFallback, Opcodes.MONITORENTER);
         int fallbackHandoff = callIndexAfter(pendingFallback,
                 ISLAND_ENTITY_TRACKING, "handoffMainPublicationToActiveOwnerLocked",
@@ -2929,22 +2875,16 @@ class FullModpackMixinExportVerifierTest {
                         && fallbackTerminal > fallbackHandoff,
                 "packaged synchronous fallback must hand off active A5 before the fail-stop "
                         + "shared publish/pending-commit/cadence terminal helper");
-        assertEquals(1, callCountByName(pendingFallback,
-                ISLAND_ENTITY_TRACKING, "publishAndPairUnderTrackerLock"));
-        assertEquals(0, callCountByName(pendingFallback,
-                ISLAND_ENTITY_TRACKING, "publishUnderTrackerLock"));
-        assertEquals(0, callCountByName(pendingFallback,
-                ISLAND_ENTITY_TRACKING, "finishMainPublication"));
-        assertEquals(0, callCountByName(pendingFallback,
-                ISLAND_ENTITY_TRACKING, "activeIslandPlayerOwner"));
-        assertEquals(0, callCountByName(pendingFallback,
-                ISLAND_ENTITY_TRACKING, "scheduleMainPublication"));
-        assertEquals(0, callCountByName(pendingFallback, SERVER_ENTITY, "sendChanges"),
+        assertEquals(1, TestAsm.callCount(pendingFallback, ISLAND_ENTITY_TRACKING, "publishAndPairUnderTrackerLock"));
+        assertEquals(0, TestAsm.callCount(pendingFallback, ISLAND_ENTITY_TRACKING, "publishUnderTrackerLock"));
+        assertEquals(0, TestAsm.callCount(pendingFallback, ISLAND_ENTITY_TRACKING, "finishMainPublication"));
+        assertEquals(0, TestAsm.callCount(pendingFallback, ISLAND_ENTITY_TRACKING, "activeIslandPlayerOwner"));
+        assertEquals(0, TestAsm.callCount(pendingFallback, ISLAND_ENTITY_TRACKING, "scheduleMainPublication"));
+        assertEquals(0, TestAsm.callCount(pendingFallback, SERVER_ENTITY, "sendChanges"),
                 "fallback delegates one attempt and cannot replay sendChanges itself");
 
         String gapReceipt = A5_PLAYER_TICKS + "$TrackingTopologyGap";
-        MethodNode gapSuccessor = method(tracking,
-                "finishTopologyGapPublicationOnMain", "(L" + gapReceipt + ";)V");
+        MethodNode gapSuccessor = TestAsm.uniqueMethod(tracking, "finishTopologyGapPublicationOnMain", "(L" + gapReceipt + ";)V");
         int successorPhysicalMain = callIndex(gapSuccessor, ISLAND_ENTITY_TRACKING,
                 "physicalMain", "(Lnet/minecraft/world/entity/Entity;)Z");
         // Pre-4: the claim settles without the body once the player left the level.
@@ -2956,10 +2896,8 @@ class FullModpackMixinExportVerifierTest {
         assertTrue(successorPhysicalMain >= 0 && successorClaim > successorPhysicalMain,
                 "the packaged receipt successor needs one physical-Main entity claim");
         MethodNode gapSuccessorBody = uniqueMethod(tracking,
-                candidate -> callCountByName(candidate, A5_PLAYER_TICKS,
-                        "trackingTopologyGapPublicationIfReady") == 1
-                        && callCountByName(candidate, A5_PLAYER_TICKS,
-                        "completeTrackingTopologyGap") == 1,
+                candidate -> TestAsm.callCount(candidate, A5_PLAYER_TICKS, "trackingTopologyGapPublicationIfReady") == 1
+                        && TestAsm.callCount(candidate, A5_PLAYER_TICKS, "completeTrackingTopologyGap") == 1,
                 "exact topology-gap Main successor body");
         int successorMonitor = opcodeIndex(gapSuccessorBody, Opcodes.MONITORENTER);
         int successorReady = callIndexAfter(gapSuccessorBody, A5_PLAYER_TICKS,
@@ -2986,25 +2924,19 @@ class FullModpackMixinExportVerifierTest {
                         && successorComplete > successorCommit,
                 "readiness precedes one optional send; its hard-clock duplicate may still "
                         + "commit staged membership, then the exact receipt completes");
-        assertEquals(1, callCountByName(gapSuccessorBody,
-                ISLAND_ENTITY_TRACKING, "publishUnderTrackerLock"));
+        assertEquals(1, TestAsm.callCount(gapSuccessorBody, ISLAND_ENTITY_TRACKING, "publishUnderTrackerLock"));
         assertEquals(1, invokedynamicTargetCount(gapSuccessorBody,
                 ISLAND_TRACKED_ENTITY_ACCESS, "fabrolia$commitIslandPairings", "()V"));
-        assertEquals(1, callCountByName(gapSuccessorBody,
-                A5_PLAYER_TICKS, "completeTrackingTopologyGap"));
+        assertEquals(1, TestAsm.callCount(gapSuccessorBody, A5_PLAYER_TICKS, "completeTrackingTopologyGap"));
         for (MethodNode gapBody : List.of(gapSuccessor, gapSuccessorBody)) {
-            assertEquals(0, callCountByName(gapBody, ISLAND_ENTITY_TRACKING, "attach"));
-            assertEquals(0, callCountByName(gapBody, ISLAND_ENTITY_TRACKING, "detach"));
-            assertEquals(0, callCountByName(gapBody,
-                    ISLAND_ENTITY_TRACKING, "scheduleMainPublication"));
-            assertEquals(0, callCountByName(gapBody, A5_PLAYER_TICKS, "markMainFallback"));
-            assertEquals(0, callCountByName(gapBody, A5_PLAYER_TICKS, "clearIsland"));
-            assertEquals(0, callCountByName(gapBody,
-                    "net/minecraft/server/level/ServerPlayer", "doTick"));
-            assertEquals(0, callCountByName(gapBody,
-                    "net/minecraft/server/network/ServerGamePacketListenerImpl", "tick"));
-            assertEquals(0, callCountByName(gapBody,
-                    "net/minecraft/server/MinecraftServer", "schedule"));
+            assertEquals(0, TestAsm.callCount(gapBody, ISLAND_ENTITY_TRACKING, "attach"));
+            assertEquals(0, TestAsm.callCount(gapBody, ISLAND_ENTITY_TRACKING, "detach"));
+            assertEquals(0, TestAsm.callCount(gapBody, ISLAND_ENTITY_TRACKING, "scheduleMainPublication"));
+            assertEquals(0, TestAsm.callCount(gapBody, A5_PLAYER_TICKS, "markMainFallback"));
+            assertEquals(0, TestAsm.callCount(gapBody, A5_PLAYER_TICKS, "clearIsland"));
+            assertEquals(0, TestAsm.callCount(gapBody, "net/minecraft/server/level/ServerPlayer", "doTick"));
+            assertEquals(0, TestAsm.callCount(gapBody, "net/minecraft/server/network/ServerGamePacketListenerImpl", "tick"));
+            assertEquals(0, TestAsm.callCount(gapBody, "net/minecraft/server/MinecraftServer", "schedule"));
             assertEquals(0, typeCount(gapBody, Opcodes.NEW,
                     "net/minecraft/server/TickTask"));
         }
@@ -3018,38 +2950,28 @@ class FullModpackMixinExportVerifierTest {
                                 && candidate.desc.endsWith(";Z)V")),
                 "packaged tracking owns no later-tick retry decision or overload");
 
-        MethodNode postPhysics = method(tracking,
-                "publishPendingRealPlayerAfterPhysics", "(L" + A5_PLAYER_TICKS
+        MethodNode postPhysics = TestAsm.uniqueMethod(tracking, "publishPendingRealPlayerAfterPhysics", "(L" + A5_PLAYER_TICKS
                         + "$PendingLate;Lcom/axalotl/fabrolia/common/regions/"
                         + "IslandRegistry$PIsland;)L" + ISLAND_ENTITY_TRACKING
                         + "$PostPhysicsResult;");
-        assertEquals(1, callCountByName(postPhysics, ISLAND_ENTITY_TRACKING,
-                        "publishAndPairUnderTrackerLock"),
+        assertEquals(1, TestAsm.callCount(postPhysics, ISLAND_ENTITY_TRACKING, "publishAndPairUnderTrackerLock"),
                 "an exact pending real-player token emits one post-physics generation");
-        assertEquals(2, callCountByName(postPhysics, ISLAND_ENTITY_TRACKING,
-                        "publishCrossOwnerStateUnderTrackerLock"),
+        assertEquals(2, TestAsm.callCount(postPhysics, ISLAND_ENTITY_TRACKING, "publishCrossOwnerStateUnderTrackerLock"),
                 "soft handoff and spatial crossing each publish post-friction state once");
-        assertEquals(0, callCountByName(postPhysics, ISLAND_TRACKED_ENTITY_ACCESS,
-                        "fabrolia$commitIslandPairings"),
+        assertEquals(0, TestAsm.callCount(postPhysics, ISLAND_TRACKED_ENTITY_ACCESS, "fabrolia$commitIslandPairings"),
                 "a source permit may not commit cross-owner staged viewer membership");
-        MethodNode crossingScope = method(tracking,
-                "publishCrossOwnerStateUnderTrackerLock",
-                "(L" + ISLAND_TRACKED_ENTITY_ACCESS + ";)Z");
+        MethodNode crossingScope = TestAsm.uniqueMethod(tracking, "publishCrossOwnerStateUnderTrackerLock", "(L" + ISLAND_TRACKED_ENTITY_ACCESS + ";)Z");
         assertEquals(1, callCount(crossingScope, "java/lang/Thread", "holdsLock",
                 "(Ljava/lang/Object;)Z"));
-        assertEquals(1, callCountByName(crossingScope, "java/lang/ThreadLocal", "get"));
-        assertEquals(1, callCountByName(crossingScope, "java/lang/ThreadLocal", "set"));
-        assertEquals(1, callCountByName(crossingScope,
-                "java/lang/ThreadLocal", "remove"),
+        assertEquals(1, TestAsm.callCount(crossingScope, "java/lang/ThreadLocal", "get"));
+        assertEquals(1, TestAsm.callCount(crossingScope, "java/lang/ThreadLocal", "set"));
+        assertEquals(1, TestAsm.callCount(crossingScope, "java/lang/ThreadLocal", "remove"),
                 "the consolidated cleanup path clears the crossing capability exactly once");
-        assertEquals(1, callCountByName(crossingScope, ISLAND_ENTITY_TRACKING,
-                "publishUnderTrackerLock"));
-        assertEquals(1, callCountByName(postPhysics,
-                        "com/axalotl/fabrolia/common/regions/RegionizedServer",
-                        "islandOwnerOfChunk"),
+        assertEquals(1, TestAsm.callCount(crossingScope, ISLAND_ENTITY_TRACKING, "publishUnderTrackerLock"));
+        assertEquals(1, TestAsm.callCount(postPhysics, "com/axalotl/fabrolia/common/regions/RegionizedServer", "islandOwnerOfChunk"),
                 "post-physics publication must fail closed after an owner crossing");
-        assertEquals(0, callCountByName(postPhysics, ISLAND_ENTITY_TRACKING, "detach"));
-        assertEquals(0, callCountByName(postPhysics, ISLAND_ENTITY_TRACKING, "attach"));
+        assertEquals(0, TestAsm.callCount(postPhysics, ISLAND_ENTITY_TRACKING, "detach"));
+        assertEquals(0, TestAsm.callCount(postPhysics, ISLAND_ENTITY_TRACKING, "attach"));
         int immutableProof = callIndexByName(postPhysics, ISLAND_ENTITY_TRACKING,
                 "pendingRealPlayerAfterPhysicsInvariantLocked");
         int lifecycleProof = callIndexByName(postPhysics, ISLAND_ENTITY_TRACKING,
@@ -3083,41 +3005,31 @@ class FullModpackMixinExportVerifierTest {
                 "both soft and ownerless handoffs must publish post-friction state after "
                         + "authority validation and before selecting HANDOFF");
 
-        MethodNode invariant = method(tracking,
-                "pendingRealPlayerAfterPhysicsInvariantLocked", "(L"
+        MethodNode invariant = TestAsm.uniqueMethod(tracking, "pendingRealPlayerAfterPhysicsInvariantLocked", "(L"
                         + A5_PLAYER_TICKS + "$PendingLate;Lcom/axalotl/fabrolia/common/"
                         + "regions/IslandRegistry$PIsland;)Z");
-        assertEquals(1, callCountByName(invariant,
-                        "com/axalotl/fabrolia/common/regions/IslandPlayerTurnSession",
-                        "isRunningRealLate"),
+        assertEquals(1, TestAsm.callCount(invariant, "com/axalotl/fabrolia/common/regions/IslandPlayerTurnSession", "isRunningRealLate"),
                 "HANDOFF must retain the exact active late-token proof");
-        assertEquals(1, callCountByName(invariant,
-                        A5_PLAYER_TICKS + "$PendingLate",
-                        "matchesSourceOwnerLocked"),
+        assertEquals(1, TestAsm.callCount(invariant, A5_PLAYER_TICKS + "$PendingLate", "matchesSourceOwnerLocked"),
                 "immutable late authority must verify PendingLate source ownership");
-        MethodNode matchesSourceOwner = method(pendingLate, "matchesSourceOwnerLocked",
-                "(Lcom/axalotl/fabrolia/common/regions/IslandRegistry$PIsland;)Z");
+        MethodNode matchesSourceOwner = TestAsm.uniqueMethod(pendingLate, "matchesSourceOwnerLocked", "(Lcom/axalotl/fabrolia/common/regions/IslandRegistry$PIsland;)Z");
         String ownerStamp = "com/axalotl/fabrolia/common/regions/"
                 + "IslandPlayerTurnSession$OwnerStamp";
         for (String ownerField : List.of("playerIdentity", "listenerIdentity",
                 "islandIdentity", "islandId", "islandGeneration", "domainIdentity", "kind")) {
-            assertEquals(1, callCountByName(matchesSourceOwner, ownerStamp, ownerField),
+            assertEquals(1, TestAsm.callCount(matchesSourceOwner, ownerStamp, ownerField),
                     "immutable late authority must pin OwnerStamp." + ownerField);
         }
-        assertEquals(1, callCountByName(matchesSourceOwner, ownerStamp, "matchesExactly"));
-        assertEquals(0, callCountByName(matchesSourceOwner, ownerStamp, "lifecycleEpoch"));
-        assertEquals(1, callCountByName(invariant, A5_LISTENER_STATE_ACCESS,
-                "fabrolia$asyncIslandPlayerState"));
-        assertEquals(0, callCountByName(invariant,
-                "com/axalotl/fabrolia/common/regions/PlayerTickPhaseStamp",
-                "fabrolia$playerLifecycleEpoch"));
+        assertEquals(1, TestAsm.callCount(matchesSourceOwner, ownerStamp, "matchesExactly"));
+        assertEquals(0, TestAsm.callCount(matchesSourceOwner, ownerStamp, "lifecycleEpoch"));
+        assertEquals(1, TestAsm.callCount(invariant, A5_LISTENER_STATE_ACCESS, "fabrolia$asyncIslandPlayerState"));
+        assertEquals(0, TestAsm.callCount(invariant, "com/axalotl/fabrolia/common/regions/PlayerTickPhaseStamp", "fabrolia$playerLifecycleEpoch"));
         assertTrue(calls(invariant).stream().noneMatch(call -> List.of(
                         "level", "isRemoved", "isChangingDimension", "hasDisconnected",
                         "hasClientLoaded").contains(call.name)),
                 "immutable proof must precede every mutable death/listener observation");
-        assertEquals(0, callCountByName(invariant, A5_PLAYER_TICKS,
-                "supportsIslandPlayerType"));
-        assertEquals(0, callCountByName(invariant, A5_PLAYER_TICKS, "isCarpetFake"));
+        assertEquals(0, TestAsm.callCount(invariant, A5_PLAYER_TICKS, "supportsIslandPlayerType"));
+        assertEquals(0, TestAsm.callCount(invariant, A5_PLAYER_TICKS, "isCarpetFake"));
         assertEquals(0, fieldCount(invariant, Opcodes.GETFIELD,
                 SERVER_PLAYER, "connection",
                 "Lnet/minecraft/server/network/ServerGamePacketListenerImpl;"));
@@ -3131,8 +3043,7 @@ class FullModpackMixinExportVerifierTest {
                 A5_PLAYER_STATE, "auditedLifecycleMutationPending", "Z"));
         assertEquals(0, fieldCount(invariant, Opcodes.GETFIELD,
                 A5_PLAYER_STATE, "hardLifecycleExitPending", "Z"));
-        MethodNode lifecycleCut = method(tracking,
-                "explicitPostPhysicsLifecycleCutLocked", "(L"
+        MethodNode lifecycleCut = TestAsm.uniqueMethod(tracking, "explicitPostPhysicsLifecycleCutLocked", "(L"
                         + A5_PLAYER_TICKS + "$PendingLate;)Z");
         assertEquals(1, fieldCount(lifecycleCut, Opcodes.GETFIELD,
                 A5_PLAYER_TICKS + "$PlayerState", "hardLifecycleExitPending", "Z"));
@@ -3143,55 +3054,41 @@ class FullModpackMixinExportVerifierTest {
         assertEquals(0, calls(lifecycleCut).stream()
                 .filter(call -> call.name.equals("isRemoved")).count(),
                 "portalPending removal spoof is not terminal lifecycle authority");
-        assertEquals(0, callCountByName(lifecycleCut,
-                        "com/axalotl/fabrolia/common/regions/RegionizedServer",
-                        "islandOwnerOfChunk"),
+        assertEquals(0, TestAsm.callCount(lifecycleCut, "com/axalotl/fabrolia/common/regions/RegionizedServer", "islandOwnerOfChunk"),
                 "an unexplained tracker/owner mismatch must remain INVALID");
-        MethodNode authorityModel = method(tracking,
-                "classifyPostPhysicsAuthority", "(ZZZZ)L" + ISLAND_ENTITY_TRACKING
+        MethodNode authorityModel = TestAsm.uniqueMethod(tracking, "classifyPostPhysicsAuthority", "(ZZZZ)L" + ISLAND_ENTITY_TRACKING
                         + "$PostPhysicsAuthority;");
         assertEquals(0, calls(authorityModel).size(),
                 "the lifecycle-priority authority model must stay Minecraft-free");
-        MethodNode beforeToken = method(tracking,
-                "pendingRealPlayerBeforeLateCurrentLocked", "(L" + A5_PLAYER_TICKS
+        MethodNode beforeToken = TestAsm.uniqueMethod(tracking, "pendingRealPlayerBeforeLateCurrentLocked", "(L" + A5_PLAYER_TICKS
                         + "$PendingLate;Lcom/axalotl/fabrolia/common/regions/"
                         + "IslandRegistry$PIsland;)Z");
-        assertEquals(1, callCountByName(beforeToken, A5_PLAYER_TICKS,
-                        "pendingRealPlayerBeforeLateInvariantLocked"),
+        assertEquals(1, TestAsm.callCount(beforeToken, A5_PLAYER_TICKS, "pendingRealPlayerBeforeLateInvariantLocked"),
                 "general flush must exclude every immutable queued PendingLate, including hard "
                         + "death/removal which may not publish mutable state");
-        MethodNode publicationIdentity = method(tracking,
-                "pendingRealPlayerAfterPhysicsPublicationIdentityCurrentLocked", "(L"
+        MethodNode publicationIdentity = TestAsm.uniqueMethod(tracking, "pendingRealPlayerAfterPhysicsPublicationIdentityCurrentLocked", "(L"
                         + A5_PLAYER_TICKS + "$PendingLate;Lcom/axalotl/fabrolia/common/"
                         + "regions/IslandRegistry$PIsland;)Z");
         assertEquals(1, fieldCount(publicationIdentity, Opcodes.GETFIELD,
                 A5_PLAYER_STATE, "auditedLifecycleMutationPending", "Z"));
         assertEquals(1, fieldCount(publicationIdentity, Opcodes.GETFIELD,
                 A5_PLAYER_STATE, "hardLifecycleExitPending", "Z"));
-        MethodNode mutableIdentity = method(tracking,
-                "pendingRealPlayerIdentityCurrentLocked", "(L" + A5_PLAYER_TICKS
+        MethodNode mutableIdentity = TestAsm.uniqueMethod(tracking, "pendingRealPlayerIdentityCurrentLocked", "(L" + A5_PLAYER_TICKS
                         + "$PendingLate;Lcom/axalotl/fabrolia/common/regions/"
                         + "IslandRegistry$PIsland;ZZ)Z");
-        assertEquals(1, callCountByName(mutableIdentity, A5_PLAYER_TICKS,
-                "lifecycleEpochMatchesPendingAuthority"));
+        assertEquals(1, TestAsm.callCount(mutableIdentity, A5_PLAYER_TICKS, "lifecycleEpochMatchesPendingAuthority"));
         assertEquals(1, calls(mutableIdentity).stream()
                 .filter(call -> call.name.equals("getRemovalReason")).count());
-        MethodNode afterToken = method(tracking,
-                "pendingRealPlayerAfterPhysicsCurrentLocked", "(L" + A5_PLAYER_TICKS
+        MethodNode afterToken = TestAsm.uniqueMethod(tracking, "pendingRealPlayerAfterPhysicsCurrentLocked", "(L" + A5_PLAYER_TICKS
                         + "$PendingLate;Lcom/axalotl/fabrolia/common/regions/"
                         + "IslandRegistry$PIsland;)Z");
-        assertEquals(1, callCountByName(afterToken,
-                        "com/axalotl/fabrolia/common/regions/IslandPlayerTurnSession",
-                        "isRunningRealLate"),
+        assertEquals(1, TestAsm.callCount(afterToken, "com/axalotl/fabrolia/common/regions/IslandPlayerTurnSession", "isRunningRealLate"),
                 "post-physics publication must retain the exact LATE_RUNNING permit proof");
-        MethodNode flush = method(tracking, "flush",
-                "(Lcom/axalotl/fabrolia/common/regions/RegionizedServer;Lcom/axalotl/"
+        MethodNode flush = TestAsm.uniqueMethod(tracking, "flush", "(Lcom/axalotl/fabrolia/common/regions/RegionizedServer;Lcom/axalotl/"
                         + "fabrolia/common/regions/IslandRegistry$PIsland;)V");
-        assertEquals(1, callCountByName(flush, ISLAND_ENTITY_TRACKING,
-                        "publishCurrent"),
+        assertEquals(1, TestAsm.callCount(flush, ISLAND_ENTITY_TRACKING, "publishCurrent"),
                 "general flush must route each non-deferred tracker through exact validation");
-        assertEquals(0, callCountByName(flush, ISLAND_ENTITY_TRACKING,
-                        "publishContained"),
+        assertEquals(0, TestAsm.callCount(flush, ISLAND_ENTITY_TRACKING, "publishContained"),
                 "publication failures must remain fatal rather than quarantine-and-continue");
 
         MethodNode staged = generatedMethod(nearby,
@@ -3207,8 +3104,7 @@ class FullModpackMixinExportVerifierTest {
             assertEquals(1, typeCount(directVmpBulkCaller, Opcodes.INSTANCEOF,
                     ISLAND_TRACKED_ENTITY_ACCESS),
                     "installed VMP must prove the tracker duck before calling the bulk seam");
-            assertEquals(1, callCountByName(directVmpBulkCaller,
-                    ISLAND_ENTITY_TRACKING, "stageBulkPairingRefreshIfOwned"));
+            assertEquals(1, TestAsm.callCount(directVmpBulkCaller, ISLAND_ENTITY_TRACKING, "stageBulkPairingRefreshIfOwned"));
         }
         MethodNode stagedBody = uniqueMethod(nearby,
                 candidate -> invokedynamicTargetCount(staged, nearby.name,
@@ -3224,11 +3120,10 @@ class FullModpackMixinExportVerifierTest {
                         OPERATION_CALL_DESC) == 1,
                 "VMP initial tracker exact original success body");
         assertEquals(1, callCount(initialBody, OPERATION, "call", OPERATION_CALL_DESC));
-        assertEquals(2, callCountByName(method(nearby, "tickStaging", "()V"),
-                        nearby.name, staged.name),
+        assertEquals(2, TestAsm.callCount(TestAsm.uniqueMethod(nearby, "tickStaging", "()V"), nearby.name, staged.name),
                 "both installed VMP tickStaging updatePlayers sites must be intercepted");
         String addDesc = "(Lnet/minecraft/server/level/ChunkMap$TrackedEntity;)V";
-        MethodNode add = method(nearby, "addEntityTracker", addDesc);
+        MethodNode add = TestAsm.uniqueMethod(nearby, "addEntityTracker", addDesc);
         MethodNode addLock = generatedMethod(nearby, "$fabrolia$lockAdd");
         assertEquals(1, callCount(add, nearby.name, addLock.name, addLock.desc),
                 "VMP addEntityTracker must retain its outer mutation lock");
@@ -3260,8 +3155,7 @@ class FullModpackMixinExportVerifierTest {
             ClassNode cache, ClassNode chunkMap, ClassNode playerMap, ClassNode sender,
             ClassNode a5,
             ClassNode moveSnapshot) {
-        MethodNode blockChanged = method(cache, "blockChanged",
-                "(Lnet/minecraft/core/BlockPos;)V");
+        MethodNode blockChanged = TestAsm.uniqueMethod(cache, "blockChanged", "(Lnet/minecraft/core/BlockPos;)V");
         MethodNode queue = generatedMethod(cache,
                 "$fabrolia$queueIslandBlockUpdate");
         assertEquals(1, callCount(blockChanged, cache.name, queue.name, queue.desc));
@@ -3276,10 +3170,9 @@ class FullModpackMixinExportVerifierTest {
 
         MethodNode global = generatedMethod(cache,
                 "$fabrolia$losslessGlobalBlockUpdateDrain");
-        assertEquals(1, callCount(method(cache, "broadcastChangedChunks",
-                        "(Lnet/minecraft/util/profiling/ProfilerFiller;)V"),
+        assertEquals(1, callCount(TestAsm.uniqueMethod(cache, "broadcastChangedChunks", "(Lnet/minecraft/util/profiling/ProfilerFiller;)V"),
                 cache.name, global.name, global.desc));
-        assertEquals(0, callCountByName(global, "java/util/Set", "clear"));
+        assertEquals(0, TestAsm.callCount(global, "java/util/Set", "clear"));
         assertEquals(0, callCount(global, OPERATION, "call", OPERATION_CALL_DESC));
         assertEquals(1, typeCount(global, Opcodes.NEW, "java/util/ArrayList"));
         MethodNode publish = generatedMethod(cache, "fabrolia$publishChangedHolder");
@@ -3293,7 +3186,7 @@ class FullModpackMixinExportVerifierTest {
                 "(Lnet/minecraft/world/level/chunk/LevelChunk;)V");
         assertTrue(enter >= 0 && claim > enter && dirty > claim && broadcast > dirty,
                 "remove-to-claim and holder broadcast must share the exact holder monitor");
-        assertEquals(1, callCountByName(publish, "java/util/Set", "add"),
+        assertEquals(1, TestAsm.callCount(publish, "java/util/Set", "add"),
                 "only a new dirty generation observed after a successful broadcast may be queued; "
                         + "a failed entered broadcast has no retry token");
         MethodNode flush = generatedMethod(cache,
@@ -3303,10 +3196,10 @@ class FullModpackMixinExportVerifierTest {
         MethodNode flushBody = uniqueMethod(cache,
                 candidate -> invokedynamicTargetCount(flush, cache.name,
                         candidate.name, candidate.desc) > 0
-                        && callCountByName(candidate, cache.name, flushOne.name) == 1,
+                        && TestAsm.callCount(candidate, cache.name, flushOne.name) == 1,
                 "island block-update exact per-holder success body");
-        assertEquals(1, callCountByName(flushBody, cache.name, flushOne.name));
-        assertEquals(1, callCountByName(flushOne, cache.name, publish.name));
+        assertEquals(1, TestAsm.callCount(flushBody, cache.name, flushOne.name));
+        assertEquals(1, TestAsm.callCount(flushOne, cache.name, publish.name));
         assertEquals(1, typeCount(flush, Opcodes.NEW, "java/util/ArrayList"),
                 "one island tail must inspect a bounded holder-hint snapshot");
         assertEquals(0, typeCount(flushOne, Opcodes.NEW, "java/lang/IllegalStateException"),
@@ -3316,8 +3209,7 @@ class FullModpackMixinExportVerifierTest {
                 "one add transfers a topology-moved holder and one retains a genuine residual "
                         + "dirty generation for the next bounded island tail");
 
-        MethodNode release = method(chunkMap, "releaseGeneration",
-                "(L" + GENERATION_CHUNK_HOLDER + ";)V");
+        MethodNode release = TestAsm.uniqueMethod(chunkMap, "releaseGeneration", "(L" + GENERATION_CHUNK_HOLDER + ";)V");
         assertTrue((release.access & Opcodes.ACC_PUBLIC) != 0,
                 "the exact public generation-release seam changed");
         assertEquals(0, release.access & Opcodes.ACC_SYNCHRONIZED,
@@ -3399,7 +3291,7 @@ class FullModpackMixinExportVerifierTest {
 
         MethodNode pending = generatedMethod(sender,
                 "$fabrolia$isPendingConcurrent");
-        assertEquals(1, callCount(method(sender, "isPending", "(J)Z"),
+        assertEquals(1, callCount(TestAsm.uniqueMethod(sender, "isPending", "(J)Z"),
                 sender.name, pending.name, pending.desc));
         assertEquals(1, callCount(pending, CHUNK_DELIVERY, "isPending",
                 "(Lnet/minecraft/server/level/ServerPlayer;J)Z"));
@@ -3408,28 +3300,22 @@ class FullModpackMixinExportVerifierTest {
                 "off-main pending checks must never read vanilla's plain LongSet");
 
 
-        MethodNode record = method(a5, "recordPredictedBlockChange",
-                "(Lnet/minecraft/core/BlockPos;)V");
+        MethodNode record = TestAsm.uniqueMethod(a5, "recordPredictedBlockChange", "(Lnet/minecraft/core/BlockPos;)V");
         assertEquals(2, callCount(record, "java/lang/ThreadLocal", "get",
                 "()Ljava/lang/Object;"));
-        assertEquals(1, callCountByName(record,
-                "java/util/concurrent/ConcurrentLinkedQueue", "add"));
+        assertEquals(1, TestAsm.callCount(record, "java/util/concurrent/ConcurrentLinkedQueue", "add"));
 
         // Pre-4 (P2): the post-physics late close enters MAIN_HANDOFF in its own cut;
         // no receipt in Main's task queue schedules it later.
-        MethodNode topologyHandoffBody = method(a5,
-                "closeRealLateIntoMainHandoffLocked", "(L" + A5_PLAYER_TICKS
+        MethodNode topologyHandoffBody = TestAsm.uniqueMethod(a5, "closeRealLateIntoMainHandoffLocked", "(L" + A5_PLAYER_TICKS
                         + "$PendingLate;)V");
         int orderedClose = callIndex(topologyHandoffBody, A5_PLAYER_TICKS,
                 "publishPreparedMainHandoffLocked", "(L" + A5_PLAYER_STATE
                         + ";Lnet/minecraft/server/level/ServerPlayer;"
                         + "Lcom/axalotl/fabrolia/common/regions/IslandPlayerTurnSession$MainHandoff;"
                         + "ZLjava/lang/Runnable;)Z");
-        assertEquals(1, callCountByName(topologyHandoffBody,
-                "com/axalotl/fabrolia/common/regions/IslandPlayerTurnSession",
-                "prepareRealLateMainHandoff"));
-        assertEquals(0, callCountByName(topologyHandoffBody, A5_PLAYER_TICKS,
-                "scheduleMainHandoffLocked"), "no second Main hop for the late close");
+        assertEquals(1, TestAsm.callCount(topologyHandoffBody, "com/axalotl/fabrolia/common/regions/IslandPlayerTurnSession", "prepareRealLateMainHandoff"));
+        assertEquals(0, TestAsm.callCount(topologyHandoffBody, A5_PLAYER_TICKS, "scheduleMainHandoffLocked"), "no second Main hop for the late close");
         int terminalWrites = previousRealIndex(topologyHandoffBody, orderedClose);
         int capturedLate = previousRealIndex(topologyHandoffBody, terminalWrites);
         assertTrue(orderedClose >= 0
@@ -3438,17 +3324,13 @@ class FullModpackMixinExportVerifierTest {
                         && previousRealOpcode(topologyHandoffBody, capturedLate)
                         == Opcodes.ICONST_0,
                 "packaged contained late turn must hand off with scheduleEntityTick=false");
-        MethodNode lateTerminal = method(a5, "recordRealLateTerminalLocked",
-                "(L" + A5_PLAYER_TICKS + "$PendingLate;Z)V");
+        MethodNode lateTerminal = TestAsm.uniqueMethod(a5, "recordRealLateTerminalLocked", "(L" + A5_PLAYER_TICKS + "$PendingLate;Z)V");
         assertEquals(1, fieldCount(lateTerminal, Opcodes.PUTFIELD,
                 A5_PLAYER_STATE, "eligible", "Z"));
         assertEquals(1, fieldCount(lateTerminal, Opcodes.PUTFIELD,
                 A5_PLAYER_STATE, "lifecycleInvalidated", "Z"));
-        assertEquals(0, callCountByName(topologyHandoffBody,
-                "com/axalotl/fabrolia/common/ParallelProcessor",
-                "tickEntityVanillaGuarded"));
-        assertEquals(0, callCountByName(topologyHandoffBody,
-                "net/minecraft/server/network/ServerGamePacketListenerImpl", "tick"));
+        assertEquals(0, TestAsm.callCount(topologyHandoffBody, "com/axalotl/fabrolia/common/ParallelProcessor", "tickEntityVanillaGuarded"));
+        assertEquals(0, TestAsm.callCount(topologyHandoffBody, "net/minecraft/server/network/ServerGamePacketListenerImpl", "tick"));
         assertEquals(0, fieldCount(topologyHandoffBody, Opcodes.GETSTATIC,
                 A5_PLAYER_TICKS, "FAILURES", "Ljava/util/concurrent/atomic/LongAdder;"),
                 "packaged contained topology/lifecycle loss must not increment failures");
@@ -3458,9 +3340,8 @@ class FullModpackMixinExportVerifierTest {
     private static void verifyChunkBatchAckComposition(ClassNode sender, ClassNode listener,
                                                        ClassNode replay, ClassNode delivery,
                                                        ClassNode batchNode, ClassNode recNode) {
-        MethodNode target = method(sender, "onChunkBatchReceivedByClient", "(F)V");
-        MethodNode publicSend = method(sender, "sendNextChunks",
-                "(Lnet/minecraft/server/level/ServerPlayer;)V");
+        MethodNode target = TestAsm.uniqueMethod(sender, "onChunkBatchReceivedByClient", "(F)V");
+        MethodNode publicSend = TestAsm.uniqueMethod(sender, "sendNextChunks", "(Lnet/minecraft/server/level/ServerPlayer;)V");
         for (MethodNode publicSurface : List.of(target, publicSend)) {
             assertEquals(0, publicSurface.access & Opcodes.ACC_SYNCHRONIZED,
                     publicSurface.name + " must not hold sender across ACK/world/network work");
@@ -3479,11 +3360,10 @@ class FullModpackMixinExportVerifierTest {
         assertTrue(permit >= 0 && permit < original && original < enqueue,
                 "the internal replay permit must precede transformed vanilla, and external "
                         + "ACKs must retain their mailbox route");
-        assertEquals(1, callCountByName(route, CHUNK_BATCH_ACK_REPLAY, "consume"));
+        assertEquals(1, TestAsm.callCount(route, CHUNK_BATCH_ACK_REPLAY, "consume"));
         assertEquals(1, callCount(route, OPERATION, "call", OPERATION_CALL_DESC));
         assertEquals(1, sender.methods.stream()
-                        .mapToInt(candidate -> callCountByName(candidate,
-                                CHUNK_DELIVERY, "onAck")).sum(),
+                        .mapToInt(candidate -> TestAsm.callCount(candidate, CHUNK_DELIVERY, "onAck")).sum(),
                 "the admitted ACK tail must retire the delivery ledger exactly once");
 
         MethodNode c2meTail = uniqueMethod(sender,
@@ -3520,8 +3400,8 @@ class FullModpackMixinExportVerifierTest {
                 "disconnect must permanently reject stale post-terminal ACKs");
 
         MethodNode drain = generatedMethod(sender, "fabrolia$replayChunkBatchAcksOnMain");
-        assertEquals(0, callCountByName(drain, CHUNK_BATCH_ACK_REPLAY, "replay"));
-        assertEquals(0, callCountByName(drain, CHUNK_DELIVERY, "onAck"));
+        assertEquals(0, TestAsm.callCount(drain, CHUNK_BATCH_ACK_REPLAY, "replay"));
+        assertEquals(0, TestAsm.callCount(drain, CHUNK_DELIVERY, "onAck"));
         MethodNode send = generatedMethod(sender, "$fabrolia$send");
         int fatalGate = callIndexByName(send, REGION_SCHEDULER,
                 "throwWorkerFailureIfAny");
@@ -3550,8 +3430,7 @@ class FullModpackMixinExportVerifierTest {
                         && refillCut > drainIndex,
                 "fixed pacing writes and transformed ACK bodies must use separate cuts");
 
-        MethodNode replayMethod = method(replay, "replay",
-                "(L" + PLAYER_CHUNK_SENDER + ";F)V");
+        MethodNode replayMethod = TestAsm.uniqueMethod(replay, "replay", "(L" + PLAYER_CHUNK_SENDER + ";F)V");
         int physical = callIndexByName(replayMethod, PLAYER_TICKS,
                 "isPhysicalServerThread");
         int arm = callIndexByName(replayMethod, "java/lang/ThreadLocal", "set");
@@ -3560,17 +3439,16 @@ class FullModpackMixinExportVerifierTest {
         int cleanup = callIndexByName(replayMethod, "java/lang/ThreadLocal", "remove");
         assertTrue(physical >= 0 && physical < arm && arm < reenter && reenter < cleanup,
                 "replay helper must assert physical Main and finally clear exact-sender permit");
-        assertEquals(2, callCountByName(replayMethod, "java/lang/ThreadLocal", "set"));
-        MethodNode consume = method(replay, "consume", "(L" + PLAYER_CHUNK_SENDER + ";)Z");
+        assertEquals(2, TestAsm.callCount(replayMethod, "java/lang/ThreadLocal", "set"));
+        MethodNode consume = TestAsm.uniqueMethod(replay, "consume", "(L" + PLAYER_CHUNK_SENDER + ";)Z");
         assertTrue(callIndexByName(consume, "java/lang/ThreadLocal", "get")
                         < callIndexByName(consume, "java/lang/ThreadLocal", "remove"),
                 "one-shot permit must be removed before transformed original.call");
 
-        MethodNode listenerHandler = method(listener, "handleChunkBatchReceived",
-                "(L" + CHUNK_BATCH_ACK_PACKET + ";)V");
+        MethodNode listenerHandler = TestAsm.uniqueMethod(listener, "handleChunkBatchReceived", "(L" + CHUNK_BATCH_ACK_PACKET + ";)V");
         assertEquals(1, callCount(listenerHandler, PLAYER_CHUNK_SENDER,
                 "onChunkBatchReceivedByClient", "(F)V"));
-        assertEquals(0, callCountByName(listenerHandler, CHUNK_DELIVERY, "onAck"));
+        assertEquals(0, TestAsm.callCount(listenerHandler, CHUNK_DELIVERY, "onAck"));
         assertEquals(0, listener.methods.stream()
                         .filter(candidate -> candidate.name.contains("fabrolia$ack"))
                         .count(),
@@ -3586,7 +3464,7 @@ class FullModpackMixinExportVerifierTest {
                                                        MethodNode c2meTail,
                                                        MethodNode publicSend,
                                                        MethodNode fabroliaSend) {
-        MethodNode constructor = method(sender, "<init>", "(Z)V");
+        MethodNode constructor = TestAsm.uniqueMethod(sender, "<init>", "(Z)V");
         MethodNode completedWrites = uniqueMethod(sender,
                 candidate -> candidate.name.contains(
                         "lambda$fabrolia$applyCompletedAndReplay$")
@@ -3659,22 +3537,19 @@ class FullModpackMixinExportVerifierTest {
         assertEquals(CHUNK_DELIVERY_BATCH, batchNode.name);
         assertEquals(CHUNK_DELIVERY_REC, recNode.name);
 
-        MethodNode track = method(delivery, "track",
-                "(Lnet/minecraft/server/level/ServerPlayer;"
+        MethodNode track = TestAsm.uniqueMethod(delivery, "track", "(Lnet/minecraft/server/level/ServerPlayer;"
                         + "Lnet/minecraft/world/level/chunk/LevelChunk;)V");
         int physicalMain = callIndexByName(track, PLAYER_TICKS,
                 "isPhysicalServerThread");
         int oldRecordSweep = callIndexByName(track, CHUNK_DELIVERY + "Records", "clear");
         assertTrue(physicalMain >= 0 && physicalMain < oldRecordSweep,
                 "level epoch cut must assert physical Main before retiring old records");
-        assertEquals(1, callCountByName(track, PLAYER_TICKS,
-                "isPhysicalServerThread"));
-        assertEquals(0, callCountByName(track, "java/util/ArrayDeque", "clear"),
+        assertEquals(1, TestAsm.callCount(track, PLAYER_TICKS, "isPhysicalServerThread"));
+        assertEquals(0, TestAsm.callCount(track, "java/util/ArrayDeque", "clear"),
                 "dimension change must retain old ACK skeletons in FIFO");
 
-        MethodNode quit = method(delivery, "quit",
-                "(Lnet/minecraft/server/level/ServerPlayer;)V");
-        assertEquals(1, callCountByName(quit, "java/util/ArrayDeque", "clear"),
+        MethodNode quit = TestAsm.uniqueMethod(delivery, "quit", "(Lnet/minecraft/server/level/ServerPlayer;)V");
+        assertEquals(1, TestAsm.callCount(quit, "java/util/ArrayDeque", "clear"),
                 "only connection teardown may destroy outstanding ACK obligations");
 
         String recordsDesc = "[L" + CHUNK_DELIVERY_REC + ";";
@@ -3686,30 +3561,23 @@ class FullModpackMixinExportVerifierTest {
                         field.name.equals("keys") && field.desc.equals("[J")),
                 "a reusable chunk key must not be an ACK capability");
 
-        MethodNode onAck = method(delivery, "onAck",
-                "(Lnet/minecraft/server/level/ServerPlayer;)V");
+        MethodNode onAck = TestAsm.uniqueMethod(delivery, "onAck", "(Lnet/minecraft/server/level/ServerPlayer;)V");
         assertEquals(1, fieldCount(onAck, Opcodes.GETFIELD, CHUNK_DELIVERY_BATCH,
                 "records", recordsDesc));
-        assertEquals(1, callCountByName(onAck, CHUNK_DELIVERY_REC, "cas"));
+        assertEquals(1, TestAsm.callCount(onAck, CHUNK_DELIVERY_REC, "cas"));
         assertEquals(0, fieldCount(onAck, Opcodes.GETFIELD,
                 CHUNK_DELIVERY + "$PlayerState", "records",
                 "L" + CHUNK_DELIVERY + "Records;"),
                 "ACK must CAS the pinned Rec, never resolve a current same-key record");
 
-        MethodNode deliverySend = method(delivery, "sendNextChunks",
-                "(Lnet/minecraft/server/level/ServerPlayer;"
+        MethodNode deliverySend = TestAsm.uniqueMethod(delivery, "sendNextChunks", "(Lnet/minecraft/server/level/ServerPlayer;"
                         + "Lnet/minecraft/server/level/ServerLevel;I)I");
-        assertEquals(0, callCountByName(deliverySend,
-                "net/minecraft/network/protocol/game/ClientboundChunkBatchFinishedPacket",
-                "<init>"),
+        assertEquals(0, TestAsm.callCount(deliverySend, "net/minecraft/network/protocol/game/ClientboundChunkBatchFinishedPacket", "<init>"),
                 "Main may not report Finished before the real EventLoop sends");
-        method(batchNode, "<init>", "(JJ" + recordsDesc + "I)V");
-        MethodNode apply = method(delivery, "applyCompletedChunkBatch",
-                "(Lnet/minecraft/server/level/ServerPlayer;)I");
-        assertEquals(1, callCountByName(apply,
-                REGION_SCHEDULER, "throwWorkerFailureIfAny"));
-        assertEquals(1, callCountByName(apply,
-                CHUNK_DELIVERY_BATCH_PUBLICATION, "applySuccessOnMain"));
+        TestAsm.uniqueMethod(batchNode, "<init>", "(JJ" + recordsDesc + "I)V");
+        MethodNode apply = TestAsm.uniqueMethod(delivery, "applyCompletedChunkBatch", "(Lnet/minecraft/server/level/ServerPlayer;)I");
+        assertEquals(1, TestAsm.callCount(apply, REGION_SCHEDULER, "throwWorkerFailureIfAny"));
+        assertEquals(1, TestAsm.callCount(apply, CHUNK_DELIVERY_BATCH_PUBLICATION, "applySuccessOnMain"));
     }
 
     /** Final deployed composition of the old-full-chunk/new-block-update ordering fence. */
@@ -3770,8 +3638,7 @@ class FullModpackMixinExportVerifierTest {
                         .sorted().toList(),
                 "26.3 constructor census is part of the write-fence dominance proof");
 
-        MethodNode canonicalConstructor = method(levelChunk, "<init>",
-                LEVEL_CHUNK_CANONICAL_CTOR);
+        MethodNode canonicalConstructor = TestAsm.uniqueMethod(levelChunk, "<init>", LEVEL_CHUNK_CANONICAL_CTOR);
         String chunkAccessConstructor =
                 "(Lnet/minecraft/world/level/ChunkPos;"
                         + "Lnet/minecraft/world/level/chunk/UpgradeData;"
@@ -3830,8 +3697,7 @@ class FullModpackMixinExportVerifierTest {
                     "constructors must execute, not inline or lazily duplicate, the handler");
         }
 
-        MethodNode fenceAccessor = method(levelChunk, "fabrolia$writeFence",
-                "()L" + CHUNK_WRITE_ENQUEUE_FENCE + ";");
+        MethodNode fenceAccessor = TestAsm.uniqueMethod(levelChunk, "fabrolia$writeFence", "()L" + CHUNK_WRITE_ENQUEUE_FENCE + ";");
         assertEquals(0, typeCount(fenceAccessor, Opcodes.NEW,
                         CHUNK_WRITE_ENQUEUE_FENCE),
                 "the deployed accessor must fail closed instead of lazily allocating");
@@ -3854,7 +3720,7 @@ class FullModpackMixinExportVerifierTest {
                         "$fabrolia$fenceRemoveBlockEntity"),
                 List.of("markUnsaved", "()V",
                         "$fabrolia$fenceMarkUnsaved"))) {
-            MethodNode target = method(levelChunk, route.get(0), route.get(1));
+            MethodNode target = TestAsm.uniqueMethod(levelChunk, route.get(0), route.get(1));
             MethodNode wrapper = generatedMethod(levelChunk, route.get(2));
             assertEquals(1, generatedCallCount(target, levelChunk.name, route.get(2)),
                     route.get(0) + " must enter the writer-start mark once");
@@ -3863,31 +3729,23 @@ class FullModpackMixinExportVerifierTest {
             int original = callIndex(wrapper, OPERATION, "call", OPERATION_CALL_DESC);
             assertTrue(mark >= 0 && original > mark,
                     route.get(0) + " must invalidate before final transformed original");
-            assertEquals(1, callCountByName(wrapper,
-                    CHUNK_WRITE_ENQUEUE_FENCE, "markWriteStart"));
-            assertEquals(0, callCountByName(wrapper,
-                    CHUNK_WRITE_ENQUEUE_FENCE, "beginWrite"));
-            assertEquals(0, callCountByName(wrapper,
-                    CHUNK_WRITE_ENQUEUE_FENCE, "endWrite"));
-            assertEquals(0, callCountByName(wrapper,
-                    "java/util/concurrent/locks/ReentrantLock", "lock"));
+            assertEquals(1, TestAsm.callCount(wrapper, CHUNK_WRITE_ENQUEUE_FENCE, "markWriteStart"));
+            assertEquals(0, TestAsm.callCount(wrapper, CHUNK_WRITE_ENQUEUE_FENCE, "beginWrite"));
+            assertEquals(0, TestAsm.callCount(wrapper, CHUNK_WRITE_ENQUEUE_FENCE, "endWrite"));
+            assertEquals(0, TestAsm.callCount(wrapper, "java/util/concurrent/locks/ReentrantLock", "lock"));
             assertEquals(0, wrapper.access & Opcodes.ACC_SYNCHRONIZED);
             assertEquals(0, opcodeCount(wrapper, Opcodes.MONITORENTER));
             assertEquals(0, opcodeCount(wrapper, Opcodes.MONITOREXIT),
                     route.get(0) + " body/callbacks must own no chunk fence");
         }
 
-        MethodNode reserveSurface = method(levelChunk,
-                "fabrolia$tryReserveFullChunkEnqueue", "(J)Z");
-        MethodNode releaseSurface = method(levelChunk,
-                "fabrolia$releaseFullChunkEnqueue", "(J)V");
-        assertEquals(1, callCountByName(reserveSurface,
-                CHUNK_WRITE_ENQUEUE_FENCE, "tryReserveEnqueue"));
-        assertEquals(1, callCountByName(releaseSurface,
-                CHUNK_WRITE_ENQUEUE_FENCE, "releaseEnqueue"));
+        MethodNode reserveSurface = TestAsm.uniqueMethod(levelChunk, "fabrolia$tryReserveFullChunkEnqueue", "(J)Z");
+        MethodNode releaseSurface = TestAsm.uniqueMethod(levelChunk, "fabrolia$releaseFullChunkEnqueue", "(J)V");
+        assertEquals(1, TestAsm.callCount(reserveSurface, CHUNK_WRITE_ENQUEUE_FENCE, "tryReserveEnqueue"));
+        assertEquals(1, TestAsm.callCount(releaseSurface, CHUNK_WRITE_ENQUEUE_FENCE, "releaseEnqueue"));
 
-        MethodNode markWrite = method(fence, "markWriteStart", "()V");
-        MethodNode tryReserve = method(fence, "tryReserveEnqueue", "(J)Z");
+        MethodNode markWrite = TestAsm.uniqueMethod(fence, "markWriteStart", "()V");
+        MethodNode tryReserve = TestAsm.uniqueMethod(fence, "tryReserveEnqueue", "(J)Z");
         int markLock = callIndexByName(markWrite,
                 "java/util/concurrent/locks/ReentrantLock", "lock");
         int generation = fieldIndex(markWrite, Opcodes.PUTFIELD,
@@ -3896,21 +3754,16 @@ class FullModpackMixinExportVerifierTest {
                 "java/util/concurrent/locks/ReentrantLock", "unlock", "()V");
         assertTrue(markLock >= 0 && generation > markLock && markUnlock > generation);
         assertTrue(markWrite.tryCatchBlocks.size() >= 1);
-        assertEquals(1, callCountByName(markWrite,
-                "java/util/concurrent/locks/ReentrantLock", "lock"));
-        assertTrue(callCountByName(markWrite,
-                "java/util/concurrent/locks/ReentrantLock", "unlock") >= 2);
+        assertEquals(1, TestAsm.callCount(markWrite, "java/util/concurrent/locks/ReentrantLock", "lock"));
+        assertTrue(TestAsm.callCount(markWrite, "java/util/concurrent/locks/ReentrantLock", "unlock") >= 2);
         assertFalse(fence.methods.stream().anyMatch(candidate ->
                         candidate.name.equals("beginWrite") || candidate.name.equals("endWrite")),
                 "deployed fence must expose no full-body writer lock API");
-        assertEquals(1, callCountByName(tryReserve,
-                "java/util/concurrent/locks/ReentrantLock", "tryLock"));
-        assertEquals(0, callCountByName(tryReserve,
-                "java/util/concurrent/locks/ReentrantLock", "lock"),
+        assertEquals(1, TestAsm.callCount(tryReserve, "java/util/concurrent/locks/ReentrantLock", "tryLock"));
+        assertEquals(0, TestAsm.callCount(tryReserve, "java/util/concurrent/locks/ReentrantLock", "lock"),
                 "physical Main must never wait behind an island chunk writer");
 
-        MethodNode enqueue = method(reservation, "admitAfterBatchOffer",
-                "()L" + CHUNK_DELIVERY_ENQUEUE_RESULT + ";");
+        MethodNode enqueue = TestAsm.uniqueMethod(reservation, "admitAfterBatchOffer", "()L" + CHUNK_DELIVERY_ENQUEUE_RESULT + ";");
         int recGate = fieldIndex(enqueue, Opcodes.GETFIELD,
                 CHUNK_DELIVERY_REC, "transportRetireGate", "Ljava/lang/Object;");
         int retireMonitor = opcodeIndexAfter(enqueue, Opcodes.MONITORENTER, recGate);
@@ -3929,30 +3782,21 @@ class FullModpackMixinExportVerifierTest {
                 "Rec gate -> exact generation reserve -> provisional ADMITTED/exposure -> release");
         assertEquals(1, opcodeCount(enqueue, Opcodes.MONITORENTER));
         assertTrue(opcodeCount(enqueue, Opcodes.MONITOREXIT) >= 2);
-        assertTrue(callCountByName(enqueue, CHUNK_DELIVERY,
-                        "publishFatalPreserving") >= 2,
+        assertTrue(TestAsm.callCount(enqueue, CHUNK_DELIVERY, "publishFatalPreserving") >= 2,
                 "admission/release failures must select and rethrow exact W");
-        assertEquals(0, callCountByName(enqueue,
-                "com/axalotl/fabrolia/common/regions/IslandCommands", "mainClaim"));
-        assertEquals(0, callCountByName(enqueue,
-                "com/axalotl/fabrolia/common/regions/IslandCommands", "mainClaimScoped"));
-        MethodNode commitRefs = method(reservation,
-                "releaseReservationReference", "()V");
-        MethodNode rollbackRefs = method(reservation, "rollback", "()V");
-        MethodNode abandonRefs = method(reservation, "abandonCancelled", "()V");
-        assertEquals(1, callCountByName(commitRefs,
-                "java/util/concurrent/atomic/AtomicInteger", "decrementAndGet"));
-        assertEquals(1, callCountByName(rollbackRefs,
-                CHUNK_DELIVERY_RESERVATION, "releaseReservationReference"));
-        assertEquals(1, callCountByName(rollbackRefs, CHUNK_DELIVERY_REC, "cas"));
-        assertEquals(1, callCountByName(abandonRefs,
-                CHUNK_DELIVERY_RESERVATION, "releaseReservationReference"));
-        MethodNode terminalize = method(reservation, "terminalizeFailure", "()V");
-        assertEquals(1, callCountByName(terminalize,
-                CHUNK_DELIVERY_RESERVATION, "releaseReservationReference"));
+        assertEquals(0, TestAsm.callCount(enqueue, "com/axalotl/fabrolia/common/regions/IslandCommands", "mainClaim"));
+        assertEquals(0, TestAsm.callCount(enqueue, "com/axalotl/fabrolia/common/regions/IslandCommands", "mainClaimScoped"));
+        MethodNode commitRefs = TestAsm.uniqueMethod(reservation, "releaseReservationReference", "()V");
+        MethodNode rollbackRefs = TestAsm.uniqueMethod(reservation, "rollback", "()V");
+        MethodNode abandonRefs = TestAsm.uniqueMethod(reservation, "abandonCancelled", "()V");
+        assertEquals(1, TestAsm.callCount(commitRefs, "java/util/concurrent/atomic/AtomicInteger", "decrementAndGet"));
+        assertEquals(1, TestAsm.callCount(rollbackRefs, CHUNK_DELIVERY_RESERVATION, "releaseReservationReference"));
+        assertEquals(1, TestAsm.callCount(rollbackRefs, CHUNK_DELIVERY_REC, "cas"));
+        assertEquals(1, TestAsm.callCount(abandonRefs, CHUNK_DELIVERY_RESERVATION, "releaseReservationReference"));
+        MethodNode terminalize = TestAsm.uniqueMethod(reservation, "terminalizeFailure", "()V");
+        assertEquals(1, TestAsm.callCount(terminalize, CHUNK_DELIVERY_RESERVATION, "releaseReservationReference"));
 
-        method(publication, "runPublished",
-                "(L" + FABROLIA_FULL_CHUNK_PUBLISHER + "$PacketSender;)V");
+        TestAsm.uniqueMethod(publication, "runPublished", "(L" + FABROLIA_FULL_CHUNK_PUBLISHER + "$PacketSender;)V");
         MethodNode fullPacketStage = publication.methods.stream()
                 .filter(candidate -> candidate.name.contains("lambda$runPublished"))
                 .filter(candidate -> fieldCount(candidate, Opcodes.GETFIELD,
@@ -3970,9 +3814,7 @@ class FullModpackMixinExportVerifierTest {
 
         verifyChunkTransportRetirementComposition(sender, serverCommon, delivery, rec);
 
-        MethodNode publish = method(serverCommon,
-                "fabrolia$enqueueFullChunkBatch",
-                "(L" + FABROLIA_FULL_CHUNK_PUBLISHER
+        MethodNode publish = TestAsm.uniqueMethod(serverCommon, "fabrolia$enqueueFullChunkBatch", "(L" + FABROLIA_FULL_CHUNK_PUBLISHER
                         + "$FullChunkBatchPublication;)V");
         int physicalMain = callIndexByName(publish, PLAYER_TICKS,
                 "isPhysicalServerThread");
@@ -3982,20 +3824,18 @@ class FullModpackMixinExportVerifierTest {
                 "publication may not hold the listener monitor");
         assertTrue(physicalMain >= 0 && queueTask > physicalMain,
                 "deployed publication must assert physical Main before task admission");
-        assertEquals(0, callCountByName(publish, SERVER_COMMON_LISTENER, "send"),
+        assertEquals(0, TestAsm.callCount(publish, SERVER_COMMON_LISTENER, "send"),
                 "public listener send must never execute in the LevelChunk critical section");
         List<MethodNode> deferred = serverCommon.methods.stream()
                 .filter(candidate -> candidate.name.contains(
                         "lambda$fabrolia$enqueueFullChunkBatch"))
-                .filter(candidate -> callCountByName(candidate,
-                        FABROLIA_FULL_CHUNK_PUBLISHER
+                .filter(candidate -> TestAsm.callCount(candidate, FABROLIA_FULL_CHUNK_PUBLISHER
                                 + "$FullChunkBatchPublication", "runPublished") == 1)
                 .toList();
         assertEquals(1, deferred.size(),
                 "exactly one deferred task must enter the delivery receipt");
 
-        MethodNode eventLoop = method(connection,
-                "fabrolia$enqueueEventLoopTask", "(Ljava/lang/Runnable;)V");
+        MethodNode eventLoop = TestAsm.uniqueMethod(connection, "fabrolia$enqueueEventLoopTask", "(Ljava/lang/Runnable;)V");
         assertEquals(0, eventLoop.access & Opcodes.ACC_SYNCHRONIZED,
                 "event-loop publication may not hold the Connection monitor");
         int selectLoop = callIndexByName(eventLoop,
@@ -4004,28 +3844,23 @@ class FullModpackMixinExportVerifierTest {
                 REGION_SCHEDULER, "executeTrackedExternal");
         assertTrue(selectLoop >= 0 && tracked > selectLoop,
                 "deployed transport must reserve its generation before EventLoop visibility");
-        assertEquals(0, callCountByName(eventLoop,
-                "io/netty/channel/EventLoop", "execute"),
+        assertEquals(0, TestAsm.callCount(eventLoop, "io/netty/channel/EventLoop", "execute"),
                 "deployed transport may not reacquire a root permit after Netty delay");
-        assertEquals(0, callCountByName(eventLoop, CONNECTION, "send"));
-        assertEquals(0, callCountByName(eventLoop, CONNECTION, "flushQueue"));
+        assertEquals(0, TestAsm.callCount(eventLoop, CONNECTION, "send"));
+        assertEquals(0, TestAsm.callCount(eventLoop, CONNECTION, "flushQueue"));
         assertEquals(0, opcodeCount(eventLoop, Opcodes.MONITORENTER));
         assertEquals(0, opcodeCount(eventLoop, Opcodes.MONITOREXIT));
 
         MethodNode eventLoopBody = connection.methods.stream()
                 .filter(candidate -> candidate.name.contains(
                         "lambda$fabrolia$enqueueEventLoopTask"))
-                .filter(candidate -> callCountByName(
-                        candidate, "java/lang/Runnable", "run") == 1)
+                .filter(candidate -> TestAsm.callCount(candidate, "java/lang/Runnable", "run") == 1)
                 .findFirst().orElseThrow();
-        assertEquals(1, callCountByName(
-                eventLoopBody, ISLAND_COMMANDS, "publishAndPropagate"));
+        assertEquals(1, TestAsm.callCount(eventLoopBody, ISLAND_COMMANDS, "publishAndPropagate"));
 
-        MethodNode deliverySend = method(delivery, "sendNextChunks",
-                "(Lnet/minecraft/server/level/ServerPlayer;"
+        MethodNode deliverySend = TestAsm.uniqueMethod(delivery, "sendNextChunks", "(Lnet/minecraft/server/level/ServerPlayer;"
                         + "Lnet/minecraft/server/level/ServerLevel;I)I");
-        assertEquals(1, callCountByName(deliverySend,
-                CHUNK_DELIVERY_BATCH_PUBLICATION, "publish"));
+        assertEquals(1, TestAsm.callCount(deliverySend, CHUNK_DELIVERY_BATCH_PUBLICATION, "publish"));
         assertEquals(0, fieldCount(deliverySend, Opcodes.GETFIELD,
                 CHUNK_DELIVERY + "$Entry", "packet",
                 "Lnet/minecraft/network/protocol/game/ClientboundLevelChunkWithLightPacket;"),
@@ -4035,8 +3870,7 @@ class FullModpackMixinExportVerifierTest {
     /** Final target+artifact proof for full/Forget/successor lifecycle ordering. */
     private static void verifyChunkTransportRetirementComposition(
             ClassNode sender, ClassNode serverCommon, ClassNode delivery, ClassNode rec) {
-        MethodNode retire = method(delivery, "retire",
-                "(L" + CHUNK_DELIVERY_REC + ";L" + CHUNK_DELIVERY + "$St;)Z");
+        MethodNode retire = TestAsm.uniqueMethod(delivery, "retire", "(L" + CHUNK_DELIVERY_REC + ";L" + CHUNK_DELIVERY + "$St;)Z");
         int retireGate = fieldIndex(retire, Opcodes.GETFIELD,
                 CHUNK_DELIVERY_REC, "transportRetireGate", "Ljava/lang/Object;");
         int retireMonitor = opcodeIndexAfter(retire, Opcodes.MONITORENTER, retireGate);
@@ -4046,21 +3880,16 @@ class FullModpackMixinExportVerifierTest {
                         && exposureRead > retireMonitor,
                 "retirement must snapshot exact client exposure under one Rec gate");
         assertEquals(1, opcodeCount(retire, Opcodes.MONITORENTER));
-        assertEquals(0, callCountByName(retire,
-                FABROLIA_FULL_CHUNK_PUBLISHER, "fabrolia$enqueueFullChunkBatch"));
-        assertEquals(0, callCountByName(retire,
-                FABROLIA_CHUNK_FORGET_PUBLISHER, "fabrolia$enqueueChunkForget"));
+        assertEquals(0, TestAsm.callCount(retire, FABROLIA_FULL_CHUNK_PUBLISHER, "fabrolia$enqueueFullChunkBatch"));
+        assertEquals(0, TestAsm.callCount(retire, FABROLIA_CHUNK_FORGET_PUBLISHER, "fabrolia$enqueueChunkForget"));
 
-        MethodNode track = method(delivery, "track",
-                "(Lnet/minecraft/server/level/ServerPlayer;"
+        MethodNode track = TestAsm.uniqueMethod(delivery, "track", "(Lnet/minecraft/server/level/ServerPlayer;"
                         + "Lnet/minecraft/world/level/chunk/LevelChunk;)V");
-        assertEquals(1, callCountByName(track,
-                CHUNK_DELIVERY + "Records", "compute"));
-        assertEquals(0, callCountByName(track,
-                "java/util/concurrent/ConcurrentHashMap", "put"));
+        assertEquals(1, TestAsm.callCount(track, CHUNK_DELIVERY + "Records", "compute"));
+        assertEquals(0, TestAsm.callCount(track, "java/util/concurrent/ConcurrentHashMap", "put"));
         MethodNode trackTransaction = uniqueMethod(delivery,
                 candidate -> candidate.name.contains("lambda$track")
-                        && callCountByName(candidate, CHUNK_DELIVERY, "retire") == 1,
+                        && TestAsm.callCount(candidate, CHUNK_DELIVERY, "retire") == 1,
                 "same-key old-Rec replacement transaction");
         int replaceRetire = callIndexByName(trackTransaction, CHUNK_DELIVERY, "retire");
         int exposureTransfer = fieldIndexAfter(trackTransaction, Opcodes.PUTFIELD,
@@ -4068,16 +3897,13 @@ class FullModpackMixinExportVerifierTest {
         assertTrue(exposureTransfer > replaceRetire,
                 "successor publication must inherit exact old client exposure");
 
-        MethodNode untrack = method(delivery, "untrack",
-                "(Lnet/minecraft/server/level/ServerPlayer;J"
+        MethodNode untrack = TestAsm.uniqueMethod(delivery, "untrack", "(Lnet/minecraft/server/level/ServerPlayer;J"
                         + "Lnet/minecraft/world/level/ChunkPos;)Z");
-        assertEquals(1, callCountByName(untrack,
-                CHUNK_DELIVERY + "Records", "compute"));
-        assertEquals(0, callCountByName(untrack,
-                "java/util/concurrent/ConcurrentHashMap", "remove"));
+        assertEquals(1, TestAsm.callCount(untrack, CHUNK_DELIVERY + "Records", "compute"));
+        assertEquals(0, TestAsm.callCount(untrack, "java/util/concurrent/ConcurrentHashMap", "remove"));
         MethodNode dropTransaction = uniqueMethod(delivery,
                 candidate -> candidate.name.contains("lambda$untrack")
-                        && callCountByName(candidate, CHUNK_DELIVERY, "retire") == 1,
+                        && TestAsm.callCount(candidate, CHUNK_DELIVERY, "retire") == 1,
                 "same-key retirement/Forget transaction");
         int dropRetire = callIndexByName(dropTransaction, CHUNK_DELIVERY, "retire");
         int forgetOffer = callIndexAfter(dropTransaction,
@@ -4086,15 +3912,14 @@ class FullModpackMixinExportVerifierTest {
                         + "ClientboundForgetLevelChunkPacket;)V", dropRetire);
         assertTrue(forgetOffer > dropRetire,
                 "old Rec must retire and offer Forget before its CHM key is released");
-        assertEquals(0, callCountByName(dropTransaction,
-                SERVER_COMMON_LISTENER, "send"));
-        assertEquals(0, callCountByName(dropTransaction, CONNECTION, "send"));
+        assertEquals(0, TestAsm.callCount(dropTransaction, SERVER_COMMON_LISTENER, "send"));
+        assertEquals(0, TestAsm.callCount(dropTransaction, CONNECTION, "send"));
 
         MethodNode markHandler = generatedMethod(sender, "$fabrolia$track");
         MethodNode dropHandler = generatedMethod(sender, "$fabrolia$untrack");
         MethodNode sendHandler = generatedMethod(sender, "$fabrolia$send");
-        assertEquals(1, callCountByName(markHandler, CHUNK_DELIVERY, "track"));
-        assertEquals(1, callCountByName(dropHandler, CHUNK_DELIVERY, "untrack"));
+        assertEquals(1, TestAsm.callCount(markHandler, CHUNK_DELIVERY, "track"));
+        assertEquals(1, TestAsm.callCount(dropHandler, CHUNK_DELIVERY, "untrack"));
         assertEquals(1, callCount(markHandler,
                 "org/spongepowered/asm/mixin/injection/callback/CallbackInfo",
                 "cancel", "()V"));
@@ -4105,17 +3930,14 @@ class FullModpackMixinExportVerifierTest {
                 "org/spongepowered/asm/mixin/injection/callback/CallbackInfo",
                 "cancel", "()V"));
         assertCancelledBeforePendingMirror(sender,
-                method(sender, "markChunkPendingToSend",
-                        "(Lnet/minecraft/world/level/chunk/LevelChunk;)V"),
+                TestAsm.uniqueMethod(sender, "markChunkPendingToSend", "(Lnet/minecraft/world/level/chunk/LevelChunk;)V"),
                 markHandler);
         assertCancelledBeforePendingMirror(sender,
-                method(sender, "dropChunk",
-                        "(Lnet/minecraft/server/level/ServerPlayer;"
+                TestAsm.uniqueMethod(sender, "dropChunk", "(Lnet/minecraft/server/level/ServerPlayer;"
                                 + "Lnet/minecraft/world/level/ChunkPos;)V"),
                 dropHandler);
         assertCancelledBeforePendingMirror(sender,
-                method(sender, "sendNextChunks",
-                        "(Lnet/minecraft/server/level/ServerPlayer;)V"),
+                TestAsm.uniqueMethod(sender, "sendNextChunks", "(Lnet/minecraft/server/level/ServerPlayer;)V"),
                 sendHandler);
         assertEquals(1, callCount(sendHandler, CHUNK_DELIVERY, "sendNextChunks",
                 "(Lnet/minecraft/server/level/ServerPlayer;"
@@ -4136,21 +3958,16 @@ class FullModpackMixinExportVerifierTest {
         assertTrue(unexpectedPendingConsumers.isEmpty(),
                 "unexpected transformed pendingChunks consumer: "
                         + unexpectedPendingConsumers);
-        MethodNode collect = method(sender, "collectChunksToSend",
-                "(Lnet/minecraft/server/level/ChunkMap;"
+        MethodNode collect = TestAsm.uniqueMethod(sender, "collectChunksToSend", "(Lnet/minecraft/server/level/ChunkMap;"
                         + "Lnet/minecraft/world/level/ChunkPos;)Ljava/util/List;");
         assertEquals(1, sender.methods.stream().mapToInt(candidate ->
                         callCount(candidate, sender.name, collect.name, collect.desc)).sum(),
                 "the dead vanilla collector may remain reachable only from cancelled sendNextChunks");
 
-        MethodNode forgetPublisher = method(serverCommon,
-                "fabrolia$enqueueChunkForget",
-                "(Lnet/minecraft/network/protocol/game/"
+        MethodNode forgetPublisher = TestAsm.uniqueMethod(serverCommon, "fabrolia$enqueueChunkForget", "(Lnet/minecraft/network/protocol/game/"
                         + "ClientboundForgetLevelChunkPacket;)V");
-        assertEquals(1, callCountByName(forgetPublisher,
-                FABROLIA_FULL_CHUNK_PUBLISHER + "$PublicationReceipt", "publish"));
-        assertEquals(0, callCountByName(forgetPublisher,
-                SERVER_COMMON_LISTENER, "send"));
+        assertEquals(1, TestAsm.callCount(forgetPublisher, FABROLIA_FULL_CHUNK_PUBLISHER + "$PublicationReceipt", "publish"));
+        assertEquals(0, TestAsm.callCount(forgetPublisher, SERVER_COMMON_LISTENER, "send"));
         List<MethodNode> deferredForgets = serverCommon.methods.stream()
                 .filter(candidate -> candidate.name.contains(
                         "lambda$fabrolia$enqueueChunkForget"))
@@ -4178,7 +3995,7 @@ class FullModpackMixinExportVerifierTest {
     /** Entity block-state cache never holds its publication monitor across a world lookup. */
     private static void verifyInBlockStateCacheComposition(ClassNode entity) {
         String blockState = "Lnet/minecraft/world/level/block/state/BlockState;";
-        MethodNode getter = method(entity, "getInBlockState", "()" + blockState);
+        MethodNode getter = TestAsm.uniqueMethod(entity, "getInBlockState", "()" + blockState);
         int firstMonitor = opcodeIndex(getter, Opcodes.MONITORENTER);
         int hitRead = fieldIndex(getter, Opcodes.GETFIELD, entity.name,
                 "inBlockState", blockState);
@@ -4232,8 +4049,7 @@ class FullModpackMixinExportVerifierTest {
                 "Lithium's pre-publication field observation must be replaced before indexing");
         assertEquals(1, generatedCallCount(
                 lithiumObserver, entity.name, "$fabrolia$conservativeLithiumCacheState"));
-        MethodNode cachedGetter = method(entity, "lithium$getCachedFeetBlockState",
-                "()" + blockState);
+        MethodNode cachedGetter = TestAsm.uniqueMethod(entity, "lithium$getCachedFeetBlockState", "()" + blockState);
         int cachedRead = fieldIndex(cachedGetter, Opcodes.GETFIELD, entity.name,
                 "inBlockState", blockState);
         int cachedConservative = generatedCallIndex(
@@ -4287,7 +4103,7 @@ class FullModpackMixinExportVerifierTest {
                                                    String targetName,
                                                    String targetDesc,
                                                    String handlerSuffix) {
-        MethodNode target = method(owner, targetName, targetDesc);
+        MethodNode target = TestAsm.uniqueMethod(owner, targetName, targetDesc);
         MethodNode handler = generatedMethod(owner, "$" + handlerSuffix);
         assertEquals(1, callCount(target, owner.name, handler.name, handler.desc),
                 targetName + targetDesc + " must route through " + handler.name);
@@ -4301,7 +4117,7 @@ class FullModpackMixinExportVerifierTest {
                                                           String targetName,
                                                           String targetDesc,
                                                           String handlerSuffix) {
-        MethodNode target = method(owner, targetName, targetDesc);
+        MethodNode target = TestAsm.uniqueMethod(owner, targetName, targetDesc);
         MethodNode handler = uniqueMethod(owner, candidate ->
                         candidate.name.endsWith(handlerSuffix)
                                 && candidate.desc.contains("L" + OPERATION + ";"),
@@ -4318,7 +4134,7 @@ class FullModpackMixinExportVerifierTest {
                                                                String targetName,
                                                                String targetDesc,
                                                                String handlerSuffix) {
-        MethodNode target = method(owner, targetName, targetDesc);
+        MethodNode target = TestAsm.uniqueMethod(owner, targetName, targetDesc);
         MethodNode handler = uniqueMethod(owner, candidate ->
                         candidate.name.endsWith(handlerSuffix)
                                 && candidate.desc.contains("L" + OPERATION + ";")
@@ -4337,7 +4153,7 @@ class FullModpackMixinExportVerifierTest {
     private static MethodNode assertConditionalPlayerMoveOperationRoute(
             ClassNode owner, String targetName, String targetDesc,
             String handlerSuffix) {
-        MethodNode target = method(owner, targetName, targetDesc);
+        MethodNode target = TestAsm.uniqueMethod(owner, targetName, targetDesc);
         MethodNode handler = uniqueMethod(owner, candidate ->
                         candidate.name.endsWith(handlerSuffix)
                                 && candidate.desc.contains("L" + OPERATION + ";")
@@ -4425,7 +4241,7 @@ class FullModpackMixinExportVerifierTest {
                         "(Lnet/minecraft/core/SectionPos;)Lnet/minecraft/core/SectionPos;"),
                 List.of("ignoredOr", "(Z)Z"),
                 List.of("skipOr", "(Z)Z"))) {
-            MethodNode method = method(snapshot, api.get(0), api.get(1));
+            MethodNode method = TestAsm.uniqueMethod(snapshot, api.get(0), api.get(1));
             assertTrue((method.access & Opcodes.ACC_PUBLIC) != 0
                             && (method.access & Opcodes.ACC_STATIC) != 0,
                     api.get(0) + " must remain a public static cross-package seam");
@@ -4436,8 +4252,7 @@ class FullModpackMixinExportVerifierTest {
     }
 
     private static void verifyServerCommonFlush(ClassNode listener) {
-        MethodNode send = method(listener, "send",
-                "(Lnet/minecraft/network/protocol/Packet;"
+        MethodNode send = TestAsm.uniqueMethod(listener, "send", "(Lnet/minecraft/network/protocol/Packet;"
                         + "Lio/netty/channel/ChannelFutureListener;)V");
         assertEquals(1, callCount(send, MINECRAFT_SERVER, "isSameThread", "()Z"));
         assertEquals(0, generatedCallCount(send, listener.name,
@@ -4450,8 +4265,8 @@ class FullModpackMixinExportVerifierTest {
         String onDisconnectDesc =
                 "(Lnet/minecraft/network/DisconnectionDetails;)V";
 
-        MethodNode duplicateLoginKill = method(fake, "kill", componentDesc);
-        MethodNode scheduledKill = method(fake, "lambda$kill$0", componentDesc);
+        MethodNode duplicateLoginKill = TestAsm.uniqueMethod(fake, "kill", componentDesc);
+        MethodNode scheduledKill = TestAsm.uniqueMethod(fake, "lambda$kill$0", componentDesc);
         assertEquals(1, callCount(duplicateLoginKill, SERVER_GAME_LISTENER,
                 "onDisconnect", onDisconnectDesc),
                 "duplicate-login teardown must reach the listener-wide terminal scope");
@@ -4467,7 +4282,7 @@ class FullModpackMixinExportVerifierTest {
                 "callsite-specific disconnect wrappers would nest the global listener scope");
 
 
-        MethodNode tick = method(fake, "tick", "()V");
+        MethodNode tick = TestAsm.uniqueMethod(fake, "tick", "()V");
         int physicalTick = callIndex(tick, MINECRAFT_SERVER, "getTickCount", "()I");
         int logicalTick = generatedCallIndex(tick, fake.name,
                 "$fabrolia$islandLogicalTick");
@@ -4545,12 +4360,9 @@ class FullModpackMixinExportVerifierTest {
                 "com/axalotl/fabrolia/common/regions/FailStops", "mergeFailureCapped");
         int cleanupWinner = callIndexByName(playerLease,
                 REGION_SCHEDULER, "publishFatalAndSelectWinner");
-        int cleanupMerges = callCountByName(playerLease,
-                "com/axalotl/fabrolia/common/regions/FailStops", "mergeFailureCapped");
-        int winnerSelections = callCountByName(playerLease,
-                REGION_SCHEDULER, "publishFatalAndSelectWinner");
-        assertEquals(1, callCountByName(playerLease,
-                REGION_SCHEDULER, "commitSuccessIfHealthy"));
+        int cleanupMerges = TestAsm.callCount(playerLease, "com/axalotl/fabrolia/common/regions/FailStops", "mergeFailureCapped");
+        int winnerSelections = TestAsm.callCount(playerLease, REGION_SCHEDULER, "publishFatalAndSelectWinner");
+        assertEquals(1, TestAsm.callCount(playerLease, REGION_SCHEDULER, "commitSuccessIfHealthy"));
         assertTrue(winnerSelections > 0 && winnerSelections == cleanupMerges + 2,
                 "cleanup merges reselect W; body and final success-cut catches select it "
                         + "without merging behind entered vanilla P");
@@ -4561,18 +4373,14 @@ class FullModpackMixinExportVerifierTest {
         MethodNode place = uniqueMethod(playerList,
                 candidate -> candidate.name.contains(
                         "fabrolia$leasePlayerSessionPublication")
-                        && callCountByName(candidate, PLAYER_LIST,
-                        "fabrolia$withPlayerLifecycleLease") == 1,
+                        && TestAsm.callCount(candidate, PLAYER_LIST, "fabrolia$withPlayerLifecycleLease") == 1,
                 "transformed placeNewPlayer lifecycle wrapper");
         MethodNode respawn = uniqueMethod(playerList,
                 candidate -> candidate.name.contains("fabrolia$leasePlayerRespawn")
-                        && callCountByName(candidate, PLAYER_LIST,
-                        "fabrolia$withPlayerLifecycleLease") == 1,
+                        && TestAsm.callCount(candidate, PLAYER_LIST, "fabrolia$withPlayerLifecycleLease") == 1,
                 "transformed respawn lifecycle wrapper");
-        assertEquals(1, callCountByName(place, PLAYER_LIST,
-                "fabrolia$withPlayerLifecycleLease"));
-        assertEquals(1, callCountByName(respawn, PLAYER_LIST,
-                "fabrolia$withPlayerLifecycleLease"));
+        assertEquals(1, TestAsm.callCount(place, PLAYER_LIST, "fabrolia$withPlayerLifecycleLease"));
+        assertEquals(1, TestAsm.callCount(respawn, PLAYER_LIST, "fabrolia$withPlayerLifecycleLease"));
     }
 
     private static void verifyCarpetMutationRouter(ClassNode router) {
@@ -4582,7 +4390,7 @@ class FullModpackMixinExportVerifierTest {
         assertTrue((router.access & Opcodes.ACC_PUBLIC) != 0,
                 "cross-package Carpet mutation router must be ACC_PUBLIC");
 
-        MethodNode route = method(router, "route", CARPET_MUTATION_ROUTE_DESC);
+        MethodNode route = TestAsm.uniqueMethod(router, "route", CARPET_MUTATION_ROUTE_DESC);
         assertTrue((route.access & Opcodes.ACC_PUBLIC) != 0,
                 "cross-package Carpet mutation route must be ACC_PUBLIC");
         assertTrue((route.access & Opcodes.ACC_STATIC) != 0,
@@ -4592,7 +4400,7 @@ class FullModpackMixinExportVerifierTest {
     private static void verifyCarpetCommandA5(ClassNode command) {
         String manipulateDesc = "(Lcom/mojang/brigadier/context/CommandContext;"
                 + "Ljava/util/function/Consumer;)I";
-        MethodNode manipulate = method(command, "manipulate", manipulateDesc);
+        MethodNode manipulate = TestAsm.uniqueMethod(command, "manipulate", manipulateDesc);
         assertEquals(1, generatedCallFamilyCount(manipulate, command.name,
                 "$fabrolia$routeActionPackMutation"));
         assertEquals(0, callCount(manipulate, "java/util/function/Consumer", "accept",
@@ -4617,7 +4425,7 @@ class FullModpackMixinExportVerifierTest {
                 "(Ljava/lang/Object;)V"));
 
         String killDesc = "(Lcom/mojang/brigadier/context/CommandContext;)I";
-        MethodNode kill = method(command, "kill", killDesc);
+        MethodNode kill = TestAsm.uniqueMethod(command, "kill", killDesc);
         assertEquals(1, generatedCallCount(kill, command.name,
                 "$fabrolia$routeFakeKill"));
         assertEquals(0, callCount(kill, SERVER_PLAYER, "kill",
@@ -4640,7 +4448,7 @@ class FullModpackMixinExportVerifierTest {
             ClassNode threadValue) {
         String valueDesc = "()Lcarpet/script/value/Value;";
 
-        MethodNode join = method(threadValue, "join", valueDesc);
+        MethodNode join = TestAsm.uniqueMethod(threadValue, "join", valueDesc);
         MethodInsnNode joinGuardDispatch = generatedHandlerCall(
                 join, threadValue, "$guardJoin");
         int joinGuard = callIndex(join, threadValue.name,
@@ -4655,11 +4463,10 @@ class FullModpackMixinExportVerifierTest {
         assertTrue(joinGuard >= 0 && taskFuture > joinGuard && futureGet > taskFuture,
                 "ThreadValue.join must run its HEAD guard before reading and blocking on "
                         + "the original taskFuture");
-        verifyCarpetBlockingWaitHandler(method(threadValue,
-                        joinGuardDispatch.name, joinGuardDispatch.desc),
+        verifyCarpetBlockingWaitHandler(TestAsm.uniqueMethod(threadValue, joinGuardDispatch.name, joinGuardDispatch.desc),
                 "ThreadValue.join");
 
-        MethodNode typedNext = method(threadValue, "next", valueDesc);
+        MethodNode typedNext = TestAsm.uniqueMethod(threadValue, "next", valueDesc);
         MethodInsnNode awaitGuardDispatch = generatedHandlerCall(
                 typedNext, threadValue, "$guardAwait");
         int awaitGuard = callIndex(typedNext, threadValue.name,
@@ -4672,11 +4479,10 @@ class FullModpackMixinExportVerifierTest {
         assertTrue(awaitGuard >= 0 && coState > awaitGuard && dequeWait > coState,
                 "typed ThreadValue.next must run its HEAD guard before entering the "
                         + "original coroutine queue wait");
-        verifyCarpetBlockingWaitHandler(method(threadValue,
-                        awaitGuardDispatch.name, awaitGuardDispatch.desc),
+        verifyCarpetBlockingWaitHandler(TestAsm.uniqueMethod(threadValue, awaitGuardDispatch.name, awaitGuardDispatch.desc),
                 "typed ThreadValue.next");
 
-        MethodNode bridgeNext = method(threadValue, "next", "()Ljava/lang/Object;");
+        MethodNode bridgeNext = TestAsm.uniqueMethod(threadValue, "next", "()Ljava/lang/Object;");
         assertEquals(1, callCount(bridgeNext, threadValue.name,
                 "next", valueDesc),
                 "the Iterator bridge must delegate exactly once to guarded typed next");
@@ -4726,7 +4532,7 @@ class FullModpackMixinExportVerifierTest {
                 "transformed PoiSection must expose the cached snapshot duck");
 
         String rootConstructorDesc = "(Ljava/lang/Runnable;ZLjava/util/List;)V";
-        MethodNode rootConstructor = method(poi, "<init>", rootConstructorDesc);
+        MethodNode rootConstructor = TestAsm.uniqueMethod(poi, "<init>", rootConstructorDesc);
         int recordsInitialization = fieldIndex(rootConstructor, Opcodes.PUTFIELD,
                 poi.name, "records",
                 "Lit/unimi/dsi/fastutil/shorts/Short2ObjectMap;");
@@ -4765,8 +4571,7 @@ class FullModpackMixinExportVerifierTest {
                         && initialRelease > initialCapture,
                 "constructor publication must execute completely inside the section monitor");
 
-        MethodNode publisher = method(poi,
-                "fabrolia$publishReadSnapshotLocked", "()V");
+        MethodNode publisher = TestAsm.uniqueMethod(poi, "fabrolia$publishReadSnapshotLocked", "()V");
         assertEquals(0, publisher.access & Opcodes.ACC_SYNCHRONIZED);
         assertEquals(0, opcodeCount(publisher, Opcodes.MONITORENTER));
         assertEquals(0, opcodeCount(publisher, Opcodes.MONITOREXIT));
@@ -4798,8 +4603,7 @@ class FullModpackMixinExportVerifierTest {
                                 "capture", captureDesc)).sum(),
                 "PoiSection may capture only in its writer-side publisher, never per query");
 
-        MethodNode snapshotAccessor = method(poi,
-                "fabrolia$poiReadSnapshot", snapshotAccessorDesc);
+        MethodNode snapshotAccessor = TestAsm.uniqueMethod(poi, "fabrolia$poiReadSnapshot", snapshotAccessorDesc);
         assertPoiLockFreeSnapshotBody(poi, snapshotAccessor);
         assertEquals(1, fieldCount(snapshotAccessor, Opcodes.GETFIELD, poi.name,
                 "fabrolia$readSnapshot", snapshotDesc));
@@ -4881,8 +4685,7 @@ class FullModpackMixinExportVerifierTest {
         assertEquals(1, callCount(validityReader, POI_READ_SNAPSHOT,
                 "isValid", "()Z"));
 
-        MethodNode lithiumSnapshot = method(poi,
-                "fabrolia$lithiumPoiSnapshot", snapshotAccessorDesc);
+        MethodNode lithiumSnapshot = TestAsm.uniqueMethod(poi, "fabrolia$lithiumPoiSnapshot", snapshotAccessorDesc);
         assertPoiLockFreeSnapshotBody(poi, lithiumSnapshot);
         assertEquals(1, callCount(lithiumSnapshot, POI_READ_ACCESS,
                 "fabrolia$poiReadSnapshot", snapshotAccessorDesc),
@@ -4937,7 +4740,7 @@ class FullModpackMixinExportVerifierTest {
     private static MethodNode assertPoiMutationPublicationRoute(
             ClassNode poi, String targetName, String targetDesc,
             String syncHandlerSuffix, boolean publishesMembership) {
-        MethodNode target = method(poi, targetName, targetDesc);
+        MethodNode target = TestAsm.uniqueMethod(poi, targetName, targetDesc);
         assertEquals(0, target.access & Opcodes.ACC_SYNCHRONIZED,
                 targetName + targetDesc + " must use the exact per-section wrapper monitor");
         assertEquals(0, opcodeCount(target, Opcodes.MONITORENTER));
@@ -4979,7 +4782,7 @@ class FullModpackMixinExportVerifierTest {
     private static MethodNode assertPoiSnapshotReaderRoute(
             ClassNode poi, String targetName, String targetDesc,
             String handlerSuffix, boolean publicSurface) {
-        MethodNode target = method(poi, targetName, targetDesc);
+        MethodNode target = TestAsm.uniqueMethod(poi, targetName, targetDesc);
         if (publicSurface) {
             assertTrue((target.access & Opcodes.ACC_PUBLIC) != 0,
                     targetName + targetDesc + " must remain a public reader surface");
@@ -4999,7 +4802,7 @@ class FullModpackMixinExportVerifierTest {
     private static MethodNode assertPoiLithiumSnapshotRoute(
             ClassNode poi, String targetName, String targetDesc,
             String handlerSuffix, String snapshotMethod, String snapshotMethodDesc) {
-        MethodNode target = method(poi, targetName, targetDesc);
+        MethodNode target = TestAsm.uniqueMethod(poi, targetName, targetDesc);
         assertTrue((target.access & Opcodes.ACC_PUBLIC) != 0,
                 targetName + targetDesc + " must remain a public Lithium reader");
         assertPoiLockFreeSnapshotBody(poi, target);
@@ -5058,8 +4861,7 @@ class FullModpackMixinExportVerifierTest {
     }
 
     private static void verifyLithium(ClassNode level, ClassNode tracker) {
-        MethodNode blockEntity = method(level, "lithium$getLoadedExistingBlockEntity",
-                "(Lnet/minecraft/core/BlockPos;)"
+        MethodNode blockEntity = TestAsm.uniqueMethod(level, "lithium$getLoadedExistingBlockEntity", "(Lnet/minecraft/core/BlockPos;)"
                         + "Lnet/minecraft/world/level/block/entity/BlockEntity;");
         int current = callIndex(blockEntity, THREAD, "currentThread", THREAD_DESC);
         int hook = generatedCallIndex(blockEntity, level.name,
@@ -5084,7 +4886,7 @@ class FullModpackMixinExportVerifierTest {
         assertEquals(1, fieldCount(levelHandler, Opcodes.GETFIELD, level.name,
                 "thread", "Ljava/lang/Thread;"));
 
-        MethodNode generatedAccessor = method(level, "getThread", THREAD_DESC);
+        MethodNode generatedAccessor = TestAsm.uniqueMethod(level, "getThread", THREAD_DESC);
         assertEquals(0, generatedCallCount(generatedAccessor, level.name,
                         "$fabrolia$logicalLoadedBlockEntityThread"),
                 "Lithium accessor body must not be used as an injector target");
@@ -5100,7 +4902,7 @@ class FullModpackMixinExportVerifierTest {
     private static void verifyC2meCollisionReplacement(ClassNode serverLevel,
                                                         ClassNode level) {
         String handlerSuffix = "$fabrolia$c2meActorAwareEntityIdCollisionCheck";
-        MethodNode nextId = method(serverLevel, "getNextEntityId", "()I");
+        MethodNode nextId = TestAsm.uniqueMethod(serverLevel, "getNextEntityId", "()I");
         assertEquals(1, generatedCallCount(nextId, serverLevel.name, handlerSuffix),
                 "Fabrolia C2ME collision replacement is missing from getNextEntityId");
         assertEquals(0, callCount(nextId, SERVER_CHUNK_CACHE,
@@ -5111,8 +4913,7 @@ class FullModpackMixinExportVerifierTest {
                         .noneMatch(candidate -> candidate.name.contains("wrapIsTrackingEntity")),
                 "cancelled C2ME wrapIsTrackingEntity handler is still merged");
         assertEquals(0, serverLevel.methods.stream()
-                        .mapToInt(candidate -> callCountByName(candidate,
-                                "com/ishland/c2me/base/mixin/access/IWorld", "getThread"))
+                        .mapToInt(candidate -> TestAsm.callCount(candidate, "com/ishland/c2me/base/mixin/access/IWorld", "getThread"))
                         .sum(),
                 "cancelled upstream C2ME IWorld.getThread predicate is still reachable");
 
@@ -5132,7 +4933,7 @@ class FullModpackMixinExportVerifierTest {
                         + "then call the original collision seam");
         assertEquals(1, callCount(replacement, OPERATION, "call", OPERATION_CALL_DESC));
 
-        MethodNode accessor = method(level, "fabrolia$getPhysicalLevelThread", THREAD_DESC);
+        MethodNode accessor = TestAsm.uniqueMethod(level, "fabrolia$getPhysicalLevelThread", THREAD_DESC);
         assertEquals(1, fieldCount(accessor, Opcodes.GETFIELD, level.name,
                 "thread", "Ljava/lang/Thread;"),
                 "C2ME replacement accessor must read the physical Level.thread field");
@@ -5144,16 +4945,6 @@ class FullModpackMixinExportVerifierTest {
                 "C2ME collision Operation bridge");
         assertEquals(1, callCount(bridge, SERVER_CHUNK_CACHE,
                 "hasEntityWithId", "(I)Z"));
-    }
-
-    private static MethodNode method(ClassNode owner, String name, String desc) {
-        List<MethodNode> matches = owner.methods.stream()
-                .filter(candidate -> candidate.name.equals(name) && candidate.desc.equals(desc))
-                .toList();
-        assertEquals(1, matches.size(),
-                "expected one " + owner.name + "." + name + desc + ", found "
-                        + matches.stream().map(candidate -> candidate.name + candidate.desc).toList());
-        return matches.getFirst();
     }
 
     private static MethodNode generatedMethod(ClassNode owner, String suffix) {
@@ -5183,23 +4974,8 @@ class FullModpackMixinExportVerifierTest {
         return matches.getFirst();
     }
 
-    private static List<MethodInsnNode> calls(MethodNode method) {
-        List<MethodInsnNode> result = new ArrayList<>();
-        for (AbstractInsnNode instruction : method.instructions) {
-            if (instruction instanceof MethodInsnNode call) result.add(call);
-        }
-        return result;
-    }
-
     private static List<String> methodNames(List<MethodInsnNode> calls) {
         return calls.stream().map(call -> call.owner + "." + call.name + call.desc).toList();
-    }
-
-    private static int callCount(MethodNode method, String owner, String name, String desc) {
-        return (int) calls(method).stream()
-                .filter(call -> call.owner.equals(owner)
-                        && call.name.equals(name) && call.desc.equals(desc))
-                .count();
     }
 
     private static int staticCallCount(MethodNode method, String owner,
@@ -5209,28 +4985,6 @@ class FullModpackMixinExportVerifierTest {
                         && call.owner.equals(owner) && call.name.equals(name)
                         && call.desc.equals(desc))
                 .count();
-    }
-
-    private static int callCountByName(MethodNode method, String owner, String name) {
-        return (int) calls(method).stream()
-                .filter(call -> call.owner.equals(owner) && call.name.equals(name))
-                .count();
-    }
-
-    private static int callIndex(MethodNode method, String owner, String name, String desc) {
-        return callIndexAfter(method, owner, name, desc, -1);
-    }
-
-    private static int callIndexAfter(MethodNode method, String owner, String name,
-                                      String desc, int after) {
-        int index = 0;
-        for (AbstractInsnNode instruction : method.instructions) {
-            if (index > after && instruction instanceof MethodInsnNode call
-                    && call.owner.equals(owner) && call.name.equals(name)
-                    && call.desc.equals(desc)) return index;
-            index++;
-        }
-        return -1;
     }
 
     private static int callIndexByName(MethodNode method, String owner, String name) {
@@ -5269,19 +5023,6 @@ class FullModpackMixinExportVerifierTest {
             index++;
         }
         return -1;
-    }
-
-    private static int lastCallIndex(MethodNode method, String owner,
-                                     String name, String desc) {
-        int found = -1;
-        int index = 0;
-        for (AbstractInsnNode instruction : method.instructions) {
-            if (instruction instanceof MethodInsnNode call
-                    && call.owner.equals(owner) && call.name.equals(name)
-                    && call.desc.equals(desc)) found = index;
-            index++;
-        }
-        return found;
     }
 
     /** The guarded call is inside a Throwable region whose handler closes before rethrow. */
@@ -5345,40 +5086,9 @@ class FullModpackMixinExportVerifierTest {
         return count;
     }
 
-    private static int opcodeIndexAfter(MethodNode method, int opcode, int after) {
-        int index = 0;
-        for (AbstractInsnNode instruction : method.instructions) {
-            if (index > after && instruction.getOpcode() == opcode) return index;
-            index++;
-        }
-        return -1;
-    }
-
-    private static int opcodeIndex(MethodNode method, int opcode) {
-        return opcodeIndexAfter(method, opcode, -1);
-    }
-
-    private static int lastOpcodeIndex(MethodNode method, int opcode) {
-        int found = -1;
-        int index = 0;
-        for (AbstractInsnNode instruction : method.instructions) {
-            if (instruction.getOpcode() == opcode) found = index;
-            index++;
-        }
-        return found;
-    }
-
     private static int previousRealIndex(MethodNode method, int before) {
         for (int index = before - 1; index >= 0; index--) {
             if (method.instructions.get(index).getOpcode() >= 0) return index;
-        }
-        return -1;
-    }
-
-    private static int previousRealOpcode(MethodNode method, int before) {
-        for (int index = before - 1; index >= 0; index--) {
-            int opcode = method.instructions.get(index).getOpcode();
-            if (opcode >= 0) return opcode;
         }
         return -1;
     }
@@ -5391,36 +5101,11 @@ class FullModpackMixinExportVerifierTest {
         return instruction;
     }
 
-    private static int opcodeCount(MethodNode method, int opcode) {
-        int count = 0;
-        for (AbstractInsnNode instruction : method.instructions) {
-            if (instruction.getOpcode() == opcode) count++;
-        }
-        return count;
-    }
-
 
     private static int generatedCallCount(MethodNode method, String owner, String suffix) {
         return (int) calls(method).stream()
                 .filter(call -> call.owner.equals(owner) && call.name.endsWith(suffix))
                 .count();
-    }
-
-    private static int invokedynamicTargetCount(MethodNode method, String owner,
-                                                String name, String desc) {
-        int count = 0;
-        for (AbstractInsnNode instruction : method.instructions) {
-            if (!(instruction instanceof InvokeDynamicInsnNode dynamic)) continue;
-            for (Object argument : dynamic.bsmArgs) {
-                if (argument instanceof Handle target
-                        && target.getOwner().equals(owner)
-                        && target.getName().equals(name)
-                        && target.getDesc().equals(desc)) {
-                    count++;
-                }
-            }
-        }
-        return count;
     }
 
     private static int invokedynamicTargetIndex(MethodNode method, String owner,
@@ -5466,39 +5151,11 @@ class FullModpackMixinExportVerifierTest {
         return -1;
     }
 
-    private static int fieldIndex(MethodNode method, int opcode, String owner,
-                                  String name, String desc) {
-        return fieldIndexAfter(method, opcode, owner, name, desc, -1);
-    }
-
-    private static int fieldIndexAfter(MethodNode method, int opcode, String owner,
-                                       String name, String desc, int after) {
-        int index = 0;
-        for (AbstractInsnNode instruction : method.instructions) {
-            if (index > after && instruction instanceof FieldInsnNode field
-                    && field.getOpcode() == opcode && field.owner.equals(owner)
-                    && field.name.equals(name) && field.desc.equals(desc)) return index;
-            index++;
-        }
-        return -1;
-    }
-
-    private static int fieldCount(MethodNode method, int opcode, String owner,
-                                  String name, String desc) {
-        int count = 0;
-        for (AbstractInsnNode instruction : method.instructions) {
-            if (instruction instanceof FieldInsnNode field
-                    && field.getOpcode() == opcode && field.owner.equals(owner)
-                    && field.name.equals(name) && field.desc.equals(desc)) count++;
-        }
-        return count;
-    }
-
 
     private static int classCallCount(ClassNode type, String owner, String name) {
         int count = 0;
         for (MethodNode method : type.methods) {
-            count += callCountByName(method, owner, name);
+            count += TestAsm.callCount(method, owner, name);
         }
         return count;
     }
@@ -5581,25 +5238,6 @@ class FullModpackMixinExportVerifierTest {
         return null;
     }
 
-
-    private static int typeCount(MethodNode method, int opcode, String internalName) {
-        int count = 0;
-        for (AbstractInsnNode instruction : method.instructions) {
-            if (instruction instanceof TypeInsnNode type
-                    && type.getOpcode() == opcode && type.desc.equals(internalName)) count++;
-        }
-        return count;
-    }
-
-    private static int typeIndex(MethodNode method, int opcode, String internalName) {
-        int index = 0;
-        for (AbstractInsnNode instruction : method.instructions) {
-            if (instruction instanceof TypeInsnNode type
-                    && type.getOpcode() == opcode && type.desc.equals(internalName)) return index;
-            index++;
-        }
-        return -1;
-    }
 
 
 

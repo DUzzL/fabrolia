@@ -13,6 +13,7 @@ import java.io.InputStream;
 
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.method;
 
 /**
  * Task #32 regression pin, run against the REAL {@link SynchronisePlugin} and
@@ -59,11 +60,6 @@ class SynchronisePluginNavExemptionTest {
         insns.add(new InsnNode(Opcodes.ARETURN));
         m.instructions = insns;
         return m;
-    }
-
-    private static MethodNode method(ClassNode node, String name) {
-        return node.methods.stream().filter(m -> m.name.equals(name)).findFirst()
-                .orElseThrow(() -> new AssertionError("no method " + name + " on PathNavigation"));
     }
 
     private static boolean isSynchronized(MethodNode m) {

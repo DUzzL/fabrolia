@@ -5,20 +5,28 @@ import org.objectweb.asm.Opcodes;
 import org.objectweb.asm.tree.AbstractInsnNode;
 import org.objectweb.asm.tree.AnnotationNode;
 import org.objectweb.asm.tree.ClassNode;
-import org.objectweb.asm.tree.FieldInsnNode;
 import org.objectweb.asm.tree.LocalVariableNode;
 import org.objectweb.asm.tree.MethodInsnNode;
 import org.objectweb.asm.tree.MethodNode;
 import org.objectweb.asm.tree.VarInsnNode;
-import org.objectweb.asm.ClassReader;
 
-import java.io.InputStream;
-import java.util.ArrayList;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.annotationStrings;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.callCount;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.callIndex;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.calls;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.fieldCount;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.fieldIndex;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.method;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.nextReal;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.opcodeCount;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.opcodeIndex;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.readClass;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.uniqueMethod;
 
 /**
  * Exact wiring pins for island-side incremental block publication.
@@ -56,7 +64,7 @@ class IslandBlockPublicationWiringTest {
                         && ("(J)L" + HOLDER + ";").equals(call.desc))
                 .toList();
         assertEquals(1, lookups.size(), "exact holder lookup changed in vanilla");
-        AbstractInsnNode store = nextOpcode(lookups.getFirst());
+        AbstractInsnNode store = nextReal(lookups.getFirst());
         assertTrue(store instanceof VarInsnNode variable
                         && store.getOpcode() == Opcodes.ASTORE
                         && variable.var == holder.index,
@@ -79,8 +87,7 @@ class IslandBlockPublicationWiringTest {
         assertTrue(annotationStrings(parameterAnnotations[2]).contains(
                         "Lcom/llamalad7/mixinextras/sugar/Local;"),
                 "the exact unique ChunkHolder parameter must remain @Local-captured");
-        assertEquals(1, calls(injector, "java/util/Set", "add",
-                "(Ljava/lang/Object;)Z"));
+        assertEquals(1, callCount(injector, "java/util/Set", "add", "(Ljava/lang/Object;)Z"));
     }
 
     @Test
@@ -114,7 +121,7 @@ class IslandBlockPublicationWiringTest {
         // before runBlockEvents, so a piston's block changes reach clients one tick after
         // its block-event packet. Clients simulate the piston from that packet; publishing
         // at the unit tail sent the final block before their second push.
-        MethodNode vanillaTick = method(readClass("net/minecraft/server/level/ServerLevel"), "tick");
+        MethodNode vanillaTick = uniqueMethod(readClass("net/minecraft/server/level/ServerLevel"), "tick");
         int vanillaChunks = callIndex(vanillaTick, CACHE, "tick", null);
         int vanillaEvents = callIndex(vanillaTick,
                 "net/minecraft/server/level/ServerLevel", "runBlockEvents", null);
@@ -123,9 +130,9 @@ class IslandBlockPublicationWiringTest {
 
         String publication = "com/axalotl/fabrolia/common/regions/IslandTickUnit$UnitPublication";
         ClassNode tickUnit = readClass(publication);
-        MethodNode body = method(tickUnit, "runHead");
-        MethodNode tail = method(tickUnit, "runAfterBarrier");
-        MethodNode resume = method(tickUnit, "resumeAfterBarrier");
+        MethodNode body = uniqueMethod(tickUnit, "runHead");
+        MethodNode tail = uniqueMethod(tickUnit, "runAfterBarrier");
+        MethodNode resume = uniqueMethod(tickUnit, "resumeAfterBarrier");
         int chunkPass = callIndex(body,
                 "com/axalotl/fabrolia/common/regions/IslandChunkPassAccess",
                 "fabrolia$tickIslandChunks", null);
@@ -193,7 +200,7 @@ class IslandBlockPublicationWiringTest {
     void islandBroadcastViewerReadsNeverReenterChunkMapsMembershipMonitor() throws Exception {
         ClassNode mixin = readClass(
                 "com/axalotl/fabrolia/common/mixin/server/ChunkMapMixin");
-        MethodNode move = method(mixin, "fabrolia$syncPlayerMove");
+        MethodNode move = uniqueMethod(mixin, "fabrolia$syncPlayerMove");
         assertWrap(move, "move");
         assertEquals(0, move.access & Opcodes.ACC_SYNCHRONIZED,
                 "same-section movement must not inherit ChunkMap's method monitor");
@@ -201,40 +208,31 @@ class IslandBlockPublicationWiringTest {
                 "only the real membership-transition branch enters ChunkMap");
         assertEquals(2, opcodeCount(move, Opcodes.MONITOREXIT),
                 "the explicit transition transaction needs normal and exceptional exits");
-        assertEquals(2, calls(move, OPERATION, "call",
-                "([Ljava/lang/Object;)Ljava/lang/Object;"),
+        assertEquals(2, callCount(move, OPERATION, "call", "([Ljava/lang/Object;)Ljava/lang/Object;"),
                 "fast and transition branches must each retain the complete vanilla body");
-        assertEquals(1, calls(move,
-                "com/axalotl/fabrolia/common/regions/PlayerMoveLockPolicy",
-                "requiresGlobalTransaction", "(JJZZ)Z"));
+        assertEquals(1, callCount(move, "com/axalotl/fabrolia/common/regions/PlayerMoveLockPolicy", "requiresGlobalTransaction", "(JJZZ)Z"));
         int decision = callIndex(move,
                 "com/axalotl/fabrolia/common/regions/PlayerMoveLockPolicy",
                 "requiresGlobalTransaction", "(JJZZ)Z");
-        int enter = firstOpcode(move, Opcodes.MONITORENTER);
+        int enter = opcodeIndex(move, Opcodes.MONITORENTER);
         assertTrue(decision >= 0 && enter > decision
                         && hasConditionalJumpBetween(move, decision, enter),
                 "the policy decision must guard, rather than follow, the global monitor");
 
-        MethodNode status = method(mixin, "fabrolia$syncPlayerMapMembership");
+        MethodNode status = uniqueMethod(mixin, "fabrolia$syncPlayerMapMembership");
         assertSynchronizedWrap(status, "updatePlayerStatus");
-        assertEquals(1, calls(status, OPERATION, "call",
-                "([Ljava/lang/Object;)Ljava/lang/Object;"));
+        assertEquals(1, callCount(status, OPERATION, "call", "([Ljava/lang/Object;)Ljava/lang/Object;"));
 
-        MethodNode viewers = method(mixin, "fabrolia$snapshotBroadcastPlayers");
+        MethodNode viewers = uniqueMethod(mixin, "fabrolia$snapshotBroadcastPlayers");
         assertUnsynchronizedWrap(viewers, "getPlayers");
-        assertEquals(1, calls(viewers, OPERATION, "call",
-                "([Ljava/lang/Object;)Ljava/lang/Object;"));
-        assertEquals(1, calls(viewers, "java/util/List", "copyOf",
-                "(Ljava/util/Collection;)Ljava/util/List;"),
+        assertEquals(1, callCount(viewers, OPERATION, "call", "([Ljava/lang/Object;)Ljava/lang/Object;"));
+        assertEquals(1, callCount(viewers, "java/util/List", "copyOf", "(Ljava/util/Collection;)Ljava/util/List;"),
                 "broadcast viewers must remain detached without entering ChunkMap");
 
-        MethodNode spawning = method(mixin,
-                "fabrolia$snapshotPlayersCloseForSpawning");
+        MethodNode spawning = uniqueMethod(mixin, "fabrolia$snapshotPlayersCloseForSpawning");
         assertUnsynchronizedWrap(spawning, "getPlayersCloseForSpawning");
-        assertEquals(1, calls(spawning, OPERATION, "call",
-                "([Ljava/lang/Object;)Ljava/lang/Object;"));
-        assertEquals(1, calls(spawning, "java/util/List", "copyOf",
-                "(Ljava/util/Collection;)Ljava/util/List;"),
+        assertEquals(1, callCount(spawning, OPERATION, "call", "([Ljava/lang/Object;)Ljava/lang/Object;"));
+        assertEquals(1, callCount(spawning, "java/util/List", "copyOf", "(Ljava/util/Collection;)Ljava/util/List;"),
                 "spawn viewers must remain detached without entering ChunkMap");
 
         ClassNode vanilla = readClass("net/minecraft/server/level/ChunkMap");
@@ -258,18 +256,12 @@ class IslandBlockPublicationWiringTest {
         assertTrue(wrap.contains(
                 "Lcom/llamalad7/mixinextras/injector/wrapmethod/WrapMethod;"));
         assertTrue(wrap.contains("isPending"));
-        assertEquals(1, calls(pending,
-                "com/axalotl/fabrolia/common/regions/ChunkDelivery", "isPending",
-                "(Lnet/minecraft/server/level/ServerPlayer;J)Z"));
-        assertEquals(1, calls(pending, OPERATION, "call",
-                "([Ljava/lang/Object;)Ljava/lang/Object;"),
+        assertEquals(1, callCount(pending, "com/axalotl/fabrolia/common/regions/ChunkDelivery", "isPending", "(Lnet/minecraft/server/level/ServerPlayer;J)Z"));
+        assertEquals(1, callCount(pending, OPERATION, "call", "([Ljava/lang/Object;)Ljava/lang/Object;"),
                 "the vanilla fallback is retained only until a player is bound");
-        assertEquals(0, fieldReads(pending,
-                "com/axalotl/fabrolia/common/mixin/server/FabroliaPlayerChunkSenderMixin",
-                "pendingChunks"),
+        assertEquals(0, fieldCount(pending, Opcodes.GETFIELD, "com/axalotl/fabrolia/common/mixin/server/FabroliaPlayerChunkSenderMixin", "pendingChunks"),
                 "island publication must never touch vanilla's plain LongOpenHashSet");
-        assertEquals(0, calls(pending, "it/unimi/dsi/fastutil/longs/LongSet",
-                "contains", "(J)Z"));
+        assertEquals(0, callCount(pending, "it/unimi/dsi/fastutil/longs/LongSet", "contains", "(J)Z"));
 
         method(readClass("net/minecraft/server/network/PlayerChunkSender"),
                 "isPending", "(J)Z");
@@ -299,30 +291,6 @@ class IslandBlockPublicationWiringTest {
                 method.name + " must bind exact target " + target);
     }
 
-    private static int fieldReads(MethodNode method, String owner, String name) {
-        int count = 0;
-        for (AbstractInsnNode instruction : method.instructions) {
-            if (instruction instanceof FieldInsnNode field
-                    && field.getOpcode() == Opcodes.GETFIELD
-                    && owner.equals(field.owner) && name.equals(field.name)) {
-                count++;
-            }
-        }
-        return count;
-    }
-
-    private static int fieldIndex(MethodNode method, int opcode,
-                                  String owner, String name) {
-        int index = 0;
-        for (AbstractInsnNode instruction : method.instructions) {
-            if (instruction instanceof FieldInsnNode field
-                    && field.getOpcode() == opcode && owner.equals(field.owner)
-                    && name.equals(field.name)) return index;
-            index++;
-        }
-        return -1;
-    }
-
     private static boolean hasConditionalJumpBetween(MethodNode method,
                                                      int after, int before) {
         for (int index = after + 1; index < before; index++) {
@@ -331,37 +299,6 @@ class IslandBlockPublicationWiringTest {
             if (opcode == Opcodes.IFNULL || opcode == Opcodes.IFNONNULL) return true;
         }
         return false;
-    }
-
-    private static int firstOpcode(MethodNode method, int opcode) {
-        int index = 0;
-        for (AbstractInsnNode instruction : method.instructions) {
-            if (instruction.getOpcode() == opcode) return index;
-            index++;
-        }
-        return -1;
-    }
-
-    private static int opcodeCount(MethodNode method, int opcode) {
-        int count = 0;
-        for (AbstractInsnNode instruction : method.instructions) {
-            if (instruction.getOpcode() == opcode) count++;
-        }
-        return count;
-    }
-
-    private static int callIndex(MethodNode method, String owner, String name,
-                                 String descriptor) {
-        int index = 0;
-        for (AbstractInsnNode instruction : method.instructions) {
-            if (instruction instanceof MethodInsnNode call
-                    && owner.equals(call.owner) && name.equals(call.name)
-                    && (descriptor == null || descriptor.equals(call.desc))) {
-                return index;
-            }
-            index++;
-        }
-        return -1;
     }
 
     private static boolean hasBooleanReturnBetween(MethodNode method, boolean value,
@@ -386,90 +323,5 @@ class IslandBlockPublicationWiringTest {
             index++;
         }
         return false;
-    }
-
-    private static int calls(MethodNode method, String owner, String name,
-                             String descriptor) {
-        int count = 0;
-        for (MethodInsnNode call : calls(method)) {
-            if (owner.equals(call.owner) && name.equals(call.name)
-                    && descriptor.equals(call.desc)) count++;
-        }
-        return count;
-    }
-
-    private static List<MethodInsnNode> calls(MethodNode method) {
-        ArrayList<MethodInsnNode> calls = new ArrayList<>();
-        for (AbstractInsnNode instruction : method.instructions) {
-            if (instruction instanceof MethodInsnNode call) calls.add(call);
-        }
-        return calls;
-    }
-
-    private static AbstractInsnNode nextOpcode(AbstractInsnNode instruction) {
-        for (AbstractInsnNode next = instruction.getNext(); next != null;
-             next = next.getNext()) {
-            if (next.getOpcode() >= 0) return next;
-        }
-        return null;
-    }
-
-    private static MethodNode method(ClassNode type, String name) {
-        List<MethodNode> methods = type.methods.stream()
-                .filter(method -> name.equals(method.name)).toList();
-        assertEquals(1, methods.size(), "expected one " + type.name + "." + name);
-        return methods.getFirst();
-    }
-
-    private static MethodNode method(ClassNode type, String name, String descriptor) {
-        return type.methods.stream()
-                .filter(method -> name.equals(method.name)
-                        && descriptor.equals(method.desc))
-                .findFirst().orElseThrow(() -> new AssertionError(
-                        "missing exact method " + type.name + "." + name + descriptor));
-    }
-
-    private static ClassNode readClass(String internalName) throws Exception {
-        try (InputStream input = IslandBlockPublicationWiringTest.class.getClassLoader()
-                .getResourceAsStream(internalName + ".class")) {
-            assertNotNull(input, "missing class " + internalName);
-            ClassNode type = new ClassNode();
-            new ClassReader(input).accept(type, 0);
-            return type;
-        }
-    }
-
-    private static List<String> annotationStrings(MethodNode method) {
-        ArrayList<String> values = new ArrayList<>();
-        collectAnnotations(method.visibleAnnotations, values);
-        collectAnnotations(method.invisibleAnnotations, values);
-        return values;
-    }
-
-    private static List<String> annotationStrings(List<AnnotationNode> annotations) {
-        ArrayList<String> values = new ArrayList<>();
-        collectAnnotations(annotations, values);
-        return values;
-    }
-
-    private static void collectAnnotations(List<AnnotationNode> annotations,
-                                           List<String> values) {
-        if (annotations == null) return;
-        for (AnnotationNode annotation : annotations) {
-            values.add(annotation.desc);
-            collectValue(annotation.values, values);
-        }
-    }
-
-    private static void collectValue(Object value, List<String> values) {
-        if (value == null) return;
-        if (value instanceof String string) {
-            values.add(string);
-        } else if (value instanceof AnnotationNode annotation) {
-            values.add(annotation.desc);
-            collectValue(annotation.values, values);
-        } else if (value instanceof List<?> list) {
-            for (Object nested : list) collectValue(nested, values);
-        }
     }
 }

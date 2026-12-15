@@ -25,6 +25,7 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
+import com.axalotl.fabrolia.common.testsupport.TestAsm;
 
 import static com.axalotl.fabrolia.common.regions.AsyncIslandPacketPolicy.Lane.ISLAND_FIFO;
 import static com.axalotl.fabrolia.common.regions.AsyncIslandPacketPolicy.Lane.MAIN_FIFO;
@@ -118,7 +119,7 @@ class AsyncIslandPacketPolicyTest {
                 sha256(commonBytes), "ServerCommonPacketListenerImpl is not the audited 26.4 class");
 
         Set<Class<?>> actualSurface = effectivePacketParameterTypes(
-                read(gameBytes), read(commonBytes));
+                TestAsm.readClass(gameBytes, ClassReader.SKIP_DEBUG | ClassReader.SKIP_FRAMES), TestAsm.readClass(commonBytes, ClassReader.SKIP_DEBUG | ClassReader.SKIP_FRAMES));
         Map<Class<?>, AsyncIslandPacketPolicy.Lane> expected = parseExpected();
         Map<Class<?>, AsyncIslandPacketPolicy.Lane> expectedWire =
                 expectedWirePolicies(expected);
@@ -326,12 +327,6 @@ class AsyncIslandPacketPolicyTest {
             assertNotNull(in, "missing " + resource);
             return in.readAllBytes();
         }
-    }
-
-    private static ClassNode read(byte[] bytes) {
-        ClassNode result = new ClassNode();
-        new ClassReader(bytes).accept(result, ClassReader.SKIP_DEBUG | ClassReader.SKIP_FRAMES);
-        return result;
     }
 
     private static String sha256(byte[] bytes) throws Exception {

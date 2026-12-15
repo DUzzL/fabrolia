@@ -3,14 +3,10 @@ package com.axalotl.fabrolia.common.regions;
 import com.axalotl.fabrolia.common.mixin.server.ServerChunkCacheMixin;
 import org.junit.jupiter.api.Test;
 import org.objectweb.asm.ClassReader;
-import org.objectweb.asm.Type;
-import org.objectweb.asm.tree.AbstractInsnNode;
 import org.objectweb.asm.tree.ClassNode;
-import org.objectweb.asm.tree.MethodInsnNode;
 import org.objectweb.asm.tree.MethodNode;
 
 import java.io.IOException;
-import java.io.InputStream;
 import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
@@ -21,14 +17,18 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import com.axalotl.fabrolia.common.testsupport.TestAsm;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.callCount;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.callIndex;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.callIndexByName;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.method;
 
 /** Exact-W runtime and wiring pins for level-wide chunk-Main queue pumps. */
 final class ChunkMainSuccessorFailStopTest {
@@ -184,7 +184,7 @@ final class ChunkMainSuccessorFailStopTest {
     @Test
     void compiledChunkRequestWrapperAdmitsThenTerminalizesBeforeRethrow()
             throws Exception {
-        MethodNode wrapper = method(readClass(ServerChunkCacheMixin.class),
+        MethodNode wrapper = method(TestAsm.readClass(ServerChunkCacheMixin.class, ClassReader.SKIP_FRAMES),
                 "fabrolia$runChunkMainRequest",
                 "(Ljava/util/concurrent/CompletableFuture;Ljava/lang/Runnable;)V");
         int admission = callIndex(wrapper, RegionScheduler.class,
@@ -197,7 +197,7 @@ final class ChunkMainSuccessorFailStopTest {
         assertEquals(1, callCount(wrapper, RegionScheduler.class,
                 "runSuccessBodyIfHealthy"));
 
-        MethodNode published = method(readClass(ServerChunkCacheMixin.class),
+        MethodNode published = method(TestAsm.readClass(ServerChunkCacheMixin.class, ClassReader.SKIP_FRAMES),
                 "fabrolia$runPublishedChunkMainRequest",
                 "(Lcom/axalotl/fabrolia/common/mixin/server/"
                         + "ServerChunkCacheMixin$FabroliaChunkMainPublication;"
@@ -245,59 +245,4 @@ final class ChunkMainSuccessorFailStopTest {
         if (interrupted) Thread.currentThread().interrupt();
     }
 
-
-    private static int callIndex(MethodNode method, Class<?> owner, String name) {
-        String internalOwner = Type.getInternalName(owner);
-        int index = 0;
-        for (AbstractInsnNode instruction : method.instructions) {
-            if (instruction instanceof MethodInsnNode call
-                    && internalOwner.equals(call.owner) && name.equals(call.name)) {
-                return index;
-            }
-            index++;
-        }
-        return -1;
-    }
-
-    private static int callCount(MethodNode method, Class<?> owner, String name) {
-        String internalOwner = Type.getInternalName(owner);
-        int count = 0;
-        for (AbstractInsnNode instruction : method.instructions) {
-            if (instruction instanceof MethodInsnNode call
-                    && internalOwner.equals(call.owner) && name.equals(call.name)) {
-                count++;
-            }
-        }
-        return count;
-    }
-
-    private static int callIndexByName(MethodNode method, String name) {
-        int index = 0;
-        for (AbstractInsnNode instruction : method.instructions) {
-            if (instruction instanceof MethodInsnNode call && name.equals(call.name)) {
-                return index;
-            }
-            index++;
-        }
-        return -1;
-    }
-
-    private static MethodNode method(ClassNode owner, String name, String descriptor) {
-        return owner.methods.stream()
-                .filter(method -> name.equals(method.name)
-                        && descriptor.equals(method.desc))
-                .findFirst()
-                .orElseThrow(() -> new AssertionError(
-                        owner.name + " is missing " + name + descriptor));
-    }
-
-    private static ClassNode readClass(Class<?> type) throws IOException {
-        String resource = "/" + Type.getInternalName(type) + ".class";
-        try (InputStream input = type.getResourceAsStream(resource)) {
-            assertNotNull(input, resource);
-            ClassNode node = new ClassNode();
-            new ClassReader(input).accept(node, ClassReader.SKIP_FRAMES);
-            return node;
-        }
-    }
 }

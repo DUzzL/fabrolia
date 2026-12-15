@@ -2,22 +2,21 @@ package com.axalotl.fabrolia.common.mixin.world;
 
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
-import org.objectweb.asm.ClassReader;
 import org.objectweb.asm.tree.AbstractInsnNode;
 import org.objectweb.asm.tree.ClassNode;
 import org.objectweb.asm.tree.MethodInsnNode;
 import org.objectweb.asm.tree.MethodNode;
 
 import java.io.IOException;
-import java.io.InputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.method;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.readResource;
 
 /**
  * Task #40 (SyncAll audit finding #1) pins for the spawn-proximity wave drop:
@@ -68,20 +67,6 @@ class SpawnProximityReroutePinTest {
         return null;
     }
 
-    private static ClassNode load(String classResource) throws IOException {
-        ClassNode node = new ClassNode();
-        try (InputStream in = SpawnProximityReroutePinTest.class.getResourceAsStream(classResource)) {
-            assertNotNull(in, classResource + " must be on the test classpath");
-            new ClassReader(in).accept(node, 0);
-        }
-        return node;
-    }
-
-    private static MethodNode method(ClassNode node, String name) {
-        return node.methods.stream().filter(m -> m.name.equals(name)).findFirst()
-                .orElseThrow(() -> new AssertionError("no method " + name + " on " + node.name));
-    }
-
     private static boolean callsTrackerMethod(MethodNode m, String name, String desc) {
         for (AbstractInsnNode insn = m.instructions.getFirst(); insn != null; insn = insn.getNext()) {
             if (insn instanceof MethodInsnNode mi
@@ -94,7 +79,7 @@ class SpawnProximityReroutePinTest {
 
     @Test
     void vanillaSeamsTheWrapsBindToStillExist() throws IOException {
-        ClassNode dm = load("/net/minecraft/server/level/DistanceManager.class");
+        ClassNode dm = readResource("/net/minecraft/server/level/DistanceManager.class");
 
         for (String reader : new String[]{
                 "hasPlayersNearby", "getNaturalSpawnChunkCount", "getSpawnCandidateChunks"}) {
@@ -113,7 +98,7 @@ class SpawnProximityReroutePinTest {
      *  wrapped too before the settled answer can be trusted. */
     @Test
     void everyNaturalSpawnCounterWriteGoesThroughAWrappedSeam() throws IOException {
-        ClassNode dm = load("/net/minecraft/server/level/DistanceManager.class");
+        ClassNode dm = readResource("/net/minecraft/server/level/DistanceManager.class");
         java.util.Set<String> writers = new java.util.TreeSet<>();
         for (MethodNode m : dm.methods) {
             for (AbstractInsnNode insn = m.instructions.getFirst(); insn != null; insn = insn.getNext()) {
@@ -145,7 +130,7 @@ class SpawnProximityReroutePinTest {
         net.minecraft.server.Bootstrap.bootStrap();
         assertTrue(net.minecraft.world.level.NaturalSpawner.INSCRIBED_SQUARE_SPAWN_DISTANCE_CHUNK < 8,
                 "level 8 would read as definite TRUE");
-        MethodNode m = method(load("/net/minecraft/server/level/DistanceManager.class"), "hasPlayersNearby");
+        MethodNode m = method(readResource("/net/minecraft/server/level/DistanceManager.class"), "hasPlayersNearby");
         boolean falseBoundIsEight = false;
         for (AbstractInsnNode insn = m.instructions.getFirst(); insn != null; insn = insn.getNext()) {
             if (insn instanceof org.objectweb.asm.tree.IntInsnNode in

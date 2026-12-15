@@ -3,16 +3,13 @@ package com.axalotl.fabrolia.common.regions;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
-import org.objectweb.asm.ClassReader;
 import org.objectweb.asm.tree.AbstractInsnNode;
 import org.objectweb.asm.tree.ClassNode;
 import org.objectweb.asm.tree.MethodInsnNode;
 import org.objectweb.asm.tree.MethodNode;
 
-import java.io.InputStream;
 import java.lang.reflect.Field;
 import java.time.Duration;
-import java.util.ArrayList;
 import java.util.Queue;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentLinkedQueue;
@@ -30,6 +27,10 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.junit.jupiter.api.Assertions.fail;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.callCount;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.callIndex;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.readClass;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.uniqueMethod;
 
 class RegionTaskFanInTest {
     private static final String FAN_IN =
@@ -262,7 +263,7 @@ class RegionTaskFanInTest {
         ClassNode wrapper = readClass(EXTERNAL_TASK);
         assertTrue(wrapper.interfaces.contains(CANCELLABLE_ENTRY),
                 "pool wrapper must expose cancellation without entering run()");
-        MethodNode cancel = method(wrapper, "cancelQueuedBeforeStart");
+        MethodNode cancel = uniqueMethod(wrapper, "cancelQueuedBeforeStart");
         int nested = callIndex(cancel, CANCELLABLE_ENTRY, "cancelQueuedBeforeStart");
         int permit = callIndex(cancel, EXTERNAL_PERMIT, "cancelBeforeRun");
         assertTrue(nested >= 0 && permit > nested,
@@ -287,38 +288,6 @@ class RegionTaskFanInTest {
         assertEquals(1, callCount(method, FAN_IN, "drainAndAwait"));
     }
 
-    private static ClassNode readClass(String internalName) throws Exception {
-        try (InputStream in = RegionTaskFanInTest.class.getResourceAsStream("/" + internalName + ".class")) {
-            assertNotNull(in, internalName);
-            ClassNode node = new ClassNode();
-            new ClassReader(in.readAllBytes()).accept(node, 0);
-            return node;
-        }
-    }
-
-    private static MethodNode method(ClassNode node, String name) {
-        ArrayList<MethodNode> matches = new ArrayList<>();
-        for (MethodNode candidate : node.methods) {
-            if (candidate.name.equals(name)) matches.add(candidate);
-        }
-        if (matches.size() != 1) {
-            fail(node.name + "." + name + " expected one method, found " + matches.size());
-        }
-        return matches.getFirst();
-    }
-
-    private static int callIndex(MethodNode method, String owner, String name) {
-        int index = 0;
-        for (AbstractInsnNode instruction : method.instructions) {
-            if (instruction instanceof MethodInsnNode call
-                    && call.owner.equals(owner) && call.name.equals(name)) {
-                return index;
-            }
-            index++;
-        }
-        return -1;
-    }
-
     private static int lastCallIndex(MethodNode method) {
         int found = -1;
         int index = 0;
@@ -327,17 +296,6 @@ class RegionTaskFanInTest {
             index++;
         }
         return found;
-    }
-
-    private static int callCount(MethodNode method, String owner, String name) {
-        int count = 0;
-        for (AbstractInsnNode instruction : method.instructions) {
-            if (instruction instanceof MethodInsnNode call
-                    && call.owner.equals(owner) && call.name.equals(name)) {
-                count++;
-            }
-        }
-        return count;
     }
 
     private static final class QueuedWrapper

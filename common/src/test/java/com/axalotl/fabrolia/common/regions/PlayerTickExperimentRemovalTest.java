@@ -11,7 +11,6 @@ import net.minecraft.commands.Commands;
 import net.minecraft.server.network.ServerGamePacketListenerImpl;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
-import org.objectweb.asm.ClassReader;
 import org.objectweb.asm.Opcodes;
 import org.objectweb.asm.tree.AbstractInsnNode;
 import org.objectweb.asm.tree.ClassNode;
@@ -36,12 +35,23 @@ import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import com.axalotl.fabrolia.common.testsupport.TestAsm;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.callCount;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.callIndices;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.covers;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.coversAny;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.hasCall;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.instructionIndex;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.lastCallIndex;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.method;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.previousReal;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.readClass;
 
 /** Pins v1 removal while allowing the separate awaited entity-only v2 command. */
 class PlayerTickExperimentRemovalTest {
@@ -190,11 +200,9 @@ class PlayerTickExperimentRemovalTest {
         ClassNode configCommand = readClass(ConfigCommand.class);
         MethodNode reload = uniqueMethodCalling(configCommand,
                 "com/axalotl/fabrolia/common/platform/PlatformUtils", "reloadConfig");
-        int loaderReload = callIndex(reload,
-                "com/axalotl/fabrolia/common/platform/PlatformUtils", "reloadConfig");
-        int liveApply = callIndex(reload, playerTicks, "applyConfiguredPreference");
-        int success = callIndex(reload,
-                "net/minecraft/commands/CommandSourceStack", "sendSuccess");
+        int loaderReload = TestAsm.callIndex(reload, "com/axalotl/fabrolia/common/platform/PlatformUtils", "reloadConfig");
+        int liveApply = TestAsm.callIndex(reload, playerTicks, "applyConfiguredPreference");
+        int success = TestAsm.callIndex(reload, "net/minecraft/commands/CommandSourceStack", "sendSuccess");
         assertTrue(loaderReload >= 0 && liveApply > loaderReload && success > liveApply,
                 "reload may report success only after the loaded player preference is applied");
     }
@@ -234,8 +242,8 @@ class PlayerTickExperimentRemovalTest {
         String platform = "com/axalotl/fabrolia/common/platform/PlatformUtils";
         String source = "net/minecraft/commands/CommandSourceStack";
 
-        int physicalPreflight = callIndex(master, playerTicks, "isPhysicalServerThread");
-        int phasePreflight = callIndex(master, playerTicks, "schedulerLifecycleTransitionAllowed");
+        int physicalPreflight = TestAsm.callIndex(master, playerTicks, "isPhysicalServerThread");
+        int phasePreflight = TestAsm.callIndex(master, playerTicks, "schedulerLifecycleTransitionAllowed");
         List<Integer> configWrites = fieldIndices(master, Opcodes.PUTSTATIC,
                 config, "enableRegionThreading");
         List<Integer> saves = callIndices(master, platform, "saveConfig");
@@ -259,8 +267,8 @@ class PlayerTickExperimentRemovalTest {
         assertTrue(priorConfig > phasePreflight && priorConfig < targetWrite,
                 "rollback metadata must be captured before the first transaction mutation");
 
-        int start = callIndex(master, scheduler, "start");
-        int stop = callIndex(master, scheduler, "stop");
+        int start = TestAsm.callIndex(master, scheduler, "start");
+        int stop = TestAsm.callIndex(master, scheduler, "stop");
         assertTrue(start > targetSave && stop > targetSave,
                 "lifecycle execution must follow successful target persistence");
         List<TryCatchBlockNode> lifecycleCatches = master.tryCatchBlocks.stream()
@@ -290,7 +298,7 @@ class PlayerTickExperimentRemovalTest {
                 .findFirst().orElse(-1);
         assertTrue(winnerSelection > handler && winnerSelection < failureCheckIndex,
                 "the exact lifecycle W must be selected before rollback is exposed");
-        assertTrue(previousRealInstruction(failureCheck) instanceof VarInsnNode checkedFailure
+        assertTrue(previousReal(failureCheck) instanceof VarInsnNode checkedFailure
                         && checkedFailure.getOpcode() == Opcodes.ALOAD,
                 "the IFNULL guard must inspect the selected lifecycle winner");
         int successBlock = instructionIndex(master, failureCheck.label);
@@ -329,17 +337,16 @@ class PlayerTickExperimentRemovalTest {
 
     @Test
     void fabroliaAddsNoDirectServerPlayerDoTickInvocation() throws Exception {
-        assertFalse(calls(readClass(ServerPlayerMixin.class),
-                "net/minecraft/server/level/ServerPlayer", "doTick"));
+        assertFalse(hasCall(readClass(ServerPlayerMixin.class), "net/minecraft/server/level/ServerPlayer", "doTick"));
 
         URI location = ParallelProcessor.class.getProtectionDomain().getCodeSource().getLocation().toURI();
         Path classes = Path.of(location);
         assertTrue(Files.isDirectory(classes), "expected Gradle main-class directory: " + classes);
         try (var paths = Files.walk(classes)) {
             for (Path path : paths.filter(p -> p.toString().endsWith(".class")).toList()) {
-                ClassNode node = read(Files.readAllBytes(path));
+                ClassNode node = readClass(Files.readAllBytes(path));
                 if (node.name.startsWith("com/axalotl/fabrolia/")) {
-                    assertFalse(calls(node, "net/minecraft/server/level/ServerPlayer", "doTick"),
+                    assertFalse(hasCall(node, "net/minecraft/server/level/ServerPlayer", "doTick"),
                             "Fabrolia class adds direct doTick call: " + node.name);
                 }
             }
@@ -386,85 +393,11 @@ class PlayerTickExperimentRemovalTest {
         throw new AssertionError("repository file not found: " + relative);
     }
 
-    private static ClassNode readClass(Class<?> type) throws Exception {
-        String resource = "/" + type.getName().replace('.', '/') + ".class";
-        try (InputStream in = type.getResourceAsStream(resource)) {
-            assertNotNull(in, "class bytes missing for " + type.getName());
-            return read(in.readAllBytes());
-        }
-    }
-
-    private static ClassNode read(byte[] bytes) {
-        ClassNode node = new ClassNode();
-        new ClassReader(bytes).accept(node, 0);
-        return node;
-    }
-
-    private static MethodNode method(ClassNode node, String name, String descriptor) {
-        return node.methods.stream()
-                .filter(m -> m.name.equals(name) && m.desc.equals(descriptor))
-                .findFirst().orElseThrow(() -> new AssertionError(
-                        "missing " + node.name + "." + name + descriptor));
-    }
-
     private static MethodNode uniqueMethodCalling(ClassNode node, String owner, String name) {
-        var methods = node.methods.stream().filter(m -> calls(m, owner, name)).toList();
+        var methods = node.methods.stream().filter(m -> hasCall(m, owner, name)).toList();
         assertEquals(1, methods.size(),
                 "expected one " + node.name + " method calling " + owner + "." + name);
         return methods.getFirst();
-    }
-
-    private static boolean calls(ClassNode node, String owner, String name) {
-        return node.methods.stream().anyMatch(method -> calls(method, owner, name));
-    }
-
-    private static boolean calls(MethodNode method, String owner, String name) {
-        for (AbstractInsnNode insn : method.instructions) {
-            if (insn instanceof MethodInsnNode call
-                    && call.owner.equals(owner) && call.name.equals(name)) return true;
-        }
-        return false;
-    }
-
-    private static int callCount(MethodNode method, String owner, String name) {
-        int count = 0;
-        for (AbstractInsnNode insn : method.instructions) {
-            if (insn instanceof MethodInsnNode call
-                    && call.owner.equals(owner) && call.name.equals(name)) count++;
-        }
-        return count;
-    }
-
-    private static int callIndex(MethodNode method, String owner, String name) {
-        int index = 0;
-        for (AbstractInsnNode insn : method.instructions) {
-            if (insn instanceof MethodInsnNode call
-                    && call.owner.equals(owner) && call.name.equals(name)) return index;
-            index++;
-        }
-        return -1;
-    }
-
-    private static int lastCallIndex(MethodNode method, String owner, String name) {
-        int found = -1;
-        int index = 0;
-        for (AbstractInsnNode insn : method.instructions) {
-            if (insn instanceof MethodInsnNode call
-                    && call.owner.equals(owner) && call.name.equals(name)) found = index;
-            index++;
-        }
-        return found;
-    }
-
-    private static List<Integer> callIndices(MethodNode method, String owner, String name) {
-        List<Integer> found = new ArrayList<>();
-        int index = 0;
-        for (AbstractInsnNode insn : method.instructions) {
-            if (insn instanceof MethodInsnNode call
-                    && call.owner.equals(owner) && call.name.equals(name)) found.add(index);
-            index++;
-        }
-        return found;
     }
 
     private static List<Integer> fieldIndices(MethodNode method, int opcode,
@@ -536,22 +469,6 @@ class PlayerTickExperimentRemovalTest {
         return successors;
     }
 
-    private static boolean covers(MethodNode method, TryCatchBlockNode block, int index) {
-        return instructionIndex(method, block.start) <= index
-                && index < instructionIndex(method, block.end);
-    }
-
-    private static boolean coversAny(MethodNode method, int index, String type) {
-        return method.tryCatchBlocks.stream()
-                .anyMatch(block -> type.equals(block.type) && covers(method, block, index));
-    }
-
-    private static int instructionIndex(MethodNode method, AbstractInsnNode instruction) {
-        int index = method.instructions.indexOf(instruction);
-        if (index < 0) throw new AssertionError("instruction is not in " + method.name + method.desc);
-        return index;
-    }
-
     private static VarInsnNode firstVarInstruction(MethodNode method, int from, int opcode) {
         for (int index = from; index < method.instructions.size(); index++) {
             AbstractInsnNode insn = method.instructions.get(index);
@@ -567,12 +484,6 @@ class PlayerTickExperimentRemovalTest {
                     && (jump.getOpcode() == Opcodes.IFNULL || jump.getOpcode() == Opcodes.IFNONNULL)) return jump;
         }
         return null;
-    }
-
-    private static AbstractInsnNode previousRealInstruction(AbstractInsnNode instruction) {
-        AbstractInsnNode previous = instruction.getPrevious();
-        while (previous != null && previous.getOpcode() < 0) previous = previous.getPrevious();
-        return previous;
     }
 
     private static int onlyFieldIndexBetween(MethodNode method, int opcode, String owner,

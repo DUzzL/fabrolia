@@ -6,13 +6,11 @@ import com.axalotl.fabrolia.common.regions.RegionalPlayerEntityTicksV2;
 import net.minecraft.world.level.Level;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
-import org.objectweb.asm.ClassReader;
 import org.objectweb.asm.Opcodes;
 import org.objectweb.asm.Type;
 import org.objectweb.asm.tree.AbstractInsnNode;
 import org.objectweb.asm.tree.AnnotationNode;
 import org.objectweb.asm.tree.ClassNode;
-import org.objectweb.asm.tree.FieldInsnNode;
 import org.objectweb.asm.tree.FieldNode;
 import org.objectweb.asm.tree.MethodInsnNode;
 import org.objectweb.asm.tree.MethodNode;
@@ -32,6 +30,17 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.annotation;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.annotationValue;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.assertMixinTarget;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.atAnnotation;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.callCount;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.callIndex;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.fieldIndex;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.method;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.opcodeCount;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.opcodeIndexAfter;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.readClass;
 
 /** Pins Lithium 0.27.0's identical level seams in the NeoForge and Fabric artifacts. */
 class LithiumLevelActorThreadWiringTest {
@@ -325,122 +334,11 @@ class LithiumLevelActorThreadWiringTest {
         }
     }
 
-    private static ClassNode readClass(Class<?> type) throws Exception {
-        String resource = "/" + internal(type) + ".class";
-        try (InputStream in = type.getResourceAsStream(resource)) {
-            assertNotNull(in, resource);
-            return readClass(in.readAllBytes());
-        }
-    }
-
-    private static ClassNode readClass(byte[] bytes) {
-        ClassNode node = new ClassNode();
-        new ClassReader(bytes).accept(node, 0);
-        return node;
-    }
-
-    private static MethodNode method(ClassNode type, String name, String desc) {
-        return type.methods.stream().filter(method -> method.name.equals(name)
-                        && method.desc.equals(desc))
-                .findFirst().orElseThrow(() -> new AssertionError(type.name + "." + name + desc));
-    }
-
-    private static AnnotationNode annotation(ClassNode type, String desc) {
-        AnnotationNode found = annotation(type.visibleAnnotations, desc);
-        return found != null ? found : annotation(type.invisibleAnnotations, desc);
-    }
-
-    private static AnnotationNode annotation(FieldNode field, String desc) {
-        AnnotationNode found = annotation(field.visibleAnnotations, desc);
-        return found != null ? found : annotation(field.invisibleAnnotations, desc);
-    }
-
-    private static AnnotationNode annotation(MethodNode method, String desc) {
-        AnnotationNode found = annotation(method.visibleAnnotations, desc);
-        return found != null ? found : annotation(method.invisibleAnnotations, desc);
-    }
-
-    private static AnnotationNode annotation(List<AnnotationNode> annotations, String desc) {
-        if (annotations != null) {
-            for (AnnotationNode annotation : annotations) {
-                if (annotation.desc.equals(desc)) return annotation;
-            }
-        }
-        return null;
-    }
-
-    private static Object annotationValue(AnnotationNode annotation, String key) {
-        if (annotation.values == null) return null;
-        for (int i = 0; i < annotation.values.size(); i += 2) {
-            if (key.equals(annotation.values.get(i))) return annotation.values.get(i + 1);
-        }
-        return null;
-    }
-
-    private static AnnotationNode atAnnotation(AnnotationNode injector) {
-        Object raw = annotationValue(injector, "at");
-        if (raw instanceof AnnotationNode node) return node;
-        if (raw instanceof List<?> list && !list.isEmpty()) return (AnnotationNode) list.getFirst();
-        throw new AssertionError("missing @At on " + injector.desc);
-    }
-
-    private static void assertMixinTarget(ClassNode mixin, String targetDescriptor) {
-        AnnotationNode annotation = annotation(mixin, "Lorg/spongepowered/asm/mixin/Mixin;");
-        assertNotNull(annotation);
-        assertEquals(List.of(Type.getType(targetDescriptor)), annotationValue(annotation, "value"));
-    }
-
     private static int mixinPriority(ClassNode mixin) {
         AnnotationNode annotation = annotation(mixin, "Lorg/spongepowered/asm/mixin/Mixin;");
         assertNotNull(annotation);
         Object configured = annotationValue(annotation, "priority");
         return configured instanceof Integer priority ? priority : DEFAULT_MIXIN_PRIORITY;
-    }
-
-    private static int callIndex(MethodNode method, String owner, String name, String desc) {
-        int index = 0;
-        for (AbstractInsnNode instruction : method.instructions) {
-            if (instruction instanceof MethodInsnNode call && call.owner.equals(owner)
-                    && call.name.equals(name) && call.desc.equals(desc)) return index;
-            index++;
-        }
-        return -1;
-    }
-
-    private static int callCount(MethodNode method, String owner, String name, String desc) {
-        int count = 0;
-        for (AbstractInsnNode instruction : method.instructions) {
-            if (instruction instanceof MethodInsnNode call && call.owner.equals(owner)
-                    && call.name.equals(name) && call.desc.equals(desc)) count++;
-        }
-        return count;
-    }
-
-    private static int fieldIndex(MethodNode method, int opcode, String owner, String name) {
-        int index = 0;
-        for (AbstractInsnNode instruction : method.instructions) {
-            if (instruction instanceof FieldInsnNode field && field.getOpcode() == opcode
-                    && field.owner.equals(owner) && field.name.equals(name)) return index;
-            index++;
-        }
-        return -1;
-    }
-
-    private static int opcodeIndexAfter(MethodNode method, int opcode, int after) {
-        int index = 0;
-        for (AbstractInsnNode instruction : method.instructions) {
-            if (index > after && instruction.getOpcode() == opcode) return index;
-            index++;
-        }
-        return -1;
-    }
-
-    private static int opcodeCount(MethodNode method, int opcode) {
-        int count = 0;
-        for (AbstractInsnNode instruction : method.instructions) {
-            if (instruction.getOpcode() == opcode) count++;
-        }
-        return count;
     }
 
     private static int occurrences(String text, String needle) {
