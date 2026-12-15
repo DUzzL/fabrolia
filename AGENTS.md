@@ -57,10 +57,7 @@ export JAVA_HOME=/path/to/jdk-25              # the JDK named by java_version in
 - Mixins are not applied in unit tests. Tests that need a vanilla object without running
   its constructor allocate it with `Unsafe.allocateInstance` and set fields reflectively
   (`TestUnsafe`).
-- Tests that need external jars (Carpet, Lithium, C2ME, VMP, a mixin export) skip when
-  the jar is absent. `FullModpackMixinExportVerifierTest` checks the mixin-composed
-  classes of a real mod set; it runs only with `-Dfabrolia.mixinExportRoot` (task
-  `:common:verifyFullModpackMixinExport -PfabroliaMixinExportRoot=<server>/.mixin.out`).
+- Tests that need external jars (Carpet, Lithium, Collective) skip when the jar is absent.
 - `DocumentationReferencesTest` fails when this file names a class, `*.java` file or
   `*Test` that does not exist. Keep the names below current when you rename code.
 

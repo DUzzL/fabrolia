@@ -297,8 +297,7 @@ class ChunkDeliveryLifecycleWiringTest {
         // MixinExtras nests the @WrapMethods of one target by mixin priority, the higher one
         // outside (live: ChunkMapMixin's monitor wrap outside the Nether wrap). The membership
         // must begin before any default-priority (1000) mod wrap of updatePlayerStatus can mark
-        // the joining view, and still under ChunkMap's monitor. FullModpackMixinExportVerifierTest
-        // checks the woven chain of a real export.
+        // the joining view, and still under ChunkMap's monitor.
         int nether = mixinPriority(readClass(NETHER_MAP_MIXIN));
         int chunkMap = mixinPriority(readClass(CHUNK_MAP_MIXIN));
         assertEquals(1499, nether);
