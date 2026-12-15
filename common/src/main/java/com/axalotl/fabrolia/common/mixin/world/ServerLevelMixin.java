@@ -155,6 +155,7 @@ public abstract class ServerLevelMixin extends Level implements WorldGenLevel,
         // while an owning island publishes dragon teardown. Keep the exact
         // vanilla id index linearizable; the default synchronized wrapper uses
         // itself as the mutex for get/put/remove and its collection views.
+        fabrolia$dragonPartsBacking = dragonParts;
         dragonParts = Int2ObjectMaps.synchronize(dragonParts);
         // FIX11 26.4 (owner question 11): the entity manager stamps chunks whose entities become loaded.
         ((com.axalotl.fabrolia.common.regions.NewlyTickingChunks.EntitySink)
@@ -162,9 +163,20 @@ public abstract class ServerLevelMixin extends Level implements WorldGenLevel,
                 .fabrolia$setNewlyTickingChunks(com.axalotl.fabrolia.common.regions.NewlyTickingChunks.of(this.getLevel()));
     }
 
+    /** The map the synchronized {@link #dragonParts} wrapper guards; read without its monitor only for emptiness. */
+    @Unique
+    private Int2ObjectMap<?> fabrolia$dragonPartsBacking;
+
+    /**
+     * Lithium's entity collision query reads this collection for every moving entity, and a level almost never
+     * holds a part. An empty backing map answers the same empty list without the monitor all workers share. The
+     * size read is racy: a part added by another thread at the same instant may be missed, exactly as by a
+     * snapshot taken just before that add; any add ordered before this call is seen.
+     */
     @WrapMethod(method = "dragonParts")
     private Collection<EnderDragonPart> fabrolia$snapshotDragonParts(
             Operation<Collection<EnderDragonPart>> original) {
+        if (this.fabrolia$dragonPartsBacking.isEmpty()) return List.of();
         synchronized (dragonParts) {
             return List.copyOf(original.call());
         }
