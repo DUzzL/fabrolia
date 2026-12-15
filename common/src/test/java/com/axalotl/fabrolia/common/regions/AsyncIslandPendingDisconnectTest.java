@@ -20,7 +20,6 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.parallel.Isolated;
 
-import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
@@ -31,6 +30,8 @@ import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.get;
+import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.set;
 
 /** Executes the production disconnect producer, ordinal admission and queued teardown. */
 @Isolated
@@ -315,17 +316,5 @@ class AsyncIslandPendingDisconnectTest {
             if (failure.getCause() instanceof Error cause) throw cause;
             throw new AssertionError(failure.getCause());
         }
-    }
-
-    private static Object get(Class<?> type, Object target, String name) throws Exception {
-        Field field = type.getDeclaredField(name);
-        field.setAccessible(true);
-        return field.get(target);
-    }
-
-    private static void set(Class<?> type, Object target, String name, Object value) throws Exception {
-        Field field = type.getDeclaredField(name);
-        field.setAccessible(true);
-        field.set(target, value);
     }
 }

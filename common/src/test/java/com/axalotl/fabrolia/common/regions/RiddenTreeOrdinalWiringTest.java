@@ -2,8 +2,7 @@ package com.axalotl.fabrolia.common.regions;
 
 import org.junit.jupiter.api.Test;
 
-import java.nio.file.Files;
-import java.nio.file.Path;
+import com.axalotl.fabrolia.common.testsupport.TestSources;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -17,7 +16,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class RiddenTreeOrdinalWiringTest {
     @Test
     void orderedTurnRunsBeforeTheMainSyncQueueAndReturnsOnSuccess() throws Exception {
-        String server = source("RegionizedServer.java");
+        String server = TestSources.commonRegionsSource("RegionizedServer.java");
         int route = server.indexOf("RegionScheduler.tryTickRiddenTreeInOrder(this, region, e)");
         int queue = server.indexOf("if (containsPlayerTick || ParallelProcessor.requiresMainThread(e))", route);
         assertTrue(route >= 0 && queue > route);
@@ -30,7 +29,7 @@ class RiddenTreeOrdinalWiringTest {
 
     @Test
     void turnChecksTheSerialPassBeforeItParksAndRevalidatesBeforeTheBody() throws Exception {
-        String scheduler = source("RegionScheduler.java");
+        String scheduler = TestSources.commonRegionsSource("RegionScheduler.java");
         int start = scheduler.indexOf("static boolean tryTickRiddenTreeInOrder(");
         String route = scheduler.substring(start, scheduler.indexOf("public static boolean deferForeignPlayerPassenger", start));
         int serial = route.indexOf("!IslandEntityPhaseScope.owns(region)");
@@ -46,7 +45,7 @@ class RiddenTreeOrdinalWiringTest {
 
     @Test
     void routedBodyIsClassedOutsideThePlayerOrderAndUsesTheSharedPark() throws Exception {
-        String commands = source("IslandCommands.java");
+        String commands = TestSources.commonRegionsSource("IslandCommands.java");
         int start = commands.indexOf("static boolean routeEntityOrdinal(");
         int auth = commands.indexOf("exclusiveCoordinatorIsland(rs.level) != owner", start);
         int observes = commands.indexOf("inv.observesPlayers = 2;", auth);
@@ -58,18 +57,8 @@ class RiddenTreeOrdinalWiringTest {
 
     @Test
     void defaultScopeIsEveryTree() throws Exception {
-        String scheduler = source("RegionScheduler.java");
+        String scheduler = TestSources.commonRegionsSource("RegionScheduler.java");
         assertTrue(scheduler.contains("System.getProperty(\"fabrolia.riddenOrder\", \"all\")"));
-        assertEquals(1, count(scheduler, "static boolean tryTickRiddenTreeInOrder("));
-    }
-
-    private static int count(String text, String needle) {
-        int n = 0;
-        for (int i = text.indexOf(needle); i >= 0; i = text.indexOf(needle, i + 1)) n++;
-        return n;
-    }
-
-    private static String source(String file) throws Exception {
-        return Files.readString(Path.of("src/main/java/com/axalotl/fabrolia/common/regions", file));
+        assertEquals(1, TestSources.overlappingOccurrences(scheduler, "static boolean tryTickRiddenTreeInOrder("));
     }
 }

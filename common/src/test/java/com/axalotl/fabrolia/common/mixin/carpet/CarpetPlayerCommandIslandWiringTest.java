@@ -1,7 +1,6 @@
 package com.axalotl.fabrolia.common.mixin.carpet;
 
 import org.junit.jupiter.api.Test;
-import org.objectweb.asm.ClassReader;
 import org.objectweb.asm.Opcodes;
 import org.objectweb.asm.tree.AbstractInsnNode;
 import org.objectweb.asm.tree.AnnotationNode;
@@ -10,18 +9,31 @@ import org.objectweb.asm.tree.LocalVariableNode;
 import org.objectweb.asm.tree.MethodInsnNode;
 import org.objectweb.asm.tree.MethodNode;
 import org.objectweb.asm.tree.TryCatchBlockNode;
-import org.objectweb.asm.tree.TypeInsnNode;
 
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.assertField;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.callCount;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.callIndexAfter;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.fieldCount;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.fieldIndex;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.hasAnnotation;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.lastCallIndex;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.lastFieldIndex;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.method;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.opcodeCount;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.opcodeIndex;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.readClass;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.readJarClass;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.typeCount;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.uniqueMethod;
 
 /** Exact-version structural proof for the Carpet A5 command adapter. */
 class CarpetPlayerCommandIslandWiringTest {
@@ -45,25 +57,25 @@ class CarpetPlayerCommandIslandWiringTest {
         assertTrue(hasAnnotation(mixin, "Lorg/spongepowered/asm/mixin/Pseudo;"));
         assertTrue(annotationStrings(mixin).contains("carpet.commands.PlayerCommand"));
 
-        MethodNode action = method(mixin, "fabrolia$routeActionPackMutation");
+        MethodNode action = uniqueMethod(mixin, "fabrolia$routeActionPackMutation");
         List<String> actionPins = annotationStrings(action);
         assertTrue(actionPins.contains("manipulate(Lcom/mojang/brigadier/context/CommandContext;"
                 + "Ljava/util/function/Consumer;)I"));
         assertTrue(actionPins.contains(
                 "Ljava/util/function/Consumer;accept(Ljava/lang/Object;)V"));
         assertTrue(annotationInts(action).contains(1), "action-pack wrapper must require one seam");
-        assertEquals(1, calls(action, ROUTER, "route"));
-        assertEquals(1, calls(action, OPERATION, "call"),
+        assertEquals(1, callCount(action, ROUTER, "route"));
+        assertEquals(1, callCount(action, OPERATION, "call"),
                 "non-A5 players retain exactly one original Carpet invocation");
 
-        MethodNode kill = method(mixin, "fabrolia$routeFakeKill");
+        MethodNode kill = uniqueMethod(mixin, "fabrolia$routeFakeKill");
         List<String> killPins = annotationStrings(kill);
         assertTrue(killPins.contains("kill(Lcom/mojang/brigadier/context/CommandContext;)I"));
         assertTrue(killPins.contains("Lnet/minecraft/server/level/ServerPlayer;"
                 + "kill(Lnet/minecraft/server/level/ServerLevel;)V"));
         assertTrue(annotationInts(kill).contains(1), "kill wrapper must require one seam");
-        assertEquals(1, calls(kill, ROUTER, "route"));
-        assertEquals(1, calls(kill, OPERATION, "call"));
+        assertEquals(1, callCount(kill, ROUTER, "route"));
+        assertEquals(1, callCount(kill, OPERATION, "call"));
     }
 
 
@@ -83,7 +95,7 @@ class CarpetPlayerCommandIslandWiringTest {
             ClassNode command = readJarClass(zip, "carpet/commands/PlayerCommand");
             MethodNode manipulate = method(command, "manipulate",
                     "(Lcom/mojang/brigadier/context/CommandContext;Ljava/util/function/Consumer;)I");
-            assertEquals(1, calls(manipulate, "java/util/function/Consumer", "accept"),
+            assertEquals(1, callCount(manipulate, "java/util/function/Consumer", "accept"),
                     "every /player action-pack mutator must still converge on one hub");
             int accept = callIndex(manipulate,
                     "java/util/function/Consumer", "accept", Opcodes.INVOKEINTERFACE);
@@ -92,30 +104,25 @@ class CarpetPlayerCommandIslandWiringTest {
                     "the exact player local captured by @Local must cover the mutation hub");
             MethodNode kill = method(command, "kill",
                     "(Lcom/mojang/brigadier/context/CommandContext;)I");
-            assertEquals(1, calls(kill, "net/minecraft/server/level/ServerPlayer", "kill"));
+            assertEquals(1, callCount(kill, "net/minecraft/server/level/ServerPlayer", "kill"));
 
             ClassNode actionPack = readJarClass(zip,
                     "carpet/helpers/EntityPlayerActionPack");
             MethodNode mount = method(actionPack, "mount",
                     "(Z)Lcarpet/helpers/EntityPlayerActionPack;");
-            assertEquals(1, calls(mount,
-                    "net/minecraft/server/level/ServerPlayer", "startRiding"));
-            assertEquals(1, calls(mount,
-                    "net/minecraft/world/entity/animal/equine/AbstractHorse", "mobInteract"));
+            assertEquals(1, callCount(mount, "net/minecraft/server/level/ServerPlayer", "startRiding"));
+            assertEquals(1, callCount(mount, "net/minecraft/world/entity/animal/equine/AbstractHorse", "mobInteract"));
             MethodNode dismount = method(actionPack, "dismount",
                     "()Lcarpet/helpers/EntityPlayerActionPack;");
-            assertEquals(1, calls(dismount,
-                    "net/minecraft/server/level/ServerPlayer", "stopRiding"));
+            assertEquals(1, callCount(dismount, "net/minecraft/server/level/ServerPlayer", "stopRiding"));
             MethodNode drop = method(actionPack, "dropItemFromSlot", "(IZ)V");
-            assertEquals(1, calls(drop,
-                    "net/minecraft/server/level/ServerPlayer", "drop"),
+            assertEquals(1, callCount(drop, "net/minecraft/server/level/ServerPlayer", "drop"),
                     "the audited action hub still contains world-mutating work which needs A5's fence");
 
             ClassNode actionMixin = readJarClass(zip,
                     "carpet/mixins/ServerPlayer_actionPackMixin");
-            MethodNode onTick = method(actionMixin, "onTick");
-            assertEquals(1, calls(onTick,
-                    "carpet/helpers/EntityPlayerActionPack", "onUpdate"));
+            MethodNode onTick = uniqueMethod(actionMixin, "onTick");
+            assertEquals(1, callCount(onTick, "carpet/helpers/EntityPlayerActionPack", "onUpdate"));
             List<String> injection = annotationStrings(onTick);
             assertTrue(injection.contains("tick"));
             assertTrue(injection.contains("HEAD"),
@@ -135,16 +142,11 @@ class CarpetPlayerCommandIslandWiringTest {
                     "(Lnet/minecraft/network/chat/Component;)V");
             MethodNode scheduledKill = method(fake, "lambda$kill$0",
                     "(Lnet/minecraft/network/chat/Component;)V");
-            assertEquals(1, calls(fakeKill,
-                    "net/minecraft/server/MinecraftServer", "schedule"),
+            assertEquals(1, callCount(fakeKill, "net/minecraft/server/MinecraftServer", "schedule"),
                     "ordinary fake kill must still publish the audited Main task");
-            assertEquals(1, calls(fakeKill,
-                    "net/minecraft/server/network/ServerGamePacketListenerImpl",
-                    "onDisconnect"),
+            assertEquals(1, callCount(fakeKill, "net/minecraft/server/network/ServerGamePacketListenerImpl", "onDisconnect"),
                     "duplicate-login kill retains its direct disconnect bypass");
-            assertEquals(1, calls(scheduledKill,
-                    "net/minecraft/server/network/ServerGamePacketListenerImpl",
-                    "onDisconnect"),
+            assertEquals(1, callCount(scheduledKill, "net/minecraft/server/network/ServerGamePacketListenerImpl", "onDisconnect"),
                     "the scheduled ordinary kill retains its direct disconnect bypass");
         }
     }
@@ -159,34 +161,6 @@ class CarpetPlayerCommandIslandWiringTest {
         return false;
     }
 
-    private static boolean throwableHandlerCovers(MethodNode method, int instruction) {
-        for (TryCatchBlockNode block : method.tryCatchBlocks) {
-            if (!"java/lang/Throwable".equals(block.type)) continue;
-            int start = method.instructions.indexOf(block.start);
-            int end = method.instructions.indexOf(block.end);
-            if (start <= instruction && end > instruction) return true;
-        }
-        return false;
-    }
-
-    private static boolean catchAllCleanupCovers(MethodNode method, int instruction,
-                                                 String owner, String name) {
-        for (TryCatchBlockNode block : method.tryCatchBlocks) {
-            int start = method.instructions.indexOf(block.start);
-            int end = method.instructions.indexOf(block.end);
-            int handler = method.instructions.indexOf(block.handler);
-            if (block.type != null || start < 0 || start > instruction
-                    || end <= instruction || handler < 0) continue;
-            int index = 0;
-            for (AbstractInsnNode candidate : method.instructions) {
-                if (index >= handler && candidate instanceof MethodInsnNode call
-                        && owner.equals(call.owner) && name.equals(call.name)) return true;
-                index++;
-            }
-        }
-        return false;
-    }
-
     private static int callIndex(MethodNode method, String owner, String name, int opcode) {
         int index = 0;
         for (AbstractInsnNode insn : method.instructions) {
@@ -195,91 +169,6 @@ class CarpetPlayerCommandIslandWiringTest {
             index++;
         }
         return -1;
-    }
-
-    private static int callIndexAfter(MethodNode method, String owner,
-                                      String name, int after) {
-        int index = 0;
-        for (AbstractInsnNode insn : method.instructions) {
-            if (index > after && insn instanceof MethodInsnNode call
-                    && owner.equals(call.owner) && name.equals(call.name)) return index;
-            index++;
-        }
-        return -1;
-    }
-
-    private static int lastCallIndex(MethodNode method, String owner, String name) {
-        int found = -1;
-        int index = 0;
-        for (AbstractInsnNode insn : method.instructions) {
-            if (insn instanceof MethodInsnNode call
-                    && owner.equals(call.owner) && name.equals(call.name)) found = index;
-            index++;
-        }
-        return found;
-    }
-
-    private static int fieldIndex(MethodNode method, int opcode,
-                                  String owner, String name) {
-        int index = 0;
-        for (AbstractInsnNode insn : method.instructions) {
-            if (insn instanceof org.objectweb.asm.tree.FieldInsnNode field
-                    && field.getOpcode() == opcode && owner.equals(field.owner)
-                    && name.equals(field.name)) return index;
-            index++;
-        }
-        return -1;
-    }
-
-    private static int lastFieldIndex(MethodNode method, int opcode,
-                                      String owner, String name) {
-        int found = -1;
-        int index = 0;
-        for (AbstractInsnNode insn : method.instructions) {
-            if (insn instanceof org.objectweb.asm.tree.FieldInsnNode field
-                    && field.getOpcode() == opcode && owner.equals(field.owner)
-                    && name.equals(field.name)) found = index;
-            index++;
-        }
-        return found;
-    }
-
-    private static int fieldCount(MethodNode method, int opcode,
-                                  String owner, String name) {
-        int count = 0;
-        for (AbstractInsnNode insn : method.instructions) {
-            if (insn instanceof org.objectweb.asm.tree.FieldInsnNode field
-                    && field.getOpcode() == opcode && owner.equals(field.owner)
-                    && name.equals(field.name)) count++;
-        }
-        return count;
-    }
-
-    private static int typeCount(MethodNode method, int opcode, String type) {
-        int count = 0;
-        for (AbstractInsnNode insn : method.instructions) {
-            if (insn instanceof TypeInsnNode typed && typed.getOpcode() == opcode
-                    && type.equals(typed.desc)) count++;
-        }
-        return count;
-    }
-
-    private static boolean hasImmediateNullArguments(MethodNode method, int call,
-                                                     int argumentCount) {
-        int found = 0;
-        for (int index = call - 1; index >= 0; index--) {
-            int opcode = method.instructions.get(index).getOpcode();
-            if (opcode < 0) continue;
-            if (opcode != Opcodes.ACONST_NULL) return false;
-            if (++found == argumentCount) return true;
-        }
-        return false;
-    }
-
-    private static void assertField(ClassNode owner, String name, String descriptor) {
-        assertEquals(1, owner.fields.stream().filter(field ->
-                field.name.equals(name) && field.desc.equals(descriptor)).count(),
-                "expected one " + owner.name + "." + name + descriptor);
     }
 
     private static boolean localCovers(MethodNode method, int instruction,
@@ -292,85 +181,6 @@ class CarpetPlayerCommandIslandWiringTest {
             if (start <= instruction && end > instruction) return true;
         }
         return false;
-    }
-
-    private static int calls(ClassNode type, String owner, String name) {
-        return type.methods.stream().mapToInt(method -> calls(method, owner, name)).sum();
-    }
-
-    private static int calls(MethodNode method, String owner, String name) {
-        int count = 0;
-        for (AbstractInsnNode insn : method.instructions) {
-            if (insn instanceof MethodInsnNode call
-                    && owner.equals(call.owner) && name.equals(call.name)) count++;
-        }
-        return count;
-    }
-
-    private static int opcodeCount(MethodNode method, int opcode) {
-        int count = 0;
-        for (AbstractInsnNode insn : method.instructions) {
-            if (insn.getOpcode() == opcode) count++;
-        }
-        return count;
-    }
-
-    private static int realInstructionCount(MethodNode method) {
-        int count = 0;
-        for (AbstractInsnNode insn : method.instructions) {
-            if (insn.getOpcode() >= 0) count++;
-        }
-        return count;
-    }
-
-    private static int opcodeIndex(MethodNode method, int opcode) {
-        int index = 0;
-        for (AbstractInsnNode insn : method.instructions) {
-            if (insn.getOpcode() == opcode) return index;
-            index++;
-        }
-        return -1;
-    }
-
-    private static ClassNode readClass(String internalName) throws Exception {
-        try (InputStream in = CarpetPlayerCommandIslandWiringTest.class.getClassLoader()
-                .getResourceAsStream(internalName + ".class")) {
-            assertNotNull(in, "missing class " + internalName);
-            ClassNode node = new ClassNode();
-            new ClassReader(in.readAllBytes()).accept(node, 0);
-            return node;
-        }
-    }
-
-    private static ClassNode readJarClass(ZipFile zip, String internalName) throws Exception {
-        ZipEntry entry = zip.getEntry(internalName + ".class");
-        assertNotNull(entry, "missing Carpet class " + internalName);
-        try (InputStream in = zip.getInputStream(entry)) {
-            ClassNode node = new ClassNode();
-            new ClassReader(in.readAllBytes()).accept(node, 0);
-            return node;
-        }
-    }
-
-    private static MethodNode method(ClassNode type, String name) {
-        List<MethodNode> found = type.methods.stream().filter(m -> name.equals(m.name)).toList();
-        assertEquals(1, found.size(), "expected one " + type.name + "." + name);
-        return found.getFirst();
-    }
-
-    private static MethodNode method(ClassNode type, String name, String desc) {
-        return type.methods.stream().filter(m -> name.equals(m.name) && desc.equals(m.desc))
-                .findFirst().orElseThrow(() -> new AssertionError(
-                        "missing " + type.name + "." + name + desc));
-    }
-
-    private static boolean hasAnnotation(ClassNode type, String desc) {
-        return (type.visibleAnnotations != null
-                    && type.visibleAnnotations.stream()
-                            .anyMatch(annotation -> desc.equals(annotation.desc)))
-                || (type.invisibleAnnotations != null
-                    && type.invisibleAnnotations.stream()
-                            .anyMatch(annotation -> desc.equals(annotation.desc)));
     }
 
     private static List<String> annotationStrings(ClassNode type) {

@@ -8,13 +8,13 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.parallel.Isolated;
 
-import java.lang.reflect.Field;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.field;
 
 @Isolated
 class NetherPortalPreparationTest {
@@ -188,11 +188,5 @@ class NetherPortalPreparationTest {
         private PoiPublicationFence publications;
         private TestLevel() { super(null, null, null, null, null, null, null, false); }
         @Override public PoiPublicationFence fabrolia$portalPublications() { return publications; }
-    }
-
-    private static Field field(Class<?> type, String name) throws ReflectiveOperationException {
-        Field field = type.getDeclaredField(name);
-        field.setAccessible(true);
-        return field;
     }
 }

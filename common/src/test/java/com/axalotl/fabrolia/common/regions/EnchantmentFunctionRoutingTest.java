@@ -10,13 +10,13 @@ import net.minecraft.world.item.enchantment.effects.AllOf;
 import net.minecraft.world.item.enchantment.effects.RunFunction;
 import org.junit.jupiter.api.Test;
 
-import java.nio.file.Files;
-import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
+import com.axalotl.fabrolia.common.testsupport.TestSources;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static com.axalotl.fabrolia.common.testsupport.TestSources.section;
 
 /**
  * R3 (night campaign 2026-11-18): a datapack enchantment's {@code run_function}
@@ -38,7 +38,7 @@ class EnchantmentFunctionRoutingTest {
 
     @Test
     void nonOwnerLocalBodyRoutesThroughTheExclusiveCoordinatorAfterTheProofLease() throws Exception {
-        String routing = source("common/regions/EnchantmentFunctionRouting.java");
+        String routing = TestSources.fabroliaSourceOrThrow("common/regions/EnchantmentFunctionRouting.java");
         String execute = section(routing, "public static void execute(", "public static Map<Identifier, List<String>> functionSites");
         int proof = execute.indexOf("FunctionAnalyzer.withExactOwnerLocalProof(");
         int proofEnd = execute.indexOf("if (ranOwnerLocal) return;");
@@ -46,7 +46,7 @@ class EnchantmentFunctionRoutingTest {
         assertTrue(proof > 0 && proofEnd > proof, "an owner-local body runs inside the proof lease");
         assertTrue(route > proofEnd,
                 "the coordinator parks for Main only after the generation read lease is released");
-        assertEquals(1, count(execute, "IslandCommands.routeFencedIslandBody("));
+        assertEquals(1, TestSources.occurrences(execute, "IslandCommands.routeFencedIslandBody("));
         assertTrue(execute.contains("IslandFunctionScope.runUnscoped(execute)"),
                 "Main runs the vanilla call outside any owner-local scope");
         assertTrue(execute.contains("exclusiveCoordinatorIsland(level)"));
@@ -54,31 +54,31 @@ class EnchantmentFunctionRoutingTest {
         assertTrue(failStop > proofEnd && failStop < route,
                 "a worker that cannot park for Main fail-stops instead of running the body unfenced");
 
-        String coordinator = section(source("common/regions/IslandCommands.java"),
+        String coordinator = section(TestSources.fabroliaSourceOrThrow("common/regions/IslandCommands.java"),
                 "static IslandRegistry.PIsland exclusiveCoordinatorIsland", "static boolean routeFencedIslandBody");
         assertTrue(coordinator.contains("worker.islandDispatchInFlight"));
         assertTrue(coordinator.contains("owner.unitClaim.get() && owner.claimHolder == worker"));
         assertTrue(coordinator.contains("worker.currentRegion == null"));
         assertTrue(coordinator.contains("IslandEntityPhaseScope.owns(worker.currentRegion)"));
-        String raid = source("common/regions/RaidOwnership.java");
+        String raid = TestSources.fabroliaSourceOrThrow("common/regions/RaidOwnership.java");
         assertTrue(raid.contains("IslandCommands.exclusiveCoordinatorIsland(level)"),
                 "raids and enchantments require the same exclusive coordinator");
     }
 
     @Test
     void runFunctionMixinWrapsTheVanillaExecuteCall() throws Exception {
-        String mixin = source("common/mixin/commands/RunFunctionMixin.java");
+        String mixin = TestSources.fabroliaSourceOrThrow("common/mixin/commands/RunFunctionMixin.java");
         assertTrue(mixin.contains("@Mixin(RunFunction.class)"));
         assertTrue(mixin.contains("method = \"apply\""));
         assertTrue(mixin.contains("target = \"Lnet/minecraft/server/ServerFunctionManager;execute("));
         assertTrue(mixin.contains("require = 1") && mixin.contains("allow = 1"));
         assertTrue(mixin.contains("EnchantmentFunctionRouting.execute(source.getLevel(), manager, function, source,"));
-        assertTrue(resource("fabrolia.common.mixins.json").contains("\"commands.RunFunctionMixin\""));
+        assertTrue(TestSources.resourceOrThrow("fabrolia.common.mixins.json").contains("\"commands.RunFunctionMixin\""));
     }
 
     @Test
     void projectileSpawnedEffectsRunAfterTheSharedSpawnMonitorOnRegionWorkers() throws Exception {
-        String mixin = source("common/mixin/entity/ProjectileEntityMixin.java");
+        String mixin = TestSources.fabroliaSourceOrThrow("common/mixin/entity/ProjectileEntityMixin.java");
         String spawn = section(mixin, "private static <T extends Projectile> T spawn(",
                 "private static void fabrolia$applyOnSpawnedOutsideMonitor(");
         int monitor = spawn.lastIndexOf("synchronized (FabroliaLocks.tickLockOr(lock))");
@@ -138,46 +138,5 @@ class EnchantmentFunctionRoutingTest {
         assertTrue(lines.contains("enchantment run_function pack:missing (pack:zap_missing tick):"
                 + " not analyzed (unknown or macro function)"), text);
         assertTrue(text.contains("advancement reward pack:reward: NOT OWNER-LOCAL, routed to fenced Main"), text);
-    }
-
-    private static String section(String text, String startNeedle, String endNeedle) {
-        int start = text.indexOf(startNeedle);
-        int end = text.indexOf(endNeedle, Math.max(0, start + startNeedle.length()));
-        assertTrue(start >= 0 && end > start,
-                () -> "source section not found: " + startNeedle + " .. " + endNeedle);
-        return text.substring(start, end);
-    }
-
-    private static int count(String text, String needle) {
-        int matches = 0;
-        for (int at = 0; (at = text.indexOf(needle, at)) >= 0; at += needle.length()) {
-            matches++;
-        }
-        return matches;
-    }
-
-    private static String resource(String name) throws Exception {
-        Path root = Path.of("").toAbsolutePath();
-        while (root != null) {
-            Path direct = root.resolve("src/main/resources").resolve(name);
-            Path common = root.resolve("common/src/main/resources").resolve(name);
-            if (Files.isRegularFile(direct)) return Files.readString(direct);
-            if (Files.isRegularFile(common)) return Files.readString(common);
-            root = root.getParent();
-        }
-        throw new IllegalStateException("cannot locate resource: " + name);
-    }
-
-    private static String source(String relative) throws Exception {
-        Path root = Path.of("").toAbsolutePath();
-        while (root != null) {
-            Path direct = root.resolve("src/main/java/com/axalotl/fabrolia").resolve(relative);
-            Path common = root.resolve("common/src/main/java/com/axalotl/fabrolia")
-                    .resolve(relative);
-            if (Files.isRegularFile(direct)) return Files.readString(direct);
-            if (Files.isRegularFile(common)) return Files.readString(common);
-            root = root.getParent();
-        }
-        throw new IllegalStateException("cannot locate source: " + relative);
     }
 }

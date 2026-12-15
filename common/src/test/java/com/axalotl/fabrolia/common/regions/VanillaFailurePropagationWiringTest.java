@@ -2,8 +2,7 @@ package com.axalotl.fabrolia.common.regions;
 
 import org.junit.jupiter.api.Test;
 
-import java.nio.file.Files;
-import java.nio.file.Path;
+import com.axalotl.fabrolia.common.testsupport.TestSources;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -15,7 +14,7 @@ final class VanillaFailurePropagationWiringTest {
     @Test
     void saveAllBodiesSelectWBeforeExhaustiveClaimReleaseAndExactRethrow()
             throws Exception {
-        String levelMixin = source("common/mixin/world/ServerLevelMixin.java");
+        String levelMixin = TestSources.fabroliaSourceOrThrow("common/mixin/world/ServerLevelMixin.java");
         String levelSave = methodSlice(levelMixin,
                 "private void fabrolia$quiesceIslandsForLevelSave(",
                 "    @Redirect(method = \"blockEvent\"");
@@ -56,18 +55,16 @@ final class VanillaFailurePropagationWiringTest {
                 "the whole-level save must atomically admit vanilla under its claims, "
                         + "select W before exhaustive release, then use a post-release "
                         + "success cut and exact rethrow");
-        assertEquals(2, count(levelSave,
-                        "RegionScheduler.runSuccessBodyIfHealthy("),
+        assertEquals(2, TestSources.occurrences(levelSave, "RegionScheduler.runSuccessBodyIfHealthy("),
                 "both the no-claim bypass and claimed whole-level save are real vanilla bodies");
-        assertEquals(2, count(levelSave,
-                        "original.call(listener, flush, skipSave)"),
+        assertEquals(2, TestSources.occurrences(levelSave, "original.call(listener, flush, skipSave)"),
                 "no third raw whole-level save venue may bypass atomic admission");
         assertTrue(levelSave.lastIndexOf("return;") < levelQuiesce,
                 "a caught whole-level save W may not take a normal-return branch");
         assertFalse(levelSave.contains("throwWorkerFailureIfAny"),
                 "save entry/return may not be a volatile health check race");
 
-        String chunkMixin = source("common/mixin/server/ServerChunkCacheMixin.java");
+        String chunkMixin = TestSources.fabroliaSourceOrThrow("common/mixin/server/ServerChunkCacheMixin.java");
         String chunkSave = methodSlice(chunkMixin,
                 "private void fabrolia$quiesceIslandsForSave(",
                 "public CompletableFuture<Void> fabrolia$takeSpawnFuture()");
@@ -109,10 +106,9 @@ final class VanillaFailurePropagationWiringTest {
                         && chunkRethrow > chunkCommit && chunkReselect > chunkRethrow,
                 "chunk save must refuse vanilla serialization after a flush W, select exact W "
                         + "before exhaustive release, then commit or exact-rethrow");
-        assertEquals(3, count(chunkSave,
-                        "RegionScheduler.runSuccessBodyIfHealthy("),
+        assertEquals(3, TestSources.occurrences(chunkSave, "RegionScheduler.runSuccessBodyIfHealthy("),
                 "bypass save, arrival flush, and claimed vanilla save each need atomic admission");
-        assertEquals(2, count(chunkSave, "original.call(flush)"),
+        assertEquals(2, TestSources.occurrences(chunkSave, "original.call(flush)"),
                 "no third raw chunk-save venue may bypass atomic admission");
         assertTrue(chunkSave.lastIndexOf("return;") < chunkQuiesce,
                 "a caught chunk-save W may not take a normal-return branch");
@@ -122,9 +118,9 @@ final class VanillaFailurePropagationWiringTest {
 
     @Test
     void ownerClaimedGlobalTicksCommitTheirReturnAfterClaimRelease() throws Exception {
-        String raid = source("common/mixin/world/RaidTickMixin.java");
+        String raid = TestSources.fabroliaSourceOrThrow("common/mixin/world/RaidTickMixin.java");
         assertTrue(raid.contains("RaidOwnership.runFenced(level, \"raid tick\""));
-        String fence = source("common/regions/RaidOwnership.java");
+        String fence = TestSources.fabroliaSourceOrThrow("common/regions/RaidOwnership.java");
         assertTrue(fence.contains("IslandCommands.releaseAllExceptAndPropagate(failure)"));
         assertTrue(fence.contains("RegionScheduler.commitSuccessIfHealthy(() -> {})"));
         assertClaimedGlobalTickPostReleaseCommit(
@@ -136,7 +132,7 @@ final class VanillaFailurePropagationWiringTest {
     @Test
     void optionalCompatibilityMayDeclineBeforeEntryButNeverSuppressesAnEnteredBody()
             throws Exception {
-        String vanish = source("common/mixin/advancement/SimpleCriterionTriggerMixin.java");
+        String vanish = TestSources.fabroliaSourceOrThrow("common/mixin/advancement/SimpleCriterionTriggerMixin.java");
         assertTrue(vanish.contains("catch (ClassNotFoundException absent)"),
                 "an actually absent optional mod may select the vanilla path");
         assertTrue(vanish.contains("FailStops.<RuntimeException>rethrow(linkageFailure)"));
@@ -144,7 +140,7 @@ final class VanillaFailurePropagationWiringTest {
         assertFalse(vanish.contains("catch (Throwable ignored)"),
                 "an entered Vanish decision must not be converted into an advancement award");
 
-        String mixins = resource("fabrolia.common.mixins.json");
+        String mixins = TestSources.resourceOrThrow("fabrolia.common.mixins.json");
         assertFalse(mixins.contains("FabroliaLithiumRandomTickSectionMixin"),
                 "the removed random-tick recovery must not survive as an empty mixin dependency");
     }
@@ -152,7 +148,7 @@ final class VanillaFailurePropagationWiringTest {
 
     @Test
     void chunkTransportFailureCannotBeLoggedAndReLeased() throws Exception {
-        String delivery = source("common/regions/ChunkDelivery.java");
+        String delivery = TestSources.fabroliaSourceOrThrow("common/regions/ChunkDelivery.java");
         assertFalse(delivery.contains("cas(St.RESERVED, St.TRACKED)"),
                 "a missing payload is structural failure, not a next-pass lease");
         assertFalse(delivery.contains("forget-enqueue-fail"),
@@ -181,25 +177,25 @@ final class VanillaFailurePropagationWiringTest {
 
     @Test
     void incrementalSaveAndDuplicateEntityFailuresRemainFatal() throws Exception {
-        String chunkMap = source("common/mixin/server/ChunkMapMixin.java");
+        String chunkMap = TestSources.fabroliaSourceOrThrow("common/mixin/server/ChunkMapMixin.java");
         assertFalse(chunkMap.contains("skipThrowLoadEntity"));
         assertFalse(chunkMap.contains("pauseInIde"),
                 "Fabrolia must not cancel vanilla's duplicate tracked-entity failure");
         assertTrue(chunkMap.contains("FailStops.mergeFailure(failure, cleanup)"));
         assertTrue(chunkMap.contains(".publishAndPropagate(failure)"));
 
-        String entities = source("common/mixin/server/EntitySectionSaveMixin.java");
-        assertTrue(count(entities, "FailStops.mergeFailure(failure, cleanup)") == 2);
+        String entities = TestSources.fabroliaSourceOrThrow("common/mixin/server/EntitySectionSaveMixin.java");
+        assertTrue(TestSources.occurrences(entities, "FailStops.mergeFailure(failure, cleanup)") == 2);
         assertTrue(entities.contains("IslandCommands.publishAndPropagate(failure)"));
 
-        String playerList = source("common/mixin/server/PlayerListMixin.java");
+        String playerList = TestSources.fabroliaSourceOrThrow("common/mixin/server/PlayerListMixin.java");
         assertFalse(playerList.contains("this.server.execute(() -> ((PlayerList)"));
         assertTrue(playerList.contains("PlayerList.remove entered outside physical Main"));
     }
 
     @Test
     void shutdownDrainsBothRuntimesAndRethrowsTheExactFirstFailure() throws Exception {
-        String processor = source("common/ParallelProcessor.java");
+        String processor = TestSources.fabroliaSourceOrThrow("common/ParallelProcessor.java");
         int boundary = processor.indexOf("public static void stopServerRuntime()");
         int regionStop = processor.indexOf("RegionScheduler.stop()", boundary);
         int primaryCatch = processor.indexOf("catch (Throwable primary)", regionStop);
@@ -225,23 +221,15 @@ final class VanillaFailurePropagationWiringTest {
                 "LOGGER.error(\"Uncaught exception in thread {}\"", flatFatal);
         assertTrue(flatUncaught >= 0 && flatFatal > flatUncaught && flatLog > flatFatal,
                 "a flat-pool envelope escape must close the generation before logging");
-        assertTrue(count(processor, "ParallelProcessor::fabrolia$failStopUncaught") == 2,
+        assertTrue(TestSources.occurrences(processor, "ParallelProcessor::fabrolia$failStopUncaught") == 2,
                 "both ForkJoinPool and worker-thread uncaught hooks must share fail-stop");
     }
 
 
 
-    private static int count(String text, String needle) {
-        int count = 0;
-        for (int at = 0; (at = text.indexOf(needle, at)) >= 0; at += needle.length()) {
-            count++;
-        }
-        return count;
-    }
-
     private static void assertClaimedGlobalTickPostReleaseCommit(
             String relative, String method, String label) throws Exception {
-        String mixin = source(relative);
+        String mixin = TestSources.fabroliaSourceOrThrow(relative);
         String body = methodSlice(mixin, method, "\n    }\n");
         int claim = body.indexOf("IslandCommands.mainClaim(owner)");
         int admission = body.indexOf(
@@ -277,30 +265,5 @@ final class VanillaFailurePropagationWiringTest {
             throw new AssertionError("cannot locate method slice: " + startNeedle);
         }
         return source.substring(start, end);
-    }
-
-    private static String source(String relative) throws Exception {
-        Path root = Path.of("").toAbsolutePath();
-        while (root != null) {
-            Path direct = root.resolve("src/main/java/com/axalotl/fabrolia").resolve(relative);
-            Path viaCommon = root.resolve("common/src/main/java/com/axalotl/fabrolia")
-                    .resolve(relative);
-            if (Files.isRegularFile(direct)) return Files.readString(direct);
-            if (Files.isRegularFile(viaCommon)) return Files.readString(viaCommon);
-            root = root.getParent();
-        }
-        throw new IllegalStateException("cannot locate source: " + relative);
-    }
-
-    private static String resource(String relative) throws Exception {
-        Path root = Path.of("").toAbsolutePath();
-        while (root != null) {
-            Path direct = root.resolve("src/main/resources").resolve(relative);
-            Path common = root.resolve("common/src/main/resources").resolve(relative);
-            if (Files.isRegularFile(direct)) return Files.readString(direct);
-            if (Files.isRegularFile(common)) return Files.readString(common);
-            root = root.getParent();
-        }
-        throw new IllegalStateException("cannot locate resource: " + relative);
     }
 }

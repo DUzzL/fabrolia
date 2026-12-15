@@ -16,6 +16,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.allocate;
 
 @org.junit.jupiter.api.parallel.Isolated
 final class ChunkTrackingViewTransactionTest {
@@ -141,12 +142,6 @@ final class ChunkTrackingViewTransactionTest {
         } catch (InvocationTargetException failure) {
             throw new AssertionError(failure.getCause());
         }
-    }
-
-    private static <T> T allocate(Class<T> type) throws Exception {
-        Field field = sun.misc.Unsafe.class.getDeclaredField("theUnsafe");
-        field.setAccessible(true);
-        return type.cast(((sun.misc.Unsafe) field.get(null)).allocateInstance(type));
     }
 
     private static void await(CountDownLatch latch) {

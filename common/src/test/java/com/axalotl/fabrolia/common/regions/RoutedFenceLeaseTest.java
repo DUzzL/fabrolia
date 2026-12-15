@@ -2,12 +2,12 @@ package com.axalotl.fabrolia.common.regions;
 
 import org.junit.jupiter.api.Test;
 
-import java.nio.file.Files;
-import java.nio.file.Path;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicInteger;
+import com.axalotl.fabrolia.common.testsupport.TestSources;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static com.axalotl.fabrolia.common.testsupport.TestSources.section;
 
 /**
  * Design 12 p3: the routed-command fence lease of the coupled command island.
@@ -77,7 +77,7 @@ class RoutedFenceLeaseTest {
 
     @Test
     void onlyAPlainBoundaryInsideTheTakenFrameMayGrantALease() throws Exception {
-        String commands = source("common/regions/IslandCommands.java");
+        String commands = TestSources.fabroliaSourceOrThrow("common/regions/IslandCommands.java");
         String drain = section(commands, "private static void fabrolia$drainRoutedBatchEntered",
                 "private static void execute");
         int fence = drain.indexOf("boolean took = acquireRoutedFence(Long.MAX_VALUE);");
@@ -90,22 +90,20 @@ class RoutedFenceLeaseTest {
                         && release > run && clear > release,
                 "the lease opens on the batch's own held frame, after its bodies, and is "
                         + "cleared only after the frame's release");
-        assertEquals(1, count(commands, "runLease(lessee, done);"));
+        assertEquals(1, TestSources.occurrences(commands, "runLease(lessee, done);"));
 
         // Plain boundaries only: the self-nudge task, the level drive head, the block-entity slot
         // and the post-tick drain. Main holds no island claim at any of them.
-        assertEquals(1, count(commands, "scheduleRoutedDrain(sv, fut, true)"),
+        assertEquals(1, TestSources.occurrences(commands, "scheduleRoutedDrain(sv, fut, true)"),
                 "the routed self-nudge is the only lease-capable drain in IslandCommands");
-        assertEquals(0, count(commands, "drainRoutedBatch(true)"), "no other drain of IslandCommands may lease");
-        assertEquals(1, count(commands, "scheduleRoutedDrain(server, receipt, false)"),
+        assertEquals(0, TestSources.occurrences(commands, "drainRoutedBatch(true)"), "no other drain of IslandCommands may lease");
+        assertEquals(1, TestSources.occurrences(commands, "scheduleRoutedDrain(server, receipt, false)"),
                 "a fenced continuation's nudge never grants a lease");
-        String scheduler = source("common/regions/RegionScheduler.java");
-        assertEquals(2, count(scheduler, "IslandCommands.drainRoutedBatch(true)"),
+        String scheduler = TestSources.fabroliaSourceOrThrow("common/regions/RegionScheduler.java");
+        assertEquals(2, TestSources.occurrences(scheduler, "IslandCommands.drainRoutedBatch(true)"),
                 "the two post-tick drains may grant a lease");
-        assertEquals(1, count(source("common/regions/RegionizedServer.java"),
-                "IslandCommands.drainRoutedBatch(true)"), "the level drive head may grant a lease");
-        assertEquals(1, count(source("common/regions/IslandBlockEntityTicks.java"),
-                "IslandCommands.drainRoutedBatch(true)"), "the block-entity slot may grant a lease");
+        assertEquals(1, TestSources.occurrences(TestSources.fabroliaSourceOrThrow("common/regions/RegionizedServer.java"), "IslandCommands.drainRoutedBatch(true)"), "the level drive head may grant a lease");
+        assertEquals(1, TestSources.occurrences(TestSources.fabroliaSourceOrThrow("common/regions/IslandBlockEntityTicks.java"), "IslandCommands.drainRoutedBatch(true)"), "the block-entity slot may grant a lease");
         String claim = section(commands, "public static void mainClaim(IslandRegistry.PIsland owner)",
                 "public static boolean tryMainClaim(IslandRegistry.PIsland owner)");
         assertTrue(claim.contains("drainRoutedBatch();") && !claim.contains("drainRoutedBatch(true)"),
@@ -127,7 +125,7 @@ class RoutedFenceLeaseTest {
 
     @Test
     void mainRunsOnlyLeasedBodiesWhileTheLeaseIsOpen() throws Exception {
-        String commands = source("common/regions/IslandCommands.java");
+        String commands = TestSources.fabroliaSourceOrThrow("common/regions/IslandCommands.java");
         String loop = section(commands, "private static int serveLease(Lease lease)",
                 "private static void completeExecuted");
         assertFalse(loop.contains("drainMainChunkServices") || loop.contains("pollTask")
@@ -154,15 +152,15 @@ class RoutedFenceLeaseTest {
         // Exactly four routed execution sites: the fenced batch, the bounded drain of Main's
         // player-order waits (FIX11 c5), the leased loop, and FIX11 item 4's lend (a ridden-tree
         // body under its own island's lent claim, pinned by RiddenTreeLendWiringTest).
-        assertEquals(3, count(commands, "execute(command)") + count(commands, "execute(posted)")
-                + count(commands, "execute(owned)"));
-        assertEquals(1, count(commands, "() -> execute(rc)"));
-        assertEquals(4, count(commands, "() -> execute("));
+        assertEquals(3, TestSources.occurrences(commands, "execute(command)") + TestSources.occurrences(commands, "execute(posted)")
+                + TestSources.occurrences(commands, "execute(owned)"));
+        assertEquals(1, TestSources.occurrences(commands, "() -> execute(rc)"));
+        assertEquals(4, TestSources.occurrences(commands, "() -> execute("));
     }
 
     @Test
     void theWaiterResumesInsideTheFrameOnlyOnItsOwnCompletedFuture() throws Exception {
-        String commands = source("common/regions/IslandCommands.java");
+        String commands = TestSources.fabroliaSourceOrThrow("common/regions/IslandCommands.java");
         String park = section(commands, "private static boolean parkCommandWaiterForGlobalFence(",
                 "private static boolean commandWaiterParkedForGlobalFence(");
         int wait = park.indexOf("while (rs.globalFenceIntentMatches(frame) && !completedInLease(frame, owner, fut))");
@@ -175,7 +173,7 @@ class RoutedFenceLeaseTest {
 
     @Test
     void theLeaseEndsBeforeTheUnitTailAndCompletion() throws Exception {
-        String unit = source("common/regions/IslandTickUnit.java");
+        String unit = TestSources.fabroliaSourceOrThrow("common/regions/IslandTickUnit.java");
         String phases = section(unit, "private Throwable completePhases(", "private Throwable finishAndRetire(");
         int end = phases.indexOf("IslandCommands.endLeaseAtUnitEnd(rs, island);");
         int tail = phases.indexOf("island logical clock changed mid-unit: ");
@@ -185,7 +183,7 @@ class RoutedFenceLeaseTest {
                         && finish.indexOf("completePhases(failure)") < finish.indexOf("containerClaims.close();")
                         && finish.contains("completePhases(failure)"),
                 "close the lease before committing the logical unit or returning its claims");
-        assertEquals(1, count(unit, "IslandCommands.endLeaseAtUnitEnd("));
+        assertEquals(1, TestSources.occurrences(unit, "IslandCommands.endLeaseAtUnitEnd("));
     }
 
     /** FIX11: the fail end wins over every other end once the pool has stopped. */
@@ -258,34 +256,5 @@ class RoutedFenceLeaseTest {
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         }
-    }
-
-    private static String section(String text, String startNeedle, String endNeedle) {
-        int start = text.indexOf(startNeedle);
-        int end = text.indexOf(endNeedle, Math.max(0, start + startNeedle.length()));
-        assertTrue(start >= 0 && end > start,
-                () -> "source section not found: " + startNeedle + " .. " + endNeedle);
-        return text.substring(start, end);
-    }
-
-    private static int count(String text, String needle) {
-        int matches = 0;
-        for (int at = 0; (at = text.indexOf(needle, at)) >= 0; at += needle.length()) {
-            matches++;
-        }
-        return matches;
-    }
-
-    private static String source(String relative) throws Exception {
-        Path root = Path.of("").toAbsolutePath();
-        while (root != null) {
-            Path direct = root.resolve("src/main/java/com/axalotl/fabrolia").resolve(relative);
-            Path common = root.resolve("common/src/main/java/com/axalotl/fabrolia")
-                    .resolve(relative);
-            if (Files.isRegularFile(direct)) return Files.readString(direct);
-            if (Files.isRegularFile(common)) return Files.readString(common);
-            root = root.getParent();
-        }
-        throw new IllegalStateException("cannot locate source: " + relative);
     }
 }

@@ -11,11 +11,11 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.parallel.Isolated;
 
-import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.field;
 
 /**
  * Main's heal backstop visits only the dirty set — the dispatch members of a
@@ -97,11 +97,5 @@ class HealDirtySetTest {
             field(ParallelProcessor.class, "server").set(null, oldServer);
             field(RegionScheduler.class, "orphanFatalFailure").set(null, oldFailure);
         }
-    }
-
-    private static Field field(Class<?> type, String name) throws ReflectiveOperationException {
-        Field field = type.getDeclaredField(name);
-        field.setAccessible(true);
-        return field;
     }
 }

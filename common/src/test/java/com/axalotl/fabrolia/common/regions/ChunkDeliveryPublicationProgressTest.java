@@ -24,7 +24,6 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
-import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -38,6 +37,8 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.field;
+import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.invoke;
 
 /**
  * Executes real selection, reservations, admission, receipt consumption, Main
@@ -1127,23 +1128,6 @@ class ChunkDeliveryPublicationProgressTest {
         }
         @Override public void fabrolia$releaseFullChunkEnqueue(long generation) {
             fence.releaseEnqueue(generation);
-        }
-    }
-
-    private static Field field(Class<?> type, String name) throws NoSuchFieldException {
-        Field field = type.getDeclaredField(name);
-        field.setAccessible(true);
-        return field;
-    }
-
-    private static Object invoke(Method method, Object receiver, Object... arguments) throws Exception {
-        try {
-            return method.invoke(receiver, arguments);
-        } catch (InvocationTargetException wrapped) {
-            Throwable cause = wrapped.getCause();
-            if (cause instanceof Exception exception) throw exception;
-            if (cause instanceof Error error) throw error;
-            throw new AssertionError(cause);
         }
     }
 }

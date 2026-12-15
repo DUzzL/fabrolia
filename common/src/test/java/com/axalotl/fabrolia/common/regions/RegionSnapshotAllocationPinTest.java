@@ -8,18 +8,19 @@ import org.objectweb.asm.ClassReader;
 import org.objectweb.asm.Opcodes;
 import org.objectweb.asm.tree.AbstractInsnNode;
 import org.objectweb.asm.tree.ClassNode;
-import org.objectweb.asm.tree.MethodInsnNode;
 import org.objectweb.asm.tree.MethodNode;
 import org.objectweb.asm.tree.TypeInsnNode;
 
 import java.io.IOException;
-import java.io.InputStream;
 import java.util.ArrayList;
 import java.util.List;
+import com.axalotl.fabrolia.common.testsupport.TestAsm;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.callCount;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.callCountByName;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.uniqueMethod;
 
 /**
  * MC-free regression coverage for region snapshot allocation and semantics.
@@ -74,18 +75,17 @@ class RegionSnapshotAllocationPinTest {
 
     @Test
     void oneDirectValuesListReplacesTheFormerCopyChain() throws IOException {
-        MethodNode builder = method(readClass(MAP), "valuesSnapshot");
+        MethodNode builder = uniqueMethod(TestAsm.readClass(MAP, ClassReader.SKIP_DEBUG | ClassReader.SKIP_FRAMES), "valuesSnapshot");
         assertEquals(List.of(OBJECT_ARRAY_LIST), allocatedTypes(builder),
                 "valuesSnapshot must allocate only its returned list explicitly");
         assertEquals(1, callCount(builder, OBJECT_ARRAY_LIST, "add"),
                 "the backing CHM values must be appended directly to the returned list");
-        assertEquals(0, callCount(builder, null, "addAll"),
+        assertEquals(0, callCountByName(builder, "addAll"),
                 "addAll(Collection) recreates the intermediate CHM values array");
-        assertEquals(0, callCount(builder, null, "toArray"),
+        assertEquals(0, callCountByName(builder, "toArray"),
                 "valuesSnapshot must not materialise an intermediate values array");
 
-        MethodNode values = method(readClass(MAP), "values",
-                "()Lit/unimi/dsi/fastutil/objects/ObjectCollection;");
+        MethodNode values = uniqueMethod(TestAsm.readClass(MAP, ClassReader.SKIP_DEBUG | ClassReader.SKIP_FRAMES), "values", "()Lit/unimi/dsi/fastutil/objects/ObjectCollection;");
         assertEquals(List.of(), allocatedTypes(values),
                 "the public values() adapter must not copy the concrete snapshot");
         assertEquals(1, callCount(values, MAP, "valuesSnapshot"));
@@ -93,38 +93,13 @@ class RegionSnapshotAllocationPinTest {
 
     @Test
     void regionizerReturnsTheConcreteSnapshotWithoutAnotherList() throws IOException {
-        MethodNode snapshot = method(readClass(REGIONIZER), "snapshot");
+        MethodNode snapshot = uniqueMethod(TestAsm.readClass(REGIONIZER, ClassReader.SKIP_DEBUG | ClassReader.SKIP_FRAMES), "snapshot");
         assertEquals(List.of(), allocatedTypes(snapshot),
                 "ThreadedRegionizer.snapshot must not allocate a wrapper list");
         assertEquals(1, callCount(snapshot, MAP, "valuesSnapshot"),
                 "the regionizer must return the map's already-detached list directly");
-        assertEquals(0, callCount(snapshot, null, "<init>"),
+        assertEquals(0, callCountByName(snapshot, "<init>"),
                 "a second list constructor restores the hot-path copy");
-    }
-
-    private static ClassNode readClass(String internalName) throws IOException {
-        String resource = internalName + ".class";
-        try (InputStream in = RegionSnapshotAllocationPinTest.class
-                .getClassLoader().getResourceAsStream(resource)) {
-            assertNotNull(in, "compiled class resource missing: " + resource);
-            ClassNode node = new ClassNode();
-            new ClassReader(in).accept(node, ClassReader.SKIP_DEBUG | ClassReader.SKIP_FRAMES);
-            return node;
-        }
-    }
-
-    private static MethodNode method(ClassNode owner, String name) {
-        return method(owner, name, null);
-    }
-
-    private static MethodNode method(ClassNode owner, String name, String descriptor) {
-        List<MethodNode> matches = owner.methods.stream()
-                .filter(method -> method.name.equals(name)
-                        && (descriptor == null || method.desc.equals(descriptor)))
-                .toList();
-        assertEquals(1, matches.size(), "expected one " + owner.name + '.' + name
-                + (descriptor == null ? "" : descriptor));
-        return matches.getFirst();
     }
 
     private static List<String> allocatedTypes(MethodNode method) {
@@ -135,17 +110,5 @@ class RegionSnapshotAllocationPinTest {
             }
         }
         return types;
-    }
-
-    private static int callCount(MethodNode method, String owner, String name) {
-        int count = 0;
-        for (AbstractInsnNode insn : method.instructions) {
-            if (insn instanceof MethodInsnNode call
-                    && (owner == null || call.owner.equals(owner))
-                    && call.name.equals(name)) {
-                count++;
-            }
-        }
-        return count;
     }
 }

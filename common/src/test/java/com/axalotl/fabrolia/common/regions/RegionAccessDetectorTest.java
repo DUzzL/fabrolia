@@ -4,7 +4,6 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.server.level.ServerLevel;
 import org.junit.jupiter.api.Test;
 
-import java.lang.reflect.Field;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
@@ -12,6 +11,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.field;
 
 class RegionAccessDetectorTest {
     @Test
@@ -137,11 +137,5 @@ class RegionAccessDetectorTest {
     @SuppressWarnings("unchecked")
     private static void setHolder(Region region, Thread holder) throws Exception {
         ((AtomicReference<Object>) field(Region.class, "currentWorker").get(region)).set(holder);
-    }
-
-    private static Field field(Class<?> type, String name) throws Exception {
-        Field field = type.getDeclaredField(name);
-        field.setAccessible(true);
-        return field;
     }
 }

@@ -5,9 +5,9 @@ import net.minecraft.server.Bootstrap;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
-import java.lang.reflect.Field;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.unsafe;
 
 /** An ordinary (non-global-sprint) unit must not take the island claim while
  *  Main has announced interest through any interest channel: a back-to-back
@@ -73,11 +73,5 @@ class IslandUnitClaimInterestYieldTest {
         assertFalse(island.submitQueued.get(), "the queue reservation is released for the retry");
         assertTrue(island.tryClaimAutonomousWork(), "nothing else was left claimed");
         island.unitClaim.set(false);
-    }
-
-    private static sun.misc.Unsafe unsafe() throws Exception {
-        Field field = sun.misc.Unsafe.class.getDeclaredField("theUnsafe");
-        field.setAccessible(true);
-        return (sun.misc.Unsafe) field.get(null);
     }
 }

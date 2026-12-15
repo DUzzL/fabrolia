@@ -5,7 +5,6 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.parallel.Isolated;
 
-import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
@@ -15,6 +14,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
+import com.axalotl.fabrolia.common.testsupport.TestUnsafe;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -98,10 +98,10 @@ class IslandSprintPreparationPauseTest {
         final ServerLevel level;
         final RegionizedServer runtime;
         final Map<ServerLevel, RegionizedServer> levels;
-        final Object oldPool = field(RegionScheduler.class, null, "pool");
-        final Object oldActive = field(RegionScheduler.class, null, "active");
-        final Object oldServer = field(RegionScheduler.class, null, "server");
-        final Object oldFailure = field(RegionScheduler.class, null, "orphanFatalFailure");
+        final Object oldPool = TestUnsafe.getUnchecked(RegionScheduler.class, null, "pool");
+        final Object oldActive = TestUnsafe.getUnchecked(RegionScheduler.class, null, "active");
+        final Object oldServer = TestUnsafe.getUnchecked(RegionScheduler.class, null, "server");
+        final Object oldFailure = TestUnsafe.getUnchecked(RegionScheduler.class, null, "orphanFatalFailure");
         final Method prepare = method(IslandTickUnit.class, "prepareCompletion",
                 IslandRegistry.PIsland.class, long.class);
         final Method commit = method(prepare.getReturnType(), "commit");
@@ -111,23 +111,22 @@ class IslandSprintPreparationPauseTest {
         @SuppressWarnings("unchecked")
         Fixture(boolean decisionBeforeRequest) throws Exception {
             this.decisionBeforeRequest = decisionBeforeRequest;
-            sun.misc.Unsafe unsafe = (sun.misc.Unsafe) field(sun.misc.Unsafe.class, null, "theUnsafe");
+            sun.misc.Unsafe unsafe = (sun.misc.Unsafe) TestUnsafe.getUnchecked(sun.misc.Unsafe.class, null, "theUnsafe");
             level = (ServerLevel) unsafe.allocateInstance(ServerLevel.class);
             runtime = (RegionizedServer) unsafe.allocateInstance(RegionizedServer.class);
-            set(RegionizedServer.class, runtime, "level", level);
+            TestUnsafe.setUnchecked(RegionizedServer.class, runtime, "level", level);
             runtime.asyncActive = true;
             island.level = level;
             island.cells.add(0L);
             sprint.cells.add(0L);
             sprint.sprintRemaining.set(SPRINT_UNITS);
-            set(RegionizedServer.class, runtime, "temporalSessions",
-                    new CopyOnWriteArrayList<>(List.of(sprint)));
-            levels = (Map<ServerLevel, RegionizedServer>) field(RegionScheduler.class, null, "PER_LEVEL");
+            TestUnsafe.setUnchecked(RegionizedServer.class, runtime, "temporalSessions", new CopyOnWriteArrayList<>(List.of(sprint)));
+            levels = (Map<ServerLevel, RegionizedServer>) TestUnsafe.getUnchecked(RegionScheduler.class, null, "PER_LEVEL");
             levels.put(level, runtime);
-            set(RegionScheduler.class, null, "pool", pool);
-            set(RegionScheduler.class, null, "active", true);
-            set(RegionScheduler.class, null, "server", null);
-            set(RegionScheduler.class, null, "orphanFatalFailure", null);
+            TestUnsafe.setUnchecked(RegionScheduler.class, null, "pool", pool);
+            TestUnsafe.setUnchecked(RegionScheduler.class, null, "active", true);
+            TestUnsafe.setUnchecked(RegionScheduler.class, null, "server", null);
+            TestUnsafe.setUnchecked(RegionScheduler.class, null, "orphanFatalFailure", null);
             watchdog = new Thread(() -> {
                 try {
                     if (!closed.await(5, TimeUnit.SECONDS)) {
@@ -191,10 +190,10 @@ class IslandSprintPreparationPauseTest {
                 watchdog.join(2_000L);
                 assertFalse(watchdog.isAlive());
                 levels.remove(level, runtime);
-                set(RegionScheduler.class, null, "pool", oldPool);
-                set(RegionScheduler.class, null, "active", oldActive);
-                set(RegionScheduler.class, null, "server", oldServer);
-                set(RegionScheduler.class, null, "orphanFatalFailure", oldFailure);
+                TestUnsafe.setUnchecked(RegionScheduler.class, null, "pool", oldPool);
+                TestUnsafe.setUnchecked(RegionScheduler.class, null, "active", oldActive);
+                TestUnsafe.setUnchecked(RegionScheduler.class, null, "server", oldServer);
+                TestUnsafe.setUnchecked(RegionScheduler.class, null, "orphanFatalFailure", oldFailure);
             }
         }
     }
@@ -226,26 +225,6 @@ class IslandSprintPreparationPauseTest {
             if (cause instanceof Error error) throw error;
             if (cause instanceof RuntimeException runtime) throw runtime;
             throw new AssertionError(cause);
-        } catch (ReflectiveOperationException failure) {
-            throw new AssertionError(failure);
-        }
-    }
-
-    private static Object field(Class<?> owner, Object target, String name) {
-        try {
-            Field field = owner.getDeclaredField(name);
-            field.setAccessible(true);
-            return field.get(target);
-        } catch (ReflectiveOperationException failure) {
-            throw new AssertionError(failure);
-        }
-    }
-
-    private static void set(Class<?> owner, Object target, String name, Object value) {
-        try {
-            Field field = owner.getDeclaredField(name);
-            field.setAccessible(true);
-            field.set(target, value);
         } catch (ReflectiveOperationException failure) {
             throw new AssertionError(failure);
         }

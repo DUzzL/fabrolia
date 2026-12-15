@@ -15,8 +15,6 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.parallel.Isolated;
 
-import java.lang.reflect.Field;
-import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
 import java.util.ArrayList;
@@ -25,6 +23,8 @@ import java.util.Map;
 import java.util.concurrent.ConcurrentLinkedQueue;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.invoke;
+import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.field;
 
 /** Runs the real MainTrackingTask through reservation custody and the native scheduler queue. */
 @Isolated
@@ -275,21 +275,5 @@ class ArrivalTrackingPublicationTest {
                 field(RegionScheduler.class, "orphanFatalFailure").set(null, priorFailure);
             }
         }
-    }
-
-    private static Object invoke(Method method, Object target, Object... args) throws Exception {
-        method.setAccessible(true);
-        try { return method.invoke(target, args); }
-        catch (InvocationTargetException wrapper) {
-            if (wrapper.getCause() instanceof Exception failure) throw failure;
-            if (wrapper.getCause() instanceof Error failure) throw failure;
-            throw new AssertionError(wrapper.getCause());
-        }
-    }
-
-    private static Field field(Class<?> owner, String name) throws ReflectiveOperationException {
-        Field field = owner.getDeclaredField(name);
-        field.setAccessible(true);
-        return field;
     }
 }

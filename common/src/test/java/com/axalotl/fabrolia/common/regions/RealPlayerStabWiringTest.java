@@ -1,24 +1,32 @@
 package com.axalotl.fabrolia.common.regions;
 
 import org.junit.jupiter.api.Test;
-import org.objectweb.asm.ClassReader;
 import org.objectweb.asm.Opcodes;
 import org.objectweb.asm.tree.AbstractInsnNode;
 import org.objectweb.asm.tree.ClassNode;
 import org.objectweb.asm.tree.FieldInsnNode;
 import org.objectweb.asm.tree.JumpInsnNode;
-import org.objectweb.asm.tree.MethodInsnNode;
 import org.objectweb.asm.tree.MethodNode;
 import org.objectweb.asm.tree.TableSwitchInsnNode;
-import org.objectweb.asm.tree.TypeInsnNode;
 import org.objectweb.asm.tree.VarInsnNode;
 
-import java.io.InputStream;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.callCount;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.callIndex;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.callIndexAfter;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.fieldCount;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.fieldIndex;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.fieldIndexAfter;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.nextReal;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.opcodeIndexAfter;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.previousReal;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.readClass;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.typeIndex;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.uniqueMethod;
 
 /** Exact 26.3 client-wire and server-body pins for a real-player spear stab. */
 class RealPlayerStabWiringTest {
@@ -35,8 +43,7 @@ class RealPlayerStabWiringTest {
 
     @Test
     void clientStabWireUsesTheDocumentedDummyPosition() throws Exception {
-        MethodNode stab = method(readClass(CLIENT_GAME_MODE), "piercingAttack",
-                "(Lnet/minecraft/world/item/component/SwingAnimation;L" + PIERCING + ";)V");
+        MethodNode stab = uniqueMethod(readClass(CLIENT_GAME_MODE), "piercingAttack", "(Lnet/minecraft/world/item/component/SwingAnimation;L" + PIERCING + ";)V");
         int carried = callIndex(stab, CLIENT_GAME_MODE,
                 "ensureHasSentCarriedItem", "()V");
         int allocation = typeIndex(stab, Opcodes.NEW, PACKET);
@@ -74,7 +81,7 @@ class RealPlayerStabWiringTest {
     void serverStabCaseIgnoresDummyPositionAndAppliesCanonicalLungeToSource()
             throws Exception {
         ClassNode switchMap = readClass(SERVER_LISTENER + "$1");
-        MethodNode initializeSwitch = method(switchMap, "<clinit>", "()V");
+        MethodNode initializeSwitch = uniqueMethod(switchMap, "<clinit>", "()V");
         int stabConstant = fieldIndex(initializeSwitch, Opcodes.GETSTATIC, ACTION, "STAB");
         int stabOrdinal = callIndexAfter(initializeSwitch, ACTION, "ordinal", "()I",
                 stabConstant);
@@ -85,8 +92,7 @@ class RealPlayerStabWiringTest {
                         && storeCase != null && storeCase.getOpcode() == Opcodes.IASTORE,
                 "the synthetic 26.3 switch must continue mapping STAB to case one");
 
-        MethodNode handler = method(readClass(SERVER_LISTENER), "handlePlayerAction",
-                "(L" + PACKET + ";)V");
+        MethodNode handler = uniqueMethod(readClass(SERVER_LISTENER), "handlePlayerAction", "(L" + PACKET + ";)V");
         int ensure = callIndex(handler,
                 "net/minecraft/network/protocol/PacketUtils", "ensureRunningOnSameThread",
                 null);
@@ -155,93 +161,6 @@ class RealPlayerStabWiringTest {
                         + "Lnet/minecraft/world/entity/EquipmentSlot;)V"));
     }
 
-    private static ClassNode readClass(String internalName) throws Exception {
-        try (InputStream input = RealPlayerStabWiringTest.class.getClassLoader()
-                .getResourceAsStream(internalName + ".class")) {
-            assertNotNull(input, "missing class " + internalName);
-            ClassNode type = new ClassNode();
-            new ClassReader(input).accept(type, 0);
-            return type;
-        }
-    }
-
-    private static MethodNode method(ClassNode owner, String name, String desc) {
-        List<MethodNode> matches = owner.methods.stream()
-                .filter(candidate -> name.equals(candidate.name) && desc.equals(candidate.desc))
-                .toList();
-        assertEquals(1, matches.size(), "expected exact " + owner.name + "." + name + desc);
-        return matches.getFirst();
-    }
-
-    private static int callCount(MethodNode method, String owner, String name, String desc) {
-        int count = 0;
-        for (AbstractInsnNode instruction : method.instructions) {
-            if (instruction instanceof MethodInsnNode call && owner.equals(call.owner)
-                    && name.equals(call.name) && desc.equals(call.desc)) count++;
-        }
-        return count;
-    }
-
-    private static int callIndex(MethodNode method, String owner, String name, String desc) {
-        return callIndexAfter(method, owner, name, desc, -1);
-    }
-
-    private static int callIndexAfter(MethodNode method, String owner, String name,
-                                      String desc, int after) {
-        int index = 0;
-        for (AbstractInsnNode instruction : method.instructions) {
-            if (index > after && instruction instanceof MethodInsnNode call
-                    && owner.equals(call.owner) && name.equals(call.name)
-                    && (desc == null || desc.equals(call.desc))) return index;
-            index++;
-        }
-        return -1;
-    }
-
-    private static int fieldCount(MethodNode method, int opcode, String owner, String name) {
-        int count = 0;
-        for (AbstractInsnNode instruction : method.instructions) {
-            if (instruction instanceof FieldInsnNode field && field.getOpcode() == opcode
-                    && owner.equals(field.owner) && name.equals(field.name)) count++;
-        }
-        return count;
-    }
-
-    private static int fieldIndex(MethodNode method, int opcode, String owner, String name) {
-        return fieldIndexAfter(method, opcode, owner, name, -1);
-    }
-
-    private static int fieldIndexAfter(MethodNode method, int opcode, String owner,
-                                       String name, int after) {
-        int index = 0;
-        for (AbstractInsnNode instruction : method.instructions) {
-            if (index > after && instruction instanceof FieldInsnNode field
-                    && field.getOpcode() == opcode && owner.equals(field.owner)
-                    && name.equals(field.name)) return index;
-            index++;
-        }
-        return -1;
-    }
-
-    private static int typeIndex(MethodNode method, int opcode, String descriptor) {
-        int index = 0;
-        for (AbstractInsnNode instruction : method.instructions) {
-            if (instruction instanceof TypeInsnNode type && type.getOpcode() == opcode
-                    && descriptor.equals(type.desc)) return index;
-            index++;
-        }
-        return -1;
-    }
-
-    private static int opcodeIndexAfter(MethodNode method, int opcode, int after) {
-        int index = 0;
-        for (AbstractInsnNode instruction : method.instructions) {
-            if (index > after && instruction.getOpcode() == opcode) return index;
-            index++;
-        }
-        return -1;
-    }
-
     private static int variableOpcodeCountBetween(MethodNode method, int opcode, int variable,
                                                   int start, int end) {
         int count = 0;
@@ -263,23 +182,5 @@ class RealPlayerStabWiringTest {
 
     private static AbstractInsnNode instructionAt(MethodNode method, int index) {
         return method.instructions.get(index);
-    }
-
-    private static AbstractInsnNode previousReal(AbstractInsnNode instruction) {
-        if (instruction == null) return null;
-        for (AbstractInsnNode cursor = instruction.getPrevious(); cursor != null;
-             cursor = cursor.getPrevious()) {
-            if (cursor.getOpcode() >= 0) return cursor;
-        }
-        return null;
-    }
-
-    private static AbstractInsnNode nextReal(AbstractInsnNode instruction) {
-        if (instruction == null) return null;
-        for (AbstractInsnNode cursor = instruction.getNext(); cursor != null;
-             cursor = cursor.getNext()) {
-            if (cursor.getOpcode() >= 0) return cursor;
-        }
-        return null;
     }
 }

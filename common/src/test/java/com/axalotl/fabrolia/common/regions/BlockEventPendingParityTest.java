@@ -27,6 +27,7 @@ import java.util.function.Consumer;
 import java.util.function.Predicate;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.field;
 
 /** Actual block-event callbacks and the 26.3 native drain, with chunk gates stubbed. */
 class BlockEventPendingParityTest {
@@ -474,12 +475,6 @@ class BlockEventPendingParityTest {
             runtimes.remove(level);
             field(RegionScheduler.class, "active").setBoolean(null, oldActive);
         }
-    }
-
-    private static Field field(Class<?> type, String name) throws Exception {
-        Field field = type.getDeclaredField(name);
-        field.setAccessible(true);
-        return field;
     }
 
     private static void copyFields(Object source, Object target, Class<?> start) throws Exception {

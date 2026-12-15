@@ -15,7 +15,6 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
-import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.util.List;
 import java.util.concurrent.ConcurrentHashMap;
@@ -25,6 +24,8 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.method;
+import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.invoke;
 
 /** Executes the real mixin entries and arena retirement; no transformed-world claim. */
 @ResourceLock("LocalCapBridge.provider")
@@ -277,23 +278,6 @@ final class LocalCapArenaAtomicAdmissionTest {
         Object owner = owner(arena, calculator);
         invoke(method(ParallelSpawnHelper.class, "fabrolia$detachAndFree", owner.getClass(), Throwable.class),
                 null, owner, primary);
-    }
-
-    private static Method method(Class<?> type, String name, Class<?>... parameters) throws Exception {
-        Method method = type.getDeclaredMethod(name, parameters);
-        method.setAccessible(true);
-        return method;
-    }
-
-    private static Object invoke(Method method, Object target, Object... args) throws Exception {
-        try {
-            return method.invoke(target, args);
-        } catch (InvocationTargetException encoded) {
-            Throwable cause = encoded.getCause();
-            if (cause instanceof Error error) throw error;
-            if (cause instanceof Exception exception) throw exception;
-            throw new AssertionError(cause);
-        }
     }
 
     private static FutureTask<Object> start(java.util.concurrent.Callable<Object> operation) {
