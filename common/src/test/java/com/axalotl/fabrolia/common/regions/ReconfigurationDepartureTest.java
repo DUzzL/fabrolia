@@ -17,14 +17,13 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.parallel.Isolated;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
-import java.nio.file.Files;
-import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import com.axalotl.fabrolia.common.testsupport.TestSources;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -671,7 +670,7 @@ class ReconfigurationDepartureTest {
      */
     @Test
     void nonBlockingCloseTakesItsPlaceInTheOutbox() throws Exception {
-        String connection = source("mixin/network/ConnectionIslandPlayerMixin.java");
+        String connection = TestSources.commonSource("mixin/network/ConnectionIslandPlayerMixin.java");
         int wrap = connection.indexOf("@WrapOperation(method = \"disconnectNonBlocking(Lnet/minecraft/network/DisconnectionDetails;)V\"");
         int close = connection.indexOf("target = \"Lio/netty/channel/Channel;close()Lio/netty/channel/ChannelFuture;\"", wrap);
         int offered = connection.indexOf("fabrolia$outbox.offerChannelOperation(", close);
@@ -752,7 +751,7 @@ class ReconfigurationDepartureTest {
      */
     @Test
     void lateHalfIsAskedUnderTheDeparturesFence() throws Exception {
-        String departure = source("regions/ReconfigurationDeparture.java");
+        String departure = TestSources.commonSource("regions/ReconfigurationDeparture.java");
         int depart = departure.indexOf("private static void depart(");
         int fence = departure.indexOf("tookFence = IslandCommands.quiesceAllExcept(null);", depart);
         int asked = departure.indexOf("betweenHalves = AsyncIslandPlayerTicks.lateHalfPending(listener);", depart);
@@ -783,13 +782,13 @@ class ReconfigurationDepartureTest {
     /** The mixins are not applied in unit tests: pin that both seams are installed. */
     @Test
     void switchToConfigAndTheProtocolSwitchUseTheOrderedSeams() throws Exception {
-        String listener = source("mixin/server/ServerGamePacketListenerIslandMixin.java");
+        String listener = TestSources.commonSource("mixin/server/ServerGamePacketListenerIslandMixin.java");
         int wrap = listener.indexOf("@WrapMethod(method = \"switchToConfig()V\", require = 1, allow = 1)");
         assertTrue(wrap >= 0, "switchToConfig is wrapped as a whole");
         assertTrue(listener.indexOf("ReconfigurationDeparture.run(", wrap) > wrap,
                 "the wrapper runs the vanilla body inside the departure scope");
 
-        String connection = source("mixin/network/ConnectionIslandPlayerMixin.java");
+        String connection = TestSources.commonSource("mixin/network/ConnectionIslandPlayerMixin.java");
         int sw = connection.indexOf("@WrapOperation(method = {\"setupInboundProtocol\", \"setupOutboundProtocol\"}");
         assertTrue(sw >= 0, "the protocol-switch write is wrapped in both setup methods");
         int body = connection.indexOf("fabrolia$orderedProtocolSwitch", sw);
@@ -798,13 +797,13 @@ class ReconfigurationDepartureTest {
         assertFalse(connection.contains("fabrolia$publishBeforeProtocolSwitch"),
                 "no drain posted ahead of an asynchronous switch");
 
-        String departure = source("regions/ReconfigurationDeparture.java");
+        String departure = TestSources.commonSource("regions/ReconfigurationDeparture.java");
         int defer = departure.indexOf("NetherPortalPlayerAccess.deferReconfiguration(listener, again)");
         int fence = departure.indexOf("IslandCommands.quiesceAllExcept(null)");
         assertTrue(defer > 0 && defer < fence,
                 "a player in an entered Nether transfer is deferred before anything is taken or written");
 
-        assertTrue(source("regions/RegionScheduler.java").contains("ReconfigurationDeparture.releaseParkedAtPostTickBoundary(mcServer)"),
+        assertTrue(TestSources.commonSource("regions/RegionScheduler.java").contains("ReconfigurationDeparture.releaseParkedAtPostTickBoundary(mcServer)"),
                 "parked departures are released at the post-tick boundary");
         int disconnect = listener.indexOf("fabrolia$scopePhysicalMainDisconnect");
         int behind = listener.indexOf("ReconfigurationDeparture.disconnect(listener,", disconnect);
@@ -816,15 +815,15 @@ class ReconfigurationDepartureTest {
                         && listener.contains("private volatile int fabrolia$publishedTickCount;")
                         && listener.contains("return this.fabrolia$publishedTickCount;"),
                 "the tick count is read from a volatile copy written after vanilla's increment");
-        assertTrue(source("mixin/server/MinecraftServerMixin.java")
+        assertTrue(TestSources.commonSource("mixin/server/MinecraftServerMixin.java")
                         .contains("ReconfigurationDeparture.forgetAtServerStop("),
                 "the stop wrapper forgets the reconfiguration bookkeeping");
-        String playerList = source("mixin/server/PlayerListMixin.java");
+        String playerList = TestSources.commonSource("mixin/server/PlayerListMixin.java");
         int settle = playerList.indexOf("method = \"removeAllForShutdown\"");
         assertTrue(settle > 0 && playerList.indexOf("At(\"HEAD\")", settle) > settle
                         && playerList.indexOf("ReconfigurationDeparture.settleAtServerStop(this.server)", settle) > settle,
                 "every parked chain is settled before the players are removed at the stop");
-        String nether = source("regions/NetherPortalPlayerAccess.java");
+        String nether = TestSources.commonSource("regions/NetherPortalPlayerAccess.java");
         assertTrue(nether.contains("ReconfigurationDeparture.parkBehind(disconnect.listener, disconnect.body)"),
                 "the reservation delivers a later exit behind a parked departure");
         assertTrue(nether.indexOf("ReconfigurationDeparture.noteTickOwed(token.listener)") > 0
@@ -832,7 +831,7 @@ class ReconfigurationDepartureTest {
                         < nether.indexOf("deliverDisconnects();", nether.indexOf("private void completeMetadata")),
                 "the tail notes the owed tick before it delivers deferred exits");
 
-        String tracking = source("regions/IslandEntityTracking.java");
+        String tracking = TestSources.commonSource("regions/IslandEntityTracking.java");
         int stage = tracking.indexOf("public static boolean stageRemovalIfOwned(");
         int check = tracking.indexOf("ReconfigurationDeparture.commitsRemovalNow(viewer)", stage);
         int queue = tracking.indexOf("fabrolia$queueIslandRemoval(viewer)", stage);
@@ -853,10 +852,6 @@ class ReconfigurationDepartureTest {
         } catch (Exception failure) {
             throw new AssertionError(failure);
         }
-    }
-
-    private static String source(String relative) throws Exception {
-        return Files.readString(Path.of("src/main/java/com/axalotl/fabrolia/common/" + relative));
     }
 
     private static final class GuardedFrame extends ItemFrame implements ParallelProcessor.TickGuard {

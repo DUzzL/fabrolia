@@ -5,6 +5,7 @@ import org.junit.jupiter.api.Test;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
+import com.axalotl.fabrolia.common.testsupport.TestSources;
 
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -19,7 +20,7 @@ class LogoutTickTest {
 
     @Test
     void islandLateHalfTicksItsListenerLikeTheConnectionLoop() throws Exception {
-        String a5 = source("AsyncIslandPlayerTicks.java");
+        String a5 = TestSources.commonRegionsSource("AsyncIslandPlayerTicks.java");
         int body = a5.indexOf("private static boolean runOneLateBody(");
         int record = a5.indexOf("pending.state.lastIslandListenerServerTick = turnTick;", body);
         int loop = a5.indexOf(
@@ -33,7 +34,7 @@ class LogoutTickTest {
 
     @Test
     void bothVanillaChecksSurroundTheListenerTick() throws Exception {
-        String a5 = source("AsyncIslandPlayerTicks.java");
+        String a5 = TestSources.commonRegionsSource("AsyncIslandPlayerTicks.java");
         int helper = a5.indexOf("private static boolean tickListenerAsConnectionLoop(");
         int beginAt = a5.indexOf("private static ListenerTurnAdmission beginListenerOutsideLoop(", helper);
         int finishAt = a5.indexOf("private static void finishListenerOutsideLoop(", beginAt);
@@ -89,13 +90,13 @@ class LogoutTickTest {
         assertTrue(handoff > 0 && handoffAdmit > handoff && replay > handoffAdmit && replayTick > replay
                         && replayFinish > replayTick,
                 "the transferred listener tick is admitted at its source slot and checked after Main runs it");
-        assertTrue(count(a5, "beginListenerOutsideLoop(") == 3 && count(a5, "finishListenerOutsideLoop(") == 3,
+        assertTrue(TestSources.occurrences(a5, "beginListenerOutsideLoop(") == 3 && TestSources.occurrences(a5, "finishListenerOutsideLoop(") == 3,
                 "only the island's late half and the transferred slot tick a listener outside the loop");
     }
 
     @Test
     void mainKeepsOnlyAnUnhandledConnectionOfTheSameTick() throws Exception {
-        String a5 = source("AsyncIslandPlayerTicks.java");
+        String a5 = TestSources.commonRegionsSource("AsyncIslandPlayerTicks.java");
         int start = a5.indexOf("public static boolean connectedForConnectionTick(");
         int end = a5.indexOf("\n    }\n", start);
         assertTrue(start > 0 && end > start, "Main's connection check exists");
@@ -138,14 +139,14 @@ class LogoutTickTest {
 
     @Test
     void mainWaitsForTheIslandTurnOfAClosedPlayerBeforeItsLoop() throws Exception {
-        String v2 = source("RegionalPlayerEntityTicksV2.java");
+        String v2 = TestSources.commonRegionsSource("RegionalPlayerEntityTicksV2.java");
         int order = v2.indexOf("PlayerTickOrder.beforeConnections(server);");
         int wait = v2.indexOf("AsyncIslandPlayerTicks.awaitClosedPlayerTurns(server);", order);
         int land = v2.indexOf("AsyncIslandPlayerTicks.landBeforeConnections(server);", wait);
         assertTrue(order > 0 && wait > order && land > wait,
                 "the closed players' island turns of T run before the owed bodies and the connection loop");
 
-        String a5 = source("AsyncIslandPlayerTicks.java");
+        String a5 = TestSources.commonRegionsSource("AsyncIslandPlayerTicks.java");
         int start = a5.indexOf("public static void awaitClosedPlayerTurns(MinecraftServer server) {");
         int end = a5.indexOf("private static boolean closedTurnPending(", start);
         String body = a5.substring(start, end);
@@ -163,7 +164,7 @@ class LogoutTickTest {
 
     @Test
     void countersReachTheDiagnosticsLine() throws Exception {
-        String a5 = source("AsyncIslandPlayerTicks.java");
+        String a5 = TestSources.commonRegionsSource("AsyncIslandPlayerTicks.java");
         int run = a5.indexOf("private static void runPhysicalMainDisconnect(");
         int note = a5.indexOf("if (deferred == null) noteDisconnectAfterIslandListener(listener, server);", run);
         int begin = a5.indexOf(
@@ -171,7 +172,7 @@ class LogoutTickTest {
                 note);
         assertTrue(run > 0 && note > run && begin > note,
                 "the diagnostic reads the latch before the disconnect body");
-        String order = source("PlayerTickOrder.java");
+        String order = TestSources.commonRegionsSource("PlayerTickOrder.java");
         assertTrue(order.contains("\" d12ClosedListenerSkips=\"")
                         && order.contains("\" d12ClosedListenerDeferrals=\"")
                         && order.contains("\" d12DisconnectsAfterIslandListener=\"")
@@ -179,15 +180,5 @@ class LogoutTickTest {
                         && order.contains("\" d12ClosedTurnTimeouts=\"")
                         && order.contains("\" d12ClosedTurnLagging=\""),
                 "the counters reach the d12 diagnostics line");
-    }
-
-    private static String source(String name) throws Exception {
-        return Files.readString(Path.of("src/main/java/com/axalotl/fabrolia/common/regions/" + name));
-    }
-
-    private static int count(String text, String needle) {
-        int n = 0;
-        for (int at = text.indexOf(needle); at >= 0; at = text.indexOf(needle, at + needle.length())) n++;
-        return n;
     }
 }

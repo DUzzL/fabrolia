@@ -1,8 +1,7 @@
 package com.axalotl.fabrolia.common.regions;
 
-import java.nio.file.Files;
-import java.nio.file.Path;
 import org.junit.jupiter.api.Test;
+import com.axalotl.fabrolia.common.testsupport.TestSources;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -32,12 +31,6 @@ class OrderIdFix3Test {
 
     private static boolean pending(ItemOrderPhase item) {
         return (item.read(0, 1) & ItemOrderPhase.PENDING) != 0;
-    }
-
-    private static String source(String relative) throws Exception {
-        Path root = Path.of("src/main/java/com/axalotl/fabrolia/common");
-        if (!Files.isDirectory(root)) root = Path.of("common").resolve(root);
-        return Files.readString(root.resolve(relative));
     }
 
     // D1: a unit that already failed must not hold its slot open.
@@ -189,7 +182,7 @@ class OrderIdFix3Test {
     // D8: the HEAD expiry must also fire when tick 9 itself was not run.
     @Test
     void headExpiryUsesAtLeastTheExpiryTick() throws Exception {
-        String mixin = source("mixin/orderid/ItemOrderMixin.java");
+        String mixin = TestSources.commonSourceWithFallback("mixin/orderid/ItemOrderMixin.java");
         assertTrue(mixin.contains("tickCount >= ItemOrderPhase.EXPIRY_TICK"));
         assertFalse(mixin.contains("tickCount == ItemOrderPhase.EXPIRY_TICK"));
     }
@@ -197,9 +190,9 @@ class OrderIdFix3Test {
     // D9: the sun snapshot answers only the sun angle; a rejected record gets no receipt.
     @Test
     void sunSnapshotChecksTheAttributeAndRejectedRecordsGetNoReceipt() throws Exception {
-        String mixin = source("mixin/orderid/DaylightOrderMixin.java");
+        String mixin = TestSources.commonSourceWithFallback("mixin/orderid/DaylightOrderMixin.java");
         assertTrue(mixin.contains("attribute != EnvironmentAttributes.SUN_ANGLE"));
-        String ids = source("regions/OrderIds.java");
+        String ids = TestSources.commonSourceWithFallback("regions/OrderIds.java");
         String record = ids.substring(ids.indexOf("public static void record("),
                 ids.indexOf("public static int movementOrderId("));
         assertTrue(record.indexOf("new ItemOrderPhase(") > record.indexOf("!lane.hasRoom()"));
@@ -208,7 +201,7 @@ class OrderIdFix3Test {
     // D3: a HOLD retry must not reuse a failed unit.
     @Test
     void holdRetryReplacesAFailedUnit() throws Exception {
-        String ids = source("regions/OrderIds.java");
+        String ids = TestSources.commonSourceWithFallback("regions/OrderIds.java");
         String begin = ids.substring(ids.indexOf("public static void beginIslandUnit("),
                 ids.indexOf("public static void endIslandBody("));
         assertFalse(begin.contains("if (state.unit == null) {"));
@@ -218,9 +211,9 @@ class OrderIdFix3Test {
     // D5: the deadline must use the tick period that advanced nextTickTimeNanos.
     @Test
     void wallTickUsesTheRateReadBeforeQueuedPackets() throws Exception {
-        String mixin = source("mixin/orderid/ServerOrderMixin.java");
+        String mixin = TestSources.commonSourceWithFallback("mixin/orderid/ServerOrderMixin.java");
         assertTrue(mixin.contains("@Inject(method = \"processPacketsAndTick\", at = @At(\"HEAD\"))"));
-        String ids = source("regions/OrderIds.java");
+        String ids = TestSources.commonSourceWithFallback("regions/OrderIds.java");
         String begin = ids.substring(ids.indexOf("public void beginWallTick("), ids.indexOf("public void finishWallTick("));
         assertFalse(begin.contains("tickRateManager().nanosecondsPerTick()"));
     }

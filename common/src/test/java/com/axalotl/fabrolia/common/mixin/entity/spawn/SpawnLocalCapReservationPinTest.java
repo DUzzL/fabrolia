@@ -8,13 +8,13 @@ import org.objectweb.asm.tree.MethodNode;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.Paths;
 
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static com.axalotl.fabrolia.common.testsupport.TestAsm.hasCall;
 import static com.axalotl.fabrolia.common.testsupport.TestAsm.method;
 import static com.axalotl.fabrolia.common.testsupport.TestAsm.readResource;
+import static com.axalotl.fabrolia.common.testsupport.TestSources.findSource;
 
 /**
  * Task #32 endgame pins: the per-candidate local-cap recheck (which starved
@@ -39,17 +39,6 @@ class SpawnLocalCapReservationPinTest {
 
     private static final String SPAWN_STATE = "net/minecraft/world/level/NaturalSpawner$SpawnState";
     private static final String NATURAL_SPAWNER = "net/minecraft/world/level/NaturalSpawner";
-
-    private static Path findSource(String rel) {
-        Path p = Paths.get("").toAbsolutePath();
-        for (int i = 0; i < 6 && p != null; i++, p = p.getParent()) {
-            Path direct = p.resolve(rel);
-            if (Files.exists(direct)) return direct;
-            Path viaCommon = p.resolve("common").resolve(rel);
-            if (Files.exists(viaCommon)) return viaCommon;
-        }
-        return null;
-    }
 
     @Test
     void vanillaSeamsTheWrapsBindToStillExist() throws IOException {

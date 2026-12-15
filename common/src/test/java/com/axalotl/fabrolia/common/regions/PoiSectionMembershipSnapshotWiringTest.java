@@ -15,6 +15,7 @@ import java.util.stream.Collectors;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static com.axalotl.fabrolia.common.testsupport.TestSources.occurrences;
 
 /**
  * Source and dependency-census pins for the 2026-08-28 POI membership CME.
@@ -317,15 +318,6 @@ class PoiSectionMembershipSnapshotWiringTest {
             }
         }
         throw new AssertionError("unterminated method body: " + marker);
-    }
-
-    private static int occurrences(String source, String needle) {
-        int count = 0;
-        for (int index = 0; (index = source.indexOf(needle, index)) >= 0;
-             index += needle.length()) {
-            count++;
-        }
-        return count;
     }
 
     private static String read(String relative) throws Exception {

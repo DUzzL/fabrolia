@@ -2,13 +2,12 @@ package com.axalotl.fabrolia.common.regions;
 
 import org.junit.jupiter.api.Test;
 
-import java.nio.file.Files;
-import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.ConcurrentModificationException;
 import java.util.List;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import com.axalotl.fabrolia.common.testsupport.TestSources;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -29,7 +28,7 @@ class LandingPlayerListWalkTest {
 
     @Test
     void noWalkOverTheLivePlayerListRunsPlayerCode() throws Exception {
-        String a5 = source("AsyncIslandPlayerTicks.java");
+        String a5 = TestSources.commonRegionsSource("AsyncIslandPlayerTicks.java");
         Matcher walk = LIVE_WALK.matcher(a5);
         int walks = 0;
         while (walk.find()) {
@@ -43,7 +42,7 @@ class LandingPlayerListWalkTest {
 
     @Test
     void theIngressLandingWalksTheListedPlayersAndSkipsRemovedOnes() throws Exception {
-        String a5 = source("AsyncIslandPlayerTicks.java");
+        String a5 = TestSources.commonRegionsSource("AsyncIslandPlayerTicks.java");
         int land = a5.indexOf("static void landBeforeConnections(MinecraftServer server) {");
         assertTrue(land > 0, "landBeforeConnections");
         String body = blockAt(a5, a5.indexOf('{', land));
@@ -100,9 +99,5 @@ class LandingPlayerListWalkTest {
             else if (c == '}' && --depth == 0) return source.substring(open, i + 1);
         }
         throw new AssertionError("unbalanced block at " + open);
-    }
-
-    private static String source(String name) throws Exception {
-        return Files.readString(Path.of("src/main/java/com/axalotl/fabrolia/common/regions/" + name));
     }
 }

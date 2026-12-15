@@ -11,7 +11,6 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.Paths;
 import java.util.List;
 import java.util.Objects;
 
@@ -20,6 +19,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static com.axalotl.fabrolia.common.testsupport.TestAsm.callCount;
 import static com.axalotl.fabrolia.common.testsupport.TestAsm.method;
 import static com.axalotl.fabrolia.common.testsupport.TestAsm.requireAnnotation;
+import static com.axalotl.fabrolia.common.testsupport.TestSources.findSource;
 
 /**
  * Task #34 structural pins for shadow-bound chunk-bridge mixins. Source checks
@@ -27,17 +27,6 @@ import static com.axalotl.fabrolia.common.testsupport.TestAsm.requireAnnotation;
  * callsites and compiled MixinExtras annotation.
  */
 class ChunkBridgeWiringTest {
-
-    private static Path findSource(String rel) {
-        Path p = Paths.get("").toAbsolutePath();
-        for (int i = 0; i < 6 && p != null; i++, p = p.getParent()) {
-            Path direct = p.resolve(rel);
-            if (Files.exists(direct)) return direct;
-            Path viaCommon = p.resolve("common").resolve(rel);
-            if (Files.exists(viaCommon)) return viaCommon;
-        }
-        return null;
-    }
 
     @Test
     void tierThreeUsesOneExactBridgeRequestWithNoRetryHook() throws IOException {

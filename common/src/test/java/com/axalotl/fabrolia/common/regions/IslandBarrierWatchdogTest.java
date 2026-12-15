@@ -15,6 +15,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static com.axalotl.fabrolia.common.testsupport.TestSources.section;
 
 /** Regression pins for the island entity-barrier exact-receipt watchdog. */
 class IslandBarrierWatchdogTest {
@@ -260,13 +261,5 @@ class IslandBarrierWatchdogTest {
         Path path = Files.exists(direct) ? direct : nested;
         Assumptions.assumeTrue(Files.exists(path), "source tree is available");
         return Files.readString(path);
-    }
-
-    private static String section(String text, String from, String to) {
-        int start = text.indexOf(from);
-        int end = text.indexOf(to, start + from.length());
-        assertTrue(start >= 0 && end > start,
-                () -> "missing source section: " + from + " .. " + to);
-        return text.substring(start, end);
     }
 }

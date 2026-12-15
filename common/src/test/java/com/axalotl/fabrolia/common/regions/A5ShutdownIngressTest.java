@@ -8,13 +8,13 @@ import net.minecraft.network.protocol.PacketFlow;
 import net.minecraft.network.protocol.PacketType;
 import org.junit.jupiter.api.Test;
 
-import java.nio.file.Files;
-import java.nio.file.Path;
 import java.util.concurrent.atomic.AtomicInteger;
+import com.axalotl.fabrolia.common.testsupport.TestSources;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static com.axalotl.fabrolia.common.testsupport.TestSources.section;
 
 /**
  * 2026-10-16/17/18 production stops: after SERVER_STOPPING stopped the region pool,
@@ -47,19 +47,17 @@ final class A5ShutdownIngressTest {
 
     @Test
     void everyListenerLaneContinuationIsAnInProcessEntry() throws Exception {
-        String continuations = source("common/regions/AsyncIslandPacketContinuations.java");
-        assertEquals(3, count(continuations,
-                "implements Packet<ServerGamePacketListenerImpl>, InProcessListenerPacket"));
-        assertEquals(3, count(continuations, "implements Packet<ServerGamePacketListenerImpl>"));
-        String ticks = source("common/regions/AsyncIslandPlayerTicks.java");
-        assertEquals(1, count(ticks,
-                "implements Packet<ServerGamePacketListenerImpl>, InProcessListenerPacket"));
-        assertEquals(1, count(ticks, "implements Packet<ServerGamePacketListenerImpl>"));
+        String continuations = TestSources.fabroliaSourceOrThrow("common/regions/AsyncIslandPacketContinuations.java");
+        assertEquals(3, TestSources.occurrences(continuations, "implements Packet<ServerGamePacketListenerImpl>, InProcessListenerPacket"));
+        assertEquals(3, TestSources.occurrences(continuations, "implements Packet<ServerGamePacketListenerImpl>"));
+        String ticks = TestSources.fabroliaSourceOrThrow("common/regions/AsyncIslandPlayerTicks.java");
+        assertEquals(1, TestSources.occurrences(ticks, "implements Packet<ServerGamePacketListenerImpl>, InProcessListenerPacket"));
+        assertEquals(1, TestSources.occurrences(ticks, "implements Packet<ServerGamePacketListenerImpl>"));
     }
 
     @Test
     void packetGatesPrecedeEveryHandledBody() throws Exception {
-        String ticks = source("common/regions/AsyncIslandPlayerTicks.java");
+        String ticks = TestSources.fabroliaSourceOrThrow("common/regions/AsyncIslandPlayerTicks.java");
         String handle = section(ticks, "static void handle(Packet packet, PacketListener listener) {",
                 "public static boolean vanillaContainsPacketFailure");
         int gate = handle.indexOf("if (!vanillaHandlesQueuedPacket(packet, listener)) {");
@@ -83,7 +81,7 @@ final class A5ShutdownIngressTest {
 
     @Test
     void anOwedEntityOrdinalRetiresWithoutABodyOnceStopServerBegan() throws Exception {
-        String drain = section(source("common/regions/AsyncIslandPlayerTicks.java"),
+        String drain = section(TestSources.fabroliaSourceOrThrow("common/regions/AsyncIslandPlayerTicks.java"),
                 "private static void drainMainIngress(PlayerState state,",
                 "private static boolean isOwnVenueIngressHead(");
         int ordinal = drain.indexOf("if (inbound.entityOrdinal()) {");
@@ -113,34 +111,5 @@ final class A5ShutdownIngressTest {
             implements Packet<Listener>, InProcessListenerPacket {
         @Override public PacketType<? extends Packet<Listener>> type() { return null; }
         @Override public void handle(Listener listener) { handled.incrementAndGet(); }
-    }
-
-    private static int count(String text, String needle) {
-        int matches = 0;
-        for (int at = 0; (at = text.indexOf(needle, at)) >= 0; at += needle.length()) {
-            matches++;
-        }
-        return matches;
-    }
-
-    private static String section(String text, String startNeedle, String endNeedle) {
-        int start = text.indexOf(startNeedle);
-        int end = text.indexOf(endNeedle, Math.max(0, start + startNeedle.length()));
-        assertTrue(start >= 0 && end > start,
-                () -> "source section not found: " + startNeedle + " .. " + endNeedle);
-        return text.substring(start, end);
-    }
-
-    private static String source(String relative) throws Exception {
-        Path root = Path.of("").toAbsolutePath();
-        while (root != null) {
-            Path direct = root.resolve("src/main/java/com/axalotl/fabrolia").resolve(relative);
-            Path common = root.resolve("common/src/main/java/com/axalotl/fabrolia")
-                    .resolve(relative);
-            if (Files.isRegularFile(direct)) return Files.readString(direct);
-            if (Files.isRegularFile(common)) return Files.readString(common);
-            root = root.getParent();
-        }
-        throw new IllegalStateException("cannot locate source: " + relative);
     }
 }

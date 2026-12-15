@@ -24,9 +24,7 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
 import java.lang.reflect.Method;
-import java.nio.file.Files;
-import java.nio.file.Path;
-import java.nio.file.Paths;
+import com.axalotl.fabrolia.common.testsupport.TestSources;
 
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -80,7 +78,7 @@ final class ExplosiveTreeFenceTest {
 
     @Test
     void entityTickRoutesExplosiveTreesBeforeTheWorkerBody() throws Exception {
-        String text = source("common/regions/RegionizedServer.java");
+        String text = TestSources.fabroliaSource("common/regions/RegionizedServer.java");
         int tnt = text.indexOf("TntExplosionFootprint.requiresGlobalFence(this, region, tnt)");
         int tree = text.indexOf("TntExplosionFootprint.explosiveTreeLeavesIsland(this, region, e)", tnt);
         int fenced = text.indexOf("RegionScheduler.queueMainSyncFencedTick(e,", tree);
@@ -193,16 +191,5 @@ final class ExplosiveTreeFenceTest {
 
     private static void passengers(Entity root, Entity... passengers) throws Exception {
         set(Entity.class, root, "passengers", ImmutableList.copyOf(passengers));
-    }
-
-    private static String source(String relative) throws Exception {
-        Path root = Paths.get("").toAbsolutePath();
-        for (int i = 0; i < 6 && root != null; i++, root = root.getParent()) {
-            Path direct = root.resolve("src/main/java/com/axalotl/fabrolia").resolve(relative);
-            Path viaCommon = root.resolve("common/src/main/java/com/axalotl/fabrolia").resolve(relative);
-            if (Files.isRegularFile(direct)) return Files.readString(direct);
-            if (Files.isRegularFile(viaCommon)) return Files.readString(viaCommon);
-        }
-        throw new AssertionError("source tree not available");
     }
 }

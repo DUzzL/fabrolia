@@ -15,9 +15,7 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
 import java.lang.reflect.Field;
-import java.nio.file.Files;
-import java.nio.file.Path;
-import java.nio.file.Paths;
+import com.axalotl.fabrolia.common.testsupport.TestSources;
 
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -66,7 +64,7 @@ final class EndGatewayFenceTest {
 
     @Test
     void entityTickRoutesGatewayUseBeforeTheWorkerBody() throws Exception {
-        String text = source("common/regions/RegionizedServer.java");
+        String text = TestSources.fabroliaSource("common/regions/RegionizedServer.java");
         int tnt = text.indexOf("TntExplosionFootprint.requiresGlobalFence(this, region, tnt)");
         int gateway = text.indexOf("ParallelProcessor.usesEndGateway(e)", tnt);
         int fenced = text.indexOf("RegionScheduler.queueMainSyncFencedTick(e,", gateway);
@@ -88,16 +86,5 @@ final class EndGatewayFenceTest {
         Field field = Entity.class.getDeclaredField("passengers");
         field.setAccessible(true);
         field.set(root, ImmutableList.copyOf(passengers));
-    }
-
-    private static String source(String relative) throws Exception {
-        Path root = Paths.get("").toAbsolutePath();
-        for (int i = 0; i < 6 && root != null; i++, root = root.getParent()) {
-            Path direct = root.resolve("src/main/java/com/axalotl/fabrolia").resolve(relative);
-            Path viaCommon = root.resolve("common/src/main/java/com/axalotl/fabrolia").resolve(relative);
-            if (Files.isRegularFile(direct)) return Files.readString(direct);
-            if (Files.isRegularFile(viaCommon)) return Files.readString(viaCommon);
-        }
-        throw new AssertionError("source tree not available");
     }
 }

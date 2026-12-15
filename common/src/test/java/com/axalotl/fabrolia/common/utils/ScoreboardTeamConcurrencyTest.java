@@ -4,12 +4,10 @@ import it.unimi.dsi.fastutil.objects.Object2ObjectMap;
 import org.junit.jupiter.api.Test;
 
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
-import java.nio.file.Path;
-import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CyclicBarrier;
+import com.axalotl.fabrolia.common.testsupport.TestSources;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -74,26 +72,15 @@ final class ScoreboardTeamConcurrencyTest {
 
     @Test
     void scoreboardMixinsInstallTheConcurrentTables() throws Exception {
-        String scoreboard = source("common/mixin/world/ScoreboardMixin.java");
+        String scoreboard = TestSources.fabroliaSource("common/mixin/world/ScoreboardMixin.java");
         assertTrue(scoreboard.contains(
                 "Object2ObjectMap<String, PlayerTeam> teamsByPlayer = new ConcurrentObject2ObjectMap<>()"));
-        String team = source("common/mixin/world/PlayerTeamMixin.java");
+        String team = TestSources.fabroliaSource("common/mixin/world/PlayerTeamMixin.java");
         assertTrue(team.contains("@Mixin(PlayerTeam.class)")
                 && team.contains("Set<String> players = ConcurrentCollections.newHashSet()"));
         try (var input = getClass().getResourceAsStream("/fabrolia.common.mixins.json")) {
             String config = new String(input.readAllBytes(), StandardCharsets.UTF_8);
             assertTrue(config.contains("\"world.PlayerTeamMixin\""), "the team mixin must be registered");
         }
-    }
-
-    private static String source(String relative) throws Exception {
-        Path root = Paths.get("").toAbsolutePath();
-        for (int i = 0; i < 6 && root != null; i++, root = root.getParent()) {
-            Path direct = root.resolve("src/main/java/com/axalotl/fabrolia").resolve(relative);
-            Path viaCommon = root.resolve("common/src/main/java/com/axalotl/fabrolia").resolve(relative);
-            if (Files.isRegularFile(direct)) return Files.readString(direct);
-            if (Files.isRegularFile(viaCommon)) return Files.readString(viaCommon);
-        }
-        throw new AssertionError("source tree not available");
     }
 }

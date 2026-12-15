@@ -26,6 +26,7 @@ import static com.axalotl.fabrolia.common.testsupport.TestAsm.callIndices;
 import static com.axalotl.fabrolia.common.testsupport.TestAsm.method;
 import static com.axalotl.fabrolia.common.testsupport.TestAsm.opcodeCount;
 import static com.axalotl.fabrolia.common.testsupport.TestAsm.uniqueMethod;
+import static com.axalotl.fabrolia.common.testsupport.TestSources.occurrences;
 
 /**
  * Source-bytecode pins for the component-local player-view snapshot boundary.
@@ -337,15 +338,5 @@ class PlayerMapViewerSnapshotWiringTest {
             }
         }
         return false;
-    }
-
-    private static int occurrences(String text, String needle) {
-        int count = 0;
-        int from = 0;
-        while ((from = text.indexOf(needle, from)) >= 0) {
-            count++;
-            from += needle.length();
-        }
-        return count;
     }
 }

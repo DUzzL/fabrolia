@@ -8,11 +8,9 @@ import net.minecraft.stats.Stats;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
-import java.nio.file.Files;
-import java.nio.file.Path;
-import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.List;
+import com.axalotl.fabrolia.common.testsupport.TestSources;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -41,13 +39,13 @@ final class RoutedStatTest {
 
     @Test
     void serverPlayerStatsAreOwnerRouted() throws Exception {
-        String mixin = source("common/src/main/java/com/axalotl/fabrolia/common/mixin/server/ServerPlayerStatOwnershipMixin.java");
+        String mixin = TestSources.repoSource("common/src/main/java/com/axalotl/fabrolia/common/mixin/server/ServerPlayerStatOwnershipMixin.java");
         assertTrue(mixin.contains("@WrapMethod(method = \"awardStat(Lnet/minecraft/stats/Stat;I)V\")")
                 && mixin.contains("@WrapMethod(method = \"resetStat(Lnet/minecraft/stats/Stat;)V\")"));
         assertTrue(mixin.contains("if (PlayerTurnOwnership.currentThreadOwns(self))")
                 && mixin.contains("AdvancementBuffer.routeStat(self, stat, count, false)")
                 && mixin.contains("AdvancementBuffer.routeStat(self, stat, 0, true)"));
-        String config = source("common/src/main/resources/fabrolia.common.mixins.json");
+        String config = TestSources.repoSource("common/src/main/resources/fabrolia.common.mixins.json");
         assertTrue(config.contains("\"server.ServerPlayerStatOwnershipMixin\""));
     }
 
@@ -56,14 +54,5 @@ final class RoutedStatTest {
         private Recorder() { super(null, null, null, null); }
         @Override public void awardStat(Stat<?> stat, int count) { calls.add("award " + stat + " " + count); }
         @Override public void resetStat(Stat<?> stat) { calls.add("reset " + stat); }
-    }
-
-    private static String source(String relative) throws Exception {
-        Path root = Paths.get("").toAbsolutePath();
-        for (int i = 0; i < 6 && root != null; i++, root = root.getParent()) {
-            Path candidate = root.resolve(relative);
-            if (Files.isRegularFile(candidate)) return Files.readString(candidate);
-        }
-        throw new AssertionError("source tree not available");
     }
 }

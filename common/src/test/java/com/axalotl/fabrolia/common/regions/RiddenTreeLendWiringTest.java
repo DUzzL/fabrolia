@@ -2,12 +2,12 @@ package com.axalotl.fabrolia.common.regions;
 
 import org.junit.jupiter.api.Test;
 
-import java.nio.file.Files;
-import java.nio.file.Path;
+import com.axalotl.fabrolia.common.testsupport.TestSources;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static com.axalotl.fabrolia.common.testsupport.TestSources.section;
 
 /**
  * FIX11 item 4: a ridden-tree body runs under its parked island's lent claim instead of the
@@ -21,7 +21,7 @@ class RiddenTreeLendWiringTest {
 
     @Test
     void bothDrainsLendBeforeTheirFence() throws Exception {
-        String commands = source("IslandCommands.java");
+        String commands = TestSources.commonRegionsSource("IslandCommands.java");
         String batch = section(commands, "private static void fabrolia$drainRoutedBatchEntered(",
                 "private static void execute(");
         int lend = batch.indexOf("runLentRiddenBodies(Long.MAX_VALUE);");
@@ -32,12 +32,12 @@ class RiddenTreeLendWiringTest {
         int boundedLend = bounded.indexOf("runLentRiddenBodies(deadline);");
         int boundedFence = bounded.indexOf("took = acquireRoutedFence(deadline);");
         assertTrue(boundedLend > 0 && boundedFence > boundedLend, "the bounded drain lends before its fence");
-        assertEquals(2, count(commands, "runLentRiddenBodies(") - 1, "two callers and the definition");
+        assertEquals(2, TestSources.overlappingOccurrences(commands, "runLentRiddenBodies(") - 1, "two callers and the definition");
     }
 
     @Test
     void mainLendsOnlyWhileItHoldsNothingElse() throws Exception {
-        String runner = section(source("IslandCommands.java"), "private static void runLentRiddenBodies(",
+        String runner = section(TestSources.commonRegionsSource("IslandCommands.java"), "private static void runLentRiddenBodies(",
                 "private static boolean lendableQueued()");
         int fence = runner.indexOf("if (ACTIVE_FENCE != null) {");
         int lease = runner.indexOf("if (LEASE != null) {", fence);
@@ -59,7 +59,7 @@ class RiddenTreeLendWiringTest {
 
     @Test
     void theLendRunsTheBodyThroughExecuteAndNeverReleasesTheClaim() throws Exception {
-        String commands = source("IslandCommands.java");
+        String commands = TestSources.commonRegionsSource("IslandCommands.java");
         String lend = section(commands, "private static void lendAndExecute(", "static void runUnderLentClaim(");
         assertTrue(lend.contains("runUnderLentClaim(rc.owner(), rc.waiter(), rc.inv.lend,\n")
                         && lend.contains("() -> RegionScheduler.runSuccessBodyIfHealthy(() -> execute(rc)));"),
@@ -85,7 +85,7 @@ class RiddenTreeLendWiringTest {
 
     @Test
     void theCoordinatorWaitsForTheHandBackBeforeItLeavesItsPark() throws Exception {
-        String commands = source("IslandCommands.java");
+        String commands = TestSources.commonRegionsSource("IslandCommands.java");
         String park = section(commands, "private static boolean routeAndPark(",
                 "private static boolean parkCommandWaiterForGlobalFence(");
         int loop = park.indexOf("while (!fut.isDone() && RegionScheduler.poolRunning()) {");
@@ -101,29 +101,12 @@ class RiddenTreeLendWiringTest {
 
     @Test
     void theLendIsOnByDefaultAndMarkedOnlyOnRiddenTrees() throws Exception {
-        String commands = source("IslandCommands.java");
+        String commands = TestSources.commonRegionsSource("IslandCommands.java");
         assertTrue(commands.contains("System.getProperty(\"fabrolia.riddenLend\", \"true\")"));
         // A unit that holds a copper container window keeps the fence (FenceParkLendWiringTest).
-        assertEquals(1, count(commands, "inv.riddenLend = RIDDEN_LEND && !window;"));
-        assertEquals(1, count(commands, "inv.riddenLend = "));
+        assertEquals(1, TestSources.overlappingOccurrences(commands, "inv.riddenLend = RIDDEN_LEND && !window;"));
+        assertEquals(1, TestSources.overlappingOccurrences(commands, "inv.riddenLend = "));
         String route = section(commands, "static boolean routeEntityOrdinal(", "static final boolean RIDDEN_LEND =");
         assertTrue(route.contains("inv.riddenLend = RIDDEN_LEND && !window;"), "only routeEntityOrdinal marks a body lendable");
-    }
-
-    private static String section(String text, String from, String to) {
-        int start = text.indexOf(from);
-        int end = text.indexOf(to, start + from.length());
-        assertTrue(start >= 0 && end > start, "section " + from);
-        return text.substring(start, end);
-    }
-
-    private static int count(String text, String needle) {
-        int n = 0;
-        for (int i = text.indexOf(needle); i >= 0; i = text.indexOf(needle, i + 1)) n++;
-        return n;
-    }
-
-    private static String source(String file) throws Exception {
-        return Files.readString(Path.of("src/main/java/com/axalotl/fabrolia/common/regions", file));
     }
 }

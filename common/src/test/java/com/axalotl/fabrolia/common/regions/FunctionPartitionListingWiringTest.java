@@ -4,6 +4,7 @@ import org.junit.jupiter.api.Test;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
+import com.axalotl.fabrolia.common.testsupport.TestSources;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -28,8 +29,8 @@ class FunctionPartitionListingWiringTest {
         assertTrue(partition.contains("if (live(e) && listedHere(e, level, r) && tickOwnedByCurrentThread(e)) out.add(e);"),
                 "an island's regions: listed where the entity's key says");
         // The fourth source is the Main-sync tree partition: the members of the tree whose body Main runs.
-        assertEquals(4, count(partition, "if (live(e)"), "three region or tick-list sources and the tree");
-        assertEquals(3, count(partition, "listedHere(e, level, "), "each region or tick-list source applies the rule");
+        assertEquals(4, TestSources.overlappingOccurrences(partition, "if (live(e)"), "three region or tick-list sources and the tree");
+        assertEquals(3, TestSources.overlappingOccurrences(partition, "listedHere(e, level, "), "each region or tick-list source applies the rule");
         String rule = partition.substring(partition.indexOf("private static boolean listedHere("),
                 partition.indexOf("private static boolean live("));
         assertTrue(rule.contains("if (e.level() == level")
@@ -45,7 +46,7 @@ class FunctionPartitionListingWiringTest {
                 "src/main/java/com/axalotl/fabrolia/common/regions/FunctionPartition.java"));
         String select = partition.substring(partition.indexOf("public List<Entity> select(EntitySelector selector"),
                 partition.indexOf("public final Pass open("));
-        assertEquals(2, count(select, "if (!stillOwned("), "players and entities alike");
+        assertEquals(2, TestSources.overlappingOccurrences(select, "if (!stillOwned("), "players and entities alike");
         assertTrue(select.indexOf("if (!stillOwned(player)) continue;") < select.indexOf("if (predicate.test(player)) out.add(player);")
                         && select.indexOf("if (!stillOwned(e)) continue;") < select.indexOf("if (predicate.test(e)) out.add(e);"),
                 "the ownership check comes before the selector's own predicate");
@@ -64,11 +65,5 @@ class FunctionPartitionListingWiringTest {
         assertTrue(scope.contains("if (p != null && !p.owns(entity) && !fencedMain(p)) {")
                         && scope.contains("if (p != null && !p.ownsChunk(level, cx, cz) && !fencedMain(p)) {"),
                 "the entity and the chunk guard both let a fenced Main line through");
-    }
-
-    private static int count(String text, String needle) {
-        int n = 0;
-        for (int i = text.indexOf(needle); i >= 0; i = text.indexOf(needle, i + 1)) n++;
-        return n;
     }
 }
