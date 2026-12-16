@@ -103,9 +103,10 @@ final class EntityCommandProof {
 
     private static final int CACHE_LIMIT = 4096;
     /**
-     * Blocks around a teleport destination that the move reaches besides the search margin: an item
+     * Blocks around a teleport landing that the move reaches besides the search margin: an item
      * merges with items within half its width plus 0.5 ({@code ItemEntity.mergeWithNeighbours}, a
-     * search that adds {@link #SEARCH_MARGIN}); passengers land at their vehicle's x and z.
+     * search that adds {@link #SEARCH_MARGIN}). Each passenger has its own landing
+     * ({@link #landsInCore}).
      */
     static final double DESTINATION_REACH = 1.0;
 
@@ -174,7 +175,8 @@ final class EntityCommandProof {
         ThreadedRegionizer reg = rs.regionizer();
         LongPredicate coreCell = cell -> owner.cells.contains(cell);
         CommandSourceStack target = positionsLocal(shape, source, reg.grid, coreCell);
-        if (target == null || !selectionLocal(shape.targets(), target, reg.grid, coreCell)) {
+        if (target == null || !selectionLocal(shape.targets(), target, reg.grid, coreCell,
+                shape.destination() == null ? null : shape.destination().getPosition(target))) {
             SELECTION_ROUTED.increment();
             return null;
         }
@@ -368,10 +370,11 @@ final class EntityCommandProof {
 
     /**
      * Per execution: the widened search box lies in core cells, and every member of each selected
-     * entity's riding tree is of a type from {@link #TYPES} and stands in core cells.
+     * entity's riding tree is of a type from {@link #TYPES} and stands in core cells. For a teleport
+     * to {@code destination}, every passenger of a selected entity also lands in core cells.
      */
     static boolean selectionLocal(EntitySelector selector, CommandSourceStack source, RegionGrid grid,
-                                  LongPredicate coreCell) {
+                                  LongPredicate coreCell, Vec3 destination) {
         AABB box = absoluteBox(selector, source);
         if (!columnsInCore(box, grid, coreCell)) return false;
         List<? extends Entity> selected;
@@ -386,8 +389,27 @@ final class EntityCommandProof {
             for (Entity passenger : root.getIndirectPassengers()) {
                 if (!treeMemberLocal(passenger, grid, coreCell)) return false;
             }
+            if (destination == null) continue;
+            for (Entity passenger : entity.getIndirectPassengers()) {
+                if (!landsInCore(destination, entity.position(), passenger.position(), grid, coreCell)) {
+                    return false;
+                }
+            }
         }
         return true;
+    }
+
+    /**
+     * A teleport carries each passenger of the moved entity along at its offset from that entity
+     * ({@code Entity.calculatePassengerTransition}). A passenger mounted this tick ({@code /ride}
+     * does not position it) can stand far from its vehicle until the entity phase, so its landing
+     * is not the destination.
+     */
+    static boolean landsInCore(Vec3 destination, Vec3 moved, Vec3 passenger, RegionGrid grid,
+                               LongPredicate coreCell) {
+        Vec3 landing = destination.add(passenger.subtract(moved));
+        return columnsInCore(new AABB(landing, landing).inflate(DESTINATION_REACH, 0.0, DESTINATION_REACH),
+                grid, coreCell);
     }
 
     private static boolean treeMemberLocal(Entity member, RegionGrid grid, LongPredicate coreCell) {

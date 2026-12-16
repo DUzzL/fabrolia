@@ -347,8 +347,9 @@ public final class IslandCommands {
             Boolean stateResult = CommandState.tryIslandInline(command, sourcePos, rs, d, original);
             if (stateResult != null) return stateResult;
         }
-        // A bounded kill of non-living entities in this island's core cells runs inline: the
-        // proof and the run-time selection check are in EntityCommandProof.
+        // A bounded kill or teleport of non-living entities in this island's core cells (also under
+        // execute positioned / if|unless block) runs inline: the proof and the run-time selection
+        // check are in EntityCommandProof.
         Boolean entityResult = EntityCommandProof.tryInline(command, sourceStack, level, rs, owner, original);
         if (entityResult != null) return entityResult;
         // Phase 3 (metadata-gated): a /function whose registered scope PROVES
@@ -390,12 +391,13 @@ public final class IslandCommands {
         Invocation inv = new Invocation("command_block", owner.id, command);
         // Fence B1: a plain message to every player runs on Main under this island's claim alone,
         // lent by the parked coordinator, instead of the all-island fence (runLentRiddenBodies).
-        // It reads only Main's player list and writes the players' connections and this block.
+        // It reads Main's player list and each player's chat setting (as the worker broadcasts do)
+        // and writes the players' connections and this block.
         // A unit that holds a copper container window takes the fence, as for a ridden tree.
         // Deliberate timing deviation: other islands keep ticking, so the message can reach a
         // player between the packets of another island's tick (under the fence it landed
-        // between whole island ticks). Every player still gets all such messages, in the same
-        // order.
+        // between whole island ticks). Every player still gets each such message once, and
+        // messages that Main runs (lent or fenced) reach every player in the order Main ran them.
         if (RIDDEN_LEND && PlayerObservation.plainBroadcast(command)) {
             if (holdsContainerWindow(rs, owner)) {
                 RIDDEN_LEND_WINDOW.increment();

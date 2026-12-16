@@ -175,6 +175,22 @@ final class EntityCommandProofTest {
     }
 
     @Test
+    void aPassengerLandsAtItsOffsetFromTheMovedEntity() {
+        RegionGrid grid = new RegionGrid(RegionGrid.DEFAULT_SHIFT);
+        LongPredicate core = cell -> cell == grid.keyFor(0, 0);   // blocks 0..127 in x and z
+        Vec3 destination = new Vec3(60.5, 64, 60.5);
+        Vec3 vehicle = new Vec3(10.5, 64, 10.5);
+        assertTrue(EntityCommandProof.landsInCore(destination, vehicle, vehicle.add(0, 1.5, 0), grid, core),
+                "a seated passenger lands on the destination");
+        assertTrue(EntityCommandProof.landsInCore(destination, vehicle, new Vec3(70.5, 64, 10.5), grid, core),
+                "60 blocks east of its vehicle: lands at x = 120.5, reach and margin end at 123.5");
+        assertFalse(EntityCommandProof.landsInCore(destination, vehicle, new Vec3(80.5, 64, 10.5), grid, core),
+                "70 blocks east of its vehicle: lands at x = 130.5, in the next cell");
+        assertFalse(EntityCommandProof.landsInCore(destination, vehicle, new Vec3(10.5, 64, -60), grid, core),
+                "the offset counts in z as well");
+    }
+
+    @Test
     void mayMatchIsAPrefixFilterOnly() {
         assertTrue(EntityCommandProof.mayMatch("kill @e[type=marker,distance=..1]"));
         assertTrue(EntityCommandProof.mayMatch("/kill @n[type=item]"));
