@@ -98,7 +98,11 @@ public final class FunctionIR {
     }
 
     private static Line lineOf(int sourceLine, UnboundEntryAction<?> entry) {
-        ContextChain<CommandSourceStack> chain = chainOf(entry);
+        return new Line(sourceLine, entry.toString(), stagesOf(chainOf(entry)));
+    }
+
+    /** The stages of one parsed chain, modifier stages first, the executable stage last. */
+    public static List<Stage> stagesOf(ContextChain<CommandSourceStack> chain) {
         ArrayList<Stage> stages = new ArrayList<>(4);
         ContextChain<CommandSourceStack> c = chain;
         while (true) {
@@ -108,7 +112,7 @@ public final class FunctionIR {
             if (executable) break;
             c = c.nextStage();
         }
-        return new Line(sourceLine, entry.toString(), List.copyOf(stages));
+        return List.copyOf(stages);
     }
 
     /** Brigadier keeps parsed arguments in a private map; a parser may store null. */
