@@ -28,12 +28,14 @@ import java.util.function.Function;
 
 /**
  * {@code PlayerList.players} is a plain ArrayList that Main mutates at login,
- * logout and respawn. Main republishes an immutable copy after each of those
- * mutations ({@link FunctionPlayerSnapshot}); region workers iterate that copy:
- * owner-local function bodies get it from {@code getPlayers()} (vanilla's
- * default particle viewers), and worker-side broadcasts (scoreboard updates of
- * island-owned holders) send through it instead of racing the live list.
- * Global chat broadcasts are Main-only for owner-local bodies.
+ * logout and respawn, a login without a fence. Main republishes an immutable copy
+ * after each of those mutations ({@link FunctionPlayerSnapshot}); region workers
+ * iterate that copy: every worker call of {@code getPlayers()} returns it (owner-local
+ * function bodies, vanilla's default particle viewers, and the operator feedback of a
+ * command block running inline on its island, {@code CommandSourceStack.broadcastToAdmins}),
+ * and worker-side broadcasts (scoreboard updates of island-owned holders) send through
+ * it instead of racing the live list. Global chat broadcasts are Main-only for
+ * owner-local bodies.
  */
 @Mixin(PlayerList.class)
 public abstract class PlayerListFunctionSnapshotMixin {
@@ -51,10 +53,10 @@ public abstract class PlayerListFunctionSnapshotMixin {
     }
 
     @Inject(method = "getPlayers", at = @At("HEAD"), cancellable = true)
-    private void fabrolia$snapshotForIslandFunctions(CallbackInfoReturnable<List<ServerPlayer>> cir) {
-        if (Thread.currentThread() instanceof RegionWorkerThread w
-                && (IslandFunctionScope.current() != null || w.commandStateInline)) {
-            cir.setReturnValue(FunctionPlayerSnapshot.players());
+    private void fabrolia$snapshotForWorkers(CallbackInfoReturnable<List<ServerPlayer>> cir) {
+        if (Thread.currentThread() instanceof RegionWorkerThread) {
+            List<ServerPlayer> pinned = fabrolia$pinnedPlayers.get();
+            cir.setReturnValue(pinned != null ? pinned : FunctionPlayerSnapshot.players());
         }
     }
 
