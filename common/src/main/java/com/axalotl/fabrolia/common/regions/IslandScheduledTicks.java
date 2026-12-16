@@ -373,7 +373,9 @@ public final class IslandScheduledTicks {
         Lock write = registry.visibility.writeLock();
         write.lock();
         try {
-            synchronized (access.fabrolia$tickLock()) {
+            TickStripes stripes = access.fabrolia$tickStripes();
+            int[] held = stripes.lockAll();
+            try {
                 for (SliceExecution<?> raw : registry.active) {
                     SliceExecution lane = raw;
                     synchronized (lane.state) {
@@ -384,6 +386,8 @@ public final class IslandScheduledTicks {
                     }
                 }
                 vanillaClear.run();
+            } finally {
+                stripes.unlock(held);
             }
         } finally {
             write.unlock();
@@ -407,7 +411,9 @@ public final class IslandScheduledTicks {
         Lock write = registry.visibility.writeLock();
         write.lock();
         try {
-            synchronized (sourceAccess.fabrolia$tickLock()) {
+            TickStripes sourceStripes = sourceAccess.fabrolia$tickStripes();
+            int[] sourceHeld = sourceStripes.lockAll();
+            try {
                 // Vanilla category order: already-run, pending, durable. The
                 // custom queues are replicas of the first two categories.
                 for (ScheduledTick<T> tick
@@ -465,6 +471,8 @@ public final class IslandScheduledTicks {
                         }
                     }
                 }
+            } finally {
+                sourceStripes.unlock(sourceHeld);
             }
         } finally {
             write.unlock();
@@ -1124,10 +1132,16 @@ public final class IslandScheduledTicks {
         Lock read = registry.visibility.readLock();
         read.lock();
         try {
-        // Global order is visibility -> scheduler structural lock -> slice
+        // Global order is visibility -> scheduler stripes (ascending) -> slice
         // state -> container. clear/copy use the same prefix with the write
-        // side, so a queued writer cannot form read<->tickLock AB-BA here.
-        synchronized (lane.access.fabrolia$tickLock()) {
+        // side, so a queued writer cannot form read<->stripe AB-BA here. The
+        // stripes of every prepared chunk stay held from validation through
+        // collection: no head of a container in the drain heap may move.
+        TickStripes stripes = lane.access.fabrolia$tickStripes();
+        PreparedIslandLane<?> preparedLane = lane;
+        int[] held = stripes.lockSorted(preparedLane.prepared.size(),
+                i -> ((PreparedChunk<?>) preparedLane.prepared.get((int) i)).chunkPos);
+        try {
             try {
                 if (!validatePreparedIslandLane(lane, gameTime)) {
                     return null;
@@ -1146,6 +1160,8 @@ public final class IslandScheduledTicks {
                 FailStops.<RuntimeException>rethrow(failure);
                 return null;
             }
+        } finally {
+            stripes.unlock(held);
         }
         } finally {
             read.unlock();
@@ -1153,7 +1169,7 @@ public final class IslandScheduledTicks {
     }
 
     /** Mandatory failure cleanup for the prepare -> detach -> collect
-     *  transaction. The caller still owns fabrolia$tickLock. */
+     *  transaction. The caller still holds the stripes of every prepared chunk. */
     @SuppressWarnings({"unchecked", "rawtypes"})
     private static Throwable reindexPreparedLaneAfterFailure(
             PreparedIslandLane<?> rawLane, Throwable primary) {
@@ -1280,9 +1296,9 @@ public final class IslandScheduledTicks {
         LongPredicate tickCheck = access.fabrolia$tickCheck();
         ArrayList<PreparedChunk<T>> prepared = new ArrayList<>(dueChunks.size());
 
-        // Phase 1 is read-only and deliberately outside tickLock. tickCheck may
+        // Phase 1 is read-only and deliberately outside the stripes. tickCheck may
         // enter chunk-holder readiness paths whose publication side later
-        // takes tickLock; putting the predicate under that lock recreates the
+        // takes a stripe; putting the predicate under it recreates the
         // documented holder<->tickLock inversion.
         for (int i = 0, n = dueChunks.size(); i < n; i++) {
             long chunkPos = dueChunks.getLong(i);
@@ -1309,7 +1325,9 @@ public final class IslandScheduledTicks {
         Lock read = registry.visibility.readLock();
         read.lock();
         try {
-        synchronized (access.fabrolia$tickLock()) {
+        TickStripes stripes = access.fabrolia$tickStripes();
+        int[] held = stripes.lockSorted(prepared.size(), i -> prepared.get((int) i).chunkPos);
+        try {
         Long2LongMap nextTick = access.fabrolia$nextTickForContainer();
         PriorityQueue<LevelChunkTicks<T>> containersToTick =
                 new PriorityQueue<>(containerOrder());
@@ -1330,7 +1348,7 @@ public final class IslandScheduledTicks {
             }
         }
 
-        // collectSlice re-enters visibility READ safely; tickLock is reentrant.
+        // collectSlice re-enters visibility READ safely; it takes no stripe.
         // Both remain held until every selected stable head is published in the
         // SliceExecution or failure cleanup has restored/re-indexed it.
         execution = collectSlice(access, containersToTick, gameTime, budget);
@@ -1346,6 +1364,8 @@ public final class IslandScheduledTicks {
             FailStops.<RuntimeException>rethrow(failure);
             return;
         }
+        } finally {
+            stripes.unlock(held);
         }
         } finally {
             read.unlock();
@@ -1357,7 +1377,7 @@ public final class IslandScheduledTicks {
     }
 
     /** Mandatory index repair for every failure between ordinary commit and
-     * published collection. Caller holds fabrolia$tickLock. */
+     * published collection. Caller holds the stripes of every prepared chunk. */
     private static <T> Throwable reindexOrdinaryPreparedAfterFailure(
             LevelTicksIslandAccess<T> access,
             List<PreparedChunk<T>> prepared,
@@ -1486,10 +1506,10 @@ public final class IslandScheduledTicks {
             // queue even though no vanilla ticker body entered.
             failure = RegionScheduler.publishFatalAndSelectWinner(thrown);
             if (execution != null) {
-                synchronized (access.fabrolia$tickLock()) {
-                    synchronized (execution.state) {
-                        failure = restoreUnenteredCollected(access, execution, failure);
-                    }
+                // The caller (block-lane commit or ordinary slice) holds the
+                // stripes of every collected chunk; restore checks each one.
+                synchronized (execution.state) {
+                    failure = restoreUnenteredCollected(access, execution, failure);
                 }
             }
             failure = reindexUnfinishedContainers(
@@ -1542,10 +1562,16 @@ public final class IslandScheduledTicks {
         read.lock();
         try {
             if (failure != null) {
-                synchronized (access.fabrolia$tickLock()) {
+                // Handlers run with no stripe held; the unentered suffix may span
+                // any collected chunk, so take the whole lane in order.
+                TickStripes stripes = access.fabrolia$tickStripes();
+                int[] held = stripes.lockAll();
+                try {
                     synchronized (execution.state) {
                         failure = restoreUnenteredCollected(access, execution, failure);
                     }
+                } finally {
+                    stripes.unlock(held);
                 }
             }
             try {
@@ -1637,6 +1663,7 @@ public final class IslandScheduledTicks {
                     continue;
                 }
                 LevelChunkTicks<T> container = (LevelChunkTicks<T>) raw;
+                access.fabrolia$tickStripes().requireHeld(chunkKey);
                 synchronized (container) {
                     TickDomains.restoreAccepted(container, tick);
                 }
@@ -1672,20 +1699,21 @@ public final class IslandScheduledTicks {
         try {
             java.util.IdentityHashMap<LevelChunkTicks<T>, Boolean> seen =
                     new java.util.IdentityHashMap<>();
-            synchronized (access.fabrolia$tickLock()) {
-                if (active != null) seen.put(active, Boolean.TRUE);
-                for (LevelChunkTicks<T> container : remaining) {
-                    seen.put(container, Boolean.TRUE);
+            // The caller holds the stripes of every container of the drain heap.
+            if (active != null) seen.put(active, Boolean.TRUE);
+            for (LevelChunkTicks<T> container : remaining) {
+                seen.put(container, Boolean.TRUE);
+            }
+            Long2LongMap nextTick = access.fabrolia$nextTickForContainer();
+            for (LevelChunkTicks<T> container : seen.keySet()) {
+                ScheduledTick<T> head;
+                synchronized (container) {
+                    head = container.peek();
                 }
-                Long2LongMap nextTick = access.fabrolia$nextTickForContainer();
-                for (LevelChunkTicks<T> container : seen.keySet()) {
-                    ScheduledTick<T> head;
-                    synchronized (container) {
-                        head = container.peek();
-                    }
-                    if (head != null) {
-                        nextTick.put(ChunkPos.pack(head.pos()), head.triggerTick());
-                    }
+                if (head != null) {
+                    long chunkKey = ChunkPos.pack(head.pos());
+                    access.fabrolia$tickStripes().requireHeld(chunkKey);
+                    nextTick.put(chunkKey, head.triggerTick());
                 }
             }
         } catch (Throwable cleanup) {

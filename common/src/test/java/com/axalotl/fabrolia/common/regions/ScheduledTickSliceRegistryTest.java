@@ -49,7 +49,7 @@ class ScheduledTickSliceRegistryTest {
         final Long2ObjectMap<LevelChunkTicks<T>> containers =
                 new Long2ObjectOpenHashMap<>();
         final Long2LongMap next = new Long2LongOpenHashMap();
-        final Object tickLock = new Object();
+        final TickStripes stripes = new TickStripes();
         final IslandScheduledTicks.SliceRegistry registry =
                 new IslandScheduledTicks.SliceRegistry();
         final Queue<ScheduledTick<T>> vanillaToRun = new ArrayDeque<>();
@@ -74,8 +74,8 @@ class ScheduledTickSliceRegistryTest {
             return check;
         }
 
-        @Override public Object fabrolia$tickLock() {
-            return tickLock;
+        @Override public TickStripes fabrolia$tickStripes() {
+            return stripes;
         }
 
         @Override public IslandScheduledTicks.SliceRegistry fabrolia$sliceRegistry() {
@@ -189,7 +189,7 @@ class ScheduledTickSliceRegistryTest {
         }
         AtomicBoolean originalRanUnderTickLock = new AtomicBoolean();
         IslandScheduledTicks.clearCollectedArea(source, box, () -> {
-            originalRanUnderTickLock.set(Thread.holdsLock(source.tickLock));
+            originalRanUnderTickLock.set(source.stripes.allHeldByCurrentThread());
             source.vanillaAlreadyRun.removeIf(t -> box.isInside(t.pos()));
             source.vanillaToRun.removeIf(t -> box.isInside(t.pos()));
         });
@@ -363,7 +363,7 @@ class ScheduledTickSliceRegistryTest {
         CountDownLatch releaseSelection = new CountDownLatch(1);
         AtomicBoolean tickCheckHeldStructuralLock = new AtomicBoolean();
         source.check = ignored -> {
-            tickCheckHeldStructuralLock.set(Thread.holdsLock(source.tickLock));
+            tickCheckHeldStructuralLock.set(source.stripes.anyHeldByCurrentThread());
             selectionReachedTickCheck.countDown();
             await(releaseSelection);
             return true;

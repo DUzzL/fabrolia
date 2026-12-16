@@ -22,10 +22,11 @@ public interface LevelTicksIslandAccess<T> {
 
     LongPredicate fabrolia$tickCheck();
 
-    /** The scheduler's structural lock (schedule/addContainer/removeContainer
-     *  synchronize on it) — consumption-point tag enforcement rebases under
-     *  the same lock so a concurrent schedule can never interleave a drain. */
-    Object fabrolia$tickLock();
+    /** The scheduler's structural lock, striped by region cell
+     *  (schedule/addContainer/removeContainer take the chunk's stripe) —
+     *  consumption-point tag enforcement rebases under the same stripe so a
+     *  concurrent schedule can never interleave a drain. */
+    TickStripes fabrolia$tickStripes();
 
     /** Scheduler-owned visibility domain for custom collected slices.  The
      *  read side covers publication/detachment and retirement/restoration;

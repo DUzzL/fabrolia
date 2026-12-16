@@ -103,7 +103,7 @@ class TickDomainsProductionPathTest {
         final com.axalotl.fabrolia.api.fastutil.Long2LongConcurrentHashMap next =
                 new com.axalotl.fabrolia.api.fastutil.Long2LongConcurrentHashMap(
                         64, IslandScheduledTicks::scheduledTickCell);
-        final Object lock = new Object();
+        final TickStripes stripes = new TickStripes();
         final IslandScheduledTicks.SliceRegistry sliceRegistry =
                 new IslandScheduledTicks.SliceRegistry();
 
@@ -112,7 +112,7 @@ class TickDomainsProductionPathTest {
         @Override public it.unimi.dsi.fastutil.longs.Long2ObjectMap<LevelChunkTicks<T>> fabrolia$allContainers() { return containers; }
         @Override public it.unimi.dsi.fastutil.longs.Long2LongMap fabrolia$nextTickForContainer() { return next; }
         @Override public java.util.function.LongPredicate fabrolia$tickCheck() { return k -> true; }
-        @Override public Object fabrolia$tickLock() { return lock; }
+        @Override public TickStripes fabrolia$tickStripes() { return stripes; }
         @Override public IslandScheduledTicks.SliceRegistry fabrolia$sliceRegistry() { return sliceRegistry; }
         @Override public java.util.Queue<ScheduledTick<T>> fabrolia$vanillaToRunThisTick() { return new java.util.ArrayDeque<>(); }
         @Override public java.util.List<ScheduledTick<T>> fabrolia$vanillaAlreadyRunThisTick() { return new java.util.ArrayList<>(); }
@@ -444,14 +444,17 @@ class TickDomainsProductionPathTest {
         int method = source.indexOf("public static long enforceConsumerDomain");
         int end = source.indexOf("public static void collapseAllToWall()", method);
         String body = source.substring(method, end);
-        int pairLock = body.indexOf("synchronized (blockLane.fabrolia$tickLock())");
+        int pairLock = body.indexOf("blockLane.fabrolia$tickStripes().lock(chunkKey)");
+        int fluidLock = body.indexOf("fluidLane.fabrolia$tickStripes().lock(chunkKey)", pairLock);
         int siblingRemove = body.indexOf(
                 "sibling.fabrolia$nextTickForContainer().remove(chunkKey)", pairLock);
         int scannedPeek = body.indexOf("ScheduledTick<?> head = c.peek();", siblingRemove);
         int scannedPut = body.indexOf(
                 "access.fabrolia$nextTickForContainer().put(chunkKey, newNext)", scannedPeek);
-        int pairLockEnd = body.indexOf("\n            }\n        }\n        if (moved > 0)", scannedPut);
-        assertTrue(pairLock >= 0 && siblingRemove > pairLock && scannedPeek > siblingRemove
+        int pairLockEnd = body.indexOf("fluidLane.fabrolia$tickStripes().unlock(chunkKey)", scannedPut);
+        int blockUnlock = body.indexOf("blockLane.fabrolia$tickStripes().unlock(chunkKey)", pairLockEnd);
+        assertTrue(pairLock >= 0 && fluidLock > pairLock && siblingRemove > fluidLock
+                        && blockUnlock > pairLockEnd && scannedPeek > siblingRemove
                         && scannedPut > scannedPeek && pairLockEnd > scannedPut,
                 "head/index publication must stay inside the block->fluid lock pair");
     }

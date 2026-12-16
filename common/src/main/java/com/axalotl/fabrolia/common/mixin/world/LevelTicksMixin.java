@@ -48,7 +48,8 @@ public abstract class LevelTicksMixin<T> implements LevelTickAccess<T>,
     private java.util.List<ScheduledTick<T>> alreadyRunThisTick;
 
     @Unique
-    private final Object fabrolia$lock = new Object();
+    private final com.axalotl.fabrolia.common.regions.TickStripes fabrolia$stripes =
+            new com.axalotl.fabrolia.common.regions.TickStripes();
 
     @Unique
     private final IslandScheduledTicks.SliceRegistry fabrolia$sliceRegistry =
@@ -70,8 +71,8 @@ public abstract class LevelTicksMixin<T> implements LevelTickAccess<T>,
     }
 
     @Override
-    public Object fabrolia$tickLock() {
-        return fabrolia$lock;
+    public com.axalotl.fabrolia.common.regions.TickStripes fabrolia$tickStripes() {
+        return fabrolia$stripes;
     }
 
     @Override
@@ -91,7 +92,9 @@ public abstract class LevelTicksMixin<T> implements LevelTickAccess<T>,
 
     @WrapMethod(method = "addContainer")
     private void wrapAddContainer(net.minecraft.world.level.ChunkPos pos, LevelChunkTicks<@NotNull T> container, Operation<Void> original) {
-        synchronized (fabrolia$lock) {
+        long chunkKey = pos.pack();
+        fabrolia$stripes.lock(chunkKey);
+        try {
             original.call(pos, container);
             // Task #31: a container registering inside island territory moves
             // its (vanilla wall-anchored) loaded triggers onto the island
@@ -102,15 +105,21 @@ public abstract class LevelTicksMixin<T> implements LevelTickAccess<T>,
                             (net.minecraft.world.ticks.LevelTicks<T>) (Object) this);
             if (rsInstall != null) {
                 com.axalotl.fabrolia.common.regions.TickDomains.onContainerInstalled(
-                        rsInstall.level, pos.pack(), container);
+                        rsInstall.level, chunkKey, container);
             }
+        } finally {
+            fabrolia$stripes.unlock(chunkKey);
         }
     }
 
     @WrapMethod(method = "removeContainer")
     private void wrapRemoveContainer(net.minecraft.world.level.ChunkPos pos, Operation<Void> original) {
-        synchronized (fabrolia$lock) {
+        long chunkKey = pos.pack();
+        fabrolia$stripes.lock(chunkKey);
+        try {
             original.call(pos);
+        } finally {
+            fabrolia$stripes.unlock(chunkKey);
         }
     }
 
@@ -137,17 +146,19 @@ public abstract class LevelTicksMixin<T> implements LevelTickAccess<T>,
         // delay is clock-invariant: newTrigger = ownerNow + (trigger - ctxNow).
         //
         // task #27 ATOMICITY (2026-07-23 observer +3→+3941): the rebase and
-        // the insertion must be ONE step under the container lock. Every
+        // the insertion must be ONE step under the chunk's lane stripe. Every
         // structural retag (install rebase, consume-lane heal, stale-tag
-        // collapse, save sibling heal) runs under this same lock — computing
+        // collapse, save sibling heal) runs under this same stripe — computing
         // the shift OUTSIDE it let a schedule shifted against one clock land
         // in a container concurrently rebased to another, off by the full
         // wall↔island divergence (post-stall: thousands of ticks — an
         // island-basis +3 landing in a freshly wall-collapsed container reads
         // +3941 and fires minutes late; the converse fires immediately).
-        // rebaseScheduledTick's own collapse path re-enters this monitor —
+        // rebaseScheduledTick's own collapse path re-enters this stripe —
         // reentrancy is safe.
-        synchronized (fabrolia$lock) {
+        long chunkKey = ChunkPos.pack(tick.pos());
+        fabrolia$stripes.lock(chunkKey);
+        try {
             tick = com.axalotl.fabrolia.common.regions.IslandCommands
                     .rebaseScheduledTick((net.minecraft.world.ticks.LevelTicks<T>) (Object) this, tick);
             if (com.axalotl.fabrolia.common.regions.ScheduledTickIslandAdmission
@@ -163,6 +174,8 @@ public abstract class LevelTicksMixin<T> implements LevelTickAccess<T>,
                 }
             }
             original.call(tick);
+        } finally {
+            fabrolia$stripes.unlock(chunkKey);
         }
     }
 

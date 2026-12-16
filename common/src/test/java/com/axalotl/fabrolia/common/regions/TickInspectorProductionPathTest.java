@@ -87,7 +87,7 @@ class TickInspectorProductionPathTest {
                 new it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<>();
         final it.unimi.dsi.fastutil.longs.Long2LongOpenHashMap next =
                 new it.unimi.dsi.fastutil.longs.Long2LongOpenHashMap();
-        final Object lock = new Object();
+        final TickStripes stripes = new TickStripes();
         final IslandScheduledTicks.SliceRegistry sliceRegistry =
                 new IslandScheduledTicks.SliceRegistry();
 
@@ -96,7 +96,7 @@ class TickInspectorProductionPathTest {
         @Override public it.unimi.dsi.fastutil.longs.Long2ObjectMap<LevelChunkTicks<T>> fabrolia$allContainers() { return containers; }
         @Override public it.unimi.dsi.fastutil.longs.Long2LongMap fabrolia$nextTickForContainer() { return next; }
         @Override public java.util.function.LongPredicate fabrolia$tickCheck() { return k -> true; }
-        @Override public Object fabrolia$tickLock() { return lock; }
+        @Override public TickStripes fabrolia$tickStripes() { return stripes; }
         @Override public IslandScheduledTicks.SliceRegistry fabrolia$sliceRegistry() { return sliceRegistry; }
         @Override public java.util.Queue<ScheduledTick<T>> fabrolia$vanillaToRunThisTick() { return new java.util.ArrayDeque<>(); }
         @Override public java.util.List<ScheduledTick<T>> fabrolia$vanillaAlreadyRunThisTick() { return new java.util.ArrayList<>(); }
