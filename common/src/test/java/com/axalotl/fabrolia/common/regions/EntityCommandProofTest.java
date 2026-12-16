@@ -24,7 +24,7 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-/** Tier A1 of the narrower command fence: the static proof of {@link EntityCommandProof}. */
+/** Tiers A1 and A2 of the narrower command fence: the proof of {@link EntityCommandProof}. */
 final class EntityCommandProofTest {
 
     private static ParseBox box;
@@ -84,10 +84,9 @@ final class EntityCommandProofTest {
                 "kill Steve",
                 "kill 0-0-0-0-1",
                 "kill",
-                // other roots and chains (A2 and later)
-                "execute if block 0 64 0 minecraft:stone run kill @e[type=minecraft:marker,distance=..3]",
-                "tp @e[type=minecraft:marker,distance=..3] 0 70 0",
+                // other roots
                 "say @e[type=minecraft:marker,distance=..3]",
+                "tellraw @a \"x\"",
                 // vanilla parse errors fail the same way on both paths; they stay routed
                 "kill @e[type=minecraft:marker,distance=..3] extra",
                 "kill @e[type=minecraft:nonexistent,distance=..3]")) {
@@ -96,9 +95,94 @@ final class EntityCommandProofTest {
     }
 
     @Test
+    void teleportsToALocationAndExecuteChainsAreProven() {
+        for (String command : List.of(
+                "tp @e[type=minecraft:marker,distance=..3] 1 70 1",
+                "tp @e[type=minecraft:marker,distance=..3] 1 70 1 90 0",
+                "teleport @e[type=minecraft:item,dx=2,dy=2,dz=2] ~ ~1 ~",
+                "teleport @e[type=minecraft:marker,distance=..3] ^ ^ ^1",
+                "execute run kill @e[type=minecraft:marker,distance=..1]",
+                "execute if block 1 64 1 minecraft:stone run kill @e[type=minecraft:marker,distance=..3]",
+                "execute if block 1 64 1 minecraft:chest{Items:[]} run kill @e[type=minecraft:item,distance=..2]",
+                "execute unless block ~ ~-1 ~ #minecraft:logs positioned 5 64 5 run tp @e[type=minecraft:marker,distance=..2] ~ ~1 ~",
+                "execute positioned ~1 ~ ~ if block ~ ~ ~ minecraft:air run teleport @e[type=minecraft:marker,distance=..1] ~ ~1 ~",
+                "execute if block 1 64 1 minecraft:stone if block 2 64 1 minecraft:stone run tp @e[type=minecraft:text_display,tag=t,distance=..2] 3 65 3")) {
+            assertNotNull(proof(command), () -> "should be proven local: " + command);
+        }
+    }
+
+    @Test
+    void otherTeleportAndExecuteFormsRoute() {
+        for (String command : List.of(
+                // entity destination, facing, the executor as target, living targets
+                "tp @e[type=minecraft:marker,distance=..3] @e[type=minecraft:item,limit=1]",
+                "tp @e[type=minecraft:marker,distance=..3] 1 2 3 facing 0 0 0",
+                "tp @e[type=minecraft:marker,distance=..3] 1 2 3 facing entity @p",
+                "tp 1 2 3",
+                "tp @e[type=minecraft:zombie,distance=..3] 1 2 3",
+                "tp @e[type=minecraft:marker] 1 2 3",
+                // other execute modifiers and conditions
+                "execute positioned as @p run kill @e[type=minecraft:marker,distance=..3]",
+                "execute positioned over world_surface run kill @e[type=minecraft:marker,distance=..3]",
+                "execute at @p run kill @e[type=minecraft:marker,distance=..3]",
+                "execute as @e[type=minecraft:marker,distance=..3] run kill @s",
+                "execute in minecraft:the_nether run kill @e[type=minecraft:marker,distance=..3]",
+                "execute if entity @e[type=minecraft:marker,distance=..1] run kill @e[type=minecraft:marker,distance=..3]",
+                "execute if score #a x matches 1 run kill @e[type=minecraft:marker,distance=..3]",
+                "execute store result score #a x run kill @e[type=minecraft:marker,distance=..3]",
+                "execute if blocks 0 0 0 1 1 1 2 2 2 all run kill @e[type=minecraft:marker,distance=..3]",
+                // no run, other run targets
+                "execute if block 0 64 0 minecraft:stone",
+                "execute if block 0 64 0 minecraft:stone run say @e[type=minecraft:marker,distance=..3]",
+                "execute if block 0 64 0 minecraft:stone run kill @e[type=minecraft:marker]")) {
+            assertNull(proof(command), () -> "should route: " + command);
+        }
+    }
+
+    @Test
+    void positionsAreAppliedAsVanillaAppliesThem() {
+        RegionGrid grid = new RegionGrid(RegionGrid.DEFAULT_SHIFT);
+        LongPredicate core = cell -> cell == grid.keyFor(0, 0);   // blocks 0..127 in x and z
+        CommandSourceStack block = source(10.5, 64, 10.5);
+
+        EntityCommandProof.Shape moved = proof(
+                "execute positioned ~20 ~ ~ run kill @e[type=minecraft:marker,distance=..3]");
+        CommandSourceStack s = EntityCommandProof.positionsLocal(moved, block, grid, core);
+        assertNotNull(s);
+        assertEquals(new Vec3(30.5, 64, 10.5), s.getPosition(), "positioned moves the source");
+        assertEquals(new AABB(27.5, 61, 7.5, 34.5, 68, 14.5), EntityCommandProof.absoluteBox(moved.targets(), s),
+                "the selector box is taken around the moved source");
+
+        assertNotNull(EntityCommandProof.positionsLocal(proof(
+                "execute if block 120 64 10 minecraft:stone run kill @e[type=minecraft:marker,distance=..3]"),
+                block, grid, core), "a tested block in core");
+        assertNull(EntityCommandProof.positionsLocal(proof(
+                "execute if block 130 64 10 minecraft:stone run kill @e[type=minecraft:marker,distance=..3]"),
+                block, grid, core), "a tested block in the next cell");
+        assertNull(EntityCommandProof.positionsLocal(proof(
+                "execute positioned 120 64 10 unless block ~10 ~ ~ minecraft:air run kill @e[type=minecraft:marker,distance=..1]"),
+                block, grid, core), "the test reads the moved source's relative position");
+
+        assertNotNull(EntityCommandProof.positionsLocal(proof(
+                "tp @e[type=minecraft:marker,distance=..3] 124.5 64 10.5"), block, grid, core),
+                "destination + reach + margin = 127.5, still in the cell");
+        assertNull(EntityCommandProof.positionsLocal(proof(
+                "tp @e[type=minecraft:marker,distance=..3] 125.5 64 10.5"), block, grid, core),
+                "destination + reach + margin reaches x = 128");
+        assertNull(EntityCommandProof.positionsLocal(proof(
+                "tp @e[type=minecraft:marker,distance=..3] ~ ~ ~-8"), block, grid, core),
+                "a relative destination resolves against the source");
+    }
+
+    @Test
     void mayMatchIsAPrefixFilterOnly() {
         assertTrue(EntityCommandProof.mayMatch("kill @e[type=marker,distance=..1]"));
-        assertTrue(EntityCommandProof.mayMatch("/kill @e"));
+        assertTrue(EntityCommandProof.mayMatch("/kill @n[type=item]"));
+        assertTrue(EntityCommandProof.mayMatch("tp @e[type=marker,distance=..1] 0 0 0"));
+        assertTrue(EntityCommandProof.mayMatch("execute if block 0 0 0 stone run kill @e[type=item]"));
+        assertFalse(EntityCommandProof.mayMatch("kill @e"), "no options, no box");
+        assertFalse(EntityCommandProof.mayMatch("tp @e 1024 64 64"), "no options, no box");
+        assertFalse(EntityCommandProof.mayMatch("tp 0 0 0"));
         assertFalse(EntityCommandProof.mayMatch("kill Steve"));
         assertFalse(EntityCommandProof.mayMatch("tellraw @a \"x\""));
     }

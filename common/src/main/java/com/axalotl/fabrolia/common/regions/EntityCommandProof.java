@@ -6,7 +6,10 @@ import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.commands.Commands;
 import net.minecraft.commands.ParseBox;
 import net.minecraft.commands.ParseContext;
+import net.minecraft.commands.arguments.EntityAnchorArgument;
+import net.minecraft.commands.arguments.coordinates.Coordinates;
 import net.minecraft.commands.arguments.selector.EntitySelector;
+import net.minecraft.core.BlockPos;
 import net.minecraft.core.SectionPos;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.resources.Identifier;
@@ -19,6 +22,7 @@ import net.minecraft.world.phys.Vec3;
 
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -36,16 +40,22 @@ import java.util.function.LongPredicate;
  * root.
  *
  * <p>Static proof, on vanilla's own parse ({@link Commands#parseBox()}, the parse
- * {@code performPrefixedCommand} runs): one executable stage {@code kill <targets>}; the selector is
+ * {@code performPrefixedCommand} runs): {@code kill <targets>} or {@code tp|teleport <targets>
+ * <location> [<rotation>]}, alone or after an {@code execute} chain of {@code positioned <pos>} and
+ * {@code if|unless block <pos> <predicate>} ending in {@code run}; the selector is
  * {@code @e} or {@code @n} with exactly one positive {@code type} from {@link #TYPES}, a bounding box
  * ({@code distance=..r} or {@code dx/dy/dz}), no name, UUID or self target, and only the options of
  * {@link #OPTIONS}. The parse is cached per command text and parse box (a reload replaces the box).
  *
  * <p>Per execution, before vanilla's dispatch (whose exception handler would turn a later abort into
- * a failed command with partial effects): every chunk column of the selector's absolute box,
+ * a failed command with partial effects): the chain's positions are applied as vanilla applies them;
+ * every tested block and the teleport destination lie in a core cell of the island (the destination
+ * with {@link #DESTINATION_REACH}); every chunk column of the selector's absolute box,
  * widened by vanilla's section search margin, lies in a core cell of the island; the selector is
- * resolved once and every selected entity's riding tree holds no player (riders tick elsewhere) and
- * stands in core cells. Vanilla resolves the selector again in the body; the island owns the whole
+ * resolved once and every member of each selected entity's riding tree is of a type from
+ * {@link #TYPES} (no player, whose tick runs elsewhere, and no other type whose ride, removal or move
+ * overrides were not audited: {@code kill} dismounts riders, {@code tp} carries them) and stands in
+ * core cells. Vanilla resolves the selector again in the body; the island owns the whole
  * read set, so both resolutions see the same entities. Anything else routes as before.
  *
  * <p>The feedback text names the target with its team format ({@code Entity.getDisplayName}); the
@@ -58,13 +68,16 @@ final class EntityCommandProof {
 
     /** Command-block commands run inline by this proof. */
     static final LongAdder INLINE = new LongAdder();
-    /** Proven commands routed because their selection left the core cells or carried a player. */
+    /** Proven commands routed because a tested block, the destination or the selection left the core
+     *  cells, or a selected riding tree held a type outside {@link #TYPES}. */
     static final LongAdder SELECTION_ROUTED = new LongAdder();
 
     /**
      * Non-living types whose {@code kill} is {@code Entity.kill}: {@code remove(KILLED)} plus one
-     * {@code ENTITY_DIE} game event, no death handling, loot or level-global state. Living types
-     * reach raids, POI, gossip, boss bars and kill credit on death; each needs its own audit.
+     * {@code ENTITY_DIE} game event, no death handling, loot or level-global state; and whose
+     * teleport is {@code Entity}'s (the item merges with neighbouring items afterwards, the display
+     * updates its culling box). Living types reach raids, POI, gossip, boss bars and kill credit on
+     * death; each needs its own audit.
      */
     static final Set<Identifier> TYPES = Set.of(
             Identifier.withDefaultNamespace("marker"),
@@ -89,12 +102,25 @@ final class EntityCommandProof {
     static final double SEARCH_MARGIN = 2.0;
 
     private static final int CACHE_LIMIT = 4096;
+    /**
+     * Blocks around a teleport destination that the move reaches besides the search margin: an item
+     * merges with items within half its width plus 0.5 ({@code ItemEntity.mergeWithNeighbours}, a
+     * search that adds {@link #SEARCH_MARGIN}); passengers land at their vehicle's x and z.
+     */
+    static final double DESTINATION_REACH = 1.0;
+
     /** Chunk columns per axis beyond which the box check gives up (four 8-chunk cells). */
     static final int MAX_COLUMN_SPAN = 32;
     private static final Object UNPROVABLE = new Object();
 
-    /** The proven form: {@code kill <targets>}. */
-    record Shape(EntitySelector targets) {}
+    /**
+     * The proven form: the {@code execute} steps in order, the targets, and the teleport location
+     * ({@code null} for {@code kill}).
+     */
+    record Shape(List<Step> steps, EntitySelector targets, Coordinates destination) {}
+
+    /** One {@code execute} step: {@code positioned <pos>} ({@code moves}) or {@code if|unless block <pos>}. */
+    record Step(boolean moves, Coordinates pos) {}
 
     private record Cache(ParseBox box, ConcurrentHashMap<String, Object> shapes) {}
 
@@ -127,10 +153,11 @@ final class EntityCommandProof {
         return f;
     }
 
-    /** Cheap text filter before any parse. */
+    /** Cheap text filter before any parse: a proven root and an {@code @e[}/{@code @n[} selector (the box needs options). */
     static boolean mayMatch(String command) {
         String t = Commands.trimOptionalPrefix(command);
-        return t.startsWith("kill ") && t.indexOf('@') >= 0;
+        return (t.contains("@e[") || t.contains("@n[")) && (t.startsWith("kill ") || t.startsWith("tp ")
+                || t.startsWith("teleport ") || t.startsWith("execute "));
     }
 
     /**
@@ -146,7 +173,8 @@ final class EntityCommandProof {
         if (shape == null) return null;
         ThreadedRegionizer reg = rs.regionizer();
         LongPredicate coreCell = cell -> owner.cells.contains(cell);
-        if (!selectionLocal(shape.targets(), source, reg.grid, coreCell)) {
+        CommandSourceStack target = positionsLocal(shape, source, reg.grid, coreCell);
+        if (target == null || !selectionLocal(shape.targets(), target, reg.grid, coreCell)) {
             SELECTION_ROUTED.increment();
             return null;
         }
@@ -182,18 +210,95 @@ final class EntityCommandProof {
             return null;   // vanilla fails the same way on either path; keep it routed
         }
         List<FunctionIR.Stage> stages = FunctionIR.stagesOf(chain);
-        if (stages.size() != 1) return null;
-        FunctionIR.Stage stage = stages.getFirst();
-        List<FunctionIR.Node> nodes = stage.nodes();
-        if (!stage.executable() || stage.forked() || nodes.size() != 2
-                || !nodes.get(0).literal() || !"kill".equals(nodes.get(0).name())) {
+        if (stages.isEmpty()) return null;
+        List<Step> steps = new ArrayList<>();
+        int next = 0;
+        if (isLiteral(stages.getFirst().nodes(), 0, "execute")) {
+            boolean ran = false;
+            while (!ran && next < stages.size()) {
+                FunctionIR.Stage stage = stages.get(next);
+                if (stage.executable()) return null;   // execute without run, or a terminal condition
+                List<FunctionIR.Node> nodes = stage.nodes();
+                List<FunctionIR.Node> modifier = nodes.subList(next == 0 ? 1 : 0, nodes.size());
+                next++;
+                if (modifier.isEmpty()) continue;
+                if (modifier.size() == 1 && isLiteral(modifier, 0, "run")) {
+                    ran = true;
+                    continue;
+                }
+                Step step = step(modifier, stage.forked());
+                if (step == null) return null;
+                steps.add(step);
+            }
+            if (!ran) return null;
+        }
+        return root(stages.subList(next, stages.size()), steps);
+    }
+
+    /** {@code positioned <pos>} or {@code if|unless block <pos> <predicate>}; anything else null. */
+    private static Step step(List<FunctionIR.Node> m, boolean forked) {
+        if (m.size() == 2 && !forked && isLiteral(m, 0, "positioned")
+                && coordinates(m.get(1), "pos") != null) {
+            return new Step(true, coordinates(m.get(1), "pos"));
+        }
+        if (m.size() == 4 && (isLiteral(m, 0, "if") || isLiteral(m, 0, "unless")) && isLiteral(m, 1, "block")
+                && coordinates(m.get(2), "pos") != null
+                && !m.get(3).literal() && "block".equals(m.get(3).name())) {
+            return new Step(false, coordinates(m.get(2), "pos"));
+        }
+        return null;
+    }
+
+    /**
+     * {@code kill <targets>}, {@code teleport <targets> <location> [<rotation>]} (one stage), or the
+     * {@code tp} redirect (a literal stage, then the arguments).
+     */
+    private static Shape root(List<FunctionIR.Stage> stages, List<Step> steps) {
+        List<FunctionIR.Node> args;
+        boolean kill;
+        if (stages.size() == 1) {
+            FunctionIR.Stage stage = stages.getFirst();
+            if (!stage.executable() || stage.forked()) return null;
+            List<FunctionIR.Node> nodes = stage.nodes();
+            kill = isLiteral(nodes, 0, "kill");
+            if (!kill && !isLiteral(nodes, 0, "teleport")) return null;
+            args = nodes.subList(1, nodes.size());
+        } else if (stages.size() == 2) {
+            FunctionIR.Stage literal = stages.get(0);
+            FunctionIR.Stage stage = stages.get(1);
+            if (literal.executable() || literal.forked() || literal.nodes().size() != 1
+                    || !isLiteral(literal.nodes(), 0, "tp") || !stage.executable() || stage.forked()) {
+                return null;
+            }
+            kill = false;
+            args = stage.nodes();
+        } else {
             return null;
         }
-        FunctionIR.Node targets = nodes.get(1);
-        if (targets.literal() || !"targets".equals(targets.name())) return null;
+        if (args.isEmpty() || args.getFirst().literal() || !"targets".equals(args.getFirst().name())) return null;
+        FunctionIR.Node targets = args.getFirst();
+        Coordinates destination = null;
+        if (kill) {
+            if (args.size() != 1) return null;
+        } else {
+            // location form only: no entity destination, no facing
+            if (args.size() < 2 || args.size() > 3) return null;
+            destination = coordinates(args.get(1), "location");
+            if (destination == null || (args.size() == 3 && coordinates(args.get(2), "rotation") == null)) {
+                return null;
+            }
+        }
         EntitySelector selector = FunctionIR.selectorOf(targets);
         if (selector == null || !boundedNonLiving(selector, targets.text())) return null;
-        return new Shape(selector);
+        return new Shape(List.copyOf(steps), selector, destination);
+    }
+
+    private static boolean isLiteral(List<FunctionIR.Node> nodes, int i, String name) {
+        return nodes.size() > i && nodes.get(i).literal() && name.equals(nodes.get(i).name());
+    }
+
+    private static Coordinates coordinates(FunctionIR.Node node, String name) {
+        return !node.literal() && name.equals(node.name()) && node.value() instanceof Coordinates c ? c : null;
     }
 
     /** Selector rules: kind, options, type, box, no name/UUID/self target. */
@@ -234,8 +339,36 @@ final class EntityCommandProof {
     }
 
     /**
-     * Per execution: the widened search box lies in core cells, and every selected entity's riding
-     * tree holds no player and stands in core cells.
+     * Per execution, the chain's positions: applies each {@code positioned} as vanilla does
+     * ({@code withPosition(...).withAnchor(FEET)}), and requires every tested block and the teleport
+     * destination (widened by {@link #DESTINATION_REACH} and the search margin) to lie in core cells.
+     * Returns the source the root command runs with, or null when a position leaves the core.
+     */
+    static CommandSourceStack positionsLocal(Shape shape, CommandSourceStack source, RegionGrid grid,
+                                             LongPredicate coreCell) {
+        CommandSourceStack s = source;
+        for (Step step : shape.steps()) {
+            if (step.moves()) {
+                s = s.withPosition(step.pos().getPosition(s)).withAnchor(EntityAnchorArgument.Anchor.FEET);
+            } else {
+                BlockPos tested = step.pos().getBlockPos(s);
+                if (!coreCell.test(grid.keyFor(SectionPos.blockToSectionCoord(tested.getX()),
+                        SectionPos.blockToSectionCoord(tested.getZ())))) {
+                    return null;
+                }
+            }
+        }
+        if (shape.destination() != null) {
+            Vec3 d = shape.destination().getPosition(s);
+            AABB reach = new AABB(d, d).inflate(DESTINATION_REACH, 0.0, DESTINATION_REACH);
+            if (!columnsInCore(reach, grid, coreCell)) return null;
+        }
+        return s;
+    }
+
+    /**
+     * Per execution: the widened search box lies in core cells, and every member of each selected
+     * entity's riding tree is of a type from {@link #TYPES} and stands in core cells.
      */
     static boolean selectionLocal(EntitySelector selector, CommandSourceStack source, RegionGrid grid,
                                   LongPredicate coreCell) {
@@ -258,7 +391,9 @@ final class EntityCommandProof {
     }
 
     private static boolean treeMemberLocal(Entity member, RegionGrid grid, LongPredicate coreCell) {
-        if (member instanceof Player) return false;
+        if (member instanceof Player || !TYPES.contains(BuiltInRegistries.ENTITY_TYPE.getKey(member.getType()))) {
+            return false;
+        }
         return coreCell.test(grid.keyFor(SectionPos.blockToSectionCoord(member.getBlockX()),
                 SectionPos.blockToSectionCoord(member.getBlockZ())));
     }
