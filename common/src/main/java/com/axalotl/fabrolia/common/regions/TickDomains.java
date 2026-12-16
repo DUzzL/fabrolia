@@ -536,19 +536,21 @@ public final class TickDomains {
         // Whenever one lane is enforced, bring its sibling with it.
         LevelTicksIslandAccess<?> sibling = (LevelTicksIslandAccess<?>)
                 (access == level.getBlockTicks() ? level.getFluidTicks() : level.getBlockTicks());
-        // GLOBAL LOCK ORDER (2026-07-27 review): both lane locks are held for
-        // the pair heal, ALWAYS acquired block-lane-first regardless of which
-        // lane triggered — a fixed total order can never AB-BA against a
-        // concurrent heal of the opposite lane, and holding both makes the
-        // block+fluid rebase one atomic step (no scheduler interleave between
-        // the scanned lane's heal and its sibling's).
+        // GLOBAL LOCK ORDER (2026-07-27 review): the chunk's stripe in both
+        // lanes is held for the pair heal, ALWAYS acquired block-lane-first
+        // regardless of which lane triggered — a fixed total order can never
+        // AB-BA against a concurrent heal of the opposite lane, and holding both
+        // makes the block+fluid rebase one atomic step (no scheduler interleave
+        // between the scanned lane's heal and its sibling's).
         boolean accessIsBlock = access == level.getBlockTicks();
         LevelTicksIslandAccess<?> blockLane = accessIsBlock ? access : sibling;
         LevelTicksIslandAccess<?> fluidLane = accessIsBlock ? sibling : access;
         int moved;
         long newNext;
-        synchronized (blockLane.fabrolia$tickLock()) {
-            synchronized (fluidLane.fabrolia$tickLock()) {
+        blockLane.fabrolia$tickStripes().lock(chunkKey);
+        try {
+            fluidLane.fabrolia$tickStripes().lock(chunkKey);
+            try {
                 moved = rebaseTo(level, c, laneIslandId, laneGen, laneNow, chunkKey, "consume");
                 Object so = sibling.fabrolia$allContainers().get(chunkKey);
                 if (so instanceof LevelChunkTicks<?> sc) {
@@ -573,7 +575,11 @@ public final class TickDomains {
                 } else {
                     access.fabrolia$nextTickForContainer().put(chunkKey, newNext);
                 }
+            } finally {
+                fluidLane.fabrolia$tickStripes().unlock(chunkKey);
             }
+        } finally {
+            blockLane.fabrolia$tickStripes().unlock(chunkKey);
         }
         if (moved > 0) {
             CONSUMER_HEALS.incrementAndGet();
@@ -674,8 +680,11 @@ public final class TickDomains {
                 // against one true clock — never mistranslate one lane.
                 long bNow = resolveNow(level, c, saveChunkKey, "block");
                 LevelTicksIslandAccess<?> fa = (LevelTicksIslandAccess<?>) level.getFluidTicks();
-                synchronized (fa.fabrolia$tickLock()) {
+                fa.fabrolia$tickStripes().lock(saveChunkKey);
+                try {
                     rebaseTo(level, fc, b, ((FabroliaTickDomain) (Object) c).fabrolia$domainGen(), bNow);
+                } finally {
+                    fa.fabrolia$tickStripes().unlock(saveChunkKey);
                 }
                 LOGGER.warn("block/fluid tick containers of chunk {} were tagged differently "
                         + "(block island#{} vs fluid island#{}) — fluid lane rebased to block's domain at save",
@@ -711,8 +720,8 @@ public final class TickDomains {
      * {@link #rebaseTo} now shifts and retags under the container monitor.
      *
      * <p>Lock discipline, block-first everywhere — the same fixed total order
-     * as {@code enforceConsumerDomain}: block lane lock
-     * → fluid lane lock → block container monitor → fluid container monitor.
+     * as {@code enforceConsumerDomain}: the chunk's block lane stripe
+     * → its fluid lane stripe → block container monitor → fluid container monitor.
      * Every other writer follows lane → container ({@code LevelTicksMixin}
      * schedule, addContainer install, the unpack anchor), and no path takes a
      * lane lock while holding a container monitor, so the order cannot AB-BA.
@@ -739,15 +748,22 @@ public final class TickDomains {
         }
         LevelTicksIslandAccess<?> blockLane = (LevelTicksIslandAccess<?>) level.getBlockTicks();
         LevelTicksIslandAccess<?> fluidLane = (LevelTicksIslandAccess<?>) level.getFluidTicks();
-        synchronized (blockLane.fabrolia$tickLock()) {
-            synchronized (fluidLane.fabrolia$tickLock()) {
+        long chunkKey = chunk.getPos().pack();
+        blockLane.fabrolia$tickStripes().lock(chunkKey);
+        try {
+            fluidLane.fabrolia$tickStripes().lock(chunkKey);
+            try {
                 synchronized (bc) {
                     synchronized (fc) {
                         long basis = saveBasis(level, chunk, wall);
                         return raw.apply(basis);
                     }
                 }
+            } finally {
+                fluidLane.fabrolia$tickStripes().unlock(chunkKey);
             }
+        } finally {
+            blockLane.fabrolia$tickStripes().unlock(chunkKey);
         }
     }
 

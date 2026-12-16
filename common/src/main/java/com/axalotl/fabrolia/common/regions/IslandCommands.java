@@ -834,8 +834,12 @@ public final class IslandCommands {
             // without bound and collapsed every scheduled delay at exactly
             // the chunks the async-off toggle never rebased. Collapse the
             // container once, schedule unshifted — vanilla semantics.
-            synchronized (((LevelTicksIslandAccess<?>) scheduler).fabrolia$tickLock()) {
+            TickStripes stripes = ((LevelTicksIslandAccess<?>) scheduler).fabrolia$tickStripes();
+            stripes.lock(chunkKey);
+            try {
                 TickDomains.fabrolia$collapseStaleTag(rs.level, chunkKey, c, "schedule-sync");
+            } finally {
+                stripes.unlock(chunkKey);
             }
             return tick;
         }
