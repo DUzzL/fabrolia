@@ -16,6 +16,7 @@ import java.util.function.Consumer;
 import java.util.List;
 import com.axalotl.fabrolia.common.regions.RegionScheduler;
 import com.axalotl.fabrolia.common.regions.EntityTickListSnapshotAccess;
+import com.axalotl.fabrolia.common.regions.TickListMember;
 
 @Mixin(EntityTickList.class)
 public class EntityTickListMixin implements EntityTickListSnapshotAccess, FlatEntityTickListAccess {
@@ -26,6 +27,10 @@ public class EntityTickListMixin implements EntityTickListSnapshotAccess, FlatEn
     /** Bumped by every membership mutation, under this monitor. */
     @Unique
     private long fabrolia$membershipVersion;
+
+    /** The last insertion number handed out (TickListMember), under this monitor. */
+    @Unique
+    private long fabrolia$lastSeq;
 
     /** Writers invalidate under the membership lock. A hit reads one fully published
      * insertion-order cut; no reader outside that lock touches the live map. */
@@ -83,6 +88,7 @@ public class EntityTickListMixin implements EntityTickListSnapshotAccess, FlatEn
     @Unique
     private Entity fabrolia$putActive(Entity entity) {
         Entity previous = this.active.put(entity.getId(), entity);
+        this.fabrolia$lastSeq = TickListMember.put(this, this.fabrolia$lastSeq, previous, entity);
         this.fabrolia$membershipVersion++;
         return previous;
     }
@@ -91,7 +97,11 @@ public class EntityTickListMixin implements EntityTickListSnapshotAccess, FlatEn
     private void remove(Entity entity, Operation<Void> original) {
         synchronized (this) {
             fabrolia$ensureMutableActive();
-            if (this.active.remove(entity.getId()) != null) this.fabrolia$snapshot = null;
+            Entity removed = this.active.remove(entity.getId());
+            if (removed != null) {
+                this.fabrolia$snapshot = null;
+                TickListMember.leave(removed, this);
+            }
             this.fabrolia$membershipVersion++;
         }
         RegionScheduler.onEntityRemove(entity);

@@ -4,6 +4,7 @@ import com.axalotl.fabrolia.api.fastutil.Int2ObjectConcurrentHashMap;
 import com.axalotl.fabrolia.common.ParallelProcessor;
 import com.axalotl.fabrolia.common.config.FabroliaConfig;
 import com.google.common.collect.ImmutableList;
+import it.unimi.dsi.fastutil.ints.Int2ObjectLinkedOpenHashMap;
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 import net.minecraft.core.BlockPos;
 import net.minecraft.resources.ResourceKey;
@@ -49,6 +50,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicIntegerArray;
+import java.util.concurrent.atomic.AtomicReference;
 import com.axalotl.fabrolia.common.testsupport.TestUnsafe;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -556,6 +558,96 @@ class IslandEntityPhaseScopeTest {
         }
     }
 
+    /**
+     * The island cut read from its regions' indexes equals the filter of the whole list it
+     * replaced: same entities, same list order, same phase order. Ids are shuffled against the
+     * list order; members leave and re-enter (tail), are re-put in place, replaced under their id,
+     * re-keyed while a stale entry stays in the old region's index, and some sit in a foreign island.
+     */
+    @ParameterizedTest(name = "seed {0}")
+    @ValueSource(longs = {1L, 2L, 3L, 4L, 5L})
+    void islandCutFromRegionIndexesMatchesTheFilterOfTheWholeList(long seed) throws Exception {
+        try (Fixture f = new Fixture()) {
+            PassCut cut = installCut(f);
+            List<Object> trace = new ArrayList<>();
+            var random = new java.util.Random(seed);
+            Region[] regions = {f.source, f.target, f.foreign};
+            int[] chunkX = {0, 8, 24};
+            List<Integer> ids = new ArrayList<>();
+            for (int id = 1; id <= 400; id++) ids.add(id);
+            java.util.Collections.shuffle(ids, random);
+            List<VisitProbe> live = new ArrayList<>();
+            List<VisitProbe> removed = new ArrayList<>();
+            int next = 0;
+            for (int step = 0; step < 600; step++) {
+                int op = random.nextInt(10);
+                if (op < 4 && next < 300) {
+                    int r = random.nextInt(3);
+                    VisitProbe probe = VisitProbe.at(ids.get(next++), regions[r], chunkX[r], trace);
+                    cut.enter(f, probe);
+                    live.add(probe);
+                } else if (op == 4 && !live.isEmpty()) {
+                    VisitProbe probe = live.remove(random.nextInt(live.size()));
+                    cut.leave(probe);
+                    removed.add(probe);
+                } else if (op == 5 && !removed.isEmpty()) {
+                    VisitProbe probe = removed.remove(random.nextInt(removed.size()));
+                    cut.enter(f, probe);
+                    live.add(probe);
+                } else if (op == 6 && !live.isEmpty()) {
+                    cut.enter(f, live.get(random.nextInt(live.size())));
+                } else if (op == 7 && !live.isEmpty()) {
+                    int i = random.nextInt(live.size());
+                    int r = random.nextInt(3);
+                    VisitProbe replacement = VisitProbe.at(live.get(i).getId(), regions[r], chunkX[r], trace);
+                    cut.enter(f, replacement);
+                    live.set(i, replacement);
+                } else if (op >= 8 && !live.isEmpty()) {
+                    VisitProbe probe = live.get(random.nextInt(live.size()));
+                    int r = random.nextInt(3);
+                    TestUnsafe.setUnchecked(Entity.class, probe, "chunkPosition", new ChunkPos(chunkX[r], 0));
+                    probe.key = regions[r].gridKey;
+                    probe.capturedRegion = regions[r];
+                    if (regions[r].entities.add(probe)) regions[r].entityCount.incrementAndGet();
+                }
+            }
+            // The replaced filter: the whole list, keyed regions of this domain, first-seen phases.
+            var ownership = f.runtime.arrivalOwnerSnapshot();
+            List<Object> expected = new ArrayList<>();
+            List<Region> expectedPhases = new ArrayList<>();
+            for (Entity entity : cut.fabrolia$snapshotEntities()) {
+                long key = ((RegionKeyed) entity).fabrolia$getRegionKey();
+                Region region = f.runtime.regionizer().peekByGridKey(key);
+                if (ownership.get(key) != f.own.domain || region == null || region.domain != f.own.domain
+                        || region.state() != RegionState.ACTIVE) continue;
+                expected.add(entity.getId());
+                if (!expectedPhases.contains(region)) expectedPhases.add(region);
+            }
+            assertTrue(expected.size() > 50, "the walk must leave a sizeable cut");
+            List<Object> expectedTrace = new ArrayList<>();
+            for (Region region : expectedPhases) expectedTrace.add(region);
+            expectedTrace.addAll(expected);
+            for (Region region : expectedPhases) expectedTrace.add(region);
+            onWorker(() -> {
+                RegionWorkerThread worker = (RegionWorkerThread) Thread.currentThread();
+                f.claimUnit(worker);
+                Object oldHook = TestUnsafe.getUnchecked(RegionTickHooks.class, null, "hook");
+                try {
+                    RegionTickHooks.register(new RegionTickHooks.Hook() {
+                        @Override public void preEntityTick(Region r) { trace.add(r); }
+                        @Override public void postEntityTick(Region r) { trace.add(r); }
+                    });
+                    f.runtime.tickIslandEntitiesInVanillaOrder(f.own, false);
+                    assertEquals(expectedTrace, trace);
+                    assertIdleVisitsReleased(worker);
+                } finally {
+                    TestUnsafe.setUnchecked(RegionTickHooks.class, null, "hook", oldHook);
+                    f.releaseUnit(worker);
+                }
+            });
+        }
+    }
+
     @ParameterizedTest(name = "parallel entity calculations: {0}")
     @ValueSource(booleans = {false, true})
     void oversizedCutVisitsEveryEntityAndUnwindsBothClaimsOnPostFailure(boolean parallel) throws Exception {
@@ -565,7 +657,7 @@ class IslandEntityPhaseScopeTest {
             List<Entity> members = new ArrayList<>();
             for (int id = 1; id <= 8_192; id++) members.add(VisitProbe.at(id, f.source, 0, trace));
             members.add(VisitProbe.at(8_193, f.target, 8, trace));
-            cut.entities = List.copyOf(members);
+            cut.set(f, members);
             onWorker(() -> {
                 RegionWorkerThread worker = (RegionWorkerThread) Thread.currentThread();
                 f.claimUnit(worker);
@@ -620,7 +712,7 @@ class IslandEntityPhaseScopeTest {
             VisitProbe second = VisitProbe.at(20, f.target, 8, trace);
             VisitProbe third = VisitProbe.at(10, f.source, 0, trace);
             VisitProbe nested = VisitProbe.at(40, f.target, 8, trace);
-            cut.entities = List.of(first, second, third);
+            cut.set(f, List.of(first, second, third));
             onWorker(() -> {
                 RegionWorkerThread worker = (RegionWorkerThread) Thread.currentThread();
                 f.claimUnit(worker);
@@ -634,7 +726,7 @@ class IslandEntityPhaseScopeTest {
                             if (r == f.source) {
                                 // The unclaimed target is still the visit's captured phase after a same-island rekey.
                                 second.fabrolia$setRegionKey(f.source.gridKey);
-                                cut.entities = List.of(nested);
+                                cut.set(f, List.of(nested));
                                 f.runtime.tickIslandEntitiesInVanillaOrder(f.own, parallel);
                             }
                         }
@@ -677,7 +769,7 @@ class IslandEntityPhaseScopeTest {
                 f.runtime.reindexTeleportedTree(moved);
                 moved.bodyOwner = f.foreign;
             };
-            cut.entities = List.of(first, moved);
+            cut.set(f, List.of(first, moved));
             markQueueJoined(f.other.domain, f.own.domain.epoch);
 
             onWorker(() -> {
@@ -713,7 +805,7 @@ class IslandEntityPhaseScopeTest {
         try (Fixture f = new Fixture()) {
             PassCut cut = installCut(f);
             List<Object> trace = new ArrayList<>();
-            cut.entities = List.of(VisitProbe.at(1, f.target, 8, trace));
+            cut.set(f, List.of(VisitProbe.at(1, f.target, 8, trace)));
             EpochDomain domain = f.own.domain;
             long epoch = domain.epoch;
             f.target.groupedEpoch = epoch - 1;
@@ -803,14 +895,37 @@ class IslandEntityPhaseScopeTest {
         return cut;
     }
 
-    /** Mixins aren't applied here. Supply their immutable snapshot at the existing cut. */
+    /**
+     * Mixins aren't applied here. Keep the list's membership as EntityTickListMixin does: a linked
+     * map numbered through {@link TickListMember}, each member in the index of the region its key names.
+     */
     private static final class PassCut extends EntityTickList implements EntityTickListSnapshotAccess {
-        List<Entity> entities;
-        @Override public List<Entity> fabrolia$snapshotEntities() { return entities; }
+        final Int2ObjectLinkedOpenHashMap<Entity> members = new Int2ObjectLinkedOpenHashMap<>();
+        private long lastSeq;
+
+        void set(Fixture f, List<? extends Entity> entities) {
+            for (Entity old : List.copyOf(members.values())) leave(old);
+            for (Entity entity : entities) enter(f, entity);
+        }
+
+        void enter(Fixture f, Entity entity) {
+            Entity previous = members.put(entity.getId(), entity);
+            lastSeq = TickListMember.put(this, lastSeq, previous, entity);
+            Region region = f.runtime.regionizer().peekByGridKey(((RegionKeyed) entity).fabrolia$getRegionKey());
+            if (region != null && region.entities.add(entity)) region.entityCount.incrementAndGet();
+        }
+
+        void leave(Entity entity) {
+            Entity removed = members.remove(entity.getId());
+            if (removed != null) TickListMember.leave(removed, this);
+        }
+
+        @Override public List<Entity> fabrolia$snapshotEntities() { return List.copyOf(members.values()); }
     }
 
     /** Observe the real tick admission on its captured region, then decline the token. */
-    private static final class VisitProbe extends PrimedTnt implements RegionKeyed {
+    private static final class VisitProbe extends PrimedTnt implements RegionKeyed, TickListMember {
+        private AtomicReference<Place> place;
         private long key;
         private Region capturedRegion;
         private List<Object> trace;
@@ -819,6 +934,7 @@ class IslandEntityPhaseScopeTest {
 
         static VisitProbe at(int id, Region region, int chunkX, List<Object> trace) throws Exception {
             VisitProbe probe = (VisitProbe) unsafe().allocateInstance(VisitProbe.class);
+            probe.place = new AtomicReference<>();
             TestUnsafe.setUnchecked(Entity.class, probe, "chunkPosition", new ChunkPos(chunkX, 0));
             probe.setId(id);
             probe.key = region.gridKey;
@@ -827,6 +943,7 @@ class IslandEntityPhaseScopeTest {
             return probe;
         }
 
+        @Override public AtomicReference<Place> fabrolia$tickListPlace() { return place; }
         @Override public long fabrolia$getRegionKey() { return key; }
         @Override public void fabrolia$setRegionKey(long key) { this.key = key; }
         @Override public boolean fabrolia$tryMarkRegionTick(long token) {
@@ -841,7 +958,9 @@ class IslandEntityPhaseScopeTest {
         }
     }
 
-    private static final class TransferProbe extends ItemEntity implements RegionKeyed, ParallelProcessor.TickGuard {
+    private static final class TransferProbe extends ItemEntity
+            implements RegionKeyed, TickListMember, ParallelProcessor.TickGuard {
+        private AtomicReference<Place> place;
         private TestLevel world;
         private ChunkPos chunk;
         private Region bodyOwner;
@@ -856,6 +975,7 @@ class IslandEntityPhaseScopeTest {
 
         static TransferProbe indexed(Fixture f, int id, BlockPos pos) throws Exception {
             var probe = (TransferProbe) unsafe().allocateInstance(TransferProbe.class);
+            probe.place = new AtomicReference<>();
             TestUnsafe.setUnchecked(Entity.class, probe, "passengers", ImmutableList.of());
             probe.setId(id);
             probe.world = f.level;
@@ -889,6 +1009,7 @@ class IslandEntityPhaseScopeTest {
         @Override public EntityTickLease fabrolia$tickLease() { return lease; }
         @Override public byte fabrolia$getSyncCache() { return syncCache; }
         @Override public void fabrolia$setSyncCache(byte value) { syncCache = value; }
+        @Override public AtomicReference<Place> fabrolia$tickListPlace() { return place; }
         @Override public long fabrolia$getRegionKey() { return key; }
         @Override public void fabrolia$setRegionKey(long key) { this.key = key; }
         @Override public boolean fabrolia$tryMarkRegionTick(long token) {

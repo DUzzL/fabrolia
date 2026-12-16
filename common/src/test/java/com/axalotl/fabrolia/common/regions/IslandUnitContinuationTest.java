@@ -35,6 +35,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.Map;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
@@ -314,6 +315,7 @@ final class IslandUnitContinuationTest {
             var entity = (TickItem) unsafe.allocateInstance(TickItem.class);
             entity.world = level;
             entity.lease = new EntityTickLease();
+            entity.place = new AtomicReference<>();
             entity.regionKey = RegionKeyed.NO_REGION;
             entity.syncCache = -1;
             entity.setId(id);
@@ -448,7 +450,9 @@ final class IslandUnitContinuationTest {
         }
     }
 
-    private static final class TickItem extends ItemEntity implements RegionKeyed, ParallelProcessor.TickGuard {
+    private static final class TickItem extends ItemEntity
+            implements RegionKeyed, TickListMember, ParallelProcessor.TickGuard {
+        AtomicReference<Place> place;
         TestLevel world;
         EntityTickLease lease;
         byte syncCache;
@@ -470,6 +474,7 @@ final class IslandUnitContinuationTest {
         @Override public EntityTickLease fabrolia$tickLease() { return lease; }
         @Override public byte fabrolia$getSyncCache() { return syncCache; }
         @Override public void fabrolia$setSyncCache(byte value) { syncCache = value; }
+        @Override public AtomicReference<Place> fabrolia$tickListPlace() { return place; }
         @Override public long fabrolia$getRegionKey() { return regionKey; }
         @Override public void fabrolia$setRegionKey(long key) { regionKey = key; }
         @Override public boolean fabrolia$tryMarkRegionTick(long token) {
@@ -484,7 +489,21 @@ final class IslandUnitContinuationTest {
         }
     }
 
+    /** Mixins aren't applied here: number members in list order as EntityTickListMixin does. */
     private static final class EntitySnapshot extends EntityTickList implements EntityTickListSnapshotAccess {
+        private long lastSeq;
+
+        @Override public void add(Entity entity) {
+            boolean listed = contains(entity);
+            super.add(entity);
+            if (!listed) ((TickListMember) entity).fabrolia$tickListPlace().set(new TickListMember.Place(this, ++lastSeq));
+        }
+
+        @Override public void remove(Entity entity) {
+            super.remove(entity);
+            TickListMember.leave(entity, this);
+        }
+
         @Override public List<Entity> fabrolia$snapshotEntities() {
             var entities = new ArrayList<Entity>();
             forEach(entities::add);
