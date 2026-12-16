@@ -31,6 +31,27 @@ class PlayerObservationTest {
                 + "but the scan treats @s after 'as' as any entity");
     }
 
+    /** Fence B1: only a bare {@code tellraw @a} of plain text that names no player is a plain broadcast. */
+    @Test
+    void plainBroadcastsAreBareTellrawAtAOfPlainText() {
+        assertTrue(PlayerObservation.plainBroadcast("tellraw @a {\"text\":\"q1 0\"}"));
+        assertTrue(PlayerObservation.plainBroadcast("/tellraw @a {\"text\":\"q1 0\",\"color\":\"gold\"}"));
+        assertTrue(PlayerObservation.plainBroadcast("tellraw @a \"hello world\""));
+        assertTrue(PlayerObservation.plainBroadcast("tellraw @a [{\"text\":\"a\"},{\"translate\":\"chat.type.text\"}]"));
+        assertFalse(PlayerObservation.plainBroadcast("tellraw @a[distance=..3] {\"text\":\"q1 0\"}"));
+        assertFalse(PlayerObservation.plainBroadcast("tellraw @p {\"text\":\"q1 0\"}"));
+        assertFalse(PlayerObservation.plainBroadcast("tellraw Steve {\"text\":\"q1 0\"}"));
+        assertFalse(PlayerObservation.plainBroadcast("tellraw @a {\"selector\":\"@p\"}"));
+        assertFalse(PlayerObservation.plainBroadcast("tellraw @a {\"score\":{\"name\":\"#x\",\"objective\":\"o\"}}"));
+        assertFalse(PlayerObservation.plainBroadcast("tellraw @a {\"nbt\":\"x\",\"storage\":\"a:b\"}"));
+        assertFalse(PlayerObservation.plainBroadcast("tellraw @a {\"text\":\"@p\"}"));
+        assertFalse(PlayerObservation.plainBroadcast("execute run tellraw @a {\"text\":\"q1 0\"}"));
+        assertFalse(PlayerObservation.plainBroadcast("title @a title {\"text\":\"q1 0\"}"));
+        assertFalse(PlayerObservation.plainBroadcast("say hello"));
+        assertFalse(PlayerObservation.plainBroadcast("tellraw @a"));
+        assertFalse(PlayerObservation.plainBroadcast(null));
+    }
+
     @Test
     void nonPlayerSelectorsDoNotObserve() {
         String sel = "@e[type=minecraft:marker,tag=q1m,x=24,y=65,z=12,distance=..3,limit=1]";
