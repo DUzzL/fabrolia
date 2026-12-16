@@ -953,6 +953,64 @@ class RegionPreparationRoutedCommandTest {
     }
 
     /**
+     * Fence B1: a command block's plain {@code tellraw @a} routes, and Main runs it under the
+     * island's claim alone, lent by its parked coordinator: no all-island fence, the island's claim
+     * names Main for the body, and its own dispatch (prefixed or not) passes CommandsMixin while
+     * any other dispatch inside the lend fails.
+     */
+    @Test
+    void plainBroadcastCommandBlocksRunUnderTheirIslandsLentClaim() throws Exception {
+        try (Fixture f = new Fixture()) {
+            f.pool.start();
+            String command = "tellraw @a {\"text\":\"b1 0\"}";
+            long lent = IslandCommands.BROADCAST_LENT.sum();
+            AtomicBoolean entered = new AtomicBoolean();
+            boolean result = routeFromIslandUnit(f, command, () -> {
+                assertSame(f.main, Thread.currentThread(), "the broadcast runs on physical Main");
+                assertFalse(IslandCommands.fenceWindowHeld(), "without the all-island fence");
+                assertFalse(f.runtime.currentThreadHoldsAllClaims(), "without every island claim");
+                assertTrue(IslandCommands.mainHolds(f.island), "under its island's lent claim");
+                assertTrue(IslandCommands.lentBroadcastDispatch(command));
+                assertTrue(IslandCommands.lentBroadcastDispatch("/" + command), "the prefixed form is the same dispatch");
+                assertThrows(IllegalStateException.class, () -> IslandCommands.lentBroadcastDispatch("say other"),
+                        "any other dispatch inside the lend fails");
+                entered.set(true);
+                return true;
+            });
+            assertTrue(result);
+            assertTrue(entered.get(), "the broadcast never executed");
+            assertEquals(lent + 1, IslandCommands.BROADCAST_LENT.sum());
+            assertFalse(IslandCommands.lentBroadcastDispatch(command), "the key ends with the lend");
+        }
+    }
+
+    /**
+     * Fence B1: the lend checks the block's command when Main runs it. A block whose command
+     * changed after it routed is not the proven broadcast; it runs under the all-island fence.
+     */
+    @Test
+    void aBroadcastWhoseBlockChangedItsCommandTakesTheFence() throws Exception {
+        try (Fixture f = new Fixture()) {
+            f.pool.start();
+            CommandBlock block = new CommandBlock(null, "tellraw @a {\"text\":\"b1 1\"}");
+            long lent = IslandCommands.BROADCAST_LENT.sum();
+            long changed = IslandCommands.BROADCAST_LEND_CHANGED.sum();
+            AtomicBoolean entered = new AtomicBoolean();
+            boolean result = routeFromIslandUnit(f, block, 0L, () -> {
+                assertSame(f.main, Thread.currentThread());
+                assertTrue(IslandCommands.fenceWindowHeld(), "the changed block runs under the all-island fence");
+                assertFalse(IslandCommands.lentBroadcastDispatch("say changed"), "no lend is open");
+                entered.set(true);
+                return true;
+            }, () -> block.setCommand("say changed"));
+            assertTrue(result);
+            assertTrue(entered.get());
+            assertEquals(lent, IslandCommands.BROADCAST_LENT.sum());
+            assertEquals(changed + 1, IslandCommands.BROADCAST_LEND_CHANGED.sum());
+        }
+    }
+
+    /**
      * Design 12: a command block whose command touches only command state (here a fake-player
      * score) runs inline on its island worker under the command-state write lock: no routing, no
      * all-island fence. Its island clock is the worker's unit time.
@@ -1354,6 +1412,14 @@ class RegionPreparationRoutedCommandTest {
 
     private static boolean routeFromIslandUnit(Fixture f, String command, long unitGameTime,
                                                java.util.function.BooleanSupplier body, Runnable waitingMainTurn) throws Exception {
+        return routeFromIslandUnit(f, command == null ? null : new CommandBlock(null, command), unitGameTime, body,
+                waitingMainTurn);
+    }
+
+    /** As above, for a given command block ({@code null}: an escalated function line). */
+    private static boolean routeFromIslandUnit(Fixture f, CommandBlock block, long unitGameTime,
+                                               java.util.function.BooleanSupplier body, Runnable waitingMainTurn) throws Exception {
+        String command = block == null ? null : block.getCommand();
         CountDownLatch done = new CountDownLatch(1);
         AtomicReference<Boolean> result = new AtomicReference<>();
         AtomicReference<Throwable> failure = new AtomicReference<>();
@@ -1369,7 +1435,7 @@ class RegionPreparationRoutedCommandTest {
                 result.set(command == null
                         ? IslandCommands.routeFencedIslandBody(f.runtime, f.island,
                                 "routed-clock-regression", body)
-                        : IslandCommands.routeCommandBlock(new CommandBlock(null, command), f.level, body));
+                        : IslandCommands.routeCommandBlock(block, f.level, body));
             } catch (Throwable problem) {
                 failure.set(problem);
             } finally {

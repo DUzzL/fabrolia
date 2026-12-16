@@ -1,6 +1,7 @@
 package com.axalotl.fabrolia.common.regions;
 
 import net.minecraft.commands.CommandSource;
+import net.minecraft.commands.Commands;
 import net.minecraft.core.BlockPos;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.TickTask;
@@ -82,6 +83,15 @@ public final class IslandCommands {
          */
         volatile boolean riddenLend;
         /**
+         * Fence B1: a command-block body of plain {@code tellraw @a} text
+         * ({@link PlayerObservation#plainBroadcast}) that Main may run under its parked island's
+         * lent claim, as a ridden-tree body ({@link #runLentRiddenBodies}). Written before the body
+         * is queued, never changed after.
+         */
+        volatile boolean broadcastLend;
+        /** Fence B1, Main, before the lend: the block still holds the routed command text. */
+        volatile BooleanSupplier lendGuard;
+        /**
          * FIX11 item 4: the lend handshake of this receipt ({@link #LEND_OPEN} until Main lends it or
          * its coordinator leaves the park). Main moves it OPEN to LENT before it touches the claim
          * ledger and to RETURNED after the hand-back; a coordinator that leaves its park moves it
@@ -118,6 +128,7 @@ public final class IslandCommands {
                 + " fnInline=" + LOCAL_FN_INLINE.sum()
                 + " entityInline=" + EntityCommandProof.INLINE.sum()
                 + " entitySelRouted=" + EntityCommandProof.SELECTION_ROUTED.sum()
+                + " bcastLent=" + BROADCAST_LENT.sum()
                 + " tickFnIsland=" + TICK_FN_ISLAND_DISPATCH.sum()
                 + " routed=" + ROUTED_GLOBAL.sum()
                 + " mainFenced=" + MAIN_FENCED.sum()
@@ -377,6 +388,22 @@ public final class IslandCommands {
         // body reads this island's clock for vanilla's once-per-tick guard
         // (lastExecution) and `time query gametime`; see routeAndPark.
         Invocation inv = new Invocation("command_block", owner.id, command);
+        // Fence B1: a plain message to every player runs on Main under this island's claim alone,
+        // lent by the parked coordinator, instead of the all-island fence (runLentRiddenBodies).
+        // It reads only Main's player list and writes the players' connections and this block.
+        // A unit that holds a copper container window takes the fence, as for a ridden tree.
+        // Deliberate timing deviation: other islands keep ticking, so the message can reach a
+        // player between the packets of another island's tick (under the fence it landed
+        // between whole island ticks). Every player still gets all such messages, in the same
+        // order.
+        if (RIDDEN_LEND && PlayerObservation.plainBroadcast(command)) {
+            if (holdsContainerWindow(rs, owner)) {
+                RIDDEN_LEND_WINDOW.increment();
+            } else {
+                inv.lendGuard = () -> command.equals(block.getCommand());
+                inv.broadcastLend = true;
+            }
+        }
         return routeAndPark(rs, owner, inv, original, "routed command");
     }
 
@@ -449,6 +476,7 @@ public final class IslandCommands {
     /**
      * FIX11 item 4: a ridden-tree body runs under its parked island's claim alone, lent to Main,
      * instead of under the all-island fence (on by default; {@code false} = c2/c3's fence path).
+     * Fence B1: the same switch covers plain {@code tellraw @a} bodies ({@link Invocation#broadcastLend}).
      */
     static final boolean RIDDEN_LEND =
             !"false".equalsIgnoreCase(System.getProperty("fabrolia.riddenLend", "true"));
@@ -456,6 +484,10 @@ public final class IslandCommands {
     static final int LEND_OPEN = 0, LEND_LENT = 1, LEND_RETURNED = 2, LEND_CLOSED = 3;
     /** FIX11 item 4: ridden-tree bodies run under a lent island claim. */
     static final LongAdder RIDDEN_LENT = new LongAdder();
+    /** Fence B1: plain {@code tellraw @a} bodies run under a lent island claim. */
+    static final LongAdder BROADCAST_LENT = new LongAdder();
+    /** Fence B1: lendable broadcasts left to the fence because their block's command changed. */
+    static final LongAdder BROADCAST_LEND_CHANGED = new LongAdder();
     /** FIX11 item 4: drains that left lendable bodies to the fence (Main held a fence, a lease or a claim). */
     static final LongAdder RIDDEN_LEND_FENCED = new LongAdder();
     static final LongAdder RIDDEN_LEND_LEASED = new LongAdder();
@@ -1194,8 +1226,9 @@ public final class IslandCommands {
     }
 
     /**
-     * FIX11 item 4: Main runs the queued ridden-tree bodies ({@link Invocation#riddenLend}), each
-     * under its own island's claim alone. The parked coordinator lends that claim: it queued the
+     * FIX11 item 4: Main runs the queued ridden-tree bodies ({@link Invocation#riddenLend}) and
+     * plain broadcasts (fence B1, {@link Invocation#broadcastLend}; only while their block still
+     * holds the routed command), each under its own island's claim alone. The parked coordinator lends that claim: it queued the
      * body while it held its unit claim, and it runs nothing until the body's future completes
      * ({@link #routeAndPark}). For the body's length Main is the claim's recorded holder
      * ({@link #mainHolds} is true), as in a {@link #mainClaim}; c1's MAIN_SYNC tick of the same
@@ -1225,11 +1258,18 @@ public final class IslandCommands {
         java.util.Iterator<RoutedCmd> queued = ROUTED.iterator();
         while (queued.hasNext()) {
             RoutedCmd next = queued.next();
-            if (!next.inv.riddenLend || next.owner() == null || next.waiter() == null) continue;
+            if (!lendable(next.inv) || next.owner() == null || next.waiter() == null) continue;
             if (deadlineNanos != Long.MAX_VALUE && System.nanoTime() >= deadlineNanos) return;
             // A claim wait in the previous body may have pumped a nested batch
             // and completed this entry after the weak iterator prefetched it.
             if (next.fut.isDone()) continue;
+            // Fence B1: the block runs the command it holds when Main runs it. A different text is
+            // not the proven broadcast; it stays queued for the fence.
+            BooleanSupplier guard = next.inv.lendGuard;
+            if (guard != null && !guard.getAsBoolean()) {
+                BROADCAST_LEND_CHANGED.increment();
+                continue;
+            }
             // A receipt whose coordinator already left its park stays queued, as on the fence path.
             if (!tryOpenLend(next.inv.lend)) continue;
             queued.remove();
@@ -1247,7 +1287,11 @@ public final class IslandCommands {
                     next.fut.completeSuccessInHealthyCut(result);
                 });
                 BATCH_EXECUTED.increment();
-                RIDDEN_LENT.increment();
+                if (next.inv.broadcastLend) {
+                    BROADCAST_LENT.increment();
+                } else {
+                    RIDDEN_LENT.increment();
+                }
             } catch (Throwable thrown) {
                 failure = publishFatalPreserving(thrown);
             }
@@ -1264,9 +1308,14 @@ public final class IslandCommands {
         }
     }
 
+    /** A ridden-tree body or a plain broadcast that Main may run under its island's lent claim. */
+    private static boolean lendable(Invocation inv) {
+        return inv.riddenLend || inv.broadcastLend;
+    }
+
     private static boolean lendableQueued() {
         for (RoutedCmd next : ROUTED) {
-            if (next.inv.riddenLend && next.owner() != null && next.waiter() != null
+            if (lendable(next.inv) && next.owner() != null && next.waiter() != null
                     && next.inv.lend.get() == LEND_OPEN) {
                 return true;
             }
@@ -1288,12 +1337,38 @@ public final class IslandCommands {
      */
     private static void lendAndExecute(RoutedCmd rc) {
         long t0 = System.nanoTime();
+        if (lentDispatch != null) {
+            throw new IllegalStateException("lent body of invocation " + rc.inv.id
+                    + " started inside the lent broadcast " + lentDispatch);
+        }
+        // Fence B1: the broadcast's own dispatch passes CommandsMixin without the all-island fence.
+        lentDispatch = rc.inv.broadcastLend ? Commands.trimOptionalPrefix(rc.inv.command) : null;
         try {
             runUnderLentClaim(rc.owner(), rc.waiter(), rc.inv.lend,
                     () -> RegionScheduler.runSuccessBodyIfHealthy(() -> execute(rc)));
         } finally {
+            lentDispatch = null;
             RIDDEN_LEND_NANOS.add(System.nanoTime() - t0);
         }
+    }
+
+    /** Fence B1, Main-confined: the command text of the broadcast Main runs under a lent claim. */
+    private static String lentDispatch;
+
+    /**
+     * Fence B1, CommandsMixin on Main: true when {@code command} is the plain broadcast Main runs
+     * under its island's lent claim, so it dispatches without the all-island fence (its
+     * coordinator stays parked and lends only its own claim). Inside that lend any other dispatch
+     * fails: the body is one {@code tellraw}, which dispatches nothing else.
+     */
+    public static boolean lentBroadcastDispatch(String command) {
+        String key = lentDispatch;
+        if (key == null) return false;
+        if (!key.equals(Commands.trimOptionalPrefix(command))) {
+            throw new IllegalStateException("a lent broadcast dispatched another command: " + command
+                    + " (lent: " + key + ")");
+        }
+        return true;
     }
 
     /** FIX11 item 4, Main: takes the receipt for a lend (OPEN to LENT); false when its coordinator left first. */
@@ -1918,6 +1993,8 @@ public final class IslandCommands {
                 + " riddenLeased=" + RIDDEN_LEASED.sum()
                 + " riddenLend=" + RIDDEN_LEND
                 + " riddenLent=" + RIDDEN_LENT.sum()
+                + " bcastLent=" + BROADCAST_LENT.sum()
+                + " bcastLendChanged=" + BROADCAST_LEND_CHANGED.sum()
                 + " riddenLendFenced=" + RIDDEN_LEND_FENCED.sum()
                 + " riddenLendLeased=" + RIDDEN_LEND_LEASED.sum()
                 + " riddenLendHeld=" + RIDDEN_LEND_HELD.sum()

@@ -92,6 +92,12 @@ public abstract class CommandsMixin {
                     () -> original.call(source, command));
             return;
         }
+        if (IslandCommands.lentBroadcastDispatch(command)) {
+            // Fence B1: the plain broadcast Main runs under its island's lent claim.
+            RegionScheduler.runSuccessBodyIfHealthy(
+                    () -> original.call(source, command));
+            return;
+        }
         if (IslandCommands.fenceWindowHeld()) {
             // Nested dispatch inside a held window (for example a fenced
             // function running commands) is already quiescent.
@@ -165,6 +171,12 @@ public abstract class CommandsMixin {
         if (Thread.currentThread() instanceof RegionWorkerThread
                 || IslandCommands.inRoutedBatch()
                 || !IslandCommands.requiresMainFence()) {
+            RegionScheduler.runSuccessBodyIfHealthy(
+                    () -> original.call(source, parsed, command));
+            return;
+        }
+        if (IslandCommands.lentBroadcastDispatch(command)) {
+            // Fence B1: the plain broadcast Main runs under its island's lent claim.
             RegionScheduler.runSuccessBodyIfHealthy(
                     () -> original.call(source, parsed, command));
             return;

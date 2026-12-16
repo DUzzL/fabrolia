@@ -87,6 +87,25 @@ final class PlayerObservation {
 
     private PlayerObservation() {}
 
+    /**
+     * Fence B1, pure, any thread: {@code tellraw @a <component>} whose component has plain-text keys
+     * only and names no player ({@link #scan}: no selector, score or nbt component, no bare word
+     * that could be a player's name). It reads the player list and writes only the players'
+     * connections, so Main may run such a command-block body under its island's lent claim
+     * ({@code IslandCommands.routeCommandBlock}). With {@code messageAllExempt=false} it observes
+     * and is not a plain broadcast.
+     */
+    static boolean plainBroadcast(String command) {
+        if (command == null) return false;
+        String s = command.startsWith("/") ? command.substring(1) : command;
+        List<String> tok = CommandState.tokens(s.trim());
+        if (tok == null || tok.size() != 3 || !tok.get(0).equals("tellraw") || !tok.get(1).equals("@a")) {
+            return false;
+        }
+        Scan scan = scan(command, false);
+        return !scan.always() && scan.names().length == 0;
+    }
+
     /** Run time, any thread: true when {@code command} can observe a player now. A null command observes. */
     static boolean observes(String command, boolean functionLine) {
         if (command == null) return true;
