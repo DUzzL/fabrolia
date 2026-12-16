@@ -24,6 +24,7 @@ import com.axalotl.fabrolia.common.regions.FailStops;
 
 @Mixin(Entity.class)
 public abstract class EntityMixin implements ParallelProcessor.TickGuard, RegionKeyed,
+        com.axalotl.fabrolia.common.regions.TickListMember,
         com.axalotl.fabrolia.common.parallelised.utils.SpawnCensus.Ledger {
 
     private final Object fabrolia$censusLock = new Object();
@@ -103,6 +104,16 @@ public abstract class EntityMixin implements ParallelProcessor.TickGuard, Region
     @Override
     public boolean fabrolia$isPortalResolutionOwner() {
         return com.axalotl.fabrolia.common.regions.NetherPortalTransfers.isResolvingSource(this);
+    }
+
+    @Unique
+    private final java.util.concurrent.atomic.AtomicReference<com.axalotl.fabrolia.common.regions.TickListMember.Place>
+            fabrolia$tickListPlace = new java.util.concurrent.atomic.AtomicReference<>();
+
+    @Override
+    public java.util.concurrent.atomic.AtomicReference<com.axalotl.fabrolia.common.regions.TickListMember.Place>
+            fabrolia$tickListPlace() {
+        return fabrolia$tickListPlace;
     }
 
     @Unique

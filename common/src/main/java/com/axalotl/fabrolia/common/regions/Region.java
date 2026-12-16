@@ -163,12 +163,17 @@ public final class Region {
      * on. A CHM key-set was hash-ordered — non-vanilla and run-to-run unstable. Skip-list
      * ops cost slightly more per add/remove, but index churn is tiny next to tick work.
      *
+     * <p>Two objects with one id (a respawned player takes the old player's id) are two
+     * members: identity breaks the tie, so a stale entry cannot keep the current entity
+     * out of the index, and removing one never removes the other. Island entity passes
+     * read their cut from these sets (RegionizedServer#collectIslandCut).
+     *
      * <p>Concurrent add/remove from main + workers, weakly-consistent iteration during
      * drain. An entity added mid-drain may tick this tick or next; the per-entity
      * region tick token guarantees at most one region-owned tick per epoch.
      */
     public final Set<Entity> entities = new ConcurrentSkipListSet<>(
-            Comparator.comparingInt(Entity::getId));
+            Comparator.comparingInt(Entity::getId).thenComparingInt(System::identityHashCode));
 
     /**
      * Exact size of {@link #entities} (skip-list size() is O(n)), used by load

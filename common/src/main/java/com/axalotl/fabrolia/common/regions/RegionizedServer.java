@@ -3874,9 +3874,10 @@ public final class RegionizedServer {
 
     /**
      * Regions are an ownership index, not Vanilla's entity iteration order.
-     * After the queue-only join, this island visits one finite snapshot of the
-     * actual linked EntityTickList. Independent island coordinators remain
-     * parallel; interacting regions of this island share the same serial pass.
+     * After the queue-only join, this island visits one finite cut of the
+     * actual linked EntityTickList ({@link #collectIslandCut}). Independent island
+     * coordinators remain parallel; interacting regions of this island share the
+     * same serial pass.
      */
     void tickIslandEntitiesInVanillaOrder(IslandRegistry.PIsland island, boolean parallelCalculations) {
         RegionWorkerThread worker = (RegionWorkerThread) Thread.currentThread();
@@ -3886,40 +3887,7 @@ public final class RegionizedServer {
         Throwable failure = null;
         try (visits; IslandEntityPhaseScope serial = IslandEntityPhaseScope.enter(this, island)) {
             serial.parallelCalculations = parallelCalculations;
-            RegionScheduler.runSuccessBodyIfHealthy(() -> {
-                List<Entity> snapshot = ((EntityTickListSnapshotAccess) level.entityTickList)
-                        .fabrolia$snapshotEntities();
-                // The snapshot spans the whole level, so resolve each grid key once
-                // (a concurrent-map probe per entity dominated this cut). This unit
-                // owns its regions; a foreign key cannot become ours mid-unit.
-                var phaseByKey = visits.byKey;
-                var ownership = cellDomainSnapshot;
-                long lastKey = 0;
-                IslandEntityRegionPhase phase = null;
-                for (Entity entity : snapshot) {
-                    long key = ((RegionKeyed) entity).fabrolia$getRegionKey();
-                    if (phase == null || key != lastKey) {
-                        lastKey = key;
-                        if (ownership != null && ownership.get(key) != domain) {
-                            phase = IslandEntityRegionPhase.FOREIGN;
-                            continue;
-                        }
-                        phase = phaseByKey.get(key);
-                        if (phase == null) {
-                            Region region = regionizer.peekByGridKey(key);
-                            if (region == null || region.domain != domain || region.state() != RegionState.ACTIVE) {
-                                phase = IslandEntityRegionPhase.FOREIGN;
-                            } else {
-                                phase = new IslandEntityRegionPhase(region,
-                                        new EntityChunkGate(regionizer.grid.shift, region.gridKey));
-                                phases.add(phase);
-                            }
-                            phaseByKey.put(key, phase);
-                        }
-                    }
-                    if (phase != IslandEntityRegionPhase.FOREIGN) visits.add(entity, phase);
-                }
-            });
+            RegionScheduler.runSuccessBodyIfHealthy(() -> collectIslandCut(domain, visits));
             try {
                 // Keep the mod-facing region hooks and spatial APIs under real
                 // region claims as well as the exclusive enclosing unit claim.
@@ -4008,6 +3976,41 @@ public final class RegionizedServer {
         }
     }
 
+    /**
+     * This island's part of the EntityTickList, in the list's order. It selects what a filter
+     * over a copy of the whole list selects: a listed entity whose region key names an ACTIVE
+     * region of this domain that the cell owner snapshot also gives to it. Such an entity is in
+     * that region's index (admission precedes the key), so the unit reads only its own regions'
+     * indexes and sorts their members by list number ({@link TickListMember}) instead of copying
+     * and walking every entity of the level once per island. Phases keep their order of first
+     * appearance in the list order (claims, pre and post hooks run in it).
+     */
+    private void collectIslandCut(EpochDomain domain, IslandVisits visits) {
+        Object list = level.entityTickList;
+        var ownership = cellDomainSnapshot;
+        var phaseByKey = visits.byKey;
+        regionizer.forEachRegion(region -> {
+            if (region.domain != domain || region.state() != RegionState.ACTIVE) return;
+            long key = region.gridKey;
+            if (ownership != null && ownership.get(key) != domain) return;
+            // The key's current region, as the filter's lookup found it.
+            if (regionizer.peekByGridKey(key) != region) return;
+            IslandEntityRegionPhase phase = null;
+            for (Entity entity : region.entities) {
+                // An entity can linger in an old region's index; its key names one region.
+                if (((RegionKeyed) entity).fabrolia$getRegionKey() != key) continue;
+                long seq = TickListMember.seq(entity, list);
+                if (seq == 0L) continue;
+                if (phase == null) {
+                    phase = new IslandEntityRegionPhase(region, new EntityChunkGate(regionizer.grid.shift, key));
+                    phaseByKey.put(key, phase);
+                }
+                visits.add(entity, phase, seq);
+            }
+        });
+        visits.sortByListOrder();
+    }
+
     /** Ordered (entity, phase at the cut) pairs. Only the idle frame is worker-reachable. */
     static final class IslandVisits implements AutoCloseable {
         // Bound idle memory, not gameplay: even an oversized cut grows normally.
@@ -4021,9 +4024,12 @@ public final class RegionizedServer {
                 new it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<>();
         private Entity[] entities = NO_ENTITIES;
         private IslandEntityRegionPhase[] phases = NO_PHASES;
+        /** EntityTickList numbers of {@link #entities} until {@link #sortByListOrder}. */
+        private long[] seqs = it.unimi.dsi.fastutil.longs.LongArrays.EMPTY_ARRAY;
         // Keep the last in-budget pair while a larger cut is active.
         private Entity[] retainedEntities;
         private IslandEntityRegionPhase[] retainedPhases;
+        private long[] retainedSeqs;
         private int size;
 
         private IslandVisits(RegionWorkerThread worker) {
@@ -4037,21 +4043,44 @@ public final class RegionizedServer {
             return visits;
         }
 
-        private void add(Entity entity, IslandEntityRegionPhase phase) {
+        private void add(Entity entity, IslandEntityRegionPhase phase, long seq) {
             if (size == entities.length) {
-                // Keep the old pair intact if either allocation fails.
+                // Keep the old arrays intact if any allocation fails.
                 Entity[] grown = grow(entities);
                 IslandEntityRegionPhase[] grownPhases = grow(phases);
+                long[] grownSeqs = Arrays.copyOf(seqs, grown.length);
                 if (size == MAX_RETAINED) {
                     retainedEntities = entities;
                     retainedPhases = phases;
+                    retainedSeqs = seqs;
                 }
                 entities = grown;
                 phases = grownPhases;
+                seqs = grownSeqs;
             }
             entities[size] = entity;
             phases[size] = phase;
+            seqs[size] = seq;
             size++;
+        }
+
+        /** Put the cut in EntityTickList order; phases are listed at their first appearance. */
+        private void sortByListOrder() {
+            long[] s = seqs;
+            Entity[] e = entities;
+            IslandEntityRegionPhase[] p = phases;
+            it.unimi.dsi.fastutil.Arrays.quickSort(0, size, (a, b) -> Long.compare(s[a], s[b]), (a, b) -> {
+                long seq = s[a]; s[a] = s[b]; s[b] = seq;
+                Entity entity = e[a]; e[a] = e[b]; e[b] = entity;
+                IslandEntityRegionPhase phase = p[a]; p[a] = p[b]; p[b] = phase;
+            });
+            for (int i = 0; i < size; i++) {
+                IslandEntityRegionPhase phase = p[i];
+                if (!phase.listed) {
+                    phase.listed = true;
+                    ordered.add(phase);
+                }
+            }
         }
 
         private static <T> T[] grow(T[] slots) {
@@ -4070,8 +4099,10 @@ public final class RegionizedServer {
             if (retainedEntities != null) {
                 entities = retainedEntities;
                 phases = retainedPhases;
+                seqs = retainedSeqs;
                 retainedEntities = null;
                 retainedPhases = null;
+                retainedSeqs = null;
                 size = entities.length;
             }
             Arrays.fill(entities, 0, size, null);
@@ -4085,11 +4116,10 @@ public final class RegionizedServer {
     }
 
     private static final class IslandEntityRegionPhase {
-        /** Cut-local marker for a grid key outside this island; never claimed. */
-        static final IslandEntityRegionPhase FOREIGN = new IslandEntityRegionPhase(null, null);
-
         final Region region;
         final EntityChunkGate gate;
+        /** Already in the cut's phase order. */
+        boolean listed;
         boolean claimed;
         boolean stamped;
         long nanos;
