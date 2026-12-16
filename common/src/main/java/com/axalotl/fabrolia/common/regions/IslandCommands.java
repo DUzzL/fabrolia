@@ -116,6 +116,8 @@ public final class IslandCommands {
     public static String stats() {
         return "cmd inline=" + LOCAL_INLINE.sum()
                 + " fnInline=" + LOCAL_FN_INLINE.sum()
+                + " entityInline=" + EntityCommandProof.INLINE.sum()
+                + " entitySelRouted=" + EntityCommandProof.SELECTION_ROUTED.sum()
                 + " tickFnIsland=" + TICK_FN_ISLAND_DISPATCH.sum()
                 + " routed=" + ROUTED_GLOBAL.sum()
                 + " mainFenced=" + MAIN_FENCED.sum()
@@ -334,6 +336,10 @@ public final class IslandCommands {
             Boolean stateResult = CommandState.tryIslandInline(command, sourcePos, rs, d, original);
             if (stateResult != null) return stateResult;
         }
+        // A bounded kill of non-living entities in this island's core cells runs inline: the
+        // proof and the run-time selection check are in EntityCommandProof.
+        Boolean entityResult = EntityCommandProof.tryInline(command, sourceStack, level, rs, owner, original);
+        if (entityResult != null) return entityResult;
         // Phase 3 (metadata-gated): a /function whose registered scope PROVES
         // island-locality (and needs no runtime validation) executes inline on
         // the owner — the whole compiled/interpreted body at island cadence on
