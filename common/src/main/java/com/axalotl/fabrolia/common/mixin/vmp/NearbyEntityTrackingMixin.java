@@ -7,7 +7,6 @@ import com.axalotl.fabrolia.common.regions.IslandEntityTracking;
 import com.axalotl.fabrolia.common.regions.IslandTrackedEntityAccess;
 import com.axalotl.fabrolia.common.regions.RegionScheduler;
 import com.axalotl.fabrolia.common.regions.RegionTaskFanIn;
-import com.axalotl.fabrolia.common.regions.RegionizedServer;
 import com.axalotl.fabrolia.common.regions.TrackedEntityPassAccess;
 import com.axalotl.fabrolia.common.regions.TrackerIndexChanges;
 import com.axalotl.fabrolia.common.regions.TrackingViewerPass;
@@ -25,7 +24,6 @@ import it.unimi.dsi.fastutil.objects.Reference2ObjectOpenHashMap;
 import it.unimi.dsi.fastutil.objects.Reference2ReferenceLinkedOpenHashMap;
 import it.unimi.dsi.fastutil.objects.ReferenceLinkedOpenHashSet;
 import net.minecraft.server.level.ChunkMap;
-import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.level.ChunkPos;
@@ -57,7 +55,11 @@ import java.util.concurrent.locks.ReentrantLock;
  * staged {@code updatePlayer/removePlayer} protocol; the island tail commits).
  * One consistent position snapshot per tracker per tick feeds both the decisions
  * and the next tick's movement test; pairs whose exact vanilla outcome equals
- * the current pairing are not re-staged. The viewer passes are spread over the
+ * the current pairing are not re-staged. The tick publishes no entity state:
+ * vanilla 26.4 publishes every tracker once per tick in
+ * {@code ChunkMap.sendEntityChanges}, after the entity ticks, and the snapshot
+ * keeps the section fields that pass reads exactly as vanilla's
+ * {@code ChunkMap.tick} would. The viewer passes are spread over the
  * tick pool and the calling thread. Non-player tracker add/remove never waits for
  * the tick: the structural change is queued and applied by the off-tick applier
  * session on the tick pool, or at the latest at the next tick head (the immediate
@@ -100,9 +102,6 @@ public abstract class NearbyEntityTrackingMixin
     /** Set only by the lock holder while it applies a queued removal. */
     @Unique
     private boolean fabrolia$applyingStructuralChange;
-
-    @Unique
-    private long fabrolia$tickStamp;
 
     /** Last value of the dirty counter seen by a running tick (idle-skip predicate). */
     @Unique
@@ -565,7 +564,6 @@ public abstract class NearbyEntityTrackingMixin
 
     @Unique
     private void fabrolia$tickTrackers() {
-        long stamp = ++this.fabrolia$tickStamp;
         if (this.fabrolia$idle()) return;
         // Staged trackers (players, and trackers added while Fabrolia tracking
         // was off) keep VMP's per-tick all-player refresh until they enter the index.
@@ -577,9 +575,7 @@ public abstract class NearbyEntityTrackingMixin
         int viewers = this.playerTrackers.size();
         if (viewers == 0) return;
         ChunkMap chunkMap = ((IThreadedAnvilChunkStorageLevelManager) this.ticketManager).getField_17443();
-        ServerLevel level = ((IThreadedAnvilChunkStorage) chunkMap).getWorld();
-        TickContext context = new TickContext(stamp, chunkMap, this.ticketManager,
-                RegionScheduler.forLevel(level), this.areaMap);
+        TickContext context = new TickContext(chunkMap, this.areaMap);
         ViewerJob[] jobs = new ViewerJob[viewers];
         int index = 0;
         for (Map.Entry<ServerPlayer, ReferenceLinkedOpenHashSet<ChunkMap.TrackedEntity>> entry
@@ -711,7 +707,7 @@ public abstract class NearbyEntityTrackingMixin
         int viewDistance = ((IThreadedAnvilChunkStorage) context.chunkMap)
                 .invokeGetViewDistance(viewer);
         TrackingViewerPass.run(moved, inRange, job.tracked,
-                new ViewerTrackers(viewer, position, viewDistance, context));
+                new ViewerTrackers(viewer, position, viewDistance));
     }
 
     @Unique
@@ -727,14 +723,11 @@ public abstract class NearbyEntityTrackingMixin
         private final ServerPlayer viewer;
         private final Vec3 position;
         private final int viewDistance;
-        private final TickContext context;
 
-        private ViewerTrackers(ServerPlayer viewer, Vec3 position, int viewDistance,
-                               TickContext context) {
+        private ViewerTrackers(ServerPlayer viewer, Vec3 position, int viewDistance) {
             this.viewer = viewer;
             this.position = position;
             this.viewDistance = viewDistance;
-            this.context = context;
         }
 
         @Override
@@ -746,27 +739,6 @@ public abstract class NearbyEntityTrackingMixin
         @Override
         public boolean moved(ChunkMap.TrackedEntity tracker) {
             return ((TrackedEntityPassAccess) tracker).fabrolia$passMoved();
-        }
-
-        @Override
-        public boolean claimTick(ChunkMap.TrackedEntity tracker) {
-            return ((TrackedEntityPassAccess) tracker).fabrolia$passClaimTick(this.context.stamp);
-        }
-
-        @Override
-        public void tick(ChunkMap.TrackedEntity tracker) {
-            TrackedEntityPassAccess pass = (TrackedEntityPassAccess) tracker;
-            long sectionChunk = pass.fabrolia$passSectionChunk();
-            if (!this.context.ticketManager.inEntityTickingRange(sectionChunk)) return;
-            // An attached island cadence publishes this tracker at every unit
-            // tail; routing it again would only re-attach it to the same owner.
-            if (IslandEntityTracking.islandCadenceCovers(
-                    pass, this.context.runtime, sectionChunk)) {
-                return;
-            }
-            // Per-pair fail-stop cut, as before the viewer-granular admission.
-            RegionScheduler.throwWorkerFailureIfAny();
-            pass.fabrolia$passSendChanges();
         }
 
         @Override
@@ -795,20 +767,11 @@ public abstract class NearbyEntityTrackingMixin
 
     @Unique
     private static final class TickContext {
-        private final long stamp;
         private final ChunkMap chunkMap;
-        private final ChunkMap.DistanceManager ticketManager;
-        private final RegionizedServer runtime;
         private final AreaMap<ChunkMap.TrackedEntity> areaMap;
 
-        private TickContext(long stamp, ChunkMap chunkMap,
-                            ChunkMap.DistanceManager ticketManager,
-                            RegionizedServer runtime,
-                            AreaMap<ChunkMap.TrackedEntity> areaMap) {
-            this.stamp = stamp;
+        private TickContext(ChunkMap chunkMap, AreaMap<ChunkMap.TrackedEntity> areaMap) {
             this.chunkMap = chunkMap;
-            this.ticketManager = ticketManager;
-            this.runtime = runtime;
             this.areaMap = areaMap;
         }
     }

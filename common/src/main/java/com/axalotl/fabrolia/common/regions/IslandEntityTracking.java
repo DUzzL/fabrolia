@@ -1683,32 +1683,6 @@ public final class IslandEntityTracking {
                 .inEntityTickingRange(entity.chunkPosition().pack());
     }
 
-    /**
-     * Lock-free hint for the tracker tick: this tracker's state publication would
-     * only re-attach it to the island which already publishes it at every unit
-     * tail. True only for a live, non-player, island-publishable tracker whose
-     * attached owner still owns {@code sectionChunk}; every other case takes the
-     * full {@link #route} (players, persistent-Main publishers, detached, moved
-     * to another owner, quarantined, retired, topology transition, async off).
-     * The owner tail ({@link #publishCurrent}) revalidates every authority under
-     * the tracker monitor, exactly as for a routed re-attachment.
-     */
-    public static boolean islandCadenceCovers(TrackedEntityPassAccess tracker,
-                                              RegionizedServer runtime,
-                                              long sectionChunk) {
-        if (runtime == null || !runtime.asyncActive
-                || runtime.trackingTopologyTransitionOpenHint()
-                || tracker.fabrolia$islandTrackingStateRelaxed()
-                != IslandTrackedEntityAccess.TRACKING_ACTIVE) return false;
-        IslandRegistry.PIsland owner = tracker.fabrolia$islandTrackingOwnerRelaxed();
-        if (owner == null || owner.retired
-                || !(tracker instanceof IslandTrackedEntityAccess access)) return false;
-        Entity entity = access.fabrolia$trackedEntity();
-        if (entity == null || entity instanceof ServerPlayer || entity.isRemoved()
-                || requiresPersistentMainPublisher(entity)) return false;
-        return runtime.islandOwnerOfChunk(sectionChunk) == owner;
-    }
-
     /** Called under the exact tracker monitor immediately before original sendChanges. */
     public static boolean beginMainPublication(Object synchronizer, Entity entity) {
         if (!(synchronizer instanceof IslandTrackedEntityAccess tracker)) return true;
