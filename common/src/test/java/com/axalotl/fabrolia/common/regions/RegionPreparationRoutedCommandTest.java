@@ -324,6 +324,79 @@ class RegionPreparationRoutedCommandTest {
         }
     }
 
+    /**
+     * A lendable body that another island queues while Main runs a lent one is lent in the same
+     * drain. Before, the lend's iterator had passed the end of the queue, and the late body ran in
+     * the batch under the all-island fence (uncounted), borrowing the park of an island stopped
+     * inside its tick (broadcast_fallback: a cart message between two blocks of a chain).
+     */
+    @Test
+    void aBodyQueuedWhileMainRunsALentOneIsLentInTheSameDrain() throws Throwable {
+        try (Fixture f = new Fixture(ServerLevel.class, 2, new long[]{3L})) {
+            var rider = f.extra.getFirst();
+            var routeSecond = new CountDownLatch(1);
+            var done = new CountDownLatch(2);
+            var failure = new AtomicReference<Throwable>();
+            var secondSawQueue = new AtomicBoolean();
+            var secondOnMain = new AtomicBoolean();
+            var secondFenced = new AtomicBoolean(true);
+            var secondLent = new AtomicBoolean();
+            long lent = IslandCommands.RIDDEN_LENT.sum();
+            f.pool.start();
+            assertTrue(f.pool.enqueueUnit(() -> routeRiddenFromUnit(f, f.island, done, failure, null, () -> {
+                // On Main, under the first island's lent claim: let the other island queue its body
+                // and return only once it is queued.
+                routeSecond.countDown();
+                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+                while (!IslandCommands.hasRoutedPending() && System.nanoTime() < deadline) Thread.onSpinWait();
+                secondSawQueue.set(IslandCommands.hasRoutedPending());
+                return true;
+            })));
+            assertTrue(f.pool.enqueueUnit(() -> routeRiddenFromUnit(f, rider, done, failure, routeSecond, () -> {
+                secondOnMain.set(Thread.currentThread() == f.main);
+                secondFenced.set(IslandCommands.fenceWindowHeld());
+                secondLent.set(IslandCommands.mainHolds(rider) && rider.riddenLend != null);
+                return true;
+            })));
+            withPoolDeadline(f, () -> {
+                await(f.published, "the first body was not routed");
+                IslandCommands.drainRoutedBatch();
+                await(done, "the bodies did not return to their coordinators");
+            });
+            assertNull(failure.get(), () -> String.valueOf(failure.get()));
+            assertTrue(secondSawQueue.get(), "the second island queued its body during the first lend");
+            assertTrue(secondOnMain.get());
+            assertFalse(secondFenced.get(), "the late body runs without the all-island fence");
+            assertTrue(secondLent.get(), "under its own island's lent claim");
+            assertEquals(lent + 2, IslandCommands.RIDDEN_LENT.sum(), "both bodies were lent");
+        }
+    }
+
+    /** An island unit on a pool worker that routes one ridden-tree body (after {@code start}, if given). */
+    private static void routeRiddenFromUnit(Fixture f, IslandRegistry.PIsland island, CountDownLatch done,
+                                            AtomicReference<Throwable> failure, CountDownLatch start,
+                                            java.util.function.BooleanSupplier body) {
+        RegionWorkerThread worker = (RegionWorkerThread) Thread.currentThread();
+        boolean claimed = false;
+        try {
+            if (start != null) await(start, "the second island was not released");
+            assertTrue(island.tryClaimAutonomousWork());
+            claimed = true;
+            island.noteClaim("ridden root");
+            worker.currentDomain = island.domain;
+            assertTrue(IslandCommands.routeEntityOrdinal(f.runtime, island, body));
+        } catch (Throwable thrown) {
+            failure.compareAndSet(null, thrown);
+        } finally {
+            worker.currentDomain = null;
+            if (claimed) {
+                island.clearClaim();
+                island.unitClaim.set(false);
+            }
+            done.countDown();
+        }
+    }
+
     @Test
     void offIntentPreservesAColdCommittedEntityClaimUntilCollapse() throws Exception {
         try (Fixture f = new Fixture()) {
