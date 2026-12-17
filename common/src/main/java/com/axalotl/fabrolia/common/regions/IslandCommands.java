@@ -132,6 +132,7 @@ public final class IslandCommands {
                 + " tickFnIsland=" + TICK_FN_ISLAND_DISPATCH.sum()
                 + " routed=" + ROUTED_GLOBAL.sum()
                 + " mainFenced=" + MAIN_FENCED.sum()
+                + " rpcFenced=" + ManagementRpcFence.FENCED.sum()
                 + " fnFenced=" + FUNCTION_FENCED.sum()
                 + " schedWindows=" + SCHEDULED_WINDOWS.sum()
                 + " waitMs=" + ROUTE_WAIT_NANOS.sum() / 1_000_000
