@@ -1,6 +1,7 @@
 package com.axalotl.fabrolia.common.regions;
 
 import org.junit.jupiter.api.Test;
+import org.objectweb.asm.Handle;
 import org.objectweb.asm.Opcodes;
 import org.objectweb.asm.Type;
 import org.objectweb.asm.tree.AbstractInsnNode;
@@ -8,12 +9,14 @@ import org.objectweb.asm.tree.AnnotationNode;
 import org.objectweb.asm.tree.ClassNode;
 import org.objectweb.asm.tree.FieldInsnNode;
 import org.objectweb.asm.tree.FieldNode;
+import org.objectweb.asm.tree.InvokeDynamicInsnNode;
 import org.objectweb.asm.tree.JumpInsnNode;
 import org.objectweb.asm.tree.LdcInsnNode;
 import org.objectweb.asm.tree.LookupSwitchInsnNode;
 import org.objectweb.asm.tree.MethodInsnNode;
 import org.objectweb.asm.tree.MethodNode;
 import org.objectweb.asm.tree.TableSwitchInsnNode;
+import org.objectweb.asm.tree.TryCatchBlockNode;
 import org.objectweb.asm.tree.TypeInsnNode;
 import org.objectweb.asm.tree.VarInsnNode;
 
@@ -36,6 +39,7 @@ import static com.axalotl.fabrolia.common.testsupport.TestAsm.callCountByName;
 import static com.axalotl.fabrolia.common.testsupport.TestAsm.callIndex;
 import static com.axalotl.fabrolia.common.testsupport.TestAsm.callIndexAfter;
 import static com.axalotl.fabrolia.common.testsupport.TestAsm.callIndexByNameAfter;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.covers;
 import static com.axalotl.fabrolia.common.testsupport.TestAsm.field;
 import static com.axalotl.fabrolia.common.testsupport.TestAsm.fieldCount;
 import static com.axalotl.fabrolia.common.testsupport.TestAsm.fieldIndex;
@@ -1210,29 +1214,23 @@ class IslandEntityTrackingWiringTest {
         // Every class of common, in bytecode: what each load of a cadence set does first,
         // every write of the owner field and every call of its setter. An alias, an
         // argument or a new mutation shows up as an entry of its own.
-        Path classes = Path.of(IslandTrackedEntityAccess.class.getProtectionDomain()
-                .getCodeSource().getLocation().toURI());
-        assertTrue(Files.isDirectory(classes), "expected Gradle main-class directory: " + classes);
         List<String> uses = new ArrayList<>();
         List<String> ownerWrites = new ArrayList<>();
         List<String> setters = new ArrayList<>();
-        try (Stream<Path> files = Files.walk(classes)) {
-            for (Path file : (Iterable<Path>) files.filter(p -> p.toString().endsWith(".class"))::iterator) {
-                ClassNode type = readClass(Files.readAllBytes(file));
-                String owner = type.name.substring(type.name.lastIndexOf('/') + 1);
-                for (MethodNode m : type.methods) {
-                    String at = owner + "." + (m.name.startsWith("lambda$") ? "lambda" : m.name);
-                    for (AbstractInsnNode insn : m.instructions) {
-                        if (insn instanceof FieldInsnNode f && f.name.equals("pendingEntityUpdates")) {
-                            String use = f.getOpcode() == Opcodes.GETFIELD ? firstUse(f) : "write";
-                            if (!use.equals("contains")) uses.add(at + ":" + use);
-                        } else if (insn instanceof FieldInsnNode f && f.getOpcode() == Opcodes.PUTFIELD
-                                && f.name.equals("fabrolia$islandTrackingOwner")) {
-                            ownerWrites.add(at);
-                        } else if (insn instanceof MethodInsnNode call
-                                && call.name.equals("fabrolia$setIslandTrackingOwner")) {
-                            setters.add(at);
-                        }
+        for (ClassNode type : commonMainClasses()) {
+            String owner = type.name.substring(type.name.lastIndexOf('/') + 1);
+            for (MethodNode m : type.methods) {
+                String at = owner + "." + (m.name.startsWith("lambda$") ? "lambda" : m.name);
+                for (AbstractInsnNode insn : m.instructions) {
+                    if (insn instanceof FieldInsnNode f && f.name.equals("pendingEntityUpdates")) {
+                        String use = f.getOpcode() == Opcodes.GETFIELD ? firstUse(f) : "write";
+                        if (!use.equals("contains")) uses.add(at + ":" + use);
+                    } else if (insn instanceof FieldInsnNode f && f.getOpcode() == Opcodes.PUTFIELD
+                            && f.name.equals("fabrolia$islandTrackingOwner")) {
+                        ownerWrites.add(at);
+                    } else if (insn instanceof MethodInsnNode call
+                            && call.name.equals("fabrolia$setIslandTrackingOwner")) {
+                        setters.add(at);
                     }
                 }
             }
@@ -1326,9 +1324,9 @@ class IslandEntityTrackingWiringTest {
                         "fabrolia$pendingBulkPairingRefresh") >= 0
                         && callIndex(hasPending, PENDING_QUEUE, "isEmpty") >= 0,
                 "the tail's guard reads the two fields of the commit's nothing-staged exit");
-        MethodNode publishAndPair = method(tracking, "publishAndPairUnderTrackerLock",
+        MethodNode publishAndPair = method(tracking, "publishAndPairHeld",
                 "(L" + TRACKER_ACCESS + ";L" + TRACKING + "$MainTrackingTask;)Z");
-        int publish = callIndex(publishAndPair, TRACKING, "publishUnderTrackerLock");
+        int publish = callIndex(publishAndPair, TRACKING, "publishHeld");
         int pending = callIndexAfter(publishAndPair, TRACKER_ACCESS,
                 "fabrolia$hasPendingIslandPairings", "()Z", publish);
         int commitBody = callIndexAfter(publishAndPair, REGION_SCHEDULER, runBody, runnable, pending);
@@ -1342,6 +1340,296 @@ class IslandEntityTrackingWiringTest {
                 "only staged membership enters the commit body");
         assertEquals(1, callCount(publishAndPair, TRACKER_ACCESS, "fabrolia$hasPendingIslandPairings"));
         assertEquals(1, callCount(publishAndPair, REGION_SCHEDULER, runBody));
+    }
+
+    @Test
+    void trackerPublicationProvesItsMonitorAtBuildTime() throws Exception {
+        // route and the island's per-tracker publication run no Thread.holdsLock: on
+        // macOS/AArch64 the native call toggles the JIT write protection twice, per
+        // tracker and tick. Their monitor is proven here: every caller in common, each
+        // call inside a synchronized block on the exact tracker it passes.
+        ClassNode tracking = readClass(TRACKING);
+        String trackerDesc = "L" + TRACKER_ACCESS + ";";
+        String pairDesc = "(" + trackerDesc + "L" + TRACKING + "$MainTrackingTask;)Z";
+        String singleDesc = "(" + trackerDesc + ")Z";
+        String wrapperName = "fabrolia$routeAutonomousEntityPublication";
+        String wrapperDesc = "(Lcom/llamalad7/mixinextras/injector/wrapoperation/Operation;)V";
+        // One body each, so no overload can stand in for a proven call.
+        assertEquals("(Ljava/lang/Object;Lnet/minecraft/world/entity/Entity;)L" + TRACKING + "$Route;",
+                uniqueMethod(tracking, "route").desc);
+        MethodNode pairHeldBody = uniqueMethod(tracking, "publishAndPairHeld");
+        assertEquals(pairDesc, pairHeldBody.desc);
+        assertEquals(singleDesc, uniqueMethod(tracking, "publishHeld").desc);
+        MethodNode current = uniqueMethod(tracking, "publishCurrent");
+
+        List<String> route = new ArrayList<>();
+        List<String> pairHeld = new ArrayList<>();
+        List<String> held = new ArrayList<>();
+        List<String> escapes = new ArrayList<>();
+        List<String> names = List.of("route", "publishAndPairHeld", "publishHeld");
+        for (ClassNode type : commonMainClasses()) {
+            boolean trackingItself = type.name.equals(TRACKING) || type.name.startsWith(TRACKING + "$");
+            for (MethodNode m : type.methods) {
+                String caller = type.name + "." + m.name + m.desc;
+                for (AbstractInsnNode insn : m.instructions) {
+                    if (insn instanceof MethodInsnNode call && call.owner.equals(TRACKING)) {
+                        switch (call.name) {
+                            case "route" -> route.add(caller);
+                            case "publishAndPairHeld" -> pairHeld.add(caller);
+                            case "publishHeld" -> held.add(caller);
+                            default -> { }
+                        }
+                    } else if (insn instanceof InvokeDynamicInsnNode indy) {
+                        for (Object arg : indy.bsmArgs) {
+                            if (arg instanceof Handle handle && handle.getOwner().equals(TRACKING)
+                                    && names.contains(handle.getName())) {
+                                escapes.add(caller + " handle " + handle.getName());
+                            }
+                        }
+                    } else if (insn instanceof LdcInsnNode ldc && (ldc.cst instanceof Handle handle
+                            && handle.getOwner().equals(TRACKING) && names.contains(handle.getName())
+                            || !trackingItself && (ldc.cst instanceof Type literal
+                            && literal.getSort() == Type.OBJECT && literal.getInternalName().equals(TRACKING)
+                            || ldc.cst instanceof String text && (text.contains(TRACKING)
+                            || text.contains(TRACKING.replace('/', '.')))))) {
+                        // A class literal or name outside the class is the start of a reflective call.
+                        escapes.add(caller + " constant " + ldc.cst);
+                    } else if (insn instanceof FieldInsnNode write && write.getOpcode() == Opcodes.PUTFIELD
+                            && write.name.equals("synchronizer")
+                            && (write.owner.equals(SERVER_ENTITY) || write.owner.equals(SERVER_ENTITY_MIXIN))) {
+                        escapes.add(caller + " writes ServerEntity.synchronizer");
+                    }
+                }
+            }
+        }
+        pairHeld.sort(null);
+        held.sort(null);
+        assertEquals(List.of(SERVER_ENTITY_MIXIN + "." + wrapperName + wrapperDesc),
+                route, "route's only caller is the sendChanges wrapper");
+        assertEquals(List.of(TRACKING + ".publishAndPairUnderTrackerLock" + pairDesc,
+                TRACKING + ".publishCurrent" + current.desc), pairHeld);
+        assertEquals(List.of(TRACKING + ".publishAndPairHeld" + pairDesc,
+                TRACKING + ".publishUnderTrackerLock" + singleDesc), held);
+        assertEquals(List.of(), escapes, "no method handle, reflection or synchronizer write escapes the proof");
+
+        // route is public: no other module may call into IslandEntityTracking unproven. Every
+        // source set except unit tests counts (fabric's gametest classes run in a server).
+        // common's build.gradle declares these sources as inputs of this test task.
+        Path root = Path.of("").toAbsolutePath();
+        while (root != null && !Files.isDirectory(root.resolve("common/src/main/java"))) {
+            root = root.getParent();
+        }
+        assertNotNull(root, "repository root with common/src/main/java");
+        int scanned = 0;
+        try (Stream<Path> modules = Files.list(root)) {
+            for (Path module : (Iterable<Path>) modules::iterator) {
+                Path src = module.resolve("src");
+                if (module.getFileName().toString().equals("common") || !Files.isDirectory(src)) continue;
+                try (Stream<Path> sets = Files.list(src)) {
+                    for (Path set : (Iterable<Path>) sets::iterator) {
+                        Path sources = set.resolve("java");
+                        if (set.getFileName().toString().equals("test") || !Files.isDirectory(sources)) continue;
+                        try (Stream<Path> files = Files.walk(sources)) {
+                            for (Path file : (Iterable<Path>) files
+                                    .filter(p -> p.toString().endsWith(".java"))::iterator) {
+                                scanned++;
+                                assertFalse(Files.readString(file).contains("IslandEntityTracking"),
+                                        file + " reaches IslandEntityTracking; extend the monitor proof to it");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assertTrue(scanned > 0, "the other modules' sources were found");
+
+        // The checked entries test the monitor before anything else and throw without it.
+        MethodNode pairChecked = method(tracking, "publishAndPairUnderTrackerLock", pairDesc);
+        MethodNode singleChecked = method(tracking, "publishUnderTrackerLock", singleDesc);
+        for (MethodNode checked : List.of(pairChecked, singleChecked)) {
+            AbstractInsnNode load = nextReal(checked.instructions.getFirst());
+            if (checked.instructions.getFirst().getOpcode() >= 0) load = checked.instructions.getFirst();
+            AbstractInsnNode holds = nextReal(load);
+            AbstractInsnNode branch = nextReal(holds);
+            AbstractInsnNode fail = nextReal(branch);
+            assertTrue((checked.access & Opcodes.ACC_STATIC) != 0
+                            && load instanceof VarInsnNode local && local.getOpcode() == Opcodes.ALOAD && local.var == 0
+                            && holds instanceof MethodInsnNode call && call.owner.equals("java/lang/Thread")
+                            && call.name.equals("holdsLock")
+                            && branch.getOpcode() == Opcodes.IFNE
+                            && fail instanceof TypeInsnNode type && type.getOpcode() == Opcodes.NEW
+                            && type.desc.equals("java/lang/IllegalStateException"),
+                    checked.name + " checks the tracker monitor first");
+            JumpInsnNode jump = (JumpInsnNode) branch;
+            for (AbstractInsnNode insn = branch.getNext(); insn != jump.label; insn = insn.getNext()) {
+                assertNotNull(insn, checked.name + ": the held branch target follows the failure path");
+                assertFalse(insn instanceof JumpInsnNode || insn instanceof TableSwitchInsnNode
+                                || insn instanceof LookupSwitchInsnNode || insn.getOpcode() == Opcodes.RETURN
+                                || insn.getOpcode() == Opcodes.IRETURN,
+                        checked.name + ": the failure path cannot continue");
+            }
+            assertEquals(Opcodes.ATHROW, previousReal(jump.label).getOpcode(),
+                    checked.name + " throws when the monitor is not held");
+        }
+        // Every unchecked call forwards the exact tracker its caller checked or locked.
+        assertForwardsTracker(pairChecked, "publishAndPairHeld", 2);
+        assertForwardsTracker(singleChecked, "publishHeld", 1);
+        assertForwardsTracker(pairHeldBody, "publishHeld", 1);
+
+        // publishCurrent: its one unchecked call passes the tracker it synchronizes on.
+        Type[] currentArguments = Type.getArgumentTypes(current.desc);
+        assertTrue((current.access & Opcodes.ACC_STATIC) != 0
+                        && currentArguments[0].getSize() == 1 && currentArguments[1].getSize() == 1,
+                "publishCurrent is static with one-slot first arguments");
+        assertEquals(trackerDesc, currentArguments[2].getDescriptor());
+        int trackerSlot = 2;
+        int monitor = monitorVariable(current, trackerSlot);
+        assertTrue(monitor >= 0, "publishCurrent synchronizes on its tracker parameter");
+        int stores = 0;
+        for (AbstractInsnNode insn : current.instructions) {
+            if (insn instanceof VarInsnNode local && local.getOpcode() == Opcodes.ASTORE) {
+                assertTrue(local.var != trackerSlot, "publishCurrent never reassigns its tracker");
+                if (local.var == monitor) stores++;
+            }
+        }
+        assertEquals(1, stores, "the monitor variable holds only the tracker");
+        assertEquals(1, callCount(current, TRACKING, "publishAndPairHeld"));
+        MethodInsnNode tail = (MethodInsnNode) current.instructions.get(
+                callIndex(current, TRACKING, "publishAndPairHeld"));
+        AbstractInsnNode noContinuation = previousReal(tail);
+        AbstractInsnNode trackerArg = previousReal(noContinuation);
+        assertTrue(noContinuation.getOpcode() == Opcodes.ACONST_NULL
+                        && trackerArg instanceof VarInsnNode local && local.getOpcode() == Opcodes.ALOAD
+                        && local.var == trackerSlot && insideSynchronized(current, tail, monitor),
+                "the unchecked publication runs inside synchronized (tracker) on that tracker");
+        assertFalse(insideSynchronized(current, realInstructionAt(current,
+                        opcodeIndex(current, Opcodes.MONITORENTER)), monitor),
+                "negative control: the monitor entry itself lies outside the held range");
+
+        // The sendChanges wrapper: route receives the final field it synchronizes on.
+        ClassNode serverEntityMixin = readClass(SERVER_ENTITY_MIXIN);
+        MethodNode wrapper = method(serverEntityMixin, wrapperName, wrapperDesc);
+        assertEquals(0, wrapper.access & Opcodes.ACC_STATIC, "the wrapper is an instance method");
+        assertEquals(1, opcodeCount(wrapper, Opcodes.MONITORENTER), "the wrapper enters one monitor");
+        AbstractInsnNode enter = realInstructionAt(wrapper, opcodeIndex(wrapper, Opcodes.MONITORENTER));
+        AbstractInsnNode monitorStore = previousReal(enter);
+        AbstractInsnNode monitorDup = previousReal(monitorStore);
+        AbstractInsnNode monitorField = previousReal(monitorDup);
+        AbstractInsnNode monitorThis = previousReal(monitorField);
+        assertTrue(monitorStore instanceof VarInsnNode store && store.getOpcode() == Opcodes.ASTORE
+                        && monitorDup.getOpcode() == Opcodes.DUP
+                        && monitorField instanceof FieldInsnNode field && field.getOpcode() == Opcodes.GETFIELD
+                        && field.owner.equals(SERVER_ENTITY_MIXIN) && field.name.equals("synchronizer")
+                        && monitorThis instanceof VarInsnNode self && self.getOpcode() == Opcodes.ALOAD
+                        && self.var == 0,
+                "the wrapper synchronizes on this.synchronizer");
+        int wrapperMonitor = ((VarInsnNode) monitorStore).var;
+        // Both reads of the field see one object: final in vanilla, never made @Mutable, never
+        // written (the class scan above).
+        assertTrue((field(readClass(SERVER_ENTITY), "synchronizer").access & Opcodes.ACC_FINAL) != 0,
+                "ServerEntity.synchronizer is final");
+        FieldNode shadow = field(serverEntityMixin, "synchronizer");
+        for (List<AnnotationNode> annotations : List.of(
+                shadow.visibleAnnotations == null ? List.<AnnotationNode>of() : shadow.visibleAnnotations,
+                shadow.invisibleAnnotations == null ? List.<AnnotationNode>of() : shadow.invisibleAnnotations)) {
+            for (AnnotationNode annotation : annotations) {
+                assertFalse(annotation.desc.equals("Lorg/spongepowered/asm/mixin/Mutable;"),
+                        "the shadowed synchronizer stays final");
+            }
+        }
+        MethodInsnNode routeCall = (MethodInsnNode) wrapper.instructions.get(
+                callIndex(wrapper, TRACKING, "route"));
+        AbstractInsnNode entityArg = previousReal(routeCall);
+        AbstractInsnNode thisForEntity = previousReal(entityArg);
+        AbstractInsnNode synchronizerArg = previousReal(thisForEntity);
+        AbstractInsnNode thisForSynchronizer = previousReal(synchronizerArg);
+        assertTrue(synchronizerArg instanceof FieldInsnNode field && field.getOpcode() == Opcodes.GETFIELD
+                        && field.owner.equals(SERVER_ENTITY_MIXIN) && field.name.equals("synchronizer")
+                        && thisForSynchronizer instanceof VarInsnNode self && self.getOpcode() == Opcodes.ALOAD
+                        && self.var == 0
+                        && entityArg instanceof FieldInsnNode entity && entity.name.equals("entity")
+                        && thisForEntity instanceof VarInsnNode self2 && self2.getOpcode() == Opcodes.ALOAD
+                        && self2.var == 0
+                        && insideSynchronized(wrapper, routeCall, wrapperMonitor),
+                "route runs inside synchronized (this.synchronizer) on that synchronizer");
+        assertFalse(insideSynchronized(wrapper, enter, wrapperMonitor),
+                "negative control: the monitor entry itself lies outside the held range");
+        int wrapperStores = 0;
+        for (AbstractInsnNode insn : wrapper.instructions) {
+            if (insn instanceof VarInsnNode local && local.getOpcode() == Opcodes.ASTORE
+                    && local.var == wrapperMonitor) wrapperStores++;
+        }
+        assertEquals(1, wrapperStores, "the wrapper's monitor variable holds only the synchronizer");
+    }
+
+    /** Every class of common's main output (the Gradle main-class directory). */
+    private static List<ClassNode> commonMainClasses() throws Exception {
+        Path classes = Path.of(IslandTrackedEntityAccess.class.getProtectionDomain()
+                .getCodeSource().getLocation().toURI());
+        assertTrue(Files.isDirectory(classes), "expected Gradle main-class directory: " + classes);
+        List<ClassNode> all = new ArrayList<>();
+        try (Stream<Path> files = Files.walk(classes)) {
+            for (Path file : (Iterable<Path>) files.filter(p -> p.toString().endsWith(".class"))::iterator) {
+                all.add(readClass(Files.readAllBytes(file)));
+            }
+        }
+        return all;
+    }
+
+    /**
+     * The static method never reassigns its tracker parameter (slot 0) and passes it as the
+     * first of {@code arguments} one-instruction arguments to its only call of {@code target}.
+     */
+    private static void assertForwardsTracker(MethodNode method, String target, int arguments) {
+        assertTrue((method.access & Opcodes.ACC_STATIC) != 0, method.name + " is static");
+        for (AbstractInsnNode insn : method.instructions) {
+            assertFalse(insn instanceof VarInsnNode local && local.getOpcode() == Opcodes.ASTORE && local.var == 0,
+                    method.name + " never reassigns its tracker");
+        }
+        assertEquals(1, callCount(method, TRACKING, target), method.name + " calls " + target + " once");
+        AbstractInsnNode argument = method.instructions.get(callIndex(method, TRACKING, target));
+        for (int i = 0; i < arguments; i++) {
+            argument = previousReal(argument);
+            assertTrue(argument instanceof VarInsnNode local && local.getOpcode() == Opcodes.ALOAD,
+                    method.name + " passes plain locals to " + target);
+        }
+        assertEquals(0, ((VarInsnNode) argument).var, method.name + " passes its own tracker to " + target);
+    }
+
+    /** The local javac stores the monitor of {@code synchronized (slot)} in, or -1. */
+    private static int monitorVariable(MethodNode method, int slot) {
+        for (AbstractInsnNode insn : method.instructions) {
+            if (insn.getOpcode() != Opcodes.MONITORENTER) continue;
+            AbstractInsnNode store = previousReal(insn);
+            AbstractInsnNode dup = previousReal(store);
+            AbstractInsnNode load = previousReal(dup);
+            if (store instanceof VarInsnNode s && s.getOpcode() == Opcodes.ASTORE
+                    && dup != null && dup.getOpcode() == Opcodes.DUP
+                    && load instanceof VarInsnNode l && l.getOpcode() == Opcodes.ALOAD && l.var == slot) {
+                return s.var;
+            }
+        }
+        return -1;
+    }
+
+    /**
+     * The instruction lies in a range whose catch-any handler first releases the given
+     * monitor variable: javac's translation of the body of a synchronized block.
+     */
+    private static boolean insideSynchronized(MethodNode method, AbstractInsnNode instruction, int monitor) {
+        int at = instructionIndex(method, instruction);
+        for (TryCatchBlockNode block : method.tryCatchBlocks) {
+            if (block.type != null || !covers(method, block, at)) continue;
+            AbstractInsnNode store = nextReal(block.handler);
+            AbstractInsnNode load = nextReal(store);
+            AbstractInsnNode exit = nextReal(load);
+            if (store != null && store.getOpcode() == Opcodes.ASTORE
+                    && load instanceof VarInsnNode local && local.getOpcode() == Opcodes.ALOAD && local.var == monitor
+                    && exit != null && exit.getOpcode() == Opcodes.MONITOREXIT) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /** The first instruction that consumes a loaded value: a call's name, or how it escapes. */

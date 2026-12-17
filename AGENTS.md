@@ -337,6 +337,11 @@ Cleanup failures are attached to the selected primary with `FailStops.mergeFailu
 - Worker: `Thread.currentThread() instanceof RegionWorkerThread w`, then `w.currentRegion` / `w.currentDomain`. `currentRegion == null` on a worker means a unit coordinator. Helper: `RegionScheduler.isRegionWorker`.
 - Any Fabrolia execution thread: `ParallelProcessor.isServerExecutionThread`. Player ownership: `PlayerTurnOwnership.currentThreadOwns`.
 - Never block a worker on a Main task: `RegionMainBlockingWaitGuard.failIfCurrentThreadParticipates`.
+- Monitor checks on a per-entity path: `Thread.holdsLock` is a JNI call (on macOS/AArch64 it also toggles the JIT write
+  protection twice); dropping the two checks per tracker publication cut island CPU by ~3.7 % on mixedM. The island's
+  tracker publication proves its monitor at build time instead: `route` runs only in the ServerEntity wrapper's `synchronized (synchronizer)`,
+  `publishCurrent` calls `publishAndPairHeld` inside its own `synchronized (tracker)`; every other entry keeps the runtime
+  check (`IslandEntityTrackingWiringTest.trackerPublicationProvesItsMonitorAtBuildTime`).
 
 ### Lock / claim order (stated in code)
 - `Region.java`: admission lock "region -> pool". The evictor, Main only: region → neighbour → pool (`RegionScheduler.java`).
