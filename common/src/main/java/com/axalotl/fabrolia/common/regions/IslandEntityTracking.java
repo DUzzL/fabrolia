@@ -1761,13 +1761,56 @@ public final class IslandEntityTracking {
             if (tracker.fabrolia$islandTrackingState()
                     != IslandTrackedEntityAccess.TRACKING_ACTIVE) return false;
             IslandRegistry.PIsland owner = tracker.fabrolia$islandTrackingOwner();
-            if (owner == null || arrivalPending(entity)) return false;
-            RegionizedServer runtime = runtime(entity);
-            return runtime != null && runtime.asyncActive
-                    && !runtime.trackingTopologyTransitionOpenOnMain()
-                    && runtime.islandOwnerOfChunk(entity.chunkPosition().pack()) == owner
-                    && eligibleNonPlayer(entity, owner);
+            return owner != null && ownerKeepsPublication(owner, entity);
         }
+    }
+
+    /**
+     * {@link #islandPublishesForMainPass} for the range-read wrapper, without the
+     * tracker monitor: the caller reads the volatile owner field, then the volatile
+     * state field. Main's lock was a cache-line hand-over per tracker and tick, since
+     * the owner's flush takes the same monitor. The answer is the locked check's at
+     * the owner read:
+     * - only {@link #attachCadence} and {@link #detach} write the owner, under the
+     *   monitor. A critical section off Main writes a non-player's owner at most
+     *   once, or null first, so a non-null read is a value some locked reader sees.
+     *   Physical Main can move a non-player's owner through an island and back
+     *   within one hold (route attaches the chunk owner for a persistent Main
+     *   publisher, finishMainPublicationEntered detaches or re-attaches), but this
+     *   check runs only on physical Main, so it never reads its own thread's
+     *   intermediate value;
+     * - the state only goes from ACTIVE to RETIRED (written at construction and
+     *   by {@code fabrolia$deactivateIslandTracking}), so ACTIVE read after the
+     *   owner was the state at the owner read;
+     * - nothing else read here is written under the tracker monitor: entity state
+     *   belongs to its owner's tick, the island registry, the distance manager and
+     *   the runtime flags to Main, the arrival and portal flags to the Nether
+     *   transfer locks.
+     * The monitor ordered Main only after the island's previous flush, never after
+     * its running entity phase, so the entity reads were racy before as well.
+     * Without it the plain entity fields read here (position, removal, vehicle) are
+     * ordered only after the owner's last attach, so they can be older than that
+     * flush. Either staleness only makes Main skip one pass, as the locked check
+     * also did when it ran before the entity phase that changed them: the owner's
+     * flush revalidates under the monitor every tick, and after a detach Main's
+     * next pass takes the full route.
+     */
+    public static boolean ownerPublishesForMainPass(IslandRegistry.PIsland owner,
+                                                    int stateReadAfterOwner,
+                                                    Entity entity) {
+        return stateReadAfterOwner == IslandTrackedEntityAccess.TRACKING_ACTIVE
+                && entity != null && !(entity instanceof ServerPlayer) && physicalMain(entity)
+                && ownerKeepsPublication(owner, entity);
+    }
+
+    /** Both checks' entity half: route would re-attach {@code owner}, which publishes. */
+    private static boolean ownerKeepsPublication(IslandRegistry.PIsland owner, Entity entity) {
+        if (arrivalPending(entity)) return false;
+        RegionizedServer runtime = runtime(entity);
+        return runtime != null && runtime.asyncActive
+                && !runtime.trackingTopologyTransitionOpenOnMain()
+                && runtime.islandOwnerOfChunk(entity.chunkPosition().pack()) == owner
+                && eligibleNonPlayer(entity, owner);
     }
 
     /** Called under the exact tracker monitor immediately before original sendChanges. */

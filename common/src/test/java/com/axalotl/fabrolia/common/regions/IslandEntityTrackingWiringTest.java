@@ -39,6 +39,7 @@ import static com.axalotl.fabrolia.common.testsupport.TestAsm.callCountByName;
 import static com.axalotl.fabrolia.common.testsupport.TestAsm.callIndex;
 import static com.axalotl.fabrolia.common.testsupport.TestAsm.callIndexAfter;
 import static com.axalotl.fabrolia.common.testsupport.TestAsm.callIndexByNameAfter;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.calls;
 import static com.axalotl.fabrolia.common.testsupport.TestAsm.covers;
 import static com.axalotl.fabrolia.common.testsupport.TestAsm.field;
 import static com.axalotl.fabrolia.common.testsupport.TestAsm.fieldCount;
@@ -1164,21 +1165,24 @@ class IslandEntityTrackingWiringTest {
                             ? "L" + distance + ";inEntityTickingRange(J)Z"
                             : "L" + SERVER_ENTITY + ";sendChanges()V",
                     annotationValue(at, "target"));
-            int check = callIndex(wrapper, TRACKING, "islandPublishesForMainPass");
+            // The range read asks the monitor-free check, the rarer routed call the locked one.
+            String asked = wrapper == rangeWrapper ? "ownerPublishesForMainPass" : "islandPublishesForMainPass";
+            String other = wrapper == rangeWrapper ? "islandPublishesForMainPass" : "ownerPublishesForMainPass";
+            int check = callIndex(wrapper, TRACKING, asked);
             int original = callIndex(wrapper, operation, "call");
             assertTrue(check >= 0 && original > check && hasBranchBetween(wrapper, check, original),
                     wrapper.name + " may call the original only when no island publishes");
-            assertEquals(1, callCount(wrapper, TRACKING, "islandPublishesForMainPass"));
+            assertEquals(1, callCount(wrapper, TRACKING, asked));
+            assertEquals(0, callCount(wrapper, TRACKING, other));
             assertEquals(1, callCount(wrapper, operation, "call"));
         }
         int ownerRead = fieldIndex(rangeWrapper, Opcodes.GETFIELD, TRACKED_ENTITY_MIXIN,
                 "fabrolia$islandTrackingOwner");
-        int ownerCheck = callIndex(rangeWrapper, TRACKING, "islandPublishesForMainPass");
+        int ownerCheck = callIndex(rangeWrapper, TRACKING, "ownerPublishesForMainPass");
         assertTrue(ownerRead >= 0 && ownerCheck > ownerRead
                         && hasBranchBetween(rangeWrapper, ownerRead, ownerCheck),
-                "a tracker without an island owner keeps vanilla's range read without the monitor");
-        AbstractInsnNode branch = nextReal(rangeWrapper.instructions.get(
-                callIndex(rangeWrapper, TRACKING, "islandPublishesForMainPass")));
+                "a tracker without an island owner keeps vanilla's range read");
+        AbstractInsnNode branch = nextReal(rangeWrapper.instructions.get(ownerCheck));
         AbstractInsnNode answer = nextReal(branch);
         assertTrue(branch instanceof JumpInsnNode jump && jump.getOpcode() == Opcodes.IFEQ
                         && answer != null && answer.getOpcode() == Opcodes.ICONST_0
@@ -1187,10 +1191,143 @@ class IslandEntityTrackingWiringTest {
     }
 
     @Test
+    void theRangeReadCheckReadsTheOwnerBeforeTheStateWithoutTheMonitor() throws Exception {
+        // ownerPublishesForMainPass answers what the locked check answers at the owner read:
+        // the owner is one read of a field only the synchronized setter writes (pinned in
+        // theTrackerOwnerNamesOnlyAnIslandWhoseCadenceSetHoldsIt), and the state, read after
+        // it, only goes from ACTIVE to RETIRED, so ACTIVE then was ACTIVE at the owner read.
+        ClassNode mixin = readClass(TRACKED_ENTITY_MIXIN);
+        for (String name : List.of("fabrolia$islandTrackingOwner", "fabrolia$islandTrackingState")) {
+            FieldNode declared = field(mixin, name);
+            assertTrue((declared.access & Opcodes.ACC_VOLATILE) != 0, name + " is read without the monitor");
+            assertTrue((declared.access & Opcodes.ACC_PRIVATE) != 0, name + " is written only by the mixin");
+        }
+        String operation = "com/llamalad7/mixinextras/injector/wrapoperation/Operation";
+        MethodNode range = method(mixin, "fabrolia$islandPublishedBeforeRangeRead",
+                "(Ljava/lang/Object;JL" + operation + ";)Z");
+        assertEquals(1, fieldCount(range, Opcodes.GETFIELD, TRACKED_ENTITY_MIXIN, "fabrolia$islandTrackingOwner"));
+        assertEquals(1, fieldCount(range, Opcodes.GETFIELD, TRACKED_ENTITY_MIXIN, "fabrolia$islandTrackingState"));
+        int owner = fieldIndex(range, Opcodes.GETFIELD, TRACKED_ENTITY_MIXIN, "fabrolia$islandTrackingOwner");
+        int state = fieldIndex(range, Opcodes.GETFIELD, TRACKED_ENTITY_MIXIN, "fabrolia$islandTrackingState");
+        String checkDesc = "(L" + P_ISLAND + ";ILnet/minecraft/world/entity/Entity;)Z";
+        int check = callIndex(range, TRACKING, "ownerPublishesForMainPass", checkDesc);
+        assertTrue(owner >= 0 && state > owner && check > state, "the owner is read before the state");
+        // The owner passed is the one read: stored once and loaded as the first argument,
+        // right before this tracker's state.
+        AbstractInsnNode store = nextReal(range.instructions.get(owner));
+        assertTrue(store instanceof VarInsnNode kept && kept.getOpcode() == Opcodes.ASTORE,
+                "the owner read is kept in a local");
+        int slot = ((VarInsnNode) store).var;
+        int stores = 0;
+        for (AbstractInsnNode insn : range.instructions) {
+            if (insn instanceof VarInsnNode local && local.var == slot && local.getOpcode() == Opcodes.ASTORE) stores++;
+        }
+        assertEquals(1, stores, "the owner local is never reassigned");
+        AbstractInsnNode receiver = previousReal(range.instructions.get(state));
+        AbstractInsnNode first = previousReal(receiver);
+        assertTrue(receiver instanceof VarInsnNode self && self.getOpcode() == Opcodes.ALOAD && self.var == 0
+                        && first instanceof VarInsnNode load && load.getOpcode() == Opcodes.ALOAD
+                        && load.var == slot,
+                "the check gets the owner read, then this tracker's state");
+        ClassNode tracking = readClass(TRACKING);
+        MethodNode unlocked = method(tracking, "ownerPublishesForMainPass", checkDesc);
+        assertTrue((unlocked.access & Opcodes.ACC_STATIC) != 0);
+        // Its own conditions come before the shared entity half: ACTIVE (0, so IFNE on the
+        // state parameter), no player, and physical Main, the only thread whose owner writes
+        // inside one hold can pass through an island and back (its own, never read here).
+        assertEquals(0, IslandTrackedEntityAccess.TRACKING_ACTIVE);
+        AbstractInsnNode head = unlocked.instructions.getFirst();
+        while (head != null && head.getOpcode() < 0) head = head.getNext();
+        assertTrue(head instanceof VarInsnNode stateLoad && stateLoad.getOpcode() == Opcodes.ILOAD
+                        && stateLoad.var == 1 && nextReal(head).getOpcode() == Opcodes.IFNE,
+                "the check leaves first unless the state read after the owner is ACTIVE");
+        int notPlayer = typeIndex(unlocked, Opcodes.INSTANCEOF, "net/minecraft/server/level/ServerPlayer");
+        int onMain = callIndex(unlocked, TRACKING, "physicalMain");
+        int shared = callIndex(unlocked, TRACKING, "ownerKeepsPublication");
+        assertTrue(notPlayer >= 0 && onMain > notPlayer && shared > onMain,
+                "players and other threads leave before the entity half");
+        // Both checks share the one entity half, so neither gains a condition alone.
+        assertEquals(1, callCount(unlocked, TRACKING, "ownerKeepsPublication"));
+        assertEquals(1, callCount(method(tracking, "islandPublishesForMainPass"), TRACKING,
+                "ownerKeepsPublication"));
+        // No monitor and no tracker accessor (the mixin's accessors are synchronized) in the
+        // wrapper, the check, or any method of this class the check reaches.
+        List<MethodNode> reached = reachableWithin(tracking, unlocked);
+        List<String> reachedNames = reached.stream().map(m -> m.name).toList();
+        assertTrue(reachedNames.containsAll(List.of("ownerKeepsPublication", "physicalMain", "arrivalPending",
+                        "runtime", "eligibleNonPlayer", "islandCompatibleNonPlayer", "portalDeparturePending",
+                        "mainOwnedEntityType")), "reached: " + reachedNames);
+        List<MethodNode> lockFree = new ArrayList<>(reached);
+        lockFree.add(range);
+        for (MethodNode checked : lockFree) {
+            assertEquals(0, opcodeCount(checked, Opcodes.MONITORENTER), checked.name);
+            assertEquals(0, checked.access & Opcodes.ACC_SYNCHRONIZED, checked.name);
+            for (MethodInsnNode call : calls(checked)) {
+                assertFalse(call.owner.equals(TRACKER_ACCESS) || call.owner.equals(TRACKED_ENTITY_MIXIN),
+                        checked.name + " calls " + call.name);
+            }
+        }
+        // The arrival and portal flags it reads are volatile, and the classes that take a
+        // tracker monitor never write them.
+        assertTrue((field(readClass("com/axalotl/fabrolia/common/regions/EntityTickLease"), "arrivalPending")
+                .access & Opcodes.ACC_VOLATILE) != 0, "arrival flag read without its lock");
+        assertTrue((field(readClass("com/axalotl/fabrolia/common/mixin/entity/EntityMixin"),
+                "fabrolia$portalPending").access & Opcodes.ACC_VOLATILE) != 0, "portal flag read without its lock");
+        for (String holder : List.of(TRACKING, TRACKED_ENTITY_MIXIN, SERVER_ENTITY_MIXIN)) {
+            for (MethodNode m : readClass(holder).methods) {
+                for (MethodInsnNode call : calls(m)) {
+                    assertFalse(call.name.equals("setArrivalPending") || call.name.equals("fabrolia$setPortalPending"),
+                            holder + "." + m.name + " writes a flag the unlocked check reads");
+                }
+            }
+        }
+
+        // The state goes only from ACTIVE (0, also the default) to RETIRED: across common its
+        // only writes are the constructor injection's ACTIVE and the deactivation's RETIRED,
+        // and no class names either field as a string (reflection, VarHandle).
+        List<String> writes = new ArrayList<>();
+        List<String> named = new ArrayList<>();
+        List<String> initCalls = new ArrayList<>();
+        for (ClassNode type : commonMainClasses()) {
+            String simple = type.name.substring(type.name.lastIndexOf('/') + 1);
+            for (MethodNode m : type.methods) {
+                for (AbstractInsnNode insn : m.instructions) {
+                    if (insn instanceof FieldInsnNode f && f.getOpcode() == Opcodes.PUTFIELD
+                            && f.name.equals("fabrolia$islandTrackingState")) {
+                        writes.add(simple + "." + m.name + ":" + previousReal(insn).getOpcode());
+                    } else if (insn instanceof LdcInsnNode ldc && ldc.cst instanceof String text
+                            && (text.equals("fabrolia$islandTrackingState")
+                            || text.equals("fabrolia$islandTrackingOwner"))) {
+                        named.add(simple + "." + m.name);
+                    } else if (insn instanceof MethodInsnNode call
+                            && call.name.equals("fabrolia$initializeIslandTrackingState")) {
+                        initCalls.add(simple + "." + m.name);
+                    }
+                }
+            }
+        }
+        writes.sort(null);
+        assertEquals(List.of("ChunkMapTrackedEntityMixin.fabrolia$deactivateIslandTracking:" + Opcodes.ICONST_1,
+                "ChunkMapTrackedEntityMixin.fabrolia$initializeIslandTrackingState:" + Opcodes.ICONST_0), writes);
+        assertEquals(List.of(), named);
+        assertEquals(List.of(), initCalls, "only the constructor injection writes ACTIVE, never a later call");
+        AnnotationNode inject = annotation(method(mixin, "fabrolia$initializeIslandTrackingState"),
+                "Lorg/spongepowered/asm/mixin/injection/Inject;");
+        assertNotNull(inject);
+        assertTrue(annotationValue(inject, "method") instanceof List<?> targets && targets.size() == 1
+                        && String.valueOf(targets.getFirst()).startsWith("<init>("),
+                "ACTIVE is written only while the tracker is constructed");
+        assertEquals("RETURN", annotationValue(firstNestedAnnotation(inject, "at"), "value"));
+    }
+
+    @Test
     void theTrackerOwnerNamesOnlyAnIslandWhoseCadenceSetHoldsIt() throws Exception {
-        // islandPublishesForMainPass relies on this instead of probing the owner's set.
-        MethodNode pass = method(readClass(TRACKING), "islandPublishesForMainPass");
-        assertEquals(0, callCountByName(pass, "contains"));
+        // Main's pass checks rely on this instead of probing the owner's set.
+        ClassNode trackingClass = readClass(TRACKING);
+        for (String check : List.of("islandPublishesForMainPass", "ownerPublishesForMainPass",
+                "ownerKeepsPublication")) {
+            assertEquals(0, callCountByName(method(trackingClass, check), "contains"), check);
+        }
         String tracking = commonRegionsSource("IslandEntityTracking.java");
         assertEquals(2, occurrences(tracking, "fabrolia$setIslandTrackingOwner("));
         String attach = section(tracking, "private static void attachCadence(",
@@ -1563,6 +1700,21 @@ class IslandEntityTrackingWiringTest {
     }
 
     /** Every class of common's main output (the Gradle main-class directory). */
+    /** {@code start} and every method of {@code owner} it reaches through direct calls. */
+    private static List<MethodNode> reachableWithin(ClassNode owner, MethodNode start) {
+        List<MethodNode> reached = new ArrayList<>(List.of(start));
+        for (int i = 0; i < reached.size(); i++) {
+            for (MethodInsnNode call : calls(reached.get(i))) {
+                if (!call.owner.equals(owner.name)) continue;
+                MethodNode target = owner.methods.stream()
+                        .filter(m -> m.name.equals(call.name) && m.desc.equals(call.desc))
+                        .findFirst().orElseThrow(() -> new AssertionError("missing " + call.name + call.desc));
+                if (!reached.contains(target)) reached.add(target);
+            }
+        }
+        return reached;
+    }
+
     private static List<ClassNode> commonMainClasses() throws Exception {
         Path classes = Path.of(IslandTrackedEntityAccess.class.getProtectionDomain()
                 .getCodeSource().getLocation().toURI());
