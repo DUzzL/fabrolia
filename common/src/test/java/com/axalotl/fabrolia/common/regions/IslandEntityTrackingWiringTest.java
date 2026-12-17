@@ -1261,6 +1261,89 @@ class IslandEntityTrackingWiringTest {
         assertEquals(List.of("java/lang/Iterable"), casts, "the topology snapshot only reads the cadence sets");
     }
 
+    @Test
+    void publicationSkipsOnlySuccessBodiesThatWouldDoNothing() throws Exception {
+        ClassNode tracking = readClass(TRACKING);
+        String persistent = "requiresPersistentMainPublisher";
+        String persistentDesc = "(Lnet/minecraft/world/entity/Entity;)Z";
+        String runBody = "runSuccessBodyIfHealthy";
+        String runnable = "(Ljava/lang/Runnable;)V";
+
+        // The cadence body changes state only after its persistent-publisher read.
+        MethodNode entered = method(tracking, "finishMainPublicationEntered",
+                "(L" + TRACKER_ACCESS + ";)V");
+        int enteredCheck = callIndex(entered, TRACKING, persistent, persistentDesc);
+        assertEquals(1, callCount(entered, TRACKING, persistent));
+        for (String effect : List.of("attach", "detach")) {
+            assertTrue(enteredCheck >= 0 && callIndex(entered, TRACKING, effect) > enteredCheck,
+                    effect + " follows the body's persistent-publisher read");
+        }
+        AbstractInsnNode enteredSkip = nextReal(entered.instructions.get(enteredCheck));
+        assertTrue(enteredSkip instanceof JumpInsnNode jump && jump.getOpcode() == Opcodes.IFNE,
+                "a false persistent-publisher read leaves the body");
+        AbstractInsnNode exit = nextReal(enteredSkip);
+        while (exit != null && exit.getOpcode() != Opcodes.RETURN) {
+            assertTrue(exit.getOpcode() == Opcodes.ALOAD || exit.getOpcode() == Opcodes.MONITOREXIT,
+                    "only the monitor exit runs before the body's no-publisher return");
+            exit = nextReal(exit);
+        }
+        assertNotNull(exit);
+        MethodNode finish = method(tracking, "finishMainPublication", "(Ljava/lang/Object;)V");
+        int crossing = callIndex(finish, "java/lang/ThreadLocal", "get");
+        int check = callIndex(finish, TRACKING, persistent, persistentDesc);
+        int body = callIndex(finish, REGION_SCHEDULER, runBody, runnable);
+        assertTrue(crossing >= 0 && check > crossing && body > check);
+        assertEquals(1, callCount(finish, TRACKING, persistent));
+        AbstractInsnNode skip = nextReal(finish.instructions.get(check));
+        assertTrue(skip instanceof JumpInsnNode jump && jump.getOpcode() == Opcodes.IFNE
+                        && nextReal(jump).getOpcode() == Opcodes.RETURN
+                        && instructionIndex(finish, jump.label) < body,
+                "an entity without a persistent Main publisher returns before the admission");
+
+        // The commit body returns before any effect when nothing is staged.
+        MethodNode commit = method(readClass(TRACKED_ENTITY_MIXIN),
+                "fabrolia$commitIslandPairings", "()V");
+        int bulk = fieldIndex(commit, Opcodes.GETFIELD, TRACKED_ENTITY_MIXIN,
+                "fabrolia$pendingBulkPairingRefresh");
+        int empty = callIndex(commit, PENDING_QUEUE, "isEmpty");
+        int noWork = opcodeIndex(commit, Opcodes.RETURN);
+        assertTrue(bulk >= 0 && empty > bulk && noWork > empty
+                        && previousRealOpcode(commit, noWork) == Opcodes.IFEQ,
+                "the commit's first return is its nothing-staged exit");
+        for (int index = 0; index < noWork; index++) {
+            AbstractInsnNode instruction = commit.instructions.get(index);
+            assertFalse(instruction.getOpcode() == Opcodes.PUTFIELD
+                            || index != empty && instruction.getOpcode() >= Opcodes.INVOKEVIRTUAL
+                            && instruction.getOpcode() <= Opcodes.INVOKEDYNAMIC,
+                    "nothing before the nothing-staged exit writes or calls out");
+        }
+        // The tail enters it only with staged membership: hasPendingIslandPairings
+        // reads the same two fields under the monitor the caller holds.
+        MethodNode hasPending = method(readClass(TRACKED_ENTITY_MIXIN),
+                "fabrolia$hasPendingIslandPairings", "()Z");
+        assertTrue((hasPending.access & Opcodes.ACC_SYNCHRONIZED) != 0
+                        && fieldIndex(hasPending, Opcodes.GETFIELD, TRACKED_ENTITY_MIXIN,
+                        "fabrolia$pendingBulkPairingRefresh") >= 0
+                        && callIndex(hasPending, PENDING_QUEUE, "isEmpty") >= 0,
+                "the tail's guard reads the two fields of the commit's nothing-staged exit");
+        MethodNode publishAndPair = method(tracking, "publishAndPairUnderTrackerLock",
+                "(L" + TRACKER_ACCESS + ";L" + TRACKING + "$MainTrackingTask;)Z");
+        int publish = callIndex(publishAndPair, TRACKING, "publishUnderTrackerLock");
+        int pending = callIndexAfter(publishAndPair, TRACKER_ACCESS,
+                "fabrolia$hasPendingIslandPairings", "()Z", publish);
+        int commitBody = callIndexAfter(publishAndPair, REGION_SCHEDULER, runBody, runnable, pending);
+        int cadence = callIndexAfter(publishAndPair, TRACKING, "finishMainPublication",
+                "(Ljava/lang/Object;)V", commitBody);
+        AbstractInsnNode gate = nextReal(publishAndPair.instructions.get(pending));
+        assertTrue(publish >= 0 && pending > publish && commitBody > pending && cadence > commitBody
+                        && gate instanceof JumpInsnNode jump && jump.getOpcode() == Opcodes.IFEQ
+                        && instructionIndex(publishAndPair, jump.label) > commitBody
+                        && instructionIndex(publishAndPair, jump.label) < cadence,
+                "only staged membership enters the commit body");
+        assertEquals(1, callCount(publishAndPair, TRACKER_ACCESS, "fabrolia$hasPendingIslandPairings"));
+        assertEquals(1, callCount(publishAndPair, REGION_SCHEDULER, runBody));
+    }
+
     /** The first instruction that consumes a loaded value: a call's name, or how it escapes. */
     private static String firstUse(AbstractInsnNode load) {
         for (AbstractInsnNode next = nextReal(load); next != null; next = nextReal(next)) {

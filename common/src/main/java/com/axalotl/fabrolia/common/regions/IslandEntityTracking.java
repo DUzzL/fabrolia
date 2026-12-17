@@ -1494,7 +1494,10 @@ public final class IslandEntityTracking {
         if (continuation != null ? continuation.deferToArrivalLocked()
                 : deferPendingArrival(tracker, tracker.fabrolia$trackedEntity())) return false;
         boolean published = publishUnderTrackerLock(tracker);
-        if (published || tracker.fabrolia$hasPendingIslandPairings()) {
+        // The commit body returns at once when nothing is staged, and this
+        // thread holds the monitor every staging write takes, so only staged
+        // membership enters it.
+        if (tracker.fabrolia$hasPendingIslandPairings()) {
             // A false result on a live tracker is the exact hard-clock duplicate:
             // this tick's earlier successful body already refreshed ServerEntity's
             // cache. Membership accepted after that refresh still owns a terminal
@@ -1794,6 +1797,11 @@ public final class IslandEntityTracking {
         // let the recursive ServerEntity wrapper detach or arm a persistent
         // Main clock from the player's post-physics spatial owner.
         if (POST_PHYSICS_CROSSING_PUBLISHING.get() == tracker) return;
+        // The entered body changes state only for an entity with a persistent
+        // Main publisher. Both callers hold the tracker monitor and the check is
+        // the body's own side-effect-free read, so an entity without one skips
+        // the admission; the next success body still observes a fatal.
+        if (!requiresPersistentMainPublisher(tracker.fabrolia$trackedEntity())) return;
         RegionScheduler.runSuccessBodyIfHealthy(
                 () -> finishMainPublicationEntered(tracker));
     }
