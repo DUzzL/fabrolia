@@ -166,9 +166,8 @@ public final class IslandEntityTracking {
                 detach(tracker);
                 return mainRouteOrSchedule(tracker, entity, runtime);
             }
-            // VMP refreshes a zero-view tracker immediately before updatePlayer.
-            // Suppress that Main read too: one island-tail publication refreshes
-            // the codec/metadata cache, then detaches again if no pairing arrived.
+            // Also VMP's refresh of a zero-view tracker immediately before
+            // updatePlayer: the island tail refreshes the codec/metadata cache.
             attach(tracker, island);
             return Route.ISLAND;
         } finally {
@@ -597,9 +596,13 @@ public final class IslandEntityTracking {
         }
     }
 
-    /** Stop the persistent L-clock when the final viewer leaves. */
+    /**
+     * Stop a player's persistent L-clock when its final viewer leaves. Other
+     * trackers keep theirs without viewers; the owner tail detaches them once
+     * they leave the clock's envelope.
+     */
     public static void unregisterIfIdle(IslandTrackedEntityAccess tracker) {
-        if (tracker == null) return;
+        if (tracker == null || !(tracker.fabrolia$trackedEntity() instanceof ServerPlayer)) return;
         synchronized (tracker) {
             if (tracker.fabrolia$hasIslandTrackingViewers()
                     || tracker.fabrolia$hasPendingIslandPairings()) return;
@@ -905,12 +908,13 @@ public final class IslandEntityTracking {
             }
             boolean portal = portalDeparturePending(entity.getRootVehicle())
                     || portalDeparturePending(entity);
-            // A persistent publication clock needs ticking range (or a portal
-            // hold); staged membership alone may also commit at the island tail
-            // outside ticking range (membershipIslandOwned).
-            boolean clocked = (hasViewers || hasPending)
-                    && (eligibleNonPlayer(entity, current)
-                    || portal && islandCompatibleNonPlayer(entity, current));
+            // A persistent publication clock needs ticking range, with or without
+            // viewers (or a portal hold of a watched tracker); staged membership
+            // alone may also commit at the island tail outside ticking range
+            // (membershipIslandOwned).
+            boolean clocked = eligibleNonPlayer(entity, current)
+                    || (hasViewers || hasPending)
+                    && portal && islandCompatibleNonPlayer(entity, current);
             if (clocked || hasPending && membershipIslandOwned(entity, current)) {
                 attach(tracker, current);
             } else {
@@ -1030,13 +1034,10 @@ public final class IslandEntityTracking {
                 scheduleMainPublication(tracker);
                 return false;
             }
-            boolean published = publishAndPairUnderTrackerLock(tracker);
-            if (published && !tracker.fabrolia$hasIslandTrackingViewers()
-                    && !tracker.fabrolia$hasPendingIslandPairings()) {
-                // One-shot zero-view cache refresh (VMP tickAlways parity).
-                detach(tracker);
-            }
-            return published;
+            // An unwatched tracker stays on this clock as well: vanilla 26.4
+            // publishes every tracker in entity-ticking range every tick
+            // (ChunkMap.sendEntityChanges), with or without viewers.
+            return publishAndPairUnderTrackerLock(tracker);
         }
     }
 
