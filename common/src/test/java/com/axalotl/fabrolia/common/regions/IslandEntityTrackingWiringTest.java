@@ -79,6 +79,8 @@ class IslandEntityTrackingWiringTest {
     private static final String PENDING_PAIRING =
             "com/axalotl/fabrolia/common/regions/IslandPendingPairing";
     private static final String PAIRING_INTENT = PENDING_PAIRING + "$Intent";
+    /** One thread's publication and commit markers: a region worker's field, a ThreadLocal elsewhere. */
+    private static final String SCOPE = TRACKING + "$TrackingScope";
     /** Identity-keyed, insertion-ordered: O(1) per-viewer coalescing with FIFO commit. */
     private static final String PENDING_QUEUE =
             "com/axalotl/fabrolia/common/regions/IslandPairingQueue";
@@ -365,7 +367,7 @@ class IslandEntityTrackingWiringTest {
                 "only retirement or a normally returned bulk commit may consume the bit");
         assertEquals(2, callCount(entryBody, TRACKING,
                         "commitPairingInAdmittedBody"),
-                "desired-PRESENT and desired-ABSENT both use the admitted commit ThreadLocal");
+                "desired-PRESENT and desired-ABSENT both use the admitted commit scope");
         assertEquals(0, callCount(entryBody, "java/util/Set", "contains"),
                 "a failed pairing body must escape without rollback publication work");
         List<MethodNode> retryBodies = tracker.methods.stream()
@@ -676,9 +678,13 @@ class IslandEntityTrackingWiringTest {
                         && fieldCount(route, Opcodes.GETSTATIC, TRACKING + "$Route", "ISLAND") >= 2
                         && fieldCount(route, Opcodes.GETSTATIC, TRACKING + "$Route", "DROP") >= 3,
                 "route must retain distinct physical-Main, island, and stale/no-viewer outcomes");
-        assertEquals(1, fieldCount(route, Opcodes.GETSTATIC, TRACKING, "PUBLISHING"),
+        assertEquals(1, fieldCount(route, Opcodes.GETFIELD, SCOPE, "publishing"),
                 "recursive island publication must re-enter the original under one bypass");
-        int pairingCommit = fieldIndexAfter(route, Opcodes.GETSTATIC, TRACKING, "PAIRING_COMMIT", state);
+        assertEquals(1, callCount(route, TRACKING, "scope"),
+                "route reads the thread's markers through one scope lookup");
+        assertEquals(0, callCount(route, "java/lang/ThreadLocal", "get"),
+                "a region worker reads its markers from its own field, not a ThreadLocal per check");
+        int pairingCommit = fieldIndexAfter(route, Opcodes.GETFIELD, SCOPE, "commitTracker", state);
         int commitIntent = callIndexAfter(route, PENDING_PAIRING, "intent",
                 "()L" + PAIRING_INTENT + ";", pairingCommit);
         int removeIntent = fieldIndexAfter(route, Opcodes.GETSTATIC, PAIRING_INTENT, "REMOVE", commitIntent);
@@ -688,7 +694,7 @@ class IslandEntityTrackingWiringTest {
                         && activeOwnerHandoff > pairingDrop,
                 "ADD/REVALIDATE re-entry drops VMP's redundant refresh, while REMOVE is "
                         + "allowed to reach the transformed removal body");
-        int bulkCommitMarker = fieldIndexAfter(route, Opcodes.GETSTATIC, TRACKING, "BULK_PAIRING_COMMIT", pairingDrop);
+        int bulkCommitMarker = fieldIndexAfter(route, Opcodes.GETFIELD, SCOPE, "bulkCommit", pairingDrop);
         int bulkCommitDrop = fieldIndexAfter(route, Opcodes.GETSTATIC, TRACKING + "$Route", "DROP", bulkCommitMarker);
         assertTrue(bulkCommitMarker > pairingDrop && bulkCommitDrop > bulkCommitMarker
                         && activeOwnerHandoff > bulkCommitDrop,
@@ -862,11 +868,9 @@ class IslandEntityTrackingWiringTest {
 
         MethodNode beginPublication = method(tracking, "beginMainPublication",
                 "(Ljava/lang/Object;Lnet/minecraft/world/entity/Entity;)Z");
-        int beginPublishing = fieldIndexAfter(beginPublication, Opcodes.GETSTATIC, TRACKING, "POST_PHYSICS_CROSSING_PUBLISHING", -1);
-        int beginPublishingGet = callIndexAfter(beginPublication,
-                "java/lang/ThreadLocal", "get", "()Ljava/lang/Object;", beginPublishing);
+        int beginPublishing = fieldIndexAfter(beginPublication, Opcodes.GETFIELD, SCOPE, "crossing", -1);
         int beginBypassBranch = opcodeIndexAfter(beginPublication,
-                Opcodes.IF_ACMPNE, beginPublishingGet);
+                Opcodes.IF_ACMPNE, beginPublishing);
         int beginBypassReturn = opcodeIndexAfter(beginPublication,
                 Opcodes.IRETURN, beginBypassBranch);
         int beginRuntime = callIndexAfter(beginPublication, TRACKING, "runtime",
@@ -880,8 +884,7 @@ class IslandEntityTrackingWiringTest {
                 persistentPublisher);
         int exactStamp = callIndexAfter(beginPublication, TRACKER_ACCESS,
                 "fabrolia$tryBeginMainTrackingPublication", "(I)Z", serverTick);
-        assertTrue(beginPublishing >= 0 && beginPublishingGet > beginPublishing
-                        && beginBypassBranch > beginPublishingGet
+        assertTrue(beginPublishing >= 0 && beginBypassBranch > beginPublishing
                         && beginBypassReturn > beginBypassBranch
                         && beginRuntime > beginBypassReturn
                         && persistentPublisher > beginRuntime
@@ -951,8 +954,8 @@ class IslandEntityTrackingWiringTest {
 
         MethodNode isBulkCommit = method(tracking, "isBulkPairingCommit",
                 "(L" + TRACKER_ACCESS + ";)Z");
-        assertEquals(1, fieldCount(isBulkCommit, Opcodes.GETSTATIC, TRACKING, "BULK_PAIRING_COMMIT"));
-        assertEquals(1, callCount(isBulkCommit, "java/lang/ThreadLocal", "get"));
+        assertEquals(1, fieldCount(isBulkCommit, Opcodes.GETFIELD, SCOPE, "bulkCommit"));
+        assertEquals(1, callCount(isBulkCommit, TRACKING, "scope"));
         assertTrue(referenceCompareCount(isBulkCommit) >= 1,
                 "bulk bypass authenticates the exact tracker identity");
 
@@ -960,22 +963,24 @@ class IslandEntityTrackingWiringTest {
                 "(L" + TRACKER_ACCESS + ";Ljava/lang/Runnable;)V");
         int bulkLockProof = callIndex(bulkCommitScope, "java/lang/Thread", "holdsLock",
                 "(Ljava/lang/Object;)Z");
-        int bulkEnter = callIndex(bulkCommitScope, "java/lang/ThreadLocal", "set", null);
+        int bulkEnter = fieldIndex(bulkCommitScope, Opcodes.PUTFIELD, SCOPE, "bulkCommit");
         int bulkBody = callIndex(bulkCommitScope, REGION_SCHEDULER,
                 "runSuccessBodyIfHealthy", "(Ljava/lang/Runnable;)V");
-        int bulkLeave = callIndex(bulkCommitScope, "java/lang/ThreadLocal", "remove", "()V");
+        int bulkLeave = fieldIndexAfter(bulkCommitScope, Opcodes.PUTFIELD, SCOPE, "bulkCommit", bulkBody);
         assertTrue(bulkLockProof >= 0 && bulkEnter > bulkLockProof
                         && bulkBody > bulkEnter && bulkLeave > bulkBody,
                 "BulkPairingCommit must hold the exact tracker across transformed updatePlayers");
-        assertEquals(2, callCount(bulkCommitScope, "java/lang/ThreadLocal", "get"),
-                "bulk commit rejects nesting with both bulk and per-player commit scopes");
-        assertEquals(1, callCount(bulkCommitScope, "java/lang/ThreadLocal", "remove"),
+        assertEquals(1, fieldCount(bulkCommitScope, Opcodes.GETFIELD, SCOPE, "bulkCommit"),
+                "bulk commit rejects nesting with a bulk commit");
+        assertEquals(1, fieldCount(bulkCommitScope, Opcodes.GETFIELD, SCOPE, "commitTracker"),
+                "bulk commit rejects nesting with a per-player commit");
+        assertEquals(2, fieldCount(bulkCommitScope, Opcodes.PUTFIELD, SCOPE, "bulkCommit"),
                 "the unified cleanup edge clears the bulk bypass after either outcome");
 
         MethodNode exactCommit = method(tracking, "isPairingCommit",
                 "(L" + TRACKER_ACCESS
                         + ";Lnet/minecraft/server/level/ServerPlayer;)Z");
-        assertEquals(1, fieldCount(exactCommit, Opcodes.GETSTATIC, TRACKING, "PAIRING_COMMIT"));
+        assertEquals(1, fieldCount(exactCommit, Opcodes.GETFIELD, SCOPE, "commitTracker"));
         assertEquals(1, callCount(exactCommit, PENDING_PAIRING, "intent"));
         assertEquals(1, fieldCount(exactCommit, Opcodes.GETSTATIC, PAIRING_INTENT, "REMOVE"),
                 "only desired-PRESENT may re-enter updatePlayer");
@@ -1417,7 +1422,7 @@ class IslandEntityTrackingWiringTest {
         }
         assertNotNull(exit);
         MethodNode finish = method(tracking, "finishMainPublication", "(Ljava/lang/Object;)V");
-        int crossing = callIndex(finish, "java/lang/ThreadLocal", "get");
+        int crossing = fieldIndex(finish, Opcodes.GETFIELD, SCOPE, "crossing");
         int check = callIndex(finish, TRACKING, persistent, persistentDesc);
         int body = callIndex(finish, REGION_SCHEDULER, runBody, runnable);
         assertTrue(crossing >= 0 && check > crossing && body > check);

@@ -41,15 +41,9 @@ public final class IslandEntityTracking {
         INVALID
     }
 
-    private static final ThreadLocal<IslandTrackedEntityAccess> PUBLISHING =
-            new ThreadLocal<>();
-    /** Narrow override for one authenticated LATE_RUNNING spatial crossing. */
-    private static final ThreadLocal<IslandTrackedEntityAccess>
-            POST_PHYSICS_CROSSING_PUBLISHING = new ThreadLocal<>();
-    private static final ThreadLocal<PairingCommit> PAIRING_COMMIT =
-            ThreadLocal.withInitial(PairingCommit::new);
-    private static final ThreadLocal<IslandTrackedEntityAccess> BULK_PAIRING_COMMIT =
-            new ThreadLocal<>();
+    /** Scopes of threads that are not region workers (see {@link TrackingScope}). */
+    private static final ThreadLocal<TrackingScope> SCOPES =
+            ThreadLocal.withInitial(TrackingScope::new);
     /** Exact live ChunkMap tracker for a player's self-recipient publication. */
     private static final ConcurrentHashMap<IdentityKey<ServerPlayer>, IslandTrackedEntityAccess>
             PLAYER_TRACKERS = new ConcurrentHashMap<>();
@@ -58,11 +52,29 @@ public final class IslandEntityTracking {
             IdentityHashMap<ServerPlayer, ArrivalPairingWait>> ARRIVAL_PAIRINGS =
             new IdentityHashMap<>();
 
-    /** One non-nestable, synchronous scope per thread. Neither field may
-     * outlive the transformed update/remove callback, even on failure. */
-    private static final class PairingCommit {
-        IslandTrackedEntityAccess tracker;
-        IslandPendingPairing pending;
+    /**
+     * One thread's publication and pairing-commit markers. Each marker is set and
+     * cleared by one synchronous frame and never outlives it, even on failure. A
+     * region worker keeps its scope in a plain field ({@link RegionWorkerThread#trackingScope}):
+     * one island tracker publication reads these markers about nine times, and a
+     * ThreadLocal lookup per read showed in island worker CPU. Other threads use SCOPES.
+     */
+    static final class TrackingScope {
+        /** The tracker whose publication this thread runs ({@code publishHeld}). */
+        IslandTrackedEntityAccess publishing;
+        /** Narrow override for one authenticated LATE_RUNNING spatial crossing. */
+        IslandTrackedEntityAccess crossing;
+        /** The tracker whose bulk pairing refresh this thread commits. */
+        IslandTrackedEntityAccess bulkCommit;
+        /** The non-nestable staged pairing commit: its tracker and intent. Neither
+         * field may outlive the transformed update/remove callback. */
+        IslandTrackedEntityAccess commitTracker;
+        IslandPendingPairing commitPending;
+    }
+
+    private static TrackingScope scope() {
+        return Thread.currentThread() instanceof RegionWorkerThread worker
+                ? worker.trackingScope : SCOPES.get();
     }
 
     private IslandEntityTracking() {}
@@ -87,13 +99,13 @@ public final class IslandEntityTracking {
         // was refreshed above. Installed VMP's pre-add refresh is skipped whole
         // (skipsVmpPairingRefresh); any other sendChanges in this scope is the
         // same redundant refresh.
-        PairingCommit commit = PAIRING_COMMIT.get();
-        if (commit.tracker == tracker
-                && commit.pending.intent() != IslandPendingPairing.Intent.REMOVE) return Route.DROP;
-        if (BULK_PAIRING_COMMIT.get() == tracker) return Route.DROP;
+        TrackingScope scope = scope();
+        if (scope.commitTracker == tracker
+                && scope.commitPending.intent() != IslandPendingPairing.Intent.REMOVE) return Route.DROP;
+        if (scope.bulkCommit == tracker) return Route.DROP;
         if (entity == null || entity.isRemoved()) return Route.DROP;
         if (deferPendingArrival(tracker, entity)) return Route.DROP;
-        if (PUBLISHING.get() == tracker) return Route.MAIN;
+        if (scope.publishing == tracker) return Route.MAIN;
         RegionizedServer runtime = runtime(entity);
         if (runtime != null) runtime.enterTrackingTopologyRouting();
         try {
@@ -367,7 +379,7 @@ public final class IslandEntityTracking {
     }
 
     public static boolean isBulkPairingCommit(IslandTrackedEntityAccess tracker) {
-        return tracker != null && BULK_PAIRING_COMMIT.get() == tracker;
+        return tracker != null && scope().bulkCommit == tracker;
     }
 
     /**
@@ -378,10 +390,10 @@ public final class IslandEntityTracking {
      */
     public static boolean skipsVmpPairingRefresh(Object synchronizer) {
         if (!(synchronizer instanceof IslandTrackedEntityAccess tracker)) return false;
-        PairingCommit commit = PAIRING_COMMIT.get();
-        return commit.tracker == tracker
-                && commit.pending.intent() != IslandPendingPairing.Intent.REMOVE
-                || BULK_PAIRING_COMMIT.get() == tracker;
+        TrackingScope scope = scope();
+        return scope.commitTracker == tracker
+                && scope.commitPending.intent() != IslandPendingPairing.Intent.REMOVE
+                || scope.bulkCommit == tracker;
     }
 
     /** Caller owns the exact tracker monitor and has refreshed its cache. */
@@ -391,22 +403,18 @@ public final class IslandEntityTracking {
             throw new IllegalStateException(
                     "bulk pairing commit without exact tracker authority");
         }
-        if (BULK_PAIRING_COMMIT.get() != null || PAIRING_COMMIT.get().tracker != null) {
+        TrackingScope scope = scope();
+        if (scope.bulkCommit != null || scope.commitTracker != null) {
             throw new IllegalStateException("nested bulk island pairing commit");
         }
-        BULK_PAIRING_COMMIT.set(tracker);
+        scope.bulkCommit = tracker;
         Throwable failure = null;
         try {
             RegionScheduler.runSuccessBodyIfHealthy(body);
         } catch (Throwable thrown) {
             failure = RegionScheduler.publishFatalAndSelectWinner(thrown);
         }
-        try {
-            BULK_PAIRING_COMMIT.remove();
-        } catch (Throwable cleanup) {
-            failure = RegionScheduler.publishFatalAndSelectWinner(
-                    FailStops.mergeFailure(failure, cleanup));
-        }
+        scope.bulkCommit = null;
         if (failure != null) FailStops.<RuntimeException>rethrow(failure);
     }
 
@@ -503,27 +511,27 @@ public final class IslandEntityTracking {
     /** Exact re-entry marker for the staged transformed updatePlayer call. */
     public static boolean isPairingCommit(
             IslandTrackedEntityAccess tracker, ServerPlayer player) {
-        PairingCommit commit = PAIRING_COMMIT.get();
-        return tracker != null && commit.tracker == tracker
-                && commit.pending.intent() != IslandPendingPairing.Intent.REMOVE
-                && commit.pending.player() == player;
+        TrackingScope scope = scope();
+        return tracker != null && scope.commitTracker == tracker
+                && scope.commitPending.intent() != IslandPendingPairing.Intent.REMOVE
+                && scope.commitPending.player() == player;
     }
 
     /** Rechecks the captured listener immediately before vanilla/VMP re-entry. */
     public static boolean pairingCommitStillCurrent(
             IslandTrackedEntityAccess tracker, ServerPlayer player) {
-        PairingCommit commit = PAIRING_COMMIT.get();
-        return tracker != null && commit.tracker == tracker
-                && commit.pending.intent() != IslandPendingPairing.Intent.REMOVE
-                && commit.pending.matchesExactly(player);
+        TrackingScope scope = scope();
+        return tracker != null && scope.commitTracker == tracker
+                && scope.commitPending.intent() != IslandPendingPairing.Intent.REMOVE
+                && scope.commitPending.matchesExactly(player);
     }
 
     public static boolean isRemovalCommit(
             IslandTrackedEntityAccess tracker, ServerPlayer player) {
-        PairingCommit commit = PAIRING_COMMIT.get();
-        return tracker != null && commit.tracker == tracker
-                && commit.pending.intent() == IslandPendingPairing.Intent.REMOVE
-                && commit.pending.matchesRemovalPlayer(player);
+        TrackingScope scope = scope();
+        return tracker != null && scope.commitTracker == tracker
+                && scope.commitPending.intent() == IslandPendingPairing.Intent.REMOVE
+                && scope.commitPending.matchesRemovalPlayer(player);
     }
 
     /**
@@ -541,19 +549,19 @@ public final class IslandEntityTracking {
             throw new IllegalStateException(
                     "pairing commit without exact tracker authority");
         }
-        PairingCommit commit = PAIRING_COMMIT.get();
-        if (commit.tracker != null) {
+        TrackingScope scope = scope();
+        if (scope.commitTracker != null) {
             throw new IllegalStateException("nested island pairing commit");
         }
-        commit.pending = pending;
-        commit.tracker = tracker;
+        scope.commitPending = pending;
+        scope.commitTracker = tracker;
         try {
             body.run();
         } catch (Throwable thrown) {
             FailStops.<RuntimeException>rethrow(RegionScheduler.publishFatalAndSelectWinner(thrown));
         } finally {
-            commit.tracker = null;
-            commit.pending = null;
+            scope.commitTracker = null;
+            scope.commitPending = null;
         }
     }
 
@@ -1523,8 +1531,8 @@ public final class IslandEntityTracking {
 
     /**
      * Marks only the post-physics crossing re-entry as island-authenticated.
-     * Ordinary fallback/Main publications also use PUBLISHING and must retain
-     * their hard-clock dedupe/cadence behavior, so they cannot share this scope.
+     * Ordinary fallback/Main publications also set the publishing marker and must
+     * retain their hard-clock dedupe/cadence behavior, so they cannot share this one.
      */
     private static boolean publishCrossOwnerStateUnderTrackerLock(
             IslandTrackedEntityAccess tracker) {
@@ -1532,10 +1540,11 @@ public final class IslandEntityTracking {
             throw new IllegalStateException(
                     "cross-owner player publication without tracker lock");
         }
-        if (POST_PHYSICS_CROSSING_PUBLISHING.get() != null) {
+        TrackingScope scope = scope();
+        if (scope.crossing != null) {
             throw new IllegalStateException("nested post-physics crossing publication");
         }
-        POST_PHYSICS_CROSSING_PUBLISHING.set(tracker);
+        scope.crossing = tracker;
         Throwable failure = null;
         boolean published = false;
         try {
@@ -1543,12 +1552,7 @@ public final class IslandEntityTracking {
         } catch (Throwable thrown) {
             failure = RegionScheduler.publishFatalAndSelectWinner(thrown);
         }
-        try {
-            POST_PHYSICS_CROSSING_PUBLISHING.set(null);
-        } catch (Throwable cleanup) {
-            failure = RegionScheduler.publishFatalAndSelectWinner(
-                    FailStops.mergeFailure(failure, cleanup));
-        }
+        scope.crossing = null;
         if (failure != null) FailStops.<RuntimeException>rethrow(failure);
         return published;
     }
@@ -1563,27 +1567,28 @@ public final class IslandEntityTracking {
 
     /** publishUnderTrackerLock's body; publishAndPairHeld's caller holds the monitor. */
     private static boolean publishHeld(IslandTrackedEntityAccess tracker) {
-        IslandTrackedEntityAccess prior = PUBLISHING.get();
-        if (prior != null) throw new IllegalStateException("nested island entity publication");
-        PUBLISHING.set(tracker);
+        TrackingScope scope = scope();
+        if (scope.publishing != null) throw new IllegalStateException("nested island entity publication");
+        scope.publishing = tracker;
         Throwable failure = null;
         boolean published = false;
         try {
             published = RegionScheduler.callSuccessBooleanIfHealthy(
-                    tracker::fabrolia$sendIslandChanges);
+                    IslandEntityTracking::sendPublishing);
         } catch (Throwable thrown) {
             // sendIslandChanges is the entered transformed vanilla body. Select W
             // before removing the publication identity or releasing tracker ownership.
             failure = RegionScheduler.publishFatalAndSelectWinner(thrown);
         }
-        try {
-            PUBLISHING.set(null);
-        } catch (Throwable cleanup) {
-            failure = RegionScheduler.publishFatalAndSelectWinner(
-                    FailStops.mergeFailure(failure, cleanup));
-        }
+        scope.publishing = null;
         if (failure != null) FailStops.<RuntimeException>rethrow(failure);
         return published;
+    }
+
+    /** publishHeld's body: the success body runs on this thread, so it publishes the
+     * tracker publishHeld marked. Non-capturing, so no lambda is allocated per tracker. */
+    private static boolean sendPublishing() {
+        return scope().publishing.fabrolia$sendIslandChanges();
     }
 
     private static RegionizedServer runtime(Entity entity) {
@@ -1812,7 +1817,7 @@ public final class IslandEntityTracking {
         // player's current spatial owner differ from that source permit, which
         // otherwise misclassifies this recursive wrapper entry as a hard-Main
         // clock and subjects it to lastMainTrackingServerTick dedupe.
-        if (POST_PHYSICS_CROSSING_PUBLISHING.get() == tracker) return true;
+        if (scope().crossing == tracker) return true;
         RegionizedServer runtime = runtime(entity);
         if (runtime == null || !runtime.asyncActive
                 || !requiresPersistentMainPublisher(entity)) return true;
@@ -1839,7 +1844,7 @@ public final class IslandEntityTracking {
         // publication marker. Every other call reaching here just completed a
         // successful physical-Main sendChanges; that route decision itself is
         // the authority to finish all staged updatePlayer calls now.
-        if (PUBLISHING.get() == tracker || tracker.fabrolia$islandTrackingState()
+        if (scope().publishing == tracker || tracker.fabrolia$islandTrackingState()
                 == IslandTrackedEntityAccess.TRACKING_RETIRED) return;
         RegionScheduler.runSuccessBodyIfHealthy(
                 tracker::fabrolia$commitIslandPairings);
@@ -1851,7 +1856,7 @@ public final class IslandEntityTracking {
         // The island caller owns its cadence/explicit crossing reroute. Do not
         // let the recursive ServerEntity wrapper detach or arm a persistent
         // Main clock from the player's post-physics spatial owner.
-        if (POST_PHYSICS_CROSSING_PUBLISHING.get() == tracker) return;
+        if (scope().crossing == tracker) return;
         // The entered body changes state only for an entity with a persistent
         // Main publisher. Both callers hold the tracker monitor and the check is
         // the body's own side-effect-free read, so an entity without one skips

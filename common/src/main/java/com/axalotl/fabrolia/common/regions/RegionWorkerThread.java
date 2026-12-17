@@ -50,6 +50,10 @@ public final class RegionWorkerThread extends Thread {
      *  there on other threads). Opaque here. */
     Object orderExecution;
 
+    /** Thread-confined: this worker's tracker publication and pairing-commit markers (a ThreadLocal in
+     *  {@link IslandEntityTracking} on other threads). */
+    final IslandEntityTracking.TrackingScope trackingScope = new IslandEntityTracking.TrackingScope();
+
     /** Coordinator-confined: a member group can execute from dispatch until the exact join.
      * Queue-only groups do not contribute to EpochDomain.entityPending. */
     boolean islandDispatchInFlight;
