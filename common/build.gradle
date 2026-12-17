@@ -47,6 +47,15 @@ tasks.named('test') {
     // DocumentationReferencesTest reads this; rerun when it changes.
     inputs.file(rootProject.file('AGENTS.md'))
             .withPathSensitivity(PathSensitivity.RELATIVE)
+    // IslandEntityTrackingWiringTest scans the other modules' Java sources; rerun when they change.
+    rootProject.projectDir.listFiles()
+            .findAll { it.directory && it.name != 'common' && new File(it, 'src').directory }
+            .sort { it.name }
+            .each { module ->
+                inputs.files(fileTree(new File(module, 'src')) { include '**/*.java' })
+                        .withPropertyName("javaSources_${module.name}")
+                        .withPathSensitivity(PathSensitivity.RELATIVE)
+            }
     testLogging {
         events "passed", "failed", "skipped"
         exceptionFormat = "full"

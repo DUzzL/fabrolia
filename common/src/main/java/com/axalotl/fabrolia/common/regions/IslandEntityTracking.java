@@ -67,14 +67,16 @@ public final class IslandEntityTracking {
 
     private IslandEntityTracking() {}
 
-    /** Called with the exact tracker monitor held by the ServerEntity mixin. */
+    /**
+     * Called only by the ServerEntity mixin's sendChanges wrapper, inside its
+     * synchronized block on the exact tracker it passes. IslandEntityTrackingWiringTest
+     * proves that for every caller instead of a Thread.holdsLock here: the native call
+     * ran once per tracker publication and, on macOS/AArch64, toggles the JIT write
+     * protection twice.
+     */
     public static Route route(Object synchronizer, Entity entity) {
         if (!(synchronizer instanceof IslandTrackedEntityAccess tracker)) {
             return Route.MAIN;
-        }
-        if (!Thread.holdsLock(tracker)) {
-            throw new IllegalStateException(
-                    "tracker routing entered without exact tracker monitor");
         }
         int state = tracker.fabrolia$islandTrackingState();
         if (state == IslandTrackedEntityAccess.TRACKING_RETIRED) {
@@ -1066,8 +1068,9 @@ public final class IslandEntityTracking {
             }
             // An unwatched tracker stays on this clock as well: vanilla 26.4
             // publishes every tracker in entity-ticking range every tick
-            // (ChunkMap.sendEntityChanges), with or without viewers.
-            return publishAndPairUnderTrackerLock(tracker);
+            // (ChunkMap.sendEntityChanges), with or without viewers. This block
+            // holds the tracker monitor, so the per-tracker call skips the check.
+            return publishAndPairHeld(tracker, null);
         }
     }
 
@@ -1491,9 +1494,22 @@ public final class IslandEntityTracking {
 
     private static boolean publishAndPairUnderTrackerLock(
             IslandTrackedEntityAccess tracker, MainTrackingTask continuation) {
+        if (!Thread.holdsLock(tracker)) {
+            throw new IllegalStateException("island entity publication without tracker lock");
+        }
+        return publishAndPairHeld(tracker, continuation);
+    }
+
+    /**
+     * publishAndPairUnderTrackerLock without its monitor check. Its other caller is
+     * publishCurrent's per-tracker tail, inside that method's own synchronized
+     * (tracker) block (proven in IslandEntityTrackingWiringTest).
+     */
+    private static boolean publishAndPairHeld(
+            IslandTrackedEntityAccess tracker, MainTrackingTask continuation) {
         if (continuation != null ? continuation.deferToArrivalLocked()
                 : deferPendingArrival(tracker, tracker.fabrolia$trackedEntity())) return false;
-        boolean published = publishUnderTrackerLock(tracker);
+        boolean published = publishHeld(tracker);
         // The commit body returns at once when nothing is staged, and this
         // thread holds the monitor every staging write takes, so only staged
         // membership enters it.
@@ -1551,6 +1567,11 @@ public final class IslandEntityTracking {
         if (!Thread.holdsLock(tracker)) {
             throw new IllegalStateException("island entity publication without tracker lock");
         }
+        return publishHeld(tracker);
+    }
+
+    /** publishUnderTrackerLock's body; publishAndPairHeld's caller holds the monitor. */
+    private static boolean publishHeld(IslandTrackedEntityAccess tracker) {
         IslandTrackedEntityAccess prior = PUBLISHING.get();
         if (prior != null) throw new IllegalStateException("nested island entity publication");
         PUBLISHING.set(tracker);
