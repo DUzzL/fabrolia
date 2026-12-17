@@ -44,7 +44,10 @@ public abstract class ChunkMapTrackedEntityMixin
         return this.fabrolia$identityKey;
     }
 
-    /** Written under the tracker monitor; volatile for the tracker tick's lock-free reads. */
+    /**
+     * Written under the tracker monitor, only from ACTIVE to RETIRED; volatile for
+     * the lock-free reads of the tracker tick and Main's range-read check.
+     */
     @Unique
     private volatile int fabrolia$islandTrackingState;
 
@@ -505,9 +508,10 @@ public abstract class ChunkMapTrackedEntityMixin
      * skipped body would only have reached {@link #fabrolia$skipIslandPublishedTracker}
      * and cleared the already clear {@code sectionPosChanged}. Both reads are
      * side-effect free, so the pass leaves exactly the state it left before.
-     * A tracker without an island owner keeps vanilla's read and skips the
-     * monitor: the check would answer false, and an island that attaches it
-     * meanwhile is still asked by the routed-call wrapper below.
+     * The check takes no monitor: it reads the owner field once, then the state
+     * ({@link IslandEntityTracking#ownerPublishesForMainPass}). A tracker without
+     * an island owner keeps vanilla's read; an island that attaches it meanwhile
+     * is still asked by the routed-call wrapper below.
      */
     @WrapOperation(method = "sendChanges()V",
             at = @At(value = "INVOKE",
@@ -516,8 +520,10 @@ public abstract class ChunkMapTrackedEntityMixin
     private boolean fabrolia$islandPublishedBeforeRangeRead(@Coerce Object distanceManager,
                                                            long chunk,
                                                            Operation<Boolean> original) {
-        if (this.fabrolia$islandTrackingOwner != null
-                && IslandEntityTracking.islandPublishesForMainPass(this, this.entity)) return false;
+        com.axalotl.fabrolia.common.regions.IslandRegistry.PIsland owner =
+                this.fabrolia$islandTrackingOwner;
+        if (owner != null && IslandEntityTracking.ownerPublishesForMainPass(
+                owner, this.fabrolia$islandTrackingState, this.entity)) return false;
         return original.call(distanceManager, chunk);
     }
 
