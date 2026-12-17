@@ -790,6 +790,21 @@ public final class IslandEntityTracking {
     }
 
     /**
+     * Main's stand-in for the unit tail's flush under /tick freeze
+     * ({@link RegionizedServer#publishFrozenIslandTracking}), under the island's
+     * claim. Players are on Main while frozen; a player tracker still attached here
+     * belongs to its A5 handoff.
+     */
+    static void flushFrozen(RegionizedServer runtime, IslandRegistry.PIsland island) {
+        OwnedCells owned = new OwnedCells(runtime, island);
+        for (IslandTrackedEntityAccess tracker : island.pendingEntityUpdates) {
+            if (!(tracker.fabrolia$trackedEntity() instanceof ServerPlayer)) {
+                publishCurrent(runtime, island, tracker, owned);
+            }
+        }
+    }
+
+    /**
      * One flush's memo of the Regions found for grid cells; only a Region whose
      * domain is the flushing island's is kept, and every hit re-reads that
      * domain. The cell -> Region mapping of such a Region is fixed while it is

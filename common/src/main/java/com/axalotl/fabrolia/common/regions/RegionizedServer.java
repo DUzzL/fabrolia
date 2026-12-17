@@ -730,6 +730,41 @@ public final class RegionizedServer {
         return trackingTopologyTransition != null;
     }
 
+    /**
+     * /tick freeze: island units run no body, so no unit tail publishes or pairs the
+     * trackers attached to an island, while vanilla's frozen tick still runs
+     * {@code ChunkMap.sendEntityChanges} and its pairing. Main runs each idle island's
+     * tail flush here, right before vanilla's pass (which then skips those trackers,
+     * {@link IslandEntityTracking#islandPublishesForMainPass}), under one non-blocking
+     * claim. An island whose claim is taken, or whose unit is still queued, keeps its
+     * trackers for its own tail. Physical Main, level tail.
+     */
+    public void publishFrozenIslandTracking() {
+        if (!asyncActive || level.tickRateManager().runsNormally()) return;
+        for (IslandRegistry.PIsland island : new ArrayList<>(islandRegistry.islands())) {
+            if (island.pendingEntityUpdates.isEmpty()) continue;
+            if (currentThreadHoldsAllClaims() || IslandCommands.mainHolds(island)) {
+                IslandEntityTracking.flushFrozen(this, island);
+                continue;
+            }
+            if (island.submitQueued.get()
+                    || !IslandCommands.tryMainClaim(island, "frozenTracking")) continue;
+            Throwable failure = null;
+            try {
+                IslandEntityTracking.flushFrozen(this, island);
+            } catch (Throwable thrown) {
+                failure = RegionScheduler.publishFatalAndSelectWinner(thrown);
+            }
+            try {
+                IslandCommands.mainRelease(island);
+            } catch (Throwable cleanup) {
+                failure = RegionScheduler.publishFatalAndSelectWinner(
+                        FailStops.mergeFailure(failure, cleanup));
+            }
+            if (failure != null) FailStops.<RuntimeException>rethrow(failure);
+        }
+    }
+
     /** Immutable observation used only while choosing a tracker successor. */
     TrackingTopologyTransitionReceipt trackingTopologyTransitionReceipt() {
         TrackingTopologyTransitionReceipt receipt = trackingTopologyTransition;

@@ -147,6 +147,9 @@ public class MinecraftServerMixin {
         boolean[] phase = RegionalPlayerEntityTicksV2.enabled() ? new boolean[2] : null;
         Throwable failure = null;
         try {
+            // Before any level tick: a frozen server's island units run no body, so
+            // Main takes the players islands still own.
+            RegionalPlayerEntityTicksV2.handOffPlayersWhileFrozen(self);
             // This short permit is the exact root-entry cut. It deliberately
             // ends after beginServerTick: tickChildren later requests the exact
             // pool fixed point, and retaining our own external permit across
