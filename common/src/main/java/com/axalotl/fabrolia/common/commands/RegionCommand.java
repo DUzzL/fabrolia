@@ -1297,12 +1297,19 @@ public final class RegionCommand {
         long newEff = com.axalotl.fabrolia.common.regions.TemporalControl.effectiveTargetNanos(rs, isl);
         String label = com.axalotl.fabrolia.common.regions.IslandMetrics.label(rs, isl);
         String handle = com.axalotl.fabrolia.common.regions.IslandMetrics.handle(rs, isl);
+        // No island completes a tick Main has not reached (MainClock), so a rate above Main's
+        // runs at Main's rate. Say so instead of reporting a rate the island never reaches.
+        float mainTps = src.getServer().tickRateManager().tickrate();
+        String cap = com.axalotl.fabrolia.common.regions.MainClock.ENABLED && tps > mainTps
+                ? String.format(java.util.Locale.ROOT,
+                        " | capped at the server's %.1f tps: islands never run ahead of the server's tick", mainTps)
+                : "";
         src.sendSystemMessage(net.minecraft.network.chat.Component.literal(String.format(java.util.Locale.ROOT,
-                "%s [%s] island#%d/gen%d: rate request %.1f tps | effective %.1f -> %.1f tps | %s -> session#%d | pacingGen %d -> %d",
+                "%s [%s] island#%d/gen%d: rate request %.1f tps | effective %.1f -> %.1f tps | %s -> session#%d | pacingGen %d -> %d%s",
                 label, handle, isl.id, isl.gen, tps,
                 1.0e9 / oldEff, 1.0e9 / newEff,
                 replaced.length == 0 ? "new" : "replaced session#" + java.util.Arrays.toString(replaced),
-                sess.id, genBefore, isl.pacingGen)));
+                sess.id, genBefore, isl.pacingGen, cap)));
         com.axalotl.fabrolia.common.regions.TemporalControl.awaitCommit(rs, isl, src,
                 "rate " + tps + " on " + label + " [" + handle + "]");
         return 1;
