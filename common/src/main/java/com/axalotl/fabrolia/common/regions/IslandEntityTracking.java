@@ -100,8 +100,8 @@ public final class IslandEntityTracking {
             // A spatial crossing can make the current chunk owner differ while the
             // exact A5 source turn is still EARLY/LATE/HANDOFF-owned. Ordinary Main
             // tracking must neither publish nor detach/schedule from that transient
-            // observation. This fence deliberately precedes runtime-OFF and
-            // quarantine routing too: MAIN_HANDOFF remains an attached transaction,
+            // observation. This fence deliberately precedes runtime-OFF routing
+            // too: MAIN_HANDOFF remains an attached transaction,
             // and its terminal tail is the only actor allowed to release it.
             if (handoffMainPublicationToActiveOwnerLocked(tracker, entity)) {
                 return Route.DROP;
@@ -123,10 +123,6 @@ public final class IslandEntityTracking {
             if (!runtime.asyncActive) {
                 detach(tracker);
                 return Route.MAIN;
-            }
-            if (state == IslandTrackedEntityAccess.TRACKING_QUARANTINED) {
-                detach(tracker);
-                return mainRouteOrSchedule(tracker, entity, runtime);
             }
             if (requiresPersistentMainPublisher(entity)) {
                 IslandRegistry.PIsland owner = runtime.islandOwnerOfChunk(
@@ -462,18 +458,13 @@ public final class IslandEntityTracking {
                 // Preserve staged membership on a live tracker already owned by the
                 // exact A5 session.  Its attached island-tail entry is the structural
                 // continuation: publishing another Main task would overlap that owner,
-                // while a detached/quarantined tracker is an invariant failure rather
+                // while a detached tracker is an invariant failure rather
                 // than work which can be made safe by trying the body on a later tick.
                 if (handoffMainPublicationToActiveOwnerLocked(tracker, entity)) {
                     return;
                 }
                 if (runtime.trackingTopologyTransitionReceipt() != null) {
                     detach(tracker);
-                    scheduleMainPublication(tracker);
-                    return;
-                }
-                if (tracker.fabrolia$islandTrackingState()
-                        == IslandTrackedEntityAccess.TRACKING_QUARANTINED) {
                     scheduleMainPublication(tracker);
                     return;
                 }
