@@ -31,7 +31,7 @@ class SynchronisePluginVmpGateTest {
                 seen++;
             }
         }
-        assertEquals(4, seen);
+        assertEquals(5, seen);
         assertTrue(plugin.shouldApplyMixin("net.minecraft.server.level.ChunkMap", prefix + "server.ChunkMapMixin"));
         assertTrue(plugin.shouldApplyMixin("net.minecraft.server.level.ChunkMap", prefix + "lithium.LithiumServerLevel"));
     }

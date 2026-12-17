@@ -231,6 +231,7 @@
     "utils.ThreadingDetectorMixin",
     "vmp.FabroliaVmpAreaMapAccessor",
     "vmp.FabroliaVmpAreaPlayerChunkWatchingManagerMixin",
+    "vmp.FabroliaVmpPairingRefreshMixin",
     "vmp.FabroliaVmpSpawnCandidateMixin",
     "vmp.NearbyEntityTrackingMixin",
     "world.BlockMixin",

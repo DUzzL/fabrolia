@@ -343,8 +343,11 @@ class TrackedEntityPendingPairingTest {
         try (Fixture f = new Fixture()) {
             GuardedPlayer viewer = f.player();
             field(ServerLevel.class, "players").set(f.level, List.of(viewer));
-            f.tracker.afterPairing = () ->
-                    assertTrue(f.tracker.fabrolia$queueIslandRemoval(viewer));
+            f.tracker.afterPairing = () -> {
+                assertTrue(IslandEntityTracking.skipsVmpPairingRefresh(f.tracker),
+                        "VMP's pre-add refresh is skipped inside the bulk commit");
+                assertTrue(f.tracker.fabrolia$queueIslandRemoval(viewer));
+            };
 
             assertTrue(f.tracker.fabrolia$queueIslandBulkPairingRefresh());
             assertTrue(f.tracker.fabrolia$queueIslandBulkPairingRefresh());
@@ -352,6 +355,8 @@ class TrackedEntityPendingPairingTest {
 
             f.tracker.fabrolia$commitIslandPairings();
 
+            assertFalse(IslandEntityTracking.skipsVmpPairingRefresh(f.tracker),
+                    "the skip ends with the commit scope");
             assertViewerOrder(f.tracker.paired, viewer);
             assertViewerOrder(f.tracker.removed, viewer);
             assertTrue(f.tracker.viewers().isEmpty(), "the removed viewer must not remain in seenBy");
@@ -385,12 +390,16 @@ class TrackedEntityPendingPairingTest {
         assertTrue(isPairingCommit(tracker, player), "the viewer can re-enter pairing");
         assertTrue(pairingCommitStillCurrent(tracker, player), "the captured listener is current");
         assertFalse(isRemovalCommit(tracker, player), "pairing does not also authorize removal");
+        assertTrue(IslandEntityTracking.skipsVmpPairingRefresh(tracker),
+                "VMP's pre-add refresh is skipped inside the commit");
     }
 
     private static void assertRemovalCommit(Tracker tracker, ServerPlayer player) {
         assertTrue(isRemovalCommit(tracker, player), "the captured viewer can re-enter removal");
         assertFalse(isPairingCommit(tracker, player), "removal does not also authorize pairing");
         assertFalse(pairingCommitStillCurrent(tracker, player), "a removal is not a current pairing");
+        assertFalse(IslandEntityTracking.skipsVmpPairingRefresh(tracker),
+                "a removal commit adds no viewer");
     }
 
     private static void assertNoCommit(Tracker tracker, ServerPlayer player) {

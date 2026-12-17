@@ -82,8 +82,9 @@ public final class IslandEntityTracking {
             return Route.DROP;
         }
         // A staged updatePlayer commit runs only after the exact tracker cache
-        // was refreshed above. Installed VMP invokes sendChanges once more
-        // before seenBy.add; suppress only that exact redundant call.
+        // was refreshed above. Installed VMP's pre-add refresh is skipped whole
+        // (skipsVmpPairingRefresh); any other sendChanges in this scope is the
+        // same redundant refresh.
         PairingCommit commit = PAIRING_COMMIT.get();
         if (commit.tracker == tracker
                 && commit.pending.intent() != IslandPendingPairing.Intent.REMOVE) return Route.DROP;
@@ -369,6 +370,20 @@ public final class IslandEntityTracking {
 
     public static boolean isBulkPairingCommit(IslandTrackedEntityAccess tracker) {
         return tracker != null && BULK_PAIRING_COMMIT.get() == tracker;
+    }
+
+    /**
+     * True inside this tracker's staged ADD or bulk pairing commit, where the
+     * owner tail has just refreshed the ServerEntity cache: installed VMP's
+     * {@code vmp$tickAlways} before the first {@code seenBy.add} is skipped whole
+     * (FabroliaVmpPairingRefreshMixin), as route() drops its nested call.
+     */
+    public static boolean skipsVmpPairingRefresh(Object synchronizer) {
+        if (!(synchronizer instanceof IslandTrackedEntityAccess tracker)) return false;
+        PairingCommit commit = PAIRING_COMMIT.get();
+        return commit.tracker == tracker
+                && commit.pending.intent() != IslandPendingPairing.Intent.REMOVE
+                || BULK_PAIRING_COMMIT.get() == tracker;
     }
 
     /** Caller owns the exact tracker monitor and has refreshed its cache. */
