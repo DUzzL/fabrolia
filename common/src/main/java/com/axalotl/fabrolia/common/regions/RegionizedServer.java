@@ -3938,6 +3938,12 @@ public final class RegionizedServer {
                 TickRateManager tickRate = level.tickRateManager();
                 DistanceManager distance = level.getChunkSource().chunkMap.getDistanceManager();
                 LongPredicate readTickingRange = packed -> distance.inEntityTickingRange(packed);
+                // One clock read per change of region, not two per entity: on
+                // macOS every nanoTime call CASes one JVM-wide word, so the
+                // island workers stall each other on it. A region's time runs
+                // from its first entity to the next region's first entity.
+                IslandEntityRegionPhase timed = null;
+                long mark = 0L;
                 for (int i = 0, n = visits.size; i < n; i++) {
                     IslandEntityRegionPhase phase = visits.phases[i];
                     Entity entity = visits.entities[i];
@@ -3951,10 +3957,15 @@ public final class RegionizedServer {
                         if (destination == null || destination.domain != domain) continue;
                     }
                     serial.selectRegion(phase.region);
-                    long start = System.nanoTime();
+                    if (phase != timed) {
+                        long now = System.nanoTime();
+                        if (timed != null) timed.nanos += now - mark;
+                        timed = phase;
+                        mark = now;
+                    }
                     tickOne(phase.region, entity, level, tickRate, readTickingRange, phase.gate);
-                    phase.nanos += System.nanoTime() - start;
                 }
+                if (timed != null) timed.nanos += System.nanoTime() - mark;
                 for (IslandEntityRegionPhase phase : phases) {
                     serial.selectRegion(phase.region);
                     RegionScheduler.runSuccessBodyIfHealthy(() -> RegionTickHooks.firePost(phase.region));
