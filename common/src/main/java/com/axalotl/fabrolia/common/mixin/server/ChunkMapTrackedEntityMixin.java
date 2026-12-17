@@ -9,6 +9,7 @@ import com.axalotl.fabrolia.common.regions.RegionScheduler;
 import com.axalotl.fabrolia.common.regions.TrackedEntityPassAccess;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
+import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import net.minecraft.server.level.ChunkMap;
 import net.minecraft.server.level.ServerEntity;
 import net.minecraft.server.level.ServerLevel;
@@ -494,6 +495,23 @@ public abstract class ChunkMapTrackedEntityMixin
     @Override
     public synchronized void fabrolia$markIslandTrackingPublished() {
         this.fabrolia$islandTrackingPublicationGeneration++;
+    }
+
+    /**
+     * Vanilla's per-tick publication pass calls the routed
+     * {@code ServerEntity.sendChanges} for every tracker in entity-ticking range.
+     * Skip that call when the route would only re-attach the tracker to the
+     * island that already publishes it; vanilla's {@code sectionPosChanged = false}
+     * still runs.
+     */
+    @WrapOperation(method = "sendChanges()V",
+            at = @At(value = "INVOKE",
+                    target = "Lnet/minecraft/server/level/ServerEntity;sendChanges()V"),
+            require = 1)
+    private void fabrolia$skipIslandPublishedTracker(ServerEntity serverEntity,
+                                                     Operation<Void> original) {
+        if (IslandEntityTracking.islandPublishesForMainPass(this, this.entity)) return;
+        original.call(serverEntity);
     }
 
     @Override

@@ -722,6 +722,14 @@ public final class RegionizedServer {
         trackingTopologyAdmission.readUnlock();
     }
 
+    /**
+     * Physical Main opens and closes every transition (inside one admitted
+     * rebuild body), so on Main this read needs no routing admission.
+     */
+    boolean trackingTopologyTransitionOpenOnMain() {
+        return trackingTopologyTransition != null;
+    }
+
     /** Immutable observation used only while choosing a tracker successor. */
     TrackingTopologyTransitionReceipt trackingTopologyTransitionReceipt() {
         TrackingTopologyTransitionReceipt receipt = trackingTopologyTransition;
