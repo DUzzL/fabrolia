@@ -1722,7 +1722,11 @@ public final class IslandEntityTracking {
      * outside every thread scope route tests first (pairing commit, bulk
      * pairing, publishing) and only physical Main opens a topology transition,
      * so these checks under the same tracker monitor are route's path to that
-     * branch. Every other case takes the full route.
+     * branch. Every other case takes the full route. The owner's cadence set
+     * holds the tracker whenever the owner field names it: only
+     * {@link #attachCadence} and {@link #detach} write the field, each under this
+     * monitor and together with the set, and the only other removal
+     * ({@link #publishCurrent}) skips the owner's set.
      */
     public static boolean islandPublishesForMainPass(IslandTrackedEntityAccess tracker,
                                                      Entity entity) {
@@ -1738,8 +1742,7 @@ public final class IslandEntityTracking {
             return runtime != null && runtime.asyncActive
                     && !runtime.trackingTopologyTransitionOpenOnMain()
                     && runtime.islandOwnerOfChunk(entity.chunkPosition().pack()) == owner
-                    && eligibleNonPlayer(entity, owner)
-                    && owner.pendingEntityUpdates.contains(tracker);
+                    && eligibleNonPlayer(entity, owner);
         }
     }
 
