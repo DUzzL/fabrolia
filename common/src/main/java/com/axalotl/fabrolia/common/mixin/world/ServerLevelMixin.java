@@ -65,6 +65,7 @@ import com.axalotl.fabrolia.common.utils.SpawnFutureTaker;
 import com.axalotl.fabrolia.common.regions.FabroliaLocks;
 import com.axalotl.fabrolia.common.regions.FailStops;
 import com.axalotl.fabrolia.common.regions.FlatEntityTickListAccess;
+import com.axalotl.fabrolia.common.regions.RegionizedServer;
 
 @SuppressWarnings("all")
 @Mixin(value = ServerLevel.class, priority = 1500)
@@ -589,7 +590,8 @@ public abstract class ServerLevelMixin extends Level implements WorldGenLevel,
      * .fabrolia$trackerOnMain}) into this level-tail call after entity
      * management. Admit it like every other level stage: no Main entity
      * publication after a fatal has won. Routing per tracker is unchanged
-     * ({@code ServerEntityIslandTrackingMixin}).
+     * ({@code ServerEntityIslandTrackingMixin}). On a frozen server Main first
+     * runs the tail flush of the islands, whose units run no body.
      */
     @WrapOperation(method = "tick(Ljava/util/function/BooleanSupplier;)V",
             at = @At(value = "INVOKE",
@@ -598,7 +600,11 @@ public abstract class ServerLevelMixin extends Level implements WorldGenLevel,
             allow = 1)
     private void fabrolia$admitEntityTrackingSend(
             net.minecraft.server.level.ChunkMap instance, Operation<Void> original) {
-        RegionScheduler.runSuccessBodyIfHealthy(() -> original.call(instance));
+        RegionScheduler.runSuccessBodyIfHealthy(() -> {
+            RegionizedServer runtime = RegionScheduler.forLevel((ServerLevel) (Object) this);
+            if (runtime != null) runtime.publishFrozenIslandTracking();
+            original.call(instance);
+        });
     }
 
     @WrapOperation(method = "tick(Ljava/util/function/BooleanSupplier;)V",

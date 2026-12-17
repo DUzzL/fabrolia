@@ -4592,6 +4592,21 @@ public final class AsyncIslandPlayerTicks {
                 + ", failures=" + FAILURES.sum();
     }
 
+    /** An island session still owns a player between turns (the frozen-server handoff's trigger). */
+    static boolean anyIslandOwnsPlayer() {
+        for (RegionizedServer rs : RegionScheduler.allAsync()) {
+            for (IslandRegistry.PIsland island : rs.islandRegistry.islands()) {
+                for (PlayerState state : island.playerStates) {
+                    synchronized (state) {
+                        if (state.session.view().phase() == IslandPlayerTurnSession.Phase.ISLAND_READY
+                                && !state.mainDisconnectPending) return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
     /** Invalidate cached ownership after an async collapse or explicit gate-off fence. */
     public static void clearIsland(IslandRegistry.PIsland island) {
         if (island == null) return;
@@ -6014,6 +6029,7 @@ public final class AsyncIslandPlayerTicks {
      */
     private static String ineligibleCause(ServerPlayer player, ServerLevel level,
                                           IslandPlayerTurnSession.PlayerKind kind) {
+        if (level.tickRateManager().isFrozen()) return "server frozen";
         if (player.level() != level) return "level changed";
         if (player.isRemoved()) return "removed";
         if (player.isChangingDimension()) return "changing dimension";
@@ -6060,7 +6076,10 @@ public final class AsyncIslandPlayerTicks {
     private static boolean eligible(ServerPlayer player, ServerLevel level,
                                     IslandPlayerTurnSession.PlayerKind kind) {
         PortalProcessor portalProcess = player.portalProcess;
-        if (player.level() != level || player.isRemoved() || player.isChangingDimension()
+        // /tick freeze (steps included): island units run no body while frozen, but vanilla keeps
+        // ticking players; they tick on Main (RegionalPlayerEntityTicksV2.handOffPlayersWhileFrozen).
+        if (level.tickRateManager().isFrozen()
+                || player.level() != level || player.isRemoved() || player.isChangingDimension()
                 || player.getVehicle() != null || !player.getPassengers().isEmpty()
                 || player.getCamera() != player
                 || (portalProcess != null
