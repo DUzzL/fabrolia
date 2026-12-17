@@ -760,7 +760,10 @@ public final class ParallelProcessor {
     private static void tickVanillaGuarded(ServerLevel world, Entity entity, boolean fabrolia,
                                            Runnable guardedBody) {
         if (((TickGuard) entity).fabrolia$tickLease().isArrivalPending()) return;
-        long start = System.nanoTime();
+        // Only a recording reads the clock: on macOS every nanoTime call CASes
+        // one JVM-wide word, so concurrent workers stall each other on it.
+        boolean recording = RECORDING_TICKS_LEFT.get() > 0;
+        long start = recording ? System.nanoTime() : 0L;
         boolean prevInTick = IN_ENTITY_TICK.get();
         IN_ENTITY_TICK.set(Boolean.TRUE);
         Throwable failure = null;
@@ -784,7 +787,7 @@ public final class ParallelProcessor {
             }
             if (failure == null) {
                 try {
-                    if (RECORDING_TICKS_LEFT.get() > 0) {
+                    if (recording && RECORDING_TICKS_LEFT.get() > 0) {
                         commitTickMetrics(entity.getType(), fabrolia,
                                 System.nanoTime() - start);
                     } else {
