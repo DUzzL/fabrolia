@@ -39,7 +39,7 @@ final class HelpCommand {
             new Entry("/fabrolia regions top verbose", "raw island rows for diagnosis", ADMIN),
             new Entry("/fabrolia regions islandentities", "entity calculations (vanilla/parallel, same tick order)", ADMIN),
             new Entry("/fabrolia regions playerticks", "players tick on their island (on/off)", ADMIN),
-            new Entry("/fabrolia regions rate here ", "set your island's target TPS (independent clocks)", ADMIN),
+            new Entry("/fabrolia regions rate here ", "set your island's target TPS, at most the server's (independent clocks)", ADMIN),
             new Entry("/fabrolia regions sprint here ", "advance your island by a tick count (independent clocks)", ADMIN),
             new Entry("/fabrolia functions plan", "how datapack functions are split",
                     PlatformPermission.require("command.functions", 4)),
