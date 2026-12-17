@@ -11,13 +11,19 @@ import org.objectweb.asm.tree.FieldNode;
 import org.objectweb.asm.tree.JumpInsnNode;
 import org.objectweb.asm.tree.LdcInsnNode;
 import org.objectweb.asm.tree.LookupSwitchInsnNode;
+import org.objectweb.asm.tree.MethodInsnNode;
 import org.objectweb.asm.tree.MethodNode;
 import org.objectweb.asm.tree.TableSwitchInsnNode;
+import org.objectweb.asm.tree.TypeInsnNode;
 import org.objectweb.asm.tree.VarInsnNode;
 
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -35,18 +41,23 @@ import static com.axalotl.fabrolia.common.testsupport.TestAsm.fieldCount;
 import static com.axalotl.fabrolia.common.testsupport.TestAsm.fieldIndex;
 import static com.axalotl.fabrolia.common.testsupport.TestAsm.fieldIndexAfter;
 import static com.axalotl.fabrolia.common.testsupport.TestAsm.firstNestedAnnotation;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.instructionIndex;
 import static com.axalotl.fabrolia.common.testsupport.TestAsm.invokedynamicTargetCount;
 import static com.axalotl.fabrolia.common.testsupport.TestAsm.method;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.nextReal;
 import static com.axalotl.fabrolia.common.testsupport.TestAsm.opcodeCount;
 import static com.axalotl.fabrolia.common.testsupport.TestAsm.opcodeIndex;
 import static com.axalotl.fabrolia.common.testsupport.TestAsm.opcodeIndexAfter;
 import static com.axalotl.fabrolia.common.testsupport.TestAsm.previousReal;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.previousRealOpcode;
 import static com.axalotl.fabrolia.common.testsupport.TestAsm.readClass;
 import static com.axalotl.fabrolia.common.testsupport.TestAsm.referenceCompareIndexAfter;
 import static com.axalotl.fabrolia.common.testsupport.TestAsm.typeCount;
 import static com.axalotl.fabrolia.common.testsupport.TestAsm.typeIndex;
 import static com.axalotl.fabrolia.common.testsupport.TestAsm.uniqueMethod;
+import static com.axalotl.fabrolia.common.testsupport.TestSources.commonRegionsSource;
 import static com.axalotl.fabrolia.common.testsupport.TestSources.occurrences;
+import static com.axalotl.fabrolia.common.testsupport.TestSources.section;
 
 /** Compiled-bytecode pins for Main-membership/island-publication entity tracking. */
 class IslandEntityTrackingWiringTest {
@@ -1095,11 +1106,181 @@ class IslandEntityTrackingWiringTest {
                 "desired-ABSENT is anchored only to captured player identity, not live session");
     }
 
-    
+    @Test
+    void mainPassAsksTheIslandBeforeVanillasRangeRead() throws Exception {
+        // Vanilla's pass body: if (sectionPosChanged || entity.needsSync
+        // || distanceManager.inEntityTickingRange(...)) { serverEntity.sendChanges();
+        // sectionPosChanged = false; }. The range wrapper is exact only for this shape.
+        String tracked = "net/minecraft/server/level/ChunkMap$TrackedEntity";
+        String distance = "net/minecraft/server/level/ChunkMap$DistanceManager";
+        MethodNode vanilla = method(readClass(tracked), "sendChanges", "()V");
+        int changed = fieldIndex(vanilla, Opcodes.GETFIELD, tracked, "sectionPosChanged");
+        int sync = fieldIndex(vanilla, Opcodes.GETFIELD, "net/minecraft/world/entity/Entity",
+                "needsSync");
+        int range = callIndex(vanilla, distance, "inEntityTickingRange", "(J)Z");
+        int publish = callIndex(vanilla, SERVER_ENTITY, "sendChanges", "()V");
+        int clear = fieldIndex(vanilla, Opcodes.PUTFIELD, tracked, "sectionPosChanged");
+        assertTrue(changed >= 0 && sync > changed && range > sync && publish > range
+                && clear > publish, "vanilla's pass reads both flags, then the range");
+        assertEquals(1, callCount(vanilla, distance, "inEntityTickingRange"));
+        assertEquals(1, callCount(vanilla, SERVER_ENTITY, "sendChanges"));
+        assertEquals(1, fieldCount(vanilla, Opcodes.PUTFIELD, tracked, "sectionPosChanged"));
+        assertEquals(Opcodes.ICONST_0, previousRealOpcode(vanilla, clear));
+        AbstractInsnNode afterChanged = nextReal(vanilla.instructions.get(changed));
+        AbstractInsnNode afterSync = nextReal(vanilla.instructions.get(sync));
+        AbstractInsnNode afterRange = nextReal(vanilla.instructions.get(range));
+        assertTrue(afterChanged instanceof JumpInsnNode changedJump
+                        && changedJump.getOpcode() == Opcodes.IFNE
+                        && afterSync instanceof JumpInsnNode syncJump
+                        && syncJump.getOpcode() == Opcodes.IFNE
+                        && syncJump.label == changedJump.label
+                        && instructionIndex(vanilla, changedJump.label) > range
+                        && instructionIndex(vanilla, changedJump.label) < publish,
+                "either flag must jump straight into the publication body");
+        assertTrue(afterRange instanceof JumpInsnNode rangeJump
+                        && rangeJump.getOpcode() == Opcodes.IFEQ
+                        && instructionIndex(vanilla, rangeJump.label) > clear,
+                "a false range read must skip the publication body");
 
-    
+        String operation = "com/llamalad7/mixinextras/injector/wrapoperation/Operation";
+        ClassNode mixin = readClass(TRACKED_ENTITY_MIXIN);
+        MethodNode rangeWrapper = method(mixin, "fabrolia$islandPublishedBeforeRangeRead",
+                "(Ljava/lang/Object;JL" + operation + ";)Z");
+        MethodNode publishWrapper = method(mixin, "fabrolia$skipIslandPublishedTracker",
+                "(L" + SERVER_ENTITY + ";L" + operation + ";)V");
+        for (MethodNode wrapper : List.of(rangeWrapper, publishWrapper)) {
+            AnnotationNode wrap = annotation(wrapper,
+                    "Lcom/llamalad7/mixinextras/injector/wrapoperation/WrapOperation;");
+            assertNotNull(wrap, wrapper.name);
+            assertTrue(annotationValueContains(wrap, "method", "sendChanges()V"));
+            assertEquals(Integer.valueOf(1), annotationValue(wrap, "require"));
+            AnnotationNode at = firstNestedAnnotation(wrap, "at");
+            assertEquals("INVOKE", annotationValue(at, "value"));
+            assertEquals(wrapper == rangeWrapper
+                            ? "L" + distance + ";inEntityTickingRange(J)Z"
+                            : "L" + SERVER_ENTITY + ";sendChanges()V",
+                    annotationValue(at, "target"));
+            int check = callIndex(wrapper, TRACKING, "islandPublishesForMainPass");
+            int original = callIndex(wrapper, operation, "call");
+            assertTrue(check >= 0 && original > check && hasBranchBetween(wrapper, check, original),
+                    wrapper.name + " may call the original only when no island publishes");
+            assertEquals(1, callCount(wrapper, TRACKING, "islandPublishesForMainPass"));
+            assertEquals(1, callCount(wrapper, operation, "call"));
+        }
+        int ownerRead = fieldIndex(rangeWrapper, Opcodes.GETFIELD, TRACKED_ENTITY_MIXIN,
+                "fabrolia$islandTrackingOwner");
+        int ownerCheck = callIndex(rangeWrapper, TRACKING, "islandPublishesForMainPass");
+        assertTrue(ownerRead >= 0 && ownerCheck > ownerRead
+                        && hasBranchBetween(rangeWrapper, ownerRead, ownerCheck),
+                "a tracker without an island owner keeps vanilla's range read without the monitor");
+        AbstractInsnNode branch = nextReal(rangeWrapper.instructions.get(
+                callIndex(rangeWrapper, TRACKING, "islandPublishesForMainPass")));
+        AbstractInsnNode answer = nextReal(branch);
+        assertTrue(branch instanceof JumpInsnNode jump && jump.getOpcode() == Opcodes.IFEQ
+                        && answer != null && answer.getOpcode() == Opcodes.ICONST_0
+                        && nextReal(answer) != null && nextReal(answer).getOpcode() == Opcodes.IRETURN,
+                "an island-published tracker reads as outside the range");
+    }
 
-    
+    @Test
+    void theTrackerOwnerNamesOnlyAnIslandWhoseCadenceSetHoldsIt() throws Exception {
+        // islandPublishesForMainPass relies on this instead of probing the owner's set.
+        MethodNode pass = method(readClass(TRACKING), "islandPublishesForMainPass");
+        assertEquals(0, callCountByName(pass, "contains"));
+        String tracking = commonRegionsSource("IslandEntityTracking.java");
+        assertEquals(2, occurrences(tracking, "fabrolia$setIslandTrackingOwner("));
+        String attach = section(tracking, "private static void attachCadence(",
+                "private static void detach(");
+        int holds = attach.indexOf("Thread.holdsLock(tracker)");
+        int removePrior = attach.indexOf("if (prior != null) prior.pendingEntityUpdates.remove(tracker);");
+        int setOwner = attach.indexOf("tracker.fabrolia$setIslandTrackingOwner(island);");
+        int add = attach.indexOf("island.pendingEntityUpdates.add(tracker);");
+        assertTrue(holds >= 0 && removePrior > holds && setOwner > removePrior && add > setOwner,
+                "a new owner leaves the prior set and joins its own under the monitor");
+        String detach = section(tracking, "private static void detach(", "\n    }\n");
+        int lock = detach.indexOf("synchronized (tracker)");
+        int leave = detach.indexOf("prior.pendingEntityUpdates.remove(tracker);");
+        int clearOwner = detach.indexOf("tracker.fabrolia$setIslandTrackingOwner(null);");
+        assertTrue(lock >= 0 && leave > lock && clearOwner > leave);
+        String stale = section(tracking, "if (tracker.fabrolia$islandTrackingOwner() != island) {",
+                "return false;");
+        assertTrue(stale.contains("island.pendingEntityUpdates.remove(tracker);"),
+                "the flush removes a tracker only from a set that is not its owner's");
+
+        // Every class of common, in bytecode: what each load of a cadence set does first,
+        // every write of the owner field and every call of its setter. An alias, an
+        // argument or a new mutation shows up as an entry of its own.
+        Path classes = Path.of(IslandTrackedEntityAccess.class.getProtectionDomain()
+                .getCodeSource().getLocation().toURI());
+        assertTrue(Files.isDirectory(classes), "expected Gradle main-class directory: " + classes);
+        List<String> uses = new ArrayList<>();
+        List<String> ownerWrites = new ArrayList<>();
+        List<String> setters = new ArrayList<>();
+        try (Stream<Path> files = Files.walk(classes)) {
+            for (Path file : (Iterable<Path>) files.filter(p -> p.toString().endsWith(".class"))::iterator) {
+                ClassNode type = readClass(Files.readAllBytes(file));
+                String owner = type.name.substring(type.name.lastIndexOf('/') + 1);
+                for (MethodNode m : type.methods) {
+                    String at = owner + "." + (m.name.startsWith("lambda$") ? "lambda" : m.name);
+                    for (AbstractInsnNode insn : m.instructions) {
+                        if (insn instanceof FieldInsnNode f && f.name.equals("pendingEntityUpdates")) {
+                            String use = f.getOpcode() == Opcodes.GETFIELD ? firstUse(f) : "write";
+                            if (!use.equals("contains")) uses.add(at + ":" + use);
+                        } else if (insn instanceof FieldInsnNode f && f.getOpcode() == Opcodes.PUTFIELD
+                                && f.name.equals("fabrolia$islandTrackingOwner")) {
+                            ownerWrites.add(at);
+                        } else if (insn instanceof MethodInsnNode call
+                                && call.name.equals("fabrolia$setIslandTrackingOwner")) {
+                            setters.add(at);
+                        }
+                    }
+                }
+            }
+        }
+        uses.sort(null);
+        setters.sort(null);
+        assertEquals(List.of("IslandEntityTracking.attachCadence:add",
+                "IslandEntityTracking.attachCadence:remove", "IslandEntityTracking.detach:remove",
+                "IslandEntityTracking.flush:iterator", "IslandEntityTracking.flushFrozen:iterator",
+                "IslandEntityTracking.publishCurrent:remove", "IslandRegistry$PIsland.<init>:write",
+                "RegionizedServer.lambda:return",
+                "RegionizedServer.publishFrozenIslandTracking:isEmpty"), uses,
+                "cadence sets change only in attachCadence, detach and the flush's stale removal");
+        assertEquals(List.of("ChunkMapTrackedEntityMixin.fabrolia$setIslandTrackingOwner"), ownerWrites,
+                "only the synchronized setter writes the owner field");
+        assertEquals(List.of("IslandEntityTracking.attachCadence", "IslandEntityTracking.detach"), setters);
+        // The lambda hands the sets to the topology snapshot as Iterables. Without
+        // Iterator.remove or a cast to a collection type it cannot change them.
+        MethodNode capture = method(readClass("com/axalotl/fabrolia/common/regions/TrackerTopologySnapshot"),
+                "capture");
+        assertEquals(0, callCount(capture, "java/util/Iterator", "remove"));
+        List<String> casts = new ArrayList<>();
+        for (AbstractInsnNode insn : capture.instructions) {
+            if (insn instanceof TypeInsnNode cast && cast.getOpcode() == Opcodes.CHECKCAST) casts.add(cast.desc);
+        }
+        assertEquals(List.of("java/lang/Iterable"), casts, "the topology snapshot only reads the cadence sets");
+    }
+
+    /** The first instruction that consumes a loaded value: a call's name, or how it escapes. */
+    private static String firstUse(AbstractInsnNode load) {
+        for (AbstractInsnNode next = nextReal(load); next != null; next = nextReal(next)) {
+            if (next instanceof MethodInsnNode call) return call.name;
+            switch (next.getOpcode()) {
+                case Opcodes.ASTORE, Opcodes.PUTFIELD, Opcodes.PUTSTATIC, Opcodes.AASTORE -> {
+                    return "store";
+                }
+                case Opcodes.ARETURN -> {
+                    return "return";
+                }
+                case Opcodes.INVOKEDYNAMIC -> {
+                    return "capture";
+                }
+                default -> {
+                }
+            }
+        }
+        return "none";
+    }
 
     private static boolean mixinTargets(ClassNode type, String internalName) {
         AnnotationNode mixin = annotation(type, "Lorg/spongepowered/asm/mixin/Mixin;");

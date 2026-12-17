@@ -25,6 +25,7 @@ import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
+import org.spongepowered.asm.mixin.injection.Coerce;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
@@ -498,8 +499,32 @@ public abstract class ChunkMapTrackedEntityMixin
     }
 
     /**
+     * Vanilla's per-tick publication pass reads the entity-ticking range only
+     * when neither {@code sectionPosChanged} nor {@code needsSync} is set. For a
+     * tracker an island publishes, answer false before the range lookup: the
+     * skipped body would only have reached {@link #fabrolia$skipIslandPublishedTracker}
+     * and cleared the already clear {@code sectionPosChanged}. Both reads are
+     * side-effect free, so the pass leaves exactly the state it left before.
+     * A tracker without an island owner keeps vanilla's read and skips the
+     * monitor: the check would answer false, and an island that attaches it
+     * meanwhile is still asked by the routed-call wrapper below.
+     */
+    @WrapOperation(method = "sendChanges()V",
+            at = @At(value = "INVOKE",
+                    target = "Lnet/minecraft/server/level/ChunkMap$DistanceManager;inEntityTickingRange(J)Z"),
+            require = 1)
+    private boolean fabrolia$islandPublishedBeforeRangeRead(@Coerce Object distanceManager,
+                                                           long chunk,
+                                                           Operation<Boolean> original) {
+        if (this.fabrolia$islandTrackingOwner != null
+                && IslandEntityTracking.islandPublishesForMainPass(this, this.entity)) return false;
+        return original.call(distanceManager, chunk);
+    }
+
+    /**
      * Vanilla's per-tick publication pass calls the routed
-     * {@code ServerEntity.sendChanges} for every tracker in entity-ticking range.
+     * {@code ServerEntity.sendChanges} for every tracker in entity-ticking range
+     * and for every tracker with {@code sectionPosChanged} or {@code needsSync}.
      * Skip that call when the route would only re-attach the tracker to the
      * island that already publishes it; vanilla's {@code sectionPosChanged = false}
      * still runs.
