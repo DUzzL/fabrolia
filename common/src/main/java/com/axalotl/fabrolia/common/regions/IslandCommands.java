@@ -1056,7 +1056,13 @@ public final class IslandCommands {
     static final LongAdder BOUNDED_EXECUTED = new LongAdder();
 
     private static boolean runnableRoutedQueued(long now) {
+        return runnableRoutedQueued(now, false);
+    }
+
+    /** {@code skipLendable}: a body Main would lend now ({@link #lendsNow}) does not count. */
+    private static boolean runnableRoutedQueued(long now, boolean skipLendable) {
         for (RoutedCmd next : ROUTED) {
+            if (skipLendable && lendsNow(next)) continue;
             // Arm a new deferral even if all bodies are deferred. A bounded
             // pump may be the only Main drain until this waiter makes progress.
             if (next.owner() != null && next.waiter() != null
@@ -1076,7 +1082,9 @@ public final class IslandCommands {
         // FIX11 item 4: ridden-tree bodies first, each under its own island's lent claim.
         runLentRiddenBodies(deadline);
         now = System.nanoTime();
-        if (now - deadline >= 0L || !runnableRoutedQueued(now)) return;
+        // Lendable bodies queued after those lends wait for a lend, not for this fence.
+        boolean lendNow = mayLendNow();
+        if (now - deadline >= 0L || !runnableRoutedQueued(now, lendNow)) return;
         java.util.ArrayList<RoutedCmd> done = new java.util.ArrayList<>();
         RoutedCmd detached = null;
         Throwable batchFailure = null;
@@ -1115,6 +1123,7 @@ public final class IslandCommands {
                             && PlayerTickOrder.deferRouted(next.inv(), next.ownerTime(), deferNow)) {
                         continue;
                     }
+                    if (lendNow && lendsNow(next)) continue;
                     if (System.nanoTime() - deadline >= 0L) {
                         BOUNDED_DEADLINE_STOPS.increment();
                         break;
@@ -1257,55 +1266,69 @@ public final class IslandCommands {
             RIDDEN_LEND_HELD.increment();
             return;
         }
-        java.util.Iterator<RoutedCmd> queued = ROUTED.iterator();
-        while (queued.hasNext()) {
-            RoutedCmd next = queued.next();
-            if (!lendable(next.inv) || next.owner() == null || next.waiter() == null) continue;
-            if (deadlineNanos != Long.MAX_VALUE && System.nanoTime() >= deadlineNanos) return;
-            // A claim wait in the previous body may have pumped a nested batch
-            // and completed this entry after the weak iterator prefetched it.
-            if (next.fut.isDone()) continue;
-            // Fence B1: the block runs the command it holds when Main runs it. A different text is
-            // not the proven broadcast; it stays queued for the fence.
-            BooleanSupplier guard = next.inv.lendGuard;
-            if (guard != null && !guard.getAsBoolean()) {
-                BROADCAST_LEND_CHANGED.increment();
-                continue;
-            }
-            // A receipt whose coordinator already left its park stays queued, as on the fence path.
-            if (!tryOpenLend(next.inv.lend)) continue;
-            queued.remove();
-            Throwable failure = null;
-            try {
-                lendAndExecute(next);
-                if (next.inv.failure != null || next.inv.state != 1 || next.fut.isDone()) {
-                    throw new IllegalStateException(
-                            "lent ridden-tree body lost its healthy completion state for invocation "
-                                    + next.inv.id);
+        // A coordinator can queue a lendable body while Main runs a lent one, after the weakly
+        // consistent iterator passed the end of the queue. Left there, the body would run in the
+        // batch under the all-island fence (uncounted), which borrows the park of an island stopped
+        // inside its tick: another island's body then lands between two command blocks of one chain.
+        // So a pass that lent scans the queue again; a broadcast whose block changed is counted once.
+        java.util.ArrayList<RoutedCmd> changed = null;
+        boolean lentAny = true;
+        while (lentAny) {
+            lentAny = false;
+            java.util.Iterator<RoutedCmd> queued = ROUTED.iterator();
+            while (queued.hasNext()) {
+                RoutedCmd next = queued.next();
+                if (!lendable(next.inv) || next.owner() == null || next.waiter() == null) continue;
+                if (changed != null && containsSame(changed, next)) continue;
+                if (deadlineNanos != Long.MAX_VALUE && System.nanoTime() >= deadlineNanos) return;
+                // A claim wait in the previous body may have pumped a nested batch
+                // and completed this entry after the weak iterator prefetched it.
+                if (next.fut.isDone()) continue;
+                // Fence B1: the block runs the command it holds when Main runs it. A different text is
+                // not the proven broadcast; it stays queued for the fence.
+                BooleanSupplier guard = next.inv.lendGuard;
+                if (guard != null && !guard.getAsBoolean()) {
+                    BROADCAST_LEND_CHANGED.increment();
+                    if (changed == null) changed = new java.util.ArrayList<>();
+                    changed.add(next);
+                    continue;
                 }
-                boolean result = next.inv.result != 0;
-                RegionScheduler.commitSuccessIfHealthy(() -> {
-                    next.inv.state = 2;
-                    next.fut.completeSuccessInHealthyCut(result);
-                });
-                BATCH_EXECUTED.increment();
-                if (next.inv.broadcastLend) {
-                    BROADCAST_LENT.increment();
-                } else {
-                    RIDDEN_LENT.increment();
+                // A receipt whose coordinator already left its park stays queued, as on the fence path.
+                if (!tryOpenLend(next.inv.lend)) continue;
+                queued.remove();
+                Throwable failure = null;
+                try {
+                    lendAndExecute(next);
+                    if (next.inv.failure != null || next.inv.state != 1 || next.fut.isDone()) {
+                        throw new IllegalStateException(
+                                "lent ridden-tree body lost its healthy completion state for invocation "
+                                        + next.inv.id);
+                    }
+                    boolean result = next.inv.result != 0;
+                    RegionScheduler.commitSuccessIfHealthy(() -> {
+                        next.inv.state = 2;
+                        next.fut.completeSuccessInHealthyCut(result);
+                    });
+                    BATCH_EXECUTED.increment();
+                    if (next.inv.broadcastLend) {
+                        BROADCAST_LENT.increment();
+                    } else {
+                        RIDDEN_LENT.increment();
+                    }
+                    lentAny = true;
+                } catch (Throwable thrown) {
+                    failure = publishFatalPreserving(thrown);
                 }
-            } catch (Throwable thrown) {
-                failure = publishFatalPreserving(thrown);
-            }
-            if (failure != null) {
-                if (!next.fut.isDone()) failure = failAcceptedRouted(next, failure);
-                RoutedCmd pending;
-                while ((pending = ROUTED.poll()) != null) {
-                    failure = failAcceptedRouted(pending, failure);
+                if (failure != null) {
+                    if (!next.fut.isDone()) failure = failAcceptedRouted(next, failure);
+                    RoutedCmd pending;
+                    while ((pending = ROUTED.poll()) != null) {
+                        failure = failAcceptedRouted(pending, failure);
+                    }
+                    failure = publishFatalPreserving(failure);
+                    RegionScheduler.throwWorkerFailureIfAny();
+                    FailStops.<RuntimeException>rethrow(failure);
                 }
-                failure = publishFatalPreserving(failure);
-                RegionScheduler.throwWorkerFailureIfAny();
-                FailStops.<RuntimeException>rethrow(failure);
             }
         }
     }
@@ -1321,6 +1344,33 @@ public final class IslandCommands {
                     && next.inv.lend.get() == LEND_OPEN) {
                 return true;
             }
+        }
+        return false;
+    }
+
+    /** Main would lend now: none of {@link #runLentRiddenBodies}' refusals applies. */
+    private static boolean mayLendNow() {
+        return RIDDEN_LEND && ACTIVE_FENCE == null && LEASE == null && !inBatch && MAIN_HELD.isEmpty()
+                && !mainHoldsAnyLevel();
+    }
+
+    /**
+     * A queued body that {@link #runLentRiddenBodies} would lend: lendable, its receipt open, its
+     * block still holding the routed broadcast. A batch leaves it queued while {@link #mayLendNow}
+     * holds; the drain its coordinator scheduled when it queued the body lends it.
+     */
+    private static boolean lendsNow(RoutedCmd next) {
+        if (!lendable(next.inv) || next.owner() == null || next.waiter() == null || next.fut.isDone()
+                || next.inv.lend.get() != LEND_OPEN) {
+            return false;
+        }
+        BooleanSupplier guard = next.inv.lendGuard;
+        return guard == null || guard.getAsBoolean();
+    }
+
+    private static boolean containsSame(java.util.ArrayList<RoutedCmd> list, RoutedCmd cmd) {
+        for (int i = 0, n = list.size(); i < n; i++) {
+            if (list.get(i) == cmd) return true;
         }
         return false;
     }
@@ -1478,6 +1528,7 @@ public final class IslandCommands {
         boolean leased = false;
         try {
             long deferNow = System.nanoTime();
+            boolean lendNow = mayLendNow();
             java.util.Iterator<RoutedCmd> queued = ROUTED.iterator();
             while (queued.hasNext()) {
                 RoutedCmd next = queued.next();
@@ -1488,6 +1539,9 @@ public final class IslandCommands {
                         && PlayerTickOrder.deferRouted(next.inv(), next.ownerTime(), deferNow)) {
                     continue;
                 }
+                // A lendable body queued after the lends above stays queued for a lend instead of
+                // this batch's fence (see runLentRiddenBodies).
+                if (lendNow && lendsNow(next)) continue;
                 queued.remove();
                 detached = next;
                 // Publish ledger ownership before entering any body. If
