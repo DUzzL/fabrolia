@@ -1683,6 +1683,35 @@ public final class IslandEntityTracking {
                 .inEntityTickingRange(entity.chunkPosition().pack());
     }
 
+    /**
+     * Vanilla's per-tick publication pass ({@code ChunkMap.sendEntityChanges}
+     * on physical Main): true when {@link #route} would return ISLAND with a
+     * no-op re-attachment, because the tracker is attached to the island that
+     * owns its entity's chunk and publishes it at every unit tail. The pass runs
+     * outside every thread scope route tests first (pairing commit, bulk
+     * pairing, publishing) and only physical Main opens a topology transition,
+     * so these checks under the same tracker monitor are route's path to that
+     * branch. Every other case takes the full route.
+     */
+    public static boolean islandPublishesForMainPass(IslandTrackedEntityAccess tracker,
+                                                     Entity entity) {
+        if (entity == null || entity instanceof ServerPlayer || !physicalMain(entity)) {
+            return false;
+        }
+        synchronized (tracker) {
+            if (tracker.fabrolia$islandTrackingState()
+                    != IslandTrackedEntityAccess.TRACKING_ACTIVE) return false;
+            IslandRegistry.PIsland owner = tracker.fabrolia$islandTrackingOwner();
+            if (owner == null || arrivalPending(entity)) return false;
+            RegionizedServer runtime = runtime(entity);
+            return runtime != null && runtime.asyncActive
+                    && !runtime.trackingTopologyTransitionOpenOnMain()
+                    && runtime.islandOwnerOfChunk(entity.chunkPosition().pack()) == owner
+                    && eligibleNonPlayer(entity, owner)
+                    && owner.pendingEntityUpdates.contains(tracker);
+        }
+    }
+
     /** Called under the exact tracker monitor immediately before original sendChanges. */
     public static boolean beginMainPublication(Object synchronizer, Entity entity) {
         if (!(synchronizer instanceof IslandTrackedEntityAccess tracker)) return true;
