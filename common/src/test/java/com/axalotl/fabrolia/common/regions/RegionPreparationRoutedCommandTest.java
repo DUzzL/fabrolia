@@ -637,6 +637,47 @@ class RegionPreparationRoutedCommandTest {
     }
 
     @Test
+    void aManagementSetterRunsUnderTheAllIslandFenceAndAnOrdinaryErrorStaysOrdinary() throws Exception {
+        try (Fixture f = new Fixture()) {
+            f.pool.start();
+            try {
+                assertTrue(IslandCommands.requiresMainFence());
+                long fencedBefore = ManagementRpcFence.FENCED.sum();
+                java.util.function.Supplier<Integer> setter = ManagementRpcFence.wrap(
+                        net.minecraft.resources.Identifier.withDefaultNamespace("serversettings/view_distance/set"),
+                        () -> {
+                            assertTrue(IslandCommands.fenceWindowHeld(), "the setter runs under the all-island fence");
+                            assertTrue(f.island.unitClaim.get(), "Main holds the island's claim");
+                            return 7;
+                        });
+                assertEquals(7, setter.get());
+                assertFalse(IslandCommands.fenceWindowHeld(), "the fence is released after the body");
+                assertEquals(fencedBefore + 1, ManagementRpcFence.FENCED.sum());
+
+                java.util.function.Supplier<Boolean> reader = ManagementRpcFence.wrap(
+                        net.minecraft.resources.Identifier.withDefaultNamespace("players"),
+                        IslandCommands::fenceWindowHeld);
+                assertFalse(reader.get(), "a reader takes no fence");
+
+                java.util.function.Supplier<Integer> failing = ManagementRpcFence.wrap(
+                        net.minecraft.resources.Identifier.withDefaultNamespace("gamerules/update"),
+                        () -> {
+                            throw new IllegalArgumentException("invalid game rule");
+                        });
+                IllegalArgumentException thrown = assertThrows(IllegalArgumentException.class, failing::get);
+                assertEquals("invalid game rule", thrown.getMessage(), "vanilla answers it as a JSON-RPC error");
+                assertFalse(IslandCommands.fenceWindowHeld());
+                assertFalse(f.island.unitClaim.get(), "the claim is released after an ordinary error");
+                RegionScheduler.commitSuccessIfHealthy(() -> {});
+                assertEquals(fencedBefore + 2, ManagementRpcFence.FENCED.sum());
+            } finally {
+                IslandCommands.releaseAllExcept();
+                f.pool.stop();
+            }
+        }
+    }
+
+    @Test
     void retiredOwnerPreservesAcceptedStopFifoAndLateCoalescedWork() throws Exception {
         try (Fixture f = new Fixture()) {
             f.pool.start();
