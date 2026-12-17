@@ -8,7 +8,6 @@ public interface IslandTrackedEntityAccess {
 
     int TRACKING_ACTIVE = 0;
     int TRACKING_RETIRED = 1;
-    int TRACKING_QUARANTINED = 2;
 
     Entity fabrolia$trackedEntity();
 

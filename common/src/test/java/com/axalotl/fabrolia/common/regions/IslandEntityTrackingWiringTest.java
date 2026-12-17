@@ -599,7 +599,6 @@ class IslandEntityTrackingWiringTest {
         ClassNode access = readClass(TRACKER_ACCESS);
         assertTrackingConstant(access, "TRACKING_ACTIVE", 0);
         assertTrackingConstant(access, "TRACKING_RETIRED", 1);
-        assertTrackingConstant(access, "TRACKING_QUARANTINED", 2);
         assertNotNull(method(access, "fabrolia$islandTrackingState", "()I"));
         assertNotNull(method(access, "fabrolia$hasIslandTrackingViewers", "()Z"));
         assertNotNull(method(access, "fabrolia$hasPendingIslandPairings", "()Z"));
@@ -658,26 +657,20 @@ class IslandEntityTrackingWiringTest {
                 transitionDetach);
         int runtimeDetach = callIndexAfter(route, TRACKING, "detach",
                 "(L" + TRACKER_ACCESS + ";)V", transitionSchedule);
-        int quarantineRoute = callIndexAfter(route, TRACKING, "mainRouteOrSchedule",
-                null, runtimeDetach);
         assertTrue(runtimeRead > retiredDrop && routingAdmission > runtimeRead
                         && activeOwnerHandoff > routingAdmission
                         && activeOwnerDrop > activeOwnerHandoff
                         && topologyReceipt > activeOwnerDrop
                         && transitionDetach > topologyReceipt
                         && transitionSchedule > transitionDetach
-                        && runtimeDetach > transitionSchedule
-                        && quarantineRoute > runtimeDetach,
+                        && runtimeDetach > transitionSchedule,
                 "tracker routing must enter the topology admission cut, preserve exact A5 "
                         + "handoff first, then divert a transition-time non-A5 call to one Main "
-                        + "successor before runtime-OFF or quarantine routing");
+                        + "successor before runtime-OFF routing");
         assertEquals(0, callCount(route, TRACKING, "activeIslandPlayerOwner"),
                 "route must not make a racy owner precheck separate from handoff validation");
-        assertTrue(quarantineRoute > runtimeDetach,
-                "a quarantined live generation must detach and enter the common claimed-Main "
-                        + "route rather than publishing directly");
-        assertEquals(4, callCount(route, TRACKING, "mainRouteOrSchedule"),
-                "quarantine, hard-Main type, forced player, and ineligible non-player all "
+        assertEquals(3, callCount(route, TRACKING, "mainRouteOrSchedule"),
+                "hard-Main type, forced player, and ineligible non-player all "
                         + "share one claim-aware Main publication gate");
         assertTrue(fieldCount(route, Opcodes.GETSTATIC, TRACKING + "$Route", "MAIN") >= 3
                         && fieldCount(route, Opcodes.GETSTATIC, TRACKING + "$Route", "ISLAND") >= 2
@@ -702,7 +695,7 @@ class IslandEntityTrackingWiringTest {
                 "the exact bulk transformed re-entry drops its redundant nested sendChanges");
 
         int hardMainType = callIndexAfter(route, TRACKING, "requiresPersistentMainPublisher",
-                "(Lnet/minecraft/world/entity/Entity;)Z", quarantineRoute);
+                "(Lnet/minecraft/world/entity/Entity;)Z", runtimeDetach);
         int hardMainOwner = callIndexAfter(route, REGIONIZED_SERVER,
                 "islandOwnerOfChunk", "(J)L" + P_ISLAND + ";", hardMainType);
         int hardMainPending = callIndexAfter(route, TRACKER_ACCESS,
@@ -717,7 +710,7 @@ class IslandEntityTrackingWiringTest {
                 "(L" + TRACKER_ACCESS + ";L" + P_ISLAND + ";)V", hardMainEligible);
         int hardMainRoute = callIndexAfter(route, TRACKING, "mainRouteOrSchedule",
                 null, hardMainAttach);
-        assertTrue(hardMainType > quarantineRoute && hardMainOwner > hardMainType
+        assertTrue(hardMainType > runtimeDetach && hardMainOwner > hardMainType
                         && hardMainPending > hardMainOwner
                         && hardMainViewers > hardMainPending
                         && hardMainEligible > hardMainViewers

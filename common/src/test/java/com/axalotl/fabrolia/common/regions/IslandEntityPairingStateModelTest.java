@@ -107,7 +107,7 @@ class IslandEntityPairingStateModelTest {
     }
 
     @Test
-    void revalidateFailureRequeuesAndQuarantineAlwaysSchedulesMain() {
+    void revalidateFailureRequeues() {
         Object island = new Object();
         Viewer viewer = new Viewer("retry");
         Tracker tracker = new Tracker(island);
@@ -121,17 +121,6 @@ class IslandEntityPairingStateModelTest {
         assertThrows(ModelFailure.class, () -> tracker.islandTail(island));
         assertEquals(List.of(Intent.PRESENT), tracker.pendingIntents(viewer),
                 "failed REVALIDATE is recomputed and retained even though success is terminal");
-
-        tracker.quarantineAfterIslandFailure();
-        Viewer late = new Viewer("late");
-        assertTrue(tracker.stagePresent(late),
-                "a quarantined live tracker still accepts a membership obligation");
-        assertTrue(tracker.mainScheduled(),
-                "every quarantined obligation is routed to a deferred Main publication");
-        assertTrue(tracker.mainRetry());
-        assertEquals(List.of(), tracker.pendingIntents(viewer));
-        assertTrue(tracker.visible(viewer.connection));
-        assertTrue(tracker.visible(late.connection));
     }
 
     @Test
@@ -154,8 +143,7 @@ class IslandEntityPairingStateModelTest {
         assertFalse(tracker.visible(stale.connection));
         assertFalse(tracker.visible(current.connection));
 
-        tracker.quarantineAfterIslandFailure();
-        assertTrue(tracker.mainRetry());
+        assertTrue(tracker.islandTail(island));
         assertFalse(tracker.bulkRefreshPending());
         assertEquals(1, tracker.bulkCommitCount());
         assertFalse(tracker.visible(stale.connection),
@@ -415,7 +403,7 @@ class IslandEntityPairingStateModelTest {
         assertEquals(2L, gate.generation());
     }
 
-    private enum State { ACTIVE, RETIRED, QUARANTINED }
+    private enum State { ACTIVE, RETIRED }
 
     private enum Intent { PRESENT, REMOVE }
 
@@ -682,7 +670,6 @@ class IslandEntityPairingStateModelTest {
             } else if (staged.intent() != intent) {
                 pending.put(viewer, new Pending(viewer, viewer.connection, intent));
             }
-            routeMembershipObligation();
             return true;
         }
 
@@ -694,19 +681,13 @@ class IslandEntityPairingStateModelTest {
             if (visible.containsKey(viewer.connection)) {
                 pending.put(viewer, new Pending(viewer, viewer.connection, Intent.REMOVE));
             }
-            routeMembershipObligation();
             return true;
         }
 
         synchronized boolean stageBulkRefresh() {
             if (state == State.RETIRED) return false;
             pendingBulkRefresh = true;
-            routeMembershipObligation();
             return true;
-        }
-
-        private void routeMembershipObligation() {
-            if (state == State.QUARANTINED) mainScheduled = true;
         }
 
         synchronized void retire() {
@@ -719,12 +700,6 @@ class IslandEntityPairingStateModelTest {
             visible.clear();
             owner = null;
             mainScheduled = false;
-        }
-
-        synchronized void quarantineAfterIslandFailure() {
-            if (state == State.ACTIVE) state = State.QUARANTINED;
-            owner = null;
-            mainScheduled = true;
         }
 
         synchronized void topologyReroute(Object currentOwner, boolean eligible) {
