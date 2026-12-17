@@ -18,7 +18,6 @@ import net.minecraft.network.protocol.game.ClientboundRemoveEntitiesPacket;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.SectionPos;
 import net.minecraft.world.entity.Entity;
-import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.phys.Vec3;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
@@ -30,7 +29,6 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 import java.util.List;
 import java.util.Set;
-import java.util.concurrent.atomic.AtomicLong;
 
 @Mixin(value = ChunkMap.TrackedEntity.class)
 public abstract class ChunkMapTrackedEntityMixin
@@ -48,7 +46,7 @@ public abstract class ChunkMapTrackedEntityMixin
     @Unique
     private volatile int fabrolia$islandTrackingState;
 
-    /** Written under the tracker monitor; volatile for the tracker tick's lock-free reads. */
+    /** Written under the tracker monitor; volatile for reads outside it. */
     @Unique
     private volatile com.axalotl.fabrolia.common.regions.IslandRegistry.PIsland
             fabrolia$islandTrackingOwner;
@@ -73,12 +71,6 @@ public abstract class ChunkMapTrackedEntityMixin
 
     @Unique
     private int fabrolia$passRange;
-
-    @Unique
-    private long fabrolia$passSectionChunk;
-
-    @Unique
-    private AtomicLong fabrolia$passTickClaim;
 
     /** Position + 1 in the VMP tracker's dense area-index mirror; 0 = absent.
      *  Guarded by the tracker index lock. */
@@ -141,6 +133,8 @@ public abstract class ChunkMapTrackedEntityMixin
 
     @Shadow private SectionPos lastSectionPos;
 
+    @Shadow private boolean sectionPosChanged;
+
     @Shadow
     private int getEffectiveRange() {
         throw new AssertionError("shadow");
@@ -169,7 +163,6 @@ public abstract class ChunkMapTrackedEntityMixin
                 IslandTrackedEntityAccess.TRACKING_ACTIVE;
         this.fabrolia$lastMainTrackingServerTick = Integer.MIN_VALUE;
         this.fabrolia$pendingIslandPairings = new IslandPairingQueue<>(2);
-        this.fabrolia$passTickClaim = new AtomicLong();
         this.fabrolia$identityKey = new ConcurrentIdentitySet.IdentityKey<>(this);
         IslandEntityTracking.registerPlayerTracker(this);
     }
@@ -536,26 +529,14 @@ public abstract class ChunkMapTrackedEntityMixin
         if (last == null || last.x() != sectionX || last.y() != sectionY
                 || last.z() != sectionZ) {
             this.lastSectionPos = SectionPos.of(sectionX, sectionY, sectionZ);
+            this.sectionPosChanged = true;
         }
-        this.fabrolia$passSectionChunk = ChunkPos.pack(sectionX, sectionZ);
         return moved;
     }
 
     @Override
     public boolean fabrolia$passMoved() {
         return this.fabrolia$passMoved;
-    }
-
-    @Override
-    public long fabrolia$passSectionChunk() {
-        return this.fabrolia$passSectionChunk;
-    }
-
-    @Override
-    public boolean fabrolia$passClaimTick(long stamp) {
-        AtomicLong claim = this.fabrolia$passTickClaim;
-        long seen = claim.get();
-        return seen != stamp && claim.compareAndSet(seen, stamp);
     }
 
     /**
@@ -592,17 +573,6 @@ public abstract class ChunkMapTrackedEntityMixin
     @Override
     public int fabrolia$islandTrackingStateRelaxed() {
         return this.fabrolia$islandTrackingState;
-    }
-
-    @Override
-    public void fabrolia$passSendChanges() {
-        this.serverEntity.sendChanges();
-    }
-
-    @Override
-    public com.axalotl.fabrolia.common.regions.IslandRegistry.PIsland
-    fabrolia$islandTrackingOwnerRelaxed() {
-        return this.fabrolia$islandTrackingOwner;
     }
 
     @Override

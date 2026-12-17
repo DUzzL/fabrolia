@@ -15,7 +15,10 @@ import net.minecraft.world.phys.Vec3;
 public interface TrackedEntityPassAccess {
 
     /**
-     * Records this tick's position snapshot (and keeps {@code lastSectionPos} current).
+     * Records this tick's position snapshot and, as vanilla's {@code ChunkMap.tick}
+     * does, moves {@code lastSectionPos} to the entity's section and sets
+     * {@code sectionPosChanged} when the section changed (installed VMP replaces
+     * that tick; vanilla's {@code sendEntityChanges} reads both fields).
      *
      * @param areaChunkChanged the area-index chunk read for this tick differs from
      *                         the indexed one (read before the snapshot position)
@@ -25,12 +28,6 @@ public interface TrackedEntityPassAccess {
 
     /** Movement flag of the current snapshot. */
     boolean fabrolia$passMoved();
-
-    /** Packed chunk of the entity's own section (no position transformers) at the snapshot. */
-    long fabrolia$passSectionChunk();
-
-    /** True for exactly one caller per stamp. */
-    boolean fabrolia$passClaimTick(long stamp);
 
     /**
      * Exact vanilla {@code updatePlayer} outcome equals the current pairing, the
@@ -44,12 +41,6 @@ public interface TrackedEntityPassAccess {
 
     /** Lock-free read of the tracking state (writes stay under the tracker monitor). */
     int fabrolia$islandTrackingStateRelaxed();
-
-    /** The tracker's state publication ({@code ServerEntity.sendChanges}). */
-    void fabrolia$passSendChanges();
-
-    /** Lock-free read of the island cadence owner (writes stay under the tracker monitor). */
-    IslandRegistry.PIsland fabrolia$islandTrackingOwnerRelaxed();
 
     /**
      * When no membership is staged or committing, feeds every current viewer to
