@@ -38,6 +38,11 @@ import java.util.concurrent.atomic.AtomicLong;
  * {@link #MAX_LEAD} ticks (vanilla skips such a backlog instead of catching it up); those births get
  * the on-schedule label and are counted.
  *
+ * <p>Between two Main ticks (a rebuild while Main holds its next tick for a queued Nether cohort,
+ * {@link #betweenTicks}) Main has run tick {@code T}, every level reads {@code T}, and a newborn
+ * island's first unit is {@code T + 1}, due at {@code nextTickTime}: label {@code T}, as at an
+ * overworld head, and first deadline {@code nextTickTime}, as after the overworld advanced the time.
+ *
  * <p>Feature off ({@code -Dfabrolia.orderIds=false} or {@code -Dfabrolia.d12.birthLead=false}): lead 0.
  */
 final class BirthClock {
@@ -48,8 +53,26 @@ final class BirthClock {
     private static final AtomicLong LED_BIRTHS = new AtomicLong();
     private static final AtomicLong LEAD_TICKS = new AtomicLong();
     private static final AtomicLong OVER_CAP = new AtomicLong();
+    /** Physical Main only: a rebuild runs between two Main ticks ({@link #betweenTicks}). */
+    private static boolean betweenTicks;
 
     private BirthClock() {}
+
+    /**
+     * Runs {@code rebuild} between two Main ticks (see the class comment). With the head formulas a
+     * newborn's first deadline was one period early in every level, and its label one tick early
+     * after the overworld; a portal link then anchored its coupled islands to that deadline, and a
+     * loader's crossings ran one tick early from then on (hold check, 2026-12-18).
+     */
+    static void betweenTicks(Runnable rebuild) {
+        if (betweenTicks) throw new IllegalStateException("nested between-ticks rebuild");
+        betweenTicks = true;
+        try {
+            rebuild.run();
+        } finally {
+            betweenTicks = false;
+        }
+    }
 
     /**
      * Main, at the level-tick head of {@code level} before an island rebuild: ticks to add to the
@@ -57,7 +80,7 @@ final class BirthClock {
      */
     static long leadTicks(ServerLevel level) {
         if (!ENABLED || level == null) return 0L;
-        return leadTicks(level.getServer(), !timeAdvancedAtHead(level));
+        return leadTicks(level.getServer(), betweenTicks || !timeAdvancedAtHead(level));
     }
 
     /**
@@ -98,7 +121,8 @@ final class BirthClock {
         if (!rate.runsNormally() || rate.isSprinting() || rate.isSteppingForward()) return 0L;
         long period = rate.nanosecondsPerTick();
         if (period <= 0L) return 0L;
-        long deadline = firstDeadline(server.getNextTickTime(), period, lead, timeAdvancedAtHead(level));
+        long deadline = firstDeadline(server.getNextTickTime(), period, lead,
+                betweenTicks || timeAdvancedAtHead(level));
         // A backlog Main will skip (beyond the lead cap) has no grid to join: the first unit anchors it.
         if (Util.getNanos() - deadline > 1_000_000_000L + 20L * period) return 0L;
         return deadline;

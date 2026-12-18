@@ -64,6 +64,21 @@ class IslandClockAlignmentTest {
     }
 
     @Test
+    void anIslandBornBetweenTwoMainTicksStartsWithTheNextTick() throws Exception {
+        // Main has run tick T = 100 and holds 101 for a queued Nether cohort: every level reads 100.
+        // The newborn's first unit is 101: label 100 and deadline due(101) = nextTickTime, in every level.
+        long next = 10_000 * MS;
+        assertEquals(100L, 100L + BirthClock.lead(-10 * MS, P, 0L));
+        assertEquals(next, BirthClock.firstDeadline(next, P, 0L, true));
+        String clock = Files.readString(Path.of(
+                "src/main/java/com/axalotl/fabrolia/common/regions/BirthClock.java"));
+        assertTrue(clock.contains("leadTicks(level.getServer(), betweenTicks || !timeAdvancedAtHead(level))"),
+                "between ticks the label is on schedule at the read game time in every level");
+        assertTrue(clock.contains("betweenTicks || timeAdvancedAtHead(level))"),
+                "between ticks the first deadline is nextTickTime in every level");
+    }
+
+    @Test
     void aHeldIslandKeepsItsGridWithinVanillasCatchUpBound() {
         // Trace: site A held 342 ms by an all-island fence while Main caught up 7 ticks.
         assertTrue(IslandTickUnit.catchUp(342 * MS, P));
