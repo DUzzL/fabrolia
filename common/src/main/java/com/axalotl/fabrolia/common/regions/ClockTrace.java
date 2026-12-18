@@ -55,6 +55,15 @@ public final class ClockTrace {
                 w, us(oldDeadline), us(newDeadline), missed, us(island.lagNanos));
     }
 
+    /** An island unit that held at {@code l}: on its open halo frontier for Main's pending rebuild, or in the
+     *  scheduled-tick preflight. */
+    static void held(IslandRegistry.PIsland island, long l, boolean frontier) {
+        if (!take()) return;
+        ServerLevel level = island.level;
+        LOGGER.info("CT hold t={} dim={} island={} L={} frontier={}", us(System.nanoTime()),
+                level == null ? "?" : level.dimension().identifier(), island.id, l, frontier);
+    }
+
     /** Main runs a routed island body (a routed command, plain or leased) bound to its island's L. */
     static void routed(long ownerTime, long island, String command) {
         if (!take()) return;
@@ -221,12 +230,12 @@ public final class ClockTrace {
     /** A Nether portal body ran: its source tick, the tick its destination islands had to have run,
      *  the lowest tick they had, Main's tick and how long the body waited for them. */
     static void netherBody(ServerLevel source, long sourceTick, long through, long destinationTick, long waitedNanos,
-                           boolean denied) {
+                           boolean bounded, boolean denied) {
         if (!take()) return;
-        LOGGER.info("CT nether t={} from={} S={} through={} D={} mainTick={} waitedUs={} denied={}",
+        LOGGER.info("CT nether t={} from={} S={} through={} D={} mainTick={} waitedUs={} bounded={} denied={}",
                 us(System.nanoTime()), source.dimension().identifier(), sourceTick,
                 through == Long.MIN_VALUE ? "-" : String.valueOf(through), destinationTick, MainClock.tick(),
-                us(waitedNanos), denied);
+                us(waitedNanos), bounded, denied);
     }
 
     static void fence(String edge) {

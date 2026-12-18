@@ -5,6 +5,7 @@ import org.junit.jupiter.api.Test;
 import static com.axalotl.fabrolia.common.testsupport.TestSources.commonRegionsSource;
 import static com.axalotl.fabrolia.common.testsupport.TestSources.commonSource;
 import static com.axalotl.fabrolia.common.testsupport.TestSources.section;
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -16,6 +17,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  */
 class MainClockCatchUpTest {
     private static final long PERIOD = 50_000_000L;
+    private static final long MS = 1_000_000L;
 
     @Test
     void mainWaitsForEveryIslandThatKeepsPace() {
@@ -30,24 +32,107 @@ class MainClockCatchUpTest {
     }
 
     @Test
-    void theWaitIsBoundedByOnePeriodFromTheTickStart() throws Exception {
+    void anIslandPacedSlowerThanMainIsNotWaitedFor() {
+        assertTrue(MainClock.keepsPace(2 * MS, PERIOD, PERIOD), "the global target is Main's period");
+        assertFalse(MainClock.keepsPace(PERIOD, PERIOD, PERIOD), "its last two units each took a period");
+        assertFalse(MainClock.keepsPace(2 * MS, 2 * PERIOD, PERIOD),
+                "a rate session at 10 TPS keeps the island on a slower grid for good: waiting for it would "
+                        + "end every tick at the bound");
+        assertTrue(MainClock.keepsPace(2 * MS, PERIOD / 2, PERIOD),
+                "a faster target than Main's period is still paced by Main's clock");
+    }
+
+    @Test
+    void oneStalledUnitDoesNotExemptAnIsland() throws Exception {
+        String unit = commonRegionsSource("IslandTickUnit.java");
+        String plan = section(unit, "private static CompletionPlan prepareCompletion(IslandRegistry.PIsland island,",
+                "return new CompletionPlan(island, rsT, temporal, chain, nextLogicalTick,");
+        assertTrue(plan.contains("long nextPaceCost = Math.min(cost, island.costNanos);"),
+                "the pace cost is the shorter of this unit and the one before it: a unit stretched by a stall "
+                        + "(a routed body Main served late, a GC pause) is not the island's pace");
+        // The section ends where the commit publishes L, its final publication token.
+        String commit = section(unit, "// Fixed-object atomic/field writes only: no allocation, logging,",
+                "// Logical completion is the final publication token.");
+        int cost = commit.indexOf("island.costNanos = cost;");
+        int pace = commit.indexOf("island.paceCostNanos = nextPaceCost;", cost);
+        assertTrue(cost > 0 && pace > cost, "written with the unit's cost in the completion commit, before L");
+    }
+
+    @Test
+    void theBoundFollowsTheSchedule() {
+        long due = 1_000 * MS;
+        assertEquals(due, MainClock.leadBound(due - PERIOD, due, PERIOD, 0L, false),
+                "on time: the bound is the next tick's due time, which the wait never passes");
+        assertEquals(due, MainClock.leadBound(due - 10 * MS, due, PERIOD, 0L, false),
+                "less than a period late: still the due time, not one period after the late start");
+        long start = due + 300 * MS;
+        assertEquals(start + PERIOD, MainClock.leadBound(start, due, PERIOD, 0L, false),
+                "a catch-up: at most one period after the tick's start");
+        long previous = start - 40 * MS;
+        assertEquals(previous + PERIOD,
+                MainClock.leadBound(previous + 300_000L, due, PERIOD, previous, true),
+                "after a wait that ran to its bound, the next bound is one period after that bound: the "
+                        + "park overshoot and the loop head do not add up from tick to tick");
+        assertEquals(start + PERIOD, MainClock.leadBound(start, due, PERIOD, start - 2 * PERIOD, true),
+                "a tick that started a period or more after that bound (a held tick) counts from its start");
+        assertEquals(start + PERIOD, MainClock.leadBound(start, due, PERIOD, start - 10 * MS, false),
+                "a wait that ended early leaves no grid to keep");
+    }
+
+    @Test
+    void theWaitIsBoundedByTheSchedule() throws Exception {
         String clock = commonRegionsSource("MainClock.java");
         String wait = section(clock, "public static boolean awaitsIslands(MinecraftServer server) {",
                 "public static boolean awaitingIslands() {");
-        int off = wait.indexOf("if (!ENABLED || p == null || TemporalControl.manuallyDriven(server)) return endLeadWait(now);");
-        int bound = wait.indexOf("if (now - (tickStartNanos + p.period) >= 0L) {", off);
-        int trails = wait.indexOf("if (!islandTrails(server, p.tick, p.period)) return endLeadWait(now);", bound);
+        int off = wait.indexOf("if (!ENABLED || p == null || TemporalControl.manuallyDriven(server)) "
+                + "return endLeadWait(now, false);");
+        int bound = wait.indexOf("if (now - leadBound >= 0L) return endLeadWait(now, true);", off);
+        int trails = wait.indexOf("if (!islandTrails(server, p.tick, p.period)) return endLeadWait(now, false);", bound);
         int served = wait.indexOf("RegionScheduler.repeatPostTickBoundary(server);", trails);
         assertTrue(off > 0, "freeze, step and the sprint lockstep drive the islands themselves");
-        assertTrue(bound > off,
-                "at most one tick period from the tick's start: on schedule that is the due time, so Main never "
-                        + "waits past its schedule");
+        assertTrue(bound > off, "at most until the bound noted at the tick's start (leadBound)");
         assertTrue(trails > bound && served > trails,
                 "while it waits, Main serves the post-tick boundary as a held tick does");
+        assertTrue(wait.contains("long now = Util.getNanos();"), "vanilla's clock, as getNextTickTime");
+        String end = section(clock, "private static boolean endLeadWait(long now, boolean atBound) {",
+                "private static boolean islandTrails(");
+        assertTrue(end.contains("leadBoundReached = true;"), "only a wait that ran to its bound keeps the grid");
         String islands = section(clock, "private static boolean islandTrails(", "static boolean trails(");
         assertTrue(islands.contains("rs.islandRegistry.identitySnapshot()"), "the committed island set");
-        assertTrue(islands.contains("TemporalControl.pacedNormally(rs, island)"),
-                "only islands Main's clock paces: no coherent pin, no local sprint, no retired island");
+        assertTrue(islands.contains("trails(island.logicalTick, island.paceCostNanos, tick, period)\n"
+                        + "                        && !heldForRebuild(rs, island) && keepsPace(rs, island)"),
+                "the cheap fields first, then the hold, then the pacer check under the lifecycle lock");
+    }
+
+    @Test
+    void mainDoesNotWaitForAnIslandItHoldsItself() throws Exception {
+        String held = section(commonRegionsSource("MainClock.java"),
+                "static boolean heldForRebuild(RegionizedServer rs, IslandRegistry.PIsland island) {",
+                "/** True when the island may start its next unit");
+        assertTrue(held.contains("island.frontierHeldTick == island.logicalTick")
+                        && held.contains("island.frontierHeldRebuild == rs.topologyRebuilds"),
+                "held at its current L, and no rebuild of its level ran since");
+        String unit = commonRegionsSource("IslandTickUnit.java");
+        String head = section(unit, "private boolean runHead(RegionWorkerThread me, EpochDomain d, boolean movable) {",
+                "boolean scheduledHeadAdmitted = !frontierHold");
+        int seen = head.indexOf("long rebuildsSeen = rs.topologyRebuilds;");
+        int pending = head.indexOf("rs.topologyRebuildPending()", seen);
+        assertTrue(seen > 0 && pending > seen && head.contains("frontierHeld = frontierHold;"),
+                "the frontier hold names the rebuild count it waits for");
+        String hold = section(unit, "RegionScheduler.commitSuccessIfHealthy(() -> {\n"
+                + "                            sealCommit.commit();", "receipt.commitOutcome(AttemptOutcome.HOLD,");
+        int ifFrontier = hold.indexOf("if (frontierHeld) {");
+        int count = hold.indexOf("island.frontierHeldRebuild = frontierHeldRebuild;", ifFrontier);
+        int tick = hold.indexOf("island.frontierHeldTick = lAtStart;", count);
+        assertTrue(ifFrontier > 0 && count > ifFrontier && tick > count,
+                "only the frontier hold is recorded, in the HOLD commit, the count before the L it names");
+        String server = commonRegionsSource("RegionizedServer.java");
+        assertTrue(server.contains("islandsDirty = false;\n                topologyRebuilds++;"),
+                "a rebuild moves the count");
+        String scan = section(commonRegionsSource("LandingGate.java"),
+                "public void scan(long boundary, boolean fenced, Scan out) {", "public void waitStep(long limitNanos) {");
+        assertTrue(scan.contains("(!running && (island.mainInterest() || MainClock.heldForRebuild(rs, island)))"),
+                "the landing sync takes such an island as Main's to hold, instead of waiting out its limit");
     }
 
     @Test
@@ -55,8 +140,8 @@ class MainClockCatchUpTest {
         String mixin = commonSource("mixin/server/MinecraftServerMixin.java");
         String tick = section(mixin, "private void fabrolia$drainDeferredLifecycleAfterTickServer(",
                 "RegionScheduler.drainDeferredLifecycleTransitionsAtPostTickBoundary(server);");
-        int noted = tick.indexOf("MainClock.noteTickStart();");
+        int noted = tick.indexOf("MainClock.noteTickStart(server);");
         int ran = tick.indexOf("original.call(server, haveTime);", noted);
-        assertTrue(noted > 0 && ran > noted, "the bound counts from the start of tickServer");
+        assertTrue(noted > 0 && ran > noted, "the bound is noted at the start of tickServer");
     }
 }

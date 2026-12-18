@@ -113,7 +113,7 @@ public class MinecraftServerMixin {
     private void fabrolia$drainDeferredLifecycleAfterTickServer(
             MinecraftServer server, BooleanSupplier haveTime,
             Operation<Void> original) {
-        MainClock.noteTickStart();
+        MainClock.noteTickStart(server);
         // Never put this in a finally: a failed vanilla tick selects fail-stop
         // and cannot expose a queued lifecycle transition as later success.
         original.call(server, haveTime);

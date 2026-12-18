@@ -353,6 +353,10 @@ public final class RegionizedServer {
     boolean topologyRebuildPending() {
         return islandsDirty;
     }
+
+    /** Completed topology rebuilds of this level (Main writes, any thread reads): an island held for
+     *  a pending rebuild ({@code PIsland.frontierHeldRebuild}) stays held until this count moves. */
+    volatile long topologyRebuilds;
     private volatile List<Island> islands = List.of();
 
     /** Upper bound on how long lazy topology drift (committed core cells that
@@ -1582,6 +1586,7 @@ public final class RegionizedServer {
                     trackingTransition[0] = beginTrackingTopologyTransition();
                 }
                 islandsDirty = false;
+                topologyRebuilds++;
                 lazyDepopulatedCells.clear();
                 if (collapsingToWall) {
                     // A5 owners are identities of the old autonomous topology.  The
