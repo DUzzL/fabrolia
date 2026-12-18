@@ -82,11 +82,15 @@ public final class IslandTickUnit {
      * the pacer then polls under its own envelope).
      */
     public static final class AttemptReceipt {
+        /** {@link #frontierHoldRebuild} of an attempt that was no frontier HOLD. */
+        static final long NO_FRONTIER_HOLD = Long.MIN_VALUE;
+
         private final java.util.concurrent.atomic.AtomicBoolean terminal =
                 new java.util.concurrent.atomic.AtomicBoolean();
         private volatile AttemptOutcome outcome;
         private volatile long fromLogicalTick = Long.MIN_VALUE;
         private volatile long toLogicalTick = Long.MIN_VALUE;
+        private volatile long frontierHoldRebuild = NO_FRONTIER_HOLD;
         private volatile Throwable failure;
         private volatile TemporalControl.Pacer watcher;
 
@@ -113,6 +117,20 @@ public final class IslandTickUnit {
 
         long toLogicalTick() {
             return toLogicalTick;
+        }
+
+        /**
+         * The level's {@code RegionizedServer.topologyRebuilds} a frontier HOLD of this attempt read
+         * before it held (the rebuild it waits for is the next one), or {@link #NO_FRONTIER_HOLD}.
+         * Read after {@link #outcome}, which publishes it.
+         */
+        long frontierHoldRebuild() {
+            return frontierHoldRebuild;
+        }
+
+        /** Inside the HOLD commit, before {@link #commitOutcome}: fixed write only. */
+        void noteFrontierHold(long rebuildsSeen) {
+            frontierHoldRebuild = rebuildsSeen;
         }
 
         Throwable failureOrNull() {
@@ -1333,9 +1351,12 @@ public final class IslandTickUnit {
                             sealCommit.commit();
                             island.domain.unitGameTime = island.logicalTick;
                             if (frontierHeld) {
-                                // MainClock.heldForRebuild: count first, then the L it names.
+                                // MainClock.heldForRebuild: count first, then the L it names. The
+                                // pacer's rebuild pull reads the receipt's copy (published by the
+                                // outcome below), which no later attempt overwrites.
                                 island.frontierHeldRebuild = frontierHeldRebuild;
                                 island.frontierHeldTick = lAtStart;
+                                receipt.noteFrontierHold(frontierHeldRebuild);
                             }
                             receipt.commitOutcome(AttemptOutcome.HOLD,
                                     lAtStart, lAtStart);

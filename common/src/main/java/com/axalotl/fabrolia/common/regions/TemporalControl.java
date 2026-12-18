@@ -134,11 +134,12 @@ public final class TemporalControl {
         /** FIX11 c3 (A): islands whose next unit waits for Main's tick, with their retry ticket. */
         private final java.util.concurrent.ConcurrentHashMap<IslandRegistry.PIsland, ClaimWaiter>
                 mainClockWaiters = new java.util.concurrent.ConcurrentHashMap<>();
-        /** Islands whose unit held at its L for Main's pending topology rebuild
-         *  ({@code MainClock.heldForRebuild}), with that HOLD's retry ticket. The rebuild's commit
-         *  pulls exactly that retry forward ({@link #rebuildCommitted}) instead of leaving it up to
-         *  {@code READINESS_RETRY_NANOS} late: Main's lead wait and a Nether body waiting for such an
-         *  island then pay for its unit, not for the retry timer. */
+        /** Islands whose unit held at its L for Main's pending topology rebuild (the attempt's
+         *  receipt names the rebuild count it read, {@code AttemptReceipt.frontierHoldRebuild}), with
+         *  that HOLD's retry ticket. The rebuild's commit pulls exactly that retry forward
+         *  ({@link #rebuildCommitted}) instead of leaving it up to {@code READINESS_RETRY_NANOS} late:
+         *  Main's lead wait and a Nether body waiting for such an island then pay for its unit, not
+         *  for the retry timer. */
         private final java.util.concurrent.ConcurrentHashMap<IslandRegistry.PIsland, ClaimWaiter>
                 rebuildWaiters = new java.util.concurrent.ConcurrentHashMap<>();
 
@@ -188,10 +189,12 @@ public final class TemporalControl {
         }
 
         /**
-         * Main, at the commit of a topology rebuild of {@code rs}'s level, after its claims were
-         * released ({@link TemporalControl#onTopologyCommitted}): every island of that level whose
-         * unit held for the rebuild re-checks now. Only map removals and a wake; the daemon
-         * re-arms in its own pacer body, as for a released claim.
+         * Main, at the commit of a topology rebuild of {@code rs}'s level
+         * ({@link TemporalControl#onTopologyCommitted}): every island of that level whose unit held
+         * for the rebuild re-checks now. Only map removals and a wake; the daemon re-arms in its own
+         * pacer body, as for a released claim. A rebuild nested in an outer fence releases no claim
+         * here: the pulled retry then refuses on the claim and runs on the claim retry once that
+         * fence ends.
          */
         void rebuildCommitted(RegionizedServer rs) {
             if (rebuildWaiters.isEmpty()) return;
@@ -1014,13 +1017,16 @@ public final class TemporalControl {
                         retry.cancel(null);
                         cancel(e.island);
                     } else if (attempt.outcome() == IslandTickUnit.AttemptOutcome.HOLD
-                            && retry.ticket != null && MainClock.heldForRebuild(e.rs, e.island)) {
-                        // Register, then re-read: the rebuild moves the count before its commit
-                        // drains the waiters, so it either finds this registration or is observed
-                        // here (pulled at once; a claim still held then refuses with a claim retry).
+                            && retry.ticket != null && attempt.frontierHoldRebuild()
+                                    != IslandTickUnit.AttemptReceipt.NO_FRONTIER_HOLD) {
+                        // A frontier HOLD waits for the rebuild after the count it read; the
+                        // attempt's receipt says so, also when the rebuild already ran. Register,
+                        // then compare: the rebuild moves the count before its commit drains the
+                        // waiters, so it either finds this registration or its count is seen here
+                        // (pulled at once; a claim still held then refuses with a claim retry).
                         ClaimWaiter waiter = new ClaimWaiter(e.rs, e.island, retry.ticket.id());
                         rebuildWaiters.put(e.island, waiter);
-                        if (!MainClock.heldForRebuild(e.rs, e.island)
+                        if (e.rs.topologyRebuilds != attempt.frontierHoldRebuild()
                                 && rebuildWaiters.remove(e.island, waiter)) {
                             pullForward(waiter);
                         }

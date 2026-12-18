@@ -63,16 +63,22 @@ import java.util.concurrent.atomic.LongAdder;
  * starts no tick before the islands that keep its pace ({@link #keepsPace}) finished the previous
  * one, for at most one tick period ({@link #leadBound}). On schedule, and after a tick that started
  * less than a period late, the bound is the next tick's due time, which the wait never passes.
- * Main does not wait for an island it holds itself: one whose unit waits for Main's pending
- * topology rebuild ({@link #heldForRebuild}), which only Main's next level head runs (the rebuild's
- * commit then pulls the island's retry forward, {@code TemporalControl.Pacer.rebuildCommitted}), or
- * one whose unit yields to Main's entity-status claim, which only Main's next tick head clears.
+ * After a tick that published nothing (the empty-server pause runs no level tick) Main does not
+ * wait. Nor for an island it holds itself while no unit of that island is in flight
+ * ({@link #skipsHeldByMain}): one whose unit held for Main's pending topology rebuild
+ * ({@link #heldForRebuild}), which only Main runs (at a level head, at the entity-phase arm, in a
+ * held tick; the rebuild's commit then pulls the island's retry forward,
+ * {@code TemporalControl.Pacer.rebuildCommitted}), or one whose next unit yields to Main's
+ * entity-status claim, which only the entity-status drain of Main's next level tick drops. A unit
+ * already in flight is waited for: it runs to its end and can still finish the tick, and a wrong
+ * skip lets Main run ahead without bound where a wrong wait costs at most the bound.
  * After a tick, or a task between ticks, of a period or more, the bound has passed when the wait
  * would begin: Main can then lead an island by two ticks until the island's back-to-back units
  * catch up. So can the last tick of a catch-up: it started less than a period late, so its bound
  * is the due time and the islands get less than a period for it. Calls nested in the wait (a
  * post-tick boundary pass, a task vanilla's loop runs between two checks) are booked apart from the
- * wait ({@code mainClockLeadNestedUs}, the longest single pass and gap).
+ * wait ({@code mainClockLeadNestedUs}, the longest single pass and gap), and so is a wait whose
+ * bound passed inside such a call ({@code mainClockLeadNestedBounds}).
  *
  * <p>Switch: {@code -Dfabrolia.islandClock.main=false} (the c2 wall-clock pacing with catch-up).
  */
@@ -86,7 +92,8 @@ public final class MainClock {
     private static final long LEAD_SERVICE_NANOS = 1_000_000L;
     /**
      * A gap between two checks of the wait at least this long is a call nested in vanilla's wait
-     * loop (a server or chunk task), not its 100 µs park: it is booked apart from the wait.
+     * loop (a server or chunk task), not the 100 µs park Fabrolia substitutes there while Main waits
+     * for the islands ({@code MinecraftServerMixin}): it is booked apart from the wait.
      */
     private static final long LEAD_NESTED_GAP_NANOS = 2_000_000L;
 
@@ -112,17 +119,30 @@ public final class MainClock {
     /**
      * Time inside lead waits spent in nested calls, not in the wait: post-tick boundary passes and
      * gaps between two checks of at least {@link #LEAD_NESTED_GAP_NANOS}; and the longest single
-     * pass and gap (any length), which tell the two apart.
+     * pass and gap (any length). They name the path, not the work: a routed drain also reaches Main
+     * as a server task, so a gap can be Fabrolia's own fenced drain as well as a vanilla task (the
+     * trace's {@code CT fence} lines tell them apart); a shorter gap (a short task) counts as waiting;
+     * both maxima run since the server started.
      */
     static final LongAdder LEAD_NESTED_NANOS = new LongAdder();
     static final AtomicLong LEAD_SERVICE_MAX_NANOS = new AtomicLong();
     static final AtomicLong LEAD_GAP_MAX_NANOS = new AtomicLong();
-    /** Islands whose HOLD retry a topology commit pulled forward ({@link #noteRebuildPulls}). */
+    /**
+     * Waits that ended at the bound because it passed inside a nested call ({@link
+     * #crossedInNestedCall}), booked apart from {@link #LEAD_WAIT_BOUNDS}: a fenced call keeps the
+     * islands from running, so an island still trails after it without being slow.
+     */
+    static final LongAdder LEAD_NESTED_BOUNDS = new LongAdder();
+    /**
+     * HOLD-retry registrations a topology commit handed to the pacer ({@link #noteRebuildPulls}); a
+     * retry that fired or was replaced meanwhile makes its pull a no-op.
+     */
     static final LongAdder REBUILD_PULLS = new LongAdder();
 
-    // Physical Main only, on Util.getNanos (vanilla's schedule): the bound of the wait after the
-    // current tick, whether the last wait ran to its bound, the wait itself (0 = none), its last
-    // boundary pass and the end of its last check, and its nested time so far.
+    // Physical Main only, on Util.getNanos (vanilla's schedule): the publish the current tick started
+    // with, the bound of the wait after it, whether the last wait ran to its bound, the wait itself
+    // (0 = none), its last boundary pass and the end of its last check, and its nested time so far.
+    private static Published leadTickPublished;
     private static long leadBound;
     private static boolean leadBoundReached;
     private static long leadWaitSince;
@@ -167,6 +187,7 @@ public final class MainClock {
     /** A new server: nothing published yet. */
     static void reset() {
         published = null;
+        leadTickPublished = null;
         leadBound = 0L;
         leadBoundReached = false;
         leadWaitSince = 0L;
@@ -213,12 +234,23 @@ public final class MainClock {
     /**
      * Whether {@code island}'s next unit held at its current L for Main's pending topology rebuild
      * (an open halo frontier, {@code IslandTickUnit.runHead}) and no rebuild of its level ran since.
-     * Only Main lifts that hold (a level head, or a held tick's rebuild), so Main's lead wait and its
-     * landing sync do not wait for such an island: it cannot finish before Main moves.
+     * Only Main lifts that hold (its rebuilds run at a level head, at the entity-phase arm and in a
+     * held tick), so Main's lead wait and its landing sync do not wait for such an island while no
+     * unit of it is in flight: it cannot finish before Main moves.
      */
     static boolean heldForRebuild(RegionizedServer rs, IslandRegistry.PIsland island) {
         return island.frontierHeldTick == island.logicalTick
                 && island.frontierHeldRebuild == rs.topologyRebuilds;
+    }
+
+    /**
+     * Pure: whether Main's lead wait skips an island that only Main can release (held for its
+     * pending rebuild, or its next unit yields to Main's entity-status claim): only while no unit of
+     * it is in flight. The flags stop the next admission only; a unit that already holds the claim
+     * runs to its end and can still finish Main's tick, so Main waits for it.
+     */
+    static boolean skipsHeldByMain(boolean heldByMain, boolean unitInFlight) {
+        return heldByMain && !unitInFlight;
     }
 
     /** True when the island may start its next unit (tick {@code logicalTick + 1}). Pure. */
@@ -293,8 +325,12 @@ public final class MainClock {
         if (n > 0) REBUILD_PULLS.add(n);
     }
 
-    /** Physical Main, as its {@code tickServer} starts: the bound of the wait after this tick. */
+    /**
+     * Physical Main, as its {@code tickServer} starts: the bound of the wait after this tick, and
+     * the publish the tick starts with (a tick that publishes nothing is waited after by nobody).
+     */
     public static void noteTickStart(MinecraftServer server) {
+        leadTickPublished = published;
         leadBound = leadBound(Util.getNanos(), server.getNextTickTime(),
                 server.tickRateManager().nanosecondsPerTick(), leadBound, leadBoundReached);
         leadBoundReached = false;
@@ -321,17 +357,24 @@ public final class MainClock {
      * ({@code NetherPortalTransfers.holdsNextTick}): true while an island that keeps Main's pace has
      * not finished Main's published tick, at most until {@link #leadBound}. Meanwhile Main serves the
      * post-tick boundary as a held tick does (a parked island can need a routed drain). Off while the
-     * tick manager drives the islands itself (freeze, step, sprint lockstep). A wait that passed its
-     * bound inside a nested call counts as ended at the bound only if an island still trails then.
+     * tick manager drives the islands itself (freeze, step, sprint lockstep), and after a tick that
+     * published nothing (the empty-server pause runs no level tick). A wait that passed its bound
+     * inside a nested call counts as ended at the bound only if an island still trails then, and is
+     * counted apart ({@link #LEAD_NESTED_BOUNDS}).
      */
     public static boolean awaitsIslands(MinecraftServer server) {
         long now = Util.getNanos();
         Published p = published;
-        if (!ENABLED || p == null || TemporalControl.manuallyDriven(server)) return endLeadWait(now, false);
+        if (!ENABLED || p == null || p == leadTickPublished || TemporalControl.manuallyDriven(server)) {
+            return endLeadWait(now, false, false);
+        }
         boolean waiting = leadWaitSince != 0L;
         if (waiting) noteLeadGap(now - leadCheckedAt);
-        if (now - leadBound >= 0L) return endLeadWait(now, waiting && islandTrails(server, p.tick, p.period));
-        if (!islandTrails(server, p.tick, p.period)) return endLeadWait(now, false);
+        if (now - leadBound >= 0L) {
+            boolean trailing = waiting && islandTrails(server, p.tick, p.period);
+            return endLeadWait(now, trailing, trailing && crossedInNestedCall(leadCheckedAt, now, leadBound));
+        }
+        if (!islandTrails(server, p.tick, p.period)) return endLeadWait(now, false, false);
         if (!waiting) {
             leadWaitSince = now;
             leadServedAt = now;
@@ -369,20 +412,33 @@ public final class MainClock {
         if (ClockTrace.ENABLED && pass >= LEAD_NESTED_GAP_NANOS) ClockTrace.mainSpan("lead-service", pass);
     }
 
-    private static boolean endLeadWait(long now, boolean atBound) {
+    /**
+     * Pure: whether the bound passed inside a call nested in the wait rather than in its park: the
+     * last check ended at or past the bound (a boundary pass ran past it), or the gap since that check
+     * is a nested task ({@link #LEAD_NESTED_GAP_NANOS}).
+     */
+    static boolean crossedInNestedCall(long lastCheck, long now, long bound) {
+        return lastCheck - bound >= 0L || now - lastCheck >= LEAD_NESTED_GAP_NANOS;
+    }
+
+    private static boolean endLeadWait(long now, boolean atBound, boolean nestedBound) {
         if (leadWaitSince != 0L) {
             long waited = now - leadWaitSince;
             long nested = Math.min(leadNestedNanos, waited);
             leadWaitSince = 0L;
             leadNestedNanos = 0L;
             if (atBound) {
-                LEAD_WAIT_BOUNDS.increment();
+                // Counted apart when Main's own call ran past the bound; the grid is kept either way.
+                if (nestedBound) LEAD_NESTED_BOUNDS.increment();
+                else LEAD_WAIT_BOUNDS.increment();
                 leadBoundReached = true;
             }
             LEAD_WAIT_NANOS.add(waited - nested);
             LEAD_WAIT_MAX_NANOS.accumulateAndGet(waited - nested, Math::max);
             LEAD_NESTED_NANOS.add(nested);
-            if (ClockTrace.ENABLED) ClockTrace.mainSpan(atBound ? "lead-bound" : "lead-done", waited);
+            if (ClockTrace.ENABLED) {
+                ClockTrace.mainSpan(!atBound ? "lead-done" : nestedBound ? "lead-nested-bound" : "lead-bound", waited);
+            }
         }
         return false;
     }
@@ -393,7 +449,9 @@ public final class MainClock {
             if (rs == null || !rs.asyncActive) continue;
             for (IslandRegistry.PIsland island : rs.islandRegistry.identitySnapshot()) {
                 if (trails(island.logicalTick, island.paceCostNanos, tick, period)
-                        && !island.statusClaimWanted && !heldForRebuild(rs, island) && keepsPace(rs, island)) {
+                        && !skipsHeldByMain(island.statusClaimWanted || heldForRebuild(rs, island),
+                                island.unitClaim.get() || island.submitQueued.get())
+                        && keepsPace(rs, island)) {
                     return true;
                 }
             }
@@ -427,6 +485,7 @@ public final class MainClock {
                 + " mainClockLeadWaitUs=" + LEAD_WAIT_NANOS.sum() / 1_000
                 + " mainClockLeadWaitMaxUs=" + LEAD_WAIT_MAX_NANOS.get() / 1_000
                 + " mainClockLeadWaitBounds=" + LEAD_WAIT_BOUNDS.sum()
+                + " mainClockLeadNestedBounds=" + LEAD_NESTED_BOUNDS.sum()
                 + " mainClockLeadNestedUs=" + LEAD_NESTED_NANOS.sum() / 1_000
                 + " mainClockLeadServiceMaxUs=" + LEAD_SERVICE_MAX_NANOS.get() / 1_000
                 + " mainClockLeadGapMaxUs=" + LEAD_GAP_MAX_NANOS.get() / 1_000
