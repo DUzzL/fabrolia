@@ -15,6 +15,51 @@ import static org.junit.jupiter.api.Assertions.*;
 
 class NetherSourceCohortsTest {
     @Test
+    void acceptedHeadReportsTheQueuedHeadWithoutAcquiringIt() {
+        NetherSourceCohorts<String> source = new NetherSourceCohorts<>((item, failure) -> fail(item));
+        assertEquals(List.of(), source.acceptedHead());
+        source.stage("first");
+        assertEquals(List.of(), source.acceptedHead(), "a staged item is no cohort yet");
+        NetherSourceCohorts.Prepared<String> first = source.prepare();
+        assertEquals(List.of(), source.acceptedHead(), "an offered head is not accepted");
+        source.stage("second");
+        source.prepare().commit();
+        assertEquals(List.of(), source.acceptedHead(), "a later acceptance does not overtake the offered head");
+        first.commit();
+        assertEquals(List.of("first"), source.acceptedHead());
+
+        NetherSourceCohorts.Cohort<String> attempt = source.tryAcquireHead();
+        assertNotNull(attempt);
+        assertEquals(List.of("first"), source.acceptedHead(), "an acquired head stays queued until it completes");
+        attempt.close();
+        assertEquals(List.of("first"), source.acceptedHead(), "a released attempt keeps its place");
+        try (NetherSourceCohorts.Cohort<String> retry = source.tryAcquireHead()) {
+            assertNotNull(retry);
+            retry.complete();
+        }
+        assertEquals(List.of("second"), source.acceptedHead());
+        try (NetherSourceCohorts.Cohort<String> last = source.tryAcquireHead()) {
+            assertNotNull(last);
+            last.complete();
+        }
+        assertEquals(List.of(), source.acceptedHead());
+        assertTrue(source.isIdle());
+    }
+
+    @Test
+    void acceptedHeadSkipsACancelledOffer() {
+        List<String> cancelled = new ArrayList<>();
+        NetherSourceCohorts<String> source = new NetherSourceCohorts<>((item, failure) -> cancelled.add(item));
+        source.stage("dropped");
+        NetherSourceCohorts.Prepared<String> dropped = source.prepare();
+        source.stage("kept");
+        source.prepare().commit();
+        dropped.cancel(new IllegalStateException("source unit failed"));
+        assertEquals(List.of("dropped"), cancelled);
+        assertEquals(List.of("kept"), source.acceptedHead());
+    }
+
+    @Test
     void laterCommitCannotOvertakeAnOlderOfferingReceipt() {
         NetherSourceCohorts<String> source = new NetherSourceCohorts<>((item, failure) -> fail(item));
         source.stage("first");

@@ -448,6 +448,15 @@ public final class NetherPortalPreparation {
             return !closed && destination != null && needsMain;
         }
 
+        /** One line for Main's hold warning; reads only volatile and concurrent state, no request lock. */
+        String describe() {
+            int done = 0;
+            for (CompletableFuture<?> load : awaitedLoads) if (load.isDone()) done++;
+            return "destination=" + (destination == null ? "none" : destination.dimension())
+                    + " needsMain=" + needsMain + " loadsOnly=" + waitingOnlyForLoads
+                    + " awaitedLoads=" + awaitedLoads.size() + " done=" + done + " closed=" + closed;
+        }
+
         /** Adds an actual vanilla rider/follower arrival dependency before body entry. */
         public synchronized void requireArrival(ServerLevel level, long chunkKey) {
             if (closed) throw new IllegalStateException("closed portal preparation");

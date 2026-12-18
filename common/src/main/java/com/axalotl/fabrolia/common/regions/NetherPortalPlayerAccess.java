@@ -737,6 +737,12 @@ public final class NetherPortalPlayerAccess {
             return true;
         }
 
+        /** Whether a player of this reservation still waits for its own turn on Main ({@code PlayerReservation.ready}). */
+        public synchronized boolean waitsForPlayers() {
+            for (PlayerReservation player : players) if (!player.ready()) return true;
+            return false;
+        }
+
         public synchronized List<ServerPlayer> references() {
             if (references == null) throw new IllegalStateException("Nether player references precede readiness");
             return references;

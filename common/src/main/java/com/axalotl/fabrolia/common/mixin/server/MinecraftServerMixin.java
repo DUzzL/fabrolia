@@ -1,6 +1,7 @@
 package com.axalotl.fabrolia.common.mixin.server;
 
 import com.axalotl.fabrolia.common.regions.IslandCommands;
+import com.axalotl.fabrolia.common.regions.NetherPortalTransfers;
 import com.axalotl.fabrolia.common.regions.RconCommandFenceScope;
 import com.axalotl.fabrolia.common.regions.PlayerTickOrder;
 import com.axalotl.fabrolia.common.regions.RegionScheduler;
@@ -91,8 +92,11 @@ public class MinecraftServerMixin {
     private void fabrolia$markExactTopLevelManagedBlock(
             MinecraftServer server, BooleanSupplier done,
             Operation<Void> original) {
+        // A queued Nether cohort holds the next tick as vanilla's in-tick portal load would;
+        // server and chunk tasks keep running in this wait (NetherPortalTransfers.holdsNextTick).
+        BooleanSupplier nextTick = () -> done.getAsBoolean() && !NetherPortalTransfers.holdsNextTick(server);
         RconCommandFenceScope.runWaitUntilNextTickManagedBlock(
-                server, () -> original.call(server, done));
+                server, () -> original.call(server, nextTick));
     }
 
     @WrapOperation(

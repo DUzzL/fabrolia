@@ -136,6 +136,18 @@ public final class NetherSourceCohorts<T> {
         }
     }
 
+    /**
+     * The accepted head's items without acquiring it: empty while nothing is queued or the head is
+     * still being offered. An acquired head stays queued until it completes, so it is listed too.
+     */
+    public List<T> acceptedHead() {
+        if (queued == 0) return List.of();
+        synchronized (monitor) {
+            Prepared<T> head = headAfterCancelled();
+            return head == null || head.state != State.ACCEPTED ? List.of() : head.items;
+        }
+    }
+
     /** Called only while holding the monitor; cancellation callbacks already belong to the receipt. */
     private Prepared<T> headAfterCancelled() {
         Prepared<T> head;

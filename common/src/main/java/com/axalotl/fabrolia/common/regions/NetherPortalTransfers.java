@@ -28,7 +28,11 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.LongAdder;
 import java.util.function.LongConsumer;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * Nether requests leave their source tick as data, never as a Main teleport task.
@@ -67,6 +71,17 @@ public final class NetherPortalTransfers {
     private static final long HEAD_RETRY_NANOS = 100_000L;
     private static final ThreadLocal<Boolean> CLAIMING = new ThreadLocal<>();
     private static volatile MinecraftServer server;
+    private static final Logger LOGGER = LoggerFactory.getLogger(NetherPortalTransfers.class);
+    /** Spacing of the boundary service while Main holds the next tick ({@link #holdsNextTick}). */
+    private static final long HOLD_SERVICE_NANOS = 1_000_000L;
+    private static final long HOLD_WARN_NANOS = 5_000_000_000L;
+    static final LongAdder HOLDS = new LongAdder();
+    static final LongAdder HOLD_NANOS = new LongAdder();
+    static final AtomicLong HOLD_MAX_NANOS = new AtomicLong();
+    // Physical Main only: the hold in progress (0 = none) and its service and warning clocks.
+    private static long holdSince;
+    private static long holdServedAt;
+    private static long holdWarnAt;
 
     private NetherPortalTransfers() {}
 
@@ -1225,6 +1240,106 @@ public final class NetherPortalTransfers {
         }
     }
 
+    /**
+     * Vanilla resolves a portal inside the entity's tick: a slow destination stalls the server, and
+     * no game tick passes before the entity has crossed. Here a request leaves its source tick as
+     * data, so an accepted cohort still queued when Main is about to start its next tick is unfinished
+     * work of a tick Main has already run. Main starts no further tick while one is queued. Meanwhile
+     * it serves the post-tick boundary (preparation turns, routed bodies of parked coordinators, ...),
+     * and vanilla's managed wait runs the server tasks (portal POI publications) and chunk tasks a
+     * preparation waits for. Without the hold the world ran on while a loader cart waited behind an
+     * unrelated slow destination of its island, and the loader's PORTAL tickets ran out (world eater
+     * report, 2026-12-18).
+     *
+     * <p>A head whose player still waits for its own turn on Main does not hold: that turn needs
+     * Main's next tick. Deviation: a cohort sealed by an island unit that ends after this check is
+     * seen at the next one, so Main can start one more tick first.
+     *
+     * <p>Physical Main only, from vanilla's wait for the next tick
+     * ({@code MinecraftServerMixin.fabrolia$markExactTopLevelManagedBlock}), never inside a task.
+     */
+    public static boolean holdsNextTick(MinecraftServer current) {
+        if (server != current || !current.isRunning() || !hasWaitingHead()) {
+            endHold();
+            return false;
+        }
+        long now = System.nanoTime();
+        if (holdSince == 0L) {
+            holdSince = now;
+            holdServedAt = now - HOLD_SERVICE_NANOS;
+            holdWarnAt = now + HOLD_WARN_NANOS;
+            HOLDS.increment();
+        }
+        if (now - holdServedAt >= HOLD_SERVICE_NANOS) {
+            holdServedAt = now;
+            RegionScheduler.servicePostTickBoundary(current);
+            if (!hasWaitingHead()) {
+                endHold();
+                return false;
+            }
+        }
+        if (now - holdWarnAt >= 0L) {
+            holdWarnAt = now + HOLD_WARN_NANOS;
+            LOGGER.warn("[nether] Main has held the next tick for {} ms for queued portal transfers: {}",
+                    (now - holdSince) / 1_000_000L, holdForensics());
+        }
+        return true;
+    }
+
+    private static void endHold() {
+        if (holdSince == 0L) return;
+        long held = System.nanoTime() - holdSince;
+        holdSince = 0L;
+        HOLD_NANOS.add(held);
+        HOLD_MAX_NANOS.accumulateAndGet(held, Math::max);
+    }
+
+    private static boolean hasWaitingHead() {
+        if (QUEUED_SOURCE_COUNT.get() != 0) {
+            for (Source source : QUEUED_SOURCES) if (holdsWorld(source)) return true;
+        }
+        // Flat sources are queued only between serviceMain's seal and their compatibility attempt.
+        for (Source source : FLAT_DOMAINS.values()) if (holdsWorld(source)) return true;
+        return false;
+    }
+
+    private static boolean holdsWorld(Source source) {
+        List<Transfer> head = source.queue.acceptedHead();
+        if (head.isEmpty()) return false;
+        for (Transfer transfer : head) {
+            // Published before staging; the queue monitor orders that write before this read.
+            NetherPortalPlayerAccess.Reservation players = transfer.players;
+            if (transfer.state.get() == WAITING && players != null && players.waitsForPlayers()) return false;
+        }
+        return true;
+    }
+
+    private static String holdForensics() {
+        StringBuilder out = new StringBuilder();
+        int shown = 0;
+        ArrayList<Source> sources = new ArrayList<>(QUEUED_SOURCES);
+        sources.addAll(FLAT_DOMAINS.values());
+        for (Source source : sources) {
+            List<Transfer> head = source.queue.acceptedHead();
+            if (head.isEmpty()) continue;
+            if (shown++ == 3) { out.append(" ..."); break; }
+            Transfer first = head.getFirst();
+            IslandRegistry.PIsland owner = source.domain == null ? null : source.domain.owner;
+            out.append(shown == 1 ? "" : "; ").append(source.level.dimension())
+                    .append(source.domain == null ? " flat" : owner == null ? " global" : " island#" + owner.id)
+                    .append(" head=").append(head.size()).append(" root=")
+                    .append(first.root.getClass().getSimpleName()).append('@').append(first.root.blockPosition())
+                    .append(" state=").append(first.state.get())
+                    .append(first.preparation == null ? "" : " " + first.preparation.describe());
+        }
+        return out.toString();
+    }
+
+    static String diagnostics() {
+        return " netherHolds=" + HOLDS.sum() + " netherHoldMs=" + HOLD_NANOS.sum() / 1_000_000L
+                + " netherHoldMaxMs=" + HOLD_MAX_NANOS.get() / 1_000_000L;
+    }
+
     public static void serviceMain(MinecraftServer current) {
         if (server != current) return;
         if (!RegionalPlayerEntityTicksV2.isPhysicalServerThread(current)
@@ -1348,6 +1463,7 @@ public final class NetherPortalTransfers {
     public static boolean hasPending() { return !SOURCES.isEmpty(); }
     public static void shutdown() {
         if (!SOURCES.isEmpty()) throw new IllegalStateException("Nether shutdown retained accepted requests");
+        holdSince = 0L;
         DOMAINS.clear();
         QUEUED_SOURCES.clear();
         QUEUED_SOURCE_COUNT.set(0);

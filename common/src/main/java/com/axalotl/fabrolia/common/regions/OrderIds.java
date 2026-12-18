@@ -277,7 +277,7 @@ public final class OrderIds {
                 + LandingGate.diagnostics() + CouplingGroups.diagnostics()
                 + CommandState.diagnostics() + BirthClock.diagnostics() + IslandTickUnit.catchUpDiagnostics()
                 + MainClock.diagnostics() + PlayerTickOrder.diagnostics() + FreshBlockEntities.diagnostics()
-                + NewlyTickingChunks.diagnostics();
+                + NewlyTickingChunks.diagnostics() + NetherPortalTransfers.diagnostics();
     }
 
     public static LevelState registerLevel(ServerLevel level) {
