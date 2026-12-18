@@ -25,7 +25,7 @@ ROOT = Path(__file__).resolve().parent
 PROFILES = ('vanilla', 'fabric', 'c2me', 'lithium', 'ppps', 'stack')
 # Known open reproductions are run explicitly, never turned into passing assertions.
 CANARIES = {'pearl_save', 'self_warp', 'tnt_admission'}
-PARITY = {'entities', 'redstone', 'transfers', 'riders'}
+PARITY = {'entities', 'redstone', 'transfers', 'riders', 'portal_hol', 'portal_hol_far'}
 # A focused selection, not a partition: the new regressions also run in stability.
 MACHINES = {
     'redstone', 'redstone_inputs', 'piston_edges', 'sticky_blocks', 'torch_burnout', 'bulbs',

@@ -176,12 +176,17 @@ public final class RegionScheduler {
      * holds the next tick for a queued Nether cohort ({@link NetherPortalTransfers#holdsNextTick}):
      * a destination chunk that no island owns joins an island only at a rebuild, and the cohort's
      * attempt reads owned chunks only. Without this the cohort waited for the tick that waited for
-     * it (the hold's first build, 2026-12-18). The rebuild quiesces the level's islands itself.
+     * it (the hold's first build, 2026-12-18). The rebuild quiesces the level's islands itself; a
+     * newborn island gets the clock of one born between two Main ticks ({@link BirthClock#betweenTicks}).
      */
     static void rebuildPendingTopologyWhileHeld(MinecraftServer mcServer) {
         requireDeferredLifecycleBoundary(mcServer);
-        for (RegionizedServer runtime : PER_LEVEL.values()) {
-            if (runtime.asyncActive && runtime.topologyRebuildPending()) runtime.rebuildIslandsIfDirty();
+        // Level order, as the tick heads rebuild (CrossDimLinks pairs the overworld and the nether).
+        for (ServerLevel level : mcServer.getAllLevels()) {
+            RegionizedServer runtime = PER_LEVEL.get(level);
+            if (runtime != null && runtime.asyncActive && runtime.topologyRebuildPending()) {
+                BirthClock.betweenTicks(runtime::rebuildIslandsIfDirty);
+            }
         }
     }
 

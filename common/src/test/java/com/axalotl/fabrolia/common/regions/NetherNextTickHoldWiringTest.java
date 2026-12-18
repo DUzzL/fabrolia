@@ -60,9 +60,12 @@ class NetherNextTickHoldWiringTest {
         String topology = section(scheduler, "static void rebuildPendingTopologyWhileHeld(MinecraftServer mcServer) {",
                 "private static void drainDeferredLifecycleFifo(");
         int topologyGuard = topology.indexOf("requireDeferredLifecycleBoundary(mcServer);");
-        int pending = topology.indexOf("runtime.asyncActive && runtime.topologyRebuildPending()", topologyGuard);
-        int rebuild = topology.indexOf("runtime.rebuildIslandsIfDirty();", pending);
+        int levels = topology.indexOf("for (ServerLevel level : mcServer.getAllLevels())", topologyGuard);
+        assertTrue(levels > topologyGuard, "held rebuilds run in level order, as the tick heads do");
+        int pending = topology.indexOf("runtime != null && runtime.asyncActive && runtime.topologyRebuildPending()", levels);
+        int rebuild = topology.indexOf("BirthClock.betweenTicks(runtime::rebuildIslandsIfDirty);", pending);
         assertTrue(topologyGuard > 0 && pending > topologyGuard && rebuild > pending,
-                "the held rebuild runs only at the clean boundary and only for a pending async topology");
+                "the held rebuild runs only at the clean boundary, only for a pending async topology, "
+                        + "and labels its newborn islands as born between two Main ticks");
     }
 }
