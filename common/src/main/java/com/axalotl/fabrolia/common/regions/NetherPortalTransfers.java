@@ -6,8 +6,10 @@ import com.axalotl.fabrolia.common.mixin.entity.EntityNetherPortalInvoker;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.UUIDUtil;
 import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.dedicated.DedicatedServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.util.Util;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.Pose;
 import net.minecraft.world.entity.PositionMoveRotation;
@@ -76,19 +78,28 @@ public final class NetherPortalTransfers {
     private static final long HOLD_SERVICE_NANOS = 1_000_000L;
     private static final long HOLD_WARN_NANOS = 5_000_000_000L;
     /**
-     * Liveness bound of one hold, far above a vanilla portal stall and below the 60 s watchdog. A
-     * head that still needs a tick after it no longer holds: the world runs on, loudly, rather than
-     * a hold dependency nobody found yet stopping the server.
+     * Liveness bound of a hold, on the watchdog's own measure: how far Main is past the time its
+     * next tick was due, a backlog from before the hold included. 20 s, or half the configured max
+     * tick time when that is lower ({@link #releaseBound}). A head that still needs a tick after it
+     * no longer holds: the world runs on, loudly, rather than a hold dependency nobody found yet
+     * stopping the server.
      */
     private static final long HOLD_RELEASE_NANOS = 20_000_000_000L;
     static final LongAdder HOLDS = new LongAdder();
     static final LongAdder HOLD_NANOS = new LongAdder();
     static final AtomicLong HOLD_MAX_NANOS = new AtomicLong();
     static final LongAdder HOLD_RELEASES = new LongAdder();
-    // Physical Main only: the hold in progress (0 = none) and its service and warning clocks.
+    /** Longest stretch of a hold in which its heads ran no load or POI publication and did not move on. */
+    static final AtomicLong HOLD_QUIET_MAX_NANOS = new AtomicLong();
+    // Physical Main only: the hold in progress (0 = none), its service and warning clocks, its
+    // release bound and its current quiet stretch.
     private static long holdSince;
     private static long holdServedAt;
     private static long holdWarnAt;
+    private static long holdLimitNanos;
+    private static String holdQuietKey;
+    private static long holdQuietSince;
+    private static long holdQuietMax;
 
     private NetherPortalTransfers() {}
 
@@ -1261,10 +1272,20 @@ public final class NetherPortalTransfers {
      * unrelated slow destination of its island, and the loader's PORTAL tickets ran out (world eater
      * report, 2026-12-18).
      *
-     * <p>A head whose player still waits for its own turn on Main does not hold: that turn needs
-     * Main's next tick. Deviations: a cohort sealed by an island unit that ends after this check is
-     * seen at the next one, so Main can start one more tick first; and a hold ends after
-     * {@link #HOLD_RELEASE_NANOS} with an error, its heads then continue across ticks.
+     * <p>Deviations, each bounded:
+     * <ul>
+     *   <li>A head whose player still waits for its own turn on Main does not hold: that turn needs
+     *       Main's next tick.</li>
+     *   <li>A cohort an island unit seals after this check is seen at the next one, so Main can start
+     *       one more tick first.</li>
+     *   <li>The hold stops Main only. An island behind Main's tick runs its late units meanwhile
+     *       ({@code MainClock} stops an island at Main's tick), while the carts queued behind the
+     *       head wait: they lose at most the source island's lag behind Main at the check, plus one
+     *       tick. Without {@code MainClock} ({@code -Dfabrolia.islandClock.main=false}) islands do
+     *       not stop at Main's tick at all.</li>
+     *   <li>A hold ends with an error at its liveness bound ({@link #HOLD_RELEASE_NANOS}); its heads
+     *       then continue across ticks.</li>
+     * </ul>
      *
      * <p>Physical Main only, from vanilla's wait for the next tick
      * ({@code MinecraftServerMixin.fabrolia$markExactTopLevelManagedBlock}), never inside a task.
@@ -1279,21 +1300,31 @@ public final class NetherPortalTransfers {
             holdSince = now;
             holdServedAt = now - HOLD_SERVICE_NANOS;
             holdWarnAt = now + HOLD_WARN_NANOS;
+            holdLimitNanos = releaseBound(current);
+            holdQuietKey = null;
+            holdQuietSince = now;
+            holdQuietMax = 0L;
             HOLDS.increment();
         }
         if (now - holdServedAt >= HOLD_SERVICE_NANOS) {
-            holdServedAt = now;
             RegionScheduler.servicePostTickBoundary(current);
             if (!hasWaitingHead()) {
                 endHold();
                 return false;
             }
             RegionScheduler.rebuildPendingTopologyWhileHeld(current);
+            // Spaced from the end of a pass: a long pass is not followed by the next at once.
+            now = System.nanoTime();
+            holdServedAt = now;
+            trackQuiet(now);
         }
-        if (now - holdSince >= HOLD_RELEASE_NANOS) {
-            LOGGER.error("[nether] Main released its next tick after {} ms: queued portal transfers made no "
-                    + "progress without a tick and now continue across ticks. Please report this with the log: {}",
-                    (now - holdSince) / 1_000_000L, holdForensics());
+        // The watchdog's measure (ServerWatchdog): how far Main is past the time its next tick was due.
+        long overdue = Util.getNanos() - current.getNextTickTime();
+        if (overdue >= holdLimitNanos) {
+            LOGGER.error("[nether] Main released its next tick {} ms after it was due ({} ms held): queued "
+                    + "portal transfers made no progress without a tick and now continue across ticks. "
+                    + "Please report this with the log: {}",
+                    overdue / 1_000_000L, (now - holdSince) / 1_000_000L, holdForensics());
             releaseHeldHeads();
             HOLD_RELEASES.increment();
             endHold();
@@ -1301,10 +1332,56 @@ public final class NetherPortalTransfers {
         }
         if (now - holdWarnAt >= 0L) {
             holdWarnAt = now + HOLD_WARN_NANOS;
-            LOGGER.warn("[nether] Main has held the next tick for {} ms for queued portal transfers: {}",
-                    (now - holdSince) / 1_000_000L, holdForensics());
+            LOGGER.warn("[nether] Main has held the next tick for {} ms for queued portal transfers "
+                    + "(quiet for {} ms): {}", (now - holdSince) / 1_000_000L,
+                    holdQuietKey == null ? 0L : (now - holdQuietSince) / 1_000_000L, holdForensics());
         }
         return true;
+    }
+
+    /** Physical Main: whether Main holds its next tick right now ({@link #holdsNextTick}). */
+    public static boolean holdingNextTick() {
+        return holdSince != 0L;
+    }
+
+    /** {@link #HOLD_RELEASE_NANOS}, or half a dedicated server's max tick time when that is lower. */
+    private static long releaseBound(MinecraftServer current) {
+        if (current instanceof DedicatedServer dedicated && dedicated.getMaxTickLength() > 0L) {
+            return Math.min(HOLD_RELEASE_NANOS, dedicated.getMaxTickLength() * 1_000_000L / 2L);
+        }
+        return HOLD_RELEASE_NANOS;
+    }
+
+    /** Measures how long the heads have been quiet: no load or POI publication of theirs runs, no change. */
+    private static void trackQuiet(long now) {
+        String key = quietKey();
+        if (key == null || !key.equals(holdQuietKey)) {
+            holdQuietKey = key;
+            holdQuietSince = now;
+        } else {
+            holdQuietMax = Math.max(holdQuietMax, now - holdQuietSince);
+        }
+    }
+
+    /** Null while a load or POI publication of an accepted head runs; else the heads' state. */
+    private static String quietKey() {
+        StringBuilder out = new StringBuilder();
+        ArrayList<Source> sources = new ArrayList<>(QUEUED_SOURCES);
+        sources.addAll(FLAT_DOMAINS.values());
+        for (Source source : sources) {
+            List<Transfer> head = source.queue.acceptedHead();
+            if (head.isEmpty()) continue;
+            out.append(System.identityHashCode(head.getFirst())).append(':').append(head.size());
+            for (Transfer transfer : head) {
+                out.append(':').append(transfer.state.get());
+                if (transfer.preparation == null) continue;
+                String key = transfer.preparation.quietKey();
+                if (key == null) return null;
+                out.append('=').append(key);
+            }
+            out.append(';');
+        }
+        return out.toString();
     }
 
     private static void endHold() {
@@ -1313,6 +1390,7 @@ public final class NetherPortalTransfers {
         holdSince = 0L;
         HOLD_NANOS.add(held);
         HOLD_MAX_NANOS.accumulateAndGet(held, Math::max);
+        HOLD_QUIET_MAX_NANOS.accumulateAndGet(holdQuietMax, Math::max);
     }
 
     private static boolean hasWaitingHead() {
@@ -1368,7 +1446,8 @@ public final class NetherPortalTransfers {
     static String diagnostics() {
         return " netherHolds=" + HOLDS.sum() + " netherHoldMs=" + HOLD_NANOS.sum() / 1_000_000L
                 + " netherHoldMaxMs=" + HOLD_MAX_NANOS.get() / 1_000_000L
-                + " netherHoldReleases=" + HOLD_RELEASES.sum();
+                + " netherHoldReleases=" + HOLD_RELEASES.sum()
+                + " netherHoldQuietMaxMs=" + HOLD_QUIET_MAX_NANOS.get() / 1_000_000L;
     }
 
     public static void serviceMain(MinecraftServer current) {
