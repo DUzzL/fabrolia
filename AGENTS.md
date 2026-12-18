@@ -68,9 +68,12 @@ export JAVA_HOME=/path/to/jdk-25              # the JDK named by java_version in
   exist only on a server
   started with `-Dfabrolia.debugCommands=true` (`RegionCommand.DEBUG_COMMANDS`); `slowmain` also
   needs order IDs enabled (absent with `-Dfabrolia.orderIds=false`).
-- `tools/raid-farm-ab/`: compares a farm world in vanilla and in Fabrolia with a real
-  protocol client. Carpet bots tick at a different point than real players, so do not
-  use them for farm parity.
+- `tools/stability/`: live server cases, each compared with vanilla, on the profiles
+  `vanilla`, `fabric`, `c2me`, `lithium`, `ppps` and `stack` (`run.py`). `CANARIES` are known
+  open reproductions. CI runs it (`fabrolia-stability.yml`) when the repository variable
+  `MC_EULA` is `true`.
+- Farm parity needs a vanilla run next to the Fabrolia run, with a real protocol client:
+  Carpet bots tick at a different point than real players.
 - `tools/spark/`: `spark2md.py` summarises a spark profile, `sparkwin.py` compares lag
   windows, `frames.py` compares changed frames between two profiles. Record all threads
   (`/spark profiler start --thread * --interval 4`).
@@ -86,7 +89,7 @@ export JAVA_HOME=/path/to/jdk-25              # the JDK named by java_version in
   mixins and platform hooks (`PlatformUtils` service implementations).
 - `buildSrc/`: shared Java and release conventions (`fabrolia-java`, `fabrolia-release`)
   and verification tasks such as `VerifyPlayerTickArchitectureTask`.
-- `tools/`: spark, raid-farm and release tooling (§3).
+- `tools/`: the stability harness, spark and release tooling (§3).
 - `README.md`: the user-facing overview (§13).
 - Not versioned: `docs/`, `CHANGELOG.md`, `CLAUDE.md`,
   `AGENTS.local.md`, `.claude/`, `release/`. Local agent notes go into
@@ -177,7 +180,7 @@ Core concepts and the classes that own them:
     player and queued its entity tick on Main, which Main's ingress drain ran before the connection
     tick), no later entity tick would carry a skip: Main runs the listener tick itself, right after it
     (`d12VenueMainBodyListeners`, `d12CutMainBodyListeners`).
-    The disconnect tick (owner question 13): vanilla's connection loop drops a closed connection
+    The disconnect tick: vanilla's connection loop drops a closed connection
     before its listener tick, and `Connection.tick` drops one that closed during it, so a leaving
     player keeps its entity tick of that tick and loses the listener tick. A listener tick that runs
     outside that loop (an island's late half) makes both checks around it; a channel still open after
@@ -304,7 +307,7 @@ Tail:
 | c2me / lithium / vmp / carpet / servux / collective | `C/mixin/c2me/`, `C/mixin/lithium/`, `C/mixin/vmp/`, `C/mixin/carpet/`, `C/mixin/servux/ServuxStructureWatchMainRouteMixin.java`, `C/mixin/collective/CollectiveDeathDropCaptureMixin.java`, `C2meStrandHeal.java`, `WorkerChunkCache.java`, `C/vmp/PublishedLong2ObjectMap.java`, `CarpetPlayerMutationRouter.java`, `CarpetTpsLines.java`, `C/mixin/utils/MixinCanceller.java` | `MixinCanceller.shouldCancel` (drops Fabrolia's c2me/lithium/vmp mixins when that mod is absent, and cancels conflicting upstream mixins); carpet, servux and collective use `@Pseudo` | Fabrolia diagnoses c2me broken strands but never restarts an upgrade. Carpet mutations go through the A5 Main FIFO. Third-party hooks on `ChunkMap.markChunkPendingToSend` may fire on island workers; Servux's structure tracking is routed to Main. Collective's death-drop capture (two static collections) is per thread. Lithium's `lithium$getLoadedExistingBlockEntity` answers on region workers from a loaded-only read (`FabroliaLithiumLevelActorThreadMixin`): its hopper cache of composter containers is invalidated through that lookup. | `T/mixin/c2me/C2me*WiringTest`, `T/mixin/lithium/LithiumLevelActorThreadWiringTest`, `T/mixin/utils/LithiumAiTaskCancellationTest`, `T/mixin/carpet/Carpet*Test`, `T/mixin/collective/CollectiveDeathDropCaptureMixinTest`, `C2meStrandHealTest`, `WorkerChunkCacheTest`, `T/vmp/PublishedLong2ObjectMapTest`, `T/mixin/vmp/VmpPairingRefreshWiringTest` |
 | Metrics / TPS HUD | `TpsHud.java`, `TpsWindow.java`, `IslandMetrics.java`, `MainFallbackStats.java`, `C/utils/TickStats.java`, `C/commands/StatsCommand.java` | `TpsHud.tick` / `toggle`, `/fabrolia stats`, `/fabrolia regions tps`, `regions debug fallbacks [reset]` | Island TPS = completed units per real second, never clamped. Reads within one window are idempotent. `TpsHud.tick` samples every island once per second (`IslandMetrics.sampleAll`), averaging the last five seconds; an unmeasured window is NaN ("measuring"), never 0. Island health (`IslandMetrics.classify`) uses the rate only, never the clock offset to game time (islands make up lost ticks back to back up to Main's game time). `MainFallbackStats` counts A5 island-to-Main handoffs, Main entity-tick fallbacks and all-island fences per cause (packet class, payload channel, fence operation) only on those slow paths; client-chosen keys are capped. Its wait ledger records Main's blocked time per caller (the first three stack frames outside the wait code, read only after a wait): every all-island fence of `IslandCommands.quiesceAllExcept` (wait and hold), contended `IslandCommands.mainClaim` and the blocking `IslandBuckets.waitForRemaining` of complete drains; the pool pause and per-level `quiesceAllIslands` are not covered. Island stops by standing service requests are recorded per lane (request until served). Info-command layout: `C/commands/InfoText.java`; read-only replies use `sendSystemMessage` (`sendSuccess` is dropped while `sendCommandFeedback` is off). | `TpsWindowTest`, `TpsHudDimColorTest`, `CarpetTpsLinesTest`, `IslandTpsSamplingWiringTest`, `InfoTextTest`, `MainFallbackStatsTest` |
 | Config | `C/config/FabroliaConfig.java` (static fields = live values), `fabric/src/main/java/com/axalotl/fabrolia/fabric/config/FabroliaConfig.java`, `neoforge/src/main/java/com/axalotl/fabrolia/neoforge/config/FabroliaConfig.java`, `C/commands/ConfigCommand.java` | Fields are read directly (`FabroliaConfig.enableRegionThreading`). Getters exist for derived values (`getRegionWorkerCount`). Reload: `/fabrolia config reload` → `PlatformUtils.reloadConfig` → `RegionalPlayerEntityTicksV2.applyConfiguredPreference`. | `enforceSafetyInvariants` forces the color gate on. Add a new key to the common class AND both loader persisters. | `PlayerTickExperimentRemovalTest` (reads all three sources), `EntitySafetyPolicyTest` |
-| Debug commands | `C/commands/RegionCommand.java`, `TickInspector.java`, `C/utils/FabroliaDebug.java` | `RegionCommand.register`: `regions here\|player\|list\|top\|ticks\|async\|tps\|debug <islandsummary\|islandsraw\|fallbacks\|cmdstats\|orderids\|…>` | `TickInspector` runs on Main under the command fence and deletes only explicitly listed entries. | `CommandMainPublicationFailStopWiringTest`, `CommandEntityCatchEdgeWiringTest` |
+| Debug commands | `C/commands/RegionCommand.java`, `TickInspector.java`, `C/utils/FabroliaDebug.java` | `RegionCommand.register`: `regions here\|player\|list\|top\|ticks\|tps\|debug <islandsummary\|islandsraw\|fallbacks\|cmdstats\|orderids\|…>` | `TickInspector` runs on Main under the command fence and deletes only explicitly listed entries. | `CommandMainPublicationFailStopWiringTest`, `CommandEntityCatchEdgeWiringTest` |
 
 Commands are registered in `FabroliaCommand.register` (bare `/fabrolia` and `help` → `HelpCommand.show`) → `ConfigCommand.registerConfig`, `StatsCommand.registerStatus`, `RegionCommand.register`, `FunctionsCommand.register`. Call sites: `fabric/src/main/java/com/axalotl/fabrolia/fabric/FabroliaFabric.java` (`CommandRegistrationCallback`) and `neoforge/src/main/java/com/axalotl/fabrolia/neoforge/FabroliaNeoForge.java` (`registerCommandsEvent`).
 
@@ -365,7 +368,7 @@ Cleanup failures are attached to the selected primary with `FailStops.mergeFailu
 - Any Fabrolia execution thread: `ParallelProcessor.isServerExecutionThread`. Player ownership: `PlayerTurnOwnership.currentThreadOwns`.
 - Never block a worker on a Main task: `RegionMainBlockingWaitGuard.failIfCurrentThreadParticipates`.
 - Monitor checks on a per-entity path: `Thread.holdsLock` is a JNI call (on macOS/AArch64 it also toggles the JIT write
-  protection twice); dropping the two checks per tracker publication cut island CPU by ~3.7 % on mixedM. The island's
+  protection twice); dropping the two checks per tracker publication cut island CPU by ~3.7 % in a mixed-load benchmark. The island's
   tracker publication proves its monitor at build time instead: `route` runs only in the ServerEntity wrapper's `synchronized (synchronizer)`,
   `publishCurrent` calls `publishAndPairHeld` inside its own `synchronized (tracker)`; every other entry keeps the runtime
   check (`IslandEntityTrackingWiringTest.trackerPublicationProvesItsMonitorAtBuildTime`).
@@ -491,7 +494,7 @@ Key files in `C/regions/`, grouped by topic. Each name is `C/regions/<Name>.java
   one routed body past its bound; a deferred observing body is looked at again at Main's next routed drain,
   at the latest at its bound (Main's wait for the next tick ends there,
   `MinecraftServerMixin.fabrolia$wakeAtDeferralBound`). After a bound
-  the tick runs in the unordered c2 order (counted: `d12PlayerParkTimeouts`, `d12ObsDeferTimeouts`, `d12HeadTimeouts`,
+  the tick runs without the player order (counted: `d12PlayerParkTimeouts`, `d12ObsDeferTimeouts`, `d12HeadTimeouts`,
   `d12MainPlayerTimeouts`, `d12MainMoverTimeouts`, `d12LandTimeouts`, `d12CutTurnMisses`,
   `d12SkipTimeouts`, `d12SkipHandoffMisses`, `d12MainParkYieldTimeouts`). The first
   observing or moving command of an island after a quiet spell (60 s) is not anticipated: the players
@@ -592,8 +595,8 @@ Each one was weighed against the owner's two conditions for additions: farms and
 player builds must behave exactly as in vanilla, and a server must keep working when
 Fabrolia is removed (no new saved state vanilla cannot read). Decide with the data of
 `/fabrolia regions debug fallbacks` (Main waits per caller, island stops, handoffs and
-fences per cause) on production, then prove the change
-with `tools/raid-farm-ab/` (vanilla against Fabrolia, real protocol client).
+fences per cause) on production, then prove the change against vanilla
+(`tools/stability/`, and for farms an A/B run with a real protocol client, §3).
 
 | Option | Pro | Contra | Deciding data |
 |---|---|---|---|
