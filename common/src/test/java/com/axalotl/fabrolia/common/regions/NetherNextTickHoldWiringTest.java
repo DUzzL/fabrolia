@@ -19,17 +19,19 @@ class NetherNextTickHoldWiringTest {
     void mainsNextTickWaitAsksTheNetherHold() throws Exception {
         String mixin = commonSource("mixin/server/MinecraftServerMixin.java");
         String wait = section(mixin, "private void fabrolia$markExactTopLevelManagedBlock(", "@WrapOperation(");
-        int gate = wait.indexOf("BooleanSupplier nextTick = () -> done.getAsBoolean() && !NetherPortalTransfers.holdsNextTick(server);");
-        int call = wait.indexOf("original.call(server, nextTick)", gate);
-        assertTrue(gate > 0 && call > gate,
-                "vanilla's next-tick condition is checked first; only then may a queued cohort hold the tick");
+        int gate = wait.indexOf("BooleanSupplier nextTick = () -> done.getAsBoolean() && !MainClock.awaitsIslands(server)");
+        int hold = wait.indexOf("&& !NetherPortalTransfers.holdsNextTick(server);", gate);
+        int call = wait.indexOf("original.call(server, nextTick)", hold);
+        assertTrue(gate > 0 && hold > gate && call > hold,
+                "vanilla's next-tick condition first, then the islands finish Main's tick, and only then may "
+                        + "a queued cohort, sealed by those units, hold the tick");
     }
 
     @Test
     void aHeldTickParksInsteadOfSpinning() throws Exception {
         String mixin = commonSource("mixin/server/MinecraftServerMixin.java");
         String wait = section(mixin, "private void fabrolia$wakeAtDeferralBound(", "@Inject(method = \"pollTask()Z\"");
-        int park = wait.indexOf("if (nanos <= 0L && NetherPortalTransfers.holdingNextTick()) nanos = 100_000L;");
+        int park = wait.indexOf("if (nanos <= 0L && (NetherPortalTransfers.holdingNextTick() || MainClock.awaitingIslands())) {");
         int clamp = wait.indexOf("original.call(blocker, PlayerTickOrder.clampTaskWait(nanos));", park);
         assertTrue(park > 0 && clamp > park, "vanilla's 100 us stall park, before a nearer deferral bound clamps it");
     }
@@ -40,7 +42,7 @@ class NetherNextTickHoldWiringTest {
         String hold = section(transfers, "public static boolean holdsNextTick(MinecraftServer current) {",
                 "private static void endHold() {");
         assertTrue(hold.contains("!current.isRunning()"), "a stopping server is never held");
-        int served = hold.indexOf("RegionScheduler.servicePostTickBoundary(current);");
+        int served = hold.indexOf("RegionScheduler.repeatPostTickBoundary(current);");
         int rebuilt = hold.indexOf("RegionScheduler.rebuildPendingTopologyWhileHeld(current);", served);
         assertTrue(served > 0 && rebuilt > served,
                 "a waiting cohort can need a preparation turn, a parked coordinator's claim, and then "
@@ -66,10 +68,17 @@ class NetherNextTickHoldWiringTest {
 
         String scheduler = commonRegionsSource("RegionScheduler.java");
         String boundary = section(scheduler, "public static void drainDeferredLifecycleTransitionsAtPostTickBoundary(",
-                "static void servicePostTickBoundary(MinecraftServer mcServer) {");
+                "static void repeatPostTickBoundary(MinecraftServer mcServer) {");
         int service = boundary.indexOf("servicePostTickBoundary(mcServer);");
         int fifo = boundary.indexOf("drainDeferredLifecycleFifo(mcServer);", service);
         assertTrue(service > 0 && fifo > service, "the boundary serves first, then runs the lifecycle FIFO");
+        String repeat = section(scheduler, "static void repeatPostTickBoundary(MinecraftServer mcServer) {",
+                "static boolean repeatingPostTickBoundary() {");
+        int flagged = repeat.indexOf("boundaryRepeat = true;");
+        int body = repeat.indexOf("servicePostTickBoundary(mcServer);", flagged);
+        int cleared = repeat.indexOf("} finally {", body);
+        assertTrue(flagged > 0 && body > flagged && cleared > body && repeat.indexOf("boundaryRepeat = false;", cleared) > cleared,
+                "a repeated pass is marked as no tick for exactly its own duration");
         String services = section(scheduler, "static void servicePostTickBoundary(MinecraftServer mcServer) {",
                 "private static void drainDeferredLifecycleFifo(");
         int guard = services.indexOf("requireDeferredLifecycleBoundary(mcServer);");

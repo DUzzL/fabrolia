@@ -63,8 +63,8 @@ public final class NetherPortalPreparation {
     private static final Set<Request> ACTIVE = java.util.concurrent.ConcurrentHashMap.newKeySet();
     private static final ConcurrentLinkedQueue<Request> RELEASE = new ConcurrentLinkedQueue<>();
     /**
-     * Requests closed before Main's last post-tick boundary (the passes Main repeats while it
-     * holds its next tick do not count). A transfer closes its preparation inside an
+     * Requests closed before Main's last post-tick boundary (the passes Main repeats between
+     * two ticks do not count). A transfer closes its preparation inside an
      * island unit and queues the arrival's PORTAL ticket to the main-only lane,
      * which Main drains at the end of its next entity batch; releasing at the very
      * next boundary let the destination chunk lose every ticket for one Main tick
@@ -174,9 +174,10 @@ public final class NetherPortalPreparation {
         }
         publishBorders(server);
         serviceClaimFree();
-        // Ages by Main ticks: a pass repeated while Main holds its next tick is no tick, and
-        // aging there let a request drop its tickets before the PORTAL ticket landed (X-06).
-        if (!NetherPortalTransfers.holdingNextTick()) {
+        // Ages by Main ticks: a pass repeated between two ticks (a held tick, the wait for the
+        // islands) is no tick, and aging there let a request drop its tickets before the PORTAL
+        // ticket landed (X-06).
+        if (!RegionScheduler.repeatingPostTickBoundary()) {
             Request released;
             while ((released = RELEASE_AFTER_NEXT_TICK.poll()) != null) released.releaseTickets();
             while ((released = RELEASE.poll()) != null) RELEASE_AFTER_NEXT_TICK.add(released);

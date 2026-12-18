@@ -13,14 +13,14 @@ final class PortalTicketReleaseDelayTest {
     void activeReleaseWaitsOneFullBoundary() throws Exception {
         String text = TestSources.fabroliaSource("common/regions/NetherPortalPreparation.java");
         int service = text.indexOf("public static void serviceMain(MinecraftServer server)");
-        int tickOnly = text.indexOf("if (!NetherPortalTransfers.holdingNextTick()) {", service);
+        int tickOnly = text.indexOf("if (!RegionScheduler.repeatingPostTickBoundary()) {", service);
         int releaseOld = text.indexOf("while ((released = RELEASE_AFTER_NEXT_TICK.poll()) != null) released.releaseTickets();", tickOnly);
         int delayNew = text.indexOf("while ((released = RELEASE.poll()) != null) RELEASE_AFTER_NEXT_TICK.add(released);", releaseOld);
         int quiescent = text.indexOf("public static void serviceQuiescent(MinecraftServer server)", service);
         assertTrue(service >= 0 && tickOnly > service && releaseOld > tickOnly && delayNew > releaseOld
                         && quiescent > delayNew,
                 "release what closed one tick ago, then delay this boundary's closures; a pass repeated "
-                        + "while Main holds its next tick is no tick and ages nothing");
+                        + "between two ticks (a held tick, the wait for the islands) is no tick and ages nothing");
         int retained = text.indexOf("private static Set<Request> retainedRequests()");
         assertTrue(text.indexOf("requests.addAll(RELEASE_AFTER_NEXT_TICK);", retained) > retained,
                 "a stop still releases delayed tickets");
