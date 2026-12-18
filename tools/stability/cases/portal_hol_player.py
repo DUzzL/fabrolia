@@ -71,6 +71,6 @@ def run(s):
 
     if s.profile != 'vanilla':
         reply = s.cmd('fabrolia regions debug orderids')
-        hold = {k: int(v) for k, v in re.findall(r'\b(netherHold\w*)=(\d+)', reply)}
+        hold = {k: int(v) for k, v in re.findall(r'\b(nether(?:Hold|Due)\w*)=(\d+)', reply)}
         s.note('nether-hold', **hold)
         s.check(hold.get('netherHoldReleases', 0) == 0, f'A next-tick hold was released: {hold}')
