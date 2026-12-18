@@ -84,32 +84,41 @@ class MainClockCatchUpTest {
         String clock = commonRegionsSource("MainClock.java");
         String wait = section(clock, "public static boolean awaitsIslands(MinecraftServer server) {",
                 "public static boolean awaitingIslands() {");
-        int off = wait.indexOf("if (!ENABLED || p == null || TemporalControl.manuallyDriven(server)) "
-                + "return endLeadWait(now, false);");
+        int off = wait.indexOf("if (!ENABLED || p == null || p == leadTickPublished "
+                + "|| TemporalControl.manuallyDriven(server)) {\n            return endLeadWait(now, false, false);");
         int gap = wait.indexOf("if (waiting) noteLeadGap(now - leadCheckedAt);", off);
-        int bound = wait.indexOf("if (now - leadBound >= 0L) return endLeadWait(now, waiting && "
-                + "islandTrails(server, p.tick, p.period));", gap);
-        int trails = wait.indexOf("if (!islandTrails(server, p.tick, p.period)) return endLeadWait(now, false);", bound);
+        int bound = wait.indexOf("if (now - leadBound >= 0L) {\n"
+                + "            boolean trailing = waiting && islandTrails(server, p.tick, p.period);\n"
+                + "            return endLeadWait(now, trailing, trailing && crossedInNestedCall(leadCheckedAt, now, "
+                + "leadBound));", gap);
+        int trails = wait.indexOf("if (!islandTrails(server, p.tick, p.period)) return endLeadWait(now, false, false);",
+                bound);
         int served = wait.indexOf("RegionScheduler.repeatPostTickBoundary(server);", trails);
         int booked = wait.indexOf("noteLeadService(served - now);", served);
-        assertTrue(off > 0, "freeze, step and the sprint lockstep drive the islands themselves");
+        assertTrue(off > 0, "freeze, step and the sprint lockstep drive the islands themselves, and a tick that "
+                + "published nothing (the empty-server pause) has no islands to wait for");
         assertTrue(gap > off, "the time since the last check is a park or a nested task, booked before the bound "
                 + "decides");
         assertTrue(bound > gap, "at most until the bound noted at the tick's start (leadBound); past it, the wait "
-                + "ended at the bound only if an island still trails");
+                + "ended at the bound only if an island still trails, apart when a nested call ran past the bound");
         assertTrue(trails > bound && served > trails && booked > served,
                 "while it waits, Main serves the post-tick boundary as a held tick does, and books that pass apart");
         assertTrue(wait.contains("long now = Util.getNanos();"), "vanilla's clock, as getNextTickTime");
-        String end = section(clock, "private static boolean endLeadWait(long now, boolean atBound) {",
+        String end = section(clock, "private static boolean endLeadWait(long now, boolean atBound, boolean nestedBound) {",
                 "private static boolean islandTrails(");
-        assertTrue(end.contains("if (atBound) {\n                LEAD_WAIT_BOUNDS.increment();\n"
+        assertTrue(end.contains("if (atBound) {\n"
+                        + "                // Counted apart when Main's own call ran past the bound; the grid is kept "
+                        + "either way.\n"
+                        + "                if (nestedBound) LEAD_NESTED_BOUNDS.increment();\n"
+                        + "                else LEAD_WAIT_BOUNDS.increment();\n"
                         + "                leadBoundReached = true;\n            }"),
-                "only a wait that ran to its bound keeps the grid");
+                "only a wait that ran to its bound keeps the grid; one whose bound passed in Main's own call is "
+                        + "counted apart but keeps it too (dropping the grid there brings back the drift)");
         int pure = end.indexOf("LEAD_WAIT_NANOS.add(waited - nested);");
         int nested = end.indexOf("LEAD_NESTED_NANOS.add(nested);", pure);
         assertTrue(pure > 0 && nested > pure, "the wait is booked without the calls nested in it, those apart");
         String gaps = section(clock, "private static void noteLeadGap(long gap) {",
-                "private static boolean endLeadWait(long now, boolean atBound) {");
+                "static boolean crossedInNestedCall(long lastCheck, long now, long bound) {");
         assertTrue(gaps.contains("if (gap < LEAD_NESTED_GAP_NANOS) return;")
                         && gaps.contains("LEAD_GAP_MAX_NANOS.accumulateAndGet(gap, Math::max);")
                         && gaps.contains("LEAD_SERVICE_MAX_NANOS.accumulateAndGet(pass, Math::max);"),
@@ -117,14 +126,43 @@ class MainClockCatchUpTest {
         String islands = section(clock, "private static boolean islandTrails(", "static boolean trails(");
         assertTrue(islands.contains("rs.islandRegistry.identitySnapshot()"), "the committed island set");
         assertTrue(islands.contains("trails(island.logicalTick, island.paceCostNanos, tick, period)\n"
-                        + "                        && !island.statusClaimWanted && !heldForRebuild(rs, island) "
-                        + "&& keepsPace(rs, island)"),
-                "the cheap fields first, then the islands only Main's next tick can release (its entity-status "
-                        + "claim, its pending rebuild), then the pacer check under the lifecycle lock");
+                        + "                        && !skipsHeldByMain(island.statusClaimWanted || heldForRebuild(rs, "
+                        + "island),\n"
+                        + "                                island.unitClaim.get() || island.submitQueued.get())\n"
+                        + "                        && keepsPace(rs, island)"),
+                "the cheap fields first, then the islands only Main can release (its entity-status claim, its "
+                        + "pending rebuild) while no unit of them is in flight (the landing scan's running test), "
+                        + "then the pacer check under the lifecycle lock");
         assertTrue(clock.contains("+ \" mainClockLeadNestedUs=\" + LEAD_NESTED_NANOS.sum() / 1_000")
                         && clock.contains("+ \" mainClockLeadServiceMaxUs=\" + LEAD_SERVICE_MAX_NANOS.get() / 1_000")
-                        && clock.contains("+ \" mainClockLeadGapMaxUs=\" + LEAD_GAP_MAX_NANOS.get() / 1_000"),
-                "the nested time and the longest pass and gap are in the diagnostics");
+                        && clock.contains("+ \" mainClockLeadGapMaxUs=\" + LEAD_GAP_MAX_NANOS.get() / 1_000")
+                        && clock.contains("+ \" mainClockLeadNestedBounds=\" + LEAD_NESTED_BOUNDS.sum()"),
+                "the nested time, the longest pass and gap and the nested bounds are in the diagnostics");
+    }
+
+    @Test
+    void mainWaitsForAUnitInFlightOfAnIslandItHolds() {
+        assertTrue(MainClock.skipsHeldByMain(true, false),
+                "held for Main's rebuild or yielding to its entity-status claim, and idle: only Main's next "
+                        + "tick releases it, waiting would only run to the bound");
+        assertFalse(MainClock.skipsHeldByMain(true, true),
+                "the flags stop the next admission only: a unit in flight runs to its end and can finish Main's "
+                        + "tick; skipping it lets Main run ahead without bound (review 1bba0ba, finding 1)");
+        assertFalse(MainClock.skipsHeldByMain(false, true), "an island Main does not hold is waited for");
+        assertFalse(MainClock.skipsHeldByMain(false, false), "an island Main does not hold is waited for");
+    }
+
+    @Test
+    void aBoundPassedInsideANestedCallIsCountedApart() {
+        long bound = 1_000 * MS;
+        assertFalse(MainClock.crossedInNestedCall(bound - 300_000L, bound + 50_000L, bound),
+                "a park of 350 µs across the bound: the islands had their period");
+        assertTrue(MainClock.crossedInNestedCall(bound - 3 * MS, bound + 200 * MS, bound),
+                "a task of 203 ms across the bound (a fenced RCON command in we4-tf1): Main's own call");
+        assertTrue(MainClock.crossedInNestedCall(bound + 1 * MS, bound + 1 * MS + 80_000L, bound),
+                "the last check ended past the bound: its boundary pass ran past it");
+        assertFalse(MainClock.crossedInNestedCall(bound - 1 * MS, bound + 900_000L, bound),
+                "a gap below the nested threshold counts as waiting");
     }
 
     @Test
@@ -148,8 +186,11 @@ class MainClockCatchUpTest {
         int ifFrontier = hold.indexOf("if (frontierHeld) {");
         int count = hold.indexOf("island.frontierHeldRebuild = frontierHeldRebuild;", ifFrontier);
         int tick = hold.indexOf("island.frontierHeldTick = lAtStart;", count);
+        int receipt = hold.indexOf("receipt.noteFrontierHold(frontierHeldRebuild);", tick);
         assertTrue(ifFrontier > 0 && count > ifFrontier && tick > count,
                 "only the frontier hold is recorded, in the HOLD commit, the count before the L it names");
+        assertTrue(receipt > tick, "and on the attempt's receipt, before its outcome publishes it (the section "
+                + "ends at commitOutcome): the pacer's pull decides from the attempt, not from the island");
         String server = commonRegionsSource("RegionizedServer.java");
         assertTrue(server.contains("islandsDirty = false;\n                topologyRebuilds++;"),
                 "a rebuild moves the count");
@@ -165,14 +206,18 @@ class MainClockCatchUpTest {
         String finish = section(pacer, "private void finishAttempt(Entry e, IslandTickUnit.AttemptReceipt attempt) {",
                 "private void stopPacerAfterFatal(");
         int hold = finish.indexOf("} else if (attempt.outcome() == IslandTickUnit.AttemptOutcome.HOLD\n"
-                + "                            && retry.ticket != null && MainClock.heldForRebuild(e.rs, e.island)) {");
+                + "                            && retry.ticket != null && attempt.frontierHoldRebuild()\n"
+                + "                                    != IslandTickUnit.AttemptReceipt.NO_FRONTIER_HOLD) {");
         int put = finish.indexOf("rebuildWaiters.put(e.island, waiter);", hold);
-        int reread = finish.indexOf("if (!MainClock.heldForRebuild(e.rs, e.island)\n"
+        int reread = finish.indexOf("if (e.rs.topologyRebuilds != attempt.frontierHoldRebuild()\n"
                 + "                                && rebuildWaiters.remove(e.island, waiter)) {", put);
         int pulled = finish.indexOf("pullForward(waiter);", reread);
         assertTrue(hold > 0 && put > hold && reread > put && pulled > reread,
-                "a committed HOLD retry of a rebuild-held island is registered with its ticket, then re-read: "
-                        + "a rebuild that moved the count first pulls it at once");
+                "a committed frontier HOLD retry is registered with its ticket, then the count is compared with "
+                        + "the one the attempt read: a rebuild that ran before the registration (even before this "
+                        + "bookkeeping began) pulls it at once");
+        assertFalse(finish.contains("MainClock.heldForRebuild("),
+                "decided from the attempt, not from the island: a readiness HOLD at the same L registers nothing");
         String commit = section(pacer, "static void onTopologyCommitted(RegionizedServer rs) {", "}");
         int reconciled = commit.indexOf("PACER.reconcile(rs);");
         int drained = commit.indexOf("PACER.rebuildCommitted(rs);", reconciled);
@@ -198,5 +243,10 @@ class MainClockCatchUpTest {
         int noted = tick.indexOf("MainClock.noteTickStart(server);");
         int ran = tick.indexOf("original.call(server, haveTime);", noted);
         assertTrue(noted > 0 && ran > noted, "the bound is noted at the start of tickServer");
+        String start = section(commonRegionsSource("MainClock.java"),
+                "public static void noteTickStart(MinecraftServer server) {", "static long leadBound(");
+        assertTrue(start.contains("leadTickPublished = published;"),
+                "with the publish the tick starts with: a tick that publishes nothing (the empty-server pause "
+                        + "runs autosave and the connections only) has no islands to wait for");
     }
 }

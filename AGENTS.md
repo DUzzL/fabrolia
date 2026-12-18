@@ -139,14 +139,18 @@ Core concepts and the classes that own them:
     does not run ahead of the islands. The bound (`MainClock.leadBound`, noted as `tickServer`
     starts) is the due time for a tick that started less than a period late, so on schedule Main
     never waits; in a catch-up one period, kept on the grid of the previous bound so the lateness
-    does not grow. Main does not wait for an island held for its pending topology rebuild
-    (`MainClock.heldForRebuild`, recorded in the unit's HOLD commit; the rebuild's commit pulls
-    that island's retry forward, `TemporalControl.Pacer.rebuildCommitted`), nor for one whose unit
-    yields to the entity-status claim (`statusClaimWanted`, cleared only by Main's tick head); the
-    landing sync takes a rebuild-held island as blocked. Calls nested in the wait (a post-tick
-    boundary pass, a task vanilla's loop runs) are booked apart (`mainClockLeadNestedUs`, longest
-    pass `mainClockLeadServiceMaxUs`, longest gap `mainClockLeadGapMaxUs`); a wait that passed its
-    bound inside one counts as ended at the bound only if an island still trails. The publish first hands the island block events
+    does not grow. After a tick that published nothing (the empty-server pause) Main does not wait.
+    While no unit of it is in flight (`MainClock.skipsHeldByMain`), Main does not wait for an island
+    held for its pending topology rebuild (`MainClock.heldForRebuild`, recorded in the unit's HOLD
+    commit and its receipt; the rebuild's commit pulls that island's retry forward,
+    `TemporalControl.Pacer.rebuildCommitted`), nor for one whose next unit yields to the
+    entity-status claim (`statusClaimWanted`, dropped only by the entity-status drain of Main's
+    level tick); a unit already in flight is waited for. The landing sync takes an idle
+    rebuild-held island as blocked. Calls nested in the wait (a post-tick boundary pass, a task
+    vanilla's loop runs) are booked apart (`mainClockLeadNestedUs`, longest pass
+    `mainClockLeadServiceMaxUs`, longest gap `mainClockLeadGapMaxUs`); a wait that passed its bound
+    inside one counts as ended at the bound only if an island still trails, and apart
+    (`mainClockLeadNestedBounds`). The publish first hands the island block events
     queued in the levels' shared sets to their islands (`IslandBlockEvents.handOffAtPublish`)
     and folds the block-entity tickers Main registered into the island cell index
     (`IslandBlockEntityTicks.foldAtPublish`): Main's `runBlockEvents` slot and its entity-phase
