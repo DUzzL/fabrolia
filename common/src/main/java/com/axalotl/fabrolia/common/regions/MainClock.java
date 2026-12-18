@@ -2,6 +2,7 @@ package com.axalotl.fabrolia.common.regions;
 
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.ServerTickRateManager;
+import net.minecraft.server.level.ServerLevel;
 
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.LongAdder;
@@ -53,6 +54,15 @@ import java.util.concurrent.atomic.LongAdder;
  * second ({@code mainClockLongWaits}). There is no run-ahead fallback: running ahead is exactly the
  * deviation this removes.
  *
+ * <p>The other direction, Main's catch-up ({@link #awaitsIslands}): vanilla catches up a stall
+ * below its two-second skip by running the missed ticks back to back, every level in each. Main's
+ * own tick is light here, so its catch-up ran a dozen ticks ahead of the islands within
+ * milliseconds; a Nether loader cart then crossed that many Main ticks late, and the PORTAL ticket
+ * it renews ran out on Main's clock (world eater report, 2026-12-18). Main therefore starts no tick
+ * before the islands it paces finished the previous one, for at most one tick period from that
+ * tick's start: on schedule the period ends when the next tick is due, so Main never waits past
+ * its schedule, and an island slower than a period lags as before.
+ *
  * <p>Switch: {@code -Dfabrolia.islandClock.main=false} (the c2 wall-clock pacing with catch-up).
  */
 public final class MainClock {
@@ -61,6 +71,8 @@ public final class MainClock {
     /** Re-check cadence of an island that waits for Main's tick, if no publish wakes it first. */
     static final long RETRY_NANOS = 25_000_000L;
     static final long LONG_WAIT_NANOS = 1_000_000_000L;
+    /** Spacing of the post-tick boundary service while Main waits for the islands. */
+    private static final long LEAD_SERVICE_NANOS = 1_000_000L;
 
     /** Main's tick {@code tick}, the due time of tick+1 and the tick period at the publish. */
     record Published(long tick, long dueNext, long period) {}
@@ -76,6 +88,16 @@ public final class MainClock {
     static final LongAdder WAKES = new LongAdder();
     static final LongAdder CATCH_UP_UNITS = new LongAdder();
     static final AtomicLong BEHIND_MAX = new AtomicLong();
+    /** Ticks Main started late for the islands, the time it waited, and waits ended by the period. */
+    static final LongAdder LEAD_WAITS = new LongAdder();
+    static final LongAdder LEAD_WAIT_NANOS = new LongAdder();
+    static final AtomicLong LEAD_WAIT_MAX_NANOS = new AtomicLong();
+    static final LongAdder LEAD_WAIT_BOUNDS = new LongAdder();
+
+    // Physical Main only: the start of its current tick, and its wait for the islands (0 = none).
+    private static long tickStartNanos;
+    private static long leadWaitSince;
+    private static long leadServedAt;
 
     private MainClock() {}
 
@@ -114,6 +136,7 @@ public final class MainClock {
     /** A new server: nothing published yet. */
     static void reset() {
         published = null;
+        leadWaitSince = 0L;
     }
 
     /** Main's published tick, or {@code Long.MIN_VALUE} before the first publish. */
@@ -190,6 +213,77 @@ public final class MainClock {
         if (n > 0) WAKES.add(n);
     }
 
+    /** Physical Main, as its {@code tickServer} starts: the start {@link #awaitsIslands} bounds by. */
+    public static void noteTickStart() {
+        tickStartNanos = System.nanoTime();
+    }
+
+    /**
+     * Physical Main, in vanilla's wait for its next tick once that tick is due, before a held tick
+     * ({@code NetherPortalTransfers.holdsNextTick}): true while an island Main's clock paces has not
+     * finished Main's published tick, at most until one tick period after that tick started. Meanwhile
+     * Main serves the post-tick boundary as a held tick does (a parked island can need a routed
+     * drain). Off while the tick manager drives the islands itself (freeze, step, sprint lockstep).
+     */
+    public static boolean awaitsIslands(MinecraftServer server) {
+        long now = System.nanoTime();
+        Published p = published;
+        if (!ENABLED || p == null || TemporalControl.manuallyDriven(server)) return endLeadWait(now);
+        if (now - (tickStartNanos + p.period) >= 0L) {
+            if (leadWaitSince != 0L) LEAD_WAIT_BOUNDS.increment();
+            return endLeadWait(now);
+        }
+        if (!islandTrails(server, p.tick, p.period)) return endLeadWait(now);
+        if (leadWaitSince == 0L) {
+            leadWaitSince = now;
+            leadServedAt = now;
+            LEAD_WAITS.increment();
+        } else if (now - leadServedAt >= LEAD_SERVICE_NANOS) {
+            RegionScheduler.repeatPostTickBoundary(server);
+            leadServedAt = System.nanoTime();
+        }
+        return true;
+    }
+
+    /** Physical Main: whether it waits for the islands right now ({@link #awaitsIslands}). */
+    public static boolean awaitingIslands() {
+        return leadWaitSince != 0L;
+    }
+
+    private static boolean endLeadWait(long now) {
+        if (leadWaitSince != 0L) {
+            long waited = now - leadWaitSince;
+            leadWaitSince = 0L;
+            LEAD_WAIT_NANOS.add(waited);
+            LEAD_WAIT_MAX_NANOS.accumulateAndGet(waited, Math::max);
+        }
+        return false;
+    }
+
+    private static boolean islandTrails(MinecraftServer server, long tick, long period) {
+        for (ServerLevel level : server.getAllLevels()) {
+            RegionizedServer rs = RegionScheduler.forLevel(level);
+            if (rs == null || !rs.asyncActive) continue;
+            for (IslandRegistry.PIsland island : rs.islandRegistry.identitySnapshot()) {
+                if (trails(island.logicalTick, island.costNanos, tick, period)
+                        && TemporalControl.pacedNormally(rs, island)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Pure: Main waits for an island at {@code logicalTick} whose last unit took {@code cost} before
+     * it starts tick {@code tick + 1}. An island whose unit takes a full period cannot keep Main's pace
+     * on schedule either and lags as before; one behind for any other reason runs its late units back
+     * to back, which Main waits for.
+     */
+    static boolean trails(long logicalTick, long cost, long tick, long period) {
+        return logicalTick < tick && cost < period;
+    }
+
     static String diagnostics() {
         if (!ENABLED) return " mainClock=false";
         return " mainClock=true mainClockTick=" + tick()
@@ -202,6 +296,10 @@ public final class MainClock {
                 + " mainClockWakes=" + WAKES.sum()
                 + " mainClockCatchUpUnits=" + CATCH_UP_UNITS.sum()
                 + " mainClockBehindMax=" + BEHIND_MAX.get()
+                + " mainClockLeadWaits=" + LEAD_WAITS.sum()
+                + " mainClockLeadWaitUs=" + LEAD_WAIT_NANOS.sum() / 1_000
+                + " mainClockLeadWaitMaxUs=" + LEAD_WAIT_MAX_NANOS.get() / 1_000
+                + " mainClockLeadWaitBounds=" + LEAD_WAIT_BOUNDS.sum()
                 + " mainClockEventHandoffs=" + IslandBlockEvents.PUBLISH_HANDOFFS.sum()
                 + " mainClockEventsLeft=" + IslandBlockEvents.PUBLISH_LEFT.sum()
                 + " mainClockBeFolds=" + IslandBlockEntityTicks.PUBLISH_FOLDS.sum();

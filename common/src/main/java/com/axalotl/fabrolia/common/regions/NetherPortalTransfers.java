@@ -1276,9 +1276,11 @@ public final class NetherPortalTransfers {
      * <ul>
      *   <li>A head whose player still waits for its own turn on Main does not hold: that turn needs
      *       Main's next tick.</li>
-     *   <li>A cohort an island unit seals after this check is seen at the next one, so Main can start
-     *       one more tick first.</li>
-     *   <li>The hold stops Main only. An island behind Main's tick runs its late units meanwhile
+     *   <li>Main checks after the islands finished its tick ({@code MainClock.awaitsIslands}), but
+     *       waits for them at most one tick period from that tick's start: a cohort sealed by a unit
+     *       that ends later is seen at the next check, so Main can start one more tick first.</li>
+     *   <li>The hold stops Main only. An island behind Main's tick (one whose units take a tick
+     *       period or more, which Main does not wait for) runs its late units meanwhile
      *       ({@code MainClock} stops an island at Main's tick), while the carts queued behind the
      *       head wait: they lose at most the source island's lag behind Main at the check, plus one
      *       tick. Without {@code MainClock} ({@code -Dfabrolia.islandClock.main=false}) islands do
@@ -1307,7 +1309,7 @@ public final class NetherPortalTransfers {
             HOLDS.increment();
         }
         if (now - holdServedAt >= HOLD_SERVICE_NANOS) {
-            RegionScheduler.servicePostTickBoundary(current);
+            RegionScheduler.repeatPostTickBoundary(current);
             if (!hasWaitingHead()) {
                 endHold();
                 return false;

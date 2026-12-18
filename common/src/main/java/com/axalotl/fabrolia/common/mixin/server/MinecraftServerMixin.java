@@ -1,6 +1,7 @@
 package com.axalotl.fabrolia.common.mixin.server;
 
 import com.axalotl.fabrolia.common.regions.IslandCommands;
+import com.axalotl.fabrolia.common.regions.MainClock;
 import com.axalotl.fabrolia.common.regions.NetherPortalTransfers;
 import com.axalotl.fabrolia.common.regions.RconCommandFenceScope;
 import com.axalotl.fabrolia.common.regions.PlayerTickOrder;
@@ -92,9 +93,12 @@ public class MinecraftServerMixin {
     private void fabrolia$markExactTopLevelManagedBlock(
             MinecraftServer server, BooleanSupplier done,
             Operation<Void> original) {
-        // A queued Nether cohort holds the next tick as vanilla's in-tick portal load would;
-        // server and chunk tasks keep running in this wait (NetherPortalTransfers.holdsNextTick).
-        BooleanSupplier nextTick = () -> done.getAsBoolean() && !NetherPortalTransfers.holdsNextTick(server);
+        // Once the tick is due: a catch-up tick waits for the islands to finish the previous one
+        // (MainClock.awaitsIslands), then a queued Nether cohort holds it as vanilla's in-tick
+        // portal load would (NetherPortalTransfers.holdsNextTick). Server and chunk tasks keep
+        // running in this wait.
+        BooleanSupplier nextTick = () -> done.getAsBoolean() && !MainClock.awaitsIslands(server)
+                && !NetherPortalTransfers.holdsNextTick(server);
         RconCommandFenceScope.runWaitUntilNextTickManagedBlock(
                 server, () -> original.call(server, nextTick));
     }
@@ -109,6 +113,7 @@ public class MinecraftServerMixin {
     private void fabrolia$drainDeferredLifecycleAfterTickServer(
             MinecraftServer server, BooleanSupplier haveTime,
             Operation<Void> original) {
+        MainClock.noteTickStart();
         // Never put this in a finally: a failed vanilla tick selects fail-stop
         // and cannot expose a queued lifecycle transition as later success.
         original.call(server, haveTime);
@@ -131,10 +136,13 @@ public class MinecraftServerMixin {
             require = 1,
             allow = 1)
     private void fabrolia$wakeAtDeferralBound(Object blocker, long nanos, Operation<Void> original) {
-        // A held next tick (NetherPortalTransfers.holdsNextTick) is past its due time, so vanilla's
-        // wait is negative: park 100 us as vanilla's managed stalls do instead of spinning. A
-        // nearer deferral bound still wins in the clamp.
-        if (nanos <= 0L && NetherPortalTransfers.holdingNextTick()) nanos = 100_000L;
+        // A held next tick (NetherPortalTransfers.holdsNextTick) and the wait for the islands
+        // (MainClock.awaitsIslands) are past the tick's due time, so vanilla's wait is negative:
+        // park 100 us as vanilla's managed stalls do instead of spinning. A nearer deferral bound
+        // still wins in the clamp.
+        if (nanos <= 0L && (NetherPortalTransfers.holdingNextTick() || MainClock.awaitingIslands())) {
+            nanos = 100_000L;
+        }
         original.call(blocker, PlayerTickOrder.clampTaskWait(nanos));
         PlayerTickOrder.afterTaskWait((MinecraftServer) (Object) this);
     }

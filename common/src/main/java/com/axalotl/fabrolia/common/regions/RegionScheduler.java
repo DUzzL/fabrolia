@@ -58,6 +58,8 @@ public final class RegionScheduler {
 
     private static volatile RegionGrid grid;
     private static final Map<ServerLevel, RegionizedServer> PER_LEVEL = new ConcurrentHashMap<>();
+    /** Physical Main only: it repeats the post-tick boundary right now ({@link #repeatPostTickBoundary}). */
+    private static boolean boundaryRepeat;
     /**
      * Stable BE-wrapper positions (2026-08-21 universal-crafter incident).
      * Lithium's fully sleeping delegate reports {@code getPos()==null}; this
@@ -145,11 +147,28 @@ public final class RegionScheduler {
     }
 
     /**
-     * The Main services of the post-tick boundary, in this order. Main also repeats them while it
-     * holds the next tick for a queued Nether cohort ({@link NetherPortalTransfers#holdsNextTick}):
-     * that wait is still this boundary, and a waiting cohort can need any of them (a preparation
-     * turn, the claim of a coordinator parked on a routed body).
+     * The services of the post-tick boundary, repeated between two ticks: while Main holds its next
+     * tick for a queued Nether cohort ({@link NetherPortalTransfers#holdsNextTick}) or waits for the
+     * islands to finish its tick ({@link MainClock#awaitsIslands}). That wait is still this boundary,
+     * and the work it waits for can need any of them (a preparation turn, the claim of a coordinator
+     * parked on a routed body, a routed drain). A repetition is no tick: what ages by Main ticks asks
+     * {@link #repeatingPostTickBoundary}.
      */
+    static void repeatPostTickBoundary(MinecraftServer mcServer) {
+        boundaryRepeat = true;
+        try {
+            servicePostTickBoundary(mcServer);
+        } finally {
+            boundaryRepeat = false;
+        }
+    }
+
+    /** Physical Main: whether the post-tick boundary it serves now is a repetition (no tick passed). */
+    static boolean repeatingPostTickBoundary() {
+        return boundaryRepeat;
+    }
+
+    /** The Main services of the post-tick boundary, in this order ({@link #repeatPostTickBoundary}). */
     static void servicePostTickBoundary(MinecraftServer mcServer) {
         requireDeferredLifecycleBoundary(mcServer);
         NetherPortalTransfers.serviceMain(mcServer);
