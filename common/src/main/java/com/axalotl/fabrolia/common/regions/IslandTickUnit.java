@@ -597,6 +597,9 @@ public final class IslandTickUnit {
         private boolean bodyStarted;
         private boolean captureOpen;
         private boolean scheduledHold;
+        /** The HOLD is the frontier hold for Main's pending rebuild, at this rebuild count. */
+        private boolean frontierHeld;
+        private long frontierHeldRebuild;
         private boolean bodyCompleted;
         private long start;
         private long lAtStart;
@@ -863,9 +866,15 @@ public final class IslandTickUnit {
             // A freshly populated halo without its write margin holds the
             // complete unit at this L until Main's pending rebuild closes
             // the frontier (audit X-03), as scheduled ticks already did.
+            // No rebuild runs under this unit's claim (a rebuild quiesces every island), so the
+            // count names the rebuild this hold waits for: Main's lead wait and landing scan take
+            // the island as held until the count moves (MainClock.heldForRebuild).
+            long rebuildsSeen = rs.topologyRebuilds;
             boolean frontierHold = globalSprintRequest == null
                     && rs.topologyRebuildPending()
                     && IslandScheduledTicks.hasOpenPopulatedFrontier(rs, d);
+            frontierHeld = frontierHold;
+            frontierHeldRebuild = rebuildsSeen;
             boolean scheduledHeadAdmitted = !frontierHold
                     && IslandScheduledTicks.preflightIslandScheduled(
                             rs, d, d.unitGameTime);
@@ -1318,10 +1327,16 @@ public final class IslandTickUnit {
                         preparedSeal = CrossDimArrivals.prepareSeal(island.domain);
                         RegionScheduler.throwWorkerFailureIfAny();
                         CrossDimArrivals.PreparedSeal sealCommit = preparedSeal;
+                        if (ClockTrace.ENABLED) ClockTrace.held(island, lAtStart + 1, frontierHeld);
                         receipt.requireUncommitted();
                         RegionScheduler.commitSuccessIfHealthy(() -> {
                             sealCommit.commit();
                             island.domain.unitGameTime = island.logicalTick;
+                            if (frontierHeld) {
+                                // MainClock.heldForRebuild: count first, then the L it names.
+                                island.frontierHeldRebuild = frontierHeldRebuild;
+                                island.frontierHeldTick = lAtStart;
+                            }
                             receipt.commitOutcome(AttemptOutcome.HOLD,
                                     lAtStart, lAtStart);
                         });
@@ -1846,6 +1861,8 @@ public final class IslandTickUnit {
         long mx = island.maxUnitNanos - (island.maxUnitNanos >> 6);
         long nextEma = ema == 0 ? cost : (ema * 3 + cost) >> 2;
         long nextMax = Math.max(cost, mx);
+        // MainClock.keepsPace: the shorter of this unit and the one before it.
+        long nextPaceCost = Math.min(cost, island.costNanos);
         long nextUnitsCompleted = island.unitsCompleted + 1;
         long observedPacingGen = island.pacingGen;
         // Region-aware /tick rate: per-island pacing target (rate overrides →
@@ -1941,7 +1958,7 @@ public final class IslandTickUnit {
                     nextMissedDeadlines != island.missedDeadlines);
         }
         return new CompletionPlan(island, rsT, temporal, chain, nextLogicalTick,
-                cost, nextEma, nextMax, nextUnitsCompleted,
+                cost, nextPaceCost, nextEma, nextMax, nextUnitsCompleted,
                 nextMissedDeadlines, nextLagNanos, next, observedPacingGen);
     }
 
@@ -1998,6 +2015,7 @@ public final class IslandTickUnit {
             boolean chain,
             long nextLogicalTick,
             long cost,
+            long nextPaceCost,
             long nextEma,
             long nextMax,
             long nextUnitsCompleted,
@@ -2031,6 +2049,7 @@ public final class IslandTickUnit {
             // collection mutation or task publication is permitted here.
             if (temporal != null) temporal.commit();
             island.costNanos = cost;
+            island.paceCostNanos = nextPaceCost;
             island.emaUnitNanos = nextEma;
             island.maxUnitNanos = nextMax;
             island.unitsCompleted = nextUnitsCompleted;

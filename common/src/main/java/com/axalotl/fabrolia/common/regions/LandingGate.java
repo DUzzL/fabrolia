@@ -1159,9 +1159,10 @@ public final class LandingGate {
                     boolean running = island.unitClaim.get() || island.submitQueued.get();
                     // Main itself keeps such an island from running: the fence takes it as it is.
                     // Routed-command waiters are drained by waitStep() so their unit completes
-                    // cleanly before Main takes the fence.
+                    // cleanly before Main takes the fence. An island held for Main's pending
+                    // topology rebuild cannot move before Main's next level head either.
                     boolean blocked = IslandCommands.mainHolds(island)
-                            || (!running && island.mainInterest());
+                            || (!running && (island.mainInterest() || MainClock.heldForRebuild(rs, island)));
                     out.add(classify(OrderIds.landing(island), next, running, blocked, boundary));
                 }
             }

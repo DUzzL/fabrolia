@@ -72,6 +72,16 @@ public final class IslandRegistry {
         public volatile long lagNanos;
         /** Last cost (shadow: Σ member EWMAs; async: measured unit wall time). */
         public volatile long costNanos;
+        /** The shorter of the last two unit wall times (async only): Main's clock waits for an
+         *  island that keeps its pace ({@link MainClock#keepsPace}), and one unit stretched by a
+         *  stall (a routed body Main served late, a GC pause) does not exempt the island. */
+        public volatile long paceCostNanos;
+        /** The L at which this island's last unit attempt held on an open halo frontier until
+         *  Main's pending topology rebuild, and the level's rebuild count then
+         *  ({@code RegionizedServer.topologyRebuilds}); {@link MainClock#heldForRebuild}.
+         *  Written in the attempt's HOLD commit, count first. */
+        public volatile long frontierHeldTick = Long.MIN_VALUE;
+        public volatile long frontierHeldRebuild;
         /** Main-only sort scratch: {@link #costNanos} frozen at the head of
          *  the deadline drive. Sorting directly on the volatile crashed the
          *  server (TimSort "Comparison method violates its general contract",
