@@ -94,5 +94,11 @@ class NetherNextTickHoldWiringTest {
         assertTrue(topologyGuard > 0 && pending > topologyGuard && rebuild > pending,
                 "the held rebuild runs only at the clean boundary, only for a pending async topology, "
                         + "and labels its newborn islands as born between two Main ticks");
+        int named = topology.indexOf("mainCurrentLevel = level;", pending);
+        int restored = topology.indexOf("mainCurrentLevel = previous;", rebuild);
+        assertTrue(named > pending && rebuild > named && restored > rebuild
+                        && topology.lastIndexOf("finally", restored) > rebuild,
+                "the held rebuild names its level as the level Main works in, as onLevelTickStart does, "
+                        + "and restores the previous one");
     }
 }

@@ -1323,8 +1323,8 @@ public final class NetherPortalTransfers {
         // The watchdog's measure (ServerWatchdog): how far Main is past the time its next tick was due.
         long overdue = Util.getNanos() - current.getNextTickTime();
         if (overdue >= holdLimitNanos) {
-            LOGGER.error("[nether] Main released its next tick {} ms after it was due ({} ms held): queued "
-                    + "portal transfers made no progress without a tick and now continue across ticks. "
+            LOGGER.error("[nether] Main released its next tick {} ms after it was due ({} ms held): the queued "
+                    + "portal transfers did not finish in that time and now continue across ticks. "
                     + "Please report this with the log: {}",
                     overdue / 1_000_000L, (now - holdSince) / 1_000_000L, holdForensics());
             releaseHeldHeads();

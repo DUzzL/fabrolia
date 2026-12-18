@@ -204,7 +204,15 @@ public final class RegionScheduler {
         for (ServerLevel level : mcServer.getAllLevels()) {
             RegionizedServer runtime = PER_LEVEL.get(level);
             if (runtime != null && runtime.asyncActive && runtime.topologyRebuildPending()) {
-                BirthClock.betweenTicks(runtime::rebuildIslandsIfDirty);
+                // As at the level's tick head (onLevelTickStart): work the rebuild replays from Main
+                // stages into this level's lanes, not those of the level Main ticked last.
+                ServerLevel previous = mainCurrentLevel;
+                mainCurrentLevel = level;
+                try {
+                    BirthClock.betweenTicks(runtime::rebuildIslandsIfDirty);
+                } finally {
+                    mainCurrentLevel = previous;
+                }
             }
         }
     }
