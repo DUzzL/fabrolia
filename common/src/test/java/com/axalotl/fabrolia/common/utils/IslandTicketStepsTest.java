@@ -3,6 +3,8 @@ package com.axalotl.fabrolia.common.utils;
 import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /** Island-tick ticket expiry steps (stopped portal loader fix). */
 final class IslandTicketStepsTest {
@@ -45,5 +47,13 @@ final class IslandTicketStepsTest {
             seenL = l;
         }
         assertEquals(50L, owed, "one decrement per island tick");
+    }
+
+    @Test
+    void aTicketThatAsksForAFullChunkWaitsForTheLoad() {
+        assertTrue(IslandTicketSteps.waitsForLoad(false, 33, 33), "spawn search, radius 0");
+        assertTrue(IslandTicketSteps.waitsForLoad(false, 30, 33), "portal, radius 3");
+        assertFalse(IslandTicketSteps.waitsForLoad(true, 33, 33), "may expire while unloaded (unknown)");
+        assertFalse(IslandTicketSteps.waitsForLoad(false, 34, 33), "asks for no full chunk");
     }
 }
