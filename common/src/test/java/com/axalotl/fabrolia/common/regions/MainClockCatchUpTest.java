@@ -86,22 +86,45 @@ class MainClockCatchUpTest {
                 "public static boolean awaitingIslands() {");
         int off = wait.indexOf("if (!ENABLED || p == null || TemporalControl.manuallyDriven(server)) "
                 + "return endLeadWait(now, false);");
-        int bound = wait.indexOf("if (now - leadBound >= 0L) return endLeadWait(now, true);", off);
+        int gap = wait.indexOf("if (waiting) noteLeadGap(now - leadCheckedAt);", off);
+        int bound = wait.indexOf("if (now - leadBound >= 0L) return endLeadWait(now, waiting && "
+                + "islandTrails(server, p.tick, p.period));", gap);
         int trails = wait.indexOf("if (!islandTrails(server, p.tick, p.period)) return endLeadWait(now, false);", bound);
         int served = wait.indexOf("RegionScheduler.repeatPostTickBoundary(server);", trails);
+        int booked = wait.indexOf("noteLeadService(served - now);", served);
         assertTrue(off > 0, "freeze, step and the sprint lockstep drive the islands themselves");
-        assertTrue(bound > off, "at most until the bound noted at the tick's start (leadBound)");
-        assertTrue(trails > bound && served > trails,
-                "while it waits, Main serves the post-tick boundary as a held tick does");
+        assertTrue(gap > off, "the time since the last check is a park or a nested task, booked before the bound "
+                + "decides");
+        assertTrue(bound > gap, "at most until the bound noted at the tick's start (leadBound); past it, the wait "
+                + "ended at the bound only if an island still trails");
+        assertTrue(trails > bound && served > trails && booked > served,
+                "while it waits, Main serves the post-tick boundary as a held tick does, and books that pass apart");
         assertTrue(wait.contains("long now = Util.getNanos();"), "vanilla's clock, as getNextTickTime");
         String end = section(clock, "private static boolean endLeadWait(long now, boolean atBound) {",
                 "private static boolean islandTrails(");
-        assertTrue(end.contains("leadBoundReached = true;"), "only a wait that ran to its bound keeps the grid");
+        assertTrue(end.contains("if (atBound) {\n                LEAD_WAIT_BOUNDS.increment();\n"
+                        + "                leadBoundReached = true;\n            }"),
+                "only a wait that ran to its bound keeps the grid");
+        int pure = end.indexOf("LEAD_WAIT_NANOS.add(waited - nested);");
+        int nested = end.indexOf("LEAD_NESTED_NANOS.add(nested);", pure);
+        assertTrue(pure > 0 && nested > pure, "the wait is booked without the calls nested in it, those apart");
+        String gaps = section(clock, "private static void noteLeadGap(long gap) {",
+                "private static boolean endLeadWait(long now, boolean atBound) {");
+        assertTrue(gaps.contains("if (gap < LEAD_NESTED_GAP_NANOS) return;")
+                        && gaps.contains("LEAD_GAP_MAX_NANOS.accumulateAndGet(gap, Math::max);")
+                        && gaps.contains("LEAD_SERVICE_MAX_NANOS.accumulateAndGet(pass, Math::max);"),
+                "a park is waiting; a longer gap is a nested task; the longest gap and pass tell the two apart");
         String islands = section(clock, "private static boolean islandTrails(", "static boolean trails(");
         assertTrue(islands.contains("rs.islandRegistry.identitySnapshot()"), "the committed island set");
         assertTrue(islands.contains("trails(island.logicalTick, island.paceCostNanos, tick, period)\n"
-                        + "                        && !heldForRebuild(rs, island) && keepsPace(rs, island)"),
-                "the cheap fields first, then the hold, then the pacer check under the lifecycle lock");
+                        + "                        && !island.statusClaimWanted && !heldForRebuild(rs, island) "
+                        + "&& keepsPace(rs, island)"),
+                "the cheap fields first, then the islands only Main's next tick can release (its entity-status "
+                        + "claim, its pending rebuild), then the pacer check under the lifecycle lock");
+        assertTrue(clock.contains("+ \" mainClockLeadNestedUs=\" + LEAD_NESTED_NANOS.sum() / 1_000")
+                        && clock.contains("+ \" mainClockLeadServiceMaxUs=\" + LEAD_SERVICE_MAX_NANOS.get() / 1_000")
+                        && clock.contains("+ \" mainClockLeadGapMaxUs=\" + LEAD_GAP_MAX_NANOS.get() / 1_000"),
+                "the nested time and the longest pass and gap are in the diagnostics");
     }
 
     @Test
@@ -117,8 +140,9 @@ class MainClockCatchUpTest {
                 "boolean scheduledHeadAdmitted = !frontierHold");
         int seen = head.indexOf("long rebuildsSeen = rs.topologyRebuilds;");
         int pending = head.indexOf("rs.topologyRebuildPending()", seen);
-        assertTrue(seen > 0 && pending > seen && head.contains("frontierHeld = frontierHold;"),
-                "the frontier hold names the rebuild count it waits for");
+        assertTrue(seen > 0 && pending > seen && head.contains("frontierHeld = frontierHold;")
+                        && head.contains("frontierHeldRebuild = rebuildsSeen;"),
+                "the frontier hold names the rebuild count it waits for: the one read before the hold");
         String hold = section(unit, "RegionScheduler.commitSuccessIfHealthy(() -> {\n"
                 + "                            sealCommit.commit();", "receipt.commitOutcome(AttemptOutcome.HOLD,");
         int ifFrontier = hold.indexOf("if (frontierHeld) {");
@@ -133,6 +157,37 @@ class MainClockCatchUpTest {
                 "public void scan(long boundary, boolean fenced, Scan out) {", "public void waitStep(long limitNanos) {");
         assertTrue(scan.contains("(!running && (island.mainInterest() || MainClock.heldForRebuild(rs, island)))"),
                 "the landing sync takes such an island as Main's to hold, instead of waiting out its limit");
+    }
+
+    @Test
+    void theRebuildPullsTheHeldIslandsRetryForward() throws Exception {
+        String pacer = commonRegionsSource("TemporalControl.java");
+        String finish = section(pacer, "private void finishAttempt(Entry e, IslandTickUnit.AttemptReceipt attempt) {",
+                "private void stopPacerAfterFatal(");
+        int hold = finish.indexOf("} else if (attempt.outcome() == IslandTickUnit.AttemptOutcome.HOLD\n"
+                + "                            && retry.ticket != null && MainClock.heldForRebuild(e.rs, e.island)) {");
+        int put = finish.indexOf("rebuildWaiters.put(e.island, waiter);", hold);
+        int reread = finish.indexOf("if (!MainClock.heldForRebuild(e.rs, e.island)\n"
+                + "                                && rebuildWaiters.remove(e.island, waiter)) {", put);
+        int pulled = finish.indexOf("pullForward(waiter);", reread);
+        assertTrue(hold > 0 && put > hold && reread > put && pulled > reread,
+                "a committed HOLD retry of a rebuild-held island is registered with its ticket, then re-read: "
+                        + "a rebuild that moved the count first pulls it at once");
+        String commit = section(pacer, "static void onTopologyCommitted(RegionizedServer rs) {", "}");
+        int reconciled = commit.indexOf("PACER.reconcile(rs);");
+        int drained = commit.indexOf("PACER.rebuildCommitted(rs);", reconciled);
+        assertTrue(reconciled > 0 && drained > reconciled,
+                "after the commit released its claims and the pacer reconciled the islands");
+        String drain = section(pacer, "void rebuildCommitted(RegionizedServer rs) {", "static long retryDelayNanos(");
+        assertTrue(drain.contains("each.getValue().rs() == rs && rebuildWaiters.remove(each.getKey(), each.getValue())")
+                        && drain.contains("releasedClaims.add(each.getValue());")
+                        && drain.contains("if (n > 0) wake();"),
+                "Main only moves the level's waiters to the daemon and wakes it, as a released claim does");
+        for (String cleanup : new String[] {
+                "rebuildWaiters.keySet().removeIf(", "rebuildWaiters.values().removeIf(waiter -> waiter.rs() == rs);",
+                "rebuildWaiters.remove(island);", "rebuildWaiters.clear();"}) {
+            assertTrue(pacer.contains(cleanup), "the waiters are dropped with their island or level: " + cleanup);
+        }
     }
 
     @Test
