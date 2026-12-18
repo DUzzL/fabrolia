@@ -30,4 +30,22 @@ public final class IslandTicketSteps {
         // ticket can outlive a Main stall by its length, never expire early.
         return Math.min(l - seenL, 2L);
     }
+
+    /**
+     * Whether a ticket must wait for its chunk to load before it ages, given that vanilla's
+     * {@code canTicketExpire} said it may. Vanilla never ages such a ticket mid-load: its holder adds
+     * the full-chunk future and each generation task as save dependencies, so it is not ready for
+     * saving until the chunk is loaded. C2ME reports its holder ready between two status steps; a
+     * one-tick {@code SPAWN_SEARCH} ticket then expired after two purges of a catch-up burst while its
+     * chunk still loaded, and the joining player was dropped. The test is a no-op under vanilla's chunk
+     * system (a pending full-chunk future means vanilla already said no).
+     *
+     * @param canExpireIfUnloaded the ticket type may expire while its chunk is not loaded
+     * @param ticketLevel         the ticket's level
+     * @param fullChunkLevel      the level of a full chunk ({@code ChunkLevel.byStatus(FullChunkStatus.FULL)})
+     * @return true if the ticket asks for a full chunk and so waits while that chunk loads
+     */
+    public static boolean waitsForLoad(boolean canExpireIfUnloaded, int ticketLevel, int fullChunkLevel) {
+        return !canExpireIfUnloaded && ticketLevel <= fullChunkLevel;
+    }
 }

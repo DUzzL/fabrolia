@@ -114,6 +114,22 @@ public abstract class TicketStorageMixin {
         if (!cir.getReturnValueZ()) {
             return;
         }
+        // A ticket that asks for a full chunk ages only once that chunk has loaded, as in vanilla
+        // (IslandTicketSteps.waitsForLoad; C2ME reports a loading holder ready between two steps).
+        if (com.axalotl.fabrolia.common.utils.IslandTicketSteps.waitsForLoad(ticket.getType().canExpireIfUnloaded(),
+                ticket.getTicketLevel(),
+                net.minecraft.server.level.ChunkLevel.byStatus(net.minecraft.server.level.FullChunkStatus.FULL))) {
+            net.minecraft.server.level.ChunkHolder holder = chunkMap.getUpdatingChunkIfPresent(chunkPos);
+            if (holder != null && !holder.getFullChunkFuture().isDone()) {
+                if (com.axalotl.fabrolia.common.regions.ClockTrace.ENABLED
+                        && chunkMap instanceof com.axalotl.fabrolia.common.regions.LevelAccess access) {
+                    com.axalotl.fabrolia.common.regions.ClockTrace.ticketAwaitsLoad(access.fabrolia$level(),
+                            ticket.getType(), chunkPos);
+                }
+                cir.setReturnValue(false);
+                return;
+            }
+        }
         boolean pearl = ticket.getType() == TicketType.ENDER_PEARL;
         long ticksLeft = pearl ? ((TicketAccessor) ticket).fabrolia$getTicksLeft() : 0;
         boolean suppress = false;

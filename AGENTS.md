@@ -561,7 +561,11 @@ Key files in `C/regions/`, grouped by topic. Each name is `C/regions/<Name>.java
   final L plus the wall time since it retired. Chunk tickets of an island that is behind count
   down once per island tick (`TicketStorageMixin`); only an island that has not advanced for
   6000 wall ticks falls back to wall cadence. There is no extra lease for portal-active
-  entities, so a portal loader keeps its area exactly as long as vanilla.
+  entities, so a portal loader keeps its area exactly as long as vanilla. A ticket that asks for
+  a full chunk and may not expire while unloaded does not age while that chunk's full-chunk
+  future is pending (`IslandTicketSteps.waitsForLoad`): vanilla's holder is not ready for saving
+  mid-load, C2ME's is between two status steps, so a one-tick `SPAWN_SEARCH` ticket expired in a
+  catch-up burst of Main and the joining player was dropped. A no-op under vanilla's chunk system.
 - `ContainerQueryOwners` tracks transport reads per level instance and position. Nested reads on the same
   thread call vanilla. Competing reads of the same address by different threads still use the historical
   busy fallback; island claims alone do not exclude concurrent global work.
