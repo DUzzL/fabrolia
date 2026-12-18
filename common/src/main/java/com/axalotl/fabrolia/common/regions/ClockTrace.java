@@ -218,6 +218,17 @@ public final class ClockTrace {
                 us(started), MainClock.tick(), server == null ? 0L : us(now - server.getNextTickTime()));
     }
 
+    /** A Nether portal body ran: its source tick, the tick its destination islands had to have run,
+     *  the lowest tick they had, Main's tick and how long the body waited for them. */
+    static void netherBody(ServerLevel source, long sourceTick, long through, long destinationTick, long waitedNanos,
+                           boolean denied) {
+        if (!take()) return;
+        LOGGER.info("CT nether t={} from={} S={} through={} D={} mainTick={} waitedUs={} denied={}",
+                us(System.nanoTime()), source.dimension().identifier(), sourceTick,
+                through == Long.MIN_VALUE ? "-" : String.valueOf(through), destinationTick, MainClock.tick(),
+                us(waitedNanos), denied);
+    }
+
     static void fence(String edge) {
         if (!take()) return;
         LOGGER.info("CT fence t={} {}", us(System.nanoTime()), edge);

@@ -91,6 +91,10 @@ public final class NetherPortalTransfers {
     static final LongAdder HOLD_RELEASES = new LongAdder();
     /** Longest stretch of a hold in which its heads ran no load or POI publication and did not move on. */
     static final AtomicLong HOLD_QUIET_MAX_NANOS = new AtomicLong();
+    /** Transfers that waited for a destination island to run the source's tick, and the longest such
+     *  wait, from the first refused attempt to the body ({@link #destinationRunsThrough}). */
+    static final LongAdder DUE_WAITS = new LongAdder();
+    static final AtomicLong DUE_WAIT_MAX_NANOS = new AtomicLong();
     // Physical Main only: the hold in progress (0 = none), its service and warning clocks, its
     // release bound and its current quiet stretch.
     private static long holdSince;
@@ -379,11 +383,15 @@ public final class NetherPortalTransfers {
                 clearPrelude(token);
                 return;
             }
+            // A destination island the transfer waits for must run that unit: no prelude on it.
+            long through = transfer.destinationRunsThrough();
+            ServerLevel destination = transfer.preparation.destination();
             for (NetherPortalPreparation.ChunkRef ref : footprint) {
                 RegionizedServer runtime = RegionScheduler.forLevel(ref.level());
                 if (runtime == null || !runtime.asyncActive) continue;
                 IslandRegistry.PIsland owner = runtime.islandOwnerOfChunk(ref.chunkKey());
-                if (owner != null && !owner.retired) desired.put(owner, Boolean.TRUE);
+                if (owner != null && !owner.retired && !behind(owner, destination, through))
+                    desired.put(owner, Boolean.TRUE);
             }
             ready = true;
         }
@@ -433,6 +441,80 @@ public final class NetherPortalTransfers {
         }
     }
 
+    /**
+     * The tick a destination island must have run before a body may add an arrival to it.
+     * Vanilla ticks the levels one after another ({@code MinecraftServer#getAllLevels}) and
+     * teleports inside the source's tick S: an entity leaving a later level enters an earlier one
+     * that has already run S (Nether to Overworld) and first ticks there in S + 1; one leaving an
+     * earlier level enters a later one before that level runs S. Under the Main clock an island's
+     * tick is the game tick. A body that won the Overworld island's claim before its unit S put a
+     * loader cart into that unit: it crossed one tick early (world eater report, 2026-12-18).
+     *
+     * <p>Pure. Capped at Main's tick, the last tick an island can run without Main's next one; Main
+     * holds that tick while the cohort is queued ({@link #holdsNextTick}). {@code Long.MIN_VALUE}
+     * means no wait: an unknown level or tick, or no published Main tick.
+     */
+    static long destinationRunsThrough(int destinationOrder, int sourceOrder, long sourceTick, long mainTick) {
+        if (mainTick == Long.MIN_VALUE || destinationOrder < 0 || sourceOrder < 0 || sourceTick < 0L)
+            return Long.MIN_VALUE;
+        return Math.min(destinationOrder < sourceOrder ? sourceTick : sourceTick - 1L, mainTick);
+    }
+
+    /** Index of {@code level} in vanilla's level tick order, -1 if the server does not tick it. */
+    static int tickOrder(ServerLevel level) {
+        if (level == null || level.getServer() == null) return -1;
+        int order = 0;
+        for (ServerLevel each : level.getServer().getAllLevels()) {
+            if (each == level) return order;
+            order++;
+        }
+        return -1;
+    }
+
+    /**
+     * Whether {@code owner}, an island of {@code destination}, has not run tick {@code through}
+     * yet and catches up on its own. As Main's lead wait ({@code MainClock.awaitsIslands}), a body
+     * does not wait for an island the rate pacer does not drive (coherent, sprinting) or one whose
+     * units take a tick period or more: such an island lags as before.
+     */
+    private static boolean behind(IslandRegistry.PIsland owner, ServerLevel destination, long through) {
+        if (owner == null || owner.retired || destination == null || owner.domainLevel() != destination
+                || owner.logicalTick >= through) return false;
+        return MainClock.keepsPace(owner)
+                && TemporalControl.pacedNormally(RegionScheduler.forLevel(destination), owner);
+    }
+
+    /**
+     * Whether a live body must wait for a destination island to run its source's tick
+     * ({@link #destinationRunsThrough}): over the footprint's owners before the claims, over
+     * the claimed owners under them. Records the wait on every live transfer.
+     */
+    private static boolean awaitsDestinationTick(List<Transfer> live,
+            List<NetherPortalPreparation.ChunkRef> footprint, Claims claims) {
+        boolean waits = false;
+        for (Transfer transfer : live) {
+            long through = transfer.destinationRunsThrough();
+            if (through == Long.MIN_VALUE) continue;
+            ServerLevel destination = transfer.preparation.destination();
+            if (claims != null) {
+                for (IslandRegistry.PIsland owner : claims.owners) waits |= behind(owner, destination, through);
+            } else {
+                RegionizedServer runtime = RegionScheduler.forLevel(destination);
+                if (runtime == null) continue;
+                for (NetherPortalPreparation.ChunkRef ref : footprint) {
+                    if (ref.level() != destination) continue;
+                    if (behind(runtime.islandOwnerOfChunk(ref.chunkKey()), destination, through)) {
+                        waits = true;
+                        break;
+                    }
+                }
+            }
+            if (waits) break;
+        }
+        if (waits) for (Transfer transfer : live) transfer.noteDueWait();
+        return waits;
+    }
+
     private static boolean tryCohort(NetherSourceCohorts.Cohort<Transfer> cohort, boolean quiescent) {
         ArrayList<Transfer> live = new ArrayList<>();
         ArrayList<Transfer> prepared = new ArrayList<>();
@@ -458,9 +540,14 @@ public final class NetherPortalTransfers {
                 for (Transfer transfer : live) {
                     if (transfer.preparation.awaitingMain()) return false;
                 }
+                // Before the claims: a destination island the body waits for must keep its own.
+                if (awaitsDestinationTick(live, footprint, null)) return false;
             }
             claims = Claims.tryAcquire(footprint, quiescent);
             if (claims == null) return false;
+            // Under the claims the owners' ticks hold still; a rebuilt topology can have handed a
+            // destination chunk to another island since the first check.
+            if (!quiescent && awaitsDestinationTick(live, footprint, claims)) return false;
             for (Transfer transfer : live) {
                 // The previous owner could have unloaded this source while we built the footprint.
                 if (transfer.state.get() != WAITING) continue;
@@ -495,6 +582,7 @@ public final class NetherPortalTransfers {
                     ACTIVE.set(scope);
                     try { transfer.execute(scope); }
                     finally { ACTIVE.set(null); }
+                    transfer.noteExecuted(enteredClaims);
                 }
             });
             // Publish data-only tails before releasing claims. A Main consumer
@@ -569,6 +657,8 @@ public final class NetherPortalTransfers {
         boolean bodyEntered;
         // Physical Main only: a released hold (holdsNextTick) no longer waits for this cohort.
         boolean holdReleased;
+        // Attempt-owned: when an attempt first waited for a destination island's tick (0 = never).
+        long dueWaitSince;
         private boolean attempting;
         private boolean capturing;
         // Guarded by this. TERMINAL alone cannot distinguish cancellation from a committed teleport.
@@ -605,6 +695,43 @@ public final class NetherPortalTransfers {
             this.sourceLevel = sourceLevel;
             this.sourceDomain = sourceDomain;
             this.sourceTick = sourceTick;
+        }
+
+        /**
+         * {@link NetherPortalTransfers#destinationRunsThrough} for this body, or {@code Long.MIN_VALUE}
+         * when it waits for nothing: no Main clock, a wall-lane source (Main runs it in vanilla's level
+         * order), no destination level, or islands the tick manager drives itself (freeze, step, sprint).
+         */
+        long destinationRunsThrough() {
+            if (!MainClock.ENABLED || sourceDomain == null || sourceDomain.owner == null || preparation == null)
+                return Long.MIN_VALUE;
+            ServerLevel destination = preparation.destination();
+            MinecraftServer current = sourceLevel.getServer();
+            if (destination == null || current == null || TemporalControl.manuallyDriven(current)
+                    || !current.tickRateManager().runsNormally()) return Long.MIN_VALUE;
+            return NetherPortalTransfers.destinationRunsThrough(tickOrder(destination), tickOrder(sourceLevel),
+                    sourceTick, MainClock.tick());
+        }
+
+        /** Attempt-owned (beginAttempt orders successive attempts): the first refused attempt. */
+        void noteDueWait() {
+            if (dueWaitSince != 0L) return;
+            dueWaitSince = System.nanoTime();
+            DUE_WAITS.increment();
+        }
+
+        /** After the body, under its claims: the wait it had and, traced, both clocks. */
+        void noteExecuted(Claims claims) {
+            long waited = dueWaitSince == 0L ? 0L : System.nanoTime() - dueWaitSince;
+            if (waited > 0L) DUE_WAIT_MAX_NANOS.accumulateAndGet(waited, Math::max);
+            if (!ClockTrace.ENABLED) return;
+            ServerLevel destination = preparation.destination();
+            long destinationTick = Long.MAX_VALUE;
+            for (IslandRegistry.PIsland owner : claims.owners) {
+                if (owner.domainLevel() == destination) destinationTick = Math.min(destinationTick, owner.logicalTick);
+            }
+            ClockTrace.netherBody(sourceLevel, sourceTick, destinationRunsThrough(),
+                    destinationTick == Long.MAX_VALUE ? -1L : destinationTick, waited, denied);
         }
 
         boolean captureTree(Entity entity) {
@@ -1449,7 +1576,9 @@ public final class NetherPortalTransfers {
         return " netherHolds=" + HOLDS.sum() + " netherHoldMs=" + HOLD_NANOS.sum() / 1_000_000L
                 + " netherHoldMaxMs=" + HOLD_MAX_NANOS.get() / 1_000_000L
                 + " netherHoldReleases=" + HOLD_RELEASES.sum()
-                + " netherHoldQuietMaxMs=" + HOLD_QUIET_MAX_NANOS.get() / 1_000_000L;
+                + " netherHoldQuietMaxMs=" + HOLD_QUIET_MAX_NANOS.get() / 1_000_000L
+                + " netherDueWaits=" + DUE_WAITS.sum()
+                + " netherDueWaitMaxUs=" + DUE_WAIT_MAX_NANOS.get() / 1_000L;
     }
 
     public static void serviceMain(MinecraftServer current) {

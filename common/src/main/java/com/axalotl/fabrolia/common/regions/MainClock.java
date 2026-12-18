@@ -145,6 +145,16 @@ public final class MainClock {
         return p == null ? Long.MIN_VALUE : p.tick;
     }
 
+    /**
+     * Whether {@code island} keeps Main's pace: its last unit took less than a tick period. A slower
+     * island lags as before; neither Main ({@link #awaitsIslands}) nor a Nether body
+     * ({@code NetherPortalTransfers.destinationRunsThrough}) waits for it.
+     */
+    static boolean keepsPace(IslandRegistry.PIsland island) {
+        Published p = published;
+        return p != null && island.costNanos < p.period;
+    }
+
     /** True when the island may start its next unit (tick {@code logicalTick + 1}). Pure. */
     static boolean open(IslandRegistry.PIsland island) {
         Published p = published;
