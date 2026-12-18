@@ -51,9 +51,10 @@ final class IslandTicketStepsTest {
 
     @Test
     void aTicketThatAsksForAFullChunkWaitsForTheLoad() {
-        assertTrue(IslandTicketSteps.waitsForLoad(false, 33, 33), "spawn search, radius 0");
-        assertTrue(IslandTicketSteps.waitsForLoad(false, 30, 33), "portal, radius 3");
-        assertFalse(IslandTicketSteps.waitsForLoad(true, 33, 33), "may expire while unloaded (unknown)");
-        assertFalse(IslandTicketSteps.waitsForLoad(false, 34, 33), "asks for no full chunk");
+        assertTrue(IslandTicketSteps.waitsForLoad(true, false, 33, 33), "spawn search, radius 0");
+        assertTrue(IslandTicketSteps.waitsForLoad(true, false, 30, 33), "portal, radius 3");
+        assertFalse(IslandTicketSteps.waitsForLoad(true, true, 33, 33), "may expire while unloaded (unknown)");
+        assertFalse(IslandTicketSteps.waitsForLoad(true, false, 34, 33), "asks for no full chunk");
+        assertFalse(IslandTicketSteps.waitsForLoad(false, false, 30, 33), "only simulates: loads nothing");
     }
 }
