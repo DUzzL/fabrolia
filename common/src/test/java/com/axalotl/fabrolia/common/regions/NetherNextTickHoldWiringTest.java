@@ -10,7 +10,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 /**
  * Vanilla resolves a portal inside the entity's tick, so a slow destination stalls the server and
  * no game tick passes. Main holds its next tick while an accepted Nether cohort is queued, and keeps
- * serving the post-tick boundary inside that wait (world eater report, 2026-12-18).
+ * serving the post-tick boundary and pending topology rebuilds inside that wait (world eater report,
+ * 2026-12-18).
  */
 class NetherNextTickHoldWiringTest {
 
@@ -30,11 +31,18 @@ class NetherNextTickHoldWiringTest {
         String hold = section(transfers, "public static boolean holdsNextTick(MinecraftServer current) {",
                 "private static void endHold() {");
         assertTrue(hold.contains("!current.isRunning()"), "a stopping server is never held");
-        assertTrue(hold.contains("RegionScheduler.servicePostTickBoundary(current);"),
-                "a waiting cohort can need a preparation turn or a parked coordinator's claim");
+        int served = hold.indexOf("RegionScheduler.servicePostTickBoundary(current);");
+        int rebuilt = hold.indexOf("RegionScheduler.rebuildPendingTopologyWhileHeld(current);", served);
+        assertTrue(served > 0 && rebuilt > served,
+                "a waiting cohort can need a preparation turn, a parked coordinator's claim, and then "
+                        + "the rebuild that adopts its freshly loaded destination into an island");
+        int bound = hold.indexOf("now - holdSince >= HOLD_RELEASE_NANOS");
+        int released = hold.indexOf("releaseHeldHeads();", bound);
+        assertTrue(bound > 0 && released > bound, "a hold is bounded: its heads stop holding, the world runs on");
         String head = section(transfers, "private static boolean holdsWorld(Source source) {",
-                "private static String holdForensics() {");
+                "private static void releaseHeldHeads() {");
         assertTrue(head.contains("source.queue.acceptedHead()"), "only an accepted head holds; reading it acquires nothing");
+        assertTrue(head.contains("head.getFirst().holdReleased"), "a released head never holds again");
         assertTrue(head.contains("players.waitsForPlayers()"),
                 "a head whose player waits for its own Main turn cannot hold the tick that turn needs");
 
@@ -49,5 +57,12 @@ class NetherNextTickHoldWiringTest {
         int guard = services.indexOf("requireDeferredLifecycleBoundary(mcServer);");
         int nether = services.indexOf("NetherPortalTransfers.serviceMain(mcServer);", guard);
         assertTrue(guard > 0 && nether > guard, "every repetition proves Main holds no fence, claim or tick phase");
+        String topology = section(scheduler, "static void rebuildPendingTopologyWhileHeld(MinecraftServer mcServer) {",
+                "private static void drainDeferredLifecycleFifo(");
+        int topologyGuard = topology.indexOf("requireDeferredLifecycleBoundary(mcServer);");
+        int pending = topology.indexOf("runtime.asyncActive && runtime.topologyRebuildPending()", topologyGuard);
+        int rebuild = topology.indexOf("runtime.rebuildIslandsIfDirty();", pending);
+        assertTrue(topologyGuard > 0 && pending > topologyGuard && rebuild > pending,
+                "the held rebuild runs only at the clean boundary and only for a pending async topology");
     }
 }

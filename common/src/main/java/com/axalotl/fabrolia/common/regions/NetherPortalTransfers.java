@@ -75,9 +75,16 @@ public final class NetherPortalTransfers {
     /** Spacing of the boundary service while Main holds the next tick ({@link #holdsNextTick}). */
     private static final long HOLD_SERVICE_NANOS = 1_000_000L;
     private static final long HOLD_WARN_NANOS = 5_000_000_000L;
+    /**
+     * Liveness bound of one hold, far above a vanilla portal stall and below the 60 s watchdog. A
+     * head that still needs a tick after it no longer holds: the world runs on, loudly, rather than
+     * a hold dependency nobody found yet stopping the server.
+     */
+    private static final long HOLD_RELEASE_NANOS = 20_000_000_000L;
     static final LongAdder HOLDS = new LongAdder();
     static final LongAdder HOLD_NANOS = new LongAdder();
     static final AtomicLong HOLD_MAX_NANOS = new AtomicLong();
+    static final LongAdder HOLD_RELEASES = new LongAdder();
     // Physical Main only: the hold in progress (0 = none) and its service and warning clocks.
     private static long holdSince;
     private static long holdServedAt;
@@ -549,6 +556,8 @@ public final class NetherPortalTransfers {
         NetherPortalPlayerAccess.Reservation players;
         boolean denied;
         boolean bodyEntered;
+        // Physical Main only: a released hold (holdsNextTick) no longer waits for this cohort.
+        boolean holdReleased;
         private boolean attempting;
         private boolean capturing;
         // Guarded by this. TERMINAL alone cannot distinguish cancellation from a committed teleport.
@@ -1245,15 +1254,17 @@ public final class NetherPortalTransfers {
      * no game tick passes before the entity has crossed. Here a request leaves its source tick as
      * data, so an accepted cohort still queued when Main is about to start its next tick is unfinished
      * work of a tick Main has already run. Main starts no further tick while one is queued. Meanwhile
-     * it serves the post-tick boundary (preparation turns, routed bodies of parked coordinators, ...),
-     * and vanilla's managed wait runs the server tasks (portal POI publications) and chunk tasks a
+     * it serves the post-tick boundary (preparation turns, routed bodies of parked coordinators, ...)
+     * and runs a pending topology rebuild, which adopts a freshly loaded destination into an island;
+     * vanilla's managed wait runs the server tasks (portal POI publications) and chunk tasks a
      * preparation waits for. Without the hold the world ran on while a loader cart waited behind an
      * unrelated slow destination of its island, and the loader's PORTAL tickets ran out (world eater
      * report, 2026-12-18).
      *
      * <p>A head whose player still waits for its own turn on Main does not hold: that turn needs
-     * Main's next tick. Deviation: a cohort sealed by an island unit that ends after this check is
-     * seen at the next one, so Main can start one more tick first.
+     * Main's next tick. Deviations: a cohort sealed by an island unit that ends after this check is
+     * seen at the next one, so Main can start one more tick first; and a hold ends after
+     * {@link #HOLD_RELEASE_NANOS} with an error, its heads then continue across ticks.
      *
      * <p>Physical Main only, from vanilla's wait for the next tick
      * ({@code MinecraftServerMixin.fabrolia$markExactTopLevelManagedBlock}), never inside a task.
@@ -1277,6 +1288,16 @@ public final class NetherPortalTransfers {
                 endHold();
                 return false;
             }
+            RegionScheduler.rebuildPendingTopologyWhileHeld(current);
+        }
+        if (now - holdSince >= HOLD_RELEASE_NANOS) {
+            LOGGER.error("[nether] Main released its next tick after {} ms: queued portal transfers made no "
+                    + "progress without a tick and now continue across ticks. Please report this with the log: {}",
+                    (now - holdSince) / 1_000_000L, holdForensics());
+            releaseHeldHeads();
+            HOLD_RELEASES.increment();
+            endHold();
+            return false;
         }
         if (now - holdWarnAt >= 0L) {
             holdWarnAt = now + HOLD_WARN_NANOS;
@@ -1305,13 +1326,22 @@ public final class NetherPortalTransfers {
 
     private static boolean holdsWorld(Source source) {
         List<Transfer> head = source.queue.acceptedHead();
-        if (head.isEmpty()) return false;
+        if (head.isEmpty() || head.getFirst().holdReleased) return false;
         for (Transfer transfer : head) {
             // Published before staging; the queue monitor orders that write before this read.
             NetherPortalPlayerAccess.Reservation players = transfer.players;
             if (transfer.state.get() == WAITING && players != null && players.waitsForPlayers()) return false;
         }
         return true;
+    }
+
+    /** The heads queued at a released hold no longer hold; later cohorts do. */
+    private static void releaseHeldHeads() {
+        ArrayList<Source> sources = new ArrayList<>(QUEUED_SOURCES);
+        sources.addAll(FLAT_DOMAINS.values());
+        for (Source source : sources) {
+            for (Transfer transfer : source.queue.acceptedHead()) transfer.holdReleased = true;
+        }
     }
 
     private static String holdForensics() {
@@ -1337,7 +1367,8 @@ public final class NetherPortalTransfers {
 
     static String diagnostics() {
         return " netherHolds=" + HOLDS.sum() + " netherHoldMs=" + HOLD_NANOS.sum() / 1_000_000L
-                + " netherHoldMaxMs=" + HOLD_MAX_NANOS.get() / 1_000_000L;
+                + " netherHoldMaxMs=" + HOLD_MAX_NANOS.get() / 1_000_000L
+                + " netherHoldReleases=" + HOLD_RELEASES.sum();
     }
 
     public static void serviceMain(MinecraftServer current) {

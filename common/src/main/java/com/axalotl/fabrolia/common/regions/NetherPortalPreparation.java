@@ -454,7 +454,9 @@ public final class NetherPortalPreparation {
             for (CompletableFuture<?> load : awaitedLoads) if (load.isDone()) done++;
             return "destination=" + (destination == null ? "none" : destination.dimension())
                     + " needsMain=" + needsMain + " loadsOnly=" + waitingOnlyForLoads
-                    + " awaitedLoads=" + awaitedLoads.size() + " done=" + done + " closed=" + closed;
+                    + " awaitedLoads=" + awaitedLoads.size() + " done=" + done + " closed=" + closed
+                    + " required=" + required.size() + " generate=" + generate
+                    + " published=" + (destination == null ? "-" : published(source) + "/" + published(destination));
         }
 
         /** Adds an actual vanilla rider/follower arrival dependency before body entry. */

@@ -171,6 +171,20 @@ public final class RegionScheduler {
         FlatOwnerTasks.drainSharedAtTickBoundary(mcServer);
     }
 
+    /**
+     * A topology rebuild otherwise runs at a level's tick head. Main runs a pending one while it
+     * holds the next tick for a queued Nether cohort ({@link NetherPortalTransfers#holdsNextTick}):
+     * a destination chunk that no island owns joins an island only at a rebuild, and the cohort's
+     * attempt reads owned chunks only. Without this the cohort waited for the tick that waited for
+     * it (the hold's first build, 2026-12-18). The rebuild quiesces the level's islands itself.
+     */
+    static void rebuildPendingTopologyWhileHeld(MinecraftServer mcServer) {
+        requireDeferredLifecycleBoundary(mcServer);
+        for (RegionizedServer runtime : PER_LEVEL.values()) {
+            if (runtime.asyncActive && runtime.topologyRebuildPending()) runtime.rebuildIslandsIfDirty();
+        }
+    }
+
     private static void drainDeferredLifecycleFifo(MinecraftServer mcServer) {
         while (true) {
             DeferredLifecycleTransition task;
