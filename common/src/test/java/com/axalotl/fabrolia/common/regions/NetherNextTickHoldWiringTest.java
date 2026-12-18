@@ -26,6 +26,15 @@ class NetherNextTickHoldWiringTest {
     }
 
     @Test
+    void aHeldTickParksInsteadOfSpinning() throws Exception {
+        String mixin = commonSource("mixin/server/MinecraftServerMixin.java");
+        String wait = section(mixin, "private void fabrolia$wakeAtDeferralBound(", "@Inject(method = \"pollTask()Z\"");
+        int park = wait.indexOf("if (nanos <= 0L && NetherPortalTransfers.holdingNextTick()) nanos = 100_000L;");
+        int clamp = wait.indexOf("original.call(blocker, PlayerTickOrder.clampTaskWait(nanos));", park);
+        assertTrue(park > 0 && clamp > park, "vanilla's 100 us stall park, before a nearer deferral bound clamps it");
+    }
+
+    @Test
     void theHoldServesThePostTickBoundaryAndOnlyAcceptedHeads() throws Exception {
         String transfers = commonRegionsSource("NetherPortalTransfers.java");
         String hold = section(transfers, "public static boolean holdsNextTick(MinecraftServer current) {",
@@ -36,9 +45,18 @@ class NetherNextTickHoldWiringTest {
         assertTrue(served > 0 && rebuilt > served,
                 "a waiting cohort can need a preparation turn, a parked coordinator's claim, and then "
                         + "the rebuild that adopts its freshly loaded destination into an island");
-        int bound = hold.indexOf("now - holdSince >= HOLD_RELEASE_NANOS");
+        int stamped = hold.indexOf("holdServedAt = now;", rebuilt);
+        assertTrue(stamped > rebuilt, "passes are spaced from the end of the previous pass");
+        int overdue = hold.indexOf("long overdue = Util.getNanos() - current.getNextTickTime();");
+        int bound = hold.indexOf("overdue >= holdLimitNanos", overdue);
         int released = hold.indexOf("releaseHeldHeads();", bound);
-        assertTrue(bound > 0 && released > bound, "a hold is bounded: its heads stop holding, the world runs on");
+        assertTrue(overdue > 0 && bound > overdue && released > bound,
+                "a hold is bounded on the watchdog's measure: its heads stop holding, the world runs on");
+        String limit = section(transfers, "private static long releaseBound(MinecraftServer current) {",
+                "private static void trackQuiet(long now) {");
+        assertTrue(limit.contains("dedicated.getMaxTickLength() > 0L")
+                        && limit.contains("Math.min(HOLD_RELEASE_NANOS, dedicated.getMaxTickLength() * 1_000_000L / 2L)"),
+                "a lower max-tick-time lowers the bound, so the watchdog never fires first");
         String head = section(transfers, "private static boolean holdsWorld(Source source) {",
                 "private static void releaseHeldHeads() {");
         assertTrue(head.contains("source.queue.acceptedHead()"), "only an accepted head holds; reading it acquires nothing");

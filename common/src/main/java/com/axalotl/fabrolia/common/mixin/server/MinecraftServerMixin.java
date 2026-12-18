@@ -131,6 +131,10 @@ public class MinecraftServerMixin {
             require = 1,
             allow = 1)
     private void fabrolia$wakeAtDeferralBound(Object blocker, long nanos, Operation<Void> original) {
+        // A held next tick (NetherPortalTransfers.holdsNextTick) is past its due time, so vanilla's
+        // wait is negative: park 100 us as vanilla's managed stalls do instead of spinning. A
+        // nearer deferral bound still wins in the clamp.
+        if (nanos <= 0L && NetherPortalTransfers.holdingNextTick()) nanos = 100_000L;
         original.call(blocker, PlayerTickOrder.clampTaskWait(nanos));
         PlayerTickOrder.afterTaskWait((MinecraftServer) (Object) this);
     }

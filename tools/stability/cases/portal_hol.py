@@ -142,3 +142,11 @@ def run(s):
     s.check(len(delays) >= 4, f'Too few loader crossings: {delays}')
     s.observe('loader-delay-spread', max(delays) - min(delays))
     s.observe('loader-carts-lost', len(depart) - len(arrive) > 1)
+
+    if s.profile != 'vanilla':
+        # Main's next-tick hold for queued Nether transfers: a release means a hold gave up and the
+        # queued transfers continued across ticks.
+        reply = s.cmd('fabrolia regions debug orderids')
+        hold = {k: int(v) for k, v in re.findall(r'\b(netherHold\w*)=(\d+)', reply)}
+        s.note('nether-hold', **hold)
+        s.check(hold.get('netherHoldReleases', 0) == 0, f'A next-tick hold was released: {hold}')
