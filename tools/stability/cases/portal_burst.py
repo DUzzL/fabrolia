@@ -54,7 +54,7 @@ PACK = {
     ),
 }
 
-DIAG = r'\b((?:netherHold|mainClock(?:BehindMax|CatchUpUnits|LeadWait))\w*)=(\d+)'
+DIAG = r'\b((?:netherHold|netherDue|mainClock(?:BehindMax|CatchUpUnits|LeadWait))\w*)=(\d+)'
 
 
 def _diag(s, label):
