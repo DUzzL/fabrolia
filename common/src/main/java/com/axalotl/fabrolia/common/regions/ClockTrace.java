@@ -90,6 +90,14 @@ public final class ClockTrace {
                 server == null ? -1 : server.getTickCount());
     }
 
+    /** A Main edge with a duration in µs: the end of the lead wait, or a call nested in it. */
+    static void mainSpan(String edge, long nanos) {
+        if (!take()) return;
+        MinecraftServer server = RegionScheduler.getServer();
+        LOGGER.info("CT main t={} edge={} dt={} mainTick={} G={}", us(System.nanoTime()), edge, nanos / 1_000L,
+                MainClock.tick(), server == null ? -1 : server.getTickCount());
+    }
+
     /** A lifecycle mutation of an A5 player on Main (routed tp, kill, dimension change). */
     static void lifecycle(net.minecraft.server.level.ServerPlayer player, String kind, String phase,
                           long lastTurnL, boolean owes) {

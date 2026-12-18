@@ -134,6 +134,13 @@ public final class TemporalControl {
         /** FIX11 c3 (A): islands whose next unit waits for Main's tick, with their retry ticket. */
         private final java.util.concurrent.ConcurrentHashMap<IslandRegistry.PIsland, ClaimWaiter>
                 mainClockWaiters = new java.util.concurrent.ConcurrentHashMap<>();
+        /** Islands whose unit held at its L for Main's pending topology rebuild
+         *  ({@code MainClock.heldForRebuild}), with that HOLD's retry ticket. The rebuild's commit
+         *  pulls exactly that retry forward ({@link #rebuildCommitted}) instead of leaving it up to
+         *  {@code READINESS_RETRY_NANOS} late: Main's lead wait and a Nether body waiting for such an
+         *  island then pay for its unit, not for the retry timer. */
+        private final java.util.concurrent.ConcurrentHashMap<IslandRegistry.PIsland, ClaimWaiter>
+                rebuildWaiters = new java.util.concurrent.ConcurrentHashMap<>();
 
         private record ClaimWaiter(RegionizedServer rs, IslandRegistry.PIsland island, long ticketId) {}
 
@@ -177,6 +184,25 @@ public final class TemporalControl {
                 }
             }
             MainClock.noteWake(n);
+            if (n > 0) wake();
+        }
+
+        /**
+         * Main, at the commit of a topology rebuild of {@code rs}'s level, after its claims were
+         * released ({@link TemporalControl#onTopologyCommitted}): every island of that level whose
+         * unit held for the rebuild re-checks now. Only map removals and a wake; the daemon
+         * re-arms in its own pacer body, as for a released claim.
+         */
+        void rebuildCommitted(RegionizedServer rs) {
+            if (rebuildWaiters.isEmpty()) return;
+            int n = 0;
+            for (var each : rebuildWaiters.entrySet()) {
+                if (each.getValue().rs() == rs && rebuildWaiters.remove(each.getKey(), each.getValue())) {
+                    releasedClaims.add(each.getValue());
+                    n++;
+                }
+            }
+            MainClock.noteRebuildPulls(n);
             if (n > 0) wake();
         }
 
@@ -578,6 +604,8 @@ public final class TemporalControl {
             queue.removeIf(entry -> entry.rs == rs && !live.contains(entry.island));
             claimRetryWaiters.keySet().removeIf(
                     island -> island.level == rs.level && !live.contains(island));
+            rebuildWaiters.keySet().removeIf(
+                    island -> island.level == rs.level && !live.contains(island));
             for (IslandRegistry.PIsland island : live) ensure(rs, island);
         }
 
@@ -592,11 +620,13 @@ public final class TemporalControl {
             queue.removeIf(entry -> entry.rs == rs);
             claimRetryWaiters.values().removeIf(waiter -> waiter.rs() == rs);
             mainClockWaiters.values().removeIf(waiter -> waiter.rs() == rs);
+            rebuildWaiters.values().removeIf(waiter -> waiter.rs() == rs);
         }
 
         private void cancel(IslandRegistry.PIsland island) {
             claimRetryWaiters.remove(island);
             mainClockWaiters.remove(island);
+            rebuildWaiters.remove(island);
             TicketState state = states.remove(island);
             if (state != null) state.cancel();
         }
@@ -607,6 +637,7 @@ public final class TemporalControl {
             queue.clear();
             claimRetryWaiters.clear();
             mainClockWaiters.clear();
+            rebuildWaiters.clear();
             releasedClaims.clear();
         }
 
@@ -982,6 +1013,17 @@ public final class TemporalControl {
                     if (!committed) {
                         retry.cancel(null);
                         cancel(e.island);
+                    } else if (attempt.outcome() == IslandTickUnit.AttemptOutcome.HOLD
+                            && retry.ticket != null && MainClock.heldForRebuild(e.rs, e.island)) {
+                        // Register, then re-read: the rebuild moves the count before its commit
+                        // drains the waiters, so it either finds this registration or is observed
+                        // here (pulled at once; a claim still held then refuses with a claim retry).
+                        ClaimWaiter waiter = new ClaimWaiter(e.rs, e.island, retry.ticket.id());
+                        rebuildWaiters.put(e.island, waiter);
+                        if (!MainClock.heldForRebuild(e.rs, e.island)
+                                && rebuildWaiters.remove(e.island, waiter)) {
+                            pullForward(waiter);
+                        }
                     }
                 } catch (Throwable completionFailure) {
                     Throwable primary = RegionScheduler.publishFatalAndSelectWinner(
@@ -1230,6 +1272,7 @@ public final class TemporalControl {
     /** Rebuild/toggle transaction completed and its claims have been released. */
     static void onTopologyCommitted(RegionizedServer rs) {
         PACER.reconcile(rs);
+        PACER.rebuildCommitted(rs);
     }
 
     // Per-level session registry lives on RegionizedServer.temporalSessions.

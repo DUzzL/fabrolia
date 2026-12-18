@@ -475,7 +475,8 @@ public final class NetherPortalTransfers {
      * <p>A lower bound: the destination island's unit S + 1 waits under the prelude
      * ({@link #blocksAutonomousUnit}), but its unit S can run before a body from an earlier level, in
      * parallel with the source's unit S, so the arrival then first ticks in S + 1 where vanilla ticks
-     * it in S (Overworld to Nether, not measured against vanilla yet).
+     * it in S (Overworld to Nether: a minecart crosses in 2 ticks where vanilla takes 1, harness case
+     * {@code portal_ow}, a canary).
      *
      * <p>Pure. Capped at Main's tick, the last tick an island can run without Main's next one; Main
      * holds that tick while the cohort is queued ({@link #holdsNextTick}). {@code Long.MIN_VALUE}
@@ -504,12 +505,16 @@ public final class NetherPortalTransfers {
      * yet and catches up on its own. As Main's lead wait ({@code MainClock.awaitsIslands}), a body
      * waits only for an island that keeps Main's pace ({@link MainClock#keepsPace}); a slower one
      * lags as before. Unlike the lead wait, also for an island held for Main's pending rebuild: a
-     * held tick runs that rebuild ({@code RegionScheduler.rebuildPendingTopologyWhileHeld}).
+     * held tick runs that rebuild ({@code RegionScheduler.rebuildPendingTopologyWhileHeld}), and its
+     * commit pulls the island's retry forward ({@code TemporalControl.Pacer.rebuildCommitted}).
      *
      * <p>Without the claims a rebuild can rewrite the island's cells, which the temporal-session
      * checks of {@code keepsPace} read. With sessions on the level an unclaimed check answers
      * {@code unclaimedAnswer} instead: the check before the claims does not wait (the one under the
-     * claims decides), and a prelude lets the island run up to {@code through}.
+     * claims decides), and a prelude lets the island run up to {@code through}. A session added
+     * between the {@code temporalSessions} read and those checks still reaches the cells without the
+     * claims; that needs a session command and a rebuild's in-place rewrite inside that window (the
+     * pacer reads the cells in a far wider one). Closing it needs copy-on-write cells.
      */
     private static boolean behind(IslandRegistry.PIsland owner, ServerLevel destination, long through,
                                   boolean claimed, boolean unclaimedAnswer) {
@@ -1465,11 +1470,13 @@ public final class NetherPortalTransfers {
      * <ul>
      *   <li>A head whose player still waits for its own turn on Main does not hold: that turn needs
      *       Main's next tick.</li>
-     *   <li>Main checks after the islands finished its tick ({@code MainClock.awaitsIslands}), but
-     *       waits for them at most one tick period from that tick's start: a cohort sealed by a unit
-     *       that ends later is seen at the next check, so Main can start one more tick first.</li>
-     *   <li>The hold stops Main only. An island behind Main's tick (one whose units take a tick
-     *       period or more, which Main does not wait for) runs its late units meanwhile
+     *   <li>Main checks once the islands that keep its pace finished its tick
+     *       ({@code MainClock.awaitsIslands}). It waits for them only in a catch-up, at most until
+     *       {@code MainClock.leadBound}: a cohort sealed by a unit that ends later is seen at the next
+     *       check, so Main can start one more tick first.</li>
+     *   <li>The hold stops Main only. An island behind Main's tick (one that does not keep Main's
+     *       pace, {@code MainClock.keepsPace}, or one Main stopped waiting for at the bound) runs its
+     *       late units meanwhile
      *       ({@code MainClock} stops an island at Main's tick), while the carts queued behind the
      *       head wait: they lose at most the source island's lag behind Main at the check, plus one
      *       tick. Without {@code MainClock} ({@code -Dfabrolia.islandClock.main=false}) islands do
