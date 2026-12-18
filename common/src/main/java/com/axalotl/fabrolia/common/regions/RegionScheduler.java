@@ -140,6 +140,17 @@ public final class RegionScheduler {
     public static void drainDeferredLifecycleTransitionsAtPostTickBoundary(
             MinecraftServer mcServer) {
         if (mcServer == null) throw new NullPointerException("mcServer");
+        servicePostTickBoundary(mcServer);
+        drainDeferredLifecycleFifo(mcServer);
+    }
+
+    /**
+     * The Main services of the post-tick boundary, in this order. Main also repeats them while it
+     * holds the next tick for a queued Nether cohort ({@link NetherPortalTransfers#holdsNextTick}):
+     * that wait is still this boundary, and a waiting cohort can need any of them (a preparation
+     * turn, the claim of a coordinator parked on a routed body).
+     */
+    static void servicePostTickBoundary(MinecraftServer mcServer) {
         requireDeferredLifecycleBoundary(mcServer);
         NetherPortalTransfers.serviceMain(mcServer);
         // Player reconfigurations parked behind an owed listener tick: no claim or fence is held here.
@@ -158,6 +169,9 @@ public final class RegionScheduler {
         AsyncIslandPlayerTicks.landBeforeConnections(mcServer);
         drainReadyMainTracking();
         FlatOwnerTasks.drainSharedAtTickBoundary(mcServer);
+    }
+
+    private static void drainDeferredLifecycleFifo(MinecraftServer mcServer) {
         while (true) {
             DeferredLifecycleTransition task;
             synchronized (DEFERRED_LIFECYCLE_LOCK) {
