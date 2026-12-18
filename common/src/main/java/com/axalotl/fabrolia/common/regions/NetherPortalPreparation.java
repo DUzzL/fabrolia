@@ -444,6 +444,11 @@ public final class NetherPortalPreparation {
             return List.copyOf(chunks);
         }
 
+        /** The level this portal leads to, null if the server has none. Final: no request lock. */
+        ServerLevel destination() {
+            return destination;
+        }
+
         /** Queue precedence hint only; resolve still validates the acquired attempt. */
         public synchronized boolean readyToAttempt() {
             return !closed && (destination == null || !needsMain && (denied || border != null));
