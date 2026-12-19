@@ -1,7 +1,9 @@
 package com.axalotl.fabrolia.common.mixin.entity;
 
 import com.axalotl.fabrolia.common.parallelised.utils.HardColliderIndex;
+import com.axalotl.fabrolia.common.regions.PushCandidates;
 import net.minecraft.world.entity.Entity;
+import net.minecraft.world.level.Level;
 import net.minecraft.world.phys.AABB;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
@@ -15,7 +17,14 @@ import org.spongepowered.asm.mixin.injection.ModifyVariable;
  * field read; {@code @ModifyVariable} avoids a per-call CallbackInfo.
  */
 @Mixin(Entity.class)
-public abstract class EntityHardColliderPlacementMixin implements HardColliderIndex.Member {
+public abstract class EntityHardColliderPlacementMixin implements HardColliderIndex.Member, PushCandidates.Member {
+
+    @Shadow private Level level;
+    @Shadow private AABB bb;
+
+    @Override public AABB fabrolia$pushBounds(Level expected) {
+        return level == expected ? bb : null;
+    }
 
     @Unique
     private volatile HardColliderIndex.Placement fabrolia$hardColliderPlacement;

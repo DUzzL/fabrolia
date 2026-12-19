@@ -49,6 +49,18 @@ class ProximityRosterTransformTest {
         assertFalse(calls(wrapped, ROSTER, "iterator").findAny().isPresent());
     }
 
+    @Test
+    void aModdedBlockReadInvalidatesTheShellProofButAnAttachmentDoesNot() throws IOException {
+        ClassNode chunk = com.axalotl.fabrolia.common.testsupport.TestAsm.readClass(
+                "net/minecraft/world/level/chunk/LevelChunk");
+        var original = IslandReadGuards.readBodies(chunk);
+        chunk.methods.add(new MethodNode(Opcodes.ACC_PRIVATE, "attachment", "()V", null, null));
+        assertTrue(Arrays.equals(original, IslandReadGuards.readBodies(chunk)));
+        method(chunk, "getBlockState").instructions.insert(new MethodInsnNode(Opcodes.INVOKESTATIC,
+                "mod/BlockEvents", "onRead", "()V"));
+        assertFalse(Arrays.equals(original, IslandReadGuards.readBodies(chunk)));
+    }
+
     private static void assertUsesRoster(MethodNode body) {
         assertTrue(calls(body, ROSTER, "iterator").findAny().isPresent(), body.name);
         assertFalse(calls(body, PLAYER_MAP, "getAllPlayers").findAny().isPresent(), body.name);

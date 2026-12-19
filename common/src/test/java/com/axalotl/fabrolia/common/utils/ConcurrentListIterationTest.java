@@ -9,6 +9,8 @@ import java.util.List;
 import java.util.function.Consumer;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /** Iterators are snapshots, and every kind of mutation is visible to the next iterator. */
 final class ConcurrentListIterationTest {
@@ -41,6 +43,23 @@ final class ConcurrentListIterationTest {
             open.forEachRemaining(fromOpen::add);
             assertEquals(before, fromOpen, "an iterator opened before mutation #" + i + " keeps its snapshot");
         }
+    }
+
+    @Test
+    void pinnedReadCursorDoesNotFollowEqualSizedReplacementOrRewind() {
+        ConcurrentList<String> list = new ConcurrentList<>(List.of("left", "right"));
+        var old = (ConcurrentList.SnapshotIterator<String>) list.readOnlyIterator();
+        assertTrue(old.atReadOnlyStart());
+        assertTrue(old.sameSnapshot((ConcurrentList.SnapshotIterator<?>) list.readOnlyIterator()));
+        assertEquals("left", old.next());
+        assertFalse(old.atReadOnlyStart());
+        list.set(1, "new");
+        var replacement = (ConcurrentList.SnapshotIterator<String>) list.readOnlyIterator();
+        assertFalse(old.sameSnapshot(replacement));
+        assertEquals("new", replacement.at(1));
+        assertEquals("right", old.at(1));
+        assertEquals("right", old.next());
+        assertFalse(old.hasNext());
     }
 
     private static List<String> iterate(ConcurrentList<String> list) {

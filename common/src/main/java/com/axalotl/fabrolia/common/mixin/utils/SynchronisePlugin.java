@@ -183,6 +183,7 @@ public class SynchronisePlugin implements IMixinConfigPlugin {
 
     @Override
     public boolean shouldApplyMixin(String targetClassName, String mixinClassName) {
+        if (mixinClassName.endsWith(".lithium.PushGroupMixin")) return MixinCanceller.modLoaded("lithium");
         if (mixinClassName.startsWith(VMP_MIXIN_PREFIX)) {
             if (vmpLoaded == null) {
                 vmpLoaded = MixinCanceller.modLoaded("vmp");

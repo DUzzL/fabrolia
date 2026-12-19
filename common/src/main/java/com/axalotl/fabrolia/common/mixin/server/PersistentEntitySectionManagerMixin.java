@@ -2,6 +2,7 @@ package com.axalotl.fabrolia.common.mixin.server;
 
 import com.axalotl.fabrolia.api.fastutil.Long2ObjectConcurrentHashMap;
 import com.axalotl.fabrolia.common.parallelised.utils.SpawnIndex;
+import com.axalotl.fabrolia.common.regions.RegionWorkerThread;
 import it.unimi.dsi.fastutil.longs.Long2ObjectMap;
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import it.unimi.dsi.fastutil.longs.LongSet;
@@ -102,7 +103,10 @@ public abstract class PersistentEntitySectionManagerMixin<T extends EntityAccess
                 new com.axalotl.fabrolia.api.fastutil.Long2IntConcurrentHashMap();
         this.fabrolia$loadedPearls = new java.util.concurrent.ConcurrentHashMap<>();
 
-        Long2ObjectConcurrentHashMap<Visibility> concurrentVisibility = new Long2ObjectConcurrentHashMap<>();
+        // isPushable probes this map for each directed contact. Reuse only the
+        // boxed chunk key; visibility may change even within one selector.
+        Long2ObjectConcurrentHashMap<Visibility> concurrentVisibility =
+                Long2ObjectConcurrentHashMap.withReadKeys(RegionWorkerThread::visibilityReadKey);
         concurrentVisibility.defaultReturnValue(Visibility.HIDDEN);
         concurrentVisibility.putAll(this.chunkVisibility);
         this.chunkVisibility = concurrentVisibility;

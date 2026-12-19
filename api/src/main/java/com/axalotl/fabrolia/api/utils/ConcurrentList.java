@@ -513,11 +513,24 @@ public final class ConcurrentList<E> extends AbstractList<E> {
         @Override public void clear() { throw new UnsupportedOperationException(); }
     }
 
-    private static final class SnapshotIterator<E> implements Iterator<E> {
+    /** A cursor and its original encounter order. Consumers may inspect the
+     * pinned sequence without copying or exposing its backing array. */
+    public static final class SnapshotIterator<E> implements Iterator<E> {
         private final Object[] snapshot;
         private final ConcurrentList<E> mutableSource;
         private int cursor;
         private int lastRet = -1;
+
+        /** The producer must never mutate the array after publication. */
+        public SnapshotIterator(Object[] frozen) {
+            this(frozen, null);
+        }
+
+        public boolean atReadOnlyStart() { return cursor == 0 && mutableSource == null; }
+        public int snapshotSize() { return snapshot.length; }
+        public boolean sameSnapshot(SnapshotIterator<?> other) { return snapshot == other.snapshot; }
+        @SuppressWarnings("unchecked")
+        public E at(int index) { return (E) snapshot[index]; }
 
         SnapshotIterator(Object[] snapshot, ConcurrentList<E> mutableSource) {
             this.snapshot = snapshot;

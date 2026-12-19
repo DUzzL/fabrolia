@@ -1,7 +1,11 @@
 package com.axalotl.fabrolia.common.regions;
 
+import com.axalotl.fabrolia.api.fastutil.Long2ObjectConcurrentHashMap;
 import com.axalotl.fabrolia.common.config.FabroliaConfig;
+import net.minecraft.world.level.Level;
+import net.minecraft.world.phys.AABB;
 
+import java.util.List;
 import java.util.function.IntConsumer;
 
 /**
@@ -77,6 +81,52 @@ public final class RegionWorkerThread extends Thread {
     RegionalHolderLookup idleHolderLookup;
     RegionalHolderLookup activeHolderLookup;
     RegionalTickingCells.Batch idleTickingCells;
+
+    private final Long2ObjectConcurrentHashMap.KeyMemo visibilityKey = new Long2ObjectConcurrentHashMap.KeyMemo();
+
+    public static Long2ObjectConcurrentHashMap.KeyMemo visibilityReadKey() {
+        return Thread.currentThread() instanceof RegionWorkerThread worker ? worker.visibilityKey : null;
+    }
+
+    AABB pushQuery;
+    int pushDepth;
+    private PushCandidates forecast;
+    volatile long pushMaskQueries, pushMaskBuilds, pushMaskSkipped, pushPiles, remotePushPages;
+
+    public AABB beginPushQuery(Level level, AABB box, Object selector) {
+        AABB previous = pushQuery;
+        var scope = exclusiveEntityPhase;
+        pushQuery = scope != null && scope.pushLevel() == level ? box : null;
+        // An intervening cross-level query has no active AABB but is still nested.
+        if (++pushDepth == 1 && pushQuery != null && scope.pushCandidates != null && scope.canIndexPushes()) {
+            forecast = scope.pushCandidates;
+            forecast.expect(selector);
+        }
+        return previous;
+    }
+
+    public void endPushQuery(AABB previous, List<?> result) {
+        if (--pushDepth == 0 && forecast != null) {
+            if (exclusiveEntityPhase != null && forecast == exclusiveEntityPhase.pushCandidates) {
+                forecast.completed(pushQuery, result);
+            }
+            forecast = null;
+        }
+        pushQuery = previous;
+    }
+
+    void preparePushMasks(PushCellMasks masks, AABB[] boxes) {
+        int words = masks.words();
+        int runs = Math.min(4, words / 4);
+        if (runs >= 2 && allowsParallelCalculations() && readyOwner.tryRunEntityCalculation(runs, 1, (from, to) -> {
+            int first = words * from / runs;
+            int end = words * to / runs;
+            masks.build(boxes, first, end);
+            var worker = (RegionWorkerThread) Thread.currentThread();
+            if (worker != this) worker.remotePushPages += end - first;
+        })) return;
+        masks.build(boxes, 0, words);
+    }
 
     /** A joined island entity pass keeps the setting sampled before its queue join.
      * Other preparations, including shared-clock sorts and chunk work, use the live setting. */

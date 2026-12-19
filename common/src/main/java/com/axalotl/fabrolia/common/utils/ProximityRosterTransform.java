@@ -50,19 +50,29 @@ public final class ProximityRosterTransform implements IExtension {
     }
 
     @Override public boolean checkActive(MixinEnvironment env) { return true; }
-    @Override public void preApply(ITargetClassContext ctx) {}
+    @Override public void preApply(ITargetClassContext ctx) {
+        IslandReadGuards.before(ctx.getClassNode());
+    }
     @Override public void export(MixinEnvironment env, String name, boolean force, ClassNode node) {}
 
     @Override public void postApply(ITargetClassContext ctx) {
         ClassNode target = ctx.getClassNode();
-        if (!CHUNK_MAP.equals(target.name)) return;
+        boolean last = lastWriter();
+        IslandReadGuards.after(target, last);
+        PushReadGuards.after(target, last);
+        if (!last) return;
+        if (CHUNK_MAP.equals(target.name)) fuseRead(target);
+        else if ("net/minecraft/world/entity/Entity".equals(target.name)) fusePassengerIterator(target);
+    }
+
+    private boolean lastWriter() {
         var active = MixinInternals.getExtensions().getActiveExtensions();
         int i = active.indexOf(this);
-        if (i < 0) return;
+        if (i < 0) return false;
         for (i++; i < active.size(); i++) {
-            if (!isReadOnlyMixinExtension(active.get(i))) return;
+            if (!isReadOnlyMixinExtension(active.get(i))) return false;
         }
-        fuseRead(target);
+        return true;
     }
 
     private static boolean isReadOnlyMixinExtension(IExtension extension) {
@@ -74,6 +84,7 @@ public final class ProximityRosterTransform implements IExtension {
 
     /** MixinSquared visits the actual target list before preApply, including late plugin-supplied mixins. */
     public static void observeTargets(List<String> targets, String mixin) {
+        for (String target : targets) IslandReadGuards.observe(target, mixin);
         if (!targets.contains(MAP)) return;
         if (mixin.equals("com.axalotl.fabrolia.common.mixin.server.PlayerMapMixin")) sawNativeMixin = true;
         else sawForeignMixin = true;
@@ -151,6 +162,37 @@ public final class ProximityRosterTransform implements IExtension {
             case "(Ljava/util/function/ObjLongConsumer;)V" -> m.name.equals("fabrolia$forEachSpawnCountedPlayer");
             default -> false;
         };
+    }
+
+    /** Fuse only the native stream-to-iterator call, not getIndirectPassengers:
+     * the Iterable remains lazy and a modded stream keeps its callbacks. */
+    static void fusePassengerIterator(ClassNode entity) {
+        MethodNode stream = null, lambda = null, helper = null;
+        for (var m : entity.methods) {
+            if (m.name.equals("getIndirectPassengersStream") && m.desc.equals("()Ljava/util/stream/Stream;")) stream = m;
+            if (!m.desc.equals("()Ljava/util/Iterator;")) continue;
+            if (m.name.equals("lambda$getIndirectPassengers$0")) lambda = m;
+            if (m.name.equals("fabrolia$passengerIterator")) helper = m;
+        }
+        if (stream == null || lambda == null || helper == null || !stream.tryCatchBlocks.isEmpty()
+                || (stream.access & (Opcodes.ACC_PRIVATE | Opcodes.ACC_SYNCHRONIZED)) != Opcodes.ACC_PRIVATE) return;
+        var ops = Arrays.stream(stream.instructions.toArray()).filter(i -> i.getOpcode() >= 0).toList();
+        if (ops.size() != 6 || !load(ops.get(0), Opcodes.ALOAD, 0)
+                || !(ops.get(1) instanceof FieldInsnNode f) || f.getOpcode() != Opcodes.GETFIELD
+                || !f.owner.equals(entity.name) || !f.name.equals("passengers")
+                || !call(ops.get(2), Opcodes.INVOKEVIRTUAL, "com/google/common/collect/ImmutableList", "stream", stream.desc)
+                || ops.get(3).getOpcode() != Opcodes.INVOKEDYNAMIC
+                || !call(ops.get(4), Opcodes.INVOKEINTERFACE, "java/util/stream/Stream", "flatMap",
+                        "(Ljava/util/function/Function;)Ljava/util/stream/Stream;")
+                || ops.get(5).getOpcode() != Opcodes.ARETURN) return;
+        for (var op : lambda.instructions) {
+            if (!call(op, Opcodes.INVOKEVIRTUAL, entity.name, stream.name, stream.desc)) continue;
+            var next = op.getNext();
+            if (!call(next, Opcodes.INVOKEINTERFACE, "java/util/stream/Stream", "iterator", helper.desc)) return;
+            lambda.instructions.set(op, new MethodInsnNode(Opcodes.INVOKEVIRTUAL, entity.name, helper.name, helper.desc));
+            lambda.instructions.remove(next);
+            return;
+        }
     }
 
     static void fuseRead(ClassNode chunkMap) {

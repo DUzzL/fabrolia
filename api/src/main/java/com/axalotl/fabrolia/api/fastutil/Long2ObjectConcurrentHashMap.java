@@ -18,16 +18,40 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.BiFunction;
 import java.util.function.Consumer;
 import java.util.function.LongFunction;
+import java.util.function.Supplier;
 
 public final class Long2ObjectConcurrentHashMap<V> implements Long2ObjectMap<V> {
 
     private final ConcurrentHashMap<Long, V> map;
+    private final Supplier<KeyMemo> readKeys;
     private volatile V defaultReturnValue;
 
     public Long2ObjectConcurrentHashMap() { this(16); }
 
-    public Long2ObjectConcurrentHashMap(int expectedSize) {
+    public Long2ObjectConcurrentHashMap(int expectedSize) { this(expectedSize, null); }
+
+    private Long2ObjectConcurrentHashMap(int expectedSize, Supplier<KeyMemo> readKeys) {
         this.map = new ConcurrentHashMap<>(Math.max(8, expectedSize));
+        this.readKeys = readKeys;
+    }
+
+    /** The supplier must return a thread-confined memo or null. The memo holds
+     * only the mixed key, so one reader can reuse it across worlds and maps. */
+    public static <V> Long2ObjectConcurrentHashMap<V> withReadKeys(Supplier<KeyMemo> keys) {
+        return new Long2ObjectConcurrentHashMap<>(16, Objects.requireNonNull(keys));
+    }
+
+    public static final class KeyMemo {
+        private long raw;
+        private Long boxed;
+
+        private Long box(long key) {
+            if (boxed == null || raw != key) {
+                boxed = Long.valueOf(mix(key));
+                raw = key;
+            }
+            return boxed;
+        }
     }
 
     @SuppressWarnings("unused")
@@ -35,10 +59,12 @@ public final class Long2ObjectConcurrentHashMap<V> implements Long2ObjectMap<V> 
     @SuppressWarnings("unused")
     public Long2ObjectConcurrentHashMap(int initialCapacity, float loadFactor) {
         this.map = new ConcurrentHashMap<>(Math.max(8, initialCapacity), loadFactor);
+        this.readKeys = null;
     }
     @SuppressWarnings("unused")
     public Long2ObjectConcurrentHashMap(int initialCapacity, float loadFactor, int concurrencyLevel) {
         this.map = new ConcurrentHashMap<>(Math.max(8, initialCapacity), loadFactor, Math.max(1, concurrencyLevel));
+        this.readKeys = null;
     }
 
     static long mix(long k) {
@@ -60,7 +86,8 @@ public final class Long2ObjectConcurrentHashMap<V> implements Long2ObjectMap<V> 
     }
 
     @Override public V get(long key) {
-        V v = map.get(mix(key));
+        KeyMemo memo = readKeys == null ? null : readKeys.get();
+        V v = map.get(memo == null ? Long.valueOf(mix(key)) : memo.box(key));
         return v == null ? defaultReturnValue : v;
     }
 

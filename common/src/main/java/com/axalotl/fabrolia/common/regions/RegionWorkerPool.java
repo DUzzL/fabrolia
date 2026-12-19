@@ -1475,6 +1475,7 @@ public final class RegionWorkerPool {
         long unitResumes = 0L;
         long remoteCalculations = 0L;
         long sensorSorts = 0, remoteSensorRuns = 0, remoteTrackerRuns = 0;
+        long pushQueries = 0, pushBuilds = 0, pushSkipped = 0, piles = 0, remotePush = 0;
         for (Thread thread : workers) {
             if (thread instanceof RegionWorkerThread worker) {
                 unitResumes += worker.unitResumes;
@@ -1482,12 +1483,19 @@ public final class RegionWorkerPool {
                 sensorSorts += worker.sensorSorts;
                 remoteSensorRuns += worker.remoteSensorRuns;
                 remoteTrackerRuns += worker.remoteTrackerRuns;
+                pushQueries += worker.pushMaskQueries;
+                pushBuilds += worker.pushMaskBuilds;
+                pushSkipped += worker.pushMaskSkipped;
+                piles += worker.pushPiles;
+                remotePush += worker.remotePushPages;
             }
         }
         return "readySteals=" + ready.steals() + ", unitResumes=" + unitResumes
                 + ", remoteCalculations=" + remoteCalculations
                 + ", sensorSorts=" + sensorSorts + ", remoteSensorRuns=" + remoteSensorRuns
-                + ", remoteTrackerRuns=" + remoteTrackerRuns;
+                + ", remoteTrackerRuns=" + remoteTrackerRuns
+                + ", pushMasks=" + pushBuilds + ", pushQueries=" + pushQueries + ", pushSkipped=" + pushSkipped
+                + ", pushPiles=" + piles + ", remotePushPages=" + remotePush;
     }
 
     /** Unpark all workers. Called when work lands in a region queue. */
@@ -3612,6 +3620,10 @@ public final class RegionWorkerPool {
                 }
             } finally {
                 try {
+                    me.visibleMemoSnapshot = null;
+                    me.visibleMemoValue = null;
+                    me.levelsMemoSnapshot = null;
+                    me.levelsMemoPage = null;
                     me.chunkCache.clear();
                 } catch (Throwable cleanup) {
                     stepFailure = publishAndSelectFatal(FailStops.mergeFailureCapped(stepFailure, cleanup));

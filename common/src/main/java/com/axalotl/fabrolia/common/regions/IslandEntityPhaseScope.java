@@ -1,6 +1,7 @@
 package com.axalotl.fabrolia.common.regions;
 
 import net.minecraft.core.BlockPos;
+import net.minecraft.world.entity.Entity;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.Level;
 
@@ -27,6 +28,39 @@ public final class IslandEntityPhaseScope implements AutoCloseable {
     private Region selectedRegion;
     /** The unit's mode at queue dispatch, carried over even if its tail changes workers. */
     boolean parallelCalculations;
+    PushCandidates pushCandidates;
+
+    Level pushLevel() { return runtime.level; }
+
+    boolean canIndexPushes() {
+        return liveAuthority() && !worker.islandDispatchInFlight && selectedRegion != null
+                && worker.currentRegion == selectedRegion && selectedRegion.currentWorker() == worker
+                && queueJoinSucceeded(domain, epoch);
+    }
+
+    boolean ownsPushMember(Entity entity) {
+        if (!(entity instanceof RegionKeyed tracked)) return false;
+        long key = tracked.fabrolia$getRegionKey();
+        if (key == RegionKeyed.NO_REGION) return false;
+        Region region = runtime.regionizer().peekByGridKey(key);
+        return region != null && region.domain == domain && region.currentWorker() == worker
+                && runtime.islandOwnerOfCell(key) == island;
+    }
+
+    /** A handoff can change a later AABB on Main without a section transfer.
+     * An open cursor finishes its pinned suffix without using any more masks. */
+    static void beforeHandoff() {
+        if (Thread.currentThread() instanceof RegionWorkerThread w && w.exclusiveEntityPhase != null) {
+            w.exclusiveEntityPhase.retirePushes();
+        }
+    }
+
+    private void retirePushes() {
+        if (pushCandidates != null) {
+            pushCandidates.retire(worker);
+            pushCandidates = null;
+        }
+    }
 
     private IslandEntityPhaseScope(RegionWorkerThread worker, RegionizedServer runtime,
                                    IslandRegistry.PIsland island,
@@ -64,6 +98,7 @@ public final class IslandEntityPhaseScope implements AutoCloseable {
                 || previous.epoch != epoch || previous.closed)) {
             throw new IllegalStateException("exclusive island entity phase nested across owners or epochs");
         }
+        if (previous != null) previous.retirePushes();
         IslandEntityPhaseScope scope = new IslandEntityPhaseScope(worker, runtime, island, previous);
         worker.exclusiveEntityPhase = scope;
         return scope;
@@ -118,6 +153,7 @@ public final class IslandEntityPhaseScope implements AutoCloseable {
         if (closed || Thread.currentThread() != worker || worker.exclusiveEntityPhase != this) {
             throw new IllegalStateException("exclusive island entity scopes must close once in stack order on their worker");
         }
+        retirePushes();
         worker.currentRegion = previous == null ? previousRegion : previous.selectedRegion;
         worker.exclusiveEntityPhase = previous;
         closed = true;

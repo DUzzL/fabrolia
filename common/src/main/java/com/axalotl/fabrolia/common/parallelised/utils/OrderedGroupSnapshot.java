@@ -1,9 +1,10 @@
 package com.axalotl.fabrolia.common.parallelised.utils;
 
+import com.axalotl.fabrolia.api.utils.ConcurrentList;
+
 import java.util.AbstractList;
 import java.util.Arrays;
 import java.util.Iterator;
-import java.util.NoSuchElementException;
 import java.util.RandomAccess;
 
 /**
@@ -78,21 +79,6 @@ public final class OrderedGroupSnapshot<T> extends AbstractList<T> implements Ra
 
     @Override
     public Iterator<T> iterator() {
-        Object[] snapshot = this.members;
-        return new Iterator<>() {
-            private int next;
-
-            @Override
-            public boolean hasNext() {
-                return this.next < snapshot.length;
-            }
-
-            @Override
-            @SuppressWarnings("unchecked")
-            public T next() {
-                if (this.next >= snapshot.length) throw new NoSuchElementException();
-                return (T) snapshot[this.next++];
-            }
-        };
+        return new ConcurrentList.SnapshotIterator<>(members);
     }
 }

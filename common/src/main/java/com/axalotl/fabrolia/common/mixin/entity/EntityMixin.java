@@ -4,6 +4,7 @@ import com.axalotl.fabrolia.common.ParallelProcessor;
 import com.axalotl.fabrolia.common.parallelised.utils.FabroliaTrackingDirtyFlag;
 import com.axalotl.fabrolia.common.regions.EntityTickLease;
 import com.axalotl.fabrolia.common.regions.RegionScheduler;
+import com.google.common.collect.ImmutableList;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import net.minecraft.world.entity.Entity;
@@ -18,6 +19,7 @@ import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
+import java.util.Iterator;
 import java.util.concurrent.atomic.AtomicLong;
 import com.axalotl.fabrolia.common.regions.RegionKeyed;
 import com.axalotl.fabrolia.common.regions.FailStops;
@@ -124,6 +126,9 @@ public abstract class EntityMixin implements ParallelProcessor.TickGuard, Region
 
     @Override
     public void fabrolia$setRegionKey(long key) {
+        if (fabrolia$regionKey != key) {
+            com.axalotl.fabrolia.common.regions.PushCandidates.moved((Entity) (Object) this, null);
+        }
         fabrolia$regionKey = key;
     }
 
@@ -159,6 +164,16 @@ public abstract class EntityMixin implements ParallelProcessor.TickGuard, Region
     @Shadow public abstract double getY();
     @Shadow public abstract double getZ();
 
+    @Shadow private ImmutableList<Entity> passengers;
+    @Shadow protected abstract java.util.stream.Stream<Entity> getIndirectPassengersStream();
+
+    // Called by ProximityRosterTransform only for vanilla stream construction.
+    // A rider may have boarded since the caller obtained its Iterable.
+    @Unique
+    private Iterator<Entity> fabrolia$passengerIterator() {
+        ImmutableList<Entity> current = passengers;
+        return current.isEmpty() ? current.iterator() : getIndirectPassengersStream().iterator();
+    }
 
     /**
      * Bumps the tracking dirty flag whenever this entity's position actually changes.

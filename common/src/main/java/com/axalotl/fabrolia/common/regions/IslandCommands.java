@@ -532,6 +532,7 @@ public final class IslandCommands {
 
     private static boolean routeAndPark(RegionizedServer rs, IslandRegistry.PIsland owner,
                                         Invocation inv, BooleanSupplier body, String lane) {
+        IslandEntityPhaseScope.beforeHandoff();
         // FIX11 c2 (B1): a command-block run's write hold ends before this island parks for Main.
         CommandState.beforeIslandPark();
         // Design 12 p3: inside this island's own fence lease Main runs the body at once,
@@ -754,6 +755,7 @@ public final class IslandCommands {
                         "unit waiter is no region worker or already has a global-fence park acknowledgement"));
                 return UnitPark.TIMEOUT; // unreachable
             }
+            IslandEntityPhaseScope.beforeHandoff();
             worker.parkedUnitFence = receipt;
             frames.increment();
             long frame0 = System.nanoTime();

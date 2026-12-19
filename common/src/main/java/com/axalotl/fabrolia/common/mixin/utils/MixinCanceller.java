@@ -155,6 +155,7 @@ public class MixinCanceller implements com.bawnorton.mixinsquared.api.MixinCance
         // Fabrolia mixins that reference lithium types or lithium-merged members
         // directly: they must not even load without lithium present.
         if (mixinClassName.endsWith("com.axalotl.fabrolia.common.mixin.lithium.LithiumServerLevel") ||
+                mixinClassName.endsWith("com.axalotl.fabrolia.common.mixin.lithium.PushGroupMixin") ||
                 mixinClassName.endsWith("com.axalotl.fabrolia.common.mixin.lithium.LithiumGameEventDispatcherStorage") ||
                 mixinClassName.endsWith("com.axalotl.fabrolia.common.mixin.lithium.ReferenceMaskedListMixin") ||
                 mixinClassName.endsWith("com.axalotl.fabrolia.common.mixin.lithium.FabroliaLithiumEntitySectionMixin") ||
