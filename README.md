@@ -65,7 +65,7 @@ Operators:
 | --- | --- | --- |
 | `/fabrolia regions player <player>` | 2 | TPS where another player is. |
 | `/fabrolia regions playerticks [on\|off]` | 4 | Tick eligible players on their own island (`on`) or on the server thread (`off`). |
-| `/fabrolia regions islandentities [vanilla\|parallel]` | 4 | Use serial or adaptive parallel calculations from the next island tick. Neither mode changes tick order. |
+| `/fabrolia regions islandentities [vanilla\|parallel]` | 4 | Run calculations serially or share large batches across workers. A batch already in progress keeps its mode. Neither mode changes tick order. |
 | `/fabrolia regions on\|off\|toggle` | 4 | Region threading on or off. |
 | `/fabrolia regions rate here <tps>` | 4 | Change an autonomous island's rate. Islands never run ahead of the server's tick, so a rate above the server's tick rate runs at the server's rate. |
 | `/fabrolia regions sprint here <ticks>` | 4 | Advance an autonomous island by a tick count. |

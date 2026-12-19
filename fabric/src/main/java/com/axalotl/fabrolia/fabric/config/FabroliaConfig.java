@@ -137,7 +137,7 @@ public class FabroliaConfig {
                 "Region worker threads. -1 = cores minus 2.",
                 () -> regionWorkerCount, v -> regionWorkerCount = v));
         e.add(bool("islandEntityParallel", null,
-                "Parallelize dense entity calculations. Entity ticks stay in vanilla order. Runtime: /fabrolia regions islandentities vanilla|parallel.",
+                "Share large entity calculations and chunk lookups across workers. Entity ticks stay in vanilla order. Runtime: /fabrolia regions islandentities vanilla|parallel.",
                 () -> islandEntityParallel, v -> islandEntityParallel = v));
         e.add(bool("fabroliaCrossDimCoupling", null,
                 "Overworld and Nether islands that overlap share one clock anchor and the lower TPS. Runtime: /fabrolia regions crossdim on|off.",

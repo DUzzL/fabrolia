@@ -49,6 +49,11 @@ public final class VisibleChunkReadSnapshot<V> {
         return copy.get(key);
     }
 
+    /** Parallel preparation must not displace the worker's own last lookup. */
+    public V probe(long key) {
+        return copy.get(key);
+    }
+
     public int size() {
         return copy.size();
     }

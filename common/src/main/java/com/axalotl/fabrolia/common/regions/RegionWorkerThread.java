@@ -76,6 +76,7 @@ public final class RegionWorkerThread extends Thread {
     /** Carrier-confined preparation buffer and the scoped hint for a native table lookup. */
     RegionalHolderLookup idleHolderLookup;
     RegionalHolderLookup activeHolderLookup;
+    RegionalTickingCells.Batch idleTickingCells;
 
     /** A joined island entity pass keeps the setting sampled before its queue join.
      * Other preparations, including shared-clock sorts and chunk work, use the live setting. */

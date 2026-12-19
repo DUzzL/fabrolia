@@ -6,6 +6,7 @@ import it.unimi.dsi.fastutil.longs.*;
 import java.util.*;
 import java.util.concurrent.ConcurrentSkipListSet;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReferenceArray;
 
 /**
  * Thread-safe LongSortedSet backed by ConcurrentSkipListSet.
@@ -31,18 +32,26 @@ import java.util.concurrent.atomic.AtomicLong;
  */
 public final class ConcurrentLongSortedSet implements LongSortedSet {
 
+    private static final int SUBSET_CACHE_SIZE = 128;
+
     /** The whole skip list, or a live range view of one ({@link #subSet} and friends). */
     private final NavigableSet<Long> backing;
 
-    /** Shared by a set and all its views: a mutation through either invalidates both caches. */
+    /** Shared by a set and all its views: a mutation through either invalidates array snapshots. */
     private final AtomicLong modCount;
+
+    /** Only the root caches views. A collision replaces one entry without affecting its iterator. */
+    private final AtomicReferenceArray<SubSetView> subSetViews;
 
     private volatile Snapshot cached;
 
     private record Snapshot(long version, long[] data) {}
+    private record SubSetView(long lower, long upper, ConcurrentLongSortedSet view) {}
 
     public ConcurrentLongSortedSet() {
-        this(new ConcurrentSkipListSet<>(), new AtomicLong());
+        this.backing = new ConcurrentSkipListSet<>();
+        this.modCount = new AtomicLong();
+        this.subSetViews = new AtomicReferenceArray<>(SUBSET_CACHE_SIZE);
     }
 
     public ConcurrentLongSortedSet(Collection<Long> collection) {
@@ -53,6 +62,7 @@ public final class ConcurrentLongSortedSet implements LongSortedSet {
     private ConcurrentLongSortedSet(NavigableSet<Long> backing, AtomicLong modCount) {
         this.backing = backing;
         this.modCount = modCount;
+        this.subSetViews = null;
     }
 
     @Override public LongBidirectionalIterator iterator(long fromElement) {
@@ -103,6 +113,9 @@ public final class ConcurrentLongSortedSet implements LongSortedSet {
     }
 
     @Override public long[] toLongArray() {
+        // A live range can be re-entered from a bulk mutation before its final
+        // version bump. Cache the backed view, never the range's old contents.
+        if (subSetViews == null) return LongIterators.unwrap(iterator());
         long version = modCount.get();
         Snapshot snap = cached;
         if (snap != null && snap.version == version) {
@@ -152,13 +165,27 @@ public final class ConcurrentLongSortedSet implements LongSortedSet {
     }
 
     /**
-     * Live, weakly consistent range views, as fastutil's sorted sets return.
-     * Vanilla entity-section queries take one per section column per AABB
-     * query; copying the range into a new skip list each time was pure waste.
+     * Entity-section queries repeatedly scan the same packed ranges. Reuse the
+     * backed view, not its keys or cursor: every iterator still starts at the
+     * current lower bound and prefetches successors as the skip list normally does.
      */
     @Override public LongSortedSet subSet(long from, long to) {
-        return new ConcurrentLongSortedSet(
-                backing.subSet(Math.min(from, to), true, Math.max(from, to), false), modCount);
+        long lower = Math.min(from, to);
+        long upper = Math.max(from, to);
+        var views = subSetViews;
+        if (views == null) return newSubSet(lower, upper);
+
+        int slot = (int) HashCommon.mix(lower ^ Long.rotateLeft(upper, 27)) & (SUBSET_CACHE_SIZE - 1);
+        SubSetView hit = views.get(slot);
+        if (hit != null && hit.lower == lower && hit.upper == upper) return hit.view;
+
+        ConcurrentLongSortedSet view = newSubSet(lower, upper);
+        views.set(slot, new SubSetView(lower, upper, view));
+        return view;
+    }
+
+    private ConcurrentLongSortedSet newSubSet(long lower, long upper) {
+        return new ConcurrentLongSortedSet(backing.subSet(lower, true, upper, false), modCount);
     }
     @Override public LongSortedSet headSet(long to) {
         return new ConcurrentLongSortedSet(backing.headSet(to, false), modCount);

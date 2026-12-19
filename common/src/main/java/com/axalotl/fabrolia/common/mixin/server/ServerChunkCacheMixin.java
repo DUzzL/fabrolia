@@ -2004,7 +2004,8 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
                         .fabrolia$completedLevels();
         int shift = grid.shift;
         if (com.axalotl.fabrolia.common.regions.RegionalTickingCells.tryForEach(
-                completedLevels, ownCells, shift, key -> fabrolia$tickVanillaIslandRandomChunk(lvl, key, tickSpeed))) {
+                completedLevels, ownCells, shift, chunkMapAccess.fabrolia$visibleSnapshot(),
+                key -> fabrolia$tickVanillaIslandRandomChunk(lvl, key, tickSpeed))) {
             return;
         }
         var entityTicking = completedLevels.reader();

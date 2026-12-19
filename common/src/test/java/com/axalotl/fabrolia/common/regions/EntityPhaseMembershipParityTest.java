@@ -361,5 +361,8 @@ class EntityPhaseMembershipParityTest {
         @Override public double getX() { return 0; }
         @Override public double getY() { return 0; }
         @Override public double getZ() { return 0; }
+        @Override protected java.util.stream.Stream<net.minecraft.world.entity.Entity> getIndirectPassengersStream() {
+            throw new AssertionError("tick-list membership cannot traverse the ride graph");
+        }
     }
 }

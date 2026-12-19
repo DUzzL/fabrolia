@@ -456,6 +456,12 @@ public abstract class ChunkMapMixin extends SimpleRegionStorage implements Chunk
         return this.visibleChunkMap.values();
     }
 
+    @Override
+    public VisibleChunkReadSnapshot<?> fabrolia$visibleSnapshot() {
+        VisibleChunkReadSnapshot<ChunkHolder> read = this.fabrolia$visibleRead;
+        return read != null && read.covers(this.visibleChunkMap) ? read : null;
+    }
+
     /**
      * The players {@code DistanceManager.playersPerChunk} counts for natural
      * spawning — the source of {@code naturalSpawnChunkCounter}: every PlayerMap

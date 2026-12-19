@@ -572,8 +572,7 @@ public final class IslandEntityTracking {
                 != IslandTrackedEntityAccess.TRACKING_ACTIVE) return;
         Entity entity = tracker.fabrolia$trackedEntity();
         RegionizedServer runtime = runtime(entity);
-        if (runtime == null || !runtime.asyncActive
-                || requiresPersistentMainPublisher(entity)) return;
+        if (runtime == null || !runtime.asyncActive || requiresPersistentMainPublisher(entity)) return;
         synchronized (tracker) {
             boolean needsGate = !runtime.unitPinsTrackingTopology();
             if (needsGate) runtime.enterTrackingTopologyRouting();
@@ -779,13 +778,12 @@ public final class IslandEntityTracking {
         // runLate publishes each exact tracker while its LATE_RUNNING permit is
         // still live. The identity snapshot also excludes a weak-set duplicate.
         var deferredPlayers = snapshotPendingRealPlayerTrackers(island);
-        OwnedCells owned = new OwnedCells(runtime, island);
         for (IslandTrackedEntityAccess tracker : island.pendingEntityUpdates) {
             // Only real-player self trackers are ever deferred.
             if (deferredPlayers == null
                     || !(tracker.fabrolia$trackedEntity() instanceof ServerPlayer)
                     || !deferredPlayers.containsKey(tracker)) {
-                publishCurrent(runtime, island, tracker, owned);
+                publishCurrent(runtime, island, tracker);
             }
         }
     }
@@ -797,55 +795,10 @@ public final class IslandEntityTracking {
      * belongs to its A5 handoff.
      */
     static void flushFrozen(RegionizedServer runtime, IslandRegistry.PIsland island) {
-        OwnedCells owned = new OwnedCells(runtime, island);
         for (IslandTrackedEntityAccess tracker : island.pendingEntityUpdates) {
             if (!(tracker.fabrolia$trackedEntity() instanceof ServerPlayer)) {
-                publishCurrent(runtime, island, tracker, owned);
+                publishCurrent(runtime, island, tracker);
             }
-        }
-    }
-
-    /**
-     * One flush's memo of the Regions found for grid cells; only a Region whose
-     * domain is the flushing island's is kept, and every hit re-reads that
-     * domain. The cell -> Region mapping of such a Region is fixed while it is
-     * ACTIVE: a mapping is removed only by idle reclamation (async: global-domain
-     * regions only, inside the all-island quiesce; wall mode: only once no domain
-     * is islandized), {@code drop} or scheduler stop, and {@code install}
-     * replaces only a non-ACTIVE Region. Cells without a Region (the
-     * creation-snapshot answer) are never memoized.
-     */
-    private static final class OwnedCells {
-        private static final int SLOTS = 32;
-        private final RegionizedServer runtime;
-        private final EpochDomain domain;
-        private final long[] cells = new long[SLOTS];
-        private final Region[] regions = new Region[SLOTS];
-
-        OwnedCells(RegionizedServer runtime, IslandRegistry.PIsland island) {
-            this.runtime = runtime;
-            this.domain = island.domain;
-        }
-
-        /** Exactly {@link RegionizedServer#islandOwnerOfChunk}. */
-        IslandRegistry.PIsland ownerOfChunk(long packedChunkPos) {
-            ThreadedRegionizer regionizer = runtime.regionizer();
-            long cell = regionizer.grid.keyFor(packedChunkPos);
-            int slot = (int) it.unimi.dsi.fastutil.HashCommon.mix(cell) & (SLOTS - 1);
-            Region r = regions[slot];
-            if (r == null || cells[slot] != cell) {
-                r = regionizer.peekByGridKey(cell);
-                if (r == null) return runtime.islandOwnerOfCell(cell);
-            }
-            // islandOwnerOfCell's Region branch.
-            EpochDomain d = r.domain;
-            if (d == domain) {
-                cells[slot] = cell;
-                regions[slot] = r;
-            } else if (regions[slot] == r) {
-                regions[slot] = null;
-            }
-            return d != null ? d.owner : null;
         }
     }
 
@@ -958,8 +911,7 @@ public final class IslandEntityTracking {
     /** Revalidates every authority while holding the exact tracker monitor. */
     private static boolean publishCurrent(RegionizedServer runtime,
                                           IslandRegistry.PIsland island,
-                                          IslandTrackedEntityAccess tracker,
-                                          OwnedCells owned) {
+                                          IslandTrackedEntityAccess tracker) {
         synchronized (tracker) {
             if (tracker.fabrolia$islandTrackingState()
                     != IslandTrackedEntityAccess.TRACKING_ACTIVE) {
@@ -979,7 +931,7 @@ public final class IslandEntityTracking {
             }
             if (deferPendingArrival(tracker, entity)) return false;
             IslandRegistry.PIsland current =
-                    owned.ownerOfChunk(entity.chunkPosition().pack());
+                    runtime.islandOwnerOfChunk(entity.chunkPosition().pack());
             if (current != island) {
                 runtime.enterTrackingTopologyRouting();
                 try {

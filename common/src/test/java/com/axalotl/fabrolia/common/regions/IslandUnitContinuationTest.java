@@ -394,6 +394,9 @@ final class IslandUnitContinuationTest {
             implements IslandChunkPassAccess, IslandBlockUpdateAccess {
         Runnable head;
         private TestChunks() { super(null, null, null, null, Runnable::run, null, 0, 0, false, null); }
+        @Override public void fabrolia$refreshSpawnBorder() {
+            fail("An island unit must not resolve Main's world border");
+        }
         @Override public void fabrolia$tickIslandChunks(RegionizedServer runtime, IslandRegistry.PIsland island,
                                                         long islandTime) { head.run(); }
         @Override public void fabrolia$flushIslandBlockUpdates(RegionizedServer runtime,

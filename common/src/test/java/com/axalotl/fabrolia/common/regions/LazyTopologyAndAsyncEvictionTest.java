@@ -149,6 +149,29 @@ final class LazyTopologyAndAsyncEvictionTest {
     }
 
     @Test
+    void lookupsFollowLiveDomainChangesDropAndReinstallation() throws Exception {
+        Fixture f = new Fixture();
+        long cell = cellKey(-14, 281);
+        long chunk = chunkIn(cell);
+        Region first = f.regionizer.regionForGridKey(cell);
+        assertSame(first, f.regionizer.peekRegionForChunk(chunk));
+        var island = new IslandRegistry.PIsland(12, 0);
+        first.domain = island.domain;
+        assertSame(island, f.runtime.islandOwnerOfChunk(chunk));
+        first.domain = f.global;
+        assertNull(f.runtime.islandOwnerOfChunk(chunk));
+        f.regionizer.drop(first);
+        assertNull(f.regionizer.peekByGridKey(cell));
+        Region successor = f.regionizer.regionForGridKey(cell);
+        assertEquals(RegionState.STOPPED, first.state());
+        assertEquals(RegionState.ACTIVE, successor.state());
+        assertSame(successor, f.regionizer.peekRegionForChunk(chunk));
+        f.regionizer.clear();
+        assertNull(f.regionizer.peekRegionForChunk(chunk));
+        assertEquals(RegionState.STOPPED, successor.state());
+    }
+
+    @Test
     void activityRestartsTheGrace() throws Exception {
         Fixture f = new Fixture();
         Region region = f.regionizer.regionForGridKey(cellKey(-7, 2));

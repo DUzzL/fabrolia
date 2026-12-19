@@ -5,6 +5,7 @@ import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.ChunkPos;
 
 import java.util.List;
+import java.util.concurrent.atomic.AtomicReferenceArray;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 
 /**
@@ -34,6 +35,15 @@ public final class ThreadedRegionizer {
     RegionizedServer owner;
     private final Long2ObjectConcurrentHashMap<Region> regionsByGridKey =
             new Long2ObjectConcurrentHashMap<>(256);
+    // Populate only on installation. Two hot cells sharing a slot must not
+    // bounce its cache line between workers on every entity or block lookup.
+    private static final int HINT_SLOTS = 512;
+    private final AtomicReferenceArray<Region> activeCells = new AtomicReferenceArray<>(HINT_SLOTS);
+
+    private static int slot(long key) {
+        return (int) it.unimi.dsi.fastutil.HashCommon.mix(key) & (HINT_SLOTS - 1);
+    }
+
     /**
      * Linearizes the cold create/replace path with topology-domain publication.
      * Existing ACTIVE lookups remain lock-free.  A fair lock is intentional:
@@ -61,7 +71,7 @@ public final class ThreadedRegionizer {
 
     /** Lookup-or-create by grid key directly (entity index hot path — no ChunkPos round-trip). */
     public Region regionForGridKey(long gridKey) {
-        Region r = regionsByGridKey.get(gridKey);
+        Region r = peekByGridKey(gridKey);
         if (r != null && r.state() == RegionState.ACTIVE) {
             return r;
         }
@@ -103,7 +113,7 @@ public final class ThreadedRegionizer {
         // last, the cell ends up mapped to exactly one ACTIVE region, so a chunk/entity that
         // lands here right as its region is reclaimed is never lost (boxing on the Long key
         // is on this cold create path only, never the hot get above).
-        return regionsByGridKey.compute(gridKey, (k, existing) -> {
+        Region installed = regionsByGridKey.compute(gridKey, (k, existing) -> {
             if (existing != null && existing.state() == RegionState.ACTIVE) {
                 return existing;
             }
@@ -121,6 +131,11 @@ public final class ThreadedRegionizer {
             }
             return created;
         });
+        // Only after compute has installed the initialized region in the map.
+        int slot = slot(gridKey);
+        activeCells.set(slot, installed);
+        if (installed.state() != RegionState.ACTIVE) activeCells.compareAndSet(slot, installed, null);
+        return installed;
     }
 
     /** Topology writer admission. Never retain this while awaiting a claim tail
@@ -158,6 +173,11 @@ public final class ThreadedRegionizer {
     }
 
     public Region peekByGridKey(long gridKey) {
+        // A mapping can only be removed or replaced after ACTIVE -> STOPPING.
+        // Never memoize its mutable domain, nor an absent cell. A miss returns
+        // even a STOPPING entry if it is still present, just as a direct get does.
+        Region hit = activeCells.get(slot(gridKey));
+        if (hit != null && hit.gridKey == gridKey && hit.state() == RegionState.ACTIVE) return hit;
         return regionsByGridKey.get(gridKey);
     }
 
@@ -166,7 +186,7 @@ public final class ThreadedRegionizer {
     }
 
     public Region peekRegionForChunk(long packedChunkPos) {
-        return regionsByGridKey.get(grid.keyFor(packedChunkPos));
+        return peekByGridKey(grid.keyFor(packedChunkPos));
     }
 
     public List<Region> snapshot() {
@@ -299,7 +319,7 @@ public final class ThreadedRegionizer {
                 // CAS to STOPPING first: fences a concurrent regionForGridKey that may have
                 // just read this region as ACTIVE. Task admission takes this same monitor.
                 if (r.compareAndSetState(RegionState.ACTIVE, RegionState.STOPPING)) {
-                    regionsByGridKey.remove(r.gridKey, r);
+                    unmap(r);
                     r.compareAndSetState(RegionState.STOPPING, RegionState.STOPPED);
                     removed++;
                 }
@@ -322,18 +342,29 @@ public final class ThreadedRegionizer {
             if (!r.compareAndSetState(RegionState.ACTIVE, RegionState.STOPPING)) {
                 throw new IllegalStateException("region state changed during drop admission");
             }
-            regionsByGridKey.remove(r.gridKey, r);
+            unmap(r);
             if (!r.compareAndSetState(RegionState.STOPPING, RegionState.STOPPED)) {
                 throw new IllegalStateException("region failed to reach STOPPED after drop");
             }
         }
     }
 
+    private void unmap(Region r) {
+        regionsByGridKey.remove(r.gridKey, r);
+        activeCells.compareAndSet(slot(r.gridKey), r, null);
+    }
+
     public void clear() {
-        for (Region r : regionsByGridKey.values()) {
-            r.compareAndSetState(RegionState.ACTIVE, RegionState.STOPPING);
-            r.compareAndSetState(RegionState.STOPPING, RegionState.STOPPED);
+        creationTopologyGate.writeLock().lock();
+        try {
+            for (Region r : regionsByGridKey.values()) {
+                r.compareAndSetState(RegionState.ACTIVE, RegionState.STOPPING);
+                r.compareAndSetState(RegionState.STOPPING, RegionState.STOPPED);
+            }
+            regionsByGridKey.clear();
+            for (int i = 0; i < HINT_SLOTS; i++) activeCells.set(i, null);
+        } finally {
+            creationTopologyGate.writeLock().unlock();
         }
-        regionsByGridKey.clear();
     }
 }

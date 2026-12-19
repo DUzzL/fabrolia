@@ -222,8 +222,8 @@ public final class RegionCommand {
                     return 1;
                 })));
 
-        // Each island reads this setting once before draining its region queues.
-        // Both modes keep insertion order even if another worker resumes the tick.
+        // Entity dispatch pins its choice across handoff. Other calculation
+        // batches, including the earlier chunk pass, decide at admission.
         regionsCmd.then(literal("islandentities").requires(PlatformPermission.require("command.regions.toggle", 4))
                 .executes(ctx -> {
                     send(ctx, "island entity phase: ", FabroliaConfig.islandEntityParallel
@@ -235,16 +235,14 @@ public final class RegionCommand {
                     FabroliaConfig.islandEntityParallel = false;
                     PlatformUtils.saveConfig();
                     send(ctx, "island entity phase: ",
-                            "vanilla — each island ticks its entities in one serial pass "
-                            + "in insertion order (from its next unit)", true);
+                            "vanilla — run new calculation batches serially, keep vanilla tick order", true);
                     return 1;
                 }))
                 .then(literal("parallel").executes(ctx -> {
                     FabroliaConfig.islandEntityParallel = true;
                     PlatformUtils.saveConfig();
                     send(ctx, "island entity phase: ",
-                            "parallel — split dense calculations, keep vanilla tick order "
-                            + "(from the next unit)", true);
+                            "parallel — share new large calculation batches, keep vanilla tick order", true);
                     return 1;
                 })));
 

@@ -108,6 +108,23 @@ public final class CompletedChunkLevels {
             }
         }
 
+        /** Pure 26.4 entity-ticking threshold on one immutable 8x8 cell, x fastest. */
+        long tickingMask(long cellKey) {
+            int x = (int) cellKey << RegionGrid.DEFAULT_SHIFT;
+            int z = (int) (cellKey >>> 32) << RegionGrid.DEFAULT_SHIFT;
+            byte[] data = pageAt(x, z);
+            if (data == null) return net.minecraft.server.level.ChunkLevel.isEntityTicking(levels.defaultLevel) ? -1L : 0L;
+            long mask = 0;
+            for (int row = 0, offset = slot(x, z); row < 8; row++, offset += PAGE_SIDE) {
+                for (int col = 0; col < 8; col++) {
+                    if (net.minecraft.server.level.ChunkLevel.isEntityTicking(data[offset + col])) {
+                        mask |= 1L << (row * 8 + col);
+                    }
+                }
+            }
+            return mask;
+        }
+
         private byte[] pageAt(int x, int z) {
             long key = pageKey(x, z);
             if (!resolved || key != pageKey) {

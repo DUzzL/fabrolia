@@ -1,5 +1,7 @@
 package com.axalotl.fabrolia.common.regions;
 
+import com.axalotl.fabrolia.common.utils.VisibleChunkReadSnapshot;
+import it.unimi.dsi.fastutil.longs.Long2ObjectLinkedOpenHashMap;
 import it.unimi.dsi.fastutil.longs.LongArrayList;
 import net.minecraft.world.level.ChunkPos;
 import org.junit.jupiter.api.BeforeAll;
@@ -53,6 +55,47 @@ final class RegionalTickingCellsTest {
         assertEquals(List.of(FIRST, LAST_IN_CELL, OTHER, FIRST, LAST_IN_CELL, BORDER), visited);
         assertEquals(List.of("first", "replacement", "first", "replacement", "border"), ticked);
         assertEquals(List.of(INNER, LAST_IN_CELL, OTHER, INNER, LAST_IN_CELL, BORDER), nested);
+    }
+
+    @Test
+    void parallelCellReplayUsesTheOriginalWaveButNotStaleHolders() {
+        var builder = levels();
+        var wave = builder.publish();
+        var keys = new LongArrayList(cells().ordered());
+        for (int i = 0; i < 80; i++) keys.add(ChunkPos.pack(i + 40, 7));
+        var many = new NaturalSpawnChunks.Memo().resolveCells(keys.iterator(), keys.size(), k -> true);
+        var first = new Long2ObjectLinkedOpenHashMap<String>();
+        first.put(FIRST, "first");
+        first.put(LAST_IN_CELL, "old");
+        var next = new Long2ObjectLinkedOpenHashMap<String>();
+        next.put(LAST_IN_CELL, "new");
+        next.put(OTHER, "arrived");
+        var initialMap = VisibleChunkReadSnapshot.of(first);
+        var replacement = VisibleChunkReadSnapshot.of(next);
+        RegionalLookupFixture.onWorker(() -> {
+            var owner = (RegionWorkerThread) Thread.currentThread();
+            var observed = new ArrayList<String>();
+            var nested = new LongArrayList();
+            assertTrue(RegionalTickingCells.tryForEach(wave, many, 3, initialMap, key -> {
+                assertSame(owner, Thread.currentThread());
+                // Even after the nested wave, the next original key must carry
+                // its own prediction. Only a lookup on the same map may use it.
+                assertSame(initialMap, owner.visibleMemoSnapshot);
+                assertEquals(key, owner.visibleMemoKey);
+                assertSame(first.get(key), owner.visibleMemoValue);
+                if (observed.isEmpty()) {
+                    observed.add(initialMap.get(key));
+                    builder.set(FIRST, (byte) 32);
+                    builder.set(INNER, (byte) 30);
+                    assertTrue(RegionalTickingCells.tryForEach(builder.publish(), many, 3, replacement, nested::add));
+                } else {
+                    assertFalse(initialMap.covers(next));
+                    observed.add(replacement.get(key));
+                }
+            }));
+            assertEquals(java.util.Arrays.asList("first", "new", "arrived", null, "new", null), observed);
+            assertArrayEquals(new long[]{INNER, LAST_IN_CELL, OTHER, INNER, LAST_IN_CELL, BORDER}, nested.toLongArray());
+        });
     }
 
     @Test

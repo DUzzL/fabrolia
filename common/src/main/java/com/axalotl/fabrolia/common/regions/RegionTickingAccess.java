@@ -8,6 +8,9 @@ public interface RegionTickingAccess {
     /** Direct view over the visible holder map. */
     Iterable<net.minecraft.server.level.ChunkHolder> fabrolia$visibleHolders();
 
+    /** Opaque holder hints only. A replacement chunk system does not publish this map. */
+    com.axalotl.fabrolia.common.utils.VisibleChunkReadSnapshot<?> fabrolia$visibleSnapshot();
+
     /**
      * Run every accepted ChunkMap unload continuation before a level save can
      * report success. The implementation requires physical Main and asserts

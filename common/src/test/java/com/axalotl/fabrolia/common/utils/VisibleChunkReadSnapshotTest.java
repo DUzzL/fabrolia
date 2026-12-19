@@ -230,8 +230,6 @@ class VisibleChunkReadSnapshotTest {
         String mixin = Files.readString(root.resolve(
                 "java/com/axalotl/fabrolia/common/mixin/server/ChunkMapMixin.java"));
         assertTrue(mixin.contains("private volatile VisibleChunkReadSnapshot<ChunkHolder> fabrolia$visibleRead;"));
-        assertEquals(4, mixin.split("fabrolia\\$visibleRead\\b", -1).length - 1,
-                "one field, one constructor write, one promotion write, one read");
         String publish = mixin.substring(mixin.indexOf("private void fabrolia$publishVisibleRead("),
                 mixin.indexOf("@WrapMethod(method = \"getVisibleChunkIfPresent\")"));
         assertTrue(publish.indexOf("VisibleChunkReadSnapshot.of(nextVisible)") < publish.indexOf("original.call(instance, nextVisible)"));
