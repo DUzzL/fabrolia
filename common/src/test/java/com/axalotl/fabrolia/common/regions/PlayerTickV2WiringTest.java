@@ -1,5 +1,6 @@
 package com.axalotl.fabrolia.common.regions;
 
+import com.axalotl.fabrolia.api.fastutil.Long2ObjectConcurrentHashMap;
 import com.axalotl.fabrolia.common.ParallelProcessor;
 import com.axalotl.fabrolia.common.commands.RegionCommand;
 import com.axalotl.fabrolia.common.config.FabroliaConfig;
@@ -44,7 +45,6 @@ import static com.axalotl.fabrolia.common.testsupport.TestAsm.atAnnotation;
 import static com.axalotl.fabrolia.common.testsupport.TestAsm.callCount;
 import static com.axalotl.fabrolia.common.testsupport.TestAsm.callIndex;
 import static com.axalotl.fabrolia.common.testsupport.TestAsm.callIndexAfter;
-import static com.axalotl.fabrolia.common.testsupport.TestAsm.callIndexByName;
 import static com.axalotl.fabrolia.common.testsupport.TestAsm.callIndices;
 import static com.axalotl.fabrolia.common.testsupport.TestAsm.covers;
 import static com.axalotl.fabrolia.common.testsupport.TestAsm.coversAny;
@@ -564,8 +564,12 @@ class PlayerTickV2WiringTest {
                         + "Lcom/axalotl/fabrolia/common/regions/EpochDomain;J)I");
         MethodNode drop = method(regionizer, "drop",
                 "(Lcom/axalotl/fabrolia/common/regions/Region;)V");
-        assertRetiresInsideAdmissionLock(evict);
-        assertRetiresInsideAdmissionLock(drop);
+        // Both entry points delegate the identity-checked removal and cache invalidation.
+        MethodNode unmap = method(regionizer, "unmap", drop.desc);
+        assertTrue(callIndex(unmap, internal(Long2ObjectConcurrentHashMap.class),
+                "remove", "(JLjava/lang/Object;)Z") >= 0, "retirement must not remove a replacement region");
+        assertRetiresInsideAdmissionLock(evict, unmap);
+        assertRetiresInsideAdmissionLock(drop, unmap);
 
         MethodNode evictEntry = method(readClass(RegionizedServer.class), "evictIdleRegions", "()V");
         int async = fieldIndex(evictEntry, Opcodes.GETFIELD,
@@ -588,15 +592,22 @@ class PlayerTickV2WiringTest {
                 method.name + " must validate and publish inside Region.admissionLock");
     }
 
-    private static void assertRetiresInsideAdmissionLock(MethodNode method) {
+    private static void assertRetiresInsideAdmissionLock(MethodNode method, MethodNode unmap) {
         int lock = fieldIndex(method, Opcodes.GETFIELD, internal(Region.class), "admissionLock");
         int enter = opcodeIndex(method, Opcodes.MONITORENTER);
         int state = callIndex(method, internal(Region.class), "state");
-        if (state < 0) state = callIndex(method, internal(Region.class), "compareAndSetState");
-        int remove = callIndexByName(method, "remove");
+        int remove = callIndex(method, internal(ThreadedRegionizer.class), unmap.name, unmap.desc);
         int exit = lastOpcodeIndex(method, Opcodes.MONITOREXIT);
+        // Early returns can split the protected range. Both operations must still
+        // be covered by the same monitor-release handler, not merely precede it.
         assertTrue(lock >= 0 && enter > lock && state > enter && remove > state && exit > remove,
                 method.name + " must check and retire inside Region.admissionLock");
+        var release = method.tryCatchBlocks.stream()
+                .filter(block -> block.type == null && covers(method, block, state))
+                .findFirst().orElseThrow().handler;
+        assertTrue(method.tryCatchBlocks.stream()
+                        .anyMatch(block -> block.handler == release && covers(method, block, remove)),
+                method.name + " must not release admissionLock before unmapping");
     }
 
 
