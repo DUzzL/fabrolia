@@ -225,6 +225,9 @@ public final class RegionizedServer {
                 // SYNC→ASYNC: no island unit of this level is in a body (every
                 // claimer since the OFF switch read OFF and retired), and the
                 // rebuild below quiesces before it islandizes any region.
+                // An island can spawn before Main's first chunk census. Publish
+                // this level's border before the volatile admission flag.
+                ((IslandChunkPassAccess) level.getChunkSource()).fabrolia$refreshSpawnBorder();
                 asyncActive = true;
                 RegionScheduler.updateAsyncLive();
                 islandsDirty = true;   // force a rebuild → domain (re)assignment pass

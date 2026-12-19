@@ -2,11 +2,16 @@ package com.axalotl.fabrolia.common.platform;
 
 import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.commands.Commands;
+import net.minecraft.network.protocol.game.ClientboundLevelChunkWithLightPacket;
+import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.server.network.ServerGamePacketListenerImpl;
 import net.minecraft.server.permissions.Permission;
 import net.minecraft.server.permissions.PermissionCheck;
 import net.minecraft.server.permissions.PermissionLevel;
+import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.projectile.throwableitemprojectile.ThrownEnderpearl;
+import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.phys.HitResult;
 import net.minecraft.world.phys.Vec3;
 
@@ -36,24 +41,38 @@ public interface MinecraftPlatform {
         return PearlLanding.vanilla(previousPosition);
     }
 
+    /** A non-null factory opts out of shared seals: even the block entity NBT can depend on the listener. */
+    @FunctionalInterface
+    interface RecipientChunkFactory {
+        ClientboundLevelChunkWithLightPacket create(ServerGamePacketListenerImpl listener, LevelChunk chunk,
+                                                   ServerLevel level);
+    }
+
+    default RecipientChunkFactory recipientChunkFactory() {
+        return null;
+    }
+
+    /** Loader callbacks bypassed when the player has already rebound to another listener. */
+    default void removedPairing(Entity entity, ServerGamePacketListenerImpl listener) {
+    }
+
     /**
      * The packet a player's chunk send transmits. NeoForge's patched
      * {@code PlayerChunkSender#sendChunk} bundles the chunk's aux light data with it.
      * Built where the packet is sealed, under the chunk owner.
      */
-    default net.minecraft.network.protocol.Packet<?> chunkPacket(
-            net.minecraft.world.level.chunk.LevelChunk chunk,
-            net.minecraft.network.protocol.game.ClientboundLevelChunkWithLightPacket packet) {
+    default net.minecraft.network.protocol.Packet<?> chunkPacket(LevelChunk chunk,
+                                                               ClientboundLevelChunkWithLightPacket packet) {
         return packet;
     }
 
-    /** Whether {@link #chunkSent} does anything; vanilla (Fabric) fires nothing. */
+    /** Whether {@link #chunkSent} does anything. */
     default boolean firesChunkSent() {
         return false;
     }
 
-    /** NeoForge's {@code EventHooks.fireChunkSent}, after the chunk reached the connection. */
-    default void chunkSent(ServerPlayer player, net.minecraft.world.level.chunk.LevelChunk chunk,
-                           net.minecraft.server.level.ServerLevel level) {
+    /** Main under the owner claim, after the chunk reached the connection. */
+    default void chunkSent(ServerPlayer player, LevelChunk chunk, ServerLevel level,
+                           ClientboundLevelChunkWithLightPacket original) {
     }
 }

@@ -1,6 +1,8 @@
 package com.axalotl.fabrolia.common.mixin.server;
 
 import com.axalotl.fabrolia.common.regions.IslandEntityTracking;
+import com.axalotl.fabrolia.common.regions.IslandTrackedEntityAccess;
+import com.axalotl.fabrolia.common.regions.ServerEntityTrackingAccess;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import net.minecraft.server.level.ServerEntity;
@@ -8,38 +10,46 @@ import net.minecraft.world.entity.Entity;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
+import org.spongepowered.asm.mixin.Unique;
 
 /** Routes the state-publication half of entity tracking onto island L. */
 @Mixin(ServerEntity.class)
-public abstract class ServerEntityIslandTrackingMixin {
+public abstract class ServerEntityIslandTrackingMixin implements ServerEntityTrackingAccess {
 
     @Shadow @Final private Entity entity;
     @Shadow @Final private ServerEntity.Synchronizer synchronizer;
 
+    // Polymer decorates the packet sink. It must still receive every vanilla send,
+    // but the enclosing tracker owns publication, pairing and retirement.
+    @Unique private volatile IslandTrackedEntityAccess fabrolia$publicationTracker;
+
+    @Override
+    public void fabrolia$bindPublicationTracker(IslandTrackedEntityAccess tracker) {
+        this.fabrolia$publicationTracker = tracker;
+    }
+
+    @Override
+    public Object fabrolia$publicationOwner() {
+        IslandTrackedEntityAccess tracker = this.fabrolia$publicationTracker;
+        return tracker != null ? tracker : this.synchronizer;
+    }
+
     @WrapMethod(method = "sendChanges")
     private void fabrolia$routeAutonomousEntityPublication(Operation<Void> original) {
-        // The synchronizer is the exact ChunkMap.TrackedEntity instance. Main
-        // publication, island publication and pairing teardown all share this
-        // monitor, so a venue transition cannot overlap two ServerEntity state
-        // machines (tickCount/codec/lastSent/dirty clears).
-        synchronized (this.synchronizer) {
-            switch (IslandEntityTracking.route(this.synchronizer, this.entity)) {
+        Object owner = fabrolia$publicationOwner();
+        synchronized (owner) {
+            switch (IslandEntityTracking.route(owner, this.entity)) {
                 case MAIN -> {
-                    if (!IslandEntityTracking.beginMainPublication(
-                            this.synchronizer, this.entity)) {
-                        IslandEntityTracking.deferDuplicateMainPublication(
-                                this.synchronizer);
+                    if (!IslandEntityTracking.beginMainPublication(owner, this.entity)) {
+                        IslandEntityTracking.deferDuplicateMainPublication(owner);
                         break;
                     }
                     original.call();
-                    if (this.synchronizer instanceof
-                            com.axalotl.fabrolia.common.regions.IslandTrackedEntityAccess tracker) {
+                    if (owner instanceof IslandTrackedEntityAccess tracker) {
                         tracker.fabrolia$markIslandTrackingPublished();
                     }
-                    IslandEntityTracking.commitPendingPairingsAfterMain(
-                            this.synchronizer);
-                    IslandEntityTracking.finishMainPublication(
-                            this.synchronizer);
+                    IslandEntityTracking.commitPendingPairingsAfterMain(owner);
+                    IslandEntityTracking.finishMainPublication(owner);
                 }
                 case ISLAND, DROP -> {
                     // ISLAND is published at the island tail; DROP is a stale

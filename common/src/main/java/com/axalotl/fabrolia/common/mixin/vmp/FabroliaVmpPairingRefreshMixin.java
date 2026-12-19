@@ -1,10 +1,9 @@
 package com.axalotl.fabrolia.common.mixin.vmp;
 
 import com.axalotl.fabrolia.common.regions.IslandEntityTracking;
+import com.axalotl.fabrolia.common.regions.ServerEntityTrackingAccess;
 import net.minecraft.server.level.ServerEntity;
-import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
-import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
@@ -26,11 +25,10 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 @Mixin(value = ServerEntity.class, priority = 1600)
 public abstract class FabroliaVmpPairingRefreshMixin {
 
-    @Shadow @Final private ServerEntity.Synchronizer synchronizer;
-
     @Inject(method = "vmp$tickAlways", at = @At("HEAD"), cancellable = true,
             require = 1, allow = 1, remap = false)
     private void fabrolia$skipCommittedPairingRefresh(CallbackInfo ci) {
-        if (IslandEntityTracking.skipsVmpPairingRefresh(this.synchronizer)) ci.cancel();
+        Object owner = ((ServerEntityTrackingAccess) this).fabrolia$publicationOwner();
+        if (IslandEntityTracking.skipsVmpPairingRefresh(owner)) ci.cancel();
     }
 }

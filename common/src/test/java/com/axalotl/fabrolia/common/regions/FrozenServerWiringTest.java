@@ -62,9 +62,9 @@ class FrozenServerWiringTest {
         assertTrue(body.contains("island.submitQueued.get()"), "a queued unit keeps its own tail");
 
         String tracking = commonRegionsSource("IslandEntityTracking.java");
-        String frozen = section(tracking, "static void flushFrozen(", "private static final class OwnedCells");
+        String frozen = section(tracking, "static void flushFrozen(", "static void reroute(");
         assertTrue(frozen.contains("instanceof ServerPlayer")
-                        && frozen.contains("publishCurrent(runtime, island, tracker, owned);"),
+                        && frozen.contains("publishCurrent(runtime, island, tracker);"),
                 "players are on Main while frozen; every other tracker takes the tail's revalidated path");
     }
 }

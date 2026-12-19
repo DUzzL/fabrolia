@@ -6,6 +6,7 @@ import com.axalotl.fabrolia.common.regions.IslandPairingQueue;
 import com.axalotl.fabrolia.common.regions.IslandPendingPairing;
 import com.axalotl.fabrolia.common.regions.IslandTrackedEntityAccess;
 import com.axalotl.fabrolia.common.regions.RegionScheduler;
+import com.axalotl.fabrolia.common.regions.ServerEntityTrackingAccess;
 import com.axalotl.fabrolia.common.regions.TrackedEntityPassAccess;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
@@ -169,6 +170,7 @@ public abstract class ChunkMapTrackedEntityMixin
         this.fabrolia$lastMainTrackingServerTick = Integer.MIN_VALUE;
         this.fabrolia$pendingIslandPairings = new IslandPairingQueue<>(2);
         this.fabrolia$identityKey = new ConcurrentIdentitySet.IdentityKey<>(this);
+        ((ServerEntityTrackingAccess) this.serverEntity).fabrolia$bindPublicationTracker(this);
         IslandEntityTracking.registerPlayerTracker(this);
     }
 
@@ -437,6 +439,7 @@ public abstract class ChunkMapTrackedEntityMixin
         this.entity.stopSeenByPlayer(pending.player());
         pending.listener().send(new ClientboundRemoveEntitiesPacket(
                 this.entity.getId()));
+        com.axalotl.fabrolia.common.platform.PlatformUtils.removedPairing(this.entity, pending.listener());
         if (this.seenBy.isEmpty() && this.entity.level() instanceof ServerLevel level) {
             level.debugSynchronizers().dropEntity(this.entity);
         }

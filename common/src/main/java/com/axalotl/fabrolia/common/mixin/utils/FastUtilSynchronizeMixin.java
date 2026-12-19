@@ -16,7 +16,6 @@ import org.spongepowered.asm.mixin.Mixin;
         Long2ObjectLinkedOpenHashMap.class,
         ReferenceOpenHashSet.class,
         Reference2ReferenceArrayMap.class,
-        Object2LongOpenHashMap.class,
         IntArrayList.class,
         Reference2IntOpenHashMap.class,
         ReferenceArrayList.class,

@@ -340,8 +340,12 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
     @Unique private volatile CompletableFuture<Void> fabrolia$spawnFuture;
     @Unique private volatile CompletableFuture<Void> fabrolia$blockTicksFuture;
     @Unique private boolean fabrolia$spawnLaunchedThisTick;
-    /** The level's border, resolved on Main every chunk phase for off-main gates. */
     @Unique private volatile net.minecraft.world.level.border.WorldBorder fabrolia$worldBorder;
+
+    @Override
+    public void fabrolia$refreshSpawnBorder() {
+        fabrolia$worldBorder = this.level.getWorldBorder();
+    }
 
 
     /**
@@ -430,15 +434,15 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
      * coordinator for an island pass — over the lock-free ticking-chunk mirror, and hand
      * the chunk bodies an immutable position set. {@code null} = spawning categories
      * empty — vanilla skips spawning entirely that tick (thunder still runs).
-     * The border is resolved by Main once per tick ({@link #fabrolia$worldBorder}):
+     * Main resolves the border at async activation and at each global census:
      * {@code getWorldBorder()} goes through SavedDataStorage, a Main-only map.
      *
      * <p>The vanilla body is replicated inline ({@code entityManager.canPositionTick(pos)
      * && worldBorder.isWithinBounds(pos)}) instead of calling {@code canSpawnEntitiesInChunk}
      * per chunk: in 26.2 {@code getWorldBorder()} resolves through
      * {@code SavedDataStorage.computeIfAbsent} on EVERY call — 1.1s of the server thread at
-     * 51 players (xMDQKeDhXO, 2026-07-02). One border lookup per tick, identical semantics
-     * (the border instance is stable; only the lookup is hoisted).
+     * 51 players (xMDQKeDhXO, 2026-07-02). The border instance is stable;
+     * only the lookup is hoisted.
      */
     @Unique
     private static it.unimi.dsi.fastutil.longs.LongOpenHashSet fabrolia$buildSpawnGate(
@@ -1149,7 +1153,7 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
             LocalMobCapCalculator localMobCapCalculator, Operation<NaturalSpawner.SpawnState> original,
             ProfilerFiller profiler) {
         fabrolia$spawnLaunchedThisTick = false;
-        fabrolia$worldBorder = this.level.getWorldBorder();
+        fabrolia$refreshSpawnBorder();
         // Belt-and-suspenders: the previous tick's spawn
         // future is normally taken (and awaited) by ServerLevelMixin's entity barrier.
         // If some path skipped the entity phase, don't let last tick's spawn run

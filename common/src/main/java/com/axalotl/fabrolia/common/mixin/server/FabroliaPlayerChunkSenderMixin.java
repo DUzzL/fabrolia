@@ -214,7 +214,8 @@ public abstract class FabroliaPlayerChunkSenderMixin
      * and sendNextChunks name the listener's current player. ChunkDelivery rejects
      * a drop for a respawned player's predecessor.
      */
-    @Inject(method = "dropChunk", at = @At("HEAD"), cancellable = true)
+    // Let Polymer Virtual Entity's HEAD observer run before cancelling the vanilla body.
+    @Inject(method = "dropChunk", at = @At("HEAD"), cancellable = true, order = 1100)
     private void fabrolia$untrack(ServerPlayer player, ChunkPos pos, CallbackInfo ci) {
         ChunkDelivery.untrack(player, pos);
         ci.cancel();
@@ -241,18 +242,11 @@ public abstract class FabroliaPlayerChunkSenderMixin
             long ackSnapshot = fabrolia$takeChunkBatchAcks();
             int completed = ChunkDelivery.applyCompletedChunkBatch(player);
             fabrolia$applyCompletedAndReplay(completed, ackSnapshot);
-            if (unacknowledgedBatches >= maxUnacknowledgedBatches) {
-                return;
-            }
-            if (batchQuota < 1.0f) {
-                return;
-            }
             ServerLevel level = player.level() instanceof ServerLevel sl ? sl : null;
-            if (level == null) {
-                return;
-            }
-            // A receipt offer is not success; a later pass commits completion.
-            ChunkDelivery.sendNextChunks(player, level, (int) batchQuota);
+            if (level == null) return;
+            // Completion callbacks are owed even when no new batch may be offered.
+            int quota = unacknowledgedBatches >= maxUnacknowledgedBatches ? 0 : (int) batchQuota;
+            ChunkDelivery.sendNextChunks(player, level, quota);
         }
     }
 }

@@ -23,11 +23,11 @@ final class NeoForgeChunkSendParityTest {
         assertTrue(delivery.contains("this.packet = com.axalotl.fabrolia.common.platform.PlatformUtils.chunkPacket(chunk, packet);"),
                 "the sealed packet is the loader's packet");
         int commit = delivery.indexOf("owner.batches++;");
-        int queue = delivery.indexOf("owner.pendingChunkSent.add(new SentChunk(sent, recipient));", commit);
+        int queue = delivery.indexOf("owner.pendingChunkSent = preparedEvents;", commit);
         assertTrue(commit >= 0 && queue > commit, "events queue only for committed sends");
         int drain = delivery.indexOf("private static void fireChunkSentEvents(");
         int tryClaim = delivery.indexOf("IslandCommands.tryMainClaim(owner, \"chunk sent event\")", drain);
-        int fire = delivery.indexOf("PlatformUtils.chunkSent(p, chunk, level);", tryClaim);
+        int fire = delivery.indexOf("PlatformUtils.chunkSent(p, chunk, level, sent.entry().original);", tryClaim);
         int busy = delivery.indexOf("return;", fire);
         assertTrue(drain >= 0 && tryClaim > drain && fire > tryClaim && busy > fire,
                 "the event fires under the owner's claim, never waiting for it");

@@ -53,6 +53,17 @@ public class PlatformUtils {
     }
 
 
+    public static MinecraftPlatform.RecipientChunkFactory recipientChunkFactory() {
+        MinecraftPlatform platform = minecraftPlatform;
+        return platform == null ? null : platform.recipientChunkFactory();
+    }
+
+    public static void removedPairing(net.minecraft.world.entity.Entity entity,
+                                      net.minecraft.server.network.ServerGamePacketListenerImpl listener) {
+        MinecraftPlatform platform = minecraftPlatform;
+        if (platform != null) platform.removedPairing(entity, listener);
+    }
+
     /** Null-safe before {@link #initialize}: vanilla packet. */
     public static net.minecraft.network.protocol.Packet<?> chunkPacket(
             net.minecraft.world.level.chunk.LevelChunk chunk,
@@ -68,8 +79,9 @@ public class PlatformUtils {
 
     public static void chunkSent(net.minecraft.server.level.ServerPlayer player,
                                  net.minecraft.world.level.chunk.LevelChunk chunk,
-                                 net.minecraft.server.level.ServerLevel level) {
-        minecraftPlatform.chunkSent(player, chunk, level);
+                                 net.minecraft.server.level.ServerLevel level,
+                                 net.minecraft.network.protocol.game.ClientboundLevelChunkWithLightPacket original) {
+        minecraftPlatform.chunkSent(player, chunk, level, original);
     }
 
     private static <T> T load(Class<T> clazz) {

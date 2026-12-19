@@ -8,6 +8,9 @@ package com.axalotl.fabrolia.common.regions;
  */
 public interface IslandChunkPassAccess {
 
+    /** Main only, before admitting the first island pass and at each global census. */
+    void fabrolia$refreshSpawnBorder();
+
     void fabrolia$tickIslandChunks(RegionizedServer rs, IslandRegistry.PIsland island,
                                    long islandTime);
 }

@@ -1,5 +1,7 @@
 package com.axalotl.fabrolia.common.regions;
 
+import com.axalotl.fabrolia.common.platform.MinecraftPlatform;
+import com.axalotl.fabrolia.common.platform.PlatformUtils;
 import io.netty.channel.DefaultEventLoop;
 import net.minecraft.SharedConstants;
 import net.minecraft.network.protocol.Packet;
@@ -282,6 +284,46 @@ class ChunkDeliveryPublicationProgressTest {
             assertEquals(1, assertInstanceOf(ClientboundChunkBatchFinishedPacket.class,
                     returningListener.packets.get(2)).batchSize());
             ChunkDelivery.quit(returning);
+        }
+    }
+
+    @Test
+    void listenerSpecificPacketsNeverCrossConnectionsOrReplaceTheSharedSeal() throws Exception {
+        try (Fixture fixture = new Fixture()) {
+            var second = fixture.allocateListener();
+            var other = fixture.returningPlayer(second);
+            fixture.begin(other);
+            var firstPacket = new ClientboundLevelChunkWithLightPacket(7, 11, null, null);
+            var secondPacket = new ClientboundLevelChunkWithLightPacket(7, 11, null, null);
+            long key = fixture.chunk.position.pack();
+            var shared = fixture.entry(fixture.chunk.fabrolia$writeGen());
+            fixture.publish(key, shared);
+            Field platform = field(PlatformUtils.class, "minecraftPlatform");
+            Object previous = platform.get(null);
+            try {
+                platform.set(null, new MinecraftPlatform() {
+                    @Override public boolean hasPermission(net.minecraft.commands.CommandSourceStack source,
+                                                           String node, int level) {
+                        throw new AssertionError("Unexpected permission check");
+                    }
+                    @Override public RecipientChunkFactory recipientChunkFactory() {
+                        return (listener, chunk, level) -> listener == second ? secondPacket : firstPacket;
+                    }
+                });
+                for (TestListener listener : List.of(fixture.listener, second)) {
+                    listener.release.countDown();
+                    ChunkDelivery.track(listener.player, fixture.chunk);
+                    ChunkDelivery.sendNextChunks(listener.player, fixture.level, 1);
+                    for (Future<?> receipt : listener.receipts) receipt.get(5, TimeUnit.SECONDS);
+                    assertEquals(1, ChunkDelivery.applyCompletedChunkBatch(listener.player));
+                    assertSame(listener == second ? secondPacket : firstPacket, listener.packets.get(1));
+                    ChunkDelivery.onAck(listener.player);
+                }
+                assertSame(shared, fixture.cache().get(key));
+            } finally {
+                platform.set(null, previous);
+                ChunkDelivery.quit(other);
+            }
         }
     }
 
@@ -589,7 +631,8 @@ class ChunkDeliveryPublicationProgressTest {
             assertTrue(ChunkDelivery.isPending(fixture.player, key));
 
             // A loader chunk-sent event owed to the predecessor is not fired for the new player.
-            fixture.state.pendingChunkSent.add(new ChunkDelivery.SentChunk(fixture.chunk, fixture.player));
+            fixture.physicalMain(fixture.level);
+            fixture.state.pendingChunkSent.add(new ChunkDelivery.SentChunk(live, fixture.entry(0L), fixture.player));
             ChunkDelivery.sendNextChunks(replacement, fixture.level, 0);
             assertTrue(fixture.state.pendingChunkSent.isEmpty());
 
@@ -615,7 +658,7 @@ class ChunkDeliveryPublicationProgressTest {
             fixture.publish(fixture.chunkAt(40, 40).position.pack(), fixture.entry(0L));
             assertFalse(fixture.cache().isEmpty());
             assertTrue(cacheBytes.get() > bytesBefore);
-            fixture.state.pendingChunkSent.add(new ChunkDelivery.SentChunk(fixture.chunk, fixture.player));
+            fixture.state.pendingChunkSent.add(new ChunkDelivery.SentChunk(ready, ready.entry, fixture.player));
 
             fixture.physicalMain(fixture.level);
             ChunkDelivery.retireAllForServerStop();

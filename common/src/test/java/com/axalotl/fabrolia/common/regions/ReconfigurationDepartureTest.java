@@ -15,7 +15,6 @@ import net.minecraft.world.entity.decoration.ItemFrame;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.parallel.Isolated;
-import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -911,9 +910,7 @@ class ReconfigurationDepartureTest {
     private static final class Tracker extends ChunkMapTrackedEntityMixin {
         Tracker(Entity entity) throws Exception {
             this.entity = entity;
-            invoke(ChunkMapTrackedEntityMixin.class.getDeclaredMethod(
-                    "fabrolia$initializeIslandTrackingState", CallbackInfo.class), this,
-                    new CallbackInfo("<init>", false));
+            PairingTestPublisher.initialize(this);
         }
 
         @Override public void updatePlayer(ServerPlayer player) {

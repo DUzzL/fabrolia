@@ -15,6 +15,8 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.spongepowered.asm.mixin.extensibility.IMixinConfigPlugin;
 import org.spongepowered.asm.mixin.extensibility.IMixinInfo;
+import org.spongepowered.asm.service.IClassTracker;
+import org.spongepowered.asm.service.MixinService;
 
 import java.util.ArrayDeque;
 import java.util.Collection;
@@ -28,6 +30,11 @@ import java.util.TreeSet;
 
 public class SynchronisePlugin implements IMixinConfigPlugin {
     private static final Logger LOGGER = LoggerFactory.getLogger(SynchronisePlugin.class);
+    private static final String FASTUTIL_SYNC_MIXIN = "com.axalotl.fabrolia.common.mixin.utils.FastUtilSynchronizeMixin";
+    private static final String OBJECT_TO_LONG_SYNC_MIXIN = "utils.Object2LongOpenHashMapSynchronizeMixin";
+    private static final String OBJECT_TO_LONG_SYNC_MIXIN_CLASS =
+            "com.axalotl.fabrolia.common.mixin." + OBJECT_TO_LONG_SYNC_MIXIN;
+    private static final String OBJECT_TO_LONG_MAP = "it.unimi.dsi.fastutil.objects.Object2LongOpenHashMap";
 
     /**
      * Access-flag mask of methods the blanket pass SKIPS. {@code 0x1548} decodes to
@@ -132,7 +139,8 @@ public class SynchronisePlugin implements IMixinConfigPlugin {
         // monitor or the exemption is void.
         mixin2MethodsExcludeMap.put("com.axalotl.fabrolia.common.mixin.utils.SyncAllMixin", "stop");
         mixin2MethodsExcludeMap.put("com.axalotl.fabrolia.common.mixin.utils.SyncAllMixin", "fabrolia$routedStop");
-        syncAllSet.add("com.axalotl.fabrolia.common.mixin.utils.FastUtilSynchronizeMixin");
+        syncAllSet.add(FASTUTIL_SYNC_MIXIN);
+        syncAllSet.add(OBJECT_TO_LONG_SYNC_MIXIN_CLASS);
         syncAllSet.add("com.axalotl.fabrolia.common.mixin.utils.SyncAllMixin");
     }
 
@@ -182,6 +190,11 @@ public class SynchronisePlugin implements IMixinConfigPlugin {
             if (!vmpLoaded) {
                 return false;
             }
+            // These two targets exist only when VMP installs its nearby entity tracker.
+            if (mixinClassName.endsWith(".FabroliaVmpPairingRefreshMixin")
+                    || mixinClassName.endsWith(".NearbyEntityTrackingMixin")) {
+                return com.ishland.vmp.common.config.Config.USE_OPTIMIZED_ENTITY_TRACKING;
+            }
         }
         if (mixinClassName.endsWith(".c2me.FabroliaC2meRegionalHolderProbeMixin")
                 || mixinClassName.endsWith(".c2me.FabroliaC2meRegionalHolderProviderMixin")) {
@@ -199,7 +212,15 @@ public class SynchronisePlugin implements IMixinConfigPlugin {
 
     @Override
     public List<String> getMixins() {
-        return null;
+        // A required config rejects loaded targets before shouldApplyMixin. This
+        // callback supplies the mixin immediately before Mixin prepares it.
+        IClassTracker tracker = MixinService.getService().getClassTracker();
+        if (tracker != null && tracker.isClassLoaded(OBJECT_TO_LONG_MAP)) {
+            // VMP's shared positions map is already guarded by its mutation lock.
+            LOGGER.warn("Skipping synchronization of {} because it is already loaded", OBJECT_TO_LONG_MAP);
+            return List.of();
+        }
+        return List.of(OBJECT_TO_LONG_SYNC_MIXIN);
     }
 
     @Override
@@ -315,7 +336,7 @@ public class SynchronisePlugin implements IMixinConfigPlugin {
     }
 
     private void logSynchronize(String methodName, String targetClassName, String mixinClassName) {
-        if (!mixinClassName.equals("com.axalotl.fabrolia.common.mixin.utils.FastUtilSynchronizeMixin")) {
+        if (!FASTUTIL_SYNC_MIXIN.equals(mixinClassName) && !OBJECT_TO_LONG_SYNC_MIXIN_CLASS.equals(mixinClassName)) {
             String message = "Setting synchronize bit for " + methodName + " in " + targetClassName + ".";
             LOGGER.debug(message);
         }

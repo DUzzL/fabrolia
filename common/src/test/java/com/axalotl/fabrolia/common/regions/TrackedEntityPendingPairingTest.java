@@ -2,19 +2,27 @@ package com.axalotl.fabrolia.common.regions;
 
 import com.axalotl.fabrolia.common.ParallelProcessor;
 import com.axalotl.fabrolia.common.mixin.server.ChunkMapTrackedEntityMixin;
+import com.axalotl.fabrolia.common.mixin.server.ServerEntityIslandTrackingMixin;
 import com.google.common.collect.ImmutableList;
+import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 import net.minecraft.SharedConstants;
 import net.minecraft.server.Bootstrap;
 import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.level.ChunkHolder;
+import net.minecraft.server.level.ChunkMap;
+import net.minecraft.server.level.DistanceManager;
+import net.minecraft.server.level.ServerChunkCache;
+import net.minecraft.server.level.ServerEntity;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.network.ServerGamePacketListenerImpl;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.decoration.ItemFrame;
+import net.minecraft.world.level.ChunkPos;
+import net.minecraft.world.level.Level;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.parallel.Isolated;
-import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 import java.time.Duration;
 import java.util.ArrayList;
@@ -118,6 +126,26 @@ class TrackedEntityPendingPairingTest {
                     "the predecessor's desired-ABSENT must survive the successor's staging");
             assertEquals(List.of(successor), f.tracker.paired);
             assertTrue(f.tracker.viewers().contains(successor.connection));
+        }
+    }
+
+    @Test
+    void decoratedTransportCannotReviveARetiredPublisher() throws Exception {
+        try (Fixture f = new Fixture()) {
+            var publisher = new ServerEntityIslandTrackingMixin() {};
+            Object transport = java.lang.reflect.Proxy.newProxyInstance(getClass().getClassLoader(),
+                    new Class<?>[]{ServerEntity.Synchronizer.class}, (proxy, method, args) -> {
+                        throw new AssertionError("Unexpected transport call: " + method);
+                    });
+            field(ServerEntityIslandTrackingMixin.class, "synchronizer").set(publisher, transport);
+            assertSame(transport, publisher.fabrolia$publicationOwner());
+            publisher.fabrolia$bindPublicationTracker(f.tracker);
+            f.tracker.retire();
+            Object owner = publisher.fabrolia$publicationOwner();
+            assertSame(f.tracker, owner);
+            synchronized (owner) {
+                assertEquals(IslandEntityTracking.Route.DROP, IslandEntityTracking.route(owner, f.entity));
+            }
         }
     }
 
@@ -364,6 +392,69 @@ class TrackedEntityPendingPairingTest {
         }
     }
 
+    @Test
+    void postPairingRegistrationFollowsTheEntityAfterItsCallbackMovesIt() throws Exception {
+        try (Fixture f = new Fixture()) {
+            var first = f.player();
+            var second = f.player();
+            var grid = new RegionGrid(3);
+            var source = new IslandRegistry.PIsland(1, 0);
+            var destination = new IslandRegistry.PIsland(2, 0);
+            var destinationChunk = new ChunkPos(24, 0);
+            source.level = destination.level = f.level;
+            field(Level.class, "dimension").set(f.level, Level.OVERWORLD);
+            field(ServerLevel.class, "chunkSource").set(f.level, TickingChunkMap.chunkSource(f.unsafe));
+            var domains = new Long2ObjectOpenHashMap<EpochDomain>();
+            long sourceKey = grid.keyFor(f.entity.chunkPosition());
+            long destinationKey = grid.keyFor(destinationChunk);
+            domains.put(sourceKey, source.domain);
+            domains.put(destinationKey, destination.domain);
+            var runtime = new RegionizedServer(f.level, grid);
+            runtime.asyncActive = true;
+            field(RegionizedServer.class, "cellDomainSnapshot").set(runtime, domains);
+            runtime.regionizer().regionForGridKey(sourceKey);
+            runtime.regionizer().regionForGridKey(destinationKey);
+            field(RegionScheduler.class, "active").setBoolean(null, true);
+
+            assertTrue(f.tracker.fabrolia$queueIslandPairing(first));
+            assertTrue(f.tracker.fabrolia$queueIslandPairing(second));
+            f.tracker.afterPairing = () -> {
+                assertEquals(1, f.tracker.publications, "state was refreshed before pairing");
+                if (f.tracker.paired.getLast() == second) f.entity.chunk = destinationChunk;
+                IslandEntityTracking.registerFromPairing(f.tracker);
+            };
+
+            var flush = new FutureTask<Void>(() -> {
+                RegionWorkerThread worker = (RegionWorkerThread) Thread.currentThread();
+                worker.unitRuntime = runtime;
+                worker.currentDomain = source.domain;
+                assertTrue(source.unitClaim.compareAndSet(false, true));
+                source.noteClaim("tracking-callback-move");
+                try {
+                    IslandEntityTracking.registerFromPairing(f.tracker);
+                    IslandEntityTracking.flush(runtime, source);
+                } finally {
+                    source.clearClaim();
+                    source.unitClaim.set(false);
+                }
+                return null;
+            });
+            var worker = new RegionWorkerThread(flush, "tracking-callback-move");
+            worker.setDaemon(true);
+            worker.start();
+            try {
+                flush.get(5, SECONDS);
+            } finally {
+                worker.interrupt();
+                assertTrue(worker.join(Duration.ofSeconds(5)));
+            }
+
+            assertViewerOrder(f.tracker.paired, first, second);
+            assertFalse(source.pendingEntityUpdates.contains(f.tracker));
+            assertTrue(destination.pendingEntityUpdates.contains(f.tracker));
+        }
+    }
+
     private static void assertViewerOrder(List<ServerPlayer> actual, ServerPlayer... expected) {
         assertEquals(expected.length, actual.size());
         for (int i = 0; i < expected.length; i++) {
@@ -456,7 +547,9 @@ class TrackedEntityPendingPairingTest {
 
     private static final class GuardedFrame extends ItemFrame implements ParallelProcessor.TickGuard {
         EntityTickLease lease;
+        ChunkPos chunk;
         private GuardedFrame() { super(null, null); }
+        @Override public ChunkPos chunkPosition() { return chunk; }
         @Override public EntityTickLease fabrolia$tickLease() { return lease; }
         @Override public byte fabrolia$getSyncCache() { return 0; }
         @Override public void fabrolia$setSyncCache(byte value) {}
@@ -476,13 +569,17 @@ class TrackedEntityPendingPairingTest {
         final List<ServerPlayer> paired = new ArrayList<>();
         final List<ServerPlayer> removed = new ArrayList<>();
         Runnable afterPairing;
+        int publications;
         boolean retired;
 
         Tracker(Entity entity) throws Exception {
             this.entity = entity;
-            invoke(ChunkMapTrackedEntityMixin.class.getDeclaredMethod(
-                    "fabrolia$initializeIslandTrackingState", CallbackInfo.class), this,
-                    new CallbackInfo("<init>", false));
+            PairingTestPublisher.initialize(this);
+        }
+
+        @Override public boolean fabrolia$sendIslandChanges() {
+            publications++;
+            return true;
         }
 
         @Override public void updatePlayer(ServerPlayer player) {
@@ -521,6 +618,32 @@ class TrackedEntityPendingPairingTest {
         }
     }
 
+    private static final class TickingChunkMap extends ChunkMap {
+        private net.minecraft.server.level.DistanceManager distance;
+
+        private TickingChunkMap() { super(null, null, null, null, null, null, null, null, null, null, 0, false); }
+
+        static ServerChunkCache chunkSource(sun.misc.Unsafe unsafe) throws Exception {
+            var cache = (ServerChunkCache) unsafe.allocateInstance(ServerChunkCache.class);
+            var map = (TickingChunkMap) unsafe.allocateInstance(TickingChunkMap.class);
+            map.distance = (TickingDistance) unsafe.allocateInstance(TickingDistance.class);
+            field(ServerChunkCache.class, "chunkMap").set(cache, map);
+            return cache;
+        }
+
+        @Override public net.minecraft.server.level.DistanceManager getDistanceManager() { return distance; }
+    }
+
+    private static final class TickingDistance extends DistanceManager {
+        private TickingDistance() { super(null, Runnable::run, Runnable::run); }
+        @Override public boolean inEntityTickingRange(long key) { return true; }
+        @Override protected boolean isChunkToRemove(long key) { throw new AssertionError(); }
+        @Override protected ChunkHolder getChunk(long key) { throw new AssertionError(); }
+        @Override protected ChunkHolder updateChunkScheduling(long key, int level, ChunkHolder chunk, int oldLevel) {
+            throw new AssertionError();
+        }
+    }
+
     private static final class Fixture implements AutoCloseable {
         final sun.misc.Unsafe unsafe = (sun.misc.Unsafe) field(sun.misc.Unsafe.class, "theUnsafe").get(null);
         final Object priorPool = field(RegionScheduler.class, "pool").get(null);
@@ -550,6 +673,7 @@ class TrackedEntityPendingPairingTest {
             field(Entity.class, "level").set(frame, level);
             field(Entity.class, "passengers").set(frame, ImmutableList.of());
             frame.lease = new EntityTickLease();
+            frame.chunk = new ChunkPos(0, 0);
             return frame;
         }
 

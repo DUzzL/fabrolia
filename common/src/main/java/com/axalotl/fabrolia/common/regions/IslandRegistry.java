@@ -276,6 +276,8 @@ public final class IslandRegistry {
                 new java.util.concurrent.ConcurrentLinkedQueue<>();
         final java.util.Set<Long> pendingSnapshotKeys =
                 java.util.concurrent.ConcurrentHashMap.newKeySet();
+        // Only Main creates this mailbox, and only for a loader with personalized packets.
+        volatile java.util.concurrent.ConcurrentLinkedQueue<ChunkDelivery.PersonalSeal> personalSnapshots;
 
         /** Main-side claim waiters (mainClaim spins, the global fence, island
          *  bucket waits, topology/save quiesce intents) announce interest here

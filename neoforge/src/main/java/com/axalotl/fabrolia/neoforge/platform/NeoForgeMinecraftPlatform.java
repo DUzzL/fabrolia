@@ -55,7 +55,8 @@ public class NeoForgeMinecraftPlatform implements MinecraftPlatform {
     /** ChunkWatchEvent.Sent (attachment first sync, mods), as NeoForge's sendChunk fires it. */
     @Override
     public void chunkSent(ServerPlayer player, net.minecraft.world.level.chunk.LevelChunk chunk,
-                          net.minecraft.server.level.ServerLevel level) {
+                          net.minecraft.server.level.ServerLevel level,
+                          net.minecraft.network.protocol.game.ClientboundLevelChunkWithLightPacket original) {
         EventHooks.fireChunkSent(player, chunk, level);
     }
 }

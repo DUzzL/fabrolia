@@ -56,13 +56,14 @@ public abstract class SpawnStateMixin implements FabroliaSpawnStateView {
     // candidate inside an already-approved pack. canSpawn retains vanilla's
     // potential-energy check, with invocation-owned spawn costs instead of a
     // shared last-candidate memo.
+    // Scarecrows' Territory widens both callbacks to public before Mixin applies.
 
     /**
      * @author Fabrolia
      * @reason A SpawnState spans region workers; candidate costs must remain method-local.
      */
     @Overwrite
-    private boolean canSpawn(EntityType<?> type, Level level, BlockPos testPos, ChunkAccess chunk) {
+    public boolean canSpawn(EntityType<?> type, Level level, BlockPos testPos, ChunkAccess chunk) {
         MobSpawnSettings.MobSpawnCost cost = level.environmentAttributes()
                 .getValue(EnvironmentAttributes.NATURAL_MOB_SPAWNS, testPos)
                 .getMobSpawnCost(type);
@@ -79,7 +80,7 @@ public abstract class SpawnStateMixin implements FabroliaSpawnStateView {
      * @reason Select the accepted mob's own spawn cost, never another worker's last check.
      */
     @Overwrite
-    private void afterSpawn(Mob mob, ChunkAccess chunk) {
+    public void afterSpawn(Mob mob, ChunkAccess chunk) {
         EntityType<?> type = mob.getType();
         BlockPos pos = mob.blockPosition();
         // Re-read at the accepted position: a prior check may belong to another

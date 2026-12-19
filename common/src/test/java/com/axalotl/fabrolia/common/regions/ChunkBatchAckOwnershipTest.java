@@ -4,6 +4,7 @@ import org.junit.jupiter.api.Test;
 import org.objectweb.asm.Opcodes;
 import org.objectweb.asm.tree.AbstractInsnNode;
 import org.objectweb.asm.tree.ClassNode;
+import org.objectweb.asm.tree.FieldInsnNode;
 import org.objectweb.asm.tree.IntInsnNode;
 import org.objectweb.asm.tree.LdcInsnNode;
 import org.objectweb.asm.tree.MethodNode;
@@ -26,6 +27,7 @@ import static com.axalotl.fabrolia.common.testsupport.TestAsm.fieldIndex;
 import static com.axalotl.fabrolia.common.testsupport.TestAsm.fieldIndexAfter;
 import static com.axalotl.fabrolia.common.testsupport.TestAsm.method;
 import static com.axalotl.fabrolia.common.testsupport.TestAsm.opcodeCount;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.previousReal;
 import static com.axalotl.fabrolia.common.testsupport.TestAsm.readClass;
 
 /**
@@ -356,10 +358,14 @@ class ChunkBatchAckOwnershipTest {
         // session retirement; nothing else clears the obligation FIFO.
         MethodNode retireSession = method(delivery, "retireSession",
                 "(L" + DELIVERY + "$PlayerState;)V");
-        assertEquals(1, callCount(retireSession, "java/util/ArrayDeque", "clear"),
-                "only connection teardown destroys outstanding ACK obligations");
-        assertEquals(1, delivery.methods.stream()
-                        .filter(m -> callCount(m, "java/util/ArrayDeque", "clear") > 0).count(),
+        // Loader notifications use a separate deque and are not ACK obligations.
+        assertEquals(List.of(retireSession), delivery.methods.stream()
+                        .flatMap(m -> calls(m).stream()
+                                .filter(call -> call.owner.equals("java/util/ArrayDeque") && call.name.equals("clear"))
+                                .filter(call -> previousReal(call) instanceof FieldInsnNode field
+                                        && field.owner.equals(DELIVERY + "$PlayerState")
+                                        && field.name.equals("outstanding"))
+                                .map(call -> m)).toList(),
                 "only connection teardown destroys outstanding ACK obligations");
         assertEquals(1, callCount(method(delivery, "quit",
                 "(Lnet/minecraft/server/level/ServerPlayer;)V"), DELIVERY, "retireListener"));
