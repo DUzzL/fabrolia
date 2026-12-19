@@ -1,0 +1,16 @@
+{
+  "schemaVersion": 1,
+  "id": "fabrolia_client_smoke",
+  "version": "1.0.0",
+  "name": "Fabrolia singleplayer login fixture",
+  "environment": "client",
+  "entrypoints": {
+    "client": ["com.axalotl.fabrolia.compat.smoke.SingleplayerSmoke"]
+  },
+  "mixins": ["client-smoke.mixins.json"],
+  "depends": {
+    "fabricloader": ">=0.20.1",
+    "minecraft": "26.4",
+    "fabric-lifecycle-events-v1": "*"
+  }
+}

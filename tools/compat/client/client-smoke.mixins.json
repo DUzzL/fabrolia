@@ -1,0 +1,9 @@
+{
+  "required": true,
+  "package": "com.axalotl.fabrolia.compat.client",
+  "compatibilityLevel": "JAVA_25",
+  "client": ["LocalDisconnectMixin", "LocalLoginEventLoopMixin", "MainChunkSimulationMixin", "IslandSpawnObserverMixin"],
+  "injectors": {
+    "defaultRequire": 1
+  }
+}

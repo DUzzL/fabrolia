@@ -155,6 +155,9 @@ class WireClient(asyncio.Protocol):
     def set_state(self, state):
         self.state = state
         self.handlers = CB[state]
+        if state == 'play' and self.session.chunk_marker:
+            # Only this probe needs to buffer full chunk packets across reads.
+            self.handlers = {**self.handlers, 47: WireClient.level_chunk}
 
     async def connect(self):
         try:
@@ -371,6 +374,13 @@ class WireClient(asyncio.Protocol):
         pitch = max(-90.0, min(90.0, f32(pitch + (opitch if relative_x else 0.0))))
         self.pose = (x, y, z, yaw, pitch)
 
+    def level_chunk(self, data, pos, end):
+        # Protocol 778: two fixed-width coordinates, then chunk data including
+        # block entity update tags. Restrict the marker search to this frame.
+        if data.find(self.session.chunk_marker, pos + 8, end) != -1:
+            x, z = struct.unpack_from('>ii', data, pos)
+            print(f'CHUNK {self.name} {x} {z}', flush=True)
+
     def chunk_batch_finished(self, data, pos, end):
         self.write(CHUNK_ACK)
 
@@ -459,7 +469,8 @@ CB = {
 
 
 class Session:
-    def __init__(self, port, count):
+    def __init__(self, port, count, chunk_marker):
+        self.chunk_marker = chunk_marker.encode('ascii')
         self.loop = asyncio.get_running_loop()
         self.port = port
         self.done = self.loop.create_future()
@@ -559,8 +570,8 @@ class Session:
                 await client.closed.wait()
 
 
-async def run(port, count):
-    return await Session(port, count).run()
+async def run(port, count, chunk_marker):
+    return await Session(port, count, chunk_marker).run()
 
 
 def main():
@@ -568,11 +579,12 @@ def main():
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('port', type=int)
     parser.add_argument('count', type=int)
+    parser.add_argument('--chunk-marker', default='', help='report full chunks containing this ASCII text')
     args = parser.parse_args()
     if not 1 <= args.port <= 65535 or args.count < 1:
         parser.error('port must be 1..65535 and count must be positive')
     try:
-        problem = asyncio.run(run(args.port, args.count))
+        problem = asyncio.run(run(args.port, args.count, args.chunk_marker))
     except KeyboardInterrupt:
         return 130
     if problem is not None:

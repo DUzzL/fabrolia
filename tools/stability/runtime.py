@@ -77,12 +77,18 @@ _PER_PLAYER_SPAWNS = _Jar(
     "https://cdn.modrinth.com/data/mHrFHOJ0/versions/SzwoxDvG/fabric-per-player-spawns-3.2.2.jar",
     "f238327bd53a0e92583ffe91afd5d2c95f715a8a3792886e34a70a84a21cce07",
 )
+_POLYMER = _Jar(
+    "polymer-bundled-0.19.1+26.4.1.jar",
+    "https://cdn.modrinth.com/data/xGdtZczs/versions/OquOpVc8/polymer-bundled-0.19.1%2B26.4.1.jar",
+    "e651a6c055bac1ed8b12f3b8b4433ac09a75de75fe290ff3d98611261e7a971d",
+)
 _PROFILE_MODS = {
     "fabric": (_FABRIC_API,),
     "c2me": (_FABRIC_API, _C2ME),
     "lithium": (_FABRIC_API, _C2ME, _LITHIUM),
     "ppps": (_FABRIC_API, _PER_PLAYER_SPAWNS),
     "stack": (_FABRIC_API, _C2ME, _LITHIUM, _PER_PLAYER_SPAWNS),
+    "polymer": (_FABRIC_API, _POLYMER),
 }
 
 

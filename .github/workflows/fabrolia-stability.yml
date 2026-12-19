@@ -17,7 +17,7 @@ on:
       compatibility:
         type: boolean
         default: true
-        description: 'Include C2ME, C2ME + Lithium and the full mod stack (always on for PRs)'
+        description: 'Include C2ME, C2ME + Lithium, the full mod stack and Polymer respawn (always on for PRs)'
 
 permissions:
   contents: read
@@ -128,6 +128,47 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: stability-${{ strategy.job-index }}
+          path: |
+            results/manifest.json
+            results/results.json
+            results/junit.xml
+            results/*/*/*.log
+            results/*/*/crash-*.txt
+            results/*/*/timeline.jsonl
+            results/*/*/observations.json
+          if-no-files-found: warn
+          retention-days: 7
+          compression-level: 6
+
+  polymer-respawn:
+    name: Polymer respawn and chunk delivery vs. vanilla
+    needs: candidate
+    if: github.event_name == 'pull_request' || inputs.compatibility
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+      - uses: actions/download-artifact@v4
+        with:
+          name: stability-candidate
+      - name: Compare player respawns and full chunk delivery against fresh vanilla
+        env:
+          MC_EULA: ${{ vars.MC_EULA }}
+          ROUNDS: ${{ inputs.rounds || '1' }}
+        run: |
+          python3 -B tools/stability/run.py --jar candidate.jar --profiles polymer \
+            --case respawn chunk_sign --rounds "$ROUNDS" --jobs 1 --timeout 180 --fresh-vanilla --output results
+      - name: Preserve comparison evidence, never server directories
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: stability-polymer-respawn
           path: |
             results/manifest.json
             results/results.json

@@ -1,0 +1,7 @@
+{
+  "schemaVersion": 1,
+  "id": "fabrolia_startup_probe",
+  "version": "1.0.0",
+  "entrypoints": {"preLaunch": ["fabrolia.startup.fixture.StartupProbe"]},
+  "depends": {"fabrolia": "*", "fabric-api": "*", "c2me": "*", "lithium": "*"}
+}

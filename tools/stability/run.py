@@ -22,7 +22,7 @@ from server import Server, canonical, check
 from worlds import World, group_cases, world_name
 
 ROOT = Path(__file__).resolve().parent
-PROFILES = ('vanilla', 'fabric', 'c2me', 'lithium', 'ppps', 'stack')
+PROFILES = ('vanilla', 'fabric', 'c2me', 'lithium', 'ppps', 'stack', 'polymer')
 # Known open reproductions are run explicitly, never turned into passing assertions.
 CANARIES = {'pearl_save', 'self_warp', 'tnt_admission', 'portal_ow'}
 PARITY = {'entities', 'redstone', 'transfers', 'riders', 'portal_hol', 'portal_hol_far', 'portal_hol_player',
@@ -86,6 +86,8 @@ def launch_plan(args):
                 expected.add('lithium')
             if profile in ('ppps', 'stack'):
                 expected.add('perplayerspawns')
+            if profile == 'polymer':
+                expected.add('polymer-bundled')
             check(ids == expected, f'{profile}: required {expected}, got {ids}')
             cp = os.pathsep.join(map(str, assets['classpath']))
             plans[profile] = dict(launch=['-cp', cp, 'net.fabricmc.loader.impl.launch.knot.KnotServer'], mods=list(map(str, mods)))
@@ -252,7 +254,8 @@ def main():
     parser.add_argument('--profiles', nargs='+', choices=PROFILES, default=['vanilla'],
                         help='Compare to vanilla (reuse verified results unless running vanilla alone). '
                              'fabric=Fabrolia+API; c2me=fabric+C2ME; lithium=c2me+Lithium; '
-                             'ppps=fabric+Per Player Spawns; stack=lithium+Per Player Spawns')
+                             'ppps=fabric+Per Player Spawns; stack=lithium+Per Player Spawns; '
+                             'polymer=fabric+Polymer')
     parser.add_argument('--jar', type=Path, help='built Fabric Fabrolia JAR (not needed for vanilla)')
     parser.add_argument('--suite', choices=('stability', 'machines', 'parity', 'canary', 'all'), default='stability')
     parser.add_argument('--case', dest='cases', nargs='+', choices=scenarios('all'), help='explicit cases instead of the suite')

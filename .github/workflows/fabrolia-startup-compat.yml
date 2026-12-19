@@ -1,0 +1,39 @@
+name: Fabrolia startup (26.4)
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  startup:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Build the Fabric candidate
+        run: ./gradlew :fabric:jar --stacktrace
+      - name: Check Knot startup with and without LibJF
+        run: |
+          python3 -B tools/compat/startup/run.py --jar fabric/build/libs/fabrolia-alpha_*.jar \
+            --output "$RUNNER_TEMP/fabrolia-startup"
+      - name: Preserve startup logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fabrolia-startup
+          path: |
+            ${{ runner.temp }}/fabrolia-startup/*/output.log
+            ${{ runner.temp }}/fabrolia-startup/*/crash-reports/*.txt
+            ${{ runner.temp }}/fabrolia-startup/*/hs_err_pid*.log
+          if-no-files-found: ignore
+          retention-days: 7

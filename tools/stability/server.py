@@ -381,13 +381,16 @@ class Server:
         if self.names:
             self.connect()
 
-    def connect(self):
+    def connect(self, *, chunk_marker=None):
         check(self.names and self.wire is None, 'Unexpected connect')
         self.sessions += 1
         self.wire_log = self.output / f'clients-{self.sessions}.log'
+        command = [sys.executable, '-B', str(Path(__file__).with_name('wire.py')),
+                   str(self.port), str(len(self.names))]
+        if chunk_marker:
+            command.extend(['--chunk-marker', chunk_marker])
         with self.wire_log.open('wb') as stream:
-            self.wire = subprocess.Popen([sys.executable, '-B', str(Path(__file__).with_name('wire.py')),
-                                          str(self.port), str(len(self.names))], stdin=subprocess.PIPE,
+            self.wire = subprocess.Popen(command, stdin=subprocess.PIPE,
                                          stdout=stream, stderr=subprocess.STDOUT, env=self.env)
         self._until_io(lambda: f'READY {len(self.names)}\n' in self.wire_log.read_text(errors='replace'), 'Login not acknowledged', 75)
         self.until(lambda: set(re.findall(r'\bWire\d{3}\b', self.cmd('list'))) == set(self.names), 'Missing players')
