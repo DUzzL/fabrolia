@@ -5,9 +5,7 @@ import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import org.junit.jupiter.api.Test;
 
 import java.lang.reflect.Method;
-import java.nio.file.Files;
-import java.nio.file.Path;
-import java.nio.file.Paths;
+import com.axalotl.fabrolia.common.testsupport.TestSources;
 
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -30,23 +28,12 @@ final class RaidMonitorTest {
 
     @Test
     void everyCrossRegionMutatorIsWrappedOnTheRaid() throws Exception {
-        String text = source("common/mixin/entity/RaidMixin.java");
+        String text = TestSources.fabroliaSource("common/mixin/entity/RaidMixin.java");
         for (String method : new String[]{"addWaveMob(Lnet/minecraft/server/level/ServerLevel;ILnet/minecraft/world/entity/raid/Raider;Z)Z",
                 "addWaveMob(Lnet/minecraft/server/level/ServerLevel;ILnet/minecraft/world/entity/raid/Raider;)Z",
                 "removeFromRaid", "setLeader", "removeLeader", "addHeroOfTheVillage", "updateBossbar"}) {
             assertTrue(text.contains("@WrapMethod(method = \"" + method + "\")"), method);
         }
         assertFalse(text.contains("tickLockOr"), "the per-region tick lock differs across a raid's regions");
-    }
-
-    private static String source(String relative) throws Exception {
-        Path root = Paths.get("").toAbsolutePath();
-        for (int i = 0; i < 6 && root != null; i++, root = root.getParent()) {
-            Path direct = root.resolve("src/main/java/com/axalotl/fabrolia").resolve(relative);
-            Path viaCommon = root.resolve("common/src/main/java/com/axalotl/fabrolia").resolve(relative);
-            if (Files.isRegularFile(direct)) return Files.readString(direct);
-            if (Files.isRegularFile(viaCommon)) return Files.readString(viaCommon);
-        }
-        throw new AssertionError("source tree not available");
     }
 }

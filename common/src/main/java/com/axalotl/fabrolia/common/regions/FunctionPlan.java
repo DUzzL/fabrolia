@@ -90,17 +90,8 @@ public final class FunctionPlan {
         return commandStateFunctions.get(function);
     }
 
-    public CommandStateFunctions.Verdict commandState(Identifier id) {
-        return commandStateIds.get(id);
-    }
-
     public boolean commandStateOk(CommandFunction<?> function) {
         CommandStateFunctions.Verdict v = commandStateFunctions.get(function);
-        return v != null && v.ok();
-    }
-
-    public boolean commandStateOk(Identifier id) {
-        CommandStateFunctions.Verdict v = commandStateIds.get(id);
         return v != null && v.ok();
     }
 

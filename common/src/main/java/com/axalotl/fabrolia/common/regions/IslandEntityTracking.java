@@ -41,15 +41,9 @@ public final class IslandEntityTracking {
         INVALID
     }
 
-    private static final ThreadLocal<IslandTrackedEntityAccess> PUBLISHING =
-            new ThreadLocal<>();
-    /** Narrow override for one authenticated LATE_RUNNING spatial crossing. */
-    private static final ThreadLocal<IslandTrackedEntityAccess>
-            POST_PHYSICS_CROSSING_PUBLISHING = new ThreadLocal<>();
-    private static final ThreadLocal<PairingCommit> PAIRING_COMMIT =
-            ThreadLocal.withInitial(PairingCommit::new);
-    private static final ThreadLocal<IslandTrackedEntityAccess> BULK_PAIRING_COMMIT =
-            new ThreadLocal<>();
+    /** Scopes of threads that are not region workers (see {@link TrackingScope}). */
+    private static final ThreadLocal<TrackingScope> SCOPES =
+            ThreadLocal.withInitial(TrackingScope::new);
     /** Exact live ChunkMap tracker for a player's self-recipient publication. */
     private static final ConcurrentHashMap<IdentityKey<ServerPlayer>, IslandTrackedEntityAccess>
             PLAYER_TRACKERS = new ConcurrentHashMap<>();
@@ -58,23 +52,43 @@ public final class IslandEntityTracking {
             IdentityHashMap<ServerPlayer, ArrivalPairingWait>> ARRIVAL_PAIRINGS =
             new IdentityHashMap<>();
 
-    /** One non-nestable, synchronous scope per thread. Neither field may
-     * outlive the transformed update/remove callback, even on failure. */
-    private static final class PairingCommit {
-        IslandTrackedEntityAccess tracker;
-        IslandPendingPairing pending;
+    /**
+     * One thread's publication and pairing-commit markers. Each marker is set and
+     * cleared by one synchronous frame and never outlives it, even on failure. A
+     * region worker keeps its scope in a plain field ({@link RegionWorkerThread#trackingScope}):
+     * one island tracker publication reads these markers about nine times, and a
+     * ThreadLocal lookup per read showed in island worker CPU. Other threads use SCOPES.
+     */
+    static final class TrackingScope {
+        /** The tracker whose publication this thread runs ({@code publishHeld}). */
+        IslandTrackedEntityAccess publishing;
+        /** Narrow override for one authenticated LATE_RUNNING spatial crossing. */
+        IslandTrackedEntityAccess crossing;
+        /** The tracker whose bulk pairing refresh this thread commits. */
+        IslandTrackedEntityAccess bulkCommit;
+        /** The non-nestable staged pairing commit: its tracker and intent. Neither
+         * field may outlive the transformed update/remove callback. */
+        IslandTrackedEntityAccess commitTracker;
+        IslandPendingPairing commitPending;
+    }
+
+    private static TrackingScope scope() {
+        return Thread.currentThread() instanceof RegionWorkerThread worker
+                ? worker.trackingScope : SCOPES.get();
     }
 
     private IslandEntityTracking() {}
 
-    /** Called with the exact tracker monitor held by the ServerEntity mixin. */
+    /**
+     * Called only by the ServerEntity mixin's sendChanges wrapper, inside its
+     * synchronized block on the exact tracker it passes. IslandEntityTrackingWiringTest
+     * proves that for every caller instead of a Thread.holdsLock here: the native call
+     * ran once per tracker publication and, on macOS/AArch64, toggles the JIT write
+     * protection twice.
+     */
     public static Route route(Object synchronizer, Entity entity) {
         if (!(synchronizer instanceof IslandTrackedEntityAccess tracker)) {
             return Route.MAIN;
-        }
-        if (!Thread.holdsLock(tracker)) {
-            throw new IllegalStateException(
-                    "tracker routing entered without exact tracker monitor");
         }
         int state = tracker.fabrolia$islandTrackingState();
         if (state == IslandTrackedEntityAccess.TRACKING_RETIRED) {
@@ -82,23 +96,24 @@ public final class IslandEntityTracking {
             return Route.DROP;
         }
         // A staged updatePlayer commit runs only after the exact tracker cache
-        // was refreshed above. Installed VMP invokes sendChanges once more
-        // before seenBy.add; suppress only that exact redundant call.
-        PairingCommit commit = PAIRING_COMMIT.get();
-        if (commit.tracker == tracker
-                && commit.pending.intent() != IslandPendingPairing.Intent.REMOVE) return Route.DROP;
-        if (BULK_PAIRING_COMMIT.get() == tracker) return Route.DROP;
+        // was refreshed above. Installed VMP's pre-add refresh is skipped whole
+        // (skipsVmpPairingRefresh); any other sendChanges in this scope is the
+        // same redundant refresh.
+        TrackingScope scope = scope();
+        if (scope.commitTracker == tracker
+                && scope.commitPending.intent() != IslandPendingPairing.Intent.REMOVE) return Route.DROP;
+        if (scope.bulkCommit == tracker) return Route.DROP;
         if (entity == null || entity.isRemoved()) return Route.DROP;
         if (deferPendingArrival(tracker, entity)) return Route.DROP;
-        if (PUBLISHING.get() == tracker) return Route.MAIN;
+        if (scope.publishing == tracker) return Route.MAIN;
         RegionizedServer runtime = runtime(entity);
         if (runtime != null) runtime.enterTrackingTopologyRouting();
         try {
             // A spatial crossing can make the current chunk owner differ while the
             // exact A5 source turn is still EARLY/LATE/HANDOFF-owned. Ordinary Main
             // tracking must neither publish nor detach/schedule from that transient
-            // observation. This fence deliberately precedes runtime-OFF and
-            // quarantine routing too: MAIN_HANDOFF remains an attached transaction,
+            // observation. This fence deliberately precedes runtime-OFF routing
+            // too: MAIN_HANDOFF remains an attached transaction,
             // and its terminal tail is the only actor allowed to release it.
             if (handoffMainPublicationToActiveOwnerLocked(tracker, entity)) {
                 return Route.DROP;
@@ -120,10 +135,6 @@ public final class IslandEntityTracking {
             if (!runtime.asyncActive) {
                 detach(tracker);
                 return Route.MAIN;
-            }
-            if (state == IslandTrackedEntityAccess.TRACKING_QUARANTINED) {
-                detach(tracker);
-                return mainRouteOrSchedule(tracker, entity, runtime);
             }
             if (requiresPersistentMainPublisher(entity)) {
                 IslandRegistry.PIsland owner = runtime.islandOwnerOfChunk(
@@ -166,9 +177,8 @@ public final class IslandEntityTracking {
                 detach(tracker);
                 return mainRouteOrSchedule(tracker, entity, runtime);
             }
-            // VMP refreshes a zero-view tracker immediately before updatePlayer.
-            // Suppress that Main read too: one island-tail publication refreshes
-            // the codec/metadata cache, then detaches again if no pairing arrived.
+            // Also VMP's refresh of a zero-view tracker immediately before
+            // updatePlayer: the island tail refreshes the codec/metadata cache.
             attach(tracker, island);
             return Route.ISLAND;
         } finally {
@@ -369,7 +379,21 @@ public final class IslandEntityTracking {
     }
 
     public static boolean isBulkPairingCommit(IslandTrackedEntityAccess tracker) {
-        return tracker != null && BULK_PAIRING_COMMIT.get() == tracker;
+        return tracker != null && scope().bulkCommit == tracker;
+    }
+
+    /**
+     * True inside this tracker's staged ADD or bulk pairing commit, where the
+     * owner tail has just refreshed the ServerEntity cache: installed VMP's
+     * {@code vmp$tickAlways} before the first {@code seenBy.add} is skipped whole
+     * (FabroliaVmpPairingRefreshMixin), as route() drops its nested call.
+     */
+    public static boolean skipsVmpPairingRefresh(Object synchronizer) {
+        if (!(synchronizer instanceof IslandTrackedEntityAccess tracker)) return false;
+        TrackingScope scope = scope();
+        return scope.commitTracker == tracker
+                && scope.commitPending.intent() != IslandPendingPairing.Intent.REMOVE
+                || scope.bulkCommit == tracker;
     }
 
     /** Caller owns the exact tracker monitor and has refreshed its cache. */
@@ -379,22 +403,18 @@ public final class IslandEntityTracking {
             throw new IllegalStateException(
                     "bulk pairing commit without exact tracker authority");
         }
-        if (BULK_PAIRING_COMMIT.get() != null || PAIRING_COMMIT.get().tracker != null) {
+        TrackingScope scope = scope();
+        if (scope.bulkCommit != null || scope.commitTracker != null) {
             throw new IllegalStateException("nested bulk island pairing commit");
         }
-        BULK_PAIRING_COMMIT.set(tracker);
+        scope.bulkCommit = tracker;
         Throwable failure = null;
         try {
             RegionScheduler.runSuccessBodyIfHealthy(body);
         } catch (Throwable thrown) {
             failure = RegionScheduler.publishFatalAndSelectWinner(thrown);
         }
-        try {
-            BULK_PAIRING_COMMIT.remove();
-        } catch (Throwable cleanup) {
-            failure = RegionScheduler.publishFatalAndSelectWinner(
-                    FailStops.mergeFailure(failure, cleanup));
-        }
+        scope.bulkCommit = null;
         if (failure != null) FailStops.<RuntimeException>rethrow(failure);
     }
 
@@ -446,18 +466,13 @@ public final class IslandEntityTracking {
                 // Preserve staged membership on a live tracker already owned by the
                 // exact A5 session.  Its attached island-tail entry is the structural
                 // continuation: publishing another Main task would overlap that owner,
-                // while a detached/quarantined tracker is an invariant failure rather
+                // while a detached tracker is an invariant failure rather
                 // than work which can be made safe by trying the body on a later tick.
                 if (handoffMainPublicationToActiveOwnerLocked(tracker, entity)) {
                     return;
                 }
                 if (runtime.trackingTopologyTransitionReceipt() != null) {
                     detach(tracker);
-                    scheduleMainPublication(tracker);
-                    return;
-                }
-                if (tracker.fabrolia$islandTrackingState()
-                        == IslandTrackedEntityAccess.TRACKING_QUARANTINED) {
                     scheduleMainPublication(tracker);
                     return;
                 }
@@ -496,35 +511,27 @@ public final class IslandEntityTracking {
     /** Exact re-entry marker for the staged transformed updatePlayer call. */
     public static boolean isPairingCommit(
             IslandTrackedEntityAccess tracker, ServerPlayer player) {
-        PairingCommit commit = PAIRING_COMMIT.get();
-        return tracker != null && commit.tracker == tracker
-                && commit.pending.intent() != IslandPendingPairing.Intent.REMOVE
-                && commit.pending.player() == player;
+        TrackingScope scope = scope();
+        return tracker != null && scope.commitTracker == tracker
+                && scope.commitPending.intent() != IslandPendingPairing.Intent.REMOVE
+                && scope.commitPending.player() == player;
     }
 
     /** Rechecks the captured listener immediately before vanilla/VMP re-entry. */
     public static boolean pairingCommitStillCurrent(
             IslandTrackedEntityAccess tracker, ServerPlayer player) {
-        PairingCommit commit = PAIRING_COMMIT.get();
-        return tracker != null && commit.tracker == tracker
-                && commit.pending.intent() != IslandPendingPairing.Intent.REMOVE
-                && commit.pending.matchesExactly(player);
+        TrackingScope scope = scope();
+        return tracker != null && scope.commitTracker == tracker
+                && scope.commitPending.intent() != IslandPendingPairing.Intent.REMOVE
+                && scope.commitPending.matchesExactly(player);
     }
 
     public static boolean isRemovalCommit(
             IslandTrackedEntityAccess tracker, ServerPlayer player) {
-        PairingCommit commit = PAIRING_COMMIT.get();
-        return tracker != null && commit.tracker == tracker
-                && commit.pending.intent() == IslandPendingPairing.Intent.REMOVE
-                && commit.pending.matchesRemovalPlayer(player);
-    }
-
-    /** Caller owns the exact tracker monitor and has refreshed its cache. */
-    public static void commitPairing(IslandTrackedEntityAccess tracker,
-                                     IslandPendingPairing pending,
-                                     Runnable body) {
-        RegionScheduler.runSuccessBodyIfHealthy(
-                () -> commitPairingInAdmittedBody(tracker, pending, body));
+        TrackingScope scope = scope();
+        return tracker != null && scope.commitTracker == tracker
+                && scope.commitPending.intent() == IslandPendingPairing.Intent.REMOVE
+                && scope.commitPending.matchesRemovalPlayer(player);
     }
 
     /**
@@ -542,19 +549,19 @@ public final class IslandEntityTracking {
             throw new IllegalStateException(
                     "pairing commit without exact tracker authority");
         }
-        PairingCommit commit = PAIRING_COMMIT.get();
-        if (commit.tracker != null) {
+        TrackingScope scope = scope();
+        if (scope.commitTracker != null) {
             throw new IllegalStateException("nested island pairing commit");
         }
-        commit.pending = pending;
-        commit.tracker = tracker;
+        scope.commitPending = pending;
+        scope.commitTracker = tracker;
         try {
             body.run();
         } catch (Throwable thrown) {
             FailStops.<RuntimeException>rethrow(RegionScheduler.publishFatalAndSelectWinner(thrown));
         } finally {
-            commit.tracker = null;
-            commit.pending = null;
+            scope.commitTracker = null;
+            scope.commitPending = null;
         }
     }
 
@@ -605,9 +612,13 @@ public final class IslandEntityTracking {
         }
     }
 
-    /** Stop the persistent L-clock when the final viewer leaves. */
+    /**
+     * Stop a player's persistent L-clock when its final viewer leaves. Other
+     * trackers keep theirs without viewers; the owner tail detaches them once
+     * they leave the clock's envelope.
+     */
     public static void unregisterIfIdle(IslandTrackedEntityAccess tracker) {
-        if (tracker == null) return;
+        if (tracker == null || !(tracker.fabrolia$trackedEntity() instanceof ServerPlayer)) return;
         synchronized (tracker) {
             if (tracker.fabrolia$hasIslandTrackingViewers()
                     || tracker.fabrolia$hasPendingIslandPairings()) return;
@@ -780,6 +791,21 @@ public final class IslandEntityTracking {
     }
 
     /**
+     * Main's stand-in for the unit tail's flush under /tick freeze
+     * ({@link RegionizedServer#publishFrozenIslandTracking}), under the island's
+     * claim. Players are on Main while frozen; a player tracker still attached here
+     * belongs to its A5 handoff.
+     */
+    static void flushFrozen(RegionizedServer runtime, IslandRegistry.PIsland island) {
+        OwnedCells owned = new OwnedCells(runtime, island);
+        for (IslandTrackedEntityAccess tracker : island.pendingEntityUpdates) {
+            if (!(tracker.fabrolia$trackedEntity() instanceof ServerPlayer)) {
+                publishCurrent(runtime, island, tracker, owned);
+            }
+        }
+    }
+
+    /**
      * One flush's memo of the Regions found for grid cells; only a Region whose
      * domain is the flushing island's is kept, and every hit re-reads that
      * domain. The cell -> Region mapping of such a Region is fixed while it is
@@ -913,12 +939,13 @@ public final class IslandEntityTracking {
             }
             boolean portal = portalDeparturePending(entity.getRootVehicle())
                     || portalDeparturePending(entity);
-            // A persistent publication clock needs ticking range (or a portal
-            // hold); staged membership alone may also commit at the island tail
-            // outside ticking range (membershipIslandOwned).
-            boolean clocked = (hasViewers || hasPending)
-                    && (eligibleNonPlayer(entity, current)
-                    || portal && islandCompatibleNonPlayer(entity, current));
+            // A persistent publication clock needs ticking range, with or without
+            // viewers (or a portal hold of a watched tracker); staged membership
+            // alone may also commit at the island tail outside ticking range
+            // (membershipIslandOwned).
+            boolean clocked = eligibleNonPlayer(entity, current)
+                    || (hasViewers || hasPending)
+                    && portal && islandCompatibleNonPlayer(entity, current);
             if (clocked || hasPending && membershipIslandOwned(entity, current)) {
                 attach(tracker, current);
             } else {
@@ -1038,13 +1065,11 @@ public final class IslandEntityTracking {
                 scheduleMainPublication(tracker);
                 return false;
             }
-            boolean published = publishAndPairUnderTrackerLock(tracker);
-            if (published && !tracker.fabrolia$hasIslandTrackingViewers()
-                    && !tracker.fabrolia$hasPendingIslandPairings()) {
-                // One-shot zero-view cache refresh (VMP tickAlways parity).
-                detach(tracker);
-            }
-            return published;
+            // An unwatched tracker stays on this clock as well: vanilla 26.4
+            // publishes every tracker in entity-ticking range every tick
+            // (ChunkMap.sendEntityChanges), with or without viewers. This block
+            // holds the tracker monitor, so the per-tracker call skips the check.
+            return publishAndPairHeld(tracker, null);
         }
     }
 
@@ -1468,10 +1493,26 @@ public final class IslandEntityTracking {
 
     private static boolean publishAndPairUnderTrackerLock(
             IslandTrackedEntityAccess tracker, MainTrackingTask continuation) {
+        if (!Thread.holdsLock(tracker)) {
+            throw new IllegalStateException("island entity publication without tracker lock");
+        }
+        return publishAndPairHeld(tracker, continuation);
+    }
+
+    /**
+     * publishAndPairUnderTrackerLock without its monitor check. Its other caller is
+     * publishCurrent's per-tracker tail, inside that method's own synchronized
+     * (tracker) block (proven in IslandEntityTrackingWiringTest).
+     */
+    private static boolean publishAndPairHeld(
+            IslandTrackedEntityAccess tracker, MainTrackingTask continuation) {
         if (continuation != null ? continuation.deferToArrivalLocked()
                 : deferPendingArrival(tracker, tracker.fabrolia$trackedEntity())) return false;
-        boolean published = publishUnderTrackerLock(tracker);
-        if (published || tracker.fabrolia$hasPendingIslandPairings()) {
+        boolean published = publishHeld(tracker);
+        // The commit body returns at once when nothing is staged, and this
+        // thread holds the monitor every staging write takes, so only staged
+        // membership enters it.
+        if (tracker.fabrolia$hasPendingIslandPairings()) {
             // A false result on a live tracker is the exact hard-clock duplicate:
             // this tick's earlier successful body already refreshed ServerEntity's
             // cache. Membership accepted after that refresh still owns a terminal
@@ -1490,8 +1531,8 @@ public final class IslandEntityTracking {
 
     /**
      * Marks only the post-physics crossing re-entry as island-authenticated.
-     * Ordinary fallback/Main publications also use PUBLISHING and must retain
-     * their hard-clock dedupe/cadence behavior, so they cannot share this scope.
+     * Ordinary fallback/Main publications also set the publishing marker and must
+     * retain their hard-clock dedupe/cadence behavior, so they cannot share this one.
      */
     private static boolean publishCrossOwnerStateUnderTrackerLock(
             IslandTrackedEntityAccess tracker) {
@@ -1499,10 +1540,11 @@ public final class IslandEntityTracking {
             throw new IllegalStateException(
                     "cross-owner player publication without tracker lock");
         }
-        if (POST_PHYSICS_CROSSING_PUBLISHING.get() != null) {
+        TrackingScope scope = scope();
+        if (scope.crossing != null) {
             throw new IllegalStateException("nested post-physics crossing publication");
         }
-        POST_PHYSICS_CROSSING_PUBLISHING.set(tracker);
+        scope.crossing = tracker;
         Throwable failure = null;
         boolean published = false;
         try {
@@ -1510,12 +1552,7 @@ public final class IslandEntityTracking {
         } catch (Throwable thrown) {
             failure = RegionScheduler.publishFatalAndSelectWinner(thrown);
         }
-        try {
-            POST_PHYSICS_CROSSING_PUBLISHING.set(null);
-        } catch (Throwable cleanup) {
-            failure = RegionScheduler.publishFatalAndSelectWinner(
-                    FailStops.mergeFailure(failure, cleanup));
-        }
+        scope.crossing = null;
         if (failure != null) FailStops.<RuntimeException>rethrow(failure);
         return published;
     }
@@ -1525,27 +1562,33 @@ public final class IslandEntityTracking {
         if (!Thread.holdsLock(tracker)) {
             throw new IllegalStateException("island entity publication without tracker lock");
         }
-        IslandTrackedEntityAccess prior = PUBLISHING.get();
-        if (prior != null) throw new IllegalStateException("nested island entity publication");
-        PUBLISHING.set(tracker);
+        return publishHeld(tracker);
+    }
+
+    /** publishUnderTrackerLock's body; publishAndPairHeld's caller holds the monitor. */
+    private static boolean publishHeld(IslandTrackedEntityAccess tracker) {
+        TrackingScope scope = scope();
+        if (scope.publishing != null) throw new IllegalStateException("nested island entity publication");
+        scope.publishing = tracker;
         Throwable failure = null;
         boolean published = false;
         try {
             published = RegionScheduler.callSuccessBooleanIfHealthy(
-                    tracker::fabrolia$sendIslandChanges);
+                    IslandEntityTracking::sendPublishing);
         } catch (Throwable thrown) {
             // sendIslandChanges is the entered transformed vanilla body. Select W
             // before removing the publication identity or releasing tracker ownership.
             failure = RegionScheduler.publishFatalAndSelectWinner(thrown);
         }
-        try {
-            PUBLISHING.set(null);
-        } catch (Throwable cleanup) {
-            failure = RegionScheduler.publishFatalAndSelectWinner(
-                    FailStops.mergeFailure(failure, cleanup));
-        }
+        scope.publishing = null;
         if (failure != null) FailStops.<RuntimeException>rethrow(failure);
         return published;
+    }
+
+    /** publishHeld's body: the success body runs on this thread, so it publishes the
+     * tracker publishHeld marked. Non-capturing, so no lambda is allocated per tracker. */
+    private static boolean sendPublishing() {
+        return scope().publishing.fabrolia$sendIslandChanges();
     }
 
     private static RegionizedServer runtime(Entity entity) {
@@ -1692,29 +1735,78 @@ public final class IslandEntityTracking {
     }
 
     /**
-     * Lock-free hint for the tracker tick: this tracker's state publication would
-     * only re-attach it to the island which already publishes it at every unit
-     * tail. True only for a live, non-player, island-publishable tracker whose
-     * attached owner still owns {@code sectionChunk}; every other case takes the
-     * full {@link #route} (players, persistent-Main publishers, detached, moved
-     * to another owner, quarantined, retired, topology transition, async off).
-     * The owner tail ({@link #publishCurrent}) revalidates every authority under
-     * the tracker monitor, exactly as for a routed re-attachment.
+     * Vanilla's per-tick publication pass ({@code ChunkMap.sendEntityChanges}
+     * on physical Main): true when {@link #route} would return ISLAND with a
+     * no-op re-attachment, because the tracker is attached to the island that
+     * owns its entity's chunk and publishes it at every unit tail. The pass runs
+     * outside every thread scope route tests first (pairing commit, bulk
+     * pairing, publishing) and only physical Main opens a topology transition,
+     * so these checks under the same tracker monitor are route's path to that
+     * branch. Every other case takes the full route. The owner's cadence set
+     * holds the tracker whenever the owner field names it: only
+     * {@link #attachCadence} and {@link #detach} write the field, each under this
+     * monitor and together with the set, and the only other removal
+     * ({@link #publishCurrent}) skips the owner's set.
      */
-    public static boolean islandCadenceCovers(TrackedEntityPassAccess tracker,
-                                              RegionizedServer runtime,
-                                              long sectionChunk) {
-        if (runtime == null || !runtime.asyncActive
-                || runtime.trackingTopologyTransitionOpenHint()
-                || tracker.fabrolia$islandTrackingStateRelaxed()
-                != IslandTrackedEntityAccess.TRACKING_ACTIVE) return false;
-        IslandRegistry.PIsland owner = tracker.fabrolia$islandTrackingOwnerRelaxed();
-        if (owner == null || owner.retired
-                || !(tracker instanceof IslandTrackedEntityAccess access)) return false;
-        Entity entity = access.fabrolia$trackedEntity();
-        if (entity == null || entity instanceof ServerPlayer || entity.isRemoved()
-                || requiresPersistentMainPublisher(entity)) return false;
-        return runtime.islandOwnerOfChunk(sectionChunk) == owner;
+    public static boolean islandPublishesForMainPass(IslandTrackedEntityAccess tracker,
+                                                     Entity entity) {
+        if (entity == null || entity instanceof ServerPlayer || !physicalMain(entity)) {
+            return false;
+        }
+        synchronized (tracker) {
+            if (tracker.fabrolia$islandTrackingState()
+                    != IslandTrackedEntityAccess.TRACKING_ACTIVE) return false;
+            IslandRegistry.PIsland owner = tracker.fabrolia$islandTrackingOwner();
+            return owner != null && ownerKeepsPublication(owner, entity);
+        }
+    }
+
+    /**
+     * {@link #islandPublishesForMainPass} for the range-read wrapper, without the
+     * tracker monitor: the caller reads the volatile owner field, then the volatile
+     * state field. Main's lock was a cache-line hand-over per tracker and tick, since
+     * the owner's flush takes the same monitor. The answer is the locked check's at
+     * the owner read:
+     * - only {@link #attachCadence} and {@link #detach} write the owner, under the
+     *   monitor. A critical section off Main writes a non-player's owner at most
+     *   once, or null first, so a non-null read is a value some locked reader sees.
+     *   Physical Main can move a non-player's owner through an island and back
+     *   within one hold (route attaches the chunk owner for a persistent Main
+     *   publisher, finishMainPublicationEntered detaches or re-attaches), but this
+     *   check runs only on physical Main, so it never reads its own thread's
+     *   intermediate value;
+     * - the state only goes from ACTIVE to RETIRED (written at construction and
+     *   by {@code fabrolia$deactivateIslandTracking}), so ACTIVE read after the
+     *   owner was the state at the owner read;
+     * - nothing else read here is written under the tracker monitor: entity state
+     *   belongs to its owner's tick, the island registry, the distance manager and
+     *   the runtime flags to Main, the arrival and portal flags to the Nether
+     *   transfer locks.
+     * The monitor ordered Main only after the island's previous flush, never after
+     * its running entity phase, so the entity reads were racy before as well.
+     * Without it the plain entity fields read here (position, removal, vehicle) are
+     * ordered only after the owner's last attach, so they can be older than that
+     * flush. Either staleness only makes Main skip one pass, as the locked check
+     * also did when it ran before the entity phase that changed them: the owner's
+     * flush revalidates under the monitor every tick, and after a detach Main's
+     * next pass takes the full route.
+     */
+    public static boolean ownerPublishesForMainPass(IslandRegistry.PIsland owner,
+                                                    int stateReadAfterOwner,
+                                                    Entity entity) {
+        return stateReadAfterOwner == IslandTrackedEntityAccess.TRACKING_ACTIVE
+                && entity != null && !(entity instanceof ServerPlayer) && physicalMain(entity)
+                && ownerKeepsPublication(owner, entity);
+    }
+
+    /** Both checks' entity half: route would re-attach {@code owner}, which publishes. */
+    private static boolean ownerKeepsPublication(IslandRegistry.PIsland owner, Entity entity) {
+        if (arrivalPending(entity)) return false;
+        RegionizedServer runtime = runtime(entity);
+        return runtime != null && runtime.asyncActive
+                && !runtime.trackingTopologyTransitionOpenOnMain()
+                && runtime.islandOwnerOfChunk(entity.chunkPosition().pack()) == owner
+                && eligibleNonPlayer(entity, owner);
     }
 
     /** Called under the exact tracker monitor immediately before original sendChanges. */
@@ -1725,7 +1817,7 @@ public final class IslandEntityTracking {
         // player's current spatial owner differ from that source permit, which
         // otherwise misclassifies this recursive wrapper entry as a hard-Main
         // clock and subjects it to lastMainTrackingServerTick dedupe.
-        if (POST_PHYSICS_CROSSING_PUBLISHING.get() == tracker) return true;
+        if (scope().crossing == tracker) return true;
         RegionizedServer runtime = runtime(entity);
         if (runtime == null || !runtime.asyncActive
                 || !requiresPersistentMainPublisher(entity)) return true;
@@ -1752,7 +1844,7 @@ public final class IslandEntityTracking {
         // publication marker. Every other call reaching here just completed a
         // successful physical-Main sendChanges; that route decision itself is
         // the authority to finish all staged updatePlayer calls now.
-        if (PUBLISHING.get() == tracker || tracker.fabrolia$islandTrackingState()
+        if (scope().publishing == tracker || tracker.fabrolia$islandTrackingState()
                 == IslandTrackedEntityAccess.TRACKING_RETIRED) return;
         RegionScheduler.runSuccessBodyIfHealthy(
                 tracker::fabrolia$commitIslandPairings);
@@ -1764,7 +1856,12 @@ public final class IslandEntityTracking {
         // The island caller owns its cadence/explicit crossing reroute. Do not
         // let the recursive ServerEntity wrapper detach or arm a persistent
         // Main clock from the player's post-physics spatial owner.
-        if (POST_PHYSICS_CROSSING_PUBLISHING.get() == tracker) return;
+        if (scope().crossing == tracker) return;
+        // The entered body changes state only for an entity with a persistent
+        // Main publisher. Both callers hold the tracker monitor and the check is
+        // the body's own side-effect-free read, so an entity without one skips
+        // the admission; the next success body still observes a fatal.
+        if (!requiresPersistentMainPublisher(tracker.fabrolia$trackedEntity())) return;
         RegionScheduler.runSuccessBodyIfHealthy(
                 () -> finishMainPublicationEntered(tracker));
     }

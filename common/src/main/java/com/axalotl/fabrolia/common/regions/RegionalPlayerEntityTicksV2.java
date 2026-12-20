@@ -49,7 +49,30 @@ public final class RegionalPlayerEntityTicksV2 {
         // from one of its own threads.
         if (server != null && !isPhysicalServerThread(server)) return false;
         if (value && refusalReason(server) != null) return false;
+        // Keep the old gate published until every exact A5 session has entered
+        // MAIN_HANDOFF. Netty then continues appending to that old FIFO until
+        // physical Main closes it; publishing OFF first allowed a vanilla Main task
+        // to overtake already-intercepted packets.
+        quiesceIslandsAndClear(server, !value, () -> enabled = value);
+        return true;
+    }
 
+    /**
+     * /tick freeze, steps included: island units run no body while the server is frozen, but
+     * vanilla keeps ticking players, so no player is eligible for its island then
+     * ({@code AsyncIslandPlayerTicks.eligible}). The sessions islands still own are handed to Main
+     * here, at the head of each frozen server tick, through the gate's quiesced island clear. A
+     * freeze from the connection tick (a player's or the console's command) comes after that
+     * tick's level ticks, so the players already tick on Main in the first frozen tick; one from a
+     * function or command block within the level ticks leaves that tick's island turns unrun.
+     */
+    public static void handOffPlayersWhileFrozen(MinecraftServer server) {
+        if (!server.tickRateManager().isFrozen() || !AsyncIslandPlayerTicks.enabledForAsync()
+                || !AsyncIslandPlayerTicks.anyIslandOwnsPlayer()) return;
+        quiesceIslandsAndClear(server, true, () -> {});
+    }
+
+    private static void quiesceIslandsAndClear(MinecraftServer server, boolean clear, Runnable publish) {
         // A live A5 transition is an explicit operator boundary.  Quiesce every
         // autonomous island once so no early/late transaction straddles the volatile
         // gate publication. Ordinary ticks never take this global fence.
@@ -65,18 +88,14 @@ public final class RegionalPlayerEntityTicksV2 {
             // peer can select W after the last island claim is acquired, so the
             // actual A5 lifecycle mutation must atomically win body entry too.
             RegionScheduler.runSuccessBodyIfHealthy(() -> {
-                if (!value) {
-                    // Keep the old gate published until every exact A5 session has
-                    // entered MAIN_HANDOFF. Netty then continues appending to that old
-                    // FIFO until physical Main closes it; publishing OFF first allowed a
-                    // vanilla Main task to overtake already-intercepted packets.
+                if (clear) {
                     for (RegionizedServer rs : RegionScheduler.allAsync()) {
                         for (IslandRegistry.PIsland island : rs.islandRegistry.islands()) {
                             AsyncIslandPlayerTicks.clearIsland(island);
                         }
                     }
                 }
-                enabled = value;
+                publish.run();
             });
         } catch (Throwable thrown) {
             failure = RegionScheduler.publishFatalAndSelectWinner(thrown);
@@ -101,7 +120,6 @@ public final class RegionalPlayerEntityTicksV2 {
             }
         }
         rethrow(failure);
-        return true;
     }
 
     /**
@@ -202,18 +220,6 @@ public final class RegionalPlayerEntityTicksV2 {
     }
 
     /** Final HB/assertion edge immediately before vanilla tickConnection. */
-    /**
-     * Test only, off by default: Main waits this long right before its connection loop, which widens
-     * the time between a player's listener tick on its island and Main's loop (owner question 13).
-     */
-    private static final long DEBUG_CONN_DELAY_NANOS =
-            Long.getLong("fabrolia.debug.connDelayMicros", 0L) * 1_000L;
-
-    private static void debugConnDelay() {
-        long until = System.nanoTime() + DEBUG_CONN_DELAY_NANOS;
-        while (System.nanoTime() < until) java.util.concurrent.locks.LockSupport.parkNanos(20_000L);
-    }
-
     public static void beforeConnections(MinecraftServer server) {
         if (!isPhysicalServerThread(server)) {
             throw new IllegalStateException(
@@ -226,7 +232,6 @@ public final class RegionalPlayerEntityTicksV2 {
         // Owner question 13: the island turn of T of a player whose channel closed, before the loop.
         AsyncIslandPlayerTicks.awaitClosedPlayerTurns(server);
         AsyncIslandPlayerTicks.landBeforeConnections(server);
-        if (DEBUG_CONN_DELAY_NANOS > 0L) debugConnDelay();
         GlobalPhase phase = CURRENT.get();
         if (phase == null) return;
         if (!CURRENT.compareAndSet(phase, null)) {

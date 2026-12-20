@@ -15,6 +15,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static com.axalotl.fabrolia.common.testsupport.TestSources.section;
 
 /** Regression pins for the island entity-barrier exact-receipt watchdog. */
 class IslandBarrierWatchdogTest {
@@ -195,9 +196,9 @@ class IslandBarrierWatchdogTest {
                 "owner priority must reuse the normal fail-stop claim/commit/contribute path");
         assertFalse(direct.contains("ready.poll("),
                 "owner priority must not queue behind unrelated island entries again");
-        assertEquals(4,
+        assertEquals(3,
                 pool.split("detachHelpForLiveClaim\\(", -1).length - 1,
-                "all three unclaimed help polls plus the shared primitive must stay wired");
+                "both unclaimed help polls plus the shared primitive must stay wired");
         String helpDetach = section(pool,
                 "private Runnable detachHelpForLiveClaim(",
                 "/** Execute every accepted helper left without its original claim coordinator.");
@@ -260,13 +261,5 @@ class IslandBarrierWatchdogTest {
         Path path = Files.exists(direct) ? direct : nested;
         Assumptions.assumeTrue(Files.exists(path), "source tree is available");
         return Files.readString(path);
-    }
-
-    private static String section(String text, String from, String to) {
-        int start = text.indexOf(from);
-        int end = text.indexOf(to, start + from.length());
-        assertTrue(start >= 0 && end > start,
-                () -> "missing source section: " + from + " .. " + to);
-        return text.substring(start, end);
     }
 }

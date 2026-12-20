@@ -134,9 +134,14 @@ public final class TemporalControl {
         /** FIX11 c3 (A): islands whose next unit waits for Main's tick, with their retry ticket. */
         private final java.util.concurrent.ConcurrentHashMap<IslandRegistry.PIsland, ClaimWaiter>
                 mainClockWaiters = new java.util.concurrent.ConcurrentHashMap<>();
-        /** FIX11 c3 (C): islands whose next unit waits for observer islands, with their retry ticket. */
+        /** Islands whose unit held at its L for Main's pending topology rebuild (the attempt's
+         *  receipt names the rebuild count it read, {@code AttemptReceipt.frontierHoldRebuild}), with
+         *  that HOLD's retry ticket. The rebuild's commit pulls exactly that retry forward
+         *  ({@link #rebuildCommitted}) instead of leaving it up to {@code READINESS_RETRY_NANOS} late:
+         *  Main's lead wait and a Nether body waiting for such an island then pay for its unit, not
+         *  for the retry timer. */
         private final java.util.concurrent.ConcurrentHashMap<IslandRegistry.PIsland, ClaimWaiter>
-                playerOrderWaiters = new java.util.concurrent.ConcurrentHashMap<>();
+                rebuildWaiters = new java.util.concurrent.ConcurrentHashMap<>();
 
         private record ClaimWaiter(RegionizedServer rs, IslandRegistry.PIsland island, long ticketId) {}
 
@@ -184,21 +189,23 @@ public final class TemporalControl {
         }
 
         /**
-         * FIX11 c3 (C), region worker: an observer island published its command phases of a tick;
-         * every island the player-order gate holds and that may start now re-checks now. Only map
-         * removals and a wake; the daemon re-arms in its own pacer body.
+         * Main, at the commit of a topology rebuild of {@code rs}'s level
+         * ({@link TemporalControl#onTopologyCommitted}): every island of that level whose unit held
+         * for the rebuild re-checks now. Only map removals and a wake; the daemon re-arms in its own
+         * pacer body, as for a released claim. A rebuild nested in an outer fence releases no claim
+         * here: the pulled retry then refuses on the claim and runs on the claim retry once that
+         * fence ends.
          */
-        void observerProgress() {
-            if (playerOrderWaiters.isEmpty()) return;
+        void rebuildCommitted(RegionizedServer rs) {
+            if (rebuildWaiters.isEmpty()) return;
             int n = 0;
-            for (var each : playerOrderWaiters.entrySet()) {
-                if (PlayerTickOrder.ready(each.getKey())
-                        && playerOrderWaiters.remove(each.getKey(), each.getValue())) {
+            for (var each : rebuildWaiters.entrySet()) {
+                if (each.getValue().rs() == rs && rebuildWaiters.remove(each.getKey(), each.getValue())) {
                     releasedClaims.add(each.getValue());
                     n++;
                 }
             }
-            PlayerTickOrder.noteWake(n);
+            MainClock.noteRebuildPulls(n);
             if (n > 0) wake();
         }
 
@@ -600,6 +607,8 @@ public final class TemporalControl {
             queue.removeIf(entry -> entry.rs == rs && !live.contains(entry.island));
             claimRetryWaiters.keySet().removeIf(
                     island -> island.level == rs.level && !live.contains(island));
+            rebuildWaiters.keySet().removeIf(
+                    island -> island.level == rs.level && !live.contains(island));
             for (IslandRegistry.PIsland island : live) ensure(rs, island);
         }
 
@@ -614,13 +623,13 @@ public final class TemporalControl {
             queue.removeIf(entry -> entry.rs == rs);
             claimRetryWaiters.values().removeIf(waiter -> waiter.rs() == rs);
             mainClockWaiters.values().removeIf(waiter -> waiter.rs() == rs);
-            playerOrderWaiters.values().removeIf(waiter -> waiter.rs() == rs);
+            rebuildWaiters.values().removeIf(waiter -> waiter.rs() == rs);
         }
 
         private void cancel(IslandRegistry.PIsland island) {
             claimRetryWaiters.remove(island);
             mainClockWaiters.remove(island);
-            playerOrderWaiters.remove(island);
+            rebuildWaiters.remove(island);
             TicketState state = states.remove(island);
             if (state != null) state.cancel();
         }
@@ -631,7 +640,7 @@ public final class TemporalControl {
             queue.clear();
             claimRetryWaiters.clear();
             mainClockWaiters.clear();
-            playerOrderWaiters.clear();
+            rebuildWaiters.clear();
             releasedClaims.clear();
         }
 
@@ -1007,6 +1016,20 @@ public final class TemporalControl {
                     if (!committed) {
                         retry.cancel(null);
                         cancel(e.island);
+                    } else if (attempt.outcome() == IslandTickUnit.AttemptOutcome.HOLD
+                            && retry.ticket != null && attempt.frontierHoldRebuild()
+                                    != IslandTickUnit.AttemptReceipt.NO_FRONTIER_HOLD) {
+                        // A frontier HOLD waits for the rebuild after the count it read; the
+                        // attempt's receipt says so, also when the rebuild already ran. Register,
+                        // then compare: the rebuild moves the count before its commit drains the
+                        // waiters, so it either finds this registration or its count is seen here
+                        // (pulled at once; a claim still held then refuses with a claim retry).
+                        ClaimWaiter waiter = new ClaimWaiter(e.rs, e.island, retry.ticket.id());
+                        rebuildWaiters.put(e.island, waiter);
+                        if (e.rs.topologyRebuilds != attempt.frontierHoldRebuild()
+                                && rebuildWaiters.remove(e.island, waiter)) {
+                            pullForward(waiter);
+                        }
                     }
                 } catch (Throwable completionFailure) {
                     Throwable primary = RegionScheduler.publishFatalAndSelectWinner(
@@ -1175,22 +1198,6 @@ public final class TemporalControl {
                     return null;
                 }
             }
-            // FIX11 c3 (C): an island with players starts its unit after the observer islands ran
-            // their command phases of the tick (PlayerTickOrder), at most for the order's bound.
-            if (PlayerTickOrder.ENABLED && ordinary) {
-                long wait = PlayerTickOrder.gate(e.island, now);
-                if (wait > 0) {
-                    TicketState.Ticket retry = finishAndReseed(e, wait);
-                    if (retry != null) {
-                        ClaimWaiter waiter = new ClaimWaiter(e.rs, e.island, retry.id());
-                        playerOrderWaiters.put(e.island, waiter);
-                        if (PlayerTickOrder.ready(e.island) && playerOrderWaiters.remove(e.island, waiter)) {
-                            pullForward(waiter);
-                        }
-                    }
-                    return null;
-                }
-            }
             long deadline = e.island.nextDeadlineNanos;
             long decision = gate == null ? (deadline != 0 && deadline > now ? LandingGate.NOT_DUE : 0L)
                     : gate.admit(OrderIds.landing(e.island), deadline, now, OrderIds.detectorTick(e.island.level));
@@ -1271,6 +1278,7 @@ public final class TemporalControl {
     /** Rebuild/toggle transaction completed and its claims have been released. */
     static void onTopologyCommitted(RegionizedServer rs) {
         PACER.reconcile(rs);
+        PACER.rebuildCommitted(rs);
     }
 
     // Per-level session registry lives on RegionizedServer.temporalSessions.
@@ -1555,42 +1563,13 @@ public final class TemporalControl {
                     if (expanded == null) {
                         expanded = new LongOpenHashSet(s.cells);
                     }
-                    boolean grew = expanded.addAll(p.cells);
-                    if (grew) {
-                        FlightRecorder.record("TEMPORAL session#" + s.id + " (" + s.label
-                                + ") expanded onto island#" + p.id + " (merge lineage)");
-                    }
+                    expanded.addAll(p.cells);
                 }
             }
             if (expanded != null) {
                 s.cells = expanded; // copy-and-swap: readers see old OR new, never mid-rehash
             }
         }
-    }
-
-    public static String status(RegionizedServer rs) {
-        StringBuilder sb = new StringBuilder();
-        sb.append(String.format(java.util.Locale.ROOT, "main=%.1ftps/%.2fms ",
-                TpsHud.mainTpsValue(), TpsHud.mainMsptNanos() / 1_000_000.0));
-        sb.append("globalTarget=").append(String.format(java.util.Locale.ROOT, "%.1f",
-                1_000_000_000.0 / globalIslandTargetNanos)).append("tps");
-        var srv = RegionScheduler.getServer();
-        if (srv != null && srv.tickRateManager().isSprinting()) {
-            sb.append(" GLOBAL-SPRINT(lockstep)");
-        }
-        for (Session s : rs.temporalSessions) {
-            sb.append(" | session#").append(s.id).append(" '").append(s.label).append("'");
-            if (s.rateNanos > 0) {
-                sb.append(" rate=").append(String.format(java.util.Locale.ROOT, "%.1f",
-                        1_000_000_000.0 / s.rateNanos)).append("tps");
-            }
-            long rem = s.sprintRemaining.get();
-            if (rem > 0) {
-                sb.append(" sprintRemaining=").append(rem);
-            }
-            sb.append(" cells=").append(s.cells.size());
-        }
-        return sb.toString();
     }
 
     private static boolean intersects(LongOpenHashSet a, LongOpenHashSet b) {

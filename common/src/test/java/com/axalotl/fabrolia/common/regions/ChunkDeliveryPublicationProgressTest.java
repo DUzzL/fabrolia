@@ -24,7 +24,6 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
-import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -38,6 +37,8 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.field;
+import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.invoke;
 
 /**
  * Executes real selection, reservations, admission, receipt consumption, Main
@@ -76,11 +77,10 @@ class ChunkDeliveryPublicationProgressTest {
 
             Class<?> publicationType = Class.forName(ChunkDelivery.class.getName() + "$BatchPublication");
             Constructor<?> constructor = publicationType.getDeclaredConstructor(
-                    ChunkDelivery.PlayerState.class, ServerPlayer.class, ChunkDelivery.Reservation[].class,
-                    boolean.class, boolean.class);
+                    ChunkDelivery.PlayerState.class, ServerPlayer.class, ChunkDelivery.Reservation[].class);
             constructor.setAccessible(true);
             Object publication = constructor.newInstance(fixture.state, fixture.player,
-                    selected.toArray(ChunkDelivery.Reservation[]::new), false, false);
+                    selected.toArray(ChunkDelivery.Reservation[]::new));
             field(ChunkDelivery.PlayerState.class, "activePublication").set(fixture.state, publication);
 
             // The snapshot was valid at selection. A real write begins during
@@ -585,9 +585,6 @@ class ChunkDeliveryPublicationProgressTest {
             assertSame(live, fixture.state.records.get(key), "the new player's record survives");
             assertFalse(live.isTerminal());
 
-            long generation = fixture.state.trackingGen.get();
-            ChunkDelivery.bumpTrackingGen(fixture.player);
-            assertEquals(generation, fixture.state.trackingGen.get(), "a predecessor no longer owns the view");
             // isPending is listener-scoped, like vanilla's player-less isPending(long).
             assertTrue(ChunkDelivery.isPending(fixture.player, key));
 
@@ -605,14 +602,12 @@ class ChunkDeliveryPublicationProgressTest {
     }
 
     @Test
-    void serverStopRetiresEverySessionAndTheStressPlayer() throws Exception {
+    void serverStopRetiresEverySession() throws Exception {
         try (Fixture fixture = new Fixture()) {
             ChunkDelivery.Rec ready = fixture.ready();
             TestPlayer other = fixture.returningPlayer(fixture.allocateListener());
             ChunkDelivery.PlayerState otherSession = fixture.begin(other);
             ChunkDelivery.track(other, fixture.chunk);
-            Field stress = field(ChunkDelivery.class, "stressPlayer");
-            stress.set(null, fixture.player);
             // A stop that fail-stops before ServerLevel.close() never reaches dropLevelCache:
             // the stop retirement drops the snapshots and their budget charge itself.
             AtomicLong cacheBytes = (AtomicLong) field(ChunkDelivery.class, "CACHE_BYTES").get(null);
@@ -629,7 +624,6 @@ class ChunkDeliveryPublicationProgressTest {
             assertTrue(fixture.state.pendingChunkSent.isEmpty(), "owed chunk-sent events die with the session");
             ChunkDelivery.dropLevelCache(fixture.level);
             assertEquals(0L, cacheBytes.get(), "a later level close finds nothing to subtract");
-            assertNull(stress.get(null));
             assertNull(fixture.players().get(fixture.listener));
             assertNull(fixture.players().get(other.connection));
             assertTrue(fixture.state.closed);
@@ -642,8 +636,6 @@ class ChunkDeliveryPublicationProgressTest {
             ChunkDelivery.quit(other);
             assertNull(fixture.players().get(fixture.listener));
             assertNull(fixture.players().get(other.connection));
-            assertTrue(ChunkDelivery.stressStart(fixture.player, 20, 1, 1L).contains("no chunk-delivery session"));
-            assertNull(stress.get(null));
         }
     }
 
@@ -868,8 +860,6 @@ class ChunkDeliveryPublicationProgressTest {
         final TestPlayer player;
         final TestListener listener;
         final ChunkDelivery.PlayerState state;
-        final String previousFaults = ChunkDelivery.faults;
-        final long previousTraceKey;
 
         Fixture() throws Exception {
             unsafe = (sun.misc.Unsafe) field(sun.misc.Unsafe.class, "theUnsafe").get(null);
@@ -894,17 +884,14 @@ class ChunkDeliveryPublicationProgressTest {
             for (String name : List.of("active", "pool", "transitionPool", "orphanFatalFailure")) {
                 schedulerGlobals.put(name, field(RegionScheduler.class, name).get(null));
             }
-            for (String name : List.of("CONN_GENS", "BATCH_IDS", "FENCE_RETRIES")) {
+            for (String name : List.of("CONN_GENS", "BATCH_IDS")) {
                 AtomicLong counter = (AtomicLong) field(ChunkDelivery.class, name).get(null);
                 counters.put(counter, counter.get());
             }
-            previousTraceKey = field(ChunkDelivery.class, "traceKey").getLong(null);
-            field(ChunkDelivery.class, "traceKey").setLong(null, Long.MIN_VALUE);
             field(RegionScheduler.class, "active").set(null, false);
             field(RegionScheduler.class, "pool").set(null, null);
             field(RegionScheduler.class, "transitionPool").set(null, null);
             field(RegionScheduler.class, "orphanFatalFailure").set(null, null);
-            ChunkDelivery.faults = "";
             state = begin(player);
             assertFalse(eventLoop.inEventLoop(), "Main is not the connection EventLoop");
         }
@@ -1055,8 +1042,6 @@ class ChunkDeliveryPublicationProgressTest {
                     ChunkDelivery.quit(player);
                     ChunkDelivery.dropLevelCache(level);
                 } finally {
-                    ChunkDelivery.faults = previousFaults;
-                    field(ChunkDelivery.class, "traceKey").setLong(null, previousTraceKey);
                     for (Map.Entry<AtomicLong, Long> entry : counters.entrySet()) {
                         entry.getKey().set(entry.getValue());
                     }
@@ -1143,23 +1128,6 @@ class ChunkDeliveryPublicationProgressTest {
         }
         @Override public void fabrolia$releaseFullChunkEnqueue(long generation) {
             fence.releaseEnqueue(generation);
-        }
-    }
-
-    private static Field field(Class<?> type, String name) throws NoSuchFieldException {
-        Field field = type.getDeclaredField(name);
-        field.setAccessible(true);
-        return field;
-    }
-
-    private static Object invoke(Method method, Object receiver, Object... arguments) throws Exception {
-        try {
-            return method.invoke(receiver, arguments);
-        } catch (InvocationTargetException wrapped) {
-            Throwable cause = wrapped.getCause();
-            if (cause instanceof Exception exception) throw exception;
-            if (cause instanceof Error error) throw error;
-            throw new AssertionError(cause);
         }
     }
 }

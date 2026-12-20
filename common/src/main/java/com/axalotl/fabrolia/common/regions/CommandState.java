@@ -54,7 +54,7 @@ import java.util.function.Supplier;
  * then claims every island that can run command-state commands inline (each level's command
  * island and every island that ran one in the last second), so the write falls between two units
  * of each of them, as under the fence; other islands only read command state, under the read side.
- * It also bounds the storage an inline command may copy ({@code fabrolia.d12.storageInlineMaxTags})
+ * It also bounds the storage an inline command may copy ({@link #STORAGE_MAX_TAGS})
  * and orders inline commands of different levels ({@link CommandLevelOrder}).
  *
  * <p>Feature off ({@code -Dfabrolia.orderIds=false}, {@code -Dfabrolia.coupling=false} or
@@ -63,14 +63,6 @@ import java.util.function.Supplier;
 public final class CommandState {
     public static final boolean ENABLED = CouplingGroups.ENABLED
             && Boolean.parseBoolean(System.getProperty("fabrolia.d12.inline", "true"));
-    /**
-     * Main commands of command-state shape under the write lock instead of the fence. Off by
-     * default: vanilla runs console and RCON commands between ticks, and FIX10 reproduces that by
-     * landing them on a common island boundary inside the fence (the write-landing gate). Skipping the fence
-     * skips the landing, so such a write could fall between two command blocks of one island tick.
-     */
-    public static final boolean MAIN_ENABLED = ENABLED
-            && Boolean.parseBoolean(System.getProperty("fabrolia.d12.main", "false"));
 
     /**
      * FIX11 step 3: a datapack function whose whole call closure is command state runs in the Main
@@ -79,13 +71,10 @@ public final class CommandState {
     public static final boolean FUNCTIONS_ENABLED = ENABLED
             && Boolean.parseBoolean(System.getProperty("fabrolia.d12.functions", "true"));
 
-    static final long ISLAND_WAIT_NANOS =
-            Long.getLong("fabrolia.d12.islandWaitMicros", 2_000L) * 1_000L;
-    static final long MAIN_WAIT_NANOS =
-            Long.getLong("fabrolia.d12.mainWaitMicros", 20_000L) * 1_000L;
+    static final long ISLAND_WAIT_NANOS = 2_000_000L;
+    static final long MAIN_WAIT_NANOS = 20_000_000L;
     /** Main window: total time to take the claims of the command-state islands. */
-    static final long CLAIM_WAIT_NANOS =
-            Long.getLong("fabrolia.d12.claimWaitMicros", 20_000L) * 1_000L;
+    static final long CLAIM_WAIT_NANOS = 20_000_000L;
     /** An island that ran an inline command-state command this recently is claimed by the window. */
     static final long RECENT_INLINE_NANOS = 1_000_000_000L;
     /**
@@ -98,7 +87,7 @@ public final class CommandState {
      * writer's 2 ms lock bound; readers of other islands wait for at most that much more. The size
      * check walks at most this many tags (no copy), a few µs.
      */
-    static final int STORAGE_MAX_TAGS = Integer.getInteger("fabrolia.d12.storageInlineMaxTags", 4096);
+    static final int STORAGE_MAX_TAGS = 4096;
 
     /**
      * FIX11 c2 (review B1): one island run is atomic against other command-state writers, as in
@@ -122,21 +111,13 @@ public final class CommandState {
      */
     static volatile boolean RUN_HOLD = Boolean.parseBoolean(System.getProperty("fabrolia.d12.runHold", "true"));
     /**
-     * Off by default (0). When set, a run that has held the write side this long while another
-     * thread waits for the lock gives it up at its next inline command (counted as a yield). That
-     * bounds a reader's wait for one long chain, but a reader or writer that gets in then sees the
-     * chain half done, which vanilla never shows (f11_atomic with the level order off: one record
-     * of 177 broken at 2000 µs), so it is not the default.
-     */
-    static volatile long RUN_YIELD_NANOS = Long.getLong("fabrolia.d12.runYieldMicros", 0L) * 1_000L;
-    /**
      * A reader that has not got the read side after this long fails the server (fail-stop instead
      * of a hang). Every writer holds the write side for one command, one run (one chain, which a
      * vanilla tick runs whole) or one Main window (one function, which a
      * vanilla tick would run whole), so only a stuck writer reaches it; 60 s is the vanilla
      * watchdog's tick limit.
      */
-    static final long READ_FAIL_NANOS = Long.getLong("fabrolia.d12.readFailMillis", 60_000L) * 1_000_000L;
+    static final long READ_FAIL_NANOS = 60_000_000_000L;
     /** Main's waits for the lock are sliced so it keeps servicing chunk executors (review M7). */
     static final long MAIN_SLICE_NANOS = 250_000L;
 
@@ -146,7 +127,6 @@ public final class CommandState {
 
     // Diagnostics (read by the orderids debug line).
     static final LongAdder ISLAND_INLINE = new LongAdder();
-    static final LongAdder MAIN_INLINE = new LongAdder();
     static final LongAdder NOT_STATE = new LongAdder();
     static final LongAdder HOLDER_ROUTED = new LongAdder();
     static final LongAdder WRITE_CONTENDED = new LongAdder();
@@ -171,7 +151,6 @@ public final class CommandState {
     static final LongAdder RUN_HOLD_NANOS = new LongAdder();
     static final java.util.concurrent.atomic.AtomicLong RUN_HOLD_MAX_NANOS = new java.util.concurrent.atomic.AtomicLong();
     static final LongAdder RUN_SPLITS = new LongAdder();
-    static final LongAdder RUN_YIELDS = new LongAdder();
     static final java.util.concurrent.atomic.AtomicLong READ_WAIT_MAX_NANOS = new java.util.concurrent.atomic.AtomicLong();
     static final java.util.concurrent.atomic.AtomicLong WRITE_WAIT_MAX_NANOS = new java.util.concurrent.atomic.AtomicLong();
     /** Island function head passes that held the read side, and the longest such hold. */
@@ -227,23 +206,11 @@ public final class CommandState {
         long l = d.unitGameTime;
         RegionWorkerThread w = (RegionWorkerThread) Thread.currentThread();
         boolean inRun = w.commandStateRunDepth > 0;
-        // FIX11 c2 (B1): only with the optional yield (off by default, RUN_YIELD_NANOS): a run
-        // that has held the write side past it while others wait gives it up here, between two of
-        // its commands, and takes it again below.
-        long yieldNanos = RUN_YIELD_NANOS;
-        boolean yielded = false;
-        if (yieldNanos > 0 && w.commandStateRunHeld && System.nanoTime() - w.commandStateRunHeldSince > yieldNanos
-                && LOCK.hasQueuedThreads()) {
-            endRunHold(w);
-            RUN_YIELDS.increment();
-            yielded = true;
-        }
         boolean reused = w.commandStateRunHeld;
         if (!reused) {
             // FIX11 step 7: vanilla's level order against the command islands of other levels.
             CommandLevelOrder.beforeInline(island, l);
-            // After a yield the run queues behind the waiters instead of barging past them.
-            if (!lockWrite(ISLAND_WAIT_NANOS, yielded)) return null;
+            if (!lockWrite(ISLAND_WAIT_NANOS)) return null;
         }
         boolean entered = false;
         try {
@@ -347,26 +314,6 @@ public final class CommandState {
     }
 
     /**
-     * Physical Main, outside any fence: true when {@code command} was run in the Main window
-     * instead of the all-island fence. Main has no island, so a command that names a block routes.
-     */
-    public static boolean tryMainInline(String command, Runnable body) {
-        if (!MAIN_ENABLED || command == null) return false;
-        Plan plan = plan(command);
-        if (!plan.ok()) {
-            reject("main:" + plan.reason());
-            return false;
-        }
-        if (plan.blockCoords().length != 0) {
-            reject("main:block");
-            return false;
-        }
-        if (!runMainWindow("main:", plan.holders(), plan.storages(), 1L, body)) return false;
-        MAIN_INLINE.increment();
-        return true;
-    }
-
-    /**
      * Physical Main, outside any fence, for a function the active plan judged command state
      * ({@code verdict}, null for none): true when it ran in the Main window instead of the
      * all-island function fence. False: nothing ran, the caller takes the fence.
@@ -394,7 +341,7 @@ public final class CommandState {
      * <ol>
      *   <li>Landing ({@link LandingGate#commandStateLandingBegins}): a head write (scheduled
      *   function) or tail write (marked Main command) lands on a common island boundary as in
-     *   FIX10 (W2 sync, at most {@code fabrolia.landing.syncMs}); a Main-resident {@code #tick}
+     *   FIX10 (W2 sync, at most {@link LandingGate#SYNC_NANOS}); a Main-resident {@code #tick}
      *   root lands as a head write without W2 (FIX11 c2 B, {@link LandingGate}).</li>
      *   <li>Claims: every island that can run command-state commands inline, i.e. each level's
      *   command island ({@link CouplingGroups#isCommandIsland}) and every island that ran one in
@@ -585,13 +532,8 @@ public final class CommandState {
     }
 
     private static boolean lockWrite(long waitNanos) {
-        return lockWrite(waitNanos, false);
-    }
-
-    /** {@code fair}: no barging first attempt (the timed attempt honours the lock's fairness). */
-    private static boolean lockWrite(long waitNanos, boolean fair) {
         ReentrantReadWriteLock.WriteLock wl = LOCK.writeLock();
-        if (!(fair && LOCK.hasQueuedThreads()) && wl.tryLock()) return true;
+        if (wl.tryLock()) return true;
         // A thread that holds the read lock cannot upgrade; its command keeps the old path.
         if (LOCK.getReadHoldCount() > 0) {
             reject("read-held");
@@ -1122,9 +1064,8 @@ public final class CommandState {
 
     public static String diagnostics() {
         if (!ENABLED) return " d12=false" + IslandCommands.leaseDiagnostics();
-        StringBuilder b = new StringBuilder(" d12=true d12main=").append(MAIN_ENABLED);
+        StringBuilder b = new StringBuilder(" d12=true");
         b.append(" d12IslandInline=").append(ISLAND_INLINE.sum())
-                .append(" d12MainInline=").append(MAIN_INLINE.sum())
                 .append(" d12NotState=").append(NOT_STATE.sum())
                 .append(" d12HolderRouted=").append(HOLDER_ROUTED.sum())
                 .append(" d12WriteContended=").append(WRITE_CONTENDED.sum())
@@ -1140,7 +1081,6 @@ public final class CommandState {
                 .append(" d12RunHoldUs=").append(RUN_HOLD_NANOS.sum() / 1_000)
                 .append(" d12RunHoldMaxUs=").append(RUN_HOLD_MAX_NANOS.get() / 1_000)
                 .append(" d12RunSplits=").append(RUN_SPLITS.sum())
-                .append(" d12RunYields=").append(RUN_YIELDS.sum())
                 .append(" d12PassHolds=").append(PASS_HOLDS.sum())
                 .append(" d12PassHoldMaxUs=").append(PASS_HOLD_MAX_NANOS.get() / 1_000)
                 .append(" d12functions=").append(FUNCTIONS_ENABLED)

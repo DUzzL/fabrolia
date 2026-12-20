@@ -104,4 +104,4 @@ python3 frames.py A.sparkprofile B.sparkprofile        # fixed list of hot Fabro
 
 Window indices `k` and their times come from the `## WINDOWS` table of the summary
 (or `perwin`). Values are ms per wall second summed over the matching threads
-(1000 = one core). Use `frames.py` to compare two stand runs (base jar vs candidate).
+(1000 = one core). Use `frames.py` to compare two runs (base jar vs candidate).

@@ -1,22 +1,21 @@
 package com.axalotl.fabrolia.common.regions;
 
 import org.junit.jupiter.api.Test;
-import org.objectweb.asm.ClassReader;
 import org.objectweb.asm.Opcodes;
-import org.objectweb.asm.tree.AbstractInsnNode;
-import org.objectweb.asm.tree.AnnotationNode;
 import org.objectweb.asm.tree.ClassNode;
-import org.objectweb.asm.tree.MethodInsnNode;
 import org.objectweb.asm.tree.MethodNode;
-import org.objectweb.asm.tree.TypeInsnNode;
 
-import java.io.InputStream;
-import java.util.ArrayList;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.annotationStrings;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.callCount;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.callIndex;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.calls;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.method;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.readClass;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.typeCount;
 
 /** Pins the whole-transaction owner fence around ChunkMap's unload continuation. */
 final class ChunkUnloadOwnershipWiringTest {
@@ -41,7 +40,7 @@ final class ChunkUnloadOwnershipWiringTest {
     @Test
     void scheduleUnloadRetainsItsFutureAndDefersOwnerResolutionUntilExecution()
             throws Exception {
-        ClassNode mixin = read(CHUNK_MIXIN);
+        ClassNode mixin = readClass(CHUNK_MIXIN);
         MethodNode wrapper = method(mixin,
                 "fabrolia$fenceChunkUnloadContinuation");
         List<String> annotations = annotationStrings(wrapper);
@@ -64,7 +63,7 @@ final class ChunkUnloadOwnershipWiringTest {
         assertEquals(0, callCount(wrapper, REGION_RUNTIME, "islandOwnerOfChunk"),
                 "an owner captured when the future is registered can retire before execution");
 
-        ClassNode taskType = read(UNLOAD_TASK);
+        ClassNode taskType = readClass(UNLOAD_TASK);
         MethodNode execute = method(taskType, "execute");
         int revival = callIndex(execute,
                 "it/unimi/dsi/fastutil/longs/Long2ObjectLinkedOpenHashMap",
@@ -89,7 +88,7 @@ final class ChunkUnloadOwnershipWiringTest {
                         "completeExceptionally"),
                 "a synchronous scheduling failure must terminalize the hidden task future");
 
-        MethodNode claimed = method(read(UNLOAD_TASK), "runWithOwnerClaim");
+        MethodNode claimed = method(readClass(UNLOAD_TASK), "runWithOwnerClaim");
         int claim = callIndex(claimed, ISLAND_COMMANDS, "mainClaimScoped");
         int body = callIndex(claimed, UNLOAD_TASK, "runBody");
         int release = callIndex(claimed, ISLAND_COMMANDS, "mainRelease");
@@ -100,7 +99,7 @@ final class ChunkUnloadOwnershipWiringTest {
     @Test
     void blockingDrainRunsBeforeVanillaIterationAndCannotReenterItself()
             throws Exception {
-        ClassNode mixin = read(CHUNK_MIXIN);
+        ClassNode mixin = readClass(CHUNK_MIXIN);
         MethodNode head = method(mixin,
                 "fabrolia$drainOwnerSafeUnloadsAtProcessHead");
         List<String> annotations = annotationStrings(head);
@@ -125,25 +124,25 @@ final class ChunkUnloadOwnershipWiringTest {
 
     @Test
     void levelSaveFlushesAcceptedUnloadsInBothClaimBranches() throws Exception {
-        ClassNode serverLevelMixin = read(SERVER_LEVEL_MIXIN);
+        ClassNode serverLevelMixin = readClass(SERVER_LEVEL_MIXIN);
         method(serverLevelMixin, "fabrolia$quiesceIslandsForLevelSave");
         assertEquals(4, serverLevelMixin.methods.stream().mapToInt(candidate ->
                         callCount(candidate, REGION_ACCESS,
                                 "fabrolia$flushDeferredOwnerUnloads")).sum(),
                 "both claim branches must flush before and after the vanilla save body");
 
-        MethodNode flush = method(read(CHUNK_MIXIN),
+        MethodNode flush = method(readClass(CHUNK_MIXIN),
                 "fabrolia$flushDeferredOwnerUnloads");
         assertTrue((flush.access & Opcodes.ACC_PUBLIC) != 0);
         assertEquals(1, callCount(flush, CHUNK_MIXIN,
                 "fabrolia$drainDeferredOwnerUnloads"));
-        method(read(REGION_ACCESS), "fabrolia$flushDeferredOwnerUnloads");
+        method(readClass(REGION_ACCESS), "fabrolia$flushDeferredOwnerUnloads");
     }
 
     @Test
     void vanillaStillUsesIdentityCheckedRevivalAndOneAsyncContinuation()
             throws Exception {
-        ClassNode vanilla = read("net/minecraft/server/level/ChunkMap");
+        ClassNode vanilla = readClass("net/minecraft/server/level/ChunkMap");
         MethodNode schedule = method(vanilla, "scheduleUnload");
         assertEquals(1, callCount(schedule,
                 "java/util/concurrent/CompletableFuture", "thenRunAsync"));
@@ -154,105 +153,10 @@ final class ChunkUnloadOwnershipWiringTest {
         assertEquals(1, vanilla.methods.stream()
                         .filter(candidate -> candidate.name.startsWith(
                                 "lambda$scheduleUnload"))
-                        .flatMap(candidate -> methodCalls(candidate).stream())
+                        .flatMap(candidate -> calls(candidate).stream())
                         .filter(call -> call.name.equals("remove")
                                 && call.desc.equals("(JLjava/lang/Object;)Z"))
                         .count(),
                 "a stale deferred task may only remove its exact original holder");
-    }
-
-    private static ClassNode read(String internalName) throws Exception {
-        try (InputStream input = ChunkUnloadOwnershipWiringTest.class.getClassLoader()
-                .getResourceAsStream(internalName + ".class")) {
-            assertNotNull(input, "missing class " + internalName);
-            ClassNode node = new ClassNode();
-            new ClassReader(input).accept(node, 0);
-            return node;
-        }
-    }
-
-    private static MethodNode method(ClassNode owner, String name) {
-        return owner.methods.stream().filter(candidate -> candidate.name.equals(name))
-                .findFirst().orElseThrow(() -> new AssertionError(
-                        "missing " + owner.name + "." + name));
-    }
-
-    private static int typeCount(MethodNode method, int opcode, String type) {
-        int count = 0;
-        for (AbstractInsnNode instruction : method.instructions) {
-            if (instruction instanceof TypeInsnNode typed
-                    && typed.getOpcode() == opcode && typed.desc.equals(type)) {
-                count++;
-            }
-        }
-        return count;
-    }
-
-    private static int callCount(MethodNode method, String owner, String name) {
-        int count = 0;
-        for (MethodInsnNode call : methodCalls(method)) {
-            if (call.owner.equals(owner) && call.name.equals(name)) count++;
-        }
-        return count;
-    }
-
-    private static int callIndex(MethodNode method, String owner, String name) {
-        int index = 0;
-        for (AbstractInsnNode instruction : method.instructions) {
-            if (instruction instanceof MethodInsnNode call
-                    && call.owner.equals(owner) && call.name.equals(name)) {
-                return index;
-            }
-            index++;
-        }
-        return -1;
-    }
-
-    private static int callIndexByName(MethodNode method, String name, int occurrence) {
-        int index = 0;
-        int seen = 0;
-        for (AbstractInsnNode instruction : method.instructions) {
-            if (instruction instanceof MethodInsnNode call && call.name.equals(name)
-                    && seen++ == occurrence) {
-                return index;
-            }
-            index++;
-        }
-        return -1;
-    }
-
-    private static List<MethodInsnNode> methodCalls(MethodNode method) {
-        ArrayList<MethodInsnNode> calls = new ArrayList<>();
-        for (AbstractInsnNode instruction : method.instructions) {
-            if (instruction instanceof MethodInsnNode call) calls.add(call);
-        }
-        return calls;
-    }
-
-    private static List<String> annotationStrings(MethodNode method) {
-        ArrayList<String> values = new ArrayList<>();
-        collectAnnotations(method.visibleAnnotations, values);
-        collectAnnotations(method.invisibleAnnotations, values);
-        return values;
-    }
-
-    private static void collectAnnotations(List<AnnotationNode> annotations,
-                                           List<String> values) {
-        if (annotations == null) return;
-        for (AnnotationNode annotation : annotations) {
-            values.add(annotation.desc);
-            collectValue(annotation.values, values);
-        }
-    }
-
-    private static void collectValue(Object value, List<String> values) {
-        if (value instanceof String string) {
-            values.add(string);
-        } else if (value instanceof AnnotationNode annotation) {
-            values.add(annotation.desc);
-            collectValue(annotation.values, values);
-        } else if (value instanceof List<?> list) {
-            for (Object nested : list) collectValue(nested, values);
-        }
     }
 }

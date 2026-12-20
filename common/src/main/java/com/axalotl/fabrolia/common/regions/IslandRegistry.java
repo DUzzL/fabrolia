@@ -3,8 +3,6 @@ package com.axalotl.fabrolia.common.regions;
 import it.unimi.dsi.fastutil.longs.Long2LongOpenHashMap;
 import it.unimi.dsi.fastutil.longs.LongArrayList;
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -57,7 +55,6 @@ public final class IslandRegistry {
      *  ambiguous). Set once by the owning RegionizedServer. */
     volatile String dim = "?";
 
-    private static final Logger LOGGER = LoggerFactory.getLogger("Fabrolia-Islands");
     private static final long TICK_BUDGET_NANOS = 50_000_000L;
     /** Shared empty snapshot for {@link PIsland#servercoreRandomTickChunks}. */
     public static final it.unimi.dsi.fastutil.longs.LongArrayList NO_CHUNKS =
@@ -75,6 +72,16 @@ public final class IslandRegistry {
         public volatile long lagNanos;
         /** Last cost (shadow: Σ member EWMAs; async: measured unit wall time). */
         public volatile long costNanos;
+        /** The shorter of the last two unit wall times (async only): Main's clock waits for an
+         *  island that keeps its pace ({@link MainClock#keepsPace}), and one unit stretched by a
+         *  stall (a routed body Main served late, a GC pause) does not exempt the island. */
+        public volatile long paceCostNanos;
+        /** The L at which this island's last unit attempt held on an open halo frontier until
+         *  Main's pending topology rebuild, and the level's rebuild count then
+         *  ({@code RegionizedServer.topologyRebuilds}); {@link MainClock#heldForRebuild}.
+         *  Written in the attempt's HOLD commit, count first. */
+        public volatile long frontierHeldTick = Long.MIN_VALUE;
+        public volatile long frontierHeldRebuild;
         /** Main-only sort scratch: {@link #costNanos} frozen at the head of
          *  the deadline drive. Sorting directly on the volatile crashed the
          *  server (TimSort "Comparison method violates its general contract",
@@ -109,6 +116,10 @@ public final class IslandRegistry {
          * preserving dedup and clearBlockEvents for the unconsumed suffix. */
         private final it.unimi.dsi.fastutil.objects.ObjectLinkedOpenHashSet<net.minecraft.world.level.BlockEventData>
                 unitBlockEvents = new it.unimi.dsi.fastutil.objects.ObjectLinkedOpenHashSet<>();
+        // The prefix present at the start of a FIFO wave runs before any of its callbacks'
+        // new posts. Keep one live set: cancellation and dedup still see the entire suffix.
+        private int waveRemaining;
+        private int eventWave;
         /** Dedup for the drive+lane duplicate race: a queued-but-not-started
          *  unit must not be enqueued again. The flag stays set through the
          *  task's claim attempt so opportunistic c2me incremental saves yield
@@ -154,6 +165,8 @@ public final class IslandRegistry {
          * event lock covers this transfer and every admission/dequeue. */
         void prepareUnitBlockEvents() {
             synchronized (pendingBlockEvents) {
+                waveRemaining = 0;
+                eventWave = -1;
                 if (pendingStampedEvents.isEmpty() && nextUnitEvents.isEmpty()) return;
                 var merged = new it.unimi.dsi.fastutil.objects.ObjectLinkedOpenHashSet<net.minecraft.world.level.BlockEventData>();
                 for (StampedEvent event : pendingStampedEvents) merged.add(event.ev());
@@ -168,12 +181,28 @@ public final class IslandRegistry {
 
         net.minecraft.world.level.BlockEventData pollUnitBlockEvent() {
             synchronized (pendingBlockEvents) {
-                return unitBlockEvents.isEmpty() ? null : unitBlockEvents.removeFirst();
+                if (unitBlockEvents.isEmpty()) {
+                    eventWave = 0;
+                    return null;
+                }
+                if (waveRemaining == 0) {
+                    waveRemaining = unitBlockEvents.size();
+                    eventWave++;
+                }
+                waveRemaining--;
+                return unitBlockEvents.removeFirst();
             }
+        }
+
+        /** Only the serial event drain reads this during a callback; producers never write it. */
+        int eventWave() {
+            return eventWave;
         }
 
         ArrayList<net.minecraft.world.level.BlockEventData> takeCapturedBlockEvents() {
             synchronized (pendingBlockEvents) {
+                waveRemaining = 0;
+                eventWave = 0;
                 if (unitBlockEvents.isEmpty()) return null;
                 var out = new ArrayList<>(unitBlockEvents);
                 unitBlockEvents.clear();
@@ -185,7 +214,16 @@ public final class IslandRegistry {
             synchronized (pendingBlockEvents) {
                 boolean changed = pendingStampedEvents.removeIf(event -> filter.test(event.ev()));
                 changed |= nextUnitEvents.removeIf(filter);
-                changed |= unitBlockEvents.removeIf(filter);
+                int prefix = waveRemaining;
+                var it = unitBlockEvents.iterator();
+                while (it.hasNext()) {
+                    boolean inWave = prefix-- > 0;
+                    if (filter.test(it.next())) {
+                        it.remove();
+                        if (inWave) waveRemaining--;
+                        changed = true;
+                    }
+                }
                 return changed;
             }
         }
@@ -620,12 +658,6 @@ public final class IslandRegistry {
             PIsland source = containerClaimSource;
             return source != null && source.playerOrderParked ? source : null;
         }
-        /** Diagnostics ONLY: artificial per-unit cost injected after the
-         *  entity barrier (/fabrolia regions islanddebug <id> <ms>) — a
-         *  deterministic overload for scheduler differentials (TPS slip,
-         *  deadline behavior) without entity-load noise. 0 = off. */
-        public volatile long debugCostNanos;
-
         /** Owning level (set by RegionizedServer at domain assignment; the
          *  detector resolves rs from a coordinator context through it). */
         volatile net.minecraft.server.level.ServerLevel level;
@@ -660,10 +692,6 @@ public final class IslandRegistry {
          * an island's commands of the tick ({@link PlayerTickOrder#beforeConnections}).
          */
         volatile long playerMoveRunNanos;
-        /** FIX11 c3 (C), pacer daemon: nanoTime since the next unit waits for observers (0 = not waiting). */
-        volatile long playerOrderWaitSince;
-        /** FIX11 c3 (C), pacer daemon: the unit tick the player-order gate last counted. */
-        volatile long playerOrderCheckedL = Long.MIN_VALUE;
         /**
          * FIX11 c3: the last of Main's ticks at whose publish a player between island owners stood in
          * this island's chunks ({@link PlayerTickOrder#markArrivals}); its unit of that tick may attach it.
@@ -760,18 +788,9 @@ public final class IslandRegistry {
     }
 
     private void logEvent(long gameTime, String type, long survivor, long[] others, int cells, String reason) {
-        StringBuilder lbl = new StringBuilder();
-        PIsland sv = islands.get(survivor);
-        lbl.append(sv != null && sv.labelCache != null ? sv.labelCache : ("island#" + survivor));
-        for (long o : others) {
-            PIsland po = islands.get(o);
-            lbl.append(" + ").append(po != null && po.labelCache != null ? po.labelCache : ("island#" + o));
-        }
-        FlightRecorder.record("TOPO " + dim + " " + type + " [" + lbl + "] island#" + survivor + " others="
-                + java.util.Arrays.toString(others) + " cells=" + cells + " gt=" + gameTime + " (" + reason + ")");
         // Topology changed: force label recompute on next display (rebuild-time
-        // only — never the unit hot path). The ring record above keeps the OLD
-        // composition; the next list/HUD line shows the new one.
+        // only — never the unit hot path).
+        PIsland sv = islands.get(survivor);
         if (sv != null) sv.labelCache = null;
         for (long o : others) {
             PIsland po = islands.get(o);
@@ -786,24 +805,14 @@ public final class IslandRegistry {
      * Diffs against the previous assignment, emits merge/split/born/retire
      * events, keeps identities stable, then verifies 1:1 coverage.
      */
-    /** Lead of the rebuild in progress (Main only, see {@link #applyRebuild(List, long, long)}). */
+    /** Lead of the rebuild in progress (Main only, see {@link #applyRebuild(List, long, long, long)}). */
     private long birthLead;
     /** First deadline of an island born in the rebuild in progress (0: its first unit anchors its grid). */
     private long birthDeadline;
 
-    public void applyRebuild(List<RegionizedServer.Island> bfsIslands, long gameTime) {
-        applyRebuild(bfsIslands, gameTime, 0L);
-    }
-
     /**
      * {@code birthLead}: Design 12 (P3) ticks added to the clock of an island born in this rebuild
      * ({@link BirthClock}); 0 keeps {@code L = gameTime}.
-     */
-    public void applyRebuild(List<RegionizedServer.Island> bfsIslands, long gameTime, long birthLead) {
-        applyRebuild(bfsIslands, gameTime, birthLead, 0L);
-    }
-
-    /**
      * FIX11 c2 (A): {@code birthDeadline}, the deadline of a newborn island's first unit on Main's tick
      * grid ({@link BirthClock#firstDeadline}), so units L of all islands share Main tick L's slot.
      */
@@ -884,10 +893,6 @@ public final class IslandRegistry {
                         // onto the survivor's clock exactly (newTrigger =
                         // trigger + Lsurvivor − Lgone) — negative deltas are
                         // fine: relative delays are preserved either way.
-                        FlightRecorder.record("MERGE-CLOCK " + dim + " survivor#" + survivor.id
-                                + " L=" + survivor.logicalTick + " keeps clock; absorbed#"
-                                + gone.id + " L=" + gone.logicalTick
-                                + " delta=" + (survivor.logicalTick - gone.logicalTick));
                         if (CouplingGroups.ENABLED) {
                             CouplingGroups.noteMergeClock(survivor.logicalTick - gone.logicalTick);
                         }

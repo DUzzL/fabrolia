@@ -136,7 +136,7 @@ class IslandSliceDrainBehaviourTest {
 
     private record Access(Long2ObjectMap<LevelChunkTicks<String>> containers,
                           Long2LongMap nextTick,
-                          Object lock,
+                          TickStripes stripes,
                           IslandScheduledTicks.SliceRegistry sliceRegistry)
             implements LevelTicksIslandAccess<String> {
         @Override
@@ -155,8 +155,8 @@ class IslandSliceDrainBehaviourTest {
         }
 
         @Override
-        public Object fabrolia$tickLock() {
-            return this.lock;
+        public TickStripes fabrolia$tickStripes() {
+            return this.stripes;
         }
 
         @Override
@@ -196,7 +196,7 @@ class IslandSliceDrainBehaviourTest {
         for (int i = 0; i < containers.length; i++) {
             map.put(ChunkPos.pack(i, 0), containers[i]);
         }
-        return new Access(map, nextTick, new Object(),
+        return new Access(map, nextTick, new TickStripes(),
                 new IslandScheduledTicks.SliceRegistry());
     }
 
@@ -302,7 +302,7 @@ class IslandSliceDrainBehaviourTest {
         Long2ObjectMap<LevelChunkTicks<String>> map = new Long2ObjectOpenHashMap<>();
         map.put(ChunkPos.pack(0, 0), emptied);
         map.put(ChunkPos.pack(1, 0), live);
-        Access access = new Access(map, new Long2LongOpenHashMap(), new Object(),
+        Access access = new Access(map, new Long2LongOpenHashMap(), new TickStripes(),
                 new IslandScheduledTicks.SliceRegistry());
 
         List<String> ran = new ArrayList<>();

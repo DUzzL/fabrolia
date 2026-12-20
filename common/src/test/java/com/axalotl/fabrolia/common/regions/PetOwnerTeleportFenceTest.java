@@ -18,13 +18,13 @@ import net.minecraft.world.phys.Vec3;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
-import java.lang.reflect.Field;
-import java.nio.file.Files;
-import java.nio.file.Path;
-import java.nio.file.Paths;
+import com.axalotl.fabrolia.common.testsupport.TestSources;
 
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.set;
+import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.field;
+import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.unsafe;
 
 /**
  * A pet whose owner stands on another island must leave the worker lane:
@@ -86,7 +86,7 @@ final class PetOwnerTeleportFenceTest {
 
     @Test
     void entityTickRoutesPetTeleportBeforeTheWorkerBody() throws Exception {
-        String text = source("common/regions/RegionizedServer.java");
+        String text = TestSources.fabroliaSource("common/regions/RegionizedServer.java");
         int sleeper = text.indexOf("ParallelProcessor.sleepsOutsideIsland(e, this, region.domain.owner)");
         int pet = text.indexOf("ParallelProcessor.teleportsToOwnerOutsideIsland(e, this, region.domain.owner)", sleeper);
         int fenced = text.indexOf("RegionScheduler.queueMainSyncFencedTick(e,", pet);
@@ -99,7 +99,7 @@ final class PetOwnerTeleportFenceTest {
 
     @Test
     void fencedBodyReindexesItsTreeBeforeTheFenceCloses() throws Exception {
-        String scheduler = source("common/regions/RegionScheduler.java");
+        String scheduler = TestSources.fabroliaSource("common/regions/RegionScheduler.java");
         int label = scheduler.indexOf("\"globally fenced MAIN_SYNC entity tick\"");
         int body = scheduler.indexOf("runMainSyncEntityTask(queued);", label);
         int reindex = scheduler.indexOf("reindexMovedTree(queued.entity());", body);
@@ -107,7 +107,7 @@ final class PetOwnerTeleportFenceTest {
         assertTrue(label >= 0 && body > label && reindex > body && close > reindex,
                 "the moved tree is re-keyed inside the fenced mutation, after its body");
 
-        String server = source("common/regions/RegionizedServer.java");
+        String server = TestSources.fabroliaSource("common/regions/RegionizedServer.java");
         int method = server.indexOf("void reindexMovedTree(Entity e)");
         int move = server.indexOf("indexMove(e, from, current)", method);
         int passengers = server.indexOf("reindexMovedTree(passenger)", method);
@@ -121,21 +121,21 @@ final class PetOwnerTeleportFenceTest {
         // teleport_storm --anchors: a fenced /tp left the old key, the old island's
         // lazy re-key moved the player into the running owner's index and the
         // owner ticked it as well ("A5 entity ordinal overlapped another island body").
-        String mixin = source("common/mixin/entity/EntityMixin.java");
+        String mixin = TestSources.fabroliaSource("common/mixin/entity/EntityMixin.java");
         int hook = mixin.indexOf("method = \"teleportSetPosition(");
         int tail = mixin.indexOf("@At(\"TAIL\")", hook);
         int call = mixin.indexOf("RegionScheduler.reindexTeleportedTree(", tail);
         assertTrue(hook >= 0 && tail > hook && call > tail,
                 "every same-level teleport ends in teleportSetPosition and re-keys at its tail");
 
-        String scheduler = source("common/regions/RegionScheduler.java");
+        String scheduler = TestSources.fabroliaSource("common/regions/RegionScheduler.java");
         int entry = scheduler.indexOf("public static void reindexTeleportedTree(Entity e)");
         int guard = scheduler.indexOf("rs.currentThreadHoldsAllClaims()", entry);
         int rekey = scheduler.indexOf("rs.reindexTeleportedTree(e)", entry);
         assertTrue(entry >= 0 && guard > entry && rekey > guard,
                 "only a thread holding every island claim of the level re-keys eagerly");
 
-        String server = source("common/regions/RegionizedServer.java");
+        String server = TestSources.fabroliaSource("common/regions/RegionizedServer.java");
         int method = server.indexOf("void reindexTeleportedTree(Entity e)");
         int indexed = server.indexOf("from.entities.contains(e)", method);
         int move = server.indexOf("indexMove(e, from, current)", indexed);
@@ -202,30 +202,5 @@ final class PetOwnerTeleportFenceTest {
         LivingEntity owner;
         private Pet() { super(null, null); }
         @Override public LivingEntity getOwner() { return owner; }
-    }
-
-    private static void set(Class<?> owner, Object target, String name, Object value) throws Exception {
-        field(owner, name).set(target, value);
-    }
-
-    private static Field field(Class<?> owner, String name) throws Exception {
-        Field field = owner.getDeclaredField(name);
-        field.setAccessible(true);
-        return field;
-    }
-
-    private static sun.misc.Unsafe unsafe() throws Exception {
-        return (sun.misc.Unsafe) field(sun.misc.Unsafe.class, "theUnsafe").get(null);
-    }
-
-    private static String source(String relative) throws Exception {
-        Path root = Paths.get("").toAbsolutePath();
-        for (int i = 0; i < 6 && root != null; i++, root = root.getParent()) {
-            Path direct = root.resolve("src/main/java/com/axalotl/fabrolia").resolve(relative);
-            Path viaCommon = root.resolve("common/src/main/java/com/axalotl/fabrolia").resolve(relative);
-            if (Files.isRegularFile(direct)) return Files.readString(direct);
-            if (Files.isRegularFile(viaCommon)) return Files.readString(viaCommon);
-        }
-        throw new AssertionError("source tree not available");
     }
 }

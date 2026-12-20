@@ -72,15 +72,6 @@ public final class Region {
      *  queued for the next epoch instead of wedging the color DAG). */
     public volatile long groupedEpoch;
 
-    /** R5 event scheduler: epoch of the last ENTITY-phase ready-lane push. CAS-gated so
-     *  the dispatch seed and concurrent markDone re-arms push a region at most once per
-     *  epoch (the push itself is duplicate-tolerant; the gate just bounds churn). */
-    public final AtomicLong entityEnqueuedEpoch = new AtomicLong(-1L);
-
-    /** R5 event scheduler: epoch whose barrier decrement this region has contributed.
-     *  CAS winner decrements {@code RegionizedServer.entityPending} exactly once. */
-    public final AtomicLong entityBarrierEpoch = new AtomicLong(-1L);
-
     /** F1 islands: count of FULL-or-better chunks in this cell, maintained
      *  from ChunkMap.updateChunkScheduling crossings (main thread). A region
      *  with zero full chunks conducts nothing — blocks there can't be read
@@ -172,12 +163,17 @@ public final class Region {
      * on. A CHM key-set was hash-ordered — non-vanilla and run-to-run unstable. Skip-list
      * ops cost slightly more per add/remove, but index churn is tiny next to tick work.
      *
+     * <p>Two objects with one id (a respawned player takes the old player's id) are two
+     * members: identity breaks the tie, so a stale entry cannot keep the current entity
+     * out of the index, and removing one never removes the other. Island entity passes
+     * read their cut from these sets (RegionizedServer#collectIslandCut).
+     *
      * <p>Concurrent add/remove from main + workers, weakly-consistent iteration during
      * drain. An entity added mid-drain may tick this tick or next; the per-entity
      * region tick token guarantees at most one region-owned tick per epoch.
      */
     public final Set<Entity> entities = new ConcurrentSkipListSet<>(
-            Comparator.comparingInt(Entity::getId));
+            Comparator.comparingInt(Entity::getId).thenComparingInt(System::identityHashCode));
 
     /**
      * Exact size of {@link #entities} (skip-list size() is O(n)), used by load
@@ -190,9 +186,6 @@ public final class Region {
      *  phase runner after each run (single writer per epoch — the claim holder),
      *  read by dispatch for LPT ordering. Scheduling hint only; 0 = no sample yet. */
     public volatile long emaPhaseNanos;
-
-    // ---- /fabrolia regions top diagnostics (phase owner writes, command reads) ----
-    public volatile long lastPhaseNanos;
 
     /**
      * Claim-private completion draft.  The entity body may finish before its
@@ -704,8 +697,6 @@ public final class Region {
         doneEpoch = baselineEpoch;
         groupedEpoch = baselineEpoch;
         entityEpoch = baselineEpoch;
-        entityEnqueuedEpoch.set(baselineEpoch);
-        entityBarrierEpoch.set(baselineEpoch);
         // Volatile publication is last: map readers see one coherent baseline.
         domain = target;
     }
@@ -729,8 +720,6 @@ public final class Region {
         doneEpoch = baselineEpoch;
         groupedEpoch = baselineEpoch;
         entityEpoch = baselineEpoch;
-        entityEnqueuedEpoch.set(baselineEpoch);
-        entityBarrierEpoch.set(baselineEpoch);
         // Volatile publication is LAST: any delayed old-domain claimant which
         // acquires after seal release sees the complete new baseline.
         domain = target;
@@ -749,10 +738,6 @@ public final class Region {
 
     public synchronized int observedChunkCount() {
         return observedChunks.size();
-    }
-
-    public synchronized long[] snapshotObservedChunks() {
-        return observedChunks.toLongArray();
     }
 
     @Override

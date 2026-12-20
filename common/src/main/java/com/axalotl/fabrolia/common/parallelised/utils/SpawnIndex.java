@@ -191,9 +191,8 @@ public final class SpawnIndex {
             if (inVisibleSectionTolerant(level, storage, entity)) {
                 clearStrike(level, entity);
                 SpawnCensus.update(level, entity, null);
-            } else if (strikeForPurge(level, entity)
-                    && purge(level, entity, e -> !inVisibleSectionTolerant(level, storage, e))) {
-                SpawnCensusDiag.onPurgeSections(entity);
+            } else if (strikeForPurge(level, entity)) {
+                purge(level, entity, e -> !inVisibleSectionTolerant(level, storage, e));
             }
         }
     }

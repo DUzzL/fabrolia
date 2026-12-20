@@ -4,9 +4,11 @@ import org.junit.jupiter.api.Test;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
+import com.axalotl.fabrolia.common.testsupport.TestSources;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static com.axalotl.fabrolia.common.testsupport.TestSources.section;
 
 /**
  * Pins every venue that resolves a player's open menu or block-break progress
@@ -18,7 +20,7 @@ final class PlayerRemoteStateWiringTest {
 
     @Test
     void islandAdmissionRefusesAPlayerWithRemoteState() throws Exception {
-        String a5 = source("common/regions/AsyncIslandPlayerTicks.java");
+        String a5 = TestSources.fabroliaSourceOrThrow("common/regions/AsyncIslandPlayerTicks.java");
         String eligible = section(a5, "private static boolean eligible(ServerPlayer player",
                 "private static boolean islandVenueAvailable(");
         int portal = eligible.indexOf("guard.fabrolia$isPortalPending()");
@@ -38,11 +40,7 @@ final class PlayerRemoteStateWiringTest {
 
     @Test
     void mainSyncDrainServesRemotePlayerTreesAsFencedTasks() throws Exception {
-        String scheduler = source("common/regions/RegionScheduler.java");
-        String unbatched = section(scheduler, "if (!MAIN_CLAIM_BATCHING) {",
-                "mainSyncDrainDepth++;");
-        assertTrue(unbatched.contains("runOneMainSync(fenceRemotePlayerState(queued));"),
-                "unbatched drain");
+        String scheduler = TestSources.fabroliaSourceOrThrow("common/regions/RegionScheduler.java");
         String batched = section(scheduler, "private static boolean drainMainSyncBatched(",
                 "buckets.add(mainClaimOwnerOf(queued.entity()), queued);");
         int poll = batched.indexOf("while ((queued = MAIN_SYNC.poll()) != null) {");
@@ -62,7 +60,7 @@ final class PlayerRemoteStateWiringTest {
 
     @Test
     void mainPlayerBodiesEscalateToTheFenceAfterTheirClaim() throws Exception {
-        String scheduler = source("common/regions/RegionScheduler.java");
+        String scheduler = TestSources.fabroliaSourceOrThrow("common/regions/RegionScheduler.java");
         assertTrue(section(scheduler, "private static void runMainSyncEntityTask(MainSyncTask queued)",
                 "private static void runOneMainSync(")
                 .contains("runPlayerTickWithMainClaim(e, queued, null, PlayerRemoteState.FENCE_ENTITY_TICK);"));
@@ -77,7 +75,7 @@ final class PlayerRemoteStateWiringTest {
         assertTrue(test >= 0 && fence > test && plain > fence);
         String claim = section(scheduler, "private static void runWithMainEntityClaim(Entity entity, Runnable body,",
                 "Publishes a failed Main operation into the generation's first-wins fatal slot");
-        assertEquals(2, count(claim, "runClaimedEntityBody(entity, body, remoteStateFence);"),
+        assertEquals(2, TestSources.overlappingOccurrences(claim, "runClaimedEntityBody(entity, body, remoteStateFence);"),
                 "owner-gap body and claimed body");
         int revalidate = claim.indexOf("&& !owner.retired) {");
         int claimed = claim.indexOf("runClaimedEntityBody(entity, body, remoteStateFence);", revalidate);
@@ -87,17 +85,17 @@ final class PlayerRemoteStateWiringTest {
 
     @Test
     void mainListenerTicksUseThePlayerTickClaim() throws Exception {
-        String a5 = source("common/regions/AsyncIslandPlayerTicks.java");
+        String a5 = TestSources.fabroliaSourceOrThrow("common/regions/AsyncIslandPlayerTicks.java");
         String direct = section(a5, "public static void runMainListenerTick(",
                 "private static boolean cancelDirectMainListenerTick(");
         assertTrue(direct.contains("RegionScheduler.runListenerTickWithMainClaim(player, () -> {"));
         assertTrue(!direct.contains("runWithMainEntityClaim("));
         String deferred = section(a5, "lease.execute(() -> RegionScheduler.runListenerTickWithMainClaim(player, () -> {",
-                "public static boolean deferBlockingDisconnect(");
+                "private record DeferredPhysicalDisconnect(");
         assertTrue(deferred.contains("}, null));"));
         // Both listener ticks take the player-tick claim with the listener fence and follow the
         // player into another level (owner crash 2026-12-12 20:40:06).
-        String scheduler = source("common/regions/RegionScheduler.java");
+        String scheduler = TestSources.fabroliaSourceOrThrow("common/regions/RegionScheduler.java");
         assertTrue(section(scheduler, "public static void runListenerTickWithMainClaim(",
                 "private static void runClaimedEntityBody(")
                 .contains("PlayerRemoteState.FENCE_LISTENER_TICK, true);"));
@@ -116,7 +114,7 @@ final class PlayerRemoteStateWiringTest {
 
     @Test
     void menuPacketsTakeTheFenceForARemoteMenu() throws Exception {
-        String mixin = source("common/mixin/server/PlayerInteractionOwnerMixin.java");
+        String mixin = TestSources.fabroliaSourceOrThrow("common/mixin/server/PlayerInteractionOwnerMixin.java");
         for (String handler : new String[]{
                 "fabrolia$ownContainerClick", "fabrolia$ownButtonClick",
                 "fabrolia$ownSelectTrade", "fabrolia$ownPlaceRecipe",
@@ -140,7 +138,7 @@ final class PlayerRemoteStateWiringTest {
 
     @Test
     void menuAnchorIsRecordedWhereTheMenuIsOpenedAndValidated() throws Exception {
-        String player = source("common/mixin/server/ServerPlayerMixin.java");
+        String player = TestSources.fabroliaSourceOrThrow("common/mixin/server/ServerPlayerMixin.java");
         assertTrue(player.contains("com.axalotl.fabrolia.common.regions.PlayerRemoteState.Access {"));
         String open = section(player,
                 "method = \"initMenu(Lnet/minecraft/world/inventory/AbstractContainerMenu;)V\"",
@@ -152,7 +150,7 @@ final class PlayerRemoteStateWiringTest {
         assertTrue(valid.contains("if (valid && menu != this.inventoryMenu) fabrolia$recordMenuAnchor(menu);"));
         String mixins = Files.readString(resource("fabrolia.common.mixins.json"));
         assertTrue(mixins.contains("\"server.ServerPlayerGameModeDestroyAccessor\""));
-        String accessor = source("common/mixin/server/ServerPlayerGameModeDestroyAccessor.java");
+        String accessor = TestSources.fabroliaSourceOrThrow("common/mixin/server/ServerPlayerGameModeDestroyAccessor.java");
         for (String field : new String[]{"isDestroyingBlock", "destroyPos",
                 "hasDelayedDestroy", "delayedDestroyPos"}) {
             assertTrue(accessor.contains("@Accessor(\"" + field + "\")"), field);
@@ -168,7 +166,7 @@ final class PlayerRemoteStateWiringTest {
      */
     @Test
     void topologyGapPublicationSettlesWhenItsPlayerLeftTheLevel() throws Exception {
-        String tracking = source("common/regions/IslandEntityTracking.java");
+        String tracking = TestSources.fabroliaSourceOrThrow("common/regions/IslandEntityTracking.java");
         String publication = section(tracking, "static void finishTopologyGapPublicationOnMain(",
                 "private static boolean topologyGapPublicationLeftLevel(");
         int level = publication.indexOf("net.minecraft.world.level.Level level = player.level();");
@@ -185,7 +183,7 @@ final class PlayerRemoteStateWiringTest {
                 "if (!AsyncIslandPlayerTicks.trackingTopologyGapRetiredLocked(receipt)) return false;", monitor);
         int counted = predicate.indexOf("TOPOLOGY_GAP_LEVEL_SETTLES.increment();", retired);
         assertTrue(same > 0 && monitor > same && retired > monitor && counted > retired);
-        String a5 = source("common/regions/AsyncIslandPlayerTicks.java");
+        String a5 = TestSources.fabroliaSourceOrThrow("common/regions/AsyncIslandPlayerTicks.java");
         String terminal = section(a5, "static boolean trackingTopologyGapRetiredLocked(TrackingTopologyGap receipt) {",
                 "static Boolean trackingTopologyGapPublicationIfReady(");
         assertTrue(terminal.contains("!Thread.holdsLock(receipt.tracker)"));
@@ -193,7 +191,7 @@ final class PlayerRemoteStateWiringTest {
         assertTrue(terminal.contains("== IslandPlayerTurnSession.Phase.DISCONNECTED"));
         assertTrue(terminal.contains("== IslandTrackedEntityAccess.TRACKING_RETIRED);"));
         assertTrue(!terminal.contains("trackingTopologyGap = null"), "a pure read");
-        assertTrue(source("common/regions/PlayerTickOrder.java").contains(
+        assertTrue(TestSources.fabroliaSourceOrThrow("common/regions/PlayerTickOrder.java").contains(
                 "\" d12TopologyGapLevelSettles=\" + IslandEntityTracking.TOPOLOGY_GAP_LEVEL_SETTLES.sum()"));
     }
 
@@ -207,7 +205,7 @@ final class PlayerRemoteStateWiringTest {
      */
     @Test
     void postPhysicsLateCloseEntersItsMainHandoffInItsOwnCut() throws Exception {
-        String a5 = source("common/regions/AsyncIslandPlayerTicks.java");
+        String a5 = TestSources.fabroliaSourceOrThrow("common/regions/AsyncIslandPlayerTicks.java");
         String close = section(a5, "private static void completeRealLateSuccess(",
                 "static final LongAdder LATE_CLOSE_HANDOFFS = new LongAdder();");
         int required = close.indexOf("boolean handoffRequired = terminalHandoffRequiredLocked(");
@@ -216,7 +214,7 @@ final class PlayerRemoteStateWiringTest {
         int receipt = close.indexOf(
                 "receipt = prepareTurnHandoffLocked(pending.state, pending.player);", into);
         assertTrue(required > 0 && branch > required && into > branch && receipt > into);
-        assertEquals(1, count(close, "completeRealLate(pending.permit)"),
+        assertEquals(1, TestSources.overlappingOccurrences(close, "completeRealLate(pending.permit)"),
                 "only the receipt branch terminalizes to ISLAND_READY");
 
         String handoff = section(a5, "private static void closeRealLateIntoMainHandoffLocked(",
@@ -246,7 +244,7 @@ final class PlayerRemoteStateWiringTest {
                 "private static final class LifecycleHandoffBatch");
         assertTrue(!turnReceipt.contains("PendingLate"));
 
-        String session = source("common/regions/IslandPlayerTurnSession.java");
+        String session = TestSources.fabroliaSourceOrThrow("common/regions/IslandPlayerTurnSession.java");
         String prepareLate = section(session,
                 "public Optional<MainHandoff<P>> prepareRealLateMainHandoff(EarlyPermit<P> permit) {",
                 "public boolean acceptMainHandoff(MainHandoff<P> handoff) {");
@@ -256,24 +254,10 @@ final class PlayerRemoteStateWiringTest {
 
         String guard = section(a5, "private static String topologyGapBindingFailuresLocked(",
                 "static void handoffPostPhysicsTrackingGapLocked(");
-        assertEquals(2, count(guard, "phase != IslandPlayerTurnSession.Phase.MAIN_HANDOFF"),
+        assertEquals(2, TestSources.overlappingOccurrences(guard, "phase != IslandPlayerTurnSession.Phase.MAIN_HANDOFF"),
                 "the guard stays strict outside MAIN_HANDOFF");
-        assertTrue(source("common/regions/PlayerTickOrder.java").contains(
+        assertTrue(TestSources.fabroliaSourceOrThrow("common/regions/PlayerTickOrder.java").contains(
                 "\" d12LateCloseHandoffs=\" + AsyncIslandPlayerTicks.LATE_CLOSE_HANDOFFS.sum()"));
-    }
-
-    private static int count(String text, String needle) {
-        int n = 0;
-        for (int i = text.indexOf(needle); i >= 0; i = text.indexOf(needle, i + 1)) n++;
-        return n;
-    }
-
-    private static String section(String text, String startNeedle, String endNeedle) {
-        int start = text.indexOf(startNeedle);
-        int end = text.indexOf(endNeedle, Math.max(0, start + startNeedle.length()));
-        assertTrue(start >= 0 && end > start,
-                () -> "source section not found: " + startNeedle + " .. " + endNeedle);
-        return text.substring(start, end);
     }
 
     private static Path resource(String name) {
@@ -286,18 +270,5 @@ final class PlayerRemoteStateWiringTest {
             root = root.getParent();
         }
         throw new IllegalStateException("cannot locate resource: " + name);
-    }
-
-    private static String source(String relative) throws Exception {
-        Path root = Path.of("").toAbsolutePath();
-        while (root != null) {
-            Path direct = root.resolve("src/main/java/com/axalotl/fabrolia").resolve(relative);
-            Path common = root.resolve("common/src/main/java/com/axalotl/fabrolia")
-                    .resolve(relative);
-            if (Files.isRegularFile(direct)) return Files.readString(direct);
-            if (Files.isRegularFile(common)) return Files.readString(common);
-            root = root.getParent();
-        }
-        throw new IllegalStateException("cannot locate source: " + relative);
     }
 }

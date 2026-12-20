@@ -16,6 +16,7 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.field;
 
 class RegionSchedulerCausalFastPathTest {
 
@@ -161,13 +162,6 @@ class RegionSchedulerCausalFastPathTest {
                 }
             }
         });
-    }
-
-    private static Field field(Class<?> owner, String name)
-            throws ReflectiveOperationException {
-        Field field = owner.getDeclaredField(name);
-        field.setAccessible(true);
-        return field;
     }
 
     private static void await(CountDownLatch latch) {

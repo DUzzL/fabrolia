@@ -283,10 +283,6 @@ public final class AsyncIslandPlayerTicks {
         DROPPED
     }
 
-    private enum MainDisconnectOrigin {
-        DEFERRED_OWNER,
-        PHYSICAL_MAIN
-    }
     private enum ReplayDisposition {
         CONTINUE_ENTITY,
         LIFECYCLE_HANDOFF,
@@ -349,7 +345,6 @@ public final class AsyncIslandPlayerTicks {
          * serialized by the state monitor.
          */
         volatile boolean mainDisconnectPending;
-        MainDisconnectOrigin mainDisconnectOrigin;
         /** State lock: the exact teardown callback retained behind a real player's late slot. */
         DeferredPhysicalDisconnect deferredPhysicalDisconnect;
         /** State lock: from early completion through the late slot (including any Main replay). */
@@ -448,8 +443,6 @@ public final class AsyncIslandPlayerTicks {
         long connSkippedL = Long.MIN_VALUE;
         Runnable connSkippedBody;
         ServerGamePacketListenerImpl connSkippedListener;
-        /** FIX11 c4 (diagnostic), state lock: the session phase the connection tick saw at that skip. */
-        IslandPlayerTurnSession.Phase connSkippedPhase;
         /**
          * FIX11 c4 (item 2), state lock: the tick of the last Main entity ordinal queued for this
          * player (the queuing island's tick, else Main's). While an ordinal is still owed, the entity
@@ -1586,8 +1579,7 @@ public final class AsyncIslandPlayerTicks {
             throw new IllegalStateException("A5 retained-disconnect read without state lock");
         }
         return state.mainDisconnectPending
-                && state.deferredPhysicalDisconnect != null
-                && state.mainDisconnectOrigin == MainDisconnectOrigin.PHYSICAL_MAIN;
+                && state.deferredPhysicalDisconnect != null;
     }
 
     /**
@@ -1631,8 +1623,16 @@ public final class AsyncIslandPlayerTicks {
      *   <li>a physical disconnect retained behind that late half then runs its body; its
      *       published task, if any, finds the body claimed and returns.</li>
      * </ul>
-     * A late half whose drain is not this listener's queued task (a tagged Main command owns it,
-     * or nothing is queued) stays open; the caller reports it.
+     * The listener's own unentered chat commands that wait ahead of that late half move to just
+     * behind it first ({@link #moveCommandsBehindLateHalfAtStopLocked}): only a command's own task
+     * may consume its marker, and that task waits in the server queue, which the stop does not
+     * pump. Vanilla runs a tick before a command sent during it, and runs a command still queued
+     * at the stop only from the stop's save loop after the player was removed, or never. The
+     * commands stay in the FIFO; the disconnect captures them as for any player, and their queued
+     * tasks run them once if vanilla pumps the queue. When the ingress task already ran and
+     * stopped at such a command, the drain it left closed for the command runs here instead.
+     * A late half that still cannot close (nothing drains it, or a Nether transfer's marker or an
+     * active entity ordinal holds the FIFO) stays open; the caller reports it.
      */
     static void settleOwnWorkAtStop(ServerGamePacketListenerImpl listener) {
         if (!(listener instanceof AsyncIslandListenerAccess access)) return;
@@ -1650,16 +1650,63 @@ public final class AsyncIslandPlayerTicks {
                     ? listener : listener.player.getScoreboardName());
         }
         MainIngressTask ingress;
+        boolean drainLeftForCommand;
         synchronized (state) {
+            boolean moved = state.pendingRealLate != null
+                    && moveCommandsBehindLateHalfAtStopLocked(state, listener, state.pendingRealLate);
             ingress = state.pendingRealLate != null ? state.queuedIngressTask : null;
+            // The ingress task already ran and stopped at a moved command: the drain stays
+            // closed for that command's task (mainIngressScheduled), with no task installed.
+            drainLeftForCommand = moved && ingress == null && state.mainIngressScheduled
+                    && state.mainExecutionLeases == 0;
         }
         if (ingress != null) ingress.run();
+        else if (drainLeftForCommand) runFailStopMainTask(() -> drainMainIngress(state, listener));
         DeferredPhysicalDisconnect retained;
         synchronized (state) {
             retained = state.pendingRealLate == null && physicalDisconnectRetainedLocked(state)
                     ? state.deferredPhysicalDisconnect : null;
         }
         if (retained != null) retained.runOnce();
+    }
+
+    /**
+     * Stop settling, state lock: moves the listener's command markers that wait ahead of the
+     * transferred late half {@code pending} to just behind its marker, in their order. Every other
+     * entry keeps its place. Only while the turn is back on Main, no handler of the listener runs
+     * and neither an entity ordinal nor a Nether transfer holds the FIFO (then the late half stays
+     * open, as documented at {@link #settleOwnWorkAtStop}). Returns whether any moved.
+     */
+    private static boolean moveCommandsBehindLateHalfAtStopLocked(
+            PlayerState state, ServerGamePacketListenerImpl listener, PendingLate pending) {
+        InboundPacket marker = pending.mainListenerMarker;
+        if (marker == null || state.listenerGate != listener || state.mainIngressHandlerActive
+                || state.session.view().phase() != IslandPlayerTurnSession.Phase.MAIN
+                || state.activeMainEntityFallback != null || state.mainEntityFallbackPending
+                || state.netherReservation != null) {
+            return false;
+        }
+        java.util.ArrayList<InboundPacket> commands = new java.util.ArrayList<>();
+        java.util.ArrayList<InboundPacket> reordered = new java.util.ArrayList<>(state.mainIngress.size());
+        boolean reached = false;
+        for (InboundPacket inbound : state.mainIngress) {
+            if (inbound == marker) {
+                reached = true;
+                reordered.add(inbound);
+                reordered.addAll(commands);
+            } else if (!reached && AsyncIslandPacketContinuations.isMainCommandPacket(inbound.packet())) {
+                if (inbound.entityOrdinal() || inbound.isRoutedMutation() || inbound.listener() != listener) {
+                    throw new IllegalStateException("A5 stop settling found a corrupt Main command marker");
+                }
+                commands.add(inbound);
+            } else {
+                reordered.add(inbound);
+            }
+        }
+        if (!reached || commands.isEmpty()) return false;
+        state.mainIngress.clear();
+        state.mainIngress.addAll(reordered);
+        return true;
     }
 
     /** ReconfigurationDeparture: true once a Main disconnect of {@code listener} was accepted. Read-only. */
@@ -2332,8 +2379,6 @@ public final class AsyncIslandPlayerTicks {
     }
 
     static final LongAdder MAIN_LATE_TRANSFERS = new LongAdder();
-    static final LongAdder MAIN_LATE_REPLAYS = new LongAdder();
-    static final LongAdder ORDINALS_SKIPPED_BEFORE_LATE_CLOSE = new LongAdder();
     private static final boolean DEBUG_LATE_TRANSFER_LOG =
             Boolean.getBoolean("fabrolia.debugCommands");
 
@@ -2401,7 +2446,6 @@ public final class AsyncIslandPlayerTicks {
                 throw new IllegalStateException("A5 transferred listener lost its exact late slot");
             }
         }
-        MAIN_LATE_REPLAYS.increment();
         if (DEBUG_LATE_TRANSFER_LOG) {
             LOGGER.warn("[softcutlate] owed listener tick of {} runs on {}",
                     pending.listener.player.getScoreboardName(), Thread.currentThread().getName());
@@ -3811,65 +3855,6 @@ public final class AsyncIslandPlayerTicks {
     }
 
     /**
-     * Replaces {@link MinecraftServer#executeBlocking(Runnable)} only when a
-     * disconnect originates inside an authenticated player venue.  Waiting for Main
-     * while an A5 worker holds {@code island.unitClaim} forms a direct cycle with a
-     * concurrent topology/save fence.  Publication remains Main-owned, but the producer never joins it.
-     *
-     * <p>26.4: no production caller. Vanilla's {@code disconnect(DisconnectionDetails)}
-     * no longer calls {@code executeBlocking}; teardown reaches Main through
-     * {@code ServerConnectionListener.tick} once the channel has closed, so the
-     * 26.3 hook that called this method had no target and was removed.
-     */
-    public static boolean deferBlockingDisconnect(
-            ServerGamePacketListenerImpl listener, MinecraftServer server,
-            Runnable disconnect) {
-        Objects.requireNonNull(disconnect, "disconnect");
-        if (server == null) return false;
-        TurnContext context = TURN.get();
-        if (context == null || listener == null || context.player.connection != listener
-                || context.owner.listenerIdentity() != listener
-                || context.state.listenerGate != listener) {
-            return false;
-        }
-        PlayerState state = context.state;
-        IslandPlayerTurnSession.OwnerStamp disconnectOwner = context.owner;
-        synchronized (state) {
-            if (state.mainDisconnectPending) return true;
-            if (state.mainDisconnectOrigin != null) {
-                throw new IllegalStateException(
-                        "A5 idle listener retained a disconnect origin");
-            }
-            state.mainDisconnectOrigin = MainDisconnectOrigin.DEFERRED_OWNER;
-            state.mainDisconnectPending = true;
-            state.eligible = false;
-        }
-        try {
-            server.schedule(new TickTask(server.getTickCount(),
-                    () -> runFailStopMainTask(() -> finishDeferredDisconnectOnMain(
-                            state, listener, server, disconnectOwner, disconnect))));
-            return true;
-        } catch (Throwable publicationFailure) {
-            Throwable failure = publishFatalFailure(publicationFailure);
-            try {
-                synchronized (state) {
-                    if (state.mainDisconnectOrigin
-                            != MainDisconnectOrigin.DEFERRED_OWNER) {
-                        throw new IllegalStateException(
-                                "A5 deferred disconnect rollback lost its origin");
-                    }
-                    state.mainDisconnectOrigin = null;
-                    state.mainDisconnectPending = false;
-                }
-            } catch (Throwable cleanup) {
-                failure = publishFatalFailure(FailStops.mergeFailure(failure, cleanup));
-            }
-            FailStops.rethrow(publishFatalFailure(failure));
-            return true;
-        }
-    }
-
-    /**
      * {@code claimed}: the body is entered once, by its published task or by the server stop's
      * settling ({@link #settleOwnWorkAtStop}); the other one finds it taken and returns.
      */
@@ -3956,8 +3941,7 @@ public final class AsyncIslandPlayerTicks {
                 boolean entered = isEnteredPlayerBodyPhase(phase);
                 if (deferred != null) {
                     if (state.deferredPhysicalDisconnect != deferred || pending != null || entered
-                            || !state.mainDisconnectPending
-                            || state.mainDisconnectOrigin != MainDisconnectOrigin.PHYSICAL_MAIN) {
+                            || !state.mainDisconnectPending) {
                         throw new IllegalStateException("A5 retained disconnect lost its completed late slot");
                     }
                     state.deferredPhysicalDisconnect = null;
@@ -3983,12 +3967,11 @@ public final class AsyncIslandPlayerTicks {
                             && (state.mainIngressHandlerActive
                                 || state.mainIngress.contains(pending.mainListenerMarker));
                     if (pending.listener != listener || !parked && !transferred
-                            || state.mainDisconnectPending || state.mainDisconnectOrigin != null) {
+                            || state.mainDisconnectPending) {
                         throw new IllegalStateException("A5 physical disconnect crossed an unauthenticated late slot");
                     }
                     state.deferredPhysicalDisconnect =
                             new DeferredPhysicalDisconnect(state, listener, server, disconnect);
-                    state.mainDisconnectOrigin = MainDisconnectOrigin.PHYSICAL_MAIN;
                     state.mainDisconnectPending = true;
                     state.eligible = false;
                     scope.skipBody = true;
@@ -4005,21 +3988,11 @@ public final class AsyncIslandPlayerTicks {
                             "A5 live listener retained a terminal disconnect receipt");
                 }
                 if (state.mainDisconnectPending) {
-                    if (deferred == null && state.mainDisconnectOrigin
-                            != MainDisconnectOrigin.DEFERRED_OWNER) {
+                    if (deferred == null) {
                         throw new IllegalStateException(
                                 "A5 physical-Main disconnect was armed twice");
                     }
-                    // A direct physical teardown may win before the previously
-                    // queued owner task. It becomes the one body authority; the
-                    // stale deferred task authenticates this provenance and exits.
-                    state.mainDisconnectOrigin = MainDisconnectOrigin.PHYSICAL_MAIN;
                 } else {
-                    if (state.mainDisconnectOrigin != null) {
-                        throw new IllegalStateException(
-                                "A5 idle listener retained a disconnect origin");
-                    }
-                    state.mainDisconnectOrigin = MainDisconnectOrigin.PHYSICAL_MAIN;
                     state.mainDisconnectPending = true;
                 }
                 state.eligible = false;
@@ -4088,11 +4061,6 @@ public final class AsyncIslandPlayerTicks {
                     }
                     throw new IllegalStateException(
                             "A5 physical-Main disconnect lost its pending receipt");
-                }
-                if (state.mainDisconnectOrigin
-                        != MainDisconnectOrigin.PHYSICAL_MAIN) {
-                    throw new IllegalStateException(
-                            "A5 physical-Main disconnect lost its origin receipt");
                 }
                 if (!terminalizeMainListenerLocked(state, listener)) {
                     // A previously-published handoff closer already owns the only legal
@@ -4207,7 +4175,6 @@ public final class AsyncIslandPlayerTicks {
         if (state.listedIsland == listed) state.listedIsland = null;
         state.terminalDisconnectPlayer = terminalPlayer;
         state.terminalDisconnectListener = listener;
-        state.mainDisconnectOrigin = null;
         state.mainDisconnectPending = false;
         if (!isExactCleanTerminalDisconnectLocked(
                 state, terminalPlayer, listener)) {
@@ -4250,7 +4217,6 @@ public final class AsyncIslandPlayerTicks {
             return false;
         }
         return !state.mainDisconnectPending
-                && state.mainDisconnectOrigin == null
                 && state.deferredPhysicalDisconnect == null
                 && state.pendingRealLate == null
                 && state.mainIngress.isEmpty()
@@ -4391,8 +4357,7 @@ public final class AsyncIslandPlayerTicks {
         IslandPlayerTurnSession.OwnerStamp owner = view.owner();
         DeferredPhysicalDisconnect deferred = state.deferredPhysicalDisconnect;
         if (deferred != null) {
-            return state.mainDisconnectOrigin == MainDisconnectOrigin.PHYSICAL_MAIN
-                    && state.mainDisconnectPending && !state.eligible
+            return state.mainDisconnectPending && !state.eligible
                     && deferred.listener == listener && state.listenerGate == listener
                     && listener instanceof AsyncIslandListenerAccess access
                     && access.fabrolia$asyncIslandPlayerState() == state
@@ -4400,12 +4365,7 @@ public final class AsyncIslandPlayerTicks {
                     && (owner == null || owner.listenerIdentity() == listener)
                     && !state.mainEntityFallbackAdmitted;
         }
-        boolean preBody = state.mainDisconnectOrigin == MainDisconnectOrigin.DEFERRED_OWNER
-                ? view.phase() == IslandPlayerTurnSession.Phase.ISLAND_READY
-                || view.phase() == IslandPlayerTurnSession.Phase.EARLY_RESERVED
-                : state.mainDisconnectOrigin == MainDisconnectOrigin.PHYSICAL_MAIN
-                && isMainHandoffPhase(view.phase());
-        return preBody && state.mainDisconnectPending && !state.eligible
+        return isMainHandoffPhase(view.phase()) && state.mainDisconnectPending && !state.eligible
                 && player != null && listener instanceof AsyncIslandListenerAccess access
                 && access.fabrolia$asyncIslandPlayerState() == state
                 && state.listenerGate == listener
@@ -4417,18 +4377,6 @@ public final class AsyncIslandPlayerTicks {
                 && !state.mainEntityFallbackAdmitted;
     }
 
-    /** The original callback either committed, or its existing physical handoff owns close. */
-    private static boolean deferredDisconnectCallbackOwnsReceiptLocked(
-            PlayerState state, ServerGamePacketListenerImpl listener,
-            IslandPlayerTurnSession.OwnerStamp expectedOwner) {
-        ServerPlayer player = (ServerPlayer) expectedOwner.playerIdentity();
-        IslandPlayerTurnSession.View view = state.session.view();
-        if (view.owner() != null && !view.owner().matchesExactly(expectedOwner)) return false;
-        return isExactCleanTerminalDisconnectLocked(state, player, listener)
-                || state.mainDisconnectOrigin == MainDisconnectOrigin.PHYSICAL_MAIN
-                && isExactPendingPreBodyDisconnectLocked(state, player, listener, view);
-    }
-
     /** Consume one stale registry ordinal only after exact terminal publication. */
     private static boolean consumeExactTerminalPreBodyOrdinalLocked(
             PlayerState state, ServerPlayer player,
@@ -4438,88 +4386,6 @@ public final class AsyncIslandPlayerTicks {
         }
         TERMINAL_PRE_BODY_CANCELLATIONS.increment();
         return true;
-    }
-
-    /** Main task: attempt vanilla callback delivery without joining the channel-close future. */
-    private static void finishDeferredDisconnectOnMain(
-            PlayerState state, ServerGamePacketListenerImpl listener,
-            MinecraftServer server, IslandPlayerTurnSession.OwnerStamp expectedOwner,
-            Runnable disconnect) {
-        if (!RegionalPlayerEntityTicksV2.isPhysicalServerThread(server)) {
-            throw new IllegalStateException("A5 deferred disconnect missed physical Main");
-        }
-        ServerPlayer player = (ServerPlayer) expectedOwner.playerIdentity();
-        synchronized (state) {
-            if (deferredDisconnectCallbackOwnsReceiptLocked(state, listener, expectedOwner)) {
-                return;
-            }
-        }
-        boolean asyncLive = IslandCommands.requiresMainFence();
-        boolean tookFence = asyncLive && IslandCommands.quiesceAllExcept(null);
-        // Diagnostics only: count the all-island fence this disconnect took.
-        if (tookFence) MainFallbackStats.FENCES.increment("deferred player disconnect");
-        if (asyncLive && !tookFence && !IslandCommands.fenceWindowHeld()) {
-            throw new IllegalStateException(
-                    "A5 deferred disconnect could not establish its Main fence");
-        }
-        Throwable failure = null;
-        boolean attemptCallback = true;
-        try {
-            synchronized (state) {
-                // Reauthenticate after quiescence before entering the callable.
-                // Any superseding physical receipt still leaves our fence to release.
-                if (deferredDisconnectCallbackOwnsReceiptLocked(state, listener, expectedOwner)) {
-                    attemptCallback = false;
-                } else {
-                    IslandPlayerTurnSession.View view = state.session.view();
-                    if (state.mainDisconnectOrigin != MainDisconnectOrigin.DEFERRED_OWNER
-                            || !isExactPendingPreBodyDisconnectLocked(state, player, listener, view)
-                            || !view.owner().matchesExactly(expectedOwner)) {
-                        throw new IllegalStateException(
-                                "A5 deferred disconnect lost its listener gate");
-                    }
-                    if (state.mainIngressHandlerActive) {
-                        throw new IllegalStateException(
-                                "A5 disconnect crossed an active Main ingress handler");
-                    }
-                }
-            }
-        } catch (Throwable authenticationFailure) {
-            // The exact consumer still owns mandatory teardown. Select W before
-            // invoking it so an invalid queued receipt cannot expose partial state.
-            failure = publishFatalFailure(authenticationFailure);
-        }
-        if (attemptCallback) {
-            try {
-                disconnect.run();
-            } catch (Throwable teardownFailure) {
-                failure = publishFatalFailure(FailStops.mergeFailure(failure, teardownFailure));
-            }
-        }
-        try {
-            synchronized (state) {
-                IslandPlayerTurnSession.View view = state.session.view();
-                // Connection.handleDisconnection returns while its channel is open.
-                // The send-completion callback can close it just after that return,
-                // so a second channel-open check cannot authenticate this outcome.
-                // Retain the exact pending owner until ordinary onDisconnect runs;
-                // neither a completed attempt nor a closed socket is terminalization.
-                boolean pendingCallback = state.mainDisconnectOrigin == MainDisconnectOrigin.DEFERRED_OWNER
-                        && isExactPendingPreBodyDisconnectLocked(state, player, listener, view)
-                        && view.owner().matchesExactly(expectedOwner);
-                if (!pendingCallback
-                        && !deferredDisconnectCallbackOwnsReceiptLocked(state, listener, expectedOwner)) {
-                    throw new IllegalStateException(
-                            "A5 deferred disconnect lost its exact callback or pending receipt");
-                }
-            }
-        } catch (Throwable cleanup) {
-            failure = publishFatalFailure(FailStops.mergeFailure(failure, cleanup));
-        }
-        if (tookFence) {
-            failure = IslandCommands.releaseAllExcept(failure);
-        }
-        if (failure != null) FailStops.rethrow(publishFatalFailure(failure));
     }
 
     /**
@@ -4724,6 +4590,21 @@ public final class AsyncIslandPlayerTicks {
                 + ", replacementPreBody=" + REPLACEMENT_PRE_BODY_CANCELLATIONS.sum()
                 + ", postPhysicsHandoffs=" + POST_PHYSICS_HANDOFFS.sum()
                 + ", failures=" + FAILURES.sum();
+    }
+
+    /** An island session still owns a player between turns (the frozen-server handoff's trigger). */
+    static boolean anyIslandOwnsPlayer() {
+        for (RegionizedServer rs : RegionScheduler.allAsync()) {
+            for (IslandRegistry.PIsland island : rs.islandRegistry.islands()) {
+                for (PlayerState state : island.playerStates) {
+                    synchronized (state) {
+                        if (state.session.view().phase() == IslandPlayerTurnSession.Phase.ISLAND_READY
+                                && !state.mainDisconnectPending) return true;
+                    }
+                }
+            }
+        }
+        return false;
     }
 
     /** Invalidate cached ownership after an async collapse or explicit gate-off fence. */
@@ -5532,13 +5413,7 @@ public final class AsyncIslandPlayerTicks {
                         .orElseThrow(() -> new IllegalStateException(
                                 "A5 packet cutoff was already consumed"));
         if (packets.isEmpty()) return ReplayDisposition.CONTINUE_ENTITY;
-        // These are already accepted FIFO commands, not effects of the player's next entity body.
-        Region previousEntityBody = RegionWorkerThread.suspendParallelEntityBody();
-        try {
-            return replayReservedPackets(context, packets);
-        } finally {
-            RegionWorkerThread.restoreParallelEntityBody(previousEntityBody);
-        }
+        return replayReservedPackets(context, packets);
     }
 
     private static ReplayDisposition replayReservedPackets(TurnContext context,
@@ -6154,6 +6029,7 @@ public final class AsyncIslandPlayerTicks {
      */
     private static String ineligibleCause(ServerPlayer player, ServerLevel level,
                                           IslandPlayerTurnSession.PlayerKind kind) {
+        if (level.tickRateManager().isFrozen()) return "server frozen";
         if (player.level() != level) return "level changed";
         if (player.isRemoved()) return "removed";
         if (player.isChangingDimension()) return "changing dimension";
@@ -6200,7 +6076,10 @@ public final class AsyncIslandPlayerTicks {
     private static boolean eligible(ServerPlayer player, ServerLevel level,
                                     IslandPlayerTurnSession.PlayerKind kind) {
         PortalProcessor portalProcess = player.portalProcess;
-        if (player.level() != level || player.isRemoved() || player.isChangingDimension()
+        // /tick freeze (steps included): island units run no body while frozen, but vanilla keeps
+        // ticking players; they tick on Main (RegionalPlayerEntityTicksV2.handOffPlayersWhileFrozen).
+        if (level.tickRateManager().isFrozen()
+                || player.level() != level || player.isRemoved() || player.isChangingDimension()
                 || player.getVehicle() != null || !player.getPassengers().isEmpty()
                 || player.getCamera() != player
                 || (portalProcess != null
@@ -6293,7 +6172,6 @@ public final class AsyncIslandPlayerTicks {
         state.connSkippedL = t;
         state.connSkippedBody = body;
         state.connSkippedListener = listener;
-        state.connSkippedPhase = phase;
     }
 
     /** {@link IslandClock#contextTime()} outside an island unit (Main, or a worker between units). */
@@ -6454,7 +6332,6 @@ public final class AsyncIslandPlayerTicks {
         state.connSkippedL = Long.MIN_VALUE;
         state.connSkippedBody = null;
         state.connSkippedListener = null;
-        state.connSkippedPhase = null;
     }
 
     /**
@@ -6571,7 +6448,6 @@ public final class AsyncIslandPlayerTicks {
                 }
                 if (OrderIds.islandsOnMainClock() && pending.mainL == MainClock.tick()
                         && pending.unitL == unitOrMainTick()) {
-                    ORDINALS_SKIPPED_BEFORE_LATE_CLOSE.increment();
                     if (DEBUG_LATE_TRANSFER_LOG) {
                         LOGGER.warn("[softcutlate] {} skipped the entity ordinal of {} before "
                                         + "its old island closed the turn ({})",
@@ -6909,7 +6785,6 @@ public final class AsyncIslandPlayerTicks {
         private final PlayerState state;
         private final ServerPlayer player;
         private volatile int executionState;
-        private Throwable cancellationFailure;
         private Thread publisherThread;
         private volatile boolean inlineAttempt;
 
@@ -6962,7 +6837,6 @@ public final class AsyncIslandPlayerTicks {
         /** Failure-path no-body cancellation; preserves the caller's selected W. */
         private synchronized Throwable cancelPublication(Throwable primary) {
             if (executionState == NEW || executionState == OFFERING) {
-                cancellationFailure = primary;
                 executionState = CANCELLED;
                 return primary;
             }
@@ -8812,7 +8686,6 @@ public final class AsyncIslandPlayerTicks {
                 || state.listenerGate != listener
                 || listener.player != player || player.connection != listener
                 || !state.mainDisconnectPending
-                || state.mainDisconnectOrigin != MainDisconnectOrigin.PHYSICAL_MAIN
                 || state.terminalDisconnectListener != null
                 || state.terminalDisconnectPlayer != null) {
             return false;

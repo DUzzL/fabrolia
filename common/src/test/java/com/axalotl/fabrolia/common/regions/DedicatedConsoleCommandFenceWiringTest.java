@@ -8,23 +8,29 @@ import net.minecraft.util.thread.ReentrantBlockableEventLoop;
 import org.junit.jupiter.api.Test;
 import org.objectweb.asm.ClassReader;
 import org.objectweb.asm.Opcodes;
-import org.objectweb.asm.Type;
 import org.objectweb.asm.tree.AbstractInsnNode;
 import org.objectweb.asm.tree.AnnotationNode;
 import org.objectweb.asm.tree.ClassNode;
 import org.objectweb.asm.tree.FieldInsnNode;
-import org.objectweb.asm.tree.MethodInsnNode;
 import org.objectweb.asm.tree.MethodNode;
 
-import java.io.InputStream;
 import java.util.List;
 import java.util.Map;
+import com.axalotl.fabrolia.common.testsupport.TestAsm;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.annotationValues;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.callCount;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.callIndex;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.fieldCount;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.fieldIndex;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.hasAnnotation;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.opcodeCount;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.requireAnnotation;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.uniqueMethod;
 
 /** Pins the exact 26.2 console and dual-receipt RCON fence topologies. */
 final class DedicatedConsoleCommandFenceWiringTest {
@@ -51,27 +57,23 @@ final class DedicatedConsoleCommandFenceWiringTest {
 
     @Test
     void vanilla262HasOneConsoleInvokeAndASeparateRconInvoke() throws Exception {
-        ClassNode minecraft = readClass(MinecraftServer.class);
+        ClassNode minecraft = TestAsm.readClass(MinecraftServer.class, ClassReader.SKIP_DEBUG | ClassReader.SKIP_FRAMES);
         MethodNode tickChildren = uniqueMethod(minecraft, "tickChildren");
-        assertEquals(1, calls(tickChildren,
-                "net/minecraft/server/MinecraftServer", "tickConnection", "()V"));
+        assertEquals(1, callCount(tickChildren, "net/minecraft/server/MinecraftServer", "tickConnection", "()V"));
 
-        ClassNode server = readClass(DedicatedServer.class);
+        ClassNode server = TestAsm.readClass(DedicatedServer.class, ClassReader.SKIP_DEBUG | ClassReader.SKIP_FRAMES);
         MethodNode tickConnection = uniqueMethod(server, "tickConnection");
         int superTick = callIndex(tickConnection,
                 "net/minecraft/server/MinecraftServer", "tickConnection", "()V");
         int consoleDrain = callIndex(tickConnection,
                 "net/minecraft/server/dedicated/DedicatedServer",
                 "handleConsoleInputs", "()V");
-        assertEquals(1, calls(tickConnection,
-                "net/minecraft/server/dedicated/DedicatedServer",
-                "handleConsoleInputs", "()V"));
+        assertEquals(1, callCount(tickConnection, "net/minecraft/server/dedicated/DedicatedServer", "handleConsoleInputs", "()V"));
         assertTrue(superTick >= 0 && consoleDrain > superTick,
                 "connection/network callbacks and their monitors must finish before console");
         MethodNode console = uniqueMethod(server, "handleConsoleInputs");
         assertEquals("()V", console.desc);
-        assertEquals(1, calls(console, COMMANDS,
-                "performPrefixedCommand", PREFIXED_DESC));
+        assertEquals(1, callCount(console, COMMANDS, "performPrefixedCommand", PREFIXED_DESC));
         assertEquals(0, tickConnection.access & Opcodes.ACC_SYNCHRONIZED);
         assertEquals(0, console.access & Opcodes.ACC_SYNCHRONIZED);
         assertEquals(0, opcodeCount(tickConnection, Opcodes.MONITORENTER)
@@ -80,22 +82,19 @@ final class DedicatedConsoleCommandFenceWiringTest {
                 + opcodeCount(console, Opcodes.MONITOREXIT));
 
         MethodNode rcon = uniqueMethod(server, "lambda$runCommand$0");
-        assertEquals(1, calls(rcon, COMMANDS,
-                "performPrefixedCommand", PREFIXED_DESC),
+        assertEquals(1, callCount(rcon, COMMANDS, "performPrefixedCommand", PREFIXED_DESC),
                 "RCON is a separate topology and cannot borrow the console grant");
     }
 
     @Test
     void vanilla262PinsTheAuthenticatedRconAndCleanMainDrainReceipts()
             throws Exception {
-        MethodNode clientRun = uniqueMethod(readClass(RconClient.class), "run");
+        MethodNode clientRun = uniqueMethod(TestAsm.readClass(RconClient.class, ClassReader.SKIP_DEBUG | ClassReader.SKIP_FRAMES), "run");
         assertEquals("()V", clientRun.desc);
-        assertEquals(1, calls(clientRun,
-                "net/minecraft/server/ServerInterface", "runCommand",
-                "(Ljava/lang/String;)Ljava/lang/String;"),
+        assertEquals(1, callCount(clientRun, "net/minecraft/server/ServerInterface", "runCommand", "(Ljava/lang/String;)Ljava/lang/String;"),
                 "only the authenticated vanilla RCON command edge may offer origin");
 
-        ClassNode dedicated = readClass(DedicatedServer.class);
+        ClassNode dedicated = TestAsm.readClass(DedicatedServer.class, ClassReader.SKIP_DEBUG | ClassReader.SKIP_FRAMES);
         MethodNode runCommand = uniqueMethod(dedicated, "runCommand");
         assertEquals("(Ljava/lang/String;)Ljava/lang/String;", runCommand.desc);
         int prepare = callIndex(runCommand,
@@ -107,9 +106,7 @@ final class DedicatedConsoleCommandFenceWiringTest {
         int response = callIndex(runCommand,
                 "net/minecraft/server/rcon/RconConsoleSource",
                 "getCommandResponse", "()Ljava/lang/String;");
-        assertEquals(1, calls(runCommand,
-                "net/minecraft/server/dedicated/DedicatedServer",
-                "executeBlocking", "(Ljava/lang/Runnable;)V"));
+        assertEquals(1, callCount(runCommand, "net/minecraft/server/dedicated/DedicatedServer", "executeBlocking", "(Ljava/lang/Runnable;)V"));
         assertTrue(prepare >= 0 && executeBlocking > prepare && response > executeBlocking,
                 "runCommand must prepare, synchronously execute its one task, then reply");
         assertEquals(0, runCommand.access & Opcodes.ACC_SYNCHRONIZED);
@@ -118,27 +115,20 @@ final class DedicatedConsoleCommandFenceWiringTest {
 
         MethodNode lambda = uniqueMethod(dedicated, "lambda$runCommand$0");
         assertEquals("(Ljava/lang/String;)V", lambda.desc);
-        assertEquals(1, calls(lambda,
-                "net/minecraft/server/rcon/RconConsoleSource",
-                "createCommandSourceStack",
-                "()Lnet/minecraft/commands/CommandSourceStack;"));
-        assertEquals(1, calls(lambda, COMMANDS,
-                "performPrefixedCommand", PREFIXED_DESC));
+        assertEquals(1, callCount(lambda, "net/minecraft/server/rcon/RconConsoleSource", "createCommandSourceStack", "()Lnet/minecraft/commands/CommandSourceStack;"));
+        assertEquals(1, callCount(lambda, COMMANDS, "performPrefixedCommand", PREFIXED_DESC));
         assertEquals(0, lambda.access & Opcodes.ACC_SYNCHRONIZED);
         assertEquals(0, opcodeCount(lambda, Opcodes.MONITORENTER)
                 + opcodeCount(lambda, Opcodes.MONITOREXIT));
 
-        ClassNode minecraft = readClass(MinecraftServer.class);
+        ClassNode minecraft = TestAsm.readClass(MinecraftServer.class, ClassReader.SKIP_DEBUG | ClassReader.SKIP_FRAMES);
         MethodNode spinRoot = uniqueMethod(minecraft, "lambda$spin$0");
         assertEquals("(Ljava/util/concurrent/atomic/AtomicReference;)V",
                 spinRoot.desc);
-        assertEquals(1, calls(spinRoot,
-                "net/minecraft/server/MinecraftServer", "runServer", "()V"));
+        assertEquals(1, callCount(spinRoot, "net/minecraft/server/MinecraftServer", "runServer", "()V"));
 
         MethodNode runServer = uniqueMethod(minecraft, "runServer");
-        assertEquals(1, calls(runServer,
-                "net/minecraft/server/MinecraftServer",
-                "waitUntilNextTick", "()V"),
+        assertEquals(1, callCount(runServer, "net/minecraft/server/MinecraftServer", "waitUntilNextTick", "()V"),
                 "only the real server loop may offer the top-level wait receipt");
         MethodNode wait = uniqueMethod(minecraft, "waitUntilNextTick");
         int runAllTasks = callIndex(wait,
@@ -146,11 +136,8 @@ final class DedicatedConsoleCommandFenceWiringTest {
         int managedBlock = callIndex(wait,
                 "net/minecraft/server/MinecraftServer", "managedBlock",
                 "(Ljava/util/function/BooleanSupplier;)V");
-        assertEquals(1, calls(wait,
-                "net/minecraft/server/MinecraftServer", "runAllTasks", "()V"));
-        assertEquals(1, calls(wait,
-                "net/minecraft/server/MinecraftServer", "managedBlock",
-                "(Ljava/util/function/BooleanSupplier;)V"));
+        assertEquals(1, callCount(wait, "net/minecraft/server/MinecraftServer", "runAllTasks", "()V"));
+        assertEquals(1, callCount(wait, "net/minecraft/server/MinecraftServer", "managedBlock", "(Ljava/util/function/BooleanSupplier;)V"));
         assertTrue(runAllTasks >= 0 && managedBlock > runAllTasks,
                 "the clean runAllTasks drain precedes the top-level managedBlock drain");
         assertEquals(0, wait.access & Opcodes.ACC_SYNCHRONIZED);
@@ -158,7 +145,7 @@ final class DedicatedConsoleCommandFenceWiringTest {
                 + opcodeCount(wait, Opcodes.MONITOREXIT));
 
         MethodNode doRunTask = uniqueMethod(
-                readClass(ReentrantBlockableEventLoop.class), "doRunTask");
+                TestAsm.readClass(ReentrantBlockableEventLoop.class, ClassReader.SKIP_DEBUG | ClassReader.SKIP_FRAMES), "doRunTask");
         String loop = "net/minecraft/util/thread/ReentrantBlockableEventLoop";
         int taskBody = callIndex(doRunTask,
                 "net/minecraft/util/thread/BlockableEventLoop", "doRunTask",
@@ -177,7 +164,7 @@ final class DedicatedConsoleCommandFenceWiringTest {
         assertEquals(2, fieldCountAfter(doRunTask, taskBody,
                 Opcodes.PUTFIELD, loop, "reentrantCount", "I"));
 
-        MethodNode tickTaskRun = uniqueMethod(readClass(TickTask.class), "run");
+        MethodNode tickTaskRun = uniqueMethod(TestAsm.readClass(TickTask.class, ClassReader.SKIP_DEBUG | ClassReader.SKIP_FRAMES), "run");
         int capturedRunnable = fieldIndex(tickTaskRun, Opcodes.GETFIELD,
                 "net/minecraft/server/TickTask", "runnable",
                 "Ljava/lang/Runnable;");
@@ -186,8 +173,7 @@ final class DedicatedConsoleCommandFenceWiringTest {
         assertEquals(1, fieldCount(tickTaskRun, Opcodes.GETFIELD,
                 "net/minecraft/server/TickTask", "runnable",
                 "Ljava/lang/Runnable;"));
-        assertEquals(1, calls(tickTaskRun,
-                "java/lang/Runnable", "run", "()V"));
+        assertEquals(1, callCount(tickTaskRun, "java/lang/Runnable", "run", "()V"));
         assertTrue(capturedRunnable >= 0 && capturedBody > capturedRunnable,
                 "TickTask must invoke the exact Runnable captured at FIFO publication");
         assertTrue(tickTaskRun.tryCatchBlocks.isEmpty(),
@@ -235,14 +221,13 @@ final class DedicatedConsoleCommandFenceWiringTest {
     @Test
     void dedicatedAndRconClientMixinsPinBothReceiptsAndKeepConsoleExact()
             throws Exception {
-        ClassNode mixin = readClass(MIXIN);
+        ClassNode mixin = TestAsm.readClass(MIXIN, ClassReader.SKIP_DEBUG | ClassReader.SKIP_FRAMES);
 
         MethodNode rconClientEntry = uniqueMethod(mixin,
                 "fabrolia$frameExactRconRunCommand");
         assertPinnedWrapMethod(rconClientEntry,
                 "runCommand(Ljava/lang/String;)Ljava/lang/String;");
-        assertEquals(1, callsNamed(rconClientEntry, RCON_SCOPE,
-                "runDedicatedRconCommandEntry"));
+        assertEquals(1, callCount(rconClientEntry, RCON_SCOPE, "runDedicatedRconCommandEntry"));
         assertCapturedOriginalCalledOnce(mixin, rconClientEntry.name);
 
         MethodNode rconTask = uniqueMethod(mixin,
@@ -256,11 +241,8 @@ final class DedicatedConsoleCommandFenceWiringTest {
         int rawExecuteBlocking = callIndex(rconTask,
                 "com/llamalad7/mixinextras/injector/wrapoperation/Operation",
                 "call");
-        assertEquals(1, callsNamed(rconTask, RCON_SCOPE,
-                "wrapDedicatedRconExecuteTask"));
-        assertEquals(1, callsNamed(rconTask,
-                "com/llamalad7/mixinextras/injector/wrapoperation/Operation",
-                "call"), "the raw executeBlocking Operation must be called once");
+        assertEquals(1, callCount(rconTask, RCON_SCOPE, "wrapDedicatedRconExecuteTask"));
+        assertEquals(1, callCount(rconTask, "com/llamalad7/mixinextras/injector/wrapoperation/Operation", "call"), "the raw executeBlocking Operation must be called once");
         assertTrue(taskWrap >= 0 && rawExecuteBlocking > taskWrap,
                 "wrap the exact Runnable, then invoke vanilla executeBlocking once");
 
@@ -268,8 +250,7 @@ final class DedicatedConsoleCommandFenceWiringTest {
                 "fabrolia$frameExactRconLambda");
         assertPinnedWrapMethod(rconLambdaEntry,
                 "lambda$runCommand$0(Ljava/lang/String;)V");
-        assertEquals(1, callsNamed(rconLambdaEntry, RCON_SCOPE,
-                "runDedicatedRconLambdaEntry"));
+        assertEquals(1, callCount(rconLambdaEntry, RCON_SCOPE, "runDedicatedRconLambdaEntry"));
         assertCapturedOriginalCalledOnce(mixin, rconLambdaEntry.name);
 
         MethodNode rconCommand = uniqueMethod(mixin,
@@ -278,32 +259,25 @@ final class DedicatedConsoleCommandFenceWiringTest {
                 "lambda$runCommand$0(Ljava/lang/String;)V",
                 "Lnet/minecraft/commands/Commands;performPrefixedCommand"
                         + PREFIXED_DESC);
-        assertEquals(1, callsNamed(rconCommand, RCON_SCOPE,
-                "runDedicatedRconPrefixedCommand"));
+        assertEquals(1, callCount(rconCommand, RCON_SCOPE, "runDedicatedRconPrefixedCommand"));
         assertCapturedOriginalCalledOnce(mixin, rconCommand.name);
 
         MethodNode tickEntry = uniqueMethod(mixin,
                 "fabrolia$frameExactTickConnectionEntry");
         assertPinnedWrapMethod(tickEntry, "tickConnection()V");
-        assertEquals(1, calls(tickEntry, SCOPE,
-                "runDedicatedTickConnectionEntry",
-                "(Ljava/lang/Object;Ljava/lang/Runnable;)V"));
+        assertEquals(1, callCount(tickEntry, SCOPE, "runDedicatedTickConnectionEntry", "(Ljava/lang/Object;Ljava/lang/Runnable;)V"));
         assertCapturedOriginalCalledOnce(mixin, tickEntry.name);
         MethodNode drainHandler = uniqueMethod(mixin,
                 "fabrolia$markExactConsoleInputDrain");
         assertPinnedWrapOperation(drainHandler, "tickConnection()V",
                 "Lnet/minecraft/server/dedicated/DedicatedServer;"
                         + "handleConsoleInputs()V");
-        assertEquals(1, calls(drainHandler, SCOPE,
-                "runDedicatedConsoleInputs",
-                "(Ljava/lang/Object;Ljava/lang/Runnable;)V"));
+        assertEquals(1, callCount(drainHandler, SCOPE, "runDedicatedConsoleInputs", "(Ljava/lang/Object;Ljava/lang/Runnable;)V"));
         assertCapturedOriginalCalledOnce(mixin, drainHandler.name);
         MethodNode drainEntry = uniqueMethod(mixin,
                 "fabrolia$frameExactConsoleInputEntry");
         assertPinnedWrapMethod(drainEntry, "handleConsoleInputs()V");
-        assertEquals(1, calls(drainEntry, SCOPE,
-                "runDedicatedConsoleInputsEntry",
-                "(Ljava/lang/Object;Ljava/lang/Runnable;)V"));
+        assertEquals(1, callCount(drainEntry, SCOPE, "runDedicatedConsoleInputsEntry", "(Ljava/lang/Object;Ljava/lang/Runnable;)V"));
         assertCapturedOriginalCalledOnce(mixin, drainEntry.name);
 
         MethodNode handler = uniqueMethod(mixin,
@@ -311,57 +285,34 @@ final class DedicatedConsoleCommandFenceWiringTest {
         assertPinnedWrapOperation(handler, "handleConsoleInputs()V",
                 "Lnet/minecraft/commands/Commands;performPrefixedCommand"
                         + PREFIXED_DESC);
-        assertEquals(1, calls(handler, SCOPE,
-                "runDedicatedConsolePrefixedCommand",
-                "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;"
+        assertEquals(1, callCount(handler, SCOPE, "runDedicatedConsolePrefixedCommand", "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;"
                         + "Ljava/lang/Object;"
                         + "Ljava/lang/Runnable;)V"));
         assertCapturedOriginalCalledOnce(mixin, handler.name);
-        assertEquals(8, mixin.methods.stream().mapToInt(method -> callsNamed(
-                method, "com/llamalad7/mixinextras/injector/wrapoperation/Operation",
-                "call")).sum(), "both console and RCON bodies remain exact-once");
+        assertEquals(8, mixin.methods.stream().mapToInt(method -> callCount(method, "com/llamalad7/mixinextras/injector/wrapoperation/Operation", "call")).sum(), "both console and RCON bodies remain exact-once");
         assertEquals(4, annotationCount(mixin,
                 "Lcom/llamalad7/mixinextras/injector/wrapmethod/WrapMethod;"));
         assertEquals(4, annotationCount(mixin,
                 "Lcom/llamalad7/mixinextras/injector/wrapoperation/WrapOperation;"));
 
-        ClassNode clientMixin = readClass(RCON_CLIENT_MIXIN);
+        ClassNode clientMixin = TestAsm.readClass(RCON_CLIENT_MIXIN, ClassReader.SKIP_DEBUG | ClassReader.SKIP_FRAMES);
         MethodNode clientHandler = uniqueMethod(clientMixin,
                 "fabrolia$markExactRconClientCommand");
         assertPinnedWrapOperation(clientHandler, "run()V",
                 "Lnet/minecraft/server/ServerInterface;"
                         + "runCommand(Ljava/lang/String;)Ljava/lang/String;");
-        assertEquals(1, callsNamed(clientHandler, RCON_SCOPE,
-                "runRconClientCommand"));
+        assertEquals(1, callCount(clientHandler, RCON_SCOPE, "runRconClientCommand"));
         assertOriginalCalledOnce(clientHandler);
         assertCapturedOriginalCalledOnce(clientMixin, clientHandler.name);
-        assertEquals(2, clientMixin.methods.stream().mapToInt(method -> callsNamed(
-                method,
-                "com/llamalad7/mixinextras/injector/wrapoperation/Operation",
-                "call")).sum(), "the dedicated and non-dedicated branches each preserve "
+        assertEquals(2, clientMixin.methods.stream().mapToInt(method -> callCount(method, "com/llamalad7/mixinextras/injector/wrapoperation/Operation", "call")).sum(), "the dedicated and non-dedicated branches each preserve "
                         + "their single original callsite");
         assertEquals(1, annotationCount(clientMixin,
                 "Lcom/llamalad7/mixinextras/injector/wrapoperation/WrapOperation;"));
     }
 
 
-    private static AnnotationNode annotation(MethodNode method, String desc) {
-        if (method.visibleAnnotations != null) {
-            for (AnnotationNode value : method.visibleAnnotations) {
-                if (value.desc.equals(desc)) return value;
-            }
-        }
-        if (method.invisibleAnnotations != null) {
-            for (AnnotationNode value : method.invisibleAnnotations) {
-                if (value.desc.equals(desc)) return value;
-            }
-        }
-        throw new AssertionError("annotation not found: " + desc);
-    }
-
     private static void assertPinnedWrapMethod(MethodNode method, String target) {
-        AnnotationNode wrap = annotation(method,
-                "Lcom/llamalad7/mixinextras/injector/wrapmethod/WrapMethod;");
+        AnnotationNode wrap = requireAnnotation(method, "Lcom/llamalad7/mixinextras/injector/wrapmethod/WrapMethod;");
         Map<String, Object> values = annotationValues(wrap);
         assertEquals(List.of(target), values.get("method"));
         assertEquals(1, values.get("require"));
@@ -370,8 +321,7 @@ final class DedicatedConsoleCommandFenceWiringTest {
 
     private static void assertPinnedWrapOperation(
             MethodNode method, String targetMethod, String targetInvoke) {
-        AnnotationNode wrap = annotation(method,
-                "Lcom/llamalad7/mixinextras/injector/wrapoperation/WrapOperation;");
+        AnnotationNode wrap = requireAnnotation(method, "Lcom/llamalad7/mixinextras/injector/wrapoperation/WrapOperation;");
         Map<String, Object> values = annotationValues(wrap);
         assertEquals(List.of(targetMethod), values.get("method"));
         assertEquals(1, values.get("require"));
@@ -385,9 +335,7 @@ final class DedicatedConsoleCommandFenceWiringTest {
     }
 
     private static void assertOriginalCalledOnce(MethodNode method) {
-        assertEquals(1, callsNamed(method,
-                "com/llamalad7/mixinextras/injector/wrapoperation/Operation",
-                "call"), method.name + " must enter its original body exactly once");
+        assertEquals(1, callCount(method, "com/llamalad7/mixinextras/injector/wrapoperation/Operation", "call"), method.name + " must enter its original body exactly once");
     }
 
     private static void assertCapturedOriginalCalledOnce(
@@ -407,101 +355,6 @@ final class DedicatedConsoleCommandFenceWiringTest {
                     || hasAnnotation(method.invisibleAnnotations, desc)) count++;
         }
         return count;
-    }
-
-    private static boolean hasAnnotation(
-            List<AnnotationNode> annotations, String desc) {
-        if (annotations == null) return false;
-        for (AnnotationNode annotation : annotations) {
-            if (annotation.desc.equals(desc)) return true;
-        }
-        return false;
-    }
-
-    private static Map<String, Object> annotationValues(AnnotationNode annotation) {
-        java.util.HashMap<String, Object> values = new java.util.HashMap<>();
-        if (annotation.values == null) return values;
-        for (int i = 0; i < annotation.values.size(); i += 2) {
-            values.put((String) annotation.values.get(i),
-                    annotation.values.get(i + 1));
-        }
-        return values;
-    }
-
-    private static MethodNode uniqueMethod(ClassNode owner, String name) {
-        List<MethodNode> methods = owner.methods.stream()
-                .filter(method -> method.name.equals(name)).toList();
-        assertEquals(1, methods.size(), owner.name + "." + name);
-        return methods.getFirst();
-    }
-
-    private static int calls(MethodNode method, String owner,
-                             String name, String desc) {
-        int count = 0;
-        for (AbstractInsnNode instruction : method.instructions) {
-            if (instruction instanceof MethodInsnNode call
-                    && call.owner.equals(owner) && call.name.equals(name)
-                    && call.desc.equals(desc)) count++;
-        }
-        return count;
-    }
-
-    private static int callsNamed(MethodNode method, String owner, String name) {
-        int count = 0;
-        for (AbstractInsnNode instruction : method.instructions) {
-            if (instruction instanceof MethodInsnNode call
-                    && call.owner.equals(owner) && call.name.equals(name)) count++;
-        }
-        return count;
-    }
-
-    private static int callIndex(MethodNode method, String owner, String name) {
-        int index = 0;
-        for (AbstractInsnNode instruction : method.instructions) {
-            if (instruction instanceof MethodInsnNode call
-                    && call.owner.equals(owner) && call.name.equals(name)) return index;
-            index++;
-        }
-        return -1;
-    }
-
-    private static int callIndex(MethodNode method, String owner,
-                                 String name, String desc) {
-        int index = 0;
-        for (AbstractInsnNode instruction : method.instructions) {
-            if (instruction instanceof MethodInsnNode call
-                    && call.owner.equals(owner) && call.name.equals(name)
-                    && call.desc.equals(desc)) return index;
-            index++;
-        }
-        return -1;
-    }
-
-    private static int opcodeCount(MethodNode method, int opcode) {
-        int count = 0;
-        for (AbstractInsnNode instruction : method.instructions) {
-            if (instruction.getOpcode() == opcode) count++;
-        }
-        return count;
-    }
-
-    private static int fieldCount(MethodNode method, int opcode, String owner,
-                                  String name, String desc) {
-        return fieldCountBetween(method, 0, method.instructions.size(), opcode,
-                owner, name, desc);
-    }
-
-    private static int fieldIndex(MethodNode method, int opcode, String owner,
-                                  String name, String desc) {
-        int index = 0;
-        for (AbstractInsnNode instruction : method.instructions) {
-            if (instruction instanceof FieldInsnNode field
-                    && field.getOpcode() == opcode
-                    && field.owner.equals(owner) && field.name.equals(name)
-                    && field.desc.equals(desc)) return index;
-            index++;
-        }
-        return -1;
     }
 
     private static int fieldCountBefore(
@@ -533,28 +386,5 @@ final class DedicatedConsoleCommandFenceWiringTest {
         return count;
     }
 
-
-    private static ClassNode readClass(Class<?> type) throws Exception {
-        String resource = "/" + Type.getInternalName(type) + ".class";
-        try (InputStream input = type.getResourceAsStream(resource)) {
-            assertNotNull(input, resource);
-            return read(input.readAllBytes());
-        }
-    }
-
-    private static ClassNode readClass(String internalName) throws Exception {
-        try (InputStream input = DedicatedConsoleCommandFenceWiringTest.class
-                .getClassLoader().getResourceAsStream(internalName + ".class")) {
-            assertNotNull(input, internalName);
-            return read(input.readAllBytes());
-        }
-    }
-
-    private static ClassNode read(byte[] bytes) {
-        ClassNode result = new ClassNode();
-        new ClassReader(bytes).accept(result,
-                ClassReader.SKIP_DEBUG | ClassReader.SKIP_FRAMES);
-        return result;
-    }
 
 }

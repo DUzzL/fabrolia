@@ -4,7 +4,6 @@ import com.axalotl.fabrolia.common.mixin.world.ServerLevelMixin;
 import org.junit.jupiter.api.Test;
 import org.objectweb.asm.ClassReader;
 import org.objectweb.asm.Opcodes;
-import org.objectweb.asm.tree.AnnotationNode;
 import org.objectweb.asm.tree.ClassNode;
 import org.objectweb.asm.tree.MethodNode;
 
@@ -18,6 +17,7 @@ import java.util.List;
 import java.util.zip.ZipFile;
 
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.hasAnnotation;
 
 /**
  * Reproduces MixinApplicatorStandard.checkMethodVisibility for every compiled
@@ -92,11 +92,5 @@ final class MixinStaticMethodVisibilityTest {
                         + method.name + method.desc);
             }
         }
-    }
-
-    private static boolean hasAnnotation(List<AnnotationNode> annotations,
-                                         String descriptor) {
-        return annotations != null
-                && annotations.stream().anyMatch(annotation -> descriptor.equals(annotation.desc));
     }
 }

@@ -2,7 +2,6 @@ package com.axalotl.fabrolia.common.regions;
 
 import net.minecraft.server.level.ServerPlayer;
 import java.util.Objects;
-import java.util.concurrent.atomic.LongAdder;
 
 /**
  * Owner-lane hand-off for Carpet's {@code /player} mutations.
@@ -28,7 +27,6 @@ public final class CarpetPlayerMutationRouter {
 
     private static final String CARPET_FAKE = "carpet.patches.EntityPlayerMPFake";
 
-    static final LongAdder ROUTED = new LongAdder();
     private CarpetPlayerMutationRouter() {}
 
     /**
@@ -41,10 +39,8 @@ public final class CarpetPlayerMutationRouter {
         if (!supportedExactClass(player)) return false;
 
         RoutedMutation routed = new RoutedMutation(player, mutation, operation);
-        if (!AsyncIslandPlayerTicks.enqueueRoutedMutation(
-                player, operation, routed::run)) return false;
-        ROUTED.increment();
-        return true;
+        return AsyncIslandPlayerTicks.enqueueRoutedMutation(
+                player, operation, routed::run);
     }
 
     /** Runs only after A5 dequeues this exact FIFO entry on physical Main. */

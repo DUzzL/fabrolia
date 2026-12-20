@@ -2,21 +2,19 @@ package com.axalotl.fabrolia.common.mixin.entity.spawn;
 
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
-import org.objectweb.asm.ClassReader;
-import org.objectweb.asm.tree.AbstractInsnNode;
 import org.objectweb.asm.tree.ClassNode;
-import org.objectweb.asm.tree.MethodInsnNode;
 import org.objectweb.asm.tree.MethodNode;
 
 import java.io.IOException;
-import java.io.InputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.Paths;
 
 import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.hasCall;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.method;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.readResource;
+import static com.axalotl.fabrolia.common.testsupport.TestSources.findSource;
 
 /**
  * Task #32 endgame pins: the per-candidate local-cap recheck (which starved
@@ -42,52 +40,15 @@ class SpawnLocalCapReservationPinTest {
     private static final String SPAWN_STATE = "net/minecraft/world/level/NaturalSpawner$SpawnState";
     private static final String NATURAL_SPAWNER = "net/minecraft/world/level/NaturalSpawner";
 
-    private static Path findSource(String rel) {
-        Path p = Paths.get("").toAbsolutePath();
-        for (int i = 0; i < 6 && p != null; i++, p = p.getParent()) {
-            Path direct = p.resolve(rel);
-            if (Files.exists(direct)) return direct;
-            Path viaCommon = p.resolve("common").resolve(rel);
-            if (Files.exists(viaCommon)) return viaCommon;
-        }
-        return null;
-    }
-
-    private static ClassNode load(String classResource) throws IOException {
-        ClassNode node = new ClassNode();
-        try (InputStream in = SpawnLocalCapReservationPinTest.class.getResourceAsStream(classResource)) {
-            assertNotNull(in, classResource + " must be on the test classpath");
-            new ClassReader(in).accept(node, 0);
-        }
-        return node;
-    }
-
-    private static MethodNode method(ClassNode node, String name) {
-        return node.methods.stream().filter(m -> m.name.equals(name)).findFirst()
-                .orElseThrow(() -> new AssertionError("no method " + name + " on " + node.name));
-    }
-
-    private static boolean callsMethod(MethodNode m, String owner, String name, String desc) {
-        for (AbstractInsnNode insn = m.instructions.getFirst(); insn != null; insn = insn.getNext()) {
-            if (insn instanceof MethodInsnNode mi
-                    && mi.owner.equals(owner) && mi.name.equals(name) && mi.desc.equals(desc)) {
-                return true;
-            }
-        }
-        return false;
-    }
-
     @Test
     void vanillaSeamsTheWrapsBindToStillExist() throws IOException {
-        ClassNode ns = load("/net/minecraft/world/level/NaturalSpawner.class");
+        ClassNode ns = readResource("/net/minecraft/world/level/NaturalSpawner.class");
         MethodNode spawnForChunk = method(ns, "spawnForChunk");
 
-        assertTrue(callsMethod(spawnForChunk, SPAWN_STATE, "canSpawnForCategoryLocal",
-                        "(Lnet/minecraft/world/entity/MobCategory;Lnet/minecraft/world/level/ChunkPos;)Z"),
+        assertTrue(hasCall(spawnForChunk, SPAWN_STATE, "canSpawnForCategoryLocal", "(Lnet/minecraft/world/entity/MobCategory;Lnet/minecraft/world/level/ChunkPos;)Z"),
                 "spawnForChunk must still approve per (chunk, category) via canSpawnForCategoryLocal "
                         + "— the fused approve+reserve wrap binds here");
-        assertTrue(callsMethod(spawnForChunk, NATURAL_SPAWNER, "spawnCategoryForChunk",
-                        "(Lnet/minecraft/world/entity/MobCategory;Lnet/minecraft/server/level/ServerLevel;"
+        assertTrue(hasCall(spawnForChunk, NATURAL_SPAWNER, "spawnCategoryForChunk", "(Lnet/minecraft/world/entity/MobCategory;Lnet/minecraft/server/level/ServerLevel;"
                                 + "Lnet/minecraft/world/level/chunk/LevelChunk;"
                                 + "Lnet/minecraft/world/level/NaturalSpawner$SpawnPredicate;"
                                 + "Lnet/minecraft/world/level/NaturalSpawner$AfterSpawnCallback;)V"),

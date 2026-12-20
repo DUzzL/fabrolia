@@ -1,17 +1,14 @@
 package com.axalotl.fabrolia.common.regions;
 
 import org.junit.jupiter.api.Test;
-import org.objectweb.asm.ClassReader;
 import org.objectweb.asm.Opcodes;
 import org.objectweb.asm.tree.AbstractInsnNode;
 import org.objectweb.asm.tree.AnnotationNode;
 import org.objectweb.asm.tree.ClassNode;
 import org.objectweb.asm.tree.FieldInsnNode;
 import org.objectweb.asm.tree.IntInsnNode;
-import org.objectweb.asm.tree.MethodInsnNode;
 import org.objectweb.asm.tree.MethodNode;
 
-import java.io.InputStream;
 import java.lang.reflect.Field;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -23,6 +20,22 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.annotation;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.annotationValue;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.callCount;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.callCountByName;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.callIndex;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.callIndexAfter;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.fieldCount;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.fieldIndex;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.fieldIndexAfter;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.firstAnnotationValue;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.method;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.opcodeCount;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.opcodeIndexAfter;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.previousReal;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.readClass;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.typeCount;
 
 /** Bytecode pins for the TNT/full-chunk stale-snapshot publication fix. */
 class ChunkFullSnapshotEnqueueFenceWiringTest {
@@ -146,16 +159,16 @@ class ChunkFullSnapshotEnqueueFenceWiringTest {
         assertNotNull(at);
         assertEquals(AT, at.desc);
         assertEquals("RETURN", annotationValue(at, "value"));
-        assertEquals(1, typeAllocationCount(init, FENCE),
+        assertEquals(1, typeCount(init, Opcodes.NEW, FENCE),
                 "the target constructor must explicitly initialize one fence");
         assertEquals(1, fieldCount(init, Opcodes.PUTFIELD, MIXIN,
                 "fabrolia$writeFence"));
         assertEquals(1, mixin.methods.stream().mapToInt(candidate ->
-                        typeAllocationCount(candidate, FENCE)).sum(),
+                        typeCount(candidate, Opcodes.NEW, FENCE)).sum(),
                 "only the exact constructor handler may allocate a fence");
         MethodNode accessor = method(mixin, "fabrolia$writeFence",
                 "()L" + FENCE + ";");
-        assertEquals(0, typeAllocationCount(accessor, FENCE),
+        assertEquals(0, typeCount(accessor, Opcodes.NEW, FENCE),
                 "the fail-closed accessor must never lazily allocate a fence");
 
         MethodNode generation = method(mixin, "fabrolia$writeGen");
@@ -527,94 +540,6 @@ class ChunkFullSnapshotEnqueueFenceWiringTest {
                 "authoritative lifecycle route must complete before vanilla cancellation");
     }
 
-    private static AnnotationNode annotation(MethodNode method, String desc) {
-        if (method.visibleAnnotations != null) {
-            for (AnnotationNode annotation : method.visibleAnnotations) {
-                if (desc.equals(annotation.desc)) return annotation;
-            }
-        }
-        if (method.invisibleAnnotations != null) {
-            for (AnnotationNode annotation : method.invisibleAnnotations) {
-                if (desc.equals(annotation.desc)) return annotation;
-            }
-        }
-        return null;
-    }
-
-    private static Object annotationValue(AnnotationNode annotation, String key) {
-        if (annotation == null || annotation.values == null) return null;
-        for (int i = 0; i + 1 < annotation.values.size(); i += 2) {
-            if (key.equals(annotation.values.get(i))) return annotation.values.get(i + 1);
-        }
-        return null;
-    }
-
-    private static AnnotationNode firstAnnotationValue(AnnotationNode annotation,
-                                                       String key) {
-        Object value = annotationValue(annotation, key);
-        if (value instanceof AnnotationNode nested) return nested;
-        if (value instanceof List<?> list && !list.isEmpty()
-                && list.getFirst() instanceof AnnotationNode nested) return nested;
-        return null;
-    }
-
-    private static MethodNode method(ClassNode owner, String name) {
-        return owner.methods.stream().filter(candidate -> name.equals(candidate.name))
-                .findFirst().orElseThrow(() -> new AssertionError(
-                        "missing method " + owner.name + "." + name));
-    }
-
-    private static MethodNode method(ClassNode owner, String name, String desc) {
-        return owner.methods.stream().filter(candidate -> name.equals(candidate.name)
-                        && desc.equals(candidate.desc))
-                .findFirst().orElseThrow(() -> new AssertionError(
-                        "missing method " + owner.name + "." + name + desc));
-    }
-
-    private static int callCount(MethodNode method, String owner, String name) {
-        int count = 0;
-        for (AbstractInsnNode instruction : method.instructions) {
-            if (instruction instanceof MethodInsnNode call
-                    && owner.equals(call.owner) && name.equals(call.name)) count++;
-        }
-        return count;
-    }
-
-    private static int callCountByName(MethodNode method, String name) {
-        int count = 0;
-        for (AbstractInsnNode instruction : method.instructions) {
-            if (instruction instanceof MethodInsnNode call
-                    && name.equals(call.name)) count++;
-        }
-        return count;
-    }
-
-    private static int callIndex(MethodNode method, String owner, String name) {
-        return callIndexAfter(method, owner, name, -1);
-    }
-
-    private static int callIndexAfter(MethodNode method, String owner, String name,
-                                      int after) {
-        int index = 0;
-        for (AbstractInsnNode instruction : method.instructions) {
-            if (index > after && instruction instanceof MethodInsnNode call
-                    && owner.equals(call.owner) && name.equals(call.name)) return index;
-            index++;
-        }
-        return -1;
-    }
-
-    private static int fieldCount(MethodNode method, int opcode,
-                                  String owner, String name) {
-        int count = 0;
-        for (AbstractInsnNode instruction : method.instructions) {
-            if (instruction instanceof FieldInsnNode field
-                    && field.getOpcode() == opcode && owner.equals(field.owner)
-                    && name.equals(field.name)) count++;
-        }
-        return count;
-    }
-
     private static int fieldCountByName(MethodNode method, String name) {
         int count = 0;
         for (AbstractInsnNode instruction : method.instructions) {
@@ -622,68 +547,5 @@ class ChunkFullSnapshotEnqueueFenceWiringTest {
                     && name.equals(field.name)) count++;
         }
         return count;
-    }
-
-    private static int fieldIndex(MethodNode method, int opcode,
-                                  String owner, String name) {
-        return fieldIndexAfter(method, opcode, owner, name, -1);
-    }
-
-    private static int fieldIndexAfter(MethodNode method, int opcode,
-                                       String owner, String name, int after) {
-        int index = 0;
-        for (AbstractInsnNode instruction : method.instructions) {
-            if (index > after && instruction instanceof FieldInsnNode field
-                    && field.getOpcode() == opcode && owner.equals(field.owner)
-                    && name.equals(field.name)) return index;
-            index++;
-        }
-        return -1;
-    }
-
-    private static int typeAllocationCount(MethodNode method, String internalName) {
-        int count = 0;
-        for (AbstractInsnNode instruction : method.instructions) {
-            if (instruction.getOpcode() == Opcodes.NEW
-                    && instruction instanceof org.objectweb.asm.tree.TypeInsnNode type
-                    && internalName.equals(type.desc)) count++;
-        }
-        return count;
-    }
-
-    private static int opcodeCount(MethodNode method, int opcode) {
-        int count = 0;
-        for (AbstractInsnNode instruction : method.instructions) {
-            if (instruction.getOpcode() == opcode) count++;
-        }
-        return count;
-    }
-
-    private static int opcodeIndexAfter(MethodNode method, int opcode, int after) {
-        int index = 0;
-        for (AbstractInsnNode instruction : method.instructions) {
-            if (index > after && instruction.getOpcode() == opcode) return index;
-            index++;
-        }
-        return -1;
-    }
-
-    private static AbstractInsnNode previousReal(AbstractInsnNode instruction) {
-        for (AbstractInsnNode previous = instruction == null ? null
-                : instruction.getPrevious(); previous != null;
-             previous = previous.getPrevious()) {
-            if (previous.getOpcode() >= 0) return previous;
-        }
-        return null;
-    }
-
-    private static ClassNode readClass(String internalName) throws Exception {
-        try (InputStream input = ChunkFullSnapshotEnqueueFenceWiringTest.class
-                .getClassLoader().getResourceAsStream(internalName + ".class")) {
-            assertNotNull(input, "missing compiled class " + internalName);
-            ClassNode type = new ClassNode();
-            new ClassReader(input).accept(type, 0);
-            return type;
-        }
     }
 }

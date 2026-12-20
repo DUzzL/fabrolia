@@ -82,11 +82,15 @@ public final class IslandTickUnit {
      * the pacer then polls under its own envelope).
      */
     public static final class AttemptReceipt {
+        /** {@link #frontierHoldRebuild} of an attempt that was no frontier HOLD. */
+        static final long NO_FRONTIER_HOLD = Long.MIN_VALUE;
+
         private final java.util.concurrent.atomic.AtomicBoolean terminal =
                 new java.util.concurrent.atomic.AtomicBoolean();
         private volatile AttemptOutcome outcome;
         private volatile long fromLogicalTick = Long.MIN_VALUE;
         private volatile long toLogicalTick = Long.MIN_VALUE;
+        private volatile long frontierHoldRebuild = NO_FRONTIER_HOLD;
         private volatile Throwable failure;
         private volatile TemporalControl.Pacer watcher;
 
@@ -113,6 +117,20 @@ public final class IslandTickUnit {
 
         long toLogicalTick() {
             return toLogicalTick;
+        }
+
+        /**
+         * The level's {@code RegionizedServer.topologyRebuilds} a frontier HOLD of this attempt read
+         * before it held (the rebuild it waits for is the next one), or {@link #NO_FRONTIER_HOLD}.
+         * Read after {@link #outcome}, which publishes it.
+         */
+        long frontierHoldRebuild() {
+            return frontierHoldRebuild;
+        }
+
+        /** Inside the HOLD commit, before {@link #commitOutcome}: fixed write only. */
+        void noteFrontierHold(long rebuildsSeen) {
+            frontierHoldRebuild = rebuildsSeen;
         }
 
         Throwable failureOrNull() {
@@ -597,6 +615,9 @@ public final class IslandTickUnit {
         private boolean bodyStarted;
         private boolean captureOpen;
         private boolean scheduledHold;
+        /** The HOLD is the frontier hold for Main's pending rebuild, at this rebuild count. */
+        private boolean frontierHeld;
+        private long frontierHeldRebuild;
         private boolean bodyCompleted;
         private long start;
         private long lAtStart;
@@ -863,9 +884,15 @@ public final class IslandTickUnit {
             // A freshly populated halo without its write margin holds the
             // complete unit at this L until Main's pending rebuild closes
             // the frontier (audit X-03), as scheduled ticks already did.
+            // No rebuild runs under this unit's claim (a rebuild quiesces every island), so the
+            // count names the rebuild this hold waits for: Main's lead wait and landing scan take
+            // the island as held until the count moves (MainClock.heldForRebuild).
+            long rebuildsSeen = rs.topologyRebuilds;
             boolean frontierHold = globalSprintRequest == null
                     && rs.topologyRebuildPending()
                     && IslandScheduledTicks.hasOpenPopulatedFrontier(rs, d);
+            frontierHeld = frontierHold;
+            frontierHeldRebuild = rebuildsSeen;
             boolean scheduledHeadAdmitted = !frontierHold
                     && IslandScheduledTicks.preflightIslandScheduled(
                             rs, d, d.unitGameTime);
@@ -1052,12 +1079,6 @@ public final class IslandTickUnit {
                     // consume via the task-#31 lane enforcement; entity
                     // tick-token dedup is domain-prefix-unique, so no
                     // cross-domain token collision is possible.
-                    FlightRecorder.record("STALE-DOMAIN-HEAL island#" + island.id
-                            + "/g" + island.gen + " cell=" + Long.toHexString(cellKey)
-                            + " oldDomain=" + (r.domain == null ? "null"
-                                    : (r.domain.owner == null ? "global"
-                                    : "island#" + r.domain.owner.id + "/g" + r.domain.owner.gen))
-                            + " entities=" + r.entities.size());
                     // Exact safe-point adoption: close stale claim
                     // admission, reset every epoch gate to E-1, and
                     // publish the new domain last. A delayed ready
@@ -1098,7 +1119,7 @@ public final class IslandTickUnit {
             boolean previousDispatch = me.islandDispatchInFlight;
             me.islandDispatchInFlight = true;
             try {
-                CompletableFuture<Void> barrier = rs.dispatchEntityPhase(d, members, false);
+                CompletableFuture<Void> barrier = rs.dispatchEntityPhase(d, members);
                 if (movable && !barrier.isDone()) {
                     suspendAtBarrier(me, new BarrierJoin(rs, island, d, members, barrier), parallelCalculations);
                     return true;
@@ -1166,21 +1187,6 @@ public final class IslandTickUnit {
         /** Continues one joined member cut, with the claim physically bound here. */
         private void runAfterBarrier(RegionWorkerThread me, EpochDomain d, boolean parallelCalculations) {
             rs.tickIslandEntitiesInVanillaOrder(island, parallelCalculations);
-            long debugCost = island.debugCostNanos;
-            if (debugCost > 0) {
-                // Diagnostics knob: park in a loop — pool wake permits
-                // land on this worker thread and return parkNanos
-                // early (the 2026-07-12 a2lagk run measured ~50ms of
-                // an injected 120ms), which would understate the
-                // simulated overload.
-                long until = System.nanoTime() + debugCost;
-                long left;
-                while ((left = until - System.nanoTime()) > 0) {
-                    RegionScheduler.throwWorkerFailureIfAny();
-                    LockSupport.parkNanos(left);
-                }
-                RegionScheduler.throwWorkerFailureIfAny();
-            }
             // FRONTIER HALO tail (2026-07-14): a halo carrying work at
             // the dispatch snapshot joined the ordinary queue->entity
             // phase above. A task admitted after an ungrouped halo's
@@ -1295,16 +1301,8 @@ public final class IslandTickUnit {
                 // MACHINE INVARIANT: L may move only through this unit's
                 // successful complete(). Any mid-unit write is fatal.
                 if (island.logicalTick != lAtStart) {
-                    FlightRecorder.record("CLOCK-DISCONTINUITY island#" + island.id
-                            + " L " + lAtStart + " -> " + island.logicalTick + " mid-unit");
-                    FlightRecorder.dump("island#" + island.id + " logical clock changed mid-unit ("
-                            + lAtStart + " -> " + island.logicalTick + ")");
                     throw new IllegalStateException("island logical clock changed mid-unit: "
                             + lAtStart + " -> " + island.logicalTick);
-                }
-                if (debugFailTail > 0) {
-                    debugFailTail--;
-                    throw new IllegalStateException("debug: injected unit-tail failure");
                 }
             } catch (Throwable tailFailure) {
                 unitFailure = FailStops.publishMergedFailure(unitFailure, tailFailure);
@@ -1347,10 +1345,19 @@ public final class IslandTickUnit {
                         preparedSeal = CrossDimArrivals.prepareSeal(island.domain);
                         RegionScheduler.throwWorkerFailureIfAny();
                         CrossDimArrivals.PreparedSeal sealCommit = preparedSeal;
+                        if (ClockTrace.ENABLED) ClockTrace.held(island, lAtStart + 1, frontierHeld);
                         receipt.requireUncommitted();
                         RegionScheduler.commitSuccessIfHealthy(() -> {
                             sealCommit.commit();
                             island.domain.unitGameTime = island.logicalTick;
+                            if (frontierHeld) {
+                                // MainClock.heldForRebuild: count first, then the L it names. The
+                                // pacer's rebuild pull reads the receipt's copy (published by the
+                                // outcome below), which no later attempt overwrites.
+                                island.frontierHeldRebuild = frontierHeldRebuild;
+                                island.frontierHeldTick = lAtStart;
+                                receipt.noteFrontierHold(frontierHeldRebuild);
+                            }
                             receipt.commitOutcome(AttemptOutcome.HOLD,
                                     lAtStart, lAtStart);
                         });
@@ -1634,16 +1641,6 @@ public final class IslandTickUnit {
         }
     }
 
-    /** Rig fault injection (task #25, {@code regions debug failunittail <n>}):
-     *  the next n units throw at the head of the finally TAIL — exercises the
-     *  fail-fast + unskippable-release chain end to end. Default 0;
-     *  never set outside explicit operator/rig use. */
-    static volatile int debugFailTail;
-
-    public static void setDebugFailTail(int n) {
-        debugFailTail = n;
-    }
-
     private static void joinOriginal(CompletableFuture<?> future) {
         try {
             future.join();
@@ -1721,7 +1718,7 @@ public final class IslandTickUnit {
             this.members = members;
             this.barrier = barrier;
             receiptPublication = domain.entityDispatchPublication;
-            barrierWatchdog = new EntityBarrierWatchdog(domain.entityPending.get(), System.nanoTime());
+            barrierWatchdog = new EntityBarrierWatchdog(0, System.nanoTime());
         }
 
         /** Resume and abort arbitrate here; a recovery poll cannot overlap either slice. */
@@ -1735,16 +1732,15 @@ public final class IslandTickUnit {
             if (stopped || barrier.isDone()) return;
             EpochDomain d = domain;
             long observedNow = System.nanoTime();
-            int observedPending = d.entityPending.get();
             EntityBarrierWatchdog.Action watchdogAction =
                     barrierWatchdog.observe(
-                            observedPending,
+                            0,
                             observedNow,
                             receiptPublication.hasReadyReceipts());
             if (watchdogAction != EntityBarrierWatchdog.Action.WAIT
                     && anyMemberClaimHeld(island, d, members)) {
                 watchdogAction = barrierWatchdog.observe(
-                        observedPending, observedNow, true);
+                        0, observedNow, true);
             }
             if (watchdogAction == EntityBarrierWatchdog.Action.HEAL) {
                 // One admitted recovery for this unchanged pending
@@ -1755,14 +1751,10 @@ public final class IslandTickUnit {
                 // window before it even exists.
                 int acceptedRecoveries = rs.healIslandBarrier(members, d);
                 observedNow = System.nanoTime();
-                observedPending = d.entityPending.get();
                 boolean exactWitness =
                         receiptPublication.hasReadyReceipts();
-                if (!exactWitness && observedPending > 0) {
-                    exactWitness = anyMemberClaimHeld(island, d, members);
-                }
                 watchdogAction = barrierWatchdog.afterHeal(
-                        observedPending, acceptedRecoveries,
+                        0, acceptedRecoveries,
                         observedNow, exactWitness);
             }
             // A real group receipt prevents a leak verdict, not healing: its
@@ -1783,7 +1775,6 @@ public final class IslandTickUnit {
                 StringBuilder fb = new StringBuilder(256);
                 fb.append("BARRIER-LEAK island#").append(island.id)
                   .append(" L=").append(island.logicalTick)
-                  .append(" pending=").append(d.entityPending.get())
                   .append(" receipts=")
                   .append(receiptPublication.readyReceiptCount())
                   .append(" epoch=").append(d.epoch).append(" members:");
@@ -1796,16 +1787,11 @@ public final class IslandTickUnit {
                       .append(" done=").append(m.doneEpoch)
                       .append(" sealed=").append(m.sealedDoneEpoch)
                       .append(" entity=").append(m.entityEpoch)
-                      .append(" enqueued=").append(m.entityEnqueuedEpoch.get())
-                      .append(" barrier=").append(m.entityBarrierEpoch.get())
                       .append(" q=").append(m.queue().isEmpty() ? 0 : 1)
                       .append(m.helpQueue.isEmpty() ? "" : " h+")
                       .append(holder == null ? "" : " holder=" + holder.getName())
                       .append(']');
                 }
-                FlightRecorder.record(fb.toString());
-                FlightRecorder.dump("island#" + island.id
-                        + " entity barrier leaked a contribution (state above)");
                 throw new IllegalStateException(
                         "entity barrier lost a contribution: " + fb);
             }
@@ -1845,10 +1831,9 @@ public final class IslandTickUnit {
                     || region.doneEpoch >= epoch) {
                 continue;
             }
-            boolean ownsPhase = rs.owesEntityPhase(region);
             boolean ownsQueue = !region.queue().isEmpty()
                     || !region.helpQueue.isEmpty();
-            if ((!ownsPhase && !ownsQueue) || !ColorGate.eligible(region, rs)) {
+            if (!ownsQueue || !ColorGate.eligible(region, rs)) {
                 continue;
             }
             // A held claim with no published sub-batch is already making the
@@ -1897,6 +1882,8 @@ public final class IslandTickUnit {
         long mx = island.maxUnitNanos - (island.maxUnitNanos >> 6);
         long nextEma = ema == 0 ? cost : (ema * 3 + cost) >> 2;
         long nextMax = Math.max(cost, mx);
+        // MainClock.keepsPace: the shorter of this unit and the one before it.
+        long nextPaceCost = Math.min(cost, island.costNanos);
         long nextUnitsCompleted = island.unitsCompleted + 1;
         long observedPacingGen = island.pacingGen;
         // Region-aware /tick rate: per-island pacing target (rate overrides →
@@ -1932,14 +1919,14 @@ public final class IslandTickUnit {
             // late one returns to L = W together with Main instead of losing the ticks for good.
             CATCH_UP_UNITS.increment();
         } else if (end - next >= tickNanos) {
-            // ≥1 FULL tick behind beyond the catch-up bound (or catch-up off): count it and re-run
+            // ≥1 FULL tick behind beyond the catch-up bound: count it and re-run
             // ASAP (deadline = completion time, still due at the next drive;
             // only this island slips). Sub-tick drift deliberately keeps the
             // rolled phase: a healthy unit completes ε after the 20Hz drive
             // point, and re-anchoring on that ε made the deadline oscillate
             // around the drive grid — the quiet-island starvation of the
             // 2026-07-12 a2lag run (offset=345, miss=262 on an EMPTY island).
-            if (CATCH_UP) CATCH_UP_SKIPS.increment();
+            CATCH_UP_SKIPS.increment();
             nextMissedDeadlines++;
             nextLagNanos += end - next;
             next = end;
@@ -1992,16 +1979,10 @@ public final class IslandTickUnit {
                     nextMissedDeadlines != island.missedDeadlines);
         }
         return new CompletionPlan(island, rsT, temporal, chain, nextLogicalTick,
-                cost, nextEma, nextMax, nextUnitsCompleted,
+                cost, nextPaceCost, nextEma, nextMax, nextUnitsCompleted,
                 nextMissedDeadlines, nextLagNanos, next, observedPacingGen);
     }
 
-    /**
-     * FIX11 c2 (A): islands catch up late units like vanilla's Main
-     * ({@code -Dfabrolia.islandCatchUp=false}: the c1 rule, a unit a full tick late re-anchors the
-     * island's grid at its completion and the missed ticks are lost).
-     */
-    static final boolean CATCH_UP = Boolean.parseBoolean(System.getProperty("fabrolia.islandCatchUp", "true"));
     /** Units run while at least one full tick behind (kept grid), and backlogs given up. */
     static final java.util.concurrent.atomic.LongAdder CATCH_UP_UNITS = new java.util.concurrent.atomic.LongAdder();
     static final java.util.concurrent.atomic.LongAdder CATCH_UP_SKIPS = new java.util.concurrent.atomic.LongAdder();
@@ -2022,11 +2003,11 @@ public final class IslandTickUnit {
 
     /** The c2 rule on the wall-clock grid (Main clock off, or before Main published a tick). */
     static boolean wallCatchUp(long behindNanos, long tickNanos) {
-        return CATCH_UP && behindNanos <= 1_000_000_000L + 20L * tickNanos;
+        return behindNanos <= 1_000_000_000L + 20L * tickNanos;
     }
 
     static String catchUpDiagnostics() {
-        return " islandCatchUp=" + CATCH_UP + " catchUpUnits=" + CATCH_UP_UNITS.sum()
+        return " catchUpUnits=" + CATCH_UP_UNITS.sum()
                 + " catchUpSkips=" + CATCH_UP_SKIPS.sum();
     }
 
@@ -2055,6 +2036,7 @@ public final class IslandTickUnit {
             boolean chain,
             long nextLogicalTick,
             long cost,
+            long nextPaceCost,
             long nextEma,
             long nextMax,
             long nextUnitsCompleted,
@@ -2088,6 +2070,7 @@ public final class IslandTickUnit {
             // collection mutation or task publication is permitted here.
             if (temporal != null) temporal.commit();
             island.costNanos = cost;
+            island.paceCostNanos = nextPaceCost;
             island.emaUnitNanos = nextEma;
             island.maxUnitNanos = nextMax;
             island.unitsCompleted = nextUnitsCompleted;
@@ -2159,7 +2142,6 @@ public final class IslandTickUnit {
                 for (int f = 0; f < Math.min(st.length, 14); f++) {
                     sb.append(" <- ").append(st[f]);
                 }
-                FlightRecorder.record(sb.toString());
                 LOGGER.warn("[async-islands] entity phase stalled in-flight (holding, not forcing): {}", sb);
             }
         }

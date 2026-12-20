@@ -24,9 +24,6 @@ dependencies {
     implementation project(":api")
     implementation project(":scheduler")
 
-    // task #26: unit coverage for the MC-free concurrency primitives (the
-    // transfer-visibility barrier). Everything that touches Minecraft types
-    // still needs an in-game rig — see TransferVisibilityBarrierTest's header.
     testImplementation "org.junit.jupiter:junit-jupiter:5.9.1"
     testRuntimeOnly "org.junit.platform:junit-platform-launcher"
     // Task #31 production-path tests: ServerLevel/ChunkAccess load in the test
@@ -38,20 +35,8 @@ dependencies {
     testImplementation("maven.modrinth:vmp-fabric:${vmp_version}") { transitive = false }
 }
 
-// The clock policy is fixed at JVM startup. Do not exercise a shared-clock ownership
-// transition in an independent-clock process with no island driving its queued work.
-def sharedClockTest = tasks.register('sharedClockTest', Test) {
-    group = 'verification'
-    description = 'Runs the shared-clock ownership contracts with the actual diagnostic switch.'
-    testClassesDirs = sourceSets.test.output.classesDirs
-    classpath = sourceSets.test.runtimeClasspath
-    systemProperty 'fabrolia.syncMode', 'true'
-    useJUnitPlatform { includeTags 'shared-clock' }
-}
-
 tasks.named('test') {
-    dependsOn sharedClockTest
-    useJUnitPlatform { excludeTags 'shared-clock' }
+    useJUnitPlatform()
     def carpetJar = providers.gradleProperty('fabrolia.carpetArtifact')
             .orElse(providers.systemProperty('fabrolia.carpetArtifact'))
     if (carpetJar.isPresent()) {
@@ -59,54 +44,21 @@ tasks.named('test') {
         inputs.file(artifact).withPathSensitivity(PathSensitivity.NONE)
         systemProperty 'fabrolia.carpetArtifact', artifact.absolutePath
     }
-    // DocumentationReferencesTest reads these; rerun when they change.
-    inputs.files(rootProject.file('docs/CODEMAP.md'), rootProject.file('AGENTS.md'))
+    // DocumentationReferencesTest reads this; rerun when it changes.
+    inputs.file(rootProject.file('AGENTS.md'))
             .withPathSensitivity(PathSensitivity.RELATIVE)
+    // IslandEntityTrackingWiringTest scans the other modules' Java sources; rerun when they change.
+    rootProject.projectDir.listFiles()
+            .findAll { it.directory && it.name != 'common' && new File(it, 'src').directory }
+            .sort { it.name }
+            .each { module ->
+                inputs.files(fileTree(new File(module, 'src')) { include '**/*.java' })
+                        .withPropertyName("javaSources_${module.name}")
+                        .withPathSensitivity(PathSensitivity.RELATIVE)
+            }
     testLogging {
         events "passed", "failed", "skipped"
         exceptionFormat = "full"
-    }
-}
-
-// A normal unit-test run skips the external full-modpack export check. Invoke this
-// task with an explicit, freshly generated Mixin export root instead:
-//
-//   ./gradlew :common:verifyFullModpackMixinExport \
-//       -PfabroliaMixinExportRoot=/path/to/server/.mixin.out
-//
-// By default the verifier discovers the single deployed Fabrolia Fabric jar in the
-// sibling server/mods directory and uses its mtime as the freshness floor. A copied
-// export can supply -PfabroliaMixinExportArtifact=/path/to/fabrolia.jar explicitly.
-def fullModpackMixinExportRoot = providers.gradleProperty('fabroliaMixinExportRoot')
-def fullModpackMixinExportArtifact = providers.gradleProperty('fabroliaMixinExportArtifact')
-
-tasks.register('verifyFullModpackMixinExport', Test) {
-    group = 'verification'
-    description = 'ASM-verifies critical seams in an explicit fresh full-modpack .mixin.out.'
-    // External class files can be overwritten in place between boots; Gradle's
-    // normal Test up-to-date snapshot would otherwise skip the verification.
-    outputs.upToDateWhen { false }
-    dependsOn tasks.named('testClasses')
-    testClassesDirs = sourceSets.test.output.classesDirs
-    classpath = sourceSets.test.runtimeClasspath
-    useJUnitPlatform()
-    filter {
-        includeTestsMatching(
-                'com.axalotl.fabrolia.common.regions.FullModpackMixinExportVerifierTest')
-    }
-    testLogging {
-        events "passed", "failed", "skipped"
-        exceptionFormat = "full"
-    }
-    doFirst {
-        if (!fullModpackMixinExportRoot.isPresent()) {
-            throw new GradleException('Missing required -PfabroliaMixinExportRoot=/path/to/.mixin.out')
-        }
-        systemProperty 'fabrolia.mixinExportRoot', fullModpackMixinExportRoot.get()
-        if (fullModpackMixinExportArtifact.isPresent()) {
-            systemProperty 'fabrolia.mixinExportArtifact',
-                    fullModpackMixinExportArtifact.get()
-        }
     }
 }
 

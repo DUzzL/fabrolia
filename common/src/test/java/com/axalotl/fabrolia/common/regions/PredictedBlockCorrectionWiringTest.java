@@ -1,23 +1,32 @@
 package com.axalotl.fabrolia.common.regions;
 
 import org.junit.jupiter.api.Test;
-import org.objectweb.asm.ClassReader;
 import org.objectweb.asm.Opcodes;
-import org.objectweb.asm.tree.AbstractInsnNode;
 import org.objectweb.asm.tree.ClassNode;
-import org.objectweb.asm.tree.FieldInsnNode;
 import org.objectweb.asm.tree.FieldNode;
-import org.objectweb.asm.tree.JumpInsnNode;
-import org.objectweb.asm.tree.MethodInsnNode;
 import org.objectweb.asm.tree.MethodNode;
-import org.objectweb.asm.tree.TypeInsnNode;
 
-import java.io.InputStream;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.callCount;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.callIndex;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.callIndexAfter;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.field;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.fieldCount;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.fieldIndex;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.fieldIndexAfter;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.method;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.opcodeCount;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.opcodeIndexAfter;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.previousReal;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.readClass;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.referenceCompareIndexAfter;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.typeCount;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.typeIndex;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.typeIndexAfter;
 
 /** Exact actor-correction wiring that prevents a block-prediction ACK overtake. */
 class PredictedBlockCorrectionWiringTest {
@@ -72,12 +81,12 @@ class PredictedBlockCorrectionWiringTest {
         MethodNode record = method(owner, "recordPredictedBlockChange",
                 "(Lnet/minecraft/core/BlockPos;)V");
 
-        assertEquals(1, fieldReadCount(record, A5, "PACKET_REPLAY"));
-        assertEquals(1, fieldReadCount(record, A5, "TURN"));
+        assertEquals(1, fieldCount(record, Opcodes.GETSTATIC, A5, "PACKET_REPLAY"));
+        assertEquals(1, fieldCount(record, Opcodes.GETSTATIC, A5, "TURN"));
         assertEquals(2, callCount(record, "java/lang/ThreadLocal", "get"),
                 "the replay capability and its current actor turn must both be present");
         int exactTurn = referenceCompareIndexAfter(record,
-                fieldOpcodeIndex(record, Opcodes.GETSTATIC, A5, "PACKET_REPLAY"));
+                fieldIndex(record, Opcodes.GETSTATIC, A5, "PACKET_REPLAY"));
         int listener = callIndex(record, OWNER_STAMP, "listenerIdentity",
                 "()Ljava/lang/Object;");
         int pack = callIndex(record, "net/minecraft/core/BlockPos", "asLong", "()J");
@@ -153,7 +162,7 @@ class PredictedBlockCorrectionWiringTest {
                 "(Lnet/minecraft/server/level/ServerPlayer;J)Z");
         int replay = callIndex(target, A5, "inPacketReplay",
                 "(Lnet/minecraft/server/level/ServerPlayer;)Z");
-        int turn = fieldOpcodeIndex(target, Opcodes.GETSTATIC, A5, "TURN");
+        int turn = fieldIndex(target, Opcodes.GETSTATIC, A5, "TURN");
         int turnGet = callIndexAfter(target, "java/lang/ThreadLocal", "get",
                 "()Ljava/lang/Object;", turn);
         int runtime = callIndex(target,
@@ -162,8 +171,7 @@ class PredictedBlockCorrectionWiringTest {
         int targetOwner = callIndex(target,
                 "com/axalotl/fabrolia/common/regions/RegionizedServer",
                 "islandOwnerOfChunk", "(J)Lcom/axalotl/fabrolia/common/regions/IslandRegistry$PIsland;");
-        int claimedIsland = fieldOpcodeIndexAfter(target, Opcodes.GETFIELD,
-                A5 + "$TurnContext", "island", targetOwner);
+        int claimedIsland = fieldIndexAfter(target, Opcodes.GETFIELD, A5 + "$TurnContext", "island", targetOwner);
         int exactCompare = referenceCompareIndexAfter(target, claimedIsland);
         assertTrue(replay >= 0 && turn > replay && turnGet > turn
                         && runtime > turnGet && targetOwner > runtime
@@ -176,8 +184,7 @@ class PredictedBlockCorrectionWiringTest {
                 "islandOwnerOfChunk"));
 
         MethodNode replayProof = method(a5, "inPacketReplay", "()Z");
-        int replayContext = fieldOpcodeIndex(
-                replayProof, Opcodes.GETSTATIC, A5, "PACKET_REPLAY");
+        int replayContext = fieldIndex(replayProof, Opcodes.GETSTATIC, A5, "PACKET_REPLAY");
         int exactTurn = referenceCompareIndexAfter(replayProof, replayContext);
         assertTrue(replayContext >= 0 && exactTurn > replayContext,
                 "packet replay must carry the exact current TurnContext capability");
@@ -197,14 +204,12 @@ class PredictedBlockCorrectionWiringTest {
 
         MethodNode init = method(level, "init",
                 "(Lorg/spongepowered/asm/mixin/injection/callback/CallbackInfo;)V");
-        int partsRead = fieldOpcodeIndex(init, Opcodes.GETFIELD,
-                SERVER_LEVEL_MIXIN, "dragonParts");
+        int partsRead = fieldIndex(init, Opcodes.GETFIELD, SERVER_LEVEL_MIXIN, "dragonParts");
         int synchronize = callIndex(init,
                 "it/unimi/dsi/fastutil/ints/Int2ObjectMaps", "synchronize",
                 "(Lit/unimi/dsi/fastutil/ints/Int2ObjectMap;)"
                         + "Lit/unimi/dsi/fastutil/ints/Int2ObjectMap;");
-        int partsWrite = fieldOpcodeIndexAfter(init, Opcodes.PUTFIELD,
-                SERVER_LEVEL_MIXIN, "dragonParts", synchronize);
+        int partsWrite = fieldIndexAfter(init, Opcodes.PUTFIELD, SERVER_LEVEL_MIXIN, "dragonParts", synchronize);
         assertTrue(partsRead >= 0 && synchronize > partsRead && partsWrite > synchronize,
                 "construction must replace the vanilla dragon-part id index with the exact "
                         + "synchronized wrapper used by Main getEntityOrPart resolution");
@@ -215,6 +220,12 @@ class PredictedBlockCorrectionWiringTest {
                 "(Lcom/llamalad7/mixinextras/injector/wrapoperation/Operation;)"
                         + "Ljava/util/Collection;");
         int monitorEnter = opcodeIndexAfter(snapshot, Opcodes.MONITORENTER, -1);
+        int emptyCheck = fieldIndex(snapshot, Opcodes.GETFIELD, SERVER_LEVEL_MIXIN, "fabrolia$dragonPartsBacking");
+        assertTrue(emptyCheck >= 0 && emptyCheck < monitorEnter,
+                "the lock-free empty answer must read the guarded backing map, before the monitor");
+        int backingWrite = fieldIndex(init, Opcodes.PUTFIELD, SERVER_LEVEL_MIXIN, "fabrolia$dragonPartsBacking");
+        assertTrue(backingWrite >= 0 && backingWrite < synchronize,
+                "the backing map must be the one the synchronized wrapper guards");
         int original = callIndex(snapshot,
                 "com/llamalad7/mixinextras/injector/wrapoperation/Operation", "call",
                 "([Ljava/lang/Object;)Ljava/lang/Object;");
@@ -227,151 +238,5 @@ class PredictedBlockCorrectionWiringTest {
                         + "publishing a lock-free collection snapshot");
         assertTrue(opcodeCount(snapshot, Opcodes.MONITOREXIT) >= 2,
                 "the synchronized snapshot must release its exact monitor normally and on throw");
-    }
-
-    private static FieldNode field(ClassNode type, String name) {
-        return type.fields.stream().filter(candidate -> name.equals(candidate.name))
-                .findFirst().orElseThrow(() -> new AssertionError(
-                        "missing field " + type.name + "." + name));
-    }
-
-    private static MethodNode method(ClassNode type, String name, String descriptor) {
-        return type.methods.stream()
-                .filter(candidate -> name.equals(candidate.name)
-                        && descriptor.equals(candidate.desc))
-                .findFirst().orElseThrow(() -> new AssertionError(
-                        "missing exact method " + type.name + "." + name + descriptor));
-    }
-
-    private static int callCount(MethodNode method, String owner, String name) {
-        int count = 0;
-        for (AbstractInsnNode instruction : method.instructions) {
-            if (instruction instanceof MethodInsnNode call
-                    && owner.equals(call.owner) && name.equals(call.name)) count++;
-        }
-        return count;
-    }
-
-    private static int callIndex(MethodNode method, String owner, String name,
-                                 String descriptor) {
-        return callIndexAfter(method, owner, name, descriptor, -1);
-    }
-
-    private static int callIndexAfter(MethodNode method, String owner, String name,
-                                      String descriptor, int after) {
-        int index = 0;
-        for (AbstractInsnNode instruction : method.instructions) {
-            if (index > after && instruction instanceof MethodInsnNode call
-                    && owner.equals(call.owner) && name.equals(call.name)
-                    && (descriptor == null || descriptor.equals(call.desc))) return index;
-            index++;
-        }
-        return -1;
-    }
-
-    private static int fieldReadCount(MethodNode method, String owner, String name) {
-        int count = 0;
-        for (AbstractInsnNode instruction : method.instructions) {
-            if (instruction instanceof FieldInsnNode field
-                    && field.getOpcode() == Opcodes.GETSTATIC
-                    && owner.equals(field.owner) && name.equals(field.name)) count++;
-        }
-        return count;
-    }
-
-    private static int typeIndex(MethodNode method, int opcode, String descriptor) {
-        return typeIndexAfter(method, opcode, descriptor, -1);
-    }
-
-    private static int typeCount(MethodNode method, int opcode, String descriptor) {
-        int count = 0;
-        for (AbstractInsnNode instruction : method.instructions) {
-            if (instruction instanceof TypeInsnNode type
-                    && type.getOpcode() == opcode && descriptor.equals(type.desc)) count++;
-        }
-        return count;
-    }
-
-    private static int typeIndexAfter(MethodNode method, int opcode, String descriptor,
-                                      int after) {
-        int index = 0;
-        for (AbstractInsnNode instruction : method.instructions) {
-            if (index > after && instruction instanceof TypeInsnNode type
-                    && type.getOpcode() == opcode && descriptor.equals(type.desc)) return index;
-            index++;
-        }
-        return -1;
-    }
-
-    private static int fieldOpcodeIndex(MethodNode method, int opcode,
-                                        String owner, String name) {
-        return fieldOpcodeIndexAfter(method, opcode, owner, name, -1);
-    }
-
-    private static int fieldOpcodeIndexAfter(MethodNode method, int opcode,
-                                             String owner, String name, int after) {
-        int index = 0;
-        for (AbstractInsnNode instruction : method.instructions) {
-            if (index > after && instruction instanceof FieldInsnNode field
-                    && field.getOpcode() == opcode && owner.equals(field.owner)
-                    && name.equals(field.name)) return index;
-            index++;
-        }
-        return -1;
-    }
-
-    private static int opcodeIndexAfter(MethodNode method, int opcode, int after) {
-        int index = 0;
-        for (AbstractInsnNode instruction : method.instructions) {
-            if (index > after && instruction.getOpcode() == opcode) return index;
-            index++;
-        }
-        return -1;
-    }
-
-    private static int opcodeCount(MethodNode method, int opcode) {
-        int count = 0;
-        for (AbstractInsnNode instruction : method.instructions) {
-            if (instruction.getOpcode() == opcode) count++;
-        }
-        return count;
-    }
-
-    private static int referenceCompareIndexAfter(MethodNode method, int after) {
-        int index = 0;
-        for (AbstractInsnNode instruction : method.instructions) {
-            if (index > after && (instruction.getOpcode() == Opcodes.IF_ACMPEQ
-                    || instruction.getOpcode() == Opcodes.IF_ACMPNE)) return index;
-            index++;
-        }
-        return -1;
-    }
-
-    private static boolean hasJumpBetween(MethodNode method, int from, int to) {
-        int index = 0;
-        for (AbstractInsnNode instruction : method.instructions) {
-            if (index > from && index < to && instruction instanceof JumpInsnNode) return true;
-            index++;
-        }
-        return false;
-    }
-
-    private static AbstractInsnNode previousReal(AbstractInsnNode instruction) {
-        if (instruction == null) return null;
-        for (AbstractInsnNode previous = instruction.getPrevious(); previous != null;
-             previous = previous.getPrevious()) {
-            if (previous.getOpcode() >= 0) return previous;
-        }
-        return null;
-    }
-
-    private static ClassNode readClass(String internalName) throws Exception {
-        try (InputStream input = PredictedBlockCorrectionWiringTest.class.getClassLoader()
-                .getResourceAsStream(internalName + ".class")) {
-            assertNotNull(input, "missing compiled class " + internalName);
-            ClassNode type = new ClassNode();
-            new ClassReader(input).accept(type, 0);
-            return type;
-        }
     }
 }

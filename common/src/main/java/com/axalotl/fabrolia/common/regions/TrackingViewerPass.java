@@ -7,12 +7,13 @@ import java.util.Set;
  * One viewer's step of the VMP tracker tick: diff the trackers whose area covers
  * the viewer's chunk against the trackers the viewer is currently tracking.
  *
- * <p>Same outcomes as VMP's {@code NearbyEntityTracking.tick0} per-player loop,
- * minus calls that are provably no-ops: a re-evaluation whose exact vanilla
- * result equals the current pairing, a removal for a viewer that is neither
- * paired nor staged, and a removal from a retired tracker (its
+ * <p>Same pairing outcomes as VMP's {@code NearbyEntityTracking.tick0}
+ * per-player loop, minus calls that are provably no-ops: a re-evaluation whose
+ * exact vanilla result equals the current pairing, a removal for a viewer that
+ * is neither paired nor staged, and a removal from a retired tracker (its
  * {@code broadcastRemoved} already removed every viewer). Every remaining call
- * reaches the real (staged) vanilla body.</p>
+ * reaches the real (staged) vanilla body. The pass publishes no entity state:
+ * vanilla's {@code ChunkMap.sendEntityChanges} does that once per tick.</p>
  *
  * <p>Thread contract: {@code tracked} belongs to this viewer and is touched by
  * one thread; {@code inRange} is read-only for the duration of the pass.</p>
@@ -28,12 +29,6 @@ public final class TrackingViewerPass {
 
         /** Position changed since the previous tracker tick (snapshot of this tick). */
         boolean moved(T tracker);
-
-        /** True exactly once per tracker per tracker tick, across all viewers. */
-        boolean claimTick(T tracker);
-
-        /** The once-per-tick state publication (sendChanges when due). */
-        void tick(T tracker);
 
         /** {@code updatePlayer(viewer)} would neither add nor remove the pairing. */
         boolean pairingCurrent(T tracker);
@@ -74,7 +69,6 @@ public final class TrackingViewerPass {
     }
 
     private static <T> void handle(boolean viewerMoved, T tracker, Trackers<T> trackers) {
-        if (trackers.claimTick(tracker)) trackers.tick(tracker);
         if ((viewerMoved || trackers.moved(tracker)) && !trackers.pairingCurrent(tracker)) {
             trackers.updatePlayer(tracker);
         }

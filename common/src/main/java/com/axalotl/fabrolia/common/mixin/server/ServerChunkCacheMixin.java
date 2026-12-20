@@ -60,7 +60,6 @@ import com.axalotl.fabrolia.common.regions.RegionScheduler;
 import com.axalotl.fabrolia.common.regions.RegionGrid;
 import com.axalotl.fabrolia.common.regions.Region;
 import com.axalotl.fabrolia.common.regions.RegionWorkerThread;
-import com.axalotl.fabrolia.common.regions.RegionTaskFanIn;
 import com.axalotl.fabrolia.common.regions.IslandChunkPassAccess;
 import com.axalotl.fabrolia.common.regions.NaturalSpawnChunks;
 import com.axalotl.fabrolia.common.regions.RegionalHolderLookup;
@@ -81,7 +80,6 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
     @Shadow @Final private DistanceManager distanceManager;
     @Shadow @Final private net.minecraft.world.level.TicketStorage ticketStorage;
     @Shadow @Final private ServerLevel level;
-    @Shadow private volatile NaturalSpawner.@Nullable SpawnState lastSpawnState;
     @Shadow private boolean spawnEnemies;
     @Shadow @Final @Mutable private Set<ChunkHolder> chunkHoldersToBroadcast;
     @Shadow @Final private List<LevelChunk> spawningChunks; // ServerCore кеширует этот список
@@ -418,103 +416,9 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
     @Unique
     private CompletableFuture<Void> fabrolia$submitPerRegion(List<LevelChunk> chunks,
                                                           Consumer<LevelChunk> action) {
-        return fabrolia$submitPerRegion(chunks, action, false);
-    }
-
-    @Unique
-    private CompletableFuture<Void> fabrolia$submitPerRegion(List<LevelChunk> chunks,
-                                                          Consumer<LevelChunk> action,
-                                                          boolean serialChunks) {
         RegionizedServer rs = RegionScheduler.forLevel(this.level);
         if (rs == null) return null;
-        List<LevelChunk> chunksCopy = new ArrayList<>(chunks);
-        if (FabroliaConfig.useRegionColorGate()) {
-            return fabrolia$groupAndSubmit(rs, chunksCopy, action, serialChunks);
-        }
-        CompletableFuture<Void> outer = new CompletableFuture<>();
-        RegionScheduler.enqueueGlobalMainSafe(() -> {
-            try {
-                CompletableFuture<Void> inner =
-                        fabrolia$groupAndSubmit(rs, chunksCopy, action, serialChunks);
-                if (inner == null) {
-                    fabrolia$completeFutureAfterHealthyCommit(
-                            outer, null, "outer chunk work completed more than once");
-                } else {
-                    inner.whenComplete((v, tx) -> {
-                        try {
-                            if (tx == null) {
-                                fabrolia$completeFutureAfterHealthyCommit(
-                                        outer, null,
-                                        "outer chunk work completed more than once");
-                            } else {
-                                fabrolia$completeTransportedFutureAfterFatalPublication(outer, tx);
-                            }
-                        } catch (Throwable callbackFailure) {
-                            fabrolia$completeFutureAfterFatalPublication(outer, callbackFailure);
-                        }
-                    });
-                }
-            } catch (Throwable t) {
-                Throwable winner = fabrolia$completeFutureAfterFatalPublication(outer, t);
-                FailStops.<RuntimeException>rethrow(winner);
-            }
-        });
-        RegionScheduler.wakeWorkers();
-        return outer;
-    }
-
-    @Unique
-    private static void fabrolia$runChunksMaybeParallel(Region region,
-                                                        ArrayList<LevelChunk> list,
-                                                        Consumer<LevelChunk> rawAction) {
-        int n = list.size();
-        if (n > 16 && Thread.currentThread() instanceof RegionWorkerThread) {
-            int workers = Math.max(1, RegionScheduler.workerCount());
-            int batchSize = Math.max(8, (n + workers - 1) / workers);
-            int batchCount = (n + batchSize - 1) / batchSize;
-            RegionTaskFanIn fanIn = new RegionTaskFanIn();
-            RegionTaskFanIn.RegisteredTask coordinator = fanIn.register(() -> {
-                int to = Math.min(batchSize, n);
-                for (int i = 0; i < to; i++) {
-                    fabrolia$runChunkIfHealthy(list.get(i), rawAction);
-                }
-            });
-            boolean publicationFailed = false;
-            int published = 0;
-            try {
-                for (int b = 1; b < batchCount; b++) {
-                    int from = b * batchSize;
-                    int to = Math.min(from + batchSize, n);
-                    boolean accepted = fanIn.submit(() -> {
-                        for (int i = from; i < to; i++) {
-                            fabrolia$runChunkIfHealthy(list.get(i), rawAction);
-                        }
-                    }, helper -> RegionScheduler.enqueueHelpTask(region, helper),
-                            "region chunk helper rejected by scheduler lifecycle");
-                    if (!accepted) {
-                        publicationFailed = true;
-                        break;
-                    }
-                    published++;
-                }
-                if (published > 0) {
-                    RegionScheduler.wakeWorkers();
-                }
-            } catch (Throwable failure) {
-                fanIn.fail(failure);
-                publicationFailed = true;
-            }
-            if (publicationFailed) {
-                coordinator.cancelBeforeStart(null);
-            } else {
-                coordinator.run();
-            }
-            fanIn.drainAndAwait(region.helpQueue);
-        } else {
-            for (int i = 0; i < n; i++) {
-                fabrolia$runChunkIfHealthy(list.get(i), rawAction);
-            }
-        }
+        return fabrolia$groupAndSubmit(rs, new ArrayList<>(chunks), action);
     }
 
 
@@ -620,8 +524,7 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
     @Unique
     private CompletableFuture<Void> fabrolia$groupAndSubmit(RegionizedServer rs,
                                                          List<LevelChunk> chunks,
-                                                         Consumer<LevelChunk> action,
-                                                         boolean serialChunks) {
+                                                         Consumer<LevelChunk> action) {
         // Group by raw grid key first (pure bit math, no monitors) — the first version
         // called regionFor(ChunkPos) per chunk, paying the regionizer monitor + the
         // synchronized noteChunk debug-set for EVERY ticking chunk every tick: 5.38% of
@@ -671,11 +574,7 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
             CompletableFuture<Void> cf = new CompletableFuture<>();
             if (!RegionScheduler.enqueueRegionTask(r, () -> {
                 try {
-                    if (serialChunks) {
-                        fabrolia$runChunksSerial(list, action);
-                    } else {
-                        fabrolia$runChunksMaybeParallel(r, list, action);
-                    }
+                    fabrolia$runChunksSerial(list, action);
                 } catch (Throwable failure) {
                     Throwable winner = fabrolia$completeFutureAfterFatalPublication(cf, failure);
                     FailStops.<RuntimeException>rethrow(winner);
@@ -1357,7 +1256,6 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
             it.unimi.dsi.fastutil.longs.LongOpenHashSet gate0 =
                     fabrolia$buildSpawnGate(lvl0, fabrolia$worldBorder, list, spawningCategories);
             fabrolia$deferredSpawnArm = () -> {
-                com.axalotl.fabrolia.common.parallelised.utils.SpawnRateDiag.onPass(lvl0);
                 fabrolia$spawnFuture = fabrolia$submitPerRegion(list, c -> {
                     long packed = c.getPos().pack();
                     c.incrementInhabitedTime();
@@ -1366,10 +1264,9 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
                         lvl0.tickThunder(c);
                     }
                     if (gate0 != null && gate0.contains(packed)) {
-                        com.axalotl.fabrolia.common.parallelised.utils.SpawnRateDiag.onChunkVisit(lvl0, packed);
                         NaturalSpawner.spawnForChunk(lvl0, c, spawnCookie, spawningCategories);
                     }
-                }, true);
+                });
             };
             return;
         }
@@ -1382,7 +1279,6 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
                 fabrolia$buildSpawnGate(lvl, fabrolia$worldBorder, chunks, spawningCategories);
         FabroliaFlatSubmission spawnSubmission = fabrolia$beginFlatFanout(
                 ParallelProcessor.executor, 1, (failureGate, ignoredBatch) -> {
-                    com.axalotl.fabrolia.common.parallelised.utils.SpawnRateDiag.onPass(lvl);
                     for (int i = 0; i < n; i++) {
                         int chunkIndex = i;
                         failureGate.runNext(() -> {
@@ -1393,7 +1289,6 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
                                 lvl.tickThunder(c);
                             }
                             if (gateF != null && gateF.contains(packed)) {
-                                com.axalotl.fabrolia.common.parallelised.utils.SpawnRateDiag.onChunkVisit(lvl, packed);
                                 NaturalSpawner.spawnForChunk(lvl, c, spawnCookie, spawningCategories);
                             }
                         });
@@ -1401,7 +1296,7 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
                 });
         fabrolia$spawnFuture = spawnSubmission.completion();
         if (spawnSubmission.failureAtReturn() != null) {
-            fabrolia$awaitAcceptedFlatWork(spawnSubmission.completion(), null);
+            fabrolia$awaitAcceptedFlatWork(spawnSubmission.completion());
         }
     }
 
@@ -1413,7 +1308,6 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
     private void fabrolia$waitSpawnThenBlockTick(ChunkMap instance, Consumer<LevelChunk> tickingChunkConsumer,
                                               Operation<Void> original) {
         CompletableFuture<Void> spawnFut = fabrolia$spawnFuture;
-        CompletableFuture<Void> blockTicksFut = null;
         // Region mode: random/fluid/thunder ticks per-chunk on the OWNING region's worker,
         // queued AFTER that region's spawn task and BEFORE its entity task (FIFO) — each
         // region runs spawn → random ticks → entities for its own area in vanilla order.
@@ -1455,7 +1349,7 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
             if (!tickChunks.isEmpty()) {
                 // DEFERRED ARM — see fabrolia$deferredBlockTicksArm.
                 fabrolia$deferredBlockTicksArm = () -> {
-                    fabrolia$blockTicksFuture = fabrolia$submitPerRegion(tickChunks, tickingChunkConsumer, true);
+                    fabrolia$blockTicksFuture = fabrolia$submitPerRegion(tickChunks, tickingChunkConsumer);
                 };
             }
             return;
@@ -1474,18 +1368,8 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
 
         // Main joins the accepted flat spawn work before taking its entity-list cut.
         boolean rideAlong = !FabroliaConfig.disabled;
-        CompletableFuture<Void> combined;
-        if (rideAlong) {
-            combined = blockTicksFut;
-        } else if (spawnFut != null && blockTicksFut != null) {
-            combined = CompletableFuture.allOf(spawnFut, blockTicksFut);
-        } else if (spawnFut != null) {
-            combined = spawnFut;
-        } else {
-            combined = blockTicksFut;
-        }
-        if (combined != null) {
-            fabrolia$pumpUntilDone(combined);
+        if (!rideAlong && spawnFut != null) {
+            fabrolia$pumpUntilDone(spawnFut);
         }
         if (!rideAlong) {
             if (spawnFut != null && spawnFut.isCompletedExceptionally()) {
@@ -1610,17 +1494,13 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
 
     @Unique
     private void fabrolia$pumpUntilDone(CompletableFuture<?> future) {
-        fabrolia$awaitAcceptedFlatWork(future, null);
+        fabrolia$awaitAcceptedFlatWork(future);
     }
 
     @Unique
-    private void fabrolia$awaitAcceptedFlatWork(CompletableFuture<?> first,
-                                                @Nullable CompletableFuture<?> second) {
+    private void fabrolia$awaitAcceptedFlatWork(CompletableFuture<?> first) {
         Throwable failure = null;
         failure = fabrolia$awaitFlatFutureTerminal(first, failure);
-        if (second != null && second != first) {
-            failure = fabrolia$awaitFlatFutureTerminal(second, failure);
-        }
         try {
             RegionScheduler.throwWorkerFailureIfAny();
         } catch (Throwable globalWinner) {
@@ -1631,9 +1511,6 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
             }
         }
         failure = fabrolia$observeFlatFutureFailure(first, failure);
-        if (second != null && second != first) {
-            failure = fabrolia$observeFlatFutureFailure(second, failure);
-        }
         if (failure != null) {
             FailStops.<RuntimeException>rethrow(failure);
         }
@@ -1731,19 +1608,6 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
         }
         return winner;
     }
-
-    @Unique
-    private static Throwable fabrolia$completeTransportedFutureAfterFatalPublication(
-            CompletableFuture<?> target, Throwable transported) {
-        try {
-            RegionScheduler.throwWorkerFailureIfAny();
-        } catch (Throwable globalWinner) {
-            return fabrolia$completeFutureAfterFatalPublication(target, globalWinner);
-        }
-        return fabrolia$completeFutureAfterFatalPublication(
-                target, fabrolia$unwrapCompletion(transported));
-    }
-
 
     /** Select the shared generation winner before publishing a local terminal. */
     @Unique
@@ -2095,7 +1959,6 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
         it.unimi.dsi.fastutil.longs.LongOpenHashSet gate =
                 fabrolia$buildSpawnGate(lvl, fabrolia$worldBorder, spawningChunks, spawningCategories);
         DistanceManager dm = this.distanceManager;
-        com.axalotl.fabrolia.common.parallelised.utils.SpawnRateDiag.onPass(lvl);
         for (int i = 0, n = spawningChunks.size(); i < n; i++) {
             LevelChunk chunk = spawningChunks.get(i);
             RegionScheduler.runSuccessBodyIfHealthy(() -> {
@@ -2105,7 +1968,6 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
                     lvl.tickThunder(chunk);
                 }
                 if (gate != null && gate.contains(packed)) {
-                    com.axalotl.fabrolia.common.parallelised.utils.SpawnRateDiag.onChunkVisit(lvl, packed);
                     NaturalSpawner.spawnForChunk(lvl, chunk, state, spawningCategories);
                 }
             });

@@ -1,6 +1,7 @@
 package com.axalotl.fabrolia.common.regions;
 
 import net.minecraft.commands.CommandSource;
+import net.minecraft.commands.Commands;
 import net.minecraft.core.BlockPos;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.TickTask;
@@ -64,11 +65,8 @@ public final class IslandCommands {
     public static final class Invocation {
         public final long id = NEXT_INVOCATION_ID.getAndIncrement();
         public final String sourceKind;         // "command_block" | "function" | "island_task"
-        public final BlockPos sourcePos;        // null unless command_block
         public final long sourceIslandId;       // -1 = global context
-        public final long sourceLogicalTick;    // island L (0 for island_task)
         public final String command;
-        public final long orderingToken;        // (islandId << 20) ^ L — deterministic per source
         public volatile byte state;
         public volatile int result;
         public volatile Throwable failure;
@@ -85,6 +83,15 @@ public final class IslandCommands {
          */
         volatile boolean riddenLend;
         /**
+         * Fence B1: a command-block body of plain {@code tellraw @a} text
+         * ({@link PlayerObservation#plainBroadcast}) that Main may run under its parked island's
+         * lent claim, as a ridden-tree body ({@link #runLentRiddenBodies}). Written before the body
+         * is queued, never changed after.
+         */
+        volatile boolean broadcastLend;
+        /** Fence B1, Main, before the lend: the block still holds the routed command text. */
+        volatile BooleanSupplier lendGuard;
+        /**
          * FIX11 item 4: the lend handshake of this receipt ({@link #LEND_OPEN} until Main lends it or
          * its coordinator leaves the park). Main moves it OPEN to LENT before it touches the claim
          * ledger and to RETURNED after the hand-back; a coordinator that leaves its park moves it
@@ -92,13 +99,10 @@ public final class IslandCommands {
          */
         final java.util.concurrent.atomic.AtomicInteger lend = new java.util.concurrent.atomic.AtomicInteger();
 
-        Invocation(String sourceKind, BlockPos sourcePos, long islandId, long logicalTick, String command) {
+        Invocation(String sourceKind, long islandId, String command) {
             this.sourceKind = sourceKind;
-            this.sourcePos = sourcePos;
             this.sourceIslandId = islandId;
-            this.sourceLogicalTick = logicalTick;
             this.command = command;
-            this.orderingToken = (islandId << 20) ^ logicalTick;
         }
     }
 
@@ -122,9 +126,13 @@ public final class IslandCommands {
     public static String stats() {
         return "cmd inline=" + LOCAL_INLINE.sum()
                 + " fnInline=" + LOCAL_FN_INLINE.sum()
+                + " entityInline=" + EntityCommandProof.INLINE.sum()
+                + " entitySelRouted=" + EntityCommandProof.SELECTION_ROUTED.sum()
+                + " bcastLent=" + BROADCAST_LENT.sum()
                 + " tickFnIsland=" + TICK_FN_ISLAND_DISPATCH.sum()
                 + " routed=" + ROUTED_GLOBAL.sum()
                 + " mainFenced=" + MAIN_FENCED.sum()
+                + " rpcFenced=" + ManagementRpcFence.FENCED.sum()
                 + " fnFenced=" + FUNCTION_FENCED.sum()
                 + " schedWindows=" + SCHEDULED_WINDOWS.sum()
                 + " waitMs=" + ROUTE_WAIT_NANOS.sum() / 1_000_000
@@ -340,6 +348,11 @@ public final class IslandCommands {
             Boolean stateResult = CommandState.tryIslandInline(command, sourcePos, rs, d, original);
             if (stateResult != null) return stateResult;
         }
+        // A bounded kill or teleport of non-living entities in this island's core cells (also under
+        // execute positioned / if|unless block) runs inline: the proof and the run-time selection
+        // check are in EntityCommandProof.
+        Boolean entityResult = EntityCommandProof.tryInline(command, sourceStack, level, rs, owner, original);
+        if (entityResult != null) return entityResult;
         // Phase 3 (metadata-gated): a /function whose registered scope PROVES
         // island-locality (and needs no runtime validation) executes inline on
         // the owner — the whole compiled/interpreted body at island cadence on
@@ -376,8 +389,24 @@ public final class IslandCommands {
         // Routed: one shard, exactly once, on the serialized main batch. The
         // body reads this island's clock for vanilla's once-per-tick guard
         // (lastExecution) and `time query gametime`; see routeAndPark.
-        Invocation inv = new Invocation("command_block", sourcePos, owner.id,
-                owner.logicalTick, command);
+        Invocation inv = new Invocation("command_block", owner.id, command);
+        // Fence B1: a plain message to every player runs on Main under this island's claim alone,
+        // lent by the parked coordinator, instead of the all-island fence (runLentRiddenBodies).
+        // It reads Main's player list and each player's chat setting (as the worker broadcasts do)
+        // and writes the players' connections and this block.
+        // A unit that holds a copper container window takes the fence, as for a ridden tree.
+        // Deliberate timing deviation: other islands keep ticking, so the message can reach a
+        // player between the packets of another island's tick (under the fence it landed
+        // between whole island ticks). Every player still gets each such message once, and
+        // messages that Main runs (lent or fenced) reach every player in the order Main ran them.
+        if (RIDDEN_LEND && PlayerObservation.plainBroadcast(command)) {
+            if (holdsContainerWindow(rs, owner)) {
+                RIDDEN_LEND_WINDOW.increment();
+            } else {
+                inv.lendGuard = () -> command.equals(block.getCommand());
+                inv.broadcastLend = true;
+            }
+        }
         return routeAndPark(rs, owner, inv, original, "routed command");
     }
 
@@ -390,7 +419,7 @@ public final class IslandCommands {
         IslandRegistry.PIsland owner = domain == null ? null : domain.owner;
         if (owner != null && !owner.retired && owner.domainLevel() == level && owner.domain == domain
                 && owner.unitClaim.get() && owner.claimHolder == worker
-                && (worker.currentRegion == null && domain.entityPending.get() == 0
+                && (worker.currentRegion == null
                     || IslandEntityPhaseScope.owns(worker.currentRegion))) return owner;
         return null;
     }
@@ -407,7 +436,7 @@ public final class IslandCommands {
         if (owner == null || exclusiveCoordinatorIsland(rs.level) != owner) {
             throw new IllegalStateException(label + " requires its exclusive island coordinator");
         }
-        Invocation inv = new Invocation("function", null, owner.id, owner.logicalTick, label);
+        Invocation inv = new Invocation("function", owner.id, label);
         return routeAndPark(rs, owner, inv, body, "routed function line");
     }
 
@@ -430,7 +459,7 @@ public final class IslandCommands {
         if (owner == null || exclusiveCoordinatorIsland(rs.level) != owner) {
             throw new IllegalStateException("routed entity tick requires its exclusive island coordinator");
         }
-        Invocation inv = new Invocation("entity_tick", null, owner.id, owner.logicalTick, "ridden tree");
+        Invocation inv = new Invocation("entity_tick", owner.id, "ridden tree");
         inv.observesPlayers = 2;
         inv.movesPlayers = 2;
         // A unit that reserved other islands for a copper container window keeps their claims on
@@ -450,6 +479,7 @@ public final class IslandCommands {
     /**
      * FIX11 item 4: a ridden-tree body runs under its parked island's claim alone, lent to Main,
      * instead of under the all-island fence (on by default; {@code false} = c2/c3's fence path).
+     * Fence B1: the same switch covers plain {@code tellraw @a} bodies ({@link Invocation#broadcastLend}).
      */
     static final boolean RIDDEN_LEND =
             !"false".equalsIgnoreCase(System.getProperty("fabrolia.riddenLend", "true"));
@@ -457,6 +487,10 @@ public final class IslandCommands {
     static final int LEND_OPEN = 0, LEND_LENT = 1, LEND_RETURNED = 2, LEND_CLOSED = 3;
     /** FIX11 item 4: ridden-tree bodies run under a lent island claim. */
     static final LongAdder RIDDEN_LENT = new LongAdder();
+    /** Fence B1: plain {@code tellraw @a} bodies run under a lent island claim. */
+    static final LongAdder BROADCAST_LENT = new LongAdder();
+    /** Fence B1: lendable broadcasts left to the fence because their block's command changed. */
+    static final LongAdder BROADCAST_LEND_CHANGED = new LongAdder();
     /** FIX11 item 4: drains that left lendable bodies to the fence (Main held a fence, a lease or a claim). */
     static final LongAdder RIDDEN_LEND_FENCED = new LongAdder();
     static final LongAdder RIDDEN_LEND_LEASED = new LongAdder();
@@ -841,8 +875,12 @@ public final class IslandCommands {
             // without bound and collapsed every scheduled delay at exactly
             // the chunks the async-off toggle never rebased. Collapse the
             // container once, schedule unshifted — vanilla semantics.
-            synchronized (((LevelTicksIslandAccess<?>) scheduler).fabrolia$tickLock()) {
+            TickStripes stripes = ((LevelTicksIslandAccess<?>) scheduler).fabrolia$tickStripes();
+            stripes.lock(chunkKey);
+            try {
                 TickDomains.fabrolia$collapseStaleTag(rs.level, chunkKey, c, "schedule-sync");
+            } finally {
+                stripes.unlock(chunkKey);
             }
             return tick;
         }
@@ -1019,7 +1057,13 @@ public final class IslandCommands {
     static final LongAdder BOUNDED_EXECUTED = new LongAdder();
 
     private static boolean runnableRoutedQueued(long now) {
+        return runnableRoutedQueued(now, false);
+    }
+
+    /** {@code skipLendable}: a body Main would lend now ({@link #lendsNow}) does not count. */
+    private static boolean runnableRoutedQueued(long now, boolean skipLendable) {
         for (RoutedCmd next : ROUTED) {
+            if (skipLendable && lendsNow(next)) continue;
             // Arm a new deferral even if all bodies are deferred. A bounded
             // pump may be the only Main drain until this waiter makes progress.
             if (next.owner() != null && next.waiter() != null
@@ -1039,7 +1083,9 @@ public final class IslandCommands {
         // FIX11 item 4: ridden-tree bodies first, each under its own island's lent claim.
         runLentRiddenBodies(deadline);
         now = System.nanoTime();
-        if (now - deadline >= 0L || !runnableRoutedQueued(now)) return;
+        // Lendable bodies queued after those lends wait for a lend, not for this fence.
+        boolean lendNow = mayLendNow();
+        if (now - deadline >= 0L || !runnableRoutedQueued(now, lendNow)) return;
         java.util.ArrayList<RoutedCmd> done = new java.util.ArrayList<>();
         RoutedCmd detached = null;
         Throwable batchFailure = null;
@@ -1078,6 +1124,7 @@ public final class IslandCommands {
                             && PlayerTickOrder.deferRouted(next.inv(), next.ownerTime(), deferNow)) {
                         continue;
                     }
+                    if (lendNow && lendsNow(next)) continue;
                     if (System.nanoTime() - deadline >= 0L) {
                         BOUNDED_DEADLINE_STOPS.increment();
                         break;
@@ -1165,7 +1212,7 @@ public final class IslandCommands {
 
     /** Publish an exact Main-fenced continuation; never run it inline in an outer claim. */
     static void enqueueFencedBody(Runnable body) {
-        Invocation inv = new Invocation("island_task", null, -1, 0, "<retired island task>");
+        Invocation inv = new Invocation("island_task", -1, "<retired island task>");
         RoutedResult receipt = new RoutedResult();
         try {
             RegionScheduler.executeTrackedExternal(tracked -> {
@@ -1191,8 +1238,9 @@ public final class IslandCommands {
     }
 
     /**
-     * FIX11 item 4: Main runs the queued ridden-tree bodies ({@link Invocation#riddenLend}), each
-     * under its own island's claim alone. The parked coordinator lends that claim: it queued the
+     * FIX11 item 4: Main runs the queued ridden-tree bodies ({@link Invocation#riddenLend}) and
+     * plain broadcasts (fence B1, {@link Invocation#broadcastLend}; only while their block still
+     * holds the routed command), each under its own island's claim alone. The parked coordinator lends that claim: it queued the
      * body while it held its unit claim, and it runs nothing until the body's future completes
      * ({@link #routeAndPark}). For the body's length Main is the claim's recorded holder
      * ({@link #mainHolds} is true), as in a {@link #mainClaim}; c1's MAIN_SYNC tick of the same
@@ -1219,54 +1267,111 @@ public final class IslandCommands {
             RIDDEN_LEND_HELD.increment();
             return;
         }
-        java.util.Iterator<RoutedCmd> queued = ROUTED.iterator();
-        while (queued.hasNext()) {
-            RoutedCmd next = queued.next();
-            if (!next.inv.riddenLend || next.owner() == null || next.waiter() == null) continue;
-            if (deadlineNanos != Long.MAX_VALUE && System.nanoTime() >= deadlineNanos) return;
-            // A claim wait in the previous body may have pumped a nested batch
-            // and completed this entry after the weak iterator prefetched it.
-            if (next.fut.isDone()) continue;
-            // A receipt whose coordinator already left its park stays queued, as on the fence path.
-            if (!tryOpenLend(next.inv.lend)) continue;
-            queued.remove();
-            Throwable failure = null;
-            try {
-                lendAndExecute(next);
-                if (next.inv.failure != null || next.inv.state != 1 || next.fut.isDone()) {
-                    throw new IllegalStateException(
-                            "lent ridden-tree body lost its healthy completion state for invocation "
-                                    + next.inv.id);
+        // A coordinator can queue a lendable body while Main runs a lent one, after the weakly
+        // consistent iterator passed the end of the queue. Left there, the body would run in the
+        // batch under the all-island fence (uncounted), which borrows the park of an island stopped
+        // inside its tick: another island's body then lands between two command blocks of one chain.
+        // So a pass that lent scans the queue again; a broadcast whose block changed is counted once.
+        java.util.ArrayList<RoutedCmd> changed = null;
+        boolean lentAny = true;
+        while (lentAny) {
+            lentAny = false;
+            java.util.Iterator<RoutedCmd> queued = ROUTED.iterator();
+            while (queued.hasNext()) {
+                RoutedCmd next = queued.next();
+                if (!lendable(next.inv) || next.owner() == null || next.waiter() == null) continue;
+                if (changed != null && containsSame(changed, next)) continue;
+                if (deadlineNanos != Long.MAX_VALUE && System.nanoTime() >= deadlineNanos) return;
+                // A claim wait in the previous body may have pumped a nested batch
+                // and completed this entry after the weak iterator prefetched it.
+                if (next.fut.isDone()) continue;
+                // Fence B1: the block runs the command it holds when Main runs it. A different text is
+                // not the proven broadcast; it stays queued for the fence.
+                BooleanSupplier guard = next.inv.lendGuard;
+                if (guard != null && !guard.getAsBoolean()) {
+                    BROADCAST_LEND_CHANGED.increment();
+                    if (changed == null) changed = new java.util.ArrayList<>();
+                    changed.add(next);
+                    continue;
                 }
-                boolean result = next.inv.result != 0;
-                RegionScheduler.commitSuccessIfHealthy(() -> {
-                    next.inv.state = 2;
-                    next.fut.completeSuccessInHealthyCut(result);
-                });
-                BATCH_EXECUTED.increment();
-                RIDDEN_LENT.increment();
-            } catch (Throwable thrown) {
-                failure = publishFatalPreserving(thrown);
-            }
-            if (failure != null) {
-                if (!next.fut.isDone()) failure = failAcceptedRouted(next, failure);
-                RoutedCmd pending;
-                while ((pending = ROUTED.poll()) != null) {
-                    failure = failAcceptedRouted(pending, failure);
+                // A receipt whose coordinator already left its park stays queued, as on the fence path.
+                if (!tryOpenLend(next.inv.lend)) continue;
+                queued.remove();
+                Throwable failure = null;
+                try {
+                    lendAndExecute(next);
+                    if (next.inv.failure != null || next.inv.state != 1 || next.fut.isDone()) {
+                        throw new IllegalStateException(
+                                "lent ridden-tree body lost its healthy completion state for invocation "
+                                        + next.inv.id);
+                    }
+                    boolean result = next.inv.result != 0;
+                    RegionScheduler.commitSuccessIfHealthy(() -> {
+                        next.inv.state = 2;
+                        next.fut.completeSuccessInHealthyCut(result);
+                    });
+                    BATCH_EXECUTED.increment();
+                    if (next.inv.broadcastLend) {
+                        BROADCAST_LENT.increment();
+                    } else {
+                        RIDDEN_LENT.increment();
+                    }
+                    lentAny = true;
+                } catch (Throwable thrown) {
+                    failure = publishFatalPreserving(thrown);
                 }
-                failure = publishFatalPreserving(failure);
-                RegionScheduler.throwWorkerFailureIfAny();
-                FailStops.<RuntimeException>rethrow(failure);
+                if (failure != null) {
+                    if (!next.fut.isDone()) failure = failAcceptedRouted(next, failure);
+                    RoutedCmd pending;
+                    while ((pending = ROUTED.poll()) != null) {
+                        failure = failAcceptedRouted(pending, failure);
+                    }
+                    failure = publishFatalPreserving(failure);
+                    RegionScheduler.throwWorkerFailureIfAny();
+                    FailStops.<RuntimeException>rethrow(failure);
+                }
             }
         }
     }
 
+    /** A ridden-tree body or a plain broadcast that Main may run under its island's lent claim. */
+    private static boolean lendable(Invocation inv) {
+        return inv.riddenLend || inv.broadcastLend;
+    }
+
     private static boolean lendableQueued() {
         for (RoutedCmd next : ROUTED) {
-            if (next.inv.riddenLend && next.owner() != null && next.waiter() != null
+            if (lendable(next.inv) && next.owner() != null && next.waiter() != null
                     && next.inv.lend.get() == LEND_OPEN) {
                 return true;
             }
+        }
+        return false;
+    }
+
+    /** Main would lend now: none of {@link #runLentRiddenBodies}' refusals applies. */
+    private static boolean mayLendNow() {
+        return RIDDEN_LEND && ACTIVE_FENCE == null && LEASE == null && !inBatch && MAIN_HELD.isEmpty()
+                && !mainHoldsAnyLevel();
+    }
+
+    /**
+     * A queued body that {@link #runLentRiddenBodies} would lend: lendable, its receipt open, its
+     * block still holding the routed broadcast. A batch leaves it queued while {@link #mayLendNow}
+     * holds; the drain its coordinator scheduled when it queued the body lends it.
+     */
+    private static boolean lendsNow(RoutedCmd next) {
+        if (!lendable(next.inv) || next.owner() == null || next.waiter() == null || next.fut.isDone()
+                || next.inv.lend.get() != LEND_OPEN) {
+            return false;
+        }
+        BooleanSupplier guard = next.inv.lendGuard;
+        return guard == null || guard.getAsBoolean();
+    }
+
+    private static boolean containsSame(java.util.ArrayList<RoutedCmd> list, RoutedCmd cmd) {
+        for (int i = 0, n = list.size(); i < n; i++) {
+            if (list.get(i) == cmd) return true;
         }
         return false;
     }
@@ -1285,12 +1390,38 @@ public final class IslandCommands {
      */
     private static void lendAndExecute(RoutedCmd rc) {
         long t0 = System.nanoTime();
+        if (lentDispatch != null) {
+            throw new IllegalStateException("lent body of invocation " + rc.inv.id
+                    + " started inside the lent broadcast " + lentDispatch);
+        }
+        // Fence B1: the broadcast's own dispatch passes CommandsMixin without the all-island fence.
+        lentDispatch = rc.inv.broadcastLend ? Commands.trimOptionalPrefix(rc.inv.command) : null;
         try {
             runUnderLentClaim(rc.owner(), rc.waiter(), rc.inv.lend,
                     () -> RegionScheduler.runSuccessBodyIfHealthy(() -> execute(rc)));
         } finally {
+            lentDispatch = null;
             RIDDEN_LEND_NANOS.add(System.nanoTime() - t0);
         }
+    }
+
+    /** Fence B1, Main-confined: the command text of the broadcast Main runs under a lent claim. */
+    private static String lentDispatch;
+
+    /**
+     * Fence B1, CommandsMixin on Main: true when {@code command} is the plain broadcast Main runs
+     * under its island's lent claim, so it dispatches without the all-island fence (its
+     * coordinator stays parked and lends only its own claim). Inside that lend any other dispatch
+     * fails: the body is one {@code tellraw}, which dispatches nothing else.
+     */
+    public static boolean lentBroadcastDispatch(String command) {
+        String key = lentDispatch;
+        if (key == null) return false;
+        if (!key.equals(Commands.trimOptionalPrefix(command))) {
+            throw new IllegalStateException("a lent broadcast dispatched another command: " + command
+                    + " (lent: " + key + ")");
+        }
+        return true;
     }
 
     /** FIX11 item 4, Main: takes the receipt for a lend (OPEN to LENT); false when its coordinator left first. */
@@ -1398,6 +1529,7 @@ public final class IslandCommands {
         boolean leased = false;
         try {
             long deferNow = System.nanoTime();
+            boolean lendNow = mayLendNow();
             java.util.Iterator<RoutedCmd> queued = ROUTED.iterator();
             while (queued.hasNext()) {
                 RoutedCmd next = queued.next();
@@ -1408,6 +1540,9 @@ public final class IslandCommands {
                         && PlayerTickOrder.deferRouted(next.inv(), next.ownerTime(), deferNow)) {
                     continue;
                 }
+                // A lendable body queued after the lends above stays queued for a lend instead of
+                // this batch's fence (see runLentRiddenBodies).
+                if (lendNow && lendsNow(next)) continue;
                 queued.remove();
                 detached = next;
                 // Publish ledger ownership before entering any body. If
@@ -1609,8 +1744,7 @@ public final class IslandCommands {
             Long.getLong("fabrolia.d12.leaseIdleMicros", 1_000L) * 1_000L;
     static final long LEASE_MAX_NANOS =
             Long.getLong("fabrolia.d12.leaseMaxMicros", 10_000L) * 1_000L;
-    static final long LEASE_END_WAIT_NANOS =
-            Long.getLong("fabrolia.d12.leaseEndWaitMicros", 500L) * 1_000L;
+    static final long LEASE_END_WAIT_NANOS = 500_000L;
     /** The lessee spins this long for its body before it parks (Main unparks it). */
     private static final long LEASE_SPIN_NANOS = 10_000L;
 
@@ -1916,6 +2050,8 @@ public final class IslandCommands {
                 + " riddenLeased=" + RIDDEN_LEASED.sum()
                 + " riddenLend=" + RIDDEN_LEND
                 + " riddenLent=" + RIDDEN_LENT.sum()
+                + " bcastLent=" + BROADCAST_LENT.sum()
+                + " bcastLendChanged=" + BROADCAST_LEND_CHANGED.sum()
                 + " riddenLendFenced=" + RIDDEN_LEND_FENCED.sum()
                 + " riddenLendLeased=" + RIDDEN_LEND_LEASED.sum()
                 + " riddenLendHeld=" + RIDDEN_LEND_HELD.sum()
@@ -1982,10 +2118,6 @@ public final class IslandCommands {
             routedBatchFenceRequest = false;
         }
     }
-
-    /** Fences that met a coordinator parked for a routed body, drained it and retried. */
-    public static final java.util.concurrent.atomic.LongAdder FENCE_RETRIES_AFTER_ROUTED_PARK =
-            new java.util.concurrent.atomic.LongAdder();
 
     /** Volatile so a foreign callback can never borrow Main's frame.  Frame
      * lists themselves remain confined to the exact owner. */
@@ -2182,15 +2314,8 @@ public final class IslandCommands {
         return sb.toString();
     }
 
-    /** Main claim accounting: claims taken, contended claims, parked nanos (flightrec status). */
+    /** Main claim counter (read by async island player lifecycle wiring tests). */
     static final java.util.concurrent.atomic.LongAdder MAIN_CLAIMS = new java.util.concurrent.atomic.LongAdder();
-    static final java.util.concurrent.atomic.LongAdder MAIN_CLAIMS_CONTENDED = new java.util.concurrent.atomic.LongAdder();
-    static final java.util.concurrent.atomic.LongAdder MAIN_CLAIM_WAIT_NANOS = new java.util.concurrent.atomic.LongAdder();
-
-    public static String claimStatus() {
-        return "mainClaims=" + MAIN_CLAIMS.sum() + " contended=" + MAIN_CLAIMS_CONTENDED.sum()
-                + " waitMs=" + MAIN_CLAIM_WAIT_NANOS.sum() / 1_000_000;
-    }
 
     /** Blocking, batch-aware single-island claim from MAIN. Pair with
      *  {@link #mainRelease}.
@@ -2224,7 +2349,6 @@ public final class IslandCommands {
                     spinStart = System.nanoTime();
                     waitStart = spinStart;
                     contended = true;
-                    MAIN_CLAIMS_CONTENDED.increment();
                 }
                 if (hasRoutedPending() && (owner.hasRoutedWaiter() || owner.playerOrderPark() != null)
                         && runnableRoutedQueued(System.nanoTime())) {
@@ -2261,7 +2385,6 @@ public final class IslandCommands {
             owner.withdrawClaimInterest();
             if (contended) {
                 long waited = System.nanoTime() - waitStart;
-                MAIN_CLAIM_WAIT_NANOS.add(waited);
                 MainFallbackStats.CLAIM_WAITS.record(waited);
             }
         }
@@ -2523,7 +2646,6 @@ public final class IslandCommands {
                                 LockSupport.parkNanos(20_000L);
                                 drainRoutedBatch();
                             }
-                            FENCE_RETRIES_AFTER_ROUTED_PARK.increment();
                             // Shown by /fabrolia regions debug fallbacks: how often a fence
                             // met an island parked in the middle of its unit.
                             MainFallbackStats.FENCES.increment("retry after a parked routed body");
@@ -2619,51 +2741,6 @@ public final class IslandCommands {
             any = true;
         }
         return any;
-    }
-
-    /** Operator dump for {@code regions debug claims} (task #25): global fence
-     *  marks and reentrancy-ledger sizes, then full forensics for every island
-     *  whose claim flag is currently SET. A healthy idle instant prints only
-     *  transient unit/lane holds; a wedged server prints the leaked claim with
-     *  its holder identity and liveness. */
-    public static String claimsDump() {
-        StringBuilder sb = new StringBuilder(512);
-        GlobalFenceFrame frame = ACTIVE_FENCE;
-        sb.append("MAIN_HELD.size=").append(safeSize(MAIN_HELD));
-        if (frame == null) {
-            sb.append(" globalFence=IDLE");
-        } else {
-            sb.append(" globalFence=").append(frame.phase)
-              .append(" owner=").append(frame.owner.getName())
-              .append(" ownerId=").append(frame.owner.threadId())
-              .append(" claims=").append(safeSize(frame.claims))
-              .append(" intentLevels=").append(safeSize(frame.intentLevels))
-              .append(" ownedLevels=").append(safeSize(frame.ownedLevels));
-        }
-        for (RegionizedServer rs : RegionScheduler.allLevels()) {
-            sb.append('\n').append(rs.level.dimension().identifier())
-              .append(" asyncActive=").append(rs.asyncActive)
-              .append(" mainHoldsAllClaims=").append(rs.mainHoldsAllClaims());
-            int held = 0;
-            for (IslandRegistry.PIsland p : rs.islandRegistry.islands()) {
-                if (p.unitClaim.get()) {
-                    held++;
-                    sb.append("\n  CLAIMED ").append(claimForensics(p));
-                }
-            }
-            if (held == 0) {
-                sb.append(" — no island claims held");
-            }
-        }
-        return sb.toString();
-    }
-
-    private static int safeSize(java.util.ArrayList<?> l) {
-        try {
-            return l.size();
-        } catch (Throwable t) {
-            return -1;
-        }
     }
 
     /** Publish immediately so no waiter can run a successor before Main sees

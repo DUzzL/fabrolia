@@ -33,6 +33,7 @@ import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.set;
 
 /**
  * The partitioned executor against the serial reference: the same production
@@ -277,12 +278,6 @@ class FunctionPartitionedExecutionTest {
         @Override public FeatureFlagSet enabledFeatures() { return FeatureFlags.VANILLA_SET; }
         int nextId;
         @Override public int getNextEntityId() { return ++nextId; }
-    }
-
-    private static void set(Class<?> owner, Object target, String name, Object value) throws Exception {
-        Field f = owner.getDeclaredField(name);
-        f.setAccessible(true);
-        f.set(target, value);
     }
 
     private static sun.misc.Unsafe unsafe() {

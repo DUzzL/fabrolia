@@ -32,7 +32,6 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.parallel.Isolated;
 
 import java.lang.reflect.Field;
-import java.lang.reflect.Method;
 import java.util.List;
 import java.util.HashSet;
 import java.util.Map;
@@ -44,6 +43,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.get;
+import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.set;
 
 /** Real pool step -> routed command -> Main receipt, crossed by preparation admission. */
 @Isolated
@@ -323,6 +324,79 @@ class RegionPreparationRoutedCommandTest {
         }
     }
 
+    /**
+     * A lendable body that another island queues while Main runs a lent one is lent in the same
+     * drain. Before, the lend's iterator had passed the end of the queue, and the late body ran in
+     * the batch under the all-island fence (uncounted), borrowing the park of an island stopped
+     * inside its tick (broadcast_fallback: a cart message between two blocks of a chain).
+     */
+    @Test
+    void aBodyQueuedWhileMainRunsALentOneIsLentInTheSameDrain() throws Throwable {
+        try (Fixture f = new Fixture(ServerLevel.class, 2, new long[]{3L})) {
+            var rider = f.extra.getFirst();
+            var routeSecond = new CountDownLatch(1);
+            var done = new CountDownLatch(2);
+            var failure = new AtomicReference<Throwable>();
+            var secondSawQueue = new AtomicBoolean();
+            var secondOnMain = new AtomicBoolean();
+            var secondFenced = new AtomicBoolean(true);
+            var secondLent = new AtomicBoolean();
+            long lent = IslandCommands.RIDDEN_LENT.sum();
+            f.pool.start();
+            assertTrue(f.pool.enqueueUnit(() -> routeRiddenFromUnit(f, f.island, done, failure, null, () -> {
+                // On Main, under the first island's lent claim: let the other island queue its body
+                // and return only once it is queued.
+                routeSecond.countDown();
+                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+                while (!IslandCommands.hasRoutedPending() && System.nanoTime() < deadline) Thread.onSpinWait();
+                secondSawQueue.set(IslandCommands.hasRoutedPending());
+                return true;
+            })));
+            assertTrue(f.pool.enqueueUnit(() -> routeRiddenFromUnit(f, rider, done, failure, routeSecond, () -> {
+                secondOnMain.set(Thread.currentThread() == f.main);
+                secondFenced.set(IslandCommands.fenceWindowHeld());
+                secondLent.set(IslandCommands.mainHolds(rider) && rider.riddenLend != null);
+                return true;
+            })));
+            withPoolDeadline(f, () -> {
+                await(f.published, "the first body was not routed");
+                IslandCommands.drainRoutedBatch();
+                await(done, "the bodies did not return to their coordinators");
+            });
+            assertNull(failure.get(), () -> String.valueOf(failure.get()));
+            assertTrue(secondSawQueue.get(), "the second island queued its body during the first lend");
+            assertTrue(secondOnMain.get());
+            assertFalse(secondFenced.get(), "the late body runs without the all-island fence");
+            assertTrue(secondLent.get(), "under its own island's lent claim");
+            assertEquals(lent + 2, IslandCommands.RIDDEN_LENT.sum(), "both bodies were lent");
+        }
+    }
+
+    /** An island unit on a pool worker that routes one ridden-tree body (after {@code start}, if given). */
+    private static void routeRiddenFromUnit(Fixture f, IslandRegistry.PIsland island, CountDownLatch done,
+                                            AtomicReference<Throwable> failure, CountDownLatch start,
+                                            java.util.function.BooleanSupplier body) {
+        RegionWorkerThread worker = (RegionWorkerThread) Thread.currentThread();
+        boolean claimed = false;
+        try {
+            if (start != null) await(start, "the second island was not released");
+            assertTrue(island.tryClaimAutonomousWork());
+            claimed = true;
+            island.noteClaim("ridden root");
+            worker.currentDomain = island.domain;
+            assertTrue(IslandCommands.routeEntityOrdinal(f.runtime, island, body));
+        } catch (Throwable thrown) {
+            failure.compareAndSet(null, thrown);
+        } finally {
+            worker.currentDomain = null;
+            if (claimed) {
+                island.clearClaim();
+                island.unitClaim.set(false);
+            }
+            done.countDown();
+        }
+    }
+
     @Test
     void offIntentPreservesAColdCommittedEntityClaimUntilCollapse() throws Exception {
         try (Fixture f = new Fixture()) {
@@ -558,6 +632,47 @@ class RegionPreparationRoutedCommandTest {
                 } catch (Throwable cleanup) {
                     if (cleanup != fatal) throw cleanup;
                 }
+            }
+        }
+    }
+
+    @Test
+    void aManagementSetterRunsUnderTheAllIslandFenceAndAnOrdinaryErrorStaysOrdinary() throws Exception {
+        try (Fixture f = new Fixture()) {
+            f.pool.start();
+            try {
+                assertTrue(IslandCommands.requiresMainFence());
+                long fencedBefore = ManagementRpcFence.FENCED.sum();
+                java.util.function.Supplier<Integer> setter = ManagementRpcFence.wrap(
+                        net.minecraft.resources.Identifier.withDefaultNamespace("serversettings/view_distance/set"),
+                        () -> {
+                            assertTrue(IslandCommands.fenceWindowHeld(), "the setter runs under the all-island fence");
+                            assertTrue(f.island.unitClaim.get(), "Main holds the island's claim");
+                            return 7;
+                        });
+                assertEquals(7, setter.get());
+                assertFalse(IslandCommands.fenceWindowHeld(), "the fence is released after the body");
+                assertEquals(fencedBefore + 1, ManagementRpcFence.FENCED.sum());
+
+                java.util.function.Supplier<Boolean> reader = ManagementRpcFence.wrap(
+                        net.minecraft.resources.Identifier.withDefaultNamespace("players"),
+                        IslandCommands::fenceWindowHeld);
+                assertFalse(reader.get(), "a reader takes no fence");
+
+                java.util.function.Supplier<Integer> failing = ManagementRpcFence.wrap(
+                        net.minecraft.resources.Identifier.withDefaultNamespace("gamerules/update"),
+                        () -> {
+                            throw new IllegalArgumentException("invalid game rule");
+                        });
+                IllegalArgumentException thrown = assertThrows(IllegalArgumentException.class, failing::get);
+                assertEquals("invalid game rule", thrown.getMessage(), "vanilla answers it as a JSON-RPC error");
+                assertFalse(IslandCommands.fenceWindowHeld());
+                assertFalse(f.island.unitClaim.get(), "the claim is released after an ordinary error");
+                RegionScheduler.commitSuccessIfHealthy(() -> {});
+                assertEquals(fencedBefore + 2, ManagementRpcFence.FENCED.sum());
+            } finally {
+                IslandCommands.releaseAllExcept();
+                f.pool.stop();
             }
         }
     }
@@ -952,6 +1067,64 @@ class RegionPreparationRoutedCommandTest {
     }
 
     /**
+     * Fence B1: a command block's plain {@code tellraw @a} routes, and Main runs it under the
+     * island's claim alone, lent by its parked coordinator: no all-island fence, the island's claim
+     * names Main for the body, and its own dispatch (prefixed or not) passes CommandsMixin while
+     * any other dispatch inside the lend fails.
+     */
+    @Test
+    void plainBroadcastCommandBlocksRunUnderTheirIslandsLentClaim() throws Exception {
+        try (Fixture f = new Fixture()) {
+            f.pool.start();
+            String command = "tellraw @a {\"text\":\"b1 0\"}";
+            long lent = IslandCommands.BROADCAST_LENT.sum();
+            AtomicBoolean entered = new AtomicBoolean();
+            boolean result = routeFromIslandUnit(f, command, () -> {
+                assertSame(f.main, Thread.currentThread(), "the broadcast runs on physical Main");
+                assertFalse(IslandCommands.fenceWindowHeld(), "without the all-island fence");
+                assertFalse(f.runtime.currentThreadHoldsAllClaims(), "without every island claim");
+                assertTrue(IslandCommands.mainHolds(f.island), "under its island's lent claim");
+                assertTrue(IslandCommands.lentBroadcastDispatch(command));
+                assertTrue(IslandCommands.lentBroadcastDispatch("/" + command), "the prefixed form is the same dispatch");
+                assertThrows(IllegalStateException.class, () -> IslandCommands.lentBroadcastDispatch("say other"),
+                        "any other dispatch inside the lend fails");
+                entered.set(true);
+                return true;
+            });
+            assertTrue(result);
+            assertTrue(entered.get(), "the broadcast never executed");
+            assertEquals(lent + 1, IslandCommands.BROADCAST_LENT.sum());
+            assertFalse(IslandCommands.lentBroadcastDispatch(command), "the key ends with the lend");
+        }
+    }
+
+    /**
+     * Fence B1: the lend checks the block's command when Main runs it. A block whose command
+     * changed after it routed is not the proven broadcast; it runs under the all-island fence.
+     */
+    @Test
+    void aBroadcastWhoseBlockChangedItsCommandTakesTheFence() throws Exception {
+        try (Fixture f = new Fixture()) {
+            f.pool.start();
+            CommandBlock block = new CommandBlock(null, "tellraw @a {\"text\":\"b1 1\"}");
+            long lent = IslandCommands.BROADCAST_LENT.sum();
+            long changed = IslandCommands.BROADCAST_LEND_CHANGED.sum();
+            AtomicBoolean entered = new AtomicBoolean();
+            boolean result = routeFromIslandUnit(f, block, 0L, () -> {
+                assertSame(f.main, Thread.currentThread());
+                assertTrue(IslandCommands.fenceWindowHeld(), "the changed block runs under the all-island fence");
+                assertFalse(IslandCommands.lentBroadcastDispatch("say changed"), "no lend is open");
+                entered.set(true);
+                return true;
+            }, () -> block.setCommand("say changed"));
+            assertTrue(result);
+            assertTrue(entered.get());
+            assertEquals(lent, IslandCommands.BROADCAST_LENT.sum());
+            assertEquals(changed + 1, IslandCommands.BROADCAST_LEND_CHANGED.sum());
+        }
+    }
+
+    /**
      * Design 12: a command block whose command touches only command state (here a fake-player
      * score) runs inline on its island worker under the command-state write lock: no routing, no
      * all-island fence. Its island clock is the worker's unit time.
@@ -1051,29 +1224,19 @@ class RegionPreparationRoutedCommandTest {
     }
 
     /**
-     * FIX11 c2 (B1): a run longer than the optional yield bound, while a reader of another island
-     * waits for the lock. The chain sets a score to 1 and then to 2; vanilla runs it whole, so the
-     * reader sees 0 or 2. By default the run does not yield and the reader sees 2. With the
-     * yield set ({@code fabrolia.d12.runYieldMicros}, the c2 work-in-progress default of 2000 µs)
-     * or per command ({@code runHold} off, c1) the reader gets in between the two blocks and sees 1.
+     * FIX11 c2 (B1): a run while a reader of another island waits for the lock. The chain sets a
+     * score to 1 and then to 2; vanilla runs it whole, so the reader sees 0 or 2. By default the
+     * run holds the write lock and the reader sees 2; per command ({@code runHold} off, c1) the
+     * reader gets in between the two blocks and sees 1.
      */
     @Test
     void aReaderOfAnotherIslandSeesARunWhole() throws Exception {
         org.junit.jupiter.api.Assumptions.assumeTrue(CommandState.ENABLED && CommandState.RUN_HOLD);
-        long previous = CommandState.RUN_YIELD_NANOS;
         try {
-            assertEquals(0L, previous, "no yield by default");
-            long yields0 = CommandState.RUN_YIELDS.sum();
             assertEquals(2, readerAgainstALongRun(), "the reader sees the run whole");
-            assertEquals(yields0, CommandState.RUN_YIELDS.sum());
-            CommandState.RUN_YIELD_NANOS = 2_000_000L;
-            assertEquals(1, readerAgainstALongRun(), "the yield shows the reader a half-done chain");
-            assertEquals(yields0 + 1, CommandState.RUN_YIELDS.sum());
-            CommandState.RUN_YIELD_NANOS = previous;
             CommandState.RUN_HOLD = false;
             assertEquals(1, readerAgainstALongRun(), "per command, the reader sees a half-done chain (B1)");
         } finally {
-            CommandState.RUN_YIELD_NANOS = previous;
             CommandState.RUN_HOLD = true;
         }
     }
@@ -1363,6 +1526,14 @@ class RegionPreparationRoutedCommandTest {
 
     private static boolean routeFromIslandUnit(Fixture f, String command, long unitGameTime,
                                                java.util.function.BooleanSupplier body, Runnable waitingMainTurn) throws Exception {
+        return routeFromIslandUnit(f, command == null ? null : new CommandBlock(null, command), unitGameTime, body,
+                waitingMainTurn);
+    }
+
+    /** As above, for a given command block ({@code null}: an escalated function line). */
+    private static boolean routeFromIslandUnit(Fixture f, CommandBlock block, long unitGameTime,
+                                               java.util.function.BooleanSupplier body, Runnable waitingMainTurn) throws Exception {
+        String command = block == null ? null : block.getCommand();
         CountDownLatch done = new CountDownLatch(1);
         AtomicReference<Boolean> result = new AtomicReference<>();
         AtomicReference<Throwable> failure = new AtomicReference<>();
@@ -1378,7 +1549,7 @@ class RegionPreparationRoutedCommandTest {
                 result.set(command == null
                         ? IslandCommands.routeFencedIslandBody(f.runtime, f.island,
                                 "routed-clock-regression", body)
-                        : IslandCommands.routeCommandBlock(new CommandBlock(null, command), f.level, body));
+                        : IslandCommands.routeCommandBlock(block, f.level, body));
             } catch (Throwable problem) {
                 failure.set(problem);
             } finally {
@@ -1834,17 +2005,5 @@ class RegionPreparationRoutedCommandTest {
             Thread.currentThread().interrupt();
             throw new AssertionError(interrupted);
         }
-    }
-
-    private static Object get(Class<?> owner, Object target, String name) throws Exception {
-        Field field = owner.getDeclaredField(name);
-        field.setAccessible(true);
-        return field.get(target);
-    }
-
-    private static void set(Class<?> owner, Object target, String name, Object value) throws Exception {
-        Field field = owner.getDeclaredField(name);
-        field.setAccessible(true);
-        field.set(target, value);
     }
 }

@@ -5,17 +5,17 @@ import org.junit.jupiter.api.Test;
 import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
-import java.nio.file.Files;
-import java.nio.file.Path;
 import java.util.Queue;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicInteger;
+import com.axalotl.fabrolia.common.testsupport.TestSources;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static com.axalotl.fabrolia.common.testsupport.TestSources.section;
 
 /** Source pins for residual no-suppressor seams outside the core region pool. */
 final class ResidualFailStopWiringTest {
@@ -24,7 +24,7 @@ final class ResidualFailStopWiringTest {
 
     @Test
     void regionGroupSuccessorPublicationHasAFreshExactWCut() throws Exception {
-        String server = source("common/regions/RegionizedServer.java");
+        String server = TestSources.fabroliaSourceOrThrow("common/regions/RegionizedServer.java");
         String group = section(server,
                 "private void processGroup(",
                 "private Runnable cancellableGroupRoot(");
@@ -46,7 +46,7 @@ final class ResidualFailStopWiringTest {
 
     @Test
     void workerClaimReleaseSuccessorsHaveFreshPoolCuts() throws Exception {
-        String pool = source("common/regions/RegionWorkerPool.java");
+        String pool = TestSources.fabroliaSourceOrThrow("common/regions/RegionWorkerPool.java");
         String steal = section(pool,
                 "boolean stealOne(boolean physicalMain)",
                 "private boolean rerouteIfMainSafe(");
@@ -68,19 +68,16 @@ final class ResidualFailStopWiringTest {
         int workReady = work.indexOf("publishReady(releasedRegion)", workAdmission);
         int workDone = work.indexOf(
                 ".tryMarkDone(releasedRegion, rs)", workReady);
-        int barrier = work.indexOf(
-                "rs.contributeEntityBarrier(releasedRegion)", workDone);
         assertTrue(workRelease >= 0 && workAdmission > workRelease
-                        && workReady > workAdmission && workDone > workReady
-                        && barrier > workDone,
+                        && workReady > workAdmission && workDone > workReady,
                 "worker claim release must precede one fresh pool cut for every success tail");
     }
 
     @Test
     void frozenArrivalClaimSelectsWBeforeExhaustiveRelease() throws Exception {
-        String server = source("common/regions/RegionizedServer.java");
+        String server = TestSources.fabroliaSourceOrThrow("common/regions/RegionizedServer.java");
         String drive = section(server,
-                "private CompletableFuture<Void> dispatchOwnedEntityTicks(boolean tickEntities)",
+                "public CompletableFuture<Void> dispatchPreEntityWork()",
                 "/**\n     * A2 core: dispatch one entity phase");
         int frozen = drive.indexOf("tickRateManager().runsNormally()");
         int claim = drive.indexOf("p.tryClaimAutonomousWork()", frozen);
@@ -110,7 +107,7 @@ final class ResidualFailStopWiringTest {
 
     @Test
     void passengerAndDimensionTransitionSelectWBeforeOwnershipCleanup() throws Exception {
-        String level = source("common/mixin/world/ServerLevelMixin.java");
+        String level = TestSources.fabroliaSourceOrThrow("common/mixin/world/ServerLevelMixin.java");
         String passenger = section(level, "private void fabrolia$guardTickPassenger",
                 "tickPassenger has removal/vehicle gates");
         int passengerBody = passenger.indexOf("original.call(vehicle, entity)");
@@ -123,11 +120,10 @@ final class ResidualFailStopWiringTest {
                         && passengerWinner > passengerCatch && guardRelease > passengerWinner
                         && exactRethrow > guardRelease,
                 "tickPassenger must select exact W before releasing guard ownership");
-        assertTrue(count(passenger,
-                        "failure = RegionScheduler.publishFatalAndSelectWinner(candidate)") == 1,
+        assertTrue(TestSources.occurrences(passenger, "failure = RegionScheduler.publishFatalAndSelectWinner(candidate)") == 1,
                 "the passenger cleanup failure must merge behind and reselect exact W");
 
-        String player = source("common/mixin/server/ServerPlayerMixin.java");
+        String player = TestSources.fabroliaSourceOrThrow("common/mixin/server/ServerPlayerMixin.java");
         String teleport = section(player,
                 "private ServerPlayer fabrolia$markPlayerDimensionTransition",
                 "Respawn/shadow copy mutates both exact session objects");
@@ -171,19 +167,18 @@ final class ResidualFailStopWiringTest {
 
     @Test
     void chunkBridgePropagatesExceptionalBodiesAndExposesNoRetryHook() throws Exception {
-        String wait = source("common/regions/ChunkBridgeWait.java");
+        String wait = TestSources.fabroliaSourceOrThrow("common/regions/ChunkBridgeWait.java");
         String stalled = section(wait, "if (loadOrGenerate &&", "LockSupport.parkNanos");
         assertFalse(stalled.contains("onStall.run()")
                         || stalled.contains("submit.get()")
                         || stalled.contains("applyToEither"),
                 "a live original upgrade must never acquire a successor ticket/schedule body");
 
-        String cache = source("common/mixin/server/ServerChunkCacheMixin.java");
+        String cache = TestSources.fabroliaSourceOrThrow("common/mixin/server/ServerChunkCacheMixin.java");
         String deferredArms = section(cache,
                 "public void fabrolia$armDeferredChunkWork()",
                 "private void fabrolia$pumpUntilDone");
-        assertTrue(count(deferredArms,
-                        "RegionScheduler.runSuccessBodyIfHealthy(() -> {") == 2,
+        assertTrue(TestSources.occurrences(deferredArms, "RegionScheduler.runSuccessBodyIfHealthy(() -> {") == 2,
                 "spawn and block-tick arms must be admitted as two exact bodies");
         assertFalse(deferredArms.contains("if (s != null) s.run()")
                         || deferredArms.contains("if (b != null) b.run()"),
@@ -208,7 +203,7 @@ final class ResidualFailStopWiringTest {
                         || publication.contains("failed drain"),
                 "a partially-entered holder broadcast must not be re-enqueued for retry");
 
-        String heal = source("common/regions/C2meStrandHeal.java");
+        String heal = TestSources.fabroliaSourceOrThrow("common/regions/C2meStrandHeal.java");
         String liveProbe = section(heal, "public static Probe inspectAndMaybeHeal",
                 "private static synchronized boolean bootstrap");
         assertTrue(liveProbe.contains("targetFailure.getCause()")
@@ -222,7 +217,7 @@ final class ResidualFailStopWiringTest {
 
     @Test
     void enteredSimulationBodiesHaveNoRecoverySuppressors() throws Exception {
-        String entity = source("common/mixin/entity/EntityInBlockStateMixin.java");
+        String entity = TestSources.fabroliaSourceOrThrow("common/mixin/entity/EntityInBlockStateMixin.java");
         String inBlockState = section(entity,
                 "public BlockState getInBlockState()",
                 "@Redirect(");
@@ -254,8 +249,7 @@ final class ResidualFailStopWiringTest {
         assertFalse(entity.contains("InBlockStateCachePublication"),
                 "Lithium's higher-priority injector must bind directly; no duplicate hook");
 
-        String lithiumCache = source(
-                "common/mixin/lithium/FabroliaLithiumInBlockStateMixin.java");
+        String lithiumCache = TestSources.fabroliaSourceOrThrow("common/mixin/lithium/FabroliaLithiumInBlockStateMixin.java");
         assertTrue(lithiumCache.contains("mixin = \"net.caffeinemc.mods.lithium.mixin.entity"
                         + ".collisions.unpushable_cramming.EntityMixin\"")
                         && lithiumCache.contains("name = \"onBlockCached\"")
@@ -268,31 +262,30 @@ final class ResidualFailStopWiringTest {
                         && lithiumCache.contains("return null;"),
                 "every Lithium cache observer must receive a conservative non-excluding state");
 
-        String mixins = resource("fabrolia.common.mixins.json");
+        String mixins = TestSources.resourceOrThrow("fabrolia.common.mixins.json");
         assertTrue(mixins.contains("\"entity.EntityInBlockStateMixin\"")
                         && mixins.contains("\"lithium.FabroliaLithiumInBlockStateMixin\""),
                 "the cache protocol and its exact Lithium observer must be registered");
         assertFalse(mixins.contains("FabroliaLithiumRandomTickSectionMixin"),
                 "a removed random-tick recovery wrapper must not survive as an empty mixin dependency");
 
-        String ticks = source("common/mixin/world/LevelChunkTicksMixin.java");
+        String ticks = TestSources.fabroliaSourceOrThrow("common/mixin/world/LevelChunkTicksMixin.java");
         assertFalse(ticks.contains("WrapMethod(method = \"poll\")")
                         || ticks.contains("recoverFromBucketInvariantViolation"),
                 "a failed scheduled-tick poll must never compact/retry/return null");
 
-        String sectionStorage = source("common/mixin/world/SectionStorageMixin.java");
-        String lithiumPoi = source(
-                "common/mixin/lithium/FabroliaLithiumPoiStorageMixin.java");
+        String sectionStorage = TestSources.fabroliaSourceOrThrow("common/mixin/world/SectionStorageMixin.java");
+        String lithiumPoi = TestSources.fabroliaSourceOrThrow("common/mixin/lithium/FabroliaLithiumPoiStorageMixin.java");
         assertFalse(sectionStorage.contains("fabrolia$retryUnloadRace"));
         assertFalse(lithiumPoi.contains("fabrolia$retryColumnAfterUnload"));
 
-        String sort = source("common/parallelised/utils/DistanceSortBridge.java");
+        String sort = TestSources.fabroliaSourceOrThrow("common/parallelised/utils/DistanceSortBridge.java");
         String invocation = section(sort, "public static boolean sort", "\n    }\n");
         assertTrue(invocation.contains("rethrow(failure)"));
         assertFalse(invocation.contains("catch (Throwable t) {\n            return false;"),
                 "a native sort failure after entry may not fall back over partial output");
 
-        String domains = source("common/regions/TickDomains.java");
+        String domains = TestSources.fabroliaSourceOrThrow("common/regions/TickDomains.java");
         String resolve = section(domains,
                 "public static long resolveNow(ServerLevel level, LevelChunkTicks<?> c, long chunkKey",
                 "public static long resolveNow(ServerLevel level, long island)");
@@ -312,7 +305,7 @@ final class ResidualFailStopWiringTest {
 
     @Test
     void conservativeColliderProbeFallsBackToVanillaButNeverSwallowsErrors() throws Exception {
-        String collider = source("common/parallelised/utils/HardColliderIndex.java");
+        String collider = TestSources.fabroliaSourceOrThrow("common/parallelised/utils/HardColliderIndex.java");
         String probe = section(collider, "private static boolean isHard", "public static void onAdd");
         assertTrue(probe.contains("catch (RuntimeException probeFailure)")
                         && probe.contains("return true;"),
@@ -325,8 +318,7 @@ final class ResidualFailStopWiringTest {
 
     @Test
     void chunkPacketCleanupCannotReplaceTheConstructionPrimary() throws Exception {
-        String packet = source(
-                "common/mixin/network/ClientboundLevelChunkWithLightPacketMixin.java");
+        String packet = TestSources.fabroliaSourceOrThrow("common/mixin/network/ClientboundLevelChunkWithLightPacketMixin.java");
         String body = section(packet, "fabrolia$stableChunkData",
                 "private static int fabrolia$readLockSections");
         assertTrue(body.contains(
@@ -362,7 +354,7 @@ final class ResidualFailStopWiringTest {
                         && acquire.contains("FailStops.<RuntimeException>rethrow(t)"),
                 "partial section-lock cleanup must preserve the acquisition primary");
 
-        String delivery = source("common/regions/ChunkDelivery.java");
+        String delivery = TestSources.fabroliaSourceOrThrow("common/regions/ChunkDelivery.java");
         String send = section(delivery, "public static int sendNextChunks",
                 "private static boolean adoptSeal");
         assertTrue(send.contains("new BatchPublication")
@@ -372,7 +364,7 @@ final class ResidualFailStopWiringTest {
         int candidateCut = send.indexOf("RegionScheduler.runSuccessBodyIfHealthy(");
         int selectCandidate = send.indexOf("selectCandidate(level, rs, ps, r, reservations)",
                 candidateCut);
-        int construction = send.indexOf("new BatchPublication", selectCandidate);
+        int construction = send.indexOf("new BatchPublication(", selectCandidate);
         int constructionCut = send.lastIndexOf(
                 "RegionScheduler.runSuccessBodyIfHealthy(", construction);
         assertTrue(candidateCut >= 0 && selectCandidate > candidateCut
@@ -428,17 +420,13 @@ final class ResidualFailStopWiringTest {
         int sealCut = seal.indexOf("RegionScheduler.runSuccessBodyIfHealthy(() ->");
         int sealPoll = seal.indexOf("island.pendingChunkSnapshots.poll()", sealCut);
         int sealPacket = seal.indexOf("new ClientboundLevelChunkWithLightPacket", sealPoll);
-        int requeueCut = seal.indexOf("RegionScheduler.runSuccessBodyIfHealthy(() ->",
-                sealPacket);
-        assertTrue(sealCut >= 0 && sealPoll > sealCut && sealPacket > sealPoll
-                        && requeueCut > sealPacket,
-                "snapshot detach + seal body share one W admission; each delayed-key "
-                        + "publication owns its later successor admission");
+        assertTrue(sealCut >= 0 && sealPoll > sealCut && sealPacket > sealPoll,
+                "snapshot detach + seal body share one W admission");
     }
 
     @Test
     void acceptedCarpetMutationPreservesItsExactBodyFailure() throws Exception {
-        String router = source("common/regions/CarpetPlayerMutationRouter.java");
+        String router = TestSources.fabroliaSourceOrThrow("common/regions/CarpetPlayerMutationRouter.java");
         String body = section(router,
                 "private void run(RegionizedServer runtime", "private static boolean supportedExactClass");
         int mutation = body.indexOf("mutation.run()");
@@ -452,7 +440,7 @@ final class ResidualFailStopWiringTest {
 
     @Test
     void routedCommandAndClaimCleanupPreserveThePrimary() throws Exception {
-        String commands = source("common/regions/IslandCommands.java");
+        String commands = TestSources.fabroliaSourceOrThrow("common/regions/IslandCommands.java");
         String drain = section(commands, "public static void drainRoutedBatch",
                 "private static void execute");
         assertTrue(drain.contains("fencedFailure = publishFatalPreserving(bodyFailure)")
@@ -473,8 +461,7 @@ final class ResidualFailStopWiringTest {
 
     @Test
     void failedEntityUnloadPassDoesNotPublishRetrySuccessors() throws Exception {
-        String unload = source(
-                "common/mixin/server/PersistentEntityUnloadRetryMixin.java");
+        String unload = TestSources.fabroliaSourceOrThrow("common/mixin/server/PersistentEntityUnloadRetryMixin.java");
         String process = section(unload, "fabrolia$restoreFailedUnloadRequests", "\n    }\n");
         int nestedBody = process.indexOf("original.call();");
         int originalAdmission = process.indexOf(
@@ -497,9 +484,9 @@ final class ResidualFailStopWiringTest {
         assertTrue(process.contains(".runSuccessBodyIfHealthy("),
                 "retry restoration and its diagnostics must run outside lifecycleLock "
                         + "behind a fresh W-vs-body admission");
-        assertEquals(0, count(process, "callSuccessBooleanIfHealthy"),
+        assertEquals(0, TestSources.occurrences(process, "callSuccessBooleanIfHealthy"),
                 "a retry set must not open a lifecycle permit for each chunk key");
-        assertEquals(3, count(process, "runSuccessBodyIfHealthy"),
+        assertEquals(3, TestSources.occurrences(process, "runSuccessBodyIfHealthy"),
                 "the pass has O(1) cuts: vanilla body, one retry-set transaction, diagnostics");
         assertTrue(process.contains(".commitSuccessIfHealthy("),
                 "mandatory ThreadLocal cleanup needs its own normal-return cut");
@@ -550,46 +537,5 @@ final class ResidualFailStopWiringTest {
             pool.set(null, previousPool);
             orphan.set(null, previousOrphan);
         }
-    }
-
-    private static String section(String text, String startNeedle, String endNeedle) {
-        int start = text.indexOf(startNeedle);
-        int end = text.indexOf(endNeedle, Math.max(0, start + startNeedle.length()));
-        assertTrue(start >= 0 && end > start,
-                () -> "source section not found: " + startNeedle + " .. " + endNeedle);
-        return text.substring(start, end);
-    }
-
-    private static int count(String text, String needle) {
-        int matches = 0;
-        for (int at = 0; (at = text.indexOf(needle, at)) >= 0; at += needle.length()) {
-            matches++;
-        }
-        return matches;
-    }
-
-    private static String source(String relative) throws Exception {
-        Path root = Path.of("").toAbsolutePath();
-        while (root != null) {
-            Path direct = root.resolve("src/main/java/com/axalotl/fabrolia").resolve(relative);
-            Path common = root.resolve("common/src/main/java/com/axalotl/fabrolia")
-                    .resolve(relative);
-            if (Files.isRegularFile(direct)) return Files.readString(direct);
-            if (Files.isRegularFile(common)) return Files.readString(common);
-            root = root.getParent();
-        }
-        throw new IllegalStateException("cannot locate source: " + relative);
-    }
-
-    private static String resource(String relative) throws Exception {
-        Path root = Path.of("").toAbsolutePath();
-        while (root != null) {
-            Path direct = root.resolve("src/main/resources").resolve(relative);
-            Path common = root.resolve("common/src/main/resources").resolve(relative);
-            if (Files.isRegularFile(direct)) return Files.readString(direct);
-            if (Files.isRegularFile(common)) return Files.readString(common);
-            root = root.getParent();
-        }
-        throw new IllegalStateException("cannot locate resource: " + relative);
     }
 }

@@ -46,7 +46,6 @@ final class TestPlayerTracker implements IslandTrackedEntityAccess {
     @Override public IslandRegistry.PIsland fabrolia$islandTrackingOwner() { return owner; }
     @Override public void fabrolia$setIslandTrackingOwner(IslandRegistry.PIsland island) { owner = island; }
     @Override public void fabrolia$deactivateIslandTracking() { throw new AssertionError(); }
-    @Override public void fabrolia$quarantineIslandTracking() { throw new AssertionError(); }
     @Override public long fabrolia$tryScheduleMainTracking() { throw new AssertionError(); }
     @Override public void fabrolia$finishMainTrackingSchedule(long token) { throw new AssertionError(); }
     @Override public boolean fabrolia$tryBeginMainTrackingPublication(int tick) {

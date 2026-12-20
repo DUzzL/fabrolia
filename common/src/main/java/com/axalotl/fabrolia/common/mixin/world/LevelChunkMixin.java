@@ -100,8 +100,8 @@ public abstract class LevelChunkMixin implements ChunkRegionKeyed {
      * no consumer heal could fire because tag == consuming lane. See
      * {@link TickDomains#unpackBasis}.
      *
-     * <p>Runs under the owning lane's structural lock (the same monitor every
-     * schedule/rebase/retag takes): the basis resolution and the queue
+     * <p>Runs under the owning lane's structural stripe for this chunk (the
+     * same stripe every schedule/rebase/retag takes): the basis resolution and the queue
      * population are one atomic step, so a concurrent consumer-lane retag
      * cannot interleave between them, and the vanilla PriorityQueue/HashSet
      * mutations inside {@code unpack} cannot race a worker-side
@@ -118,8 +118,12 @@ public abstract class LevelChunkMixin implements ChunkRegionKeyed {
         }
         LevelTicksIslandAccess<?> lane = (LevelTicksIslandAccess<?>)
                 (container == this.blockTicks ? sl.getBlockTicks() : sl.getFluidTicks());
-        synchronized (lane.fabrolia$tickLock()) {
+        long chunkKey = ((ChunkAccess) (Object) this).getPos().pack();
+        lane.fabrolia$tickStripes().lock(chunkKey);
+        try {
             original.call(container, TickDomains.unpackBasis(sl, container, currentTick));
+        } finally {
+            lane.fabrolia$tickStripes().unlock(chunkKey);
         }
     }
 

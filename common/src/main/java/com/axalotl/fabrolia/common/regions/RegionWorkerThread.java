@@ -30,6 +30,30 @@ public final class RegionWorkerThread extends Thread {
     /** Carrier-local level lookup only. Never grants a spatial or session claim. */
     RegionizedServer unitRuntime;
 
+    /** Thread-confined memo of this worker's last {@code VisibleChunkReadSnapshot.get}: the snapshot, the key and
+     *  the holder it answered. A snapshot never changes, so the memo answers exactly as the snapshot does. */
+    public Object visibleMemoSnapshot;
+    public long visibleMemoKey;
+    public Object visibleMemoValue;
+
+    /** Thread-confined memo of this worker's last {@link CompletedChunkLevels#get} page lookup (snapshot, page key,
+     *  page or null); published snapshots never change. */
+    CompletedChunkLevels levelsMemoSnapshot;
+    long levelsMemoPageKey;
+    byte[] levelsMemoPage;
+
+    /** Thread-confined: this worker's {@code RegionWorkerPool} causal step token (the pool's ThreadLocal on other
+     *  threads). */
+    Object causalStep;
+
+    /** Thread-confined: this worker's order-id execution state, created on first use by its owner (a ThreadLocal
+     *  there on other threads). Opaque here. */
+    Object orderExecution;
+
+    /** Thread-confined: this worker's tracker publication and pairing-commit markers (a ThreadLocal in
+     *  {@link IslandEntityTracking} on other threads). */
+    final IslandEntityTracking.TrackingScope trackingScope = new IslandEntityTracking.TrackingScope();
+
     /** Coordinator-confined: a member group can execute from dispatch until the exact join.
      * Queue-only groups do not contribute to EpochDomain.entityPending. */
     boolean islandDispatchInFlight;
@@ -93,30 +117,6 @@ public final class RegionWorkerThread extends Thread {
         });
         if (ranked) sensorSorts++;
         return ranked;
-    }
-
-    /** Exact claimed entity phase (including its hooks); never inherited by queued work. */
-    Region parallelEntityBody;
-    Object parallelEntityRootCut;
-
-    static void runOutsideParallelEntityBody(Runnable body) {
-        Region previous = suspendParallelEntityBody();
-        try {
-            body.run();
-        } finally {
-            restoreParallelEntityBody(previous);
-        }
-    }
-
-    static Region suspendParallelEntityBody() {
-        if (!(Thread.currentThread() instanceof RegionWorkerThread worker)) return null;
-        Region previous = worker.parallelEntityBody;
-        if (previous != null) worker.parallelEntityBody = null;
-        return previous;
-    }
-
-    static void restoreParallelEntityBody(Region previous) {
-        if (previous != null) ((RegionWorkerThread) Thread.currentThread()).parallelEntityBody = previous;
     }
 
     /** Ownership partition of the owner-local function body this thread is

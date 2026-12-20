@@ -6,6 +6,7 @@ import java.time.Duration;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import com.axalotl.fabrolia.common.testsupport.TestUnsafe;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -254,19 +255,8 @@ class RegionWorkerPoolMainOnlyLaneTest {
     }
 
     private static void activateWithoutWorkers(RegionWorkerPool pool) {
-        setBooleanField(pool, "running", true);
-        setBooleanField(pool, "accepting", true);
-    }
-
-    private static void setBooleanField(
-            RegionWorkerPool pool, String fieldName, boolean value) {
-        try {
-            var field = RegionWorkerPool.class.getDeclaredField(fieldName);
-            field.setAccessible(true);
-            field.setBoolean(pool, value);
-        } catch (ReflectiveOperationException reflectionFailure) {
-            throw new AssertionError(reflectionFailure);
-        }
+        TestUnsafe.setBooleanUnchecked(RegionWorkerPool.class, pool, "running", true);
+        TestUnsafe.setBooleanUnchecked(RegionWorkerPool.class, pool, "accepting", true);
     }
 
     static void publishReady(RegionWorkerPool pool, Region region) {

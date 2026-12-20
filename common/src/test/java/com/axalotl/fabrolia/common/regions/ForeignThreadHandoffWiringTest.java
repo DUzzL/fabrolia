@@ -2,8 +2,7 @@ package com.axalotl.fabrolia.common.regions;
 
 import org.junit.jupiter.api.Test;
 
-import java.nio.file.Files;
-import java.nio.file.Path;
+import com.axalotl.fabrolia.common.testsupport.TestSources;
 
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -15,12 +14,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  */
 class ForeignThreadHandoffWiringTest {
 
-    private static String source(String path) throws Exception {
-        return Files.readString(Path.of("src/main/java/com/axalotl/fabrolia/common/" + path));
-    }
-
     private static void assertHandsOverFirst(String file, String handler, String firstClaim) throws Exception {
-        String src = source(file);
+        String src = TestSources.commonSource(file);
         int start = src.indexOf(handler);
         assertTrue(start >= 0, handler + " exists in " + file);
         String body = src.substring(start);
@@ -48,7 +43,7 @@ class ForeignThreadHandoffWiringTest {
 
     @Test
     void onlyThreadsOutsideTheServerAndItsWorkersAreForeignAndTheyWaitBounded() throws Exception {
-        String src = source("regions/ForeignThreadHandoff.java");
+        String src = TestSources.commonSource("regions/ForeignThreadHandoff.java");
         String isForeign = src.substring(src.indexOf("public static boolean isForeign("),
                 src.indexOf("public static <T> T callOnMain("));
         assertTrue(isForeign.contains("RegionScheduler.isActive()") && isForeign.contains("server.isRunning()"),

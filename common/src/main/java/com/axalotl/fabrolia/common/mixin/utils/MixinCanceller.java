@@ -192,15 +192,18 @@ public class MixinCanceller implements com.bawnorton.mixinsquared.api.MixinCance
                 mixinClassName.endsWith("com.axalotl.fabrolia.common.mixin.c2me.FabroliaC2meDeferredStatusTransitionMixin")) {
             return !C2ME;
         }
-        // Exact VMP 0.2.0+beta.7.236 player-watching hardening.  Although the
-        // mixin is @Pseudo, gate it as well: with VMP absent there is no target;
-        // with VMP present every required WrapMethod must bind or fail loudly.
+        // Exact VMP 0.2.0+beta.7.236 player-watching hardening and the
+        // VMP-merged vmp$tickAlways target. Gate the @Pseudo ones as well: with
+        // VMP absent there is no target; with VMP present every required
+        // injector must bind or fail loudly.
         if (mixinClassName.endsWith("com.axalotl.fabrolia.common.mixin.vmp."
                 + "FabroliaVmpAreaMapAccessor")
                 || mixinClassName.endsWith("com.axalotl.fabrolia.common.mixin.vmp."
                 + "FabroliaVmpAreaPlayerChunkWatchingManagerMixin")
                 || mixinClassName.endsWith("com.axalotl.fabrolia.common.mixin.vmp."
-                + "FabroliaVmpSpawnCandidateMixin")) {
+                + "FabroliaVmpSpawnCandidateMixin")
+                || mixinClassName.endsWith("com.axalotl.fabrolia.common.mixin.vmp."
+                + "FabroliaVmpPairingRefreshMixin")) {
             return !VMP;
         }
         return mixinClassName.endsWith("com.cupboard.mixin.ServerAddEntityMixin");

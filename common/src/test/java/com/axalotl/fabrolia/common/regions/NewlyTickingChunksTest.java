@@ -3,8 +3,7 @@ package com.axalotl.fabrolia.common.regions;
 import it.unimi.dsi.fastutil.longs.LongArrayList;
 import org.junit.jupiter.api.Test;
 
-import java.nio.file.Files;
-import java.nio.file.Path;
+import com.axalotl.fabrolia.common.testsupport.TestSources;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -149,13 +148,13 @@ final class NewlyTickingChunksTest {
 
     @Test
     void theScheduledLanesRefuseAStampedChunkLikeVanillaAndNeverHold() throws Exception {
-        String level = source("mixin/world/ServerLevelMixin.java");
+        String level = TestSources.commonSource("mixin/world/ServerLevelMixin.java");
         int wrap = level.indexOf("private <T> void fabrolia$islandScheduledTicks(");
         int mark = level.indexOf("com.axalotl.fabrolia.common.regions.NewlyTickingChunks.atSchedSlot(this.getLevel());", wrap);
         int slot = level.indexOf(".slotPartitionedAsync(", wrap);
         assertTrue(wrap > 0 && mark > wrap && slot > mark, "Main marks its scheduled-tick slot before the lanes run");
 
-        String ticks = source("regions/IslandScheduledTicks.java");
+        String ticks = TestSources.commonSource("regions/IslandScheduledTicks.java");
         int prepare = ticks.indexOf("private static <T> void prepareBlockSlice(");
         int exact = ticks.indexOf("boolean exact = tickCheck.test(chunkPos);", prepare);
         int refuse = ticks.indexOf("if (exact && stamps != null && !stamps.schedTicksAt(chunkPos, gameTime)) {", exact);
@@ -166,14 +165,14 @@ final class NewlyTickingChunksTest {
                 "block lane: a stamped chunk is refused before it can be admitted");
         assertFalse(ticks.substring(refuse, admit).contains("markHold"), "the refusal never holds the unit");
 
-        int slice = ticks.indexOf("PreparedIslandLane<T> diagnostics,\n"
+        int slice = ticks.indexOf("BiConsumer<BlockPos, T> ticker,\n"
                 + "                                     NewlyTickingChunks stamps) {");
         int sliceCheck = ticks.indexOf("boolean exact = tickCheck.test(chunkPos)\n"
                 + "                        && (stamps == null || stamps.schedTicksAt(chunkPos, gameTime));", slice);
         assertTrue(slice > 0 && sliceCheck > slice, "fluid lane: the stamp joins vanilla's refusal");
-        assertTrue(ticks.contains("runSlice(access, due, unitTime, budget, tickerRaw, lane, NewlyTickingChunks.ofOrNull(rs.level));"),
+        assertTrue(ticks.contains("runSlice(access, due, unitTime, budget, tickerRaw, NewlyTickingChunks.ofOrNull(rs.level));"),
                 "the island's vanilla lane reads its level's stamps");
-        assertTrue(ticks.contains("runSlice(access, dueChunks, gameTime, budget, ticker, null, null);"),
+        assertTrue(ticks.contains("runSlice(access, dueChunks, gameTime, budget, ticker, null);"),
                 "Main's ownerless lane reads vanilla's inputs only");
     }
 
@@ -208,38 +207,34 @@ final class NewlyTickingChunksTest {
 
     @Test
     void theHooksStampBeforeTheChangeIsVisibleAndTheGateReadsAfterVanilla() throws Exception {
-        String tracker = source("mixin/server/SimulationChunkTrackerMixin.java");
+        String tracker = TestSources.commonSource("mixin/server/SimulationChunkTrackerMixin.java");
         assertTrue(tracker.contains("this.fabrolia$completedView = stamps == null ? live.publish()\n"
                         + "                : live.publish(net.minecraft.server.level.ChunkLevel::isBlockTicking, stamps::entered);"),
                 "the simulation view is published after its entering chunks are stamped");
 
-        String manager = source("mixin/server/PersistentEntitySectionManagerMixin.java");
+        String manager = TestSources.commonSource("mixin/server/PersistentEntitySectionManagerMixin.java");
         int wrap = manager.indexOf("@com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation(method = \"processPendingLoads\"");
         int stamp = manager.indexOf("if (stamps != null && map.get(chunkKey) != status) stamps.entered(chunkKey);", wrap);
         int put = manager.indexOf("return original.call(map, chunkKey, status);", stamp);
         assertTrue(wrap > 0 && stamp > wrap && put > stamp, "entities loaded: stamped before the status is put");
 
-        String level = source("mixin/world/ServerLevelMixin.java");
+        String level = TestSources.commonSource("mixin/world/ServerLevelMixin.java");
         assertTrue(level.contains(".fabrolia$setNewlyTickingChunks(com.axalotl.fabrolia.common.regions.NewlyTickingChunks.of(this.getLevel()));"),
                 "the level hands its stamps to its entity manager");
 
-        String chunkMap = source("mixin/server/ChunkMapMixin.java");
+        String chunkMap = TestSources.commonSource("mixin/server/ChunkMapMixin.java");
         int create = chunkMap.indexOf("fabrolia$newlyTicking = new com.axalotl.fabrolia.common.regions.NewlyTickingChunks(this.level);");
         int bind = chunkMap.indexOf(".fabrolia$setChunkMap((ChunkMap) (Object) this);", create);
         assertTrue(create > 0 && bind > create, "the stamps exist before the tracker can publish to them");
 
-        String chunk = source("mixin/world/LevelChunkMixin.java");
+        String chunk = TestSources.commonSource("mixin/world/LevelChunkMixin.java");
         int gate = chunk.indexOf("@com.llamalad7.mixinextras.injector.ModifyReturnValue(method = \"isTicking(Lnet/minecraft/core/BlockPos;)Z\"");
         int read = chunk.indexOf("return com.axalotl.fabrolia.common.regions.NewlyTickingChunks.ticksAt(serverLevel, ChunkPos.pack(pos));", gate);
         assertTrue(gate > 0 && read > gate, "the stamp is read after vanilla's own inputs, and only when they say ticking");
 
-        String slot = source("mixin/world/LevelMixin.java");
+        String slot = TestSources.commonSource("mixin/world/LevelMixin.java");
         int mark = slot.indexOf("com.axalotl.fabrolia.common.regions.NewlyTickingChunks.atMainSlot(serverLevel);");
         int tick = slot.indexOf(".tickPartitioned((Level) (Object) this)", mark);
         assertTrue(mark > 0 && tick > mark, "Main marks its block-entity slot before it ticks");
-    }
-
-    private static String source(String path) throws Exception {
-        return Files.readString(Path.of("src/main/java/com/axalotl/fabrolia/common/" + path));
     }
 }

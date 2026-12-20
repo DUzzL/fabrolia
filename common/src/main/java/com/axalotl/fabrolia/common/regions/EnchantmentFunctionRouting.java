@@ -82,7 +82,6 @@ public final class EnchantmentFunctionRouting {
                             + " or global lane), so it cannot run on fenced Main at this point"));
             return;
         }
-        RegionScheduler.commitSuccessIfHealthy(FunctionFenceDiag.ENCHANTMENT_FUNCTIONS_ROUTED::increment);
         IslandCommands.routeFencedIslandBody(runtime, owner, "enchantment function " + function.id(), () -> {
             IslandFunctionScope.runUnscoped(execute);
             return true;

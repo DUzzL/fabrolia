@@ -289,16 +289,12 @@ public final class CrossDimLinks {
             if (l.ow.retired) {
                 IslandRegistry.PIsland s = successorByCells(owRs, l.owCells);
                 if (s != null) {
-                    FlightRecorder.record("CROSSDIM-LINEAGE ow island#" + l.ow.id + "/g" + l.ow.gen
-                            + " -> island#" + s.id + "/g" + s.gen);
                     l.ow = s;
                 }
             }
             if (l.nether.retired) {
                 IslandRegistry.PIsland s = successorByCells(netherRs, l.netherCells);
                 if (s != null) {
-                    FlightRecorder.record("CROSSDIM-LINEAGE nether island#" + l.nether.id + "/g" + l.nether.gen
-                            + " -> island#" + s.id + "/g" + s.gen);
                     l.nether = s;
                 }
             }
@@ -341,8 +337,6 @@ public final class CrossDimLinks {
                     l = new Link(ow, ne, wallNow);
                     LINKS.add(l);
                     linksFormed++;
-                    FlightRecorder.record("CROSSDIM-LINK ow#" + ow.id + "/g" + ow.gen
-                            + " <-> ne#" + ne.id + "/g" + ne.gen + " wall=" + wallNow);
                 }
                 l.lastIntersectWall = wallNow;
                 refill(l.owCells, ow.cells);
@@ -368,9 +362,6 @@ public final class CrossDimLinks {
             if (wallNow - l.lastIntersectWall >= grace) {
                 LINKS.remove(i);
                 linksDropped++;
-                FlightRecorder.record("CROSSDIM-UNLINK ow#" + l.ow.id + "/g" + l.ow.gen
-                        + " <-> ne#" + l.nether.id + "/g" + l.nether.gen
-                        + " absent " + (wallNow - l.lastIntersectWall) + "t (grace " + grace + ")");
                 // Deadlines are deliberately NOT touched: each member keeps
                 // the shared-cadence deadline as its exact next obligation —
                 // no double tick, no skipped tick (Δ=0 split, design §5.2).
@@ -494,8 +485,6 @@ public final class CrossDimLinks {
                 }
                 if (wasCoupled) {
                     couplingsSuspended++;
-                    FlightRecorder.record("CROSSDIM-SUSPEND coupling of " + g.size()
-                            + " islands: operator session (coherent pin / sprint) outranks coupling");
                 }
                 continue;
             }
@@ -617,18 +606,6 @@ public final class CrossDimLinks {
             if (anchor != 0 && anchor < now) {
                 anchor = now;
             }
-            StringBuilder sb = new StringBuilder("CROSSDIM-ANCHOR members=[");
-            for (int i = 0; i < members.length; i++) {
-                if (i > 0) {
-                    sb.append(' ');
-                }
-                sb.append('#').append(members[i].id).append("/g").append(members[i].gen);
-            }
-            sb.append("] anchor=").append(anchor)
-              .append(" sharedNanos=").append(c.sharedTargetNanos);
-            // Diagnostics are prepared and emitted before the plain-field
-            // commit; they cannot turn an already anchored coupling into W.
-            FlightRecorder.record(sb.toString());
 
             final long committedAnchor = anchor;
             RegionScheduler.commitSuccessIfHealthy(() -> {
@@ -779,7 +756,6 @@ public final class CrossDimLinks {
             }
         }
         COUPLINGS.clear();
-        FlightRecorder.record("CROSSDIM-DROP-ALL " + reason);
         LOGGER.info("[crossdim] all links dropped: {}", reason);
     }
 

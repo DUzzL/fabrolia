@@ -4,7 +4,6 @@ import org.junit.jupiter.api.Test;
 import org.objectweb.asm.ClassReader;
 import org.objectweb.asm.Opcodes;
 import org.objectweb.asm.tree.AbstractInsnNode;
-import org.objectweb.asm.tree.AnnotationNode;
 import org.objectweb.asm.tree.ClassNode;
 import org.objectweb.asm.tree.FieldNode;
 import org.objectweb.asm.tree.MethodInsnNode;
@@ -15,10 +14,19 @@ import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Map;
+import com.axalotl.fabrolia.common.testsupport.TestAsm;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.annotationStrings;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.callCount;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.callIndex;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.callIndices;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.method;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.opcodeCount;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.uniqueMethod;
+import static com.axalotl.fabrolia.common.testsupport.TestSources.occurrences;
 
 /**
  * Source-bytecode pins for the component-local player-view snapshot boundary.
@@ -52,31 +60,28 @@ class PlayerMapViewerSnapshotWiringTest {
 
     @Test
     void chunkMapKeepsWriteTransactionsButViewerReadsAreMonitorFree() throws Exception {
-        ClassNode mixin = readClass(CHUNK_MAP_MIXIN);
+        ClassNode mixin = TestAsm.readClass(CHUNK_MAP_MIXIN, ClassReader.EXPAND_FRAMES);
 
-        MethodNode move = method(mixin, "fabrolia$syncPlayerMove");
+        MethodNode move = uniqueMethod(mixin, "fabrolia$syncPlayerMove");
         assertConditionalPlayerMoveRoute(move);
         assertMoveDecisionSnapshotWiring(mixin, move);
-        assertSynchronizedRoute(method(mixin, "fabrolia$syncPlayerMapMembership"),
+        assertSynchronizedRoute(uniqueMethod(mixin, "fabrolia$syncPlayerMapMembership"),
                 "updatePlayerStatus");
 
-        MethodNode viewers = method(mixin, "fabrolia$snapshotBroadcastPlayers");
+        MethodNode viewers = uniqueMethod(mixin, "fabrolia$snapshotBroadcastPlayers");
         assertMonitorFreeRoute(viewers, "getPlayers");
-        assertEquals(1, calls(viewers, "java/util/List", "copyOf",
-                "(Ljava/util/Collection;)Ljava/util/List;"),
+        assertEquals(1, callCount(viewers, "java/util/List", "copyOf", "(Ljava/util/Collection;)Ljava/util/List;"),
                 "compatibility viewer lists must be detached without ChunkMap");
 
-        MethodNode spawning = method(mixin,
-                "fabrolia$snapshotPlayersCloseForSpawning");
+        MethodNode spawning = uniqueMethod(mixin, "fabrolia$snapshotPlayersCloseForSpawning");
         assertMonitorFreeRoute(spawning, "getPlayersCloseForSpawning");
-        assertEquals(1, calls(spawning, "java/util/List", "copyOf",
-                "(Ljava/util/Collection;)Ljava/util/List;"),
+        assertEquals(1, callCount(spawning, "java/util/List", "copyOf", "(Ljava/util/Collection;)Ljava/util/List;"),
                 "compatibility spawn lists must be detached without ChunkMap");
     }
 
     @Test
     void generationReferenceReleaseNeverAcquiresChunkMap() throws Exception {
-        ClassNode mixin = readClass(CHUNK_MAP_MIXIN);
+        ClassNode mixin = TestAsm.readClass(CHUNK_MAP_MIXIN, ClassReader.EXPAND_FRAMES);
         long releaseWrappers = mixin.methods.stream()
                 .filter(candidate -> annotationStrings(candidate).contains(
                         "Lcom/llamalad7/mixinextras/injector/wrapmethod/WrapMethod;"))
@@ -90,7 +95,7 @@ class PlayerMapViewerSnapshotWiringTest {
                         .count(),
                 "the obsolete releaseGeneration mixin handler must stay deleted");
 
-        MethodNode release = method(readClass(CHUNK_MAP), "releaseGeneration",
+        MethodNode release = method(TestAsm.readClass(CHUNK_MAP, ClassReader.EXPAND_FRAMES), "releaseGeneration",
                 "(L" + GENERATION_CHUNK_HOLDER + ";)V");
         assertTrue((release.access & Opcodes.ACC_PUBLIC) != 0,
                 "exact 26.2 public releaseGeneration seam changed");
@@ -98,8 +103,7 @@ class PlayerMapViewerSnapshotWiringTest {
                 "vanilla releaseGeneration must stay monitor-free");
         assertEquals(0, opcodeCount(release, Opcodes.MONITORENTER));
         assertEquals(0, opcodeCount(release, Opcodes.MONITOREXIT));
-        assertEquals(1, calls(release, GENERATION_CHUNK_HOLDER,
-                "decreaseGenerationRefCount", "()V"),
+        assertEquals(1, callCount(release, GENERATION_CHUNK_HOLDER, "decreaseGenerationRefCount", "()V"),
                 "releaseGeneration must remain the exact atomic holder decrement");
         assertEquals(1, invocationCount(release),
                 "releaseGeneration gained non-holder work that needs a fresh lock audit");
@@ -107,29 +111,24 @@ class PlayerMapViewerSnapshotWiringTest {
 
     @Test
     void vanillaMoveDecisionAndMembershipCallerCensusStayExact() throws Exception {
-        ClassNode chunkMap = readClass(CHUNK_MAP);
+        ClassNode chunkMap = TestAsm.readClass(CHUNK_MAP, ClassReader.EXPAND_FRAMES);
         MethodNode move = method(chunkMap, "move",
                 "(L" + SERVER_PLAYER + ";)V");
-        assertEquals(1, calls(move, SERVER_PLAYER, "getLastSectionPos",
-                "()Lnet/minecraft/core/SectionPos;"));
-        assertEquals(1, calls(move, "net/minecraft/core/SectionPos", "of",
-                "(Lnet/minecraft/world/level/entity/EntityAccess;)"
+        assertEquals(1, callCount(move, SERVER_PLAYER, "getLastSectionPos", "()Lnet/minecraft/core/SectionPos;"));
+        assertEquals(1, callCount(move, "net/minecraft/core/SectionPos", "of", "(Lnet/minecraft/world/level/entity/EntityAccess;)"
                         + "Lnet/minecraft/core/SectionPos;"));
-        assertEquals(1, calls(move, PLAYER_MAP, "ignored",
-                "(L" + SERVER_PLAYER + ";)Z"));
-        assertEquals(1, calls(move, CHUNK_MAP, "skipPlayer",
-                "(L" + SERVER_PLAYER + ";)Z"));
+        assertEquals(1, callCount(move, PLAYER_MAP, "ignored", "(L" + SERVER_PLAYER + ";)Z"));
+        assertEquals(1, callCount(move, CHUNK_MAP, "skipPlayer", "(L" + SERVER_PLAYER + ";)Z"));
 
         String statusDesc = "(L" + SERVER_PLAYER + ";Z)V";
         MethodNode add = method(chunkMap, "addEntity",
                 "(Lnet/minecraft/world/entity/Entity;)V");
         MethodNode remove = method(chunkMap, "removeEntity",
                 "(Lnet/minecraft/world/entity/Entity;)V");
-        assertEquals(1, calls(add, CHUNK_MAP, "updatePlayerStatus", statusDesc));
-        assertEquals(1, calls(remove, CHUNK_MAP, "updatePlayerStatus", statusDesc));
+        assertEquals(1, callCount(add, CHUNK_MAP, "updatePlayerStatus", statusDesc));
+        assertEquals(1, callCount(remove, CHUNK_MAP, "updatePlayerStatus", statusDesc));
         assertEquals(2, chunkMap.methods.stream()
-                        .mapToInt(candidate -> calls(candidate, CHUNK_MAP,
-                                "updatePlayerStatus", statusDesc))
+                        .mapToInt(candidate -> callCount(candidate, CHUNK_MAP, "updatePlayerStatus", statusDesc))
                         .sum(),
                 "exact 26.2 membership transitions are tracking start/end only; skipPlayer "
                         + "can still change independently, so move needs stable read replay");
@@ -138,7 +137,7 @@ class PlayerMapViewerSnapshotWiringTest {
     @Test
     void vanillaPlayerMapOwnsAllSevenMapOperationsAndDetachesItsOnlyLiveView()
             throws Exception {
-        ClassNode vanilla = readClass(PLAYER_MAP);
+        ClassNode vanilla = TestAsm.readClass(PLAYER_MAP, ClassReader.EXPAND_FRAMES);
         List<FieldNode> maps = vanilla.fields.stream()
                 .filter(field -> "players".equals(field.name)
                         && "Lit/unimi/dsi/fastutil/objects/Object2BooleanMap;"
@@ -148,9 +147,7 @@ class PlayerMapViewerSnapshotWiringTest {
 
         MethodNode vanillaView = method(vanilla, "getAllPlayers",
                 "()Ljava/util/Set;");
-        assertEquals(1, calls(vanillaView,
-                "it/unimi/dsi/fastutil/objects/Object2BooleanMap", "keySet",
-                "()Lit/unimi/dsi/fastutil/objects/ObjectSet;"),
+        assertEquals(1, callCount(vanillaView, "it/unimi/dsi/fastutil/objects/Object2BooleanMap", "keySet", "()Lit/unimi/dsi/fastutil/objects/ObjectSet;"),
                 "getAllPlayers is the sole live fastutil view that must be detached");
 
         Map<String, String> pureRoutes = Map.of(
@@ -161,17 +158,16 @@ class PlayerMapViewerSnapshotWiringTest {
                 "fabrolia$lockedIgnoredOrUnknown", "ignoredOrUnknown",
                 "fabrolia$lockedIgnored", "ignored");
 
-        ClassNode mixin = readClass(PLAYER_MAP_MIXIN);
+        ClassNode mixin = TestAsm.readClass(PLAYER_MAP_MIXIN, ClassReader.EXPAND_FRAMES);
         for (Map.Entry<String, String> route : pureRoutes.entrySet()) {
-            MethodNode handler = method(mixin, route.getKey());
+            MethodNode handler = uniqueMethod(mixin, route.getKey());
             assertSynchronizedRoute(handler, route.getValue());
             assertEquals(0, allocations(handler),
                     route.getKey() + " must remain a pure guarded map operation");
-            assertEquals(0, calls(handler, IDENTITY_SET, "addAll",
-                    "(Ljava/util/Collection;)Z"));
+            assertEquals(0, callCount(handler, IDENTITY_SET, "addAll", "(Ljava/util/Collection;)Z"));
         }
 
-        MethodNode snapshot = method(mixin, "fabrolia$snapshotAllPlayers");
+        MethodNode snapshot = uniqueMethod(mixin, "fabrolia$snapshotAllPlayers");
         assertSynchronizedRoute(snapshot, "getAllPlayers");
         int original = callIndex(snapshot, OPERATION, "call", OPERATION_CALL_DESC);
         int copy = callIndex(snapshot, IDENTITY_SET, "addAll",
@@ -180,13 +176,11 @@ class PlayerMapViewerSnapshotWiringTest {
                 "the live key set must be copied while PlayerMap's method monitor is held");
         assertEquals(1, allocations(snapshot),
                 "getAllPlayers must allocate exactly one detached identity snapshot");
-        assertEquals(1, calls(snapshot, IDENTITY_SET, "<init>", "(I)V"),
+        assertEquals(1, callCount(snapshot, IDENTITY_SET, "<init>", "(I)V"),
                 "the snapshot must be pre-sized from the live view");
-        assertEquals(1, calls(snapshot, IDENTITY_SET, "addAll",
-                "(Ljava/util/Collection;)Z"),
+        assertEquals(1, callCount(snapshot, IDENTITY_SET, "addAll", "(Ljava/util/Collection;)Z"),
                 "the snapshot must preserve identity and source iteration order");
-        assertEquals(0, calls(snapshot, "java/util/Set", "copyOf",
-                "(Ljava/util/Collection;)Ljava/util/Set;"),
+        assertEquals(0, callCount(snapshot, "java/util/Set", "copyOf", "(Ljava/util/Collection;)Ljava/util/Set;"),
                 "Set.copyOf would discard PlayerMap iteration and identity semantics");
 
         method(vanilla, "addPlayer", "(L" + SERVER_PLAYER + ";Z)V");
@@ -228,20 +222,17 @@ class PlayerMapViewerSnapshotWiringTest {
         assertTrue(annotations.contains(
                 "Lcom/llamalad7/mixinextras/injector/wrapmethod/WrapMethod;"));
         assertTrue(annotations.contains("move"));
-        assertEquals(2, calls(method, OPERATION, "call", OPERATION_CALL_DESC),
+        assertEquals(2, callCount(method, OPERATION, "call", OPERATION_CALL_DESC),
                 "fast and transition branches must both execute vanilla move");
-        assertEquals(1, calls(method,
-                "com/axalotl/fabrolia/common/regions/PlayerMoveLockPolicy",
-                "requiresGlobalTransaction", "(JJZZ)Z"));
+        assertEquals(1, callCount(method, "com/axalotl/fabrolia/common/regions/PlayerMoveLockPolicy", "requiresGlobalTransaction", "(JJZZ)Z"));
     }
 
     private static void assertMoveDecisionSnapshotWiring(ClassNode mixin, MethodNode move) {
-        assertEquals(1, calls(move, MOVE_SNAPSHOT, "pushStable",
-                "(Lnet/minecraft/core/SectionPos;Lnet/minecraft/core/SectionPos;ZZ)V"),
+        assertEquals(1, callCount(move, MOVE_SNAPSHOT, "pushStable", "(Lnet/minecraft/core/SectionPos;Lnet/minecraft/core/SectionPos;ZZ)V"),
                 "the monitor-free branch must publish one immutable decision tuple");
-        assertEquals(1, calls(move, MOVE_SNAPSHOT, "pushLive", "()V"),
+        assertEquals(1, callCount(move, MOVE_SNAPSHOT, "pushLive", "()V"),
                 "a nested transition move must mask any outer fast-path tuple");
-        assertEquals(4, calls(move, MOVE_SNAPSHOT, "pop", "()V"),
+        assertEquals(4, callCount(move, MOVE_SNAPSHOT, "pop", "()V"),
                 "both branches must restore their snapshot stack on success and failure");
         List<Integer> originals = callIndices(move, OPERATION, "call", OPERATION_CALL_DESC);
         assertEquals(2, originals.size());
@@ -274,14 +265,14 @@ class PlayerMapViewerSnapshotWiringTest {
     private static void assertExpressionSnapshot(ClassNode mixin, String handlerName,
                                                  String target, String helperName,
                                                  String helperDesc) {
-        MethodNode handler = method(mixin, handlerName);
+        MethodNode handler = uniqueMethod(mixin, handlerName);
         List<String> annotations = annotationStrings(handler);
         assertTrue(annotations.contains(
                 "Lcom/llamalad7/mixinextras/injector/ModifyExpressionValue;"));
         assertTrue(annotations.contains("move"));
         assertTrue(annotations.contains(target),
                 handlerName + " must bind one exact vanilla decision read");
-        assertEquals(1, calls(handler, MOVE_SNAPSHOT, helperName, helperDesc));
+        assertEquals(1, callCount(handler, MOVE_SNAPSHOT, helperName, helperDesc));
     }
 
     private static void assertMonitorFreeRoute(MethodNode method, String target) {
@@ -300,7 +291,7 @@ class PlayerMapViewerSnapshotWiringTest {
                 "Lcom/llamalad7/mixinextras/injector/wrapmethod/WrapMethod;"));
         assertTrue(annotations.contains(target),
                 method.name + " must bind exact target " + target);
-        assertEquals(1, calls(method, OPERATION, "call", OPERATION_CALL_DESC),
+        assertEquals(1, callCount(method, OPERATION, "call", OPERATION_CALL_DESC),
                 method.name + " must retain exactly one original body");
     }
 
@@ -321,54 +312,6 @@ class PlayerMapViewerSnapshotWiringTest {
             if (instruction instanceof MethodInsnNode) count++;
         }
         return count;
-    }
-
-    private static int opcodeCount(MethodNode method, int opcode) {
-        int count = 0;
-        for (AbstractInsnNode instruction : method.instructions) {
-            if (instruction.getOpcode() == opcode) count++;
-        }
-        return count;
-    }
-
-    private static int callIndex(MethodNode method, String owner,
-                                 String name, String desc) {
-        int index = 0;
-        for (AbstractInsnNode instruction : method.instructions) {
-            if (instruction instanceof MethodInsnNode call
-                    && owner.equals(call.owner) && name.equals(call.name)
-                    && desc.equals(call.desc)) {
-                return index;
-            }
-            index++;
-        }
-        return -1;
-    }
-
-    private static int calls(MethodNode method, String owner,
-                             String name, String desc) {
-        int count = 0;
-        for (AbstractInsnNode instruction : method.instructions) {
-            if (instruction instanceof MethodInsnNode call
-                    && owner.equals(call.owner) && name.equals(call.name)
-                    && desc.equals(call.desc)) {
-                count++;
-            }
-        }
-        return count;
-    }
-
-    private static List<Integer> callIndices(MethodNode method, String owner,
-                                             String name, String desc) {
-        java.util.ArrayList<Integer> result = new java.util.ArrayList<>();
-        int index = 0;
-        for (AbstractInsnNode instruction : method.instructions) {
-            if (instruction instanceof MethodInsnNode call
-                    && owner.equals(call.owner) && name.equals(call.name)
-                    && desc.equals(call.desc)) result.add(index);
-            index++;
-        }
-        return result;
     }
 
     private static boolean hasThrowableCleanupAroundCall(
@@ -395,70 +338,5 @@ class PlayerMapViewerSnapshotWiringTest {
             }
         }
         return false;
-    }
-
-    private static int occurrences(String text, String needle) {
-        int count = 0;
-        int from = 0;
-        while ((from = text.indexOf(needle, from)) >= 0) {
-            count++;
-            from += needle.length();
-        }
-        return count;
-    }
-
-    private static MethodNode method(ClassNode owner, String name) {
-        List<MethodNode> matches = owner.methods.stream()
-                .filter(method -> name.equals(method.name))
-                .toList();
-        assertEquals(1, matches.size(), owner.name + "." + name);
-        return matches.getFirst();
-    }
-
-    private static MethodNode method(ClassNode owner, String name, String desc) {
-        return owner.methods.stream()
-                .filter(method -> name.equals(method.name) && desc.equals(method.desc))
-                .findFirst()
-                .orElseThrow(() -> new AssertionError(
-                        "missing " + owner.name + "." + name + desc));
-    }
-
-    private static ClassNode readClass(String internalName) throws Exception {
-        String resource = internalName + ".class";
-        try (InputStream input = PlayerMapViewerSnapshotWiringTest.class
-                .getClassLoader().getResourceAsStream(resource)) {
-            assertNotNull(input, "missing class resource " + resource);
-            ClassNode node = new ClassNode();
-            new ClassReader(input).accept(node, ClassReader.EXPAND_FRAMES);
-            return node;
-        }
-    }
-
-    private static List<String> annotationStrings(MethodNode method) {
-        java.util.ArrayList<String> values = new java.util.ArrayList<>();
-        if (method.visibleAnnotations != null) {
-            method.visibleAnnotations.forEach(annotation -> collect(annotation, values));
-        }
-        if (method.invisibleAnnotations != null) {
-            method.invisibleAnnotations.forEach(annotation -> collect(annotation, values));
-        }
-        return values;
-    }
-
-    private static void collect(AnnotationNode annotation, List<String> values) {
-        values.add(annotation.desc);
-        if (annotation.values == null) return;
-        for (Object value : annotation.values) collectValue(value, values);
-    }
-
-    @SuppressWarnings("unchecked")
-    private static void collectValue(Object value, List<String> values) {
-        if (value instanceof String string) {
-            values.add(string);
-        } else if (value instanceof AnnotationNode annotation) {
-            collect(annotation, values);
-        } else if (value instanceof List<?> list) {
-            list.forEach(element -> collectValue(element, values));
-        }
     }
 }

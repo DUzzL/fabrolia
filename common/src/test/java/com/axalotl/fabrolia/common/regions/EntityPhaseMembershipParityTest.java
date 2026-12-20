@@ -23,9 +23,11 @@ import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.unsafe;
 
 /** The real 26.3 list supplies the order and birth-cut oracle, not entity IDs. */
 @Isolated
@@ -94,7 +96,7 @@ class EntityPhaseMembershipParityTest {
     void flatCallbacksKeepVanillasIterationSlotAndBirthCutInBothVenues() throws Exception {
         for (boolean serial : List.of(false, true)) {
             Fixture candidate = new Fixture();
-            Entity first = serial ? (Entity) unsafe().allocateInstance(CopperGolem.class) : entity(10);
+            Entity first = serial ? listed((Entity) unsafe().allocateInstance(ListedGolem.class)) : entity(10);
             first.setId(10);
             Entity second = entity(20), birth = entity(30);
             candidate.add(first);
@@ -270,7 +272,7 @@ class EntityPhaseMembershipParityTest {
     }
 
     private static Entity entity(int id) throws Exception {
-        PrimedTnt entity = (PrimedTnt) unsafe().allocateInstance(PrimedTnt.class);
+        PrimedTnt entity = (PrimedTnt) listed((Entity) unsafe().allocateInstance(ListedTnt.class));
         var passengers = Entity.class.getDeclaredField("passengers");
         passengers.setAccessible(true);
         passengers.set(entity, com.google.common.collect.ImmutableList.of());
@@ -278,10 +280,24 @@ class EntityPhaseMembershipParityTest {
         return entity;
     }
 
-    private static sun.misc.Unsafe unsafe() throws Exception {
-        Field field = sun.misc.Unsafe.class.getDeclaredField("theUnsafe");
-        field.setAccessible(true);
-        return (sun.misc.Unsafe) field.get(null);
+    /** EntityMixin isn't applied here: give the entity the place field it adds. */
+    private static Entity listed(Entity entity) throws Exception {
+        Field place = entity.getClass().getDeclaredField("place");
+        place.setAccessible(true);
+        place.set(entity, new AtomicReference<TickListMember.Place>());
+        return entity;
+    }
+
+    private static final class ListedTnt extends PrimedTnt implements TickListMember {
+        private AtomicReference<Place> place;
+        private ListedTnt() { super(null, null); }
+        @Override public AtomicReference<Place> fabrolia$tickListPlace() { return place; }
+    }
+
+    private static final class ListedGolem extends CopperGolem implements TickListMember {
+        private AtomicReference<Place> place;
+        private ListedGolem() { super(null, null); }
+        @Override public AtomicReference<Place> fabrolia$tickListPlace() { return place; }
     }
 
     private static List<Integer> ids(List<Entity> entities) {
@@ -303,7 +319,17 @@ class EntityPhaseMembershipParityTest {
             field("passive").set(list, new Int2ObjectLinkedOpenHashMap<Entity>());
         }
 
-        List<Entity> snapshot() { return list.fabrolia$snapshotEntities(); }
+        /** Every cut also checks that the list numbers (TickListMember) follow its order. */
+        List<Entity> snapshot() {
+            List<Entity> cut = list.fabrolia$snapshotEntities();
+            long previous = 0L;
+            for (Entity entity : cut) {
+                long seq = TickListMember.seq(entity, list);
+                assertTrue(seq > previous, "list numbers must follow the linked map's order");
+                previous = seq;
+            }
+            return cut;
+        }
         void add(Entity entity) throws Exception { invoke("add", Entity.class, entity); }
         void remove(Entity entity) throws Exception { invoke("remove", Entity.class, entity); }
         boolean contains(Entity entity) throws Exception { return (boolean) invoke("contains", Entity.class, entity); }
@@ -331,8 +357,6 @@ class EntityPhaseMembershipParityTest {
 
     /** Runs the production AtomicLong/CAS marker, rather than a copied marker model. */
     private static final class TickMark extends EntityMixin {
-        @Override public boolean isOnPortalCooldown() { return false; }
-        @Override public int getPortalCooldown() { return 0; }
         @Override public Level level() { return null; }
         @Override public double getX() { return 0; }
         @Override public double getY() { return 0; }

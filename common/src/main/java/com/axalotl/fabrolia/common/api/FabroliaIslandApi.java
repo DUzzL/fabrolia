@@ -56,13 +56,12 @@ public final class FabroliaIslandApi {
     }
 
     /**
-     * Run {@code task} inline under existing spatial ownership. With a shared clock and
-     * region workers, unowned submissions run FIFO on exclusive Main after the tick.
-     * With independent clocks they route to the target owner. With regions off, physical
+     * Run {@code task} inline under existing spatial ownership. With region workers,
+     * unowned submissions route to the target owner. With regions off, physical
      * Main runs inline; other callers post to its native queue. Queued submission is not
      * completion. Do not wait for the callback from a tick that must finish first.
      * A position never retargets a replacement level; an entity follows its current level.
-     * Turning regions off finishes already accepted shared tasks before retiring their owner;
+     * Turning regions off finishes already accepted tasks before retiring their owner;
      * new submissions can be rejected during the transition. Normal stop settles accepted work before saving.
      *
      * <p>An addressed callback may run on one region helper, not the island's exclusive

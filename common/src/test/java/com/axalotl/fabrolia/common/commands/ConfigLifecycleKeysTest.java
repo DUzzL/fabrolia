@@ -6,7 +6,7 @@ import org.junit.jupiter.api.Test;
 import java.lang.reflect.Modifier;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.Paths;
+import com.axalotl.fabrolia.common.testsupport.TestSources;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
@@ -37,10 +37,7 @@ final class ConfigLifecycleKeysTest {
     }
 
     @Test
-    void asyncIslandsFollowsStartupPolicyAndIsNotPersisted() throws Exception {
-        boolean independent = !Boolean.getBoolean(FabroliaConfig.SYNC_MODE_PROPERTY);
-        assertEquals(independent, FabroliaConfig.ALLOW_INDEPENDENT_CLOCKS);
-        assertEquals(independent, FabroliaConfig.asyncIslands);
+    void asyncIslandsIsNotAConfigKey() throws Exception {
         for (String loader : new String[]{"fabric", "neoforge"}) {
             String config = Files.readString(Path.of("..", loader, "src/main/java/com/axalotl/fabrolia",
                     loader, "config/FabroliaConfig.java"));
@@ -51,14 +48,14 @@ final class ConfigLifecycleKeysTest {
 
     @Test
     void workerReadSwitchesAreVolatile() throws Exception {
-        for (String name : new String[]{"disabled", "enableRegionThreading", "asyncIslands"}) {
+        for (String name : new String[]{"disabled", "enableRegionThreading"}) {
             assertTrue(Modifier.isVolatile(FabroliaConfig.class.getField(name).getModifiers()), name);
         }
     }
 
     @Test
     void toggleAndRegionStartRefuseTheUnguardedCombination() throws Exception {
-        String config = source("common/commands/ConfigCommand.java");
+        String config = TestSources.fabroliaSource("common/commands/ConfigCommand.java");
         int toggle = config.indexOf("return literal(\"toggle\")");
         int guard = config.indexOf("if (!FabroliaConfig.disabled && com.axalotl.fabrolia.common.regions.RegionScheduler.isActive())", toggle);
         int flip = config.indexOf("FabroliaConfig.disabled = !FabroliaConfig.disabled;", toggle);
@@ -68,24 +65,13 @@ final class ConfigLifecycleKeysTest {
         int restore = config.indexOf("live.restoreChanged()", platform);
         assertTrue(reload >= 0 && platform > reload && restore > platform);
 
-        String regions = source("common/commands/RegionCommand.java");
+        String regions = TestSources.fabroliaSource("common/commands/RegionCommand.java");
         int start = regions.indexOf("if (enable && FabroliaConfig.disabled)");
         int write = regions.indexOf("FabroliaConfig.enableRegionThreading = enable;", start);
         assertTrue(start >= 0 && write > start, "regions on must refuse while Fabrolia is disabled");
 
-        String trigger = source("common/mixin/advancement/SimpleCriterionTriggerMixin.java");
+        String trigger = TestSources.fabroliaSource("common/mixin/advancement/SimpleCriterionTriggerMixin.java");
         assertTrue(!trigger.contains("FabroliaConfig.disabled"),
                 "advancement triggers no longer bypass owner routing on the disabled switch");
-    }
-
-    private static String source(String relative) throws Exception {
-        Path root = Paths.get("").toAbsolutePath();
-        for (int i = 0; i < 6 && root != null; i++, root = root.getParent()) {
-            Path direct = root.resolve("src/main/java/com/axalotl/fabrolia").resolve(relative);
-            Path viaCommon = root.resolve("common/src/main/java/com/axalotl/fabrolia").resolve(relative);
-            if (Files.isRegularFile(direct)) return Files.readString(direct);
-            if (Files.isRegularFile(viaCommon)) return Files.readString(viaCommon);
-        }
-        throw new AssertionError("source tree not available");
     }
 }

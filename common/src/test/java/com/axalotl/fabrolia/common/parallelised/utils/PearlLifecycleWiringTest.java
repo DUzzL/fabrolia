@@ -1,21 +1,19 @@
 package com.axalotl.fabrolia.common.parallelised.utils;
 
-import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
 
-import java.nio.file.Files;
-import java.nio.file.Path;
-import java.nio.file.Paths;
+import com.axalotl.fabrolia.common.testsupport.TestSources;
 
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static com.axalotl.fabrolia.common.testsupport.TestSources.occurrences;
 
 /** Source-level pins for the owner-wide pearl-loss fixes. */
 class PearlLifecycleWiringTest {
 
     @Test
     void ownerRegistryUsesStableIdentityAndSaveCapturesEverySuccessfulIdentity() throws Exception {
-        String text = source("common/mixin/server/ServerPlayerMixin.java");
+        String text = TestSources.fabroliaSourceOrSkip("common/mixin/server/ServerPlayerMixin.java");
         assertTrue(text.contains("new com.axalotl.fabrolia.common.parallelised.utils.ConcurrentIdentitySet<>()"));
         assertFalse(text.contains("ConcurrentHashMap.newKeySet()"),
                 "Entity hashCode changes with its staged cross-dimension numeric id");
@@ -34,7 +32,7 @@ class PearlLifecycleWiringTest {
 
     @Test
     void playerdataLoadPreflightsOwnerAndWrapsOnlyTheFreshLoadProcessor() throws Exception {
-        String text = source("common/mixin/server/ServerPlayerMixin.java");
+        String text = TestSources.fabroliaSourceOrSkip("common/mixin/server/ServerPlayerMixin.java");
         int owner = text.indexOf("EntityReference.read(input, \"Owner\")");
         int lookup = text.indexOf("PearlLoadRecovery\n                        .loadedEntity(savedLevel", owner);
         int migrated = text.indexOf(".migratedPreexisting(self, candidate)", lookup);
@@ -49,7 +47,7 @@ class PearlLifecycleWiringTest {
                 "cleanup must be scoped to a fresh playerdata candidate rejected by vanilla's processor");
         assertTrue(text.substring(process, cleanup).contains("accepted == null"));
 
-        String recovery = source("common/parallelised/utils/PearlLoadRecovery.java");
+        String recovery = TestSources.fabroliaSourceOrSkip("common/parallelised/utils/PearlLoadRecovery.java");
         assertTrue(recovery.contains("ProjectileOwnerAccessor")
                         && recovery.contains("fabrolia$getOwnerReference()"),
                 "owner validation must survive owner/projectile being in different dimensions");
@@ -60,14 +58,14 @@ class PearlLifecycleWiringTest {
 
     @Test
     void loadedIndexBeginsAfterSuccessfulPESMAddAndEndsByIdentity() throws Exception {
-        String manager = source("common/mixin/server/PersistentEntitySectionManagerMixin.java");
+        String manager = TestSources.fabroliaSourceOrSkip("common/mixin/server/PersistentEntitySectionManagerMixin.java");
         int hook = manager.indexOf("fabrolia$onAddEntity");
         int accepted = manager.indexOf("Boolean.TRUE.equals(cir.getReturnValue())", hook);
         int add = manager.indexOf("fabrolia$indexLoadedPearl(pearl)", accepted);
         assertTrue(hook >= 0 && accepted > hook && add > accepted,
                 "a rejected clone must never pollute the hidden-inclusive loaded index");
 
-        String callback = source("common/mixin/server/PersistentEntitySectionManagerCallbackMixin.java");
+        String callback = TestSources.fabroliaSourceOrSkip("common/mixin/server/PersistentEntitySectionManagerCallbackMixin.java");
         assertTrue(callback.contains("fabrolia$unindexLoadedPearl(pearl)"));
         assertTrue(manager.contains("fabrolia$loadedPearls.remove(pearl.getUUID(), pearl)"),
                 "source/destination overlap requires UUID plus exact-object removal");
@@ -87,7 +85,7 @@ class PearlLifecycleWiringTest {
         assertTrue(pearlCtor >= 0 && lockCtor > pearlCtor,
                 "the residency lock must be allocated only for thrown pearls");
         assertTrue(manager.contains("fabrolia$hasLoadedPearlInChunk")
-                        && source("common/utils/PearlTrace.java")
+                        && TestSources.fabroliaSourceOrSkip("common/utils/PearlTrace.java")
                                 .contains(".fabrolia$hasLoadedPearlInChunk(packedChunkPos)"),
                 "a clean weak section scan miss needs the hidden-inclusive index fallback");
         int residentWalk = manager.indexOf("fabrolia$forEachResidentPearl(");
@@ -113,7 +111,7 @@ class PearlLifecycleWiringTest {
 
     @Test
     void ticketHoldIncludesHiddenSectionsAndDoesNotInventAResultOnProbeFailure() throws Exception {
-        String text = source("common/utils/PearlTrace.java");
+        String text = TestSources.fabroliaSourceOrSkip("common/utils/PearlTrace.java");
         int has = text.indexOf("public static boolean hasLivePearlInChunk");
         int listed = text.indexOf("public static String livePearlsInChunk", has);
         assertFalse(text.substring(has, listed).contains("isAccessible()"),
@@ -127,7 +125,7 @@ class PearlLifecycleWiringTest {
 
     @Test
     void ownerFalseDeathRepairRequiresThePublishedDimensionTransition() throws Exception {
-        String player = source("common/mixin/server/ServerPlayerMixin.java");
+        String player = TestSources.fabroliaSourceOrSkip("common/mixin/server/ServerPlayerMixin.java");
         int enter = player.indexOf("PlayerDimensionTransition.enter(self)");
         int call = player.indexOf("original.call(transition)", enter);
         int exit = player.indexOf("PlayerDimensionTransition.exit(self)", call);
@@ -135,20 +133,20 @@ class PearlLifecycleWiringTest {
                         && player.substring(call, exit).contains("finally"),
                 "the marker must bracket the full cross-dimension teleport even on failure");
 
-        String pearl = source("common/mixin/entity/ThrownEnderpearlMixin.java");
+        String pearl = TestSources.fabroliaSourceOrSkip("common/mixin/entity/ThrownEnderpearlMixin.java");
         assertTrue(pearl.contains("target = \"Lnet/minecraft/world/entity/Entity;isAlive()Z\"")
                         && pearl.contains("PlayerDimensionTransition")
                         && pearl.contains(".contains(player)")
                         && pearl.contains("player.isDeadOrDying()"),
                 "only a worker-observed false value inside the exact live transition may be repaired");
 
-        String marker = source("common/parallelised/utils/PlayerDimensionTransition.java");
+        String marker = TestSources.fabroliaSourceOrSkip("common/parallelised/utils/PlayerDimensionTransition.java");
         assertTrue(marker.contains("IdentityHashMap<ServerPlayer, Integer>")
                         && marker.contains("ACTIVE_DEPTH.merge(player, 1")
                         && marker.contains("ACTIVE_DEPTH.put(player, depth - 1)"),
                 "a nested transition must not let the inner finally clear the outer marker");
 
-        String list = source("common/mixin/server/PlayerListMixin.java");
+        String list = TestSources.fabroliaSourceOrSkip("common/mixin/server/PlayerListMixin.java");
         int putHook = list.indexOf("fabrolia$publishPlayerSessionSuccessor");
         int put = list.indexOf("original.call(sessions, key, value)", putHook);
         int publish = list.indexOf("fabrolia$publishPearlSessionSuccessor(successor", put);
@@ -178,7 +176,7 @@ class PearlLifecycleWiringTest {
 
     @Test
     void staleDeferredPearlTeleportIsDroppedUnderTheMainFence() throws Exception {
-        String pearl = source("common/mixin/entity/ThrownEnderpearlMixin.java");
+        String pearl = TestSources.fabroliaSourceOrSkip("common/mixin/entity/ThrownEnderpearlMixin.java");
         int route = pearl.indexOf("fabrolia$routePlayerTeleportToMain");
         int fence = pearl.indexOf("AsyncIslandPlayerTicks.runFencedMainMutation(", route);
         int recheck = pearl.indexOf("!fabrolia$ownerTeleportAllowed(player, level)", fence);
@@ -192,38 +190,5 @@ class PearlLifecycleWiringTest {
                         + "drop a stale landing, and keep the endermite spawn and teleport inside it");
         assertFalse(pearl.substring(route).contains("throw new IllegalStateException"),
                 "a lifecycle change before the queued landing is vanilla 'no teleport', not a fail-stop");
-    }
-
-    private static String source(String relative) throws Exception {
-        Path root = Paths.get("").toAbsolutePath();
-        for (int i = 0; i < 6 && root != null; i++, root = root.getParent()) {
-            Path direct = root.resolve("src/main/java/com/axalotl/fabrolia").resolve(relative);
-            Path viaCommon = root.resolve("common/src/main/java/com/axalotl/fabrolia").resolve(relative);
-            if (Files.isRegularFile(direct)) return Files.readString(direct);
-            if (Files.isRegularFile(viaCommon)) return Files.readString(viaCommon);
-        }
-        Assumptions.assumeTrue(false, "source tree not available");
-        throw new AssertionError("unreachable");
-    }
-
-    private static int occurrences(String text, String needle) {
-        int matches = 0;
-        for (int at = 0; (at = text.indexOf(needle, at)) >= 0;
-                at += needle.length()) {
-            matches++;
-        }
-        return matches;
-    }
-
-    private static String resource(String relative) throws Exception {
-        Path root = Paths.get("").toAbsolutePath();
-        for (int i = 0; i < 6 && root != null; i++, root = root.getParent()) {
-            Path direct = root.resolve("src/main/resources").resolve(relative);
-            Path viaCommon = root.resolve("common/src/main/resources").resolve(relative);
-            if (Files.isRegularFile(direct)) return Files.readString(direct);
-            if (Files.isRegularFile(viaCommon)) return Files.readString(viaCommon);
-        }
-        Assumptions.assumeTrue(false, "resource tree not available");
-        throw new AssertionError("unreachable");
     }
 }

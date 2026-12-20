@@ -29,7 +29,6 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.parallel.Isolated;
 
-import java.lang.reflect.Field;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -39,6 +38,8 @@ import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.unsafe;
+import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.field;
 
 /** Exercises actual dispatch eligibility and the public W-clock query. */
 @Isolated
@@ -256,15 +257,5 @@ class EntitySafetyPolicyTest {
 
     private static void passengers(Entity root, Entity... passengers) throws Exception {
         field(Entity.class, "passengers").set(root, ImmutableList.copyOf(passengers));
-    }
-
-    private static sun.misc.Unsafe unsafe() throws Exception {
-        return (sun.misc.Unsafe) field(sun.misc.Unsafe.class, "theUnsafe").get(null);
-    }
-
-    private static Field field(Class<?> owner, String name) throws Exception {
-        Field field = owner.getDeclaredField(name);
-        field.setAccessible(true);
-        return field;
     }
 }

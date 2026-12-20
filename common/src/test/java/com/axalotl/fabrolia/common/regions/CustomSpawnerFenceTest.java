@@ -8,10 +8,8 @@ import net.minecraft.world.level.CustomSpawner;
 import net.minecraft.world.level.levelgen.PhantomSpawner;
 import org.junit.jupiter.api.Test;
 
-import java.nio.file.Files;
-import java.nio.file.Path;
-import java.nio.file.Paths;
 import java.util.concurrent.atomic.AtomicBoolean;
+import com.axalotl.fabrolia.common.testsupport.TestSources;
 
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -43,9 +41,9 @@ final class CustomSpawnerFenceTest {
 
     @Test
     void mixinsRouteTheSpawnersAndSiegeSpawns() throws Exception {
-        assertTrue(source("common/mixin/world/CustomSpawnerFenceMixin.java")
+        assertTrue(TestSources.fabroliaSource("common/mixin/world/CustomSpawnerFenceMixin.java")
                 .contains("CustomSpawnerFence.tick(level, spawner, spawnEnemies, () -> original.call(spawner, level, spawnEnemies))"));
-        String siege = source("common/mixin/world/VillageSiegeSpawnFenceMixin.java");
+        String siege = TestSources.fabroliaSource("common/mixin/world/VillageSiegeSpawnFenceMixin.java");
         assertTrue(siege.contains("@WrapMethod(method = \"trySpawn\")")
                 && siege.contains("AsyncIslandPlayerTicks.runFencedMainMutation(\"village siege spawn\""));
     }
@@ -58,16 +56,5 @@ final class CustomSpawnerFenceTest {
     private static final class Phantom extends PhantomSpawner implements PhantomSpawnerTickAccessor {
         int next;
         @Override public int fabrolia$nextTick() { return next; }
-    }
-
-    private static String source(String relative) throws Exception {
-        Path root = Paths.get("").toAbsolutePath();
-        for (int i = 0; i < 6 && root != null; i++, root = root.getParent()) {
-            Path direct = root.resolve("src/main/java/com/axalotl/fabrolia").resolve(relative);
-            Path viaCommon = root.resolve("common/src/main/java/com/axalotl/fabrolia").resolve(relative);
-            if (Files.isRegularFile(direct)) return Files.readString(direct);
-            if (Files.isRegularFile(viaCommon)) return Files.readString(viaCommon);
-        }
-        throw new AssertionError("source tree not available");
     }
 }

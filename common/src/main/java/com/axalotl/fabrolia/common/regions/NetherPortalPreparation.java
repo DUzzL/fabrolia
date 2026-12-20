@@ -63,7 +63,8 @@ public final class NetherPortalPreparation {
     private static final Set<Request> ACTIVE = java.util.concurrent.ConcurrentHashMap.newKeySet();
     private static final ConcurrentLinkedQueue<Request> RELEASE = new ConcurrentLinkedQueue<>();
     /**
-     * Requests closed one boundary ago. A transfer closes its preparation inside an
+     * Requests closed before Main's last post-tick boundary (the passes Main repeats between
+     * two ticks do not count). A transfer closes its preparation inside an
      * island unit and queues the arrival's PORTAL ticket to the main-only lane,
      * which Main drains at the end of its next entity batch; releasing at the very
      * next boundary let the destination chunk lose every ticket for one Main tick
@@ -173,9 +174,14 @@ public final class NetherPortalPreparation {
         }
         publishBorders(server);
         serviceClaimFree();
-        Request released;
-        while ((released = RELEASE_AFTER_NEXT_TICK.poll()) != null) released.releaseTickets();
-        while ((released = RELEASE.poll()) != null) RELEASE_AFTER_NEXT_TICK.add(released);
+        // Ages by Main ticks: a pass repeated between two ticks (a held tick, the wait for the
+        // islands) is no tick, and aging there let a request drop its tickets before the PORTAL
+        // ticket landed (X-06).
+        if (!RegionScheduler.repeatingPostTickBoundary()) {
+            Request released;
+            while ((released = RELEASE_AFTER_NEXT_TICK.poll()) != null) released.releaseTickets();
+            while ((released = RELEASE.poll()) != null) RELEASE_AFTER_NEXT_TICK.add(released);
+        }
         boolean cold = false;
         for (Request request : ACTIVE) {
             // The pool pause is the expensive part; prepareMain itself is cheap.
@@ -438,6 +444,11 @@ public final class NetherPortalPreparation {
             return List.copyOf(chunks);
         }
 
+        /** The level this portal leads to, null if the server has none. Final: no request lock. */
+        ServerLevel destination() {
+            return destination;
+        }
+
         /** Queue precedence hint only; resolve still validates the acquired attempt. */
         public synchronized boolean readyToAttempt() {
             return !closed && (destination == null || !needsMain && (denied || border != null));
@@ -446,6 +457,32 @@ public final class NetherPortalPreparation {
         /** Exactly {@link #resolve}'s refusal for a request Main has not serviced yet. */
         public synchronized boolean awaitingMain() {
             return !closed && destination != null && needsMain;
+        }
+
+        /** One line for Main's hold warning; reads only volatile and concurrent state, no request lock. */
+        String describe() {
+            int done = 0;
+            for (CompletableFuture<?> load : awaitedLoads) if (load.isDone()) done++;
+            return "destination=" + (destination == null ? "none" : destination.dimension())
+                    + " needsMain=" + needsMain + " loadsOnly=" + waitingOnlyForLoads
+                    + " awaitedLoads=" + awaitedLoads.size() + " done=" + done + " closed=" + closed
+                    + " required=" + required.size() + " generate=" + generate
+                    + " published=" + (destination == null ? "-" : published(source) + "/" + published(destination));
+        }
+
+        /**
+         * Main's hold diagnostics: null while a load or POI publication this request waits for still
+         * runs, else a key that changes only when the preparation moves on, never with the attempt
+         * flags a worker re-arms on every attempt ({@link #needsMain}, {@link #waitingOnlyForLoads}).
+         */
+        synchronized String quietKey() {
+            if (closed) return "closed";
+            if (destination != null && (!published(source) || !published(destination))) return null;
+            for (CompletableFuture<?> load : awaitedLoads) if (!load.isDone()) return null;
+            for (CompletableFuture<?> load : loading.values()) if (!load.isDone()) return null;
+            return required.size() + "/" + loading.size() + "/" + tickets.size() + "/" + chunks.size()
+                    + "/" + generate + "/" + denied + "/" + (created != null) + "/" + (transition != null)
+                    + "/" + System.identityHashCode(border);
         }
 
         /** Adds an actual vanilla rider/follower arrival dependency before body entry. */

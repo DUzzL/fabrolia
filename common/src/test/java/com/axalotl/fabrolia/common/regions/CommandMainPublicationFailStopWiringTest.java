@@ -1,13 +1,11 @@
 package com.axalotl.fabrolia.common.regions;
 
-import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
 
-import java.nio.file.Files;
-import java.nio.file.Path;
-import java.nio.file.Paths;
+import com.axalotl.fabrolia.common.testsupport.TestSources;
 
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static com.axalotl.fabrolia.common.testsupport.TestSources.section;
 
 /** Source pins for command work published to Minecraft's raw Main queue. */
 final class CommandMainPublicationFailStopWiringTest {
@@ -16,9 +14,9 @@ final class CommandMainPublicationFailStopWiringTest {
     @Test
     void wedgeDebugScheduleEntryAndReleasedDiagnosticAreSeparateStages()
             throws Exception {
-        String source = source("common/commands/RegionCommand.java");
+        String source = TestSources.fabroliaSourceOrSkip("common/commands/RegionCommand.java");
         String command = section(source, "literal(\"wedgemain\")",
-                "literal(\"claims\")");
+                "literal(\"softcutlate\")");
         int scheduleCut = command.indexOf("RegionScheduler.runSuccessBodyIfHealthy");
         int schedule = command.indexOf("server.schedule(new net.minecraft.server.TickTask(");
         int callback = command.indexOf("fabrolia$runWedgeMainTask(ms)", schedule);
@@ -40,7 +38,7 @@ final class CommandMainPublicationFailStopWiringTest {
     @Test
     void recursiveStatsCallbacksGatePublicationEntryAndNormalTails()
             throws Exception {
-        String source = source("common/commands/StatsCommand.java");
+        String source = TestSources.fabroliaSourceOrSkip("common/commands/StatsCommand.java");
 
         String polling = section(source, "private static void pollUntilDone(",
                 "private static void showGeneralStats(");
@@ -76,33 +74,5 @@ final class CommandMainPublicationFailStopWiringTest {
                         && resetCut > scan && reset > resetCut
                         && replyCut > reset && reply > replyCut,
                 "scan, reset and reply must not collapse into one post-W continuation");
-    }
-
-    private static int count(String source, String needle) {
-        int count = 0;
-        int at = -1;
-        while ((at = source.indexOf(needle, at + 1)) >= 0) count++;
-        return count;
-    }
-
-    private static String section(String source, String start, String end) {
-        int from = source.indexOf(start);
-        int to = source.indexOf(end, from + start.length());
-        assertTrue(from >= 0 && to > from, "source section not found: " + start);
-        return source.substring(from, to);
-    }
-
-    private static String source(String relative) throws Exception {
-        Path root = Paths.get("").toAbsolutePath();
-        for (int i = 0; i < 6 && root != null; i++, root = root.getParent()) {
-            Path direct = root.resolve("src/main/java/com/axalotl/fabrolia")
-                    .resolve(relative);
-            Path viaCommon = root.resolve("common/src/main/java/com/axalotl/fabrolia")
-                    .resolve(relative);
-            if (Files.isRegularFile(direct)) return Files.readString(direct);
-            if (Files.isRegularFile(viaCommon)) return Files.readString(viaCommon);
-        }
-        Assumptions.assumeTrue(false, "source tree not available");
-        throw new AssertionError("unreachable");
     }
 }

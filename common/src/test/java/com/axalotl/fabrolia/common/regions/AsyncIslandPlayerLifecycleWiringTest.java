@@ -37,7 +37,6 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
-import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -45,8 +44,12 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
+import com.axalotl.fabrolia.common.testsupport.TestSources;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.unsafe;
+import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.get;
+import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.set;
 
 /** Exercises lifecycle authority against real region claims and session transitions. */
 @Isolated
@@ -144,8 +147,6 @@ final class AsyncIslandPlayerLifecycleWiringTest {
                         f.level, f.runtime, f.player.fabrolia$playerLifecycleEpoch());
                 f.onWorker(worker -> {
                     worker.currentDomain = f.island.domain;
-                    f.island.domain.entityPending.set(0);
-                    f.island.domain.entityBarrier = CompletableFuture.completedFuture(null);
                     assertTrue(f.island.tryClaimAutonomousWork());
                     f.island.noteClaim("credits-block-entity-regression");
                     try {
@@ -1788,6 +1789,219 @@ final class AsyncIslandPlayerLifecycleWiringTest {
         }
     }
 
+    /**
+     * Review p5ob3d finding 1: the player's own chat command waits in its FIFO ahead of the late
+     * half handed to Main ({@code tryHandleChat} queued it during the turn, a cut then moved the
+     * late half to Main behind it) when {@code /stop} comes. Vanilla runs that tick before a command
+     * sent during it, and runs the command only from the stop's save loop after the player was
+     * removed, or never. The stop settling must close the late half without running the command:
+     * the owed listener tick, then the one removal (a disconnect retained before the stop, or the
+     * shutdown disconnect of a player still online, which must not be retained). The command's
+     * queued task then finds its marker captured by the disconnect and runs once if vanilla pumps
+     * the queue. {@code ingressRan}: the ingress task already ran before the stop and stopped at the
+     * command marker, so no ingress task is installed at the stop.
+     * <p>Review p5ob3d finding 2: the settling runs through {@code settleAtServerStop(MinecraftServer)},
+     * which gathers the player list and the game listeners of open connections; a kicked player is
+     * reachable only through its connection here (not in the player list). The packet processor is
+     * closed as {@code stopServer} closes it first: a play packet queued ahead of the late half
+     * retires without its handler.
+     */
+    @ParameterizedTest
+    @CsvSource({"false,false,false", "true,false,false", "true,true,false",
+            "false,false,true", "true,false,true", "true,true,true"})
+    void theStopClosesALateHalfQueuedBehindThePlayersOwnCommand(boolean closerFirst, boolean ingressRan,
+                                                                boolean kickedBefore) throws Exception {
+        AsyncIslandPlayerTicks.classifyAsRealPlayerForTest(TestPlayer.class);
+        try (Fixture f = new Fixture()) {
+            var channel = new EmbeddedChannel();
+            try {
+                f.withIngressMain(() -> withTestClock(() -> {
+                    long t = 100L;
+                    MainClock.publishForTest(t, 0L, 50_000_000L);
+                    Connection wire = f.bindWire(channel);
+                    TestListener listener = (TestListener) f.player.connection;
+                    var effects = new ArrayList<String>();
+                    TestPlayerTracker tracker = f.admittedTracker(effects);
+                    listener.tickBody = () -> effects.add("L");
+                    listener.disconnectBody = () -> removeAsChunkMapDoes(tracker, effects);
+                    listener.keepAliveBody = () -> effects.add("keepalive");
+                    var state = f.player.state;
+                    MinecraftServer server = f.level.getServer();
+                    var capture = AsyncIslandPacketContinuations.ContinuationOwner.class.getDeclaredConstructor(
+                            ServerGamePacketListenerImpl.class, ServerPlayer.class,
+                            AsyncIslandPlayerTicks.PlayerState.class, ServerLevel.class, RegionizedServer.class,
+                            long.class);
+                    capture.setAccessible(true);
+                    Runnable[] command = new Runnable[1];
+                    try {
+                        var worker = f.submitWorker(owner -> f.withCoordinatorClaim(owner, () -> {
+                            f.publishEarly(t);
+                            // tryHandleChat during the turn: the marker enters the FIFO, the
+                            // returned task takes vanilla's server.execute slot.
+                            command[0] = AsyncIslandPacketContinuations.enqueueMainCommand(
+                                    capture.newInstance(listener, f.player, state, f.level, f.runtime,
+                                            f.player.fabrolia$playerLifecycleEpoch()),
+                                    "chat command", () -> effects.add("command"));
+                            assertNotNull(command[0]);
+                            // A later play packet waits behind the command in the same FIFO.
+                            assertTrue(AsyncIslandPlayerTicks.enqueuePacket(new ServerboundKeepAlivePacket(7L), listener));
+                            assertTrue(IslandCommands.routeFencedIslandBody(f.runtime, f.island,
+                                    "tp off the island between the halves", () -> {
+                                        cutBetweenHalves(f, BetweenHalvesCut.SOFT_OFF_ISLAND);
+                                        return true;
+                                    }));
+                            IslandEntityTracking.flush(f.runtime, f.island);
+                            AsyncIslandPlayerTicks.runLate(f.island);
+                        }));
+                        drainRoutedUntilDone(worker);
+                        if (closerFirst) runUntilTheCloserReachesMain(f);
+                        if (ingressRan) {
+                            for (int i = 0; i < 16 && state.queuedIngressTask != null; i++) {
+                                TickTask task = f.mainTasks.poll();
+                                if (task == null) break;
+                                task.run();
+                            }
+                            synchronized (state) {
+                                assertNull(state.queuedIngressTask, "the ingress task stopped at the command");
+                            }
+                            assertEquals(List.of(), effects);
+                        }
+                        synchronized (state) {
+                            var pending = state.pendingRealLate;
+                            assertNotNull(pending);
+                            assertNotNull(pending.mainListenerMarker);
+                            assertTrue(AsyncIslandPacketContinuations.isMainCommandPacket(
+                                    state.mainIngress.peekFirst().packet()), "the command is ahead");
+                            assertTrue(state.mainIngress.contains(pending.mainListenerMarker),
+                                    "the late half waits behind it");
+                            assertTrue(state.mainIngress.stream().anyMatch(
+                                    inbound -> inbound.packet() instanceof ServerboundKeepAlivePacket),
+                                    "the play packet waits too");
+                        }
+                        if (kickedBefore) {
+                            wire.disconnect(new DisconnectionDetails(Component.literal("kicked")));
+                            wire.handleDisconnection();
+                            synchronized (state) {
+                                assertNotNull(state.deferredPhysicalDisconnect,
+                                        "retained behind the queued listener tick");
+                            }
+                        }
+                        // stopServer: the packet processor closes, RegionScheduler.stop drains its
+                        // own Main lanes and the runtime goes dark.
+                        ((TestPacketProcessor) server.packetProcessor()).closed = true;
+                        while (RegionScheduler.drainMainSyncTicks()) {
+                            // one root may publish another
+                        }
+                        Object pool = get(RegionScheduler.class, null, "pool");
+                        set(RegionScheduler.class, null, "pool", null);
+                        set(RegionScheduler.class, null, "active", false);
+                        f.levels.remove(f.level, f.runtime);
+                        var spins = new java.util.concurrent.atomic.AtomicInteger();
+                        Runnable[] requeue = new Runnable[1];
+                        requeue[0] = () -> {
+                            spins.incrementAndGet();
+                            f.mainTasks.add(new TickTask(0, requeue[0]));
+                        };
+                        TickTask unrelated = new TickTask(0, requeue[0]);
+                        f.mainTasks.add(unrelated);
+                        // The command's own server.execute slot, still queued at the stop.
+                        f.mainTasks.add(new TickTask(0, command[0]));
+                        try {
+                            if (closerFirst && !ingressRan) {
+                                assertNoCommandMoveWhileAnEntityOrdinalHoldsTheFifo(state, listener);
+                            }
+                            set(MinecraftServer.class, server, "tickRateManager",
+                                    unsafe().allocateInstance(net.minecraft.server.ServerTickRateManager.class));
+                            exposeAtStop(server, kickedBefore ? List.of() : List.of(f.player), List.of(wire));
+                            ReconfigurationDeparture.settleAtServerStop(server);
+                            assertEquals(0, spins.get(), "no queued task ran at the stop");
+                            assertTrue(f.mainTasks.remove(unrelated));
+                            synchronized (state) {
+                                assertNull(state.pendingRealLate, "the late half closed at the stop");
+                                assertNull(state.deferredPhysicalDisconnect);
+                            }
+                            if (kickedBefore) {
+                                assertEquals(List.of("L", "remove"), effects,
+                                        "the owed listener tick, then the one removal, at the stop");
+                            } else {
+                                assertEquals(List.of("L"), effects, "the owed listener tick, no command");
+                                // PlayerList.removeAllForShutdown: the shutdown disconnect.
+                                wire.disconnect(new DisconnectionDetails(Component.literal("stop")));
+                                wire.handleDisconnection();
+                                synchronized (state) {
+                                    assertNull(state.deferredPhysicalDisconnect, "not retained");
+                                }
+                                assertEquals(List.of("L", "remove"), effects, "removed inside removeAllForShutdown");
+                            }
+                            assertEquals(IslandPlayerTurnSession.Phase.DISCONNECTED,
+                                    state.session.view().phase());
+                            // Vanilla's save loop may pump the queue: the command runs once, after removal.
+                            for (TickTask task; (task = f.mainTasks.poll()) != null;) task.run();
+                            assertEquals(List.of("L", "remove", "command"), effects);
+                            assertNull(RegionScheduler.workerFailureOrNull());
+                        } finally {
+                            f.levels.put(f.level, f.runtime);
+                            set(RegionScheduler.class, null, "active", true);
+                            set(RegionScheduler.class, null, "pool", pool);
+                        }
+                        f.drainPlayerWork();
+                        assertEquals(List.of("L", "remove", "command"), effects, "nothing ran twice");
+                    } finally {
+                        IslandEntityTracking.unregisterPlayerTracker(tracker);
+                    }
+                }));
+            } finally {
+                channel.finishAndReleaseAll();
+            }
+        } finally {
+            AsyncIslandPlayerTicks.classifyAsRealPlayerForTest(null);
+        }
+    }
+
+    /**
+     * Review p5sc finding 1: while an entity ordinal holds the FIFO (here simulated as active on the
+     * Main ingress), the stop settling moves no command behind the late half; the late half stays
+     * open for the caller to report. The turn is otherwise eligible (back on Main, no handler
+     * running), so only the held FIFO refuses the move. The field is restored before the stop.
+     */
+    private static void assertNoCommandMoveWhileAnEntityOrdinalHoldsTheFifo(
+            AsyncIslandPlayerTicks.PlayerState state, ServerGamePacketListenerImpl listener) throws Exception {
+        var move = AsyncIslandPlayerTicks.class.getDeclaredMethod("moveCommandsBehindLateHalfAtStopLocked",
+                AsyncIslandPlayerTicks.PlayerState.class, ServerGamePacketListenerImpl.class,
+                AsyncIslandPlayerTicks.PendingLate.class);
+        move.setAccessible(true);
+        synchronized (state) {
+            assertEquals(IslandPlayerTurnSession.Phase.MAIN, state.session.view().phase());
+            assertSame(listener, state.listenerGate);
+            assertFalse(state.mainIngressHandlerActive);
+            assertNull(state.activeMainEntityFallback);
+            var before = new ArrayList<>(state.mainIngress);
+            state.activeMainEntityFallback = before.get(before.size() - 1);
+            try {
+                assertEquals(false, move.invoke(null, state, listener, state.pendingRealLate),
+                        "no command moves while an entity ordinal holds the FIFO");
+            } finally {
+                state.activeMainEntityFallback = null;
+            }
+            assertEquals(before, new ArrayList<>(state.mainIngress), "the FIFO keeps its order");
+        }
+    }
+
+    /**
+     * What {@code settleAtServerStop(MinecraftServer)} reads at the stop: the player list and the
+     * server's open connections.
+     */
+    private static void exposeAtStop(MinecraftServer server, List<ServerPlayer> players,
+                                     List<Connection> open) throws Exception {
+        var playerList = unsafe().allocateInstance(net.minecraft.server.dedicated.DedicatedPlayerList.class);
+        set(net.minecraft.server.players.PlayerList.class, playerList, "players", new ArrayList<>(players));
+        set(MinecraftServer.class, server, "playerList", playerList);
+        var connections = unsafe().allocateInstance(net.minecraft.server.network.ServerConnectionListener.class);
+        set(net.minecraft.server.network.ServerConnectionListener.class, connections, "connections",
+                java.util.Collections.synchronizedList(new ArrayList<>(open)));
+        set(MinecraftServer.class, server, "connection", connections);
+    }
+
     private static void unchecked(CheckedBody body) {
         try {
             body.run();
@@ -2390,14 +2604,8 @@ final class AsyncIslandPlayerLifecycleWiringTest {
         int fail = tracking.indexOf("\"real-player late publication lost its admitted cadence: \"", ask);
         assertTrue(snapshot > 0 && legs > snapshot && ask > legs && fail > ask,
                 "the snapshot asks for a release only after the cadence legs failed, else fails stop");
-        assertEquals(2, countOf(a5, "lateSlotRouteLocked(pending, island)"),
+        assertEquals(2, TestSources.overlappingOccurrences(a5, "lateSlotRouteLocked(pending, island)"),
                 "exactly the late slot and the release call the route");
-    }
-
-    private static int countOf(String text, String needle) {
-        int count = 0;
-        for (int at = text.indexOf(needle); at >= 0; at = text.indexOf(needle, at + 1)) count++;
-        return count;
     }
 
     private static Throwable rootCause(Throwable failure) {
@@ -3071,7 +3279,13 @@ final class AsyncIslandPlayerLifecycleWiringTest {
         Connection testConnection;
         Runnable tickBody;
         Runnable disconnectBody;
+        /** Records a handled keep-alive; null: vanilla's handler. */
+        Runnable keepAliveBody;
         private TestListener() { super(null, null, null, null); }
+        @Override public void handleKeepAlive(ServerboundKeepAlivePacket packet) {
+            if (keepAliveBody == null) super.handleKeepAlive(packet);
+            else keepAliveBody.run();
+        }
         @Override public MinecraftServer fabrolia$getServer() { return testServer; }
         @Override public Connection fabrolia$getConnection() { return testConnection; }
         @Override public void tick() { tickBody.run(); }
@@ -3095,23 +3309,9 @@ final class AsyncIslandPlayerLifecycleWiringTest {
     }
 
     private static final class TestPacketProcessor extends PacketProcessor implements PacketProcessorAccessor {
+        /** stopServer closes vanilla's packet processor first. */
+        volatile boolean closed;
         TestPacketProcessor() { super(Thread.currentThread()); }
-        @Override public boolean fabrolia$isClosed() { return false; }
-    }
-
-    private static sun.misc.Unsafe unsafe() throws Exception {
-        return (sun.misc.Unsafe) get(sun.misc.Unsafe.class, null, "theUnsafe");
-    }
-
-    private static Object get(Class<?> type, Object target, String name) throws Exception {
-        Field field = type.getDeclaredField(name);
-        field.setAccessible(true);
-        return field.get(target);
-    }
-
-    private static void set(Class<?> type, Object target, String name, Object value) throws Exception {
-        Field field = type.getDeclaredField(name);
-        field.setAccessible(true);
-        field.set(target, value);
+        @Override public boolean fabrolia$isClosed() { return closed; }
     }
 }

@@ -9,6 +9,7 @@ import com.axalotl.fabrolia.common.regions.RegionScheduler;
 import com.axalotl.fabrolia.common.regions.TrackedEntityPassAccess;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
+import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import net.minecraft.server.level.ChunkMap;
 import net.minecraft.server.level.ServerEntity;
 import net.minecraft.server.level.ServerLevel;
@@ -18,19 +19,18 @@ import net.minecraft.network.protocol.game.ClientboundRemoveEntitiesPacket;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.SectionPos;
 import net.minecraft.world.entity.Entity;
-import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.phys.Vec3;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
+import org.spongepowered.asm.mixin.injection.Coerce;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 import java.util.List;
 import java.util.Set;
-import java.util.concurrent.atomic.AtomicLong;
 
 @Mixin(value = ChunkMap.TrackedEntity.class)
 public abstract class ChunkMapTrackedEntityMixin
@@ -44,11 +44,14 @@ public abstract class ChunkMapTrackedEntityMixin
         return this.fabrolia$identityKey;
     }
 
-    /** Written under the tracker monitor; volatile for the tracker tick's lock-free reads. */
+    /**
+     * Written under the tracker monitor, only from ACTIVE to RETIRED; volatile for
+     * the lock-free reads of the tracker tick and Main's range-read check.
+     */
     @Unique
     private volatile int fabrolia$islandTrackingState;
 
-    /** Written under the tracker monitor; volatile for the tracker tick's lock-free reads. */
+    /** Written under the tracker monitor; volatile for reads outside it. */
     @Unique
     private volatile com.axalotl.fabrolia.common.regions.IslandRegistry.PIsland
             fabrolia$islandTrackingOwner;
@@ -73,12 +76,6 @@ public abstract class ChunkMapTrackedEntityMixin
 
     @Unique
     private int fabrolia$passRange;
-
-    @Unique
-    private long fabrolia$passSectionChunk;
-
-    @Unique
-    private AtomicLong fabrolia$passTickClaim;
 
     /** Position + 1 in the VMP tracker's dense area-index mirror; 0 = absent.
      *  Guarded by the tracker index lock. */
@@ -141,6 +138,8 @@ public abstract class ChunkMapTrackedEntityMixin
 
     @Shadow private SectionPos lastSectionPos;
 
+    @Shadow private boolean sectionPosChanged;
+
     @Shadow
     private int getEffectiveRange() {
         throw new AssertionError("shadow");
@@ -169,7 +168,6 @@ public abstract class ChunkMapTrackedEntityMixin
                 IslandTrackedEntityAccess.TRACKING_ACTIVE;
         this.fabrolia$lastMainTrackingServerTick = Integer.MIN_VALUE;
         this.fabrolia$pendingIslandPairings = new IslandPairingQueue<>(2);
-        this.fabrolia$passTickClaim = new AtomicLong();
         this.fabrolia$identityKey = new ConcurrentIdentitySet.IdentityKey<>(this);
         IslandEntityTracking.registerPlayerTracker(this);
     }
@@ -467,14 +465,6 @@ public abstract class ChunkMapTrackedEntityMixin
     }
 
     @Override
-    public synchronized void fabrolia$quarantineIslandTracking() {
-        if (this.fabrolia$islandTrackingState == IslandTrackedEntityAccess.TRACKING_ACTIVE) {
-            this.fabrolia$islandTrackingState =
-                    IslandTrackedEntityAccess.TRACKING_QUARANTINED;
-        }
-    }
-
-    @Override
     public synchronized long fabrolia$tryScheduleMainTracking() {
         if (this.fabrolia$islandTrackingState
                 == IslandTrackedEntityAccess.TRACKING_RETIRED
@@ -511,6 +501,50 @@ public abstract class ChunkMapTrackedEntityMixin
         this.fabrolia$islandTrackingPublicationGeneration++;
     }
 
+    /**
+     * Vanilla's per-tick publication pass reads the entity-ticking range only
+     * when neither {@code sectionPosChanged} nor {@code needsSync} is set. For a
+     * tracker an island publishes, answer false before the range lookup: the
+     * skipped body would only have reached {@link #fabrolia$skipIslandPublishedTracker}
+     * and cleared the already clear {@code sectionPosChanged}. Both reads are
+     * side-effect free, so the pass leaves exactly the state it left before.
+     * The check takes no monitor: it reads the owner field once, then the state
+     * ({@link IslandEntityTracking#ownerPublishesForMainPass}). A tracker without
+     * an island owner keeps vanilla's read; an island that attaches it meanwhile
+     * is still asked by the routed-call wrapper below.
+     */
+    @WrapOperation(method = "sendChanges()V",
+            at = @At(value = "INVOKE",
+                    target = "Lnet/minecraft/server/level/ChunkMap$DistanceManager;inEntityTickingRange(J)Z"),
+            require = 1)
+    private boolean fabrolia$islandPublishedBeforeRangeRead(@Coerce Object distanceManager,
+                                                           long chunk,
+                                                           Operation<Boolean> original) {
+        com.axalotl.fabrolia.common.regions.IslandRegistry.PIsland owner =
+                this.fabrolia$islandTrackingOwner;
+        if (owner != null && IslandEntityTracking.ownerPublishesForMainPass(
+                owner, this.fabrolia$islandTrackingState, this.entity)) return false;
+        return original.call(distanceManager, chunk);
+    }
+
+    /**
+     * Vanilla's per-tick publication pass calls the routed
+     * {@code ServerEntity.sendChanges} for every tracker in entity-ticking range
+     * and for every tracker with {@code sectionPosChanged} or {@code needsSync}.
+     * Skip that call when the route would only re-attach the tracker to the
+     * island that already publishes it; vanilla's {@code sectionPosChanged = false}
+     * still runs.
+     */
+    @WrapOperation(method = "sendChanges()V",
+            at = @At(value = "INVOKE",
+                    target = "Lnet/minecraft/server/level/ServerEntity;sendChanges()V"),
+            require = 1)
+    private void fabrolia$skipIslandPublishedTracker(ServerEntity serverEntity,
+                                                     Operation<Void> original) {
+        if (IslandEntityTracking.islandPublishesForMainPass(this, this.entity)) return;
+        original.call(serverEntity);
+    }
+
     @Override
     public synchronized boolean fabrolia$sendIslandChanges() {
         if (this.fabrolia$islandTrackingState
@@ -544,26 +578,14 @@ public abstract class ChunkMapTrackedEntityMixin
         if (last == null || last.x() != sectionX || last.y() != sectionY
                 || last.z() != sectionZ) {
             this.lastSectionPos = SectionPos.of(sectionX, sectionY, sectionZ);
+            this.sectionPosChanged = true;
         }
-        this.fabrolia$passSectionChunk = ChunkPos.pack(sectionX, sectionZ);
         return moved;
     }
 
     @Override
     public boolean fabrolia$passMoved() {
         return this.fabrolia$passMoved;
-    }
-
-    @Override
-    public long fabrolia$passSectionChunk() {
-        return this.fabrolia$passSectionChunk;
-    }
-
-    @Override
-    public boolean fabrolia$passClaimTick(long stamp) {
-        AtomicLong claim = this.fabrolia$passTickClaim;
-        long seen = claim.get();
-        return seen != stamp && claim.compareAndSet(seen, stamp);
     }
 
     /**
@@ -603,17 +625,6 @@ public abstract class ChunkMapTrackedEntityMixin
     }
 
     @Override
-    public void fabrolia$passSendChanges() {
-        this.serverEntity.sendChanges();
-    }
-
-    @Override
-    public com.axalotl.fabrolia.common.regions.IslandRegistry.PIsland
-    fabrolia$islandTrackingOwnerRelaxed() {
-        return this.fabrolia$islandTrackingOwner;
-    }
-
-    @Override
     public boolean fabrolia$passViewersSettled(
             java.util.function.Consumer<ServerPlayer> viewerSink) {
         if (this.fabrolia$stagedMembershipWork) return false;
@@ -642,23 +653,6 @@ public abstract class ChunkMapTrackedEntityMixin
     @Override
     public void fabrolia$setDenseSlot(int slot) {
         this.fabrolia$denseSlot = slot;
-    }
-
-    @Inject(method = "updatePlayer(Lnet/minecraft/server/level/ServerPlayer;)V", at = @At("HEAD"), cancellable = true)
-    private void updatePlayerNull(ServerPlayer player, CallbackInfo ci) {
-        // entity.isRemoved(): tracked entity is being torn down — don't pair anyone new to it
-        // player.isRemoved(): player is mid-dim-change. setRemoved(CHANGED_DIMENSION) fired,
-        //   but ServerLevel$EntityCallbacks.onTrackingEnd calls chunkSource.removeEntity
-        //   BEFORE players.remove(player) — so VMP NearbyEntityTracking.removeEntityTracker
-        //   sees the player still in world.getPlayers() and its recursive tick0 →
-        //   tickStaging re-adds the leaving player to seenBy of every staged tracker in
-        //   range, leaking cross-dimension entity visibility until the connection drops.
-        // player.level() mismatch: defence-in-depth for any other stale-path seenBy mutation.
-        if (this.entity.isRemoved()
-                || player.isRemoved()
-                || player.level() != this.entity.level()) {
-            ci.cancel();
-        }
     }
 
     @WrapMethod(method = "updatePlayer(Lnet/minecraft/server/level/ServerPlayer;)V")

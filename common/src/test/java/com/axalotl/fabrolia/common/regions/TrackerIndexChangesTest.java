@@ -79,8 +79,6 @@ class TrackerIndexChangesTest {
 
         @Override public boolean retired(Tracker tracker) { return tracker.retired; }
         @Override public boolean moved(Tracker tracker) { return false; }
-        @Override public boolean claimTick(Tracker tracker) { return false; }
-        @Override public void tick(Tracker tracker) { throw new AssertionError(); }
         @Override public boolean pairingCurrent(Tracker tracker) {
             return tracker.stagedWork == 0 && tracker.seenBy.contains(viewer) == visible.contains(tracker);
         }

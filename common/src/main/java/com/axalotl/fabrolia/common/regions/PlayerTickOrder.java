@@ -86,8 +86,8 @@ import java.util.concurrent.atomic.LongAdder;
  * powered or gets an observing command, a first routed observing body: it is not an observer yet,
  * so the players of that one tick do not wait for it).
  *
- * <p>Bounded, counted, with a fallback: every wait lasts at most {@link #WAIT_NANOS} (default 50 ms,
- * {@code fabrolia.d12.playerOrderWaitMicros}), checked in the waiting loop itself, then the waiter
+ * <p>Bounded, counted, with a fallback: every wait lasts at most {@link #WAIT_NANOS} (50 ms),
+ * checked in the waiting loop itself, then the waiter
  * goes on (counted as a timeout; the order of that tick is c2's). A park ends at most one global-fence
  * frame after the bound (inside a frame the island is held by Main's fence in any case; the park time
  * without frames is counted separately). FIX11 26.4 (item 2, owner question 9's rule): a stall of the
@@ -104,22 +104,14 @@ import java.util.concurrent.atomic.LongAdder;
 public final class PlayerTickOrder {
     static final boolean ENABLED = CommandState.ENABLED
             && Boolean.parseBoolean(System.getProperty("fabrolia.d12.playerOrder", "true"));
-    /**
-     * FIX11 c4: c3's pacer gate (a non-observer island with players waits before its whole unit).
-     * Off by default: such an island parks before its entity phase instead ({@link #beforeEntityPhase}).
-     */
-    static volatile boolean GATE = Boolean.getBoolean("fabrolia.d12.playerOrderGate"); // tests set it too
-    static final long WAIT_NANOS = Long.getLong("fabrolia.d12.playerOrderWaitMicros", 50_000L) * 1_000L;
+    static final long WAIT_NANOS = 50_000_000L;
     /**
      * FIX11 26.4 (item 2): a gap between two clock reads of the player park longer than this is a
      * stall of the parked coordinator (as {@code CommandLevelOrder.STALL_NANOS} for the order token).
      */
-    static final long PARK_STALL_NANOS = Long.getLong("fabrolia.d12.playerParkStallMicros", 1_000L) * 1_000L;
+    static final long PARK_STALL_NANOS = 1_000_000L;
     /** FIX11 26.4 (item 2): hard bound of one player park outside frames, stalls included. */
-    static final long PARK_WALL_CAP_NANOS = Math.max(WAIT_NANOS,
-            Long.getLong("fabrolia.d12.playerParkWallCapMicros", 140_000L) * 1_000L);
-    /** Re-check cadence of a gated island if no observer progress wakes it first. */
-    static final long RETRY_NANOS = 2_000_000L;
+    static final long PARK_WALL_CAP_NANOS = 140_000_000L;
     /** An island that ran a command this recently observes players. */
     static final long OBSERVER_KEEP_NANOS = 60_000_000_000L;
     /** An observer whose clock lags the needed tick by more than this is not waited for. */
@@ -128,12 +120,6 @@ public final class PlayerTickOrder {
     private static final Set<IslandRegistry.PIsland> OBSERVERS = ConcurrentHashMap.newKeySet();
     private static final AtomicInteger PARKED = new AtomicInteger();
 
-    static final LongAdder GATE_CHECKS = new LongAdder();
-    static final LongAdder GATE_WAITS = new LongAdder();
-    static final LongAdder GATE_WAIT_NANOS = new LongAdder();
-    static final AtomicLong GATE_WAIT_MAX_NANOS = new AtomicLong();
-    static final LongAdder GATE_TIMEOUTS = new LongAdder();
-    static final LongAdder WAKES = new LongAdder();
     static final LongAdder PARK_CHECKS = new LongAdder();
     static final LongAdder PARKS = new LongAdder();
     static final LongAdder PARK_NANOS = new LongAdder();
@@ -704,62 +690,11 @@ public final class PlayerTickOrder {
         return last != 0L && now - last <= OBSERVER_KEEP_NANOS;
     }
 
-    /** An island whose units the pacer gate orders: players and no observer itself (c3; off by default). */
-    private static boolean gated(IslandRegistry.PIsland island, long now) {
-        return ENABLED && GATE && !OBSERVERS.isEmpty() && hasPlayers(island) && !observer(island, now);
-    }
-
-    /**
-     * Pacer daemon, before admission of the next unit (tick {@code logicalTick + 1}) of an island
-     * with players: 0 when it may start, else the delay after which the pacer re-checks it (an
-     * observer's progress wakes it earlier). Counts and times the wait; ends it after
-     * {@link #WAIT_NANOS}.
-     */
-    static long gate(IslandRegistry.PIsland island, long now) {
-        if (!gated(island, now)) return endGate(island, now);
-        long l = island.logicalTick + 1;
-        boolean first = island.playerOrderCheckedL != l;
-        if (first) {
-            island.playerOrderCheckedL = l;
-            GATE_CHECKS.increment();
-        }
-        if (!pending(island, l, now, false, first)) return endGate(island, now);
-        long since = island.playerOrderWaitSince;
-        if (since == 0L) {
-            since = now;
-            island.playerOrderWaitSince = now;
-            GATE_WAITS.increment();
-        }
-        long left = WAIT_NANOS - (now - since);
-        if (left <= 0L) {
-            GATE_TIMEOUTS.increment();
-            return endGate(island, now);
-        }
-        return Math.max(100_000L, Math.min(RETRY_NANOS, left));
-    }
-
-    private static long endGate(IslandRegistry.PIsland island, long now) {
-        long since = island.playerOrderWaitSince;
-        if (since != 0L) {
-            island.playerOrderWaitSince = 0L;
-            long waited = now - since;
-            GATE_WAIT_NANOS.add(waited);
-            GATE_WAIT_MAX_NANOS.accumulateAndGet(waited, Math::max);
-        }
-        return 0L;
-    }
-
-    /** Pure: true when the gate lets the island's next unit start now (ignoring the bound). */
-    static boolean ready(IslandRegistry.PIsland island) {
-        long now = System.nanoTime();
-        return !gated(island, now) || !pending(island, island.logicalTick + 1, now, false, false);
-    }
-
     /**
      * Region worker, inside the unit of {@code island} (unit tick {@code logicalTick + 1}), after
      * its block events and before its entity phase: publishes that its command phases of the tick
-     * ran, wakes the gated islands, and parks an observer with players for the observers of the
-     * same or an earlier level.
+     * ran, and parks an island with players for the observers of the same or an earlier level
+     * (or all observers when it is not an observer itself).
      */
     static void beforeEntityPhase(RegionizedServer rs, IslandRegistry.PIsland island) {
         if (!ENABLED || island == null) return;
@@ -770,7 +705,6 @@ public final class PlayerTickOrder {
         boolean players = hasPlayers(island);
         if (players && overtaken(island, l)) OVERTAKEN.increment();
         boolean observer = observer(island, now);
-        if (observer && GATE) TemporalControl.PACER.observerProgress();
         if (!players) return;
         // FIX11 c4: every island with players parks here (c3: only observers; the others waited
         // in the pacer before their whole unit). An observer waits for the observers of the same
@@ -909,10 +843,6 @@ public final class PlayerTickOrder {
         MAIN_PARK_YIELD_MAX_NANOS.accumulateAndGet(waited, Math::max);
     }
 
-    static void noteWake(int n) {
-        if (n > 0) WAKES.add(n);
-    }
-
     static void resetForTest() {
         OBSERVERS.clear();
         PARKED.set(0);
@@ -922,12 +852,6 @@ public final class PlayerTickOrder {
     static String diagnostics() {
         if (!ENABLED) return " d12PlayerOrder=false";
         return " d12PlayerOrder=true d12PlayerOrderObservers=" + OBSERVERS.size()
-                + " d12PlayerGateChecks=" + GATE_CHECKS.sum()
-                + " d12PlayerGateWaits=" + GATE_WAITS.sum()
-                + " d12PlayerGateWaitUs=" + GATE_WAIT_NANOS.sum() / 1_000
-                + " d12PlayerGateWaitMaxUs=" + GATE_WAIT_MAX_NANOS.get() / 1_000
-                + " d12PlayerGateTimeouts=" + GATE_TIMEOUTS.sum()
-                + " d12PlayerGateWakes=" + WAKES.sum()
                 + " d12PlayerParkChecks=" + PARK_CHECKS.sum()
                 + " d12PlayerParks=" + PARKS.sum()
                 + " d12PlayerParkUs=" + PARK_NANOS.sum() / 1_000
@@ -1000,7 +924,6 @@ public final class PlayerTickOrder {
                 + " d12PlayerParkStallMaxUs=" + PARK_STALL_MAX_NANOS.get() / 1_000
                 + " d12PlayerParkCapTimeouts=" + PARK_CAP_TIMEOUTS.sum()
                 + " d12PlayerParkNoPlayers=" + PARK_NO_PLAYERS.sum()
-                + " d12PlayerOrderGate=" + GATE
                 + " d12ObsDefers=" + DEFERS.sum()
                 + " d12ObsDeferUs=" + DEFER_NANOS.sum() / 1_000
                 + " d12ObsDeferMaxUs=" + DEFER_MAX_NANOS.get() / 1_000

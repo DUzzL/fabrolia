@@ -16,6 +16,7 @@ import java.lang.reflect.Method;
 
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.allocate;
 
 /**
  * The worldgen-private ride bypass must only ever admit components whose every
@@ -96,12 +97,6 @@ class EntityUnpublishedRideTest {
         Field field = Entity.class.getDeclaredField(name);
         field.setAccessible(true);
         field.set(entity, value);
-    }
-
-    private static <T> T allocate(Class<T> type) throws Exception {
-        Field field = sun.misc.Unsafe.class.getDeclaredField("theUnsafe");
-        field.setAccessible(true);
-        return type.cast(((sun.misc.Unsafe) field.get(null)).allocateInstance(type));
     }
 
     /** Untransformed stand-in for the mixin-merged Entity: carries only the two publication signals. */

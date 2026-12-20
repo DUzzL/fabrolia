@@ -5,13 +5,13 @@ import net.minecraft.server.Bootstrap;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
-import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.unsafe;
 
 /** F3: during a saveAll pass over players on several islands no unit of an
  *  island is admitted between two of its players' saves, and nothing outlives
@@ -91,11 +91,5 @@ class IslandSaveGroupTest {
         assertEquals(IslandTickUnit.AttemptOutcome.NO_BODY, receipt.outcome(), "the unit must not run");
         assertFalse(island.unitClaim.get(), "the unit did not take the free claim");
         assertFalse(island.submitQueued.get());
-    }
-
-    private static sun.misc.Unsafe unsafe() throws Exception {
-        Field field = sun.misc.Unsafe.class.getDeclaredField("theUnsafe");
-        field.setAccessible(true);
-        return (sun.misc.Unsafe) field.get(null);
     }
 }

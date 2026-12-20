@@ -31,7 +31,6 @@ import net.minecraft.world.ticks.TickPriority;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 
-import java.lang.reflect.Field;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Map;
@@ -41,6 +40,9 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.UNSAFE;
+import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.getStatic;
+import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.setStatic;
 
 /**
  * PRODUCTION-PATH pins for the 2026-07-27 scheduled-tick clock-domain fixes.
@@ -79,17 +81,6 @@ class TickDomainsProductionPathTest {
     // Harness
     // ------------------------------------------------------------------
 
-    private static final sun.misc.Unsafe UNSAFE;
-
-    static {
-        try {
-            Field f = sun.misc.Unsafe.class.getDeclaredField("theUnsafe");
-            f.setAccessible(true);
-            UNSAFE = (sun.misc.Unsafe) f.get(null);
-        } catch (ReflectiveOperationException e) {
-            throw new ExceptionInInitializerError(e);
-        }
-    }
 
     /** REAL vanilla container + the mixin's tag duck. */
     static final class TaggedChunkTicks<T> extends LevelChunkTicks<T> implements FabroliaTickDomain {
@@ -112,7 +103,7 @@ class TickDomainsProductionPathTest {
         final com.axalotl.fabrolia.api.fastutil.Long2LongConcurrentHashMap next =
                 new com.axalotl.fabrolia.api.fastutil.Long2LongConcurrentHashMap(
                         64, IslandScheduledTicks::scheduledTickCell);
-        final Object lock = new Object();
+        final TickStripes stripes = new TickStripes();
         final IslandScheduledTicks.SliceRegistry sliceRegistry =
                 new IslandScheduledTicks.SliceRegistry();
 
@@ -121,7 +112,7 @@ class TickDomainsProductionPathTest {
         @Override public it.unimi.dsi.fastutil.longs.Long2ObjectMap<LevelChunkTicks<T>> fabrolia$allContainers() { return containers; }
         @Override public it.unimi.dsi.fastutil.longs.Long2LongMap fabrolia$nextTickForContainer() { return next; }
         @Override public java.util.function.LongPredicate fabrolia$tickCheck() { return k -> true; }
-        @Override public Object fabrolia$tickLock() { return lock; }
+        @Override public TickStripes fabrolia$tickStripes() { return stripes; }
         @Override public IslandScheduledTicks.SliceRegistry fabrolia$sliceRegistry() { return sliceRegistry; }
         @Override public java.util.Queue<ScheduledTick<T>> fabrolia$vanillaToRunThisTick() { return new java.util.ArrayDeque<>(); }
         @Override public java.util.List<ScheduledTick<T>> fabrolia$vanillaAlreadyRunThisTick() { return new java.util.ArrayList<>(); }
@@ -216,19 +207,6 @@ class TickDomainsProductionPathTest {
 
     // ---- private-static plumbing (test-only setup; the code under test
     //      reads this state through its normal accessors) ----
-
-    @SuppressWarnings("unchecked")
-    private static <T> T getStatic(Class<?> owner, String name) throws ReflectiveOperationException {
-        Field f = owner.getDeclaredField(name);
-        f.setAccessible(true);
-        return (T) f.get(null);
-    }
-
-    private static void setStatic(Class<?> owner, String name, Object value) throws ReflectiveOperationException {
-        Field f = owner.getDeclaredField(name);
-        f.setAccessible(true);
-        f.set(null, value);
-    }
 
     /** Seed the retained final-clock snapshot ({@code TickDomains.FINAL_CLOCKS})
      *  for {@code level} — the production authority of last resort resolveNow
@@ -466,14 +444,17 @@ class TickDomainsProductionPathTest {
         int method = source.indexOf("public static long enforceConsumerDomain");
         int end = source.indexOf("public static void collapseAllToWall()", method);
         String body = source.substring(method, end);
-        int pairLock = body.indexOf("synchronized (blockLane.fabrolia$tickLock())");
+        int pairLock = body.indexOf("blockLane.fabrolia$tickStripes().lock(chunkKey)");
+        int fluidLock = body.indexOf("fluidLane.fabrolia$tickStripes().lock(chunkKey)", pairLock);
         int siblingRemove = body.indexOf(
                 "sibling.fabrolia$nextTickForContainer().remove(chunkKey)", pairLock);
         int scannedPeek = body.indexOf("ScheduledTick<?> head = c.peek();", siblingRemove);
         int scannedPut = body.indexOf(
                 "access.fabrolia$nextTickForContainer().put(chunkKey, newNext)", scannedPeek);
-        int pairLockEnd = body.indexOf("\n            }\n        }\n        if (moved > 0)", scannedPut);
-        assertTrue(pairLock >= 0 && siblingRemove > pairLock && scannedPeek > siblingRemove
+        int pairLockEnd = body.indexOf("fluidLane.fabrolia$tickStripes().unlock(chunkKey)", scannedPut);
+        int blockUnlock = body.indexOf("blockLane.fabrolia$tickStripes().unlock(chunkKey)", pairLockEnd);
+        assertTrue(pairLock >= 0 && fluidLock > pairLock && siblingRemove > fluidLock
+                        && blockUnlock > pairLockEnd && scannedPeek > siblingRemove
                         && scannedPut > scannedPeek && pairLockEnd > scannedPut,
                 "head/index publication must stay inside the block->fluid lock pair");
     }

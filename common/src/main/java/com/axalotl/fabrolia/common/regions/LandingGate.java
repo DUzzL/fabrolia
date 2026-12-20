@@ -45,7 +45,7 @@ import java.util.concurrent.locks.LockSupport;
  * (or after the timer queue, when a Main-resident scheduled function is due in the same tick).
  * Main does not sync-wait for islands in these landings (no W2): an island still running its unit
  * below the boundary is waited for by the fence's or window's claims, and an island that lags
- * runs on its own timeline. Switch: {@code -Dfabrolia.landing.tickRoots=false}.
+ * runs on its own timeline.
  *
  * <p>Not landed (plain fences as before): single-island Main claims, Main-lane packets, autosave,
  * topology, routed command blocks and player lifecycle fences.
@@ -53,15 +53,10 @@ import java.util.concurrent.locks.LockSupport;
 public final class LandingGate {
     public static final boolean ENABLED = OrderIds.ENABLED
             && Boolean.parseBoolean(System.getProperty("fabrolia.landing", "true"));
-    /** Pull units below the boundary forward instead of waiting for their own deadlines. */
-    static final boolean PULL = Boolean.parseBoolean(System.getProperty("fabrolia.landing.pull", "true"));
-    /** Arm the ceiling of a scheduled function one tick ahead. */
-    static final boolean LOOK_AHEAD =
-            Boolean.parseBoolean(System.getProperty("fabrolia.landing.lookAhead", "true"));
     /** Longest hold of an island at a stretch (fence time excluded), and the size of its budget. */
-    static final long HOLD_CAP_NANOS = Long.getLong("fabrolia.landing.holdMs", 100) * 1_000_000L;
+    static final long HOLD_CAP_NANOS = 100_000_000L;
     /** Longest time Main waits for islands to complete below a boundary. */
-    static final long SYNC_NANOS = Long.getLong("fabrolia.landing.syncMs", 150) * 1_000_000L;
+    static final long SYNC_NANOS = 150_000_000L;
     static final long HOLD_RETRY_NANOS = 250_000L;
     /** An island counts as holding a daylight detector this long after one ticked in it. */
     static final long DETECTOR_RECENT_NANOS = 2_000_000_000L;
@@ -69,12 +64,7 @@ public final class LandingGate {
      * Daylight detectors sample in the island unit of Main's tick with world time divisible by 20,
      * with the inputs of that tick: detector islands wait for them (W4).
      */
-    static final boolean DETECTORS = ENABLED && OrderIds.slotDetectors()
-            && Boolean.parseBoolean(System.getProperty("fabrolia.landing.detectors", "true"));
-    private static final boolean TRACE = Boolean.getBoolean("fabrolia.landing.trace");
-    /** FIX11 c2 (B): land Main-resident {@code #tick} roots as head writes of their tick. */
-    static final boolean TICK_ROOTS = ENABLED
-            && Boolean.parseBoolean(System.getProperty("fabrolia.landing.tickRoots", "true"));
+    static final boolean DETECTORS = ENABLED && OrderIds.slotDetectors();
     static final long OPEN = Long.MAX_VALUE;
     static final long NO_TICK = Long.MAX_VALUE;
     /** {@link #admit}: the unit is neither due nor pulled. */
@@ -583,7 +573,7 @@ public final class LandingGate {
      */
     void beginFunctionTick(boolean residentRoots) {
         if (!onMain()) return;
-        tickRootsDue = TICK_ROOTS && residentRoots;
+        tickRootsDue = ENABLED && residentRoots;
         functionTick = tickRootsDue;
     }
 
@@ -603,7 +593,7 @@ public final class LandingGate {
         // After an exact landing the boundary advances by one tick (as in rearm); otherwise the
         // next tick's boundary is Main's scheduled start of it, armed only while it lies ahead.
         long next = exact ? own + tickNanos : env.boundaryAtOrBefore(frameStart + tickNanos);
-        if (LOOK_AHEAD && next != 0 && (exact || next > now)) {
+        if (next != 0 && (exact || next > now)) {
             if (!exact) {
                 timeoutsAtArm = mainTimeouts();
                 passedSinceArm = false;
@@ -679,7 +669,7 @@ public final class LandingGate {
             long chained = current.boundary + tickNanos;
             long tick = ceilingTick + 1;
             armDetector(tick, chained);
-            if (LOOK_AHEAD && headDue(tick)) {
+            if (headDue(tick)) {
                 ceilingTick = tick;
                 ceiling = new Ceiling(chained, 0L, false);
                 headArms++;
@@ -692,7 +682,7 @@ public final class LandingGate {
         long boundary = env.boundaryAtOrBefore(nominal);
         boolean ahead = boundary != 0 && boundary > now;
         if (ahead) armDetector(nextWorldTick, boundary);
-        if (LOOK_AHEAD && ahead && headDue(nextWorldTick)) {
+        if (ahead && headDue(nextWorldTick)) {
             timeoutsAtArm = mainTimeouts();
             passedSinceArm = false;
             ceilingTick = nextWorldTick;
@@ -859,7 +849,7 @@ public final class LandingGate {
         }
         landing = true;
         landingBoundary = boundary;
-        boolean pulling = PULL && boundary > now;
+        boolean pulling = boundary > now;
         boolean done = false;
         try {
             ceiling = new Ceiling(boundary, pulling ? boundary : 0L, true);
@@ -892,12 +882,6 @@ public final class LandingGate {
             landingBehind += behind;
             landingWaitNanos += waited;
             if (waited > landingWaitMaxNanos) landingWaitMaxNanos = waited;
-            if (TRACE) {
-                com.mojang.logging.LogUtils.getLogger().info(
-                        "LANDING kind={} tick={} boundary={} atHeld={} behind={} open={} passed={} blocked={} waitedMicros={} now={}",
-                        kind, tick, boundary, atHeld, behind, scan.incomplete, scan.passed, scan.blocked,
-                        waited / 1000, now);
-            }
             done = true;
         } finally {
             if (!done) {
@@ -1175,9 +1159,10 @@ public final class LandingGate {
                     boolean running = island.unitClaim.get() || island.submitQueued.get();
                     // Main itself keeps such an island from running: the fence takes it as it is.
                     // Routed-command waiters are drained by waitStep() so their unit completes
-                    // cleanly before Main takes the fence.
+                    // cleanly before Main takes the fence. An island held for Main's pending
+                    // topology rebuild cannot move before Main's next level head either.
                     boolean blocked = IslandCommands.mainHolds(island)
-                            || (!running && island.mainInterest());
+                            || (!running && (island.mainInterest() || MainClock.heldForRebuild(rs, island)));
                     out.add(classify(OrderIds.landing(island), next, running, blocked, boundary));
                 }
             }

@@ -320,7 +320,6 @@ public final class ParallelSpawnHelper {
     public static NaturalSpawner.SpawnState buildState(int spawnableChunkCount, ServerLevel level,
             NaturalSpawner.ChunkGetter chunkGetter, LocalMobCapCalculator localMobCap) {
         RegionScheduler.throwWorkerFailureIfAny();
-        long t0 = System.nanoTime();
         boolean auditTick = RegionScheduler.callSuccessBooleanIfHealthy(
                 () -> (level.getGameTime() & 255) == 0);
         if (auditTick) {
@@ -348,12 +347,6 @@ public final class ParallelSpawnHelper {
         java.util.List<MobCategory> spawnable = spawnableSlot[0];
         if (spawnable.isEmpty()) {
             fabrolia$seedJavaCountWeighted(localMobCap, red.mobSeed());
-            long elapsed = System.nanoTime() - t0;
-            RegionScheduler.commitSuccessIfHealthy(() -> {
-                SpawnCensusDiag.CENSUS_FAST.incrementAndGet();
-                SpawnCensusDiag.CENSUS_SKIP_ALL.incrementAndGet();
-                SpawnCensusDiag.addReduceNanos(elapsed);
-            });
             return probe;
         }
         PotentialCalculator potential = fabrolia$potentialCharges(level, chunkGetter, null);
@@ -370,11 +363,6 @@ public final class ParallelSpawnHelper {
         RegionScheduler.runSuccessBodyIfHealthy(() ->
                 result[0] = new NaturalSpawner.SpawnState(
                         spawnableChunkCount, red.counts(), potential, localMobCap));
-        long elapsed = System.nanoTime() - t0;
-        RegionScheduler.commitSuccessIfHealthy(() -> {
-            SpawnCensusDiag.CENSUS_FAST.incrementAndGet();
-            SpawnCensusDiag.addReduceNanos(elapsed);
-        });
         return result[0];
     }
 
@@ -455,7 +443,6 @@ public final class ParallelSpawnHelper {
         SpawnCensus.Reduced red = reducedSlot[0];
         PotentialCalculator potential = fabrolia$potentialCharges(level, laneGetter, laneKeys);
         fabrolia$seedJavaCountWeighted(localMobCap, red.mobSeed());
-        RegionScheduler.commitSuccessIfHealthy(SpawnCensusDiag.CENSUS_FAST::incrementAndGet);
         return new LaneCensus(red.counts(), potential);
     }
 

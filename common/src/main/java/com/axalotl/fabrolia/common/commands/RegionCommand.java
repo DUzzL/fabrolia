@@ -4,13 +4,10 @@ import com.axalotl.fabrolia.common.config.FabroliaConfig;
 import com.axalotl.fabrolia.common.platform.PlatformPermission;
 import com.axalotl.fabrolia.common.platform.PlatformUtils;
 import com.axalotl.fabrolia.common.regions.Region;
-import com.axalotl.fabrolia.common.regions.RegionGrid;
 import com.axalotl.fabrolia.common.regions.RegionScheduler;
-import com.axalotl.fabrolia.common.regions.RegionViz;
 import com.axalotl.fabrolia.common.regions.RegionizedServer;
 import com.axalotl.fabrolia.common.regions.FailStops;
 import com.axalotl.fabrolia.common.regions.MainFallbackStats;
-import net.minecraft.commands.arguments.BooleanArgument;
 import net.minecraft.commands.arguments.IntegerArgument;
 import com.mojang.brigadier.builder.LiteralArgumentBuilder;
 import com.mojang.brigadier.context.CommandContext;
@@ -26,8 +23,6 @@ import net.minecraft.server.level.ServerPlayer;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Locale;
-import java.util.function.BooleanSupplier;
-import java.util.function.Consumer;
 
 import static com.axalotl.fabrolia.common.commands.FabroliaCommand.prefix;
 import static net.minecraft.commands.Commands.literal;
@@ -40,8 +35,6 @@ import static net.minecraft.commands.Commands.literal;
  *   /fabrolia regions list               — per-island rows (tps, mspt, lag)
  *   /fabrolia regions top [count]        — heaviest islands
  *   /fabrolia regions async              — toggle async islands
- *   /fabrolia regions async debug on|off — diagnostics gate (burst detectors,
- *                                          invariant ring dumps; default OFF)
  *   /fabrolia regions rate|sprint|name … — temporal control / island naming
  *   /fabrolia regions crossdim [on|off]  — Overworld↔Nether link listing +
  *                                          cadence-coupling toggle
@@ -50,21 +43,16 @@ import static net.minecraft.commands.Commands.literal;
  *                                          ticks players on physical main
  *   /fabrolia regions tps                — action-bar TPS HUD (player)
  *   /fabrolia regions on|off|toggle      — master region-threading switch
- *   /fabrolia regions debug …            — everything diagnostic: flightrec,
- *                                          chunksender, islanddebug,
- *                                          crossdomain, popcheck, beindex,
- *                                          feature flags, fail-closed drill
+ *   /fabrolia regions debug …            — diagnostic commands
  * </pre>
  */
 public final class RegionCommand {
 
     private RegionCommand() {}
 
-    private static final int LIST_TOP = 15;
-
     /**
      * Fault-injection and stress subcommands under {@code regions debug} (wedgemain,
-     * failunittail, offmainpkt, chunksender inject/stresstp) are registered only when the
+     * softcutlate, slowmain) are registered only when the
      * JVM runs with {@code -Dfabrolia.debugCommands=true}.
      */
     private static final boolean DEBUG_COMMANDS = Boolean.getBoolean("fabrolia.debugCommands");
@@ -260,34 +248,6 @@ public final class RegionCommand {
                     return 1;
                 })));
 
-        LiteralArgumentBuilder<CommandSourceStack> asyncCmd = literal("async")
-                .requires(PlatformPermission.require("command.regions.toggle", 4))
-                .then(literal("debug")
-                        .executes(ctx -> {
-                            send(ctx, "diagnostics: ", com.axalotl.fabrolia.common.regions.FlightRecorder.DEBUG
-                                    ? "ON (burst detectors + invariant ring dumps)" : "OFF", false);
-                            return 1;
-                        })
-                        .then(literal("on").executes(ctx -> {
-                            com.axalotl.fabrolia.common.regions.FlightRecorder.DEBUG = true;
-                            send(ctx, "diagnostics: ", "ON — burst detectors + invariant ring dumps enabled", true);
-                            return 1;
-                        }))
-                        .then(literal("off").executes(ctx -> {
-                            com.axalotl.fabrolia.common.regions.FlightRecorder.DEBUG = false;
-                            send(ctx, "diagnostics: ", "OFF — corrective actions still log one concise line", true);
-                            return 1;
-                        })));
-        // The live mode flip is the A/B control for "is this bug async-specific?":
-        // it exists only with -Dfabrolia.debugCommands=true and is never saved.
-        // A server started with the synchronous diagnostic stays in that mode.
-        if (DEBUG_COMMANDS) {
-            asyncCmd.executes(ctx -> setAsyncIslands(ctx, !FabroliaConfig.asyncIslands))
-                    .then(literal("on").executes(ctx -> setAsyncIslands(ctx, true)))
-                    .then(literal("off").executes(ctx -> setAsyncIslands(ctx, false)));
-        }
-        regionsCmd.then(asyncCmd);
-
         regionsCmd.then(literal("playerticks")
                 .requires(PlatformPermission.require("command.regions.toggle", 4))
                 .executes(ctx -> {
@@ -459,8 +419,7 @@ public final class RegionCommand {
         // class) while packs still complete like vanilla (no per-candidate
         // rejection — the farm-starve fix). OFF = vanilla plain approval:
         // packs complete, the parallel overshoot window returns, and a
-        // reservation-blind native arena may attach again. Measure with
-        // /fabrolia regions debug spawnrate.
+        // reservation-blind native arena may attach again.
         regionsCmd.then(literal("localcapreserve")
                 .requires(PlatformPermission.require("command.regions.toggle", 4))
                 .executes(ctx -> { localCapReserveReport(ctx); return 1; })
@@ -501,7 +460,6 @@ public final class RegionCommand {
                         }));
         LiteralArgumentBuilder<CommandSourceStack> dbg = literal("debug")
                 .requires(PlatformPermission.require("command.regions.toggle", 4));
-        dbg.then(literal("regionlist").executes(ctx -> { list(ctx.getSource()); return 1; }));
         dbg.then(literal("islandsummary").executes(ctx -> { islands(ctx.getSource()); return 1; }));
         dbg.then(literal("islandsraw").requires(PlatformPermission.require("command.regions", 0))
                         .executes(ctx -> {
@@ -539,115 +497,6 @@ public final class RegionCommand {
                             org.slf4j.LoggerFactory.getLogger("fabrolia").info("ISLANDS\n" + out);
                             return 1;
                         }));
-        dbg.then(literal("dump").executes(ctx -> { dump(ctx.getSource()); return 1; }));
-        dbg.then(literal("show").requires(PlatformPermission.require("command.regions.show", 2))
-                        .executes(ctx -> { show(ctx.getSource()); return 1; }));
-        dbg.then(literal("temporal").executes(ctx -> {
-                    for (net.minecraft.server.level.ServerLevel lvl : ctx.getSource().getServer().getAllLevels()) {
-                        var rsT = com.axalotl.fabrolia.common.regions.RegionScheduler.forLevel(lvl);
-                        if (rsT != null && rsT.asyncActive) {
-                            send(ctx, lvl.dimension().identifier() + ": ",
-                                    com.axalotl.fabrolia.common.regions.TemporalControl.status(rsT), false);
-                        }
-                    }
-                    return 1;
-                }));
-        dbg.then(literal("regtop").requires(PlatformPermission.require("command.regions", 0))
-                        .executes(ctx -> {
-                            var server = ctx.getSource().getServer();
-                            StringBuilder sb = new StringBuilder();
-                            for (net.minecraft.server.level.ServerLevel lvl : server.getAllLevels()) {
-                                var rs = com.axalotl.fabrolia.common.regions.RegionScheduler.forLevel(lvl);
-                                if (rs == null) continue;
-                                var regions = new java.util.ArrayList<>(rs.snapshot());
-                                regions.removeIf(r -> r.emaPhaseNanos == 0);
-                                java.util.IdentityHashMap<Object, Long> emaK = new java.util.IdentityHashMap<>();
-                                for (var r : regions) emaK.put(r, r.emaPhaseNanos);
-                                regions.sort((a, b) -> Long.compare(emaK.get(b), emaK.get(a)));
-                                for (int i = 0; i < Math.min(8, regions.size()); i++) {
-                                    var r = regions.get(i);
-                                    int rx = (int) r.gridKey, rz = (int) (r.gridKey >>> 32);
-                                    sb.append(String.format("%s cell(%d,%d) ent=%d ema=%.2fms last=%.2fms%n",
-                                            lvl.dimension().identifier(), rx, rz, r.entityCount.get(),
-                                            r.emaPhaseNanos / 1e6, r.lastPhaseNanos / 1e6));
-                                }
-                            }
-                            sb.append(String.format("main-steal: %d help batches, %.1f ms total",
-                                    com.axalotl.fabrolia.common.regions.RegionWorkerPool.MAIN_HELP_BATCHES.get(),
-                                    com.axalotl.fabrolia.common.regions.RegionWorkerPool.MAIN_HELP_NANOS.get() / 1e6));
-                            send(ctx, "", sb.toString(), false);
-                            org.slf4j.LoggerFactory.getLogger("fabrolia").info("REGTOP\n" + sb);
-                            return 1;
-                        }));
-        dbg.then(literal("beindex").requires(PlatformPermission.require("command.regions", 0))
-                        .executes(ctx -> {
-                            var server = ctx.getSource().getServer();
-                            StringBuilder sb = new StringBuilder();
-                            for (net.minecraft.server.level.ServerLevel lvl : server.getAllLevels()) {
-                                var rs = com.axalotl.fabrolia.common.regions.RegionScheduler.forLevel(lvl);
-                                if (rs != null) {
-                                    if (sb.length() > 0) sb.append('\n');
-                                    sb.append(lvl.dimension().identifier()).append(' ').append(rs.beIndexVerify());
-                                }
-                            }
-                            String out = sb.length() == 0 ? "beindex: region scheduler inactive" : sb.toString();
-                            send(ctx, "", out, false);
-                            return 1;
-                        }));
-        dbg.then(literal("popcheck").requires(PlatformPermission.require("command.regions", 0))
-                        .executes(ctx -> {
-                            var server = ctx.getSource().getServer();
-                            StringBuilder sb = new StringBuilder();
-                            for (net.minecraft.server.level.ServerLevel lvl : server.getAllLevels()) {
-                                var rs = com.axalotl.fabrolia.common.regions.RegionScheduler.forLevel(lvl);
-                                if (rs != null) {
-                                    if (sb.length() > 0) sb.append('\n');
-                                    sb.append(lvl.dimension().identifier()).append(' ').append(rs.popCheck());
-                                }
-                            }
-                            String out = sb.length() == 0 ? "popcheck: inactive" : sb.toString();
-                            send(ctx, "", out, false);
-                            org.slf4j.LoggerFactory.getLogger("fabrolia").info("POPCHECK " + out);
-                            return 1;
-                        }));
-        dbg.then(literal("spawncap").requires(PlatformPermission.require("command.regions", 0))
-                        .then(net.minecraft.commands.Commands.argument("cx", net.minecraft.commands.arguments.IntegerArgument.integer())
-                        .then(net.minecraft.commands.Commands.argument("cz", net.minecraft.commands.arguments.IntegerArgument.integer())
-                        .executes(ctx -> {
-                            int cx = net.minecraft.commands.arguments.IntegerArgument.getInteger(ctx, "cx");
-                            int cz = net.minecraft.commands.arguments.IntegerArgument.getInteger(ctx, "cz");
-                            var lvl = ctx.getSource().getServer().overworld();
-                            var st = lvl.getChunkSource().getLastSpawnState();
-                            String out;
-                            if (st == null) {
-                                out = "SPAWNCAP no lastSpawnState";
-                            } else {
-                                Object calc = ((com.axalotl.fabrolia.api.spawn.FabroliaSpawnStateView) (Object) st).fabrolia$localCalc();
-                                out = "SPAWNCAP chunk[" + cx + "," + cz + "] "
-                                        + (calc == null ? "no calc"
-                                        : ((com.axalotl.fabrolia.api.spawn.FabroliaLocalCapView) calc)
-                                                .fabrolia$debugReport(net.minecraft.world.level.ChunkPos.pack(cx, cz)));
-                            }
-                            send(ctx, "", out, false);
-                            org.slf4j.LoggerFactory.getLogger("fabrolia").info(out);
-                            return 1;
-                        }))));
-        dbg.then(literal("spawnrate").requires(PlatformPermission.require("command.regions", 0))
-                        .then(literal("off").executes(ctx -> {
-                            boolean was = com.axalotl.fabrolia.common.parallelised.utils.SpawnRateDiag.disarm();
-                            send(ctx, "spawnrate: ", was ? "recording stopped" : "recording was not armed", false);
-                            return 1;
-                        }))
-                        .then(net.minecraft.commands.Commands.argument("ticks", net.minecraft.commands.arguments.IntegerArgument.integer(1, 128))
-                        .executes(ctx -> {
-                            String out = com.axalotl.fabrolia.common.parallelised.utils.SpawnRateDiag.report(
-                                    ctx.getSource().getLevel(),
-                                    net.minecraft.commands.arguments.IntegerArgument.getInteger(ctx, "ticks"));
-                            send(ctx, "", out, false);
-                            org.slf4j.LoggerFactory.getLogger("fabrolia").info(out);
-                            return 1;
-                        })))
-        ;
         if (DEBUG_COMMANDS) dbg.then(literal("wedgemain").requires(PlatformPermission.require("command.regions", 2))
                 .then(net.minecraft.commands.Commands.argument("ms",
                         net.minecraft.commands.arguments.IntegerArgument.integer(1, 120000))
@@ -666,32 +515,6 @@ public final class RegionCommand {
                                             () -> fabrolia$runWedgeMainTask(ms))));
                             return 1;
                         })));
-        dbg.then(literal("claims").requires(PlatformPermission.require("command.regions", 0))
-                        .executes(ctx -> {
-                            // task #25: retained-claim state on demand — fence
-                            // marks, reentrancy-ledger sizes, full forensics
-                            // (holder identity/aliveness/live stack, site, age)
-                            // for every island whose flag is set.
-                            // The dump prints this frame, including its line number (OrderIdWiringTest).
-                            String out = com.axalotl.fabrolia.common.regions.IslandCommands.claimsDump();
-                            send(ctx, "", out, false);
-                            org.slf4j.LoggerFactory.getLogger("fabrolia").info("[claims]\n{}", out);
-                            return 1;
-                        }));
-        if (DEBUG_COMMANDS) dbg.then(literal("failunittail").requires(PlatformPermission.require("command.regions", 2))
-                .then(net.minecraft.commands.Commands.argument("n",
-                        net.minecraft.commands.arguments.IntegerArgument.integer(0, 64))
-                        .executes(ctx -> {
-                            int n = net.minecraft.commands.arguments.IntegerArgument.getInteger(ctx, "n");
-                            // task #25 rig fault injection: the next n island
-                            // units throw in the finally TAIL — verifies the
-                            // contained-tail + unskippable-release chain.
-                            com.axalotl.fabrolia.common.regions.IslandTickUnit.setDebugFailTail(n);
-                            send(ctx, "", "failunittail armed for next " + n + " units", false);
-                            org.slf4j.LoggerFactory.getLogger("fabrolia").warn(
-                                    "[failunittail] armed for next {} units (debug injector)", n);
-                            return 1;
-                        })));
         if (DEBUG_COMMANDS) dbg.then(literal("softcutlate").requires(PlatformPermission.require("command.regions", 2))
                 .then(Commands.argument("target", net.minecraft.commands.arguments.EntityArgument.player())
                         // 2026-11-19 reproduction hook: a lifecycle mutation of an island
@@ -702,115 +525,6 @@ public final class RegionCommand {
                         .then(Commands.argument("mode", net.minecraft.commands.arguments.StringArgument.word())
                                 .executes(ctx -> armSoftCutLate(ctx,
                                         net.minecraft.commands.arguments.StringArgument.getString(ctx, "mode"))))));
-        if (DEBUG_COMMANDS) dbg.then(literal("offmainpkt").requires(PlatformPermission.require("command.regions", 2))
-                        .executes(ctx -> {
-                            // task #25 reproduction hook: dispatch a REAL
-                            // use-item packet handler invocation from a
-                            // non-main thread — the production entry the two
-                            // watchdog dumps show (Netty epoll inside the
-                            // interaction wrap). Correct behavior: the wrap
-                            // passes through, vanilla's handler head throws
-                            // RunningOnDifferentThreadException and requeues
-                            // to main, and NO off-main claim/belt fires.
-                            final net.minecraft.server.level.ServerPlayer sp;
-                            try {
-                                sp = ctx.getSource().getPlayerOrException();
-                            } catch (com.mojang.brigadier.exceptions.CommandSyntaxException e) {
-                                send(ctx, "", "needs a player source", false);
-                                return 0;
-                            }
-                            final var log = org.slf4j.LoggerFactory.getLogger("fabrolia");
-                            final var pkt = new net.minecraft.network.protocol.game.ServerboundUseItemPacket(
-                                    net.minecraft.world.InteractionHand.MAIN_HAND, 0,
-                                    sp.getYRot(), sp.getXRot());
-                            Thread t = new Thread(() -> {
-                                try {
-                                    sp.connection.handleUseItem(pkt);
-                                    log.error("[offmainpkt] handler RETURNED NORMALLY off-main — "
-                                            + "wrap did not pass through (defect present)");
-                                } catch (Throwable th) {
-                                    if (th instanceof net.minecraft.server.RunningOnDifferentThreadException) {
-                                        log.info("[offmainpkt] vanilla requeue observed off-main "
-                                                + "(pass-through correct) — replay lands on main");
-                                    } else {
-                                        // handleUseItem was entered. An unexpected failure may
-                                        // follow partial vanilla/mod simulation and must close the
-                                        // generation before this debug thread can return normally.
-                                        com.axalotl.fabrolia.common.regions.IslandCommands
-                                                .publishAndPropagate(th);
-                                        throw new AssertionError(
-                                                "fatal off-main packet publication returned");
-                                    }
-                                }
-                            }, "fabrolia-offmainpkt-test");
-                            t.start();
-                            send(ctx, "", "off-main use-item dispatched — check log for requeue verdict", false);
-                            return 1;
-                        }));
-        dbg.then(literal("xfer").requires(PlatformPermission.require("command.regions", 0))
-                        .executes(ctx -> {
-                            // task #26: cross-dimension arrival pipeline
-                            // counters + queued PTM handoffs.
-                            String out = com.axalotl.fabrolia.common.regions.CrossDimArrivals.status()
-                                    + " ptmPending=" + com.axalotl.fabrolia.common.regions.NetherPortalTransfers.pendingCount();
-                            send(ctx, "", out, false);
-                            org.slf4j.LoggerFactory.getLogger("fabrolia").info("[xfer]\n{}", out);
-                            return 1;
-                        }));
-        dbg.then(literal("portalstuck").requires(PlatformPermission.require("command.regions", 0))
-                        .executes(ctx -> {
-                            // task #26: inspect the CURRENT world for any entity
-                            // trapped/resting in a portal — the completed-then-
-                            // stuck cart the live xfer trace can't see. Answers
-                            // all eight failure discriminators per entity.
-                            String out = com.axalotl.fabrolia.common.regions.PortalStuckProbe
-                                    .scan(ctx.getSource().getServer());
-                            send(ctx, "", out, false);
-                            org.slf4j.LoggerFactory.getLogger("fabrolia").info("[portalstuck]\n{}", out);
-                            return 1;
-                        }));
-        dbg.then(literal("navstats").requires(PlatformPermission.require("command.regions", 0))
-                        .executes(ctx -> {
-                            StringBuilder sb = new StringBuilder();
-                            for (net.minecraft.server.level.ServerLevel lvl : ctx.getSource().getServer().getAllLevels()) {
-                                if (sb.length() > 0) sb.append('\n');
-                                sb.append(lvl.dimension().identifier()).append(' ');
-                                if (lvl instanceof com.axalotl.fabrolia.common.parallelised.utils.FabroliaNavAudit audit) {
-                                    sb.append(audit.fabrolia$navStats());
-                                } else {
-                                    sb.append("no lithium nav path");
-                                }
-                            }
-                            String out = sb.toString();
-                            send(ctx, "", out, false);
-                            org.slf4j.LoggerFactory.getLogger("fabrolia").info(out);
-                            return 1;
-                        }));
-        dbg.then(literal("advstats").requires(PlatformPermission.require("command.regions", 0))
-                        .executes(ctx -> {
-                            String out = com.axalotl.fabrolia.common.parallelised.advancement.AdvancementDiag.report();
-                            send(ctx, "", out, false);
-                            org.slf4j.LoggerFactory.getLogger("fabrolia").info(out);
-                            return 1;
-                        }));
-        dbg.then(literal("spawncensus").requires(PlatformPermission.require("command.regions", 0))
-                        .executes(ctx -> {
-                            var server = ctx.getSource().getServer();
-                            StringBuilder sb = new StringBuilder();
-                            for (net.minecraft.server.level.ServerLevel lvl : server.getAllLevels()) {
-                                if (sb.length() > 0) sb.append('\n');
-                                sb.append(lvl.dimension().identifier()).append(' ');
-                                try {
-                                    sb.append(com.axalotl.fabrolia.common.parallelised.utils.SpawnCensusDiag.report(lvl));
-                                } catch (Throwable t) {
-                                    sb.append("report failed: ").append(t);
-                                }
-                            }
-                            String out = sb.toString();
-                            send(ctx, "", out, false);
-                            org.slf4j.LoggerFactory.getLogger("fabrolia").info(out);
-                            return 1;
-                        }));
         dbg.then(literal("fallbacks").requires(PlatformPermission.require("command.regions.toggle", 4))
                         .executes(ctx -> {
                             ctx.getSource().sendSystemMessage(fallbackReport());
@@ -828,173 +542,8 @@ public final class RegionCommand {
                             org.slf4j.LoggerFactory.getLogger("fabrolia").info("CMDSTATS " + out);
                             return 1;
                         }));
-        LiteralArgumentBuilder<CommandSourceStack> chunkSender = literal("chunksender")
-                        .requires(PlatformPermission.require("command.regions.toggle", 4))
-                        .then(literal("status")
-                                .executes(ctx -> {
-                                    send(ctx, "", com.axalotl.fabrolia.common.regions.ChunkDelivery.status(null), false);
-                                    return 1;
-                                })
-                                .then(net.minecraft.commands.Commands.argument("player", net.minecraft.commands.arguments.StringArgument.word())
-                                        .executes(ctx -> {
-                                            var pl = ctx.getSource().getServer().getPlayerList().getPlayerByName(
-                                                    net.minecraft.commands.arguments.StringArgument.getString(ctx, "player"));
-                                            send(ctx, "", com.axalotl.fabrolia.common.regions.ChunkDelivery.status(pl), false);
-                                            return 1;
-                                        })))
-                        .then(literal("trace")
-                                .then(net.minecraft.commands.Commands.argument("player", net.minecraft.commands.arguments.StringArgument.word())
-                                .then(net.minecraft.commands.Commands.argument("cx", net.minecraft.commands.arguments.IntegerArgument.integer())
-                                .then(net.minecraft.commands.Commands.argument("cz", net.minecraft.commands.arguments.IntegerArgument.integer())
-                                        .executes(ctx -> {
-                                            var pl = ctx.getSource().getServer().getPlayerList().getPlayerByName(
-                                                    net.minecraft.commands.arguments.StringArgument.getString(ctx, "player"));
-                                            send(ctx, "", com.axalotl.fabrolia.common.regions.ChunkDelivery.traceCmd(pl,
-                                                    net.minecraft.commands.arguments.IntegerArgument.getInteger(ctx, "cx"),
-                                                    net.minecraft.commands.arguments.IntegerArgument.getInteger(ctx, "cz")), false);
-                                            return 1;
-                                        })))));
-        // Fault injection and teleport stress: only with -Dfabrolia.debugCommands=true.
-        if (DEBUG_COMMANDS) {
-            chunkSender
-                        .then(literal("inject")
-                                .then(net.minecraft.commands.Commands.argument("faults", net.minecraft.commands.arguments.StringArgument.word())
-                                        .executes(ctx -> {
-                                            String f = net.minecraft.commands.arguments.StringArgument.getString(ctx, "faults");
-                                            com.axalotl.fabrolia.common.regions.ChunkDelivery.faults = "none".equals(f) ? "" : f;
-                                            send(ctx, "delivery faults: ", "'" + com.axalotl.fabrolia.common.regions.ChunkDelivery.faults + "'", false);
-                                            return 1;
-                                        })))
-                        .then(literal("stresstp")
-                                .then(net.minecraft.commands.Commands.argument("player", net.minecraft.commands.arguments.StringArgument.word())
-                                .then(net.minecraft.commands.Commands.argument("blocksPerSec", net.minecraft.commands.arguments.IntegerArgument.integer(1, 100000))
-                                .then(net.minecraft.commands.Commands.argument("seconds", net.minecraft.commands.arguments.IntegerArgument.integer(1, 600))
-                                .then(net.minecraft.commands.Commands.argument("seed", net.minecraft.commands.arguments.LongArgument.longArg())
-                                        .executes(ctx -> {
-                                            var pl = ctx.getSource().getServer().getPlayerList().getPlayerByName(
-                                                    net.minecraft.commands.arguments.StringArgument.getString(ctx, "player"));
-                                            if (pl == null) { send(ctx, "stresstp: ", "player not found", false); return 0; }
-                                            send(ctx, "stresstp: ", com.axalotl.fabrolia.common.regions.ChunkDelivery.stressStart(pl,
-                                                    net.minecraft.commands.arguments.IntegerArgument.getInteger(ctx, "blocksPerSec"),
-                                                    net.minecraft.commands.arguments.IntegerArgument.getInteger(ctx, "seconds"),
-                                                    net.minecraft.commands.arguments.LongArgument.getLong(ctx, "seed")), false);
-                                            return 1;
-                                        }))))));
-        }
-        dbg.then(chunkSender);
-        dbg.then(literal("flightrec").requires(PlatformPermission.require("command.regions.toggle", 4))
-                        .then(literal("status").executes(ctx -> {
-                            send(ctx, "flightrec: ", com.axalotl.fabrolia.common.regions.FlightRecorder.status(), false);
-                            return 1;
-                        }))
-                        .then(literal("dump").executes(ctx -> {
-                            send(ctx, "flightrec: ", com.axalotl.fabrolia.common.regions.FlightRecorder.dumpNow(), false);
-                            return 1;
-                        }))
-                        .then(literal("clear").executes(ctx -> {
-                            send(ctx, "flightrec: ", com.axalotl.fabrolia.common.regions.FlightRecorder.clear(), false);
-                            return 1;
-                        })));
-        dbg.then(literal("islanddebug").requires(PlatformPermission.require("command.regions.toggle", 4))
-                        .then(net.minecraft.commands.Commands.argument("id", net.minecraft.commands.arguments.LongArgument.longArg(0))
-                        .then(net.minecraft.commands.Commands.argument("ms", net.minecraft.commands.arguments.IntegerArgument.integer(0, 10_000))
-                        .executes(ctx -> {
-                            long id = net.minecraft.commands.arguments.LongArgument.getLong(ctx, "id");
-                            int ms = net.minecraft.commands.arguments.IntegerArgument.getInteger(ctx, "ms");
-                            int hit = 0;
-                            for (net.minecraft.server.level.ServerLevel lvl : ctx.getSource().getServer().getAllLevels()) {
-                                var rs = com.axalotl.fabrolia.common.regions.RegionScheduler.forLevel(lvl);
-                                if (rs == null) continue;
-                                for (var p2 : rs.islandRegistry.islands()) {
-                                    if (p2.id == id) { p2.debugCostNanos = ms * 1_000_000L; hit++; }
-                                }
-                            }
-                            send(ctx, "islanddebug: ", hit > 0 ? ("island#" + id + " artificial cost " + ms + "ms") : "island id not found", false);
-                            return hit;
-                        }))));
-        if (DEBUG_COMMANDS) dbg.then(literal("crossdomain").requires(PlatformPermission.require("command.regions.toggle", 4))
-                        .executes(ctx -> {
-                            // TEST HARNESS ONLY: schedules a deliberately
-                            // ownership-violating block write (island A's
-                            // coordinator writing into island B) to prove the
-                            // detector + fail-closed path end to end.
-                            var server = ctx.getSource().getServer();
-                            for (net.minecraft.server.level.ServerLevel lvl : server.getAllLevels()) {
-                                var rs = com.axalotl.fabrolia.common.regions.RegionScheduler.forLevel(lvl);
-                                if (rs == null || !rs.asyncActive) continue;
-                                var isles = new java.util.ArrayList<>(rs.islandRegistry.islands());
-                                if (isles.size() < 2) continue;
-                                var a = isles.get(0);
-                                var b = isles.get(1);
-                                long bCell = b.cells.iterator().nextLong();
-                                int shift = rs.regionizer().grid.shift + 4;
-                                int bx = ((int) bCell) << shift;
-                                int bz = ((int) (bCell >>> 32)) << shift;
-                                final net.minecraft.core.BlockPos target =
-                                        new net.minecraft.core.BlockPos(bx + 2, 150, bz + 2);
-                                com.axalotl.fabrolia.common.regions.CommandShards.enqueueIslandTask(a, null,
-                                        () -> lvl.setBlock(target, net.minecraft.world.level.block.Blocks.BEDROCK.defaultBlockState(), 3));
-                                send(ctx, "debugcrossdomain: ", "violation scheduled island#" + a.id + " -> island#" + b.id, false);
-                                return 1;
-                            }
-                            send(ctx, "debugcrossdomain: ", "need async + 2 islands", false);
-                            return 0;
-                        }));
-        dbg.then(boolToggle("eviction", "idle-region eviction",
-                        () -> FabroliaConfig.fabroliaRegionEviction,
-                        v -> FabroliaConfig.fabroliaRegionEviction = v));
-        dbg.then(boolToggle("crossredstone", "cross-region redstone guard",
-                        () -> FabroliaConfig.fabroliaRedstoneCrossRegionGuard,
-                        v -> FabroliaConfig.fabroliaRedstoneCrossRegionGuard = v));
-        // Turning the event scheduler off also collapses async islands to sync
-        // (RegionScheduler.asyncModeWantedAtLevelHead), so it is a live mode flip.
-        if (DEBUG_COMMANDS) dbg.then(boolToggle("eventsched", "R5 event-driven entity dispatch (off = legacy group dispatch)",
-                        () -> FabroliaConfig.regionEventScheduler,
-                        v -> FabroliaConfig.regionEventScheduler = v));
-        dbg.then(boolToggle("setIslandBlockEntityTicks", "island block-entity ticks",
-                        () -> FabroliaConfig.fabroliaIslandBlockEntityTicks,
-                        v -> FabroliaConfig.fabroliaIslandBlockEntityTicks = v));
-        dbg.then(literal("access").requires(PlatformPermission.require("command.regions.toggle", 4))
-                        .executes(ctx -> {
-                            String status = com.axalotl.fabrolia.common.regions.RegionAccessDetector.status()
-                                    + " (detector " + (FabroliaConfig.fabroliaDebugRegionAccess ? "ON" : "OFF") + ")";
-                            send(ctx, "Region access detector: ", status, false);
-                            return 1;
-                        })
-                        .then(Commands.argument("value", BooleanArgument.bool())
-                                .executes(ctx -> {
-                                    boolean v = BooleanArgument.getBool(ctx, "value");
-                                    FabroliaConfig.fabroliaDebugRegionAccess = v;
-                                    send(ctx, "Region access detector: ", v ? "ON" : "OFF",
-                                            v ? "" : "  " + com.axalotl.fabrolia.common.regions.RegionAccessDetector.status());
-                                    return 1;
-                                })));
         regionsCmd.then(OrderIdCommands.register(dbg, DEBUG_COMMANDS));
         return root.then(regionsCmd);
-    }
-
-    // ------------------------------------------------------------------
-    // toggle builder — matches ConfigCommand.buildFabroliaEntitySpawnCommand
-    // shape: bare command prints current value; `<true|false>` sets it.
-    // ------------------------------------------------------------------
-
-    private static LiteralArgumentBuilder<CommandSourceStack> boolToggle(
-            String name, String displayName,
-            BooleanSupplier getter, Consumer<Boolean> setter) {
-        return literal(name)
-                .requires(PlatformPermission.require("command.regions.toggle", 4))
-                .executes(ctx -> {
-                    send(ctx, "Current value of " + displayName + ": ",
-                            String.valueOf(getter.getAsBoolean()), false);
-                    return 1;
-                })
-                .then(Commands.argument("value", BooleanArgument.bool())
-                        .executes(ctx -> {
-                            boolean v = BooleanArgument.getBool(ctx, "value");
-                            setter.accept(v);
-                            send(ctx, displayName + " set to ", v + " (diagnostic, not saved)", true);
-                            return 1;
-                        }));
     }
 
     // ------------------------------------------------------------------
@@ -1033,8 +582,6 @@ public final class RegionCommand {
             }
         }
         send(ctx, "spawnable chunks: ", sb.toString(), false);
-        send(ctx, "measure with: ", "/fabrolia regions debug spawnrate (checks vs accepts per category;"
-                + " the first call starts recording)", false);
     }
 
     private static int armSoftCutLate(
@@ -1369,93 +916,6 @@ public final class RegionCommand {
         return out;
     }
 
-    private static void list(CommandSourceStack src) {
-        if (requireActive(src)) return;
-        RegionGrid grid = RegionScheduler.grid();
-        int blockShift = (grid != null ? grid.shift : RegionGrid.DEFAULT_SHIFT) + 4;
-
-        for (ServerLevel lvl : src.getServer().getAllLevels()) {
-            RegionizedServer rs = RegionScheduler.forLevel(lvl);
-            if (rs == null) continue;
-            List<Region> regions = rs.snapshot();
-            regions.removeIf(r -> r.entityCount.get() == 0 && r.queue().isEmpty());
-            if (regions.isEmpty()) continue;
-            java.util.IdentityHashMap<Object, Long> entK = new java.util.IdentityHashMap<>();
-            for (Region r : regions) entK.put(r, r.entityCount.get());
-            regions.sort((a, b) -> Long.compare(entK.get(b), entK.get(a)));
-
-            int shown = Math.min(LIST_TOP, regions.size());
-            MutableComponent header = prefix.copy()
-                    .append(Component.literal(lvl.dimension().identifier().toString()).withStyle(ChatFormatting.WHITE))
-                    .append(Component.literal(" — top " + shown + " of " + regions.size()
-                            + " active regions by entities:").withStyle(ChatFormatting.GRAY));
-            src.sendSuccess(() -> header, false);
-
-            for (int i = 0; i < shown; i++) {
-                Region r = regions.get(i);
-                int rx = grid != null ? grid.regionX(r.gridKey) : 0;
-                int rz = grid != null ? grid.regionZ(r.gridKey) : 0;
-                Thread worker = r.currentWorker();
-                long entities = r.entityCount.get();
-
-                MutableComponent line = Component.literal("  #" + r.id).withStyle(ChatFormatting.DARK_AQUA)
-                        .append(Component.literal("  cell[" + rx + "," + rz + "]").withStyle(ChatFormatting.GRAY))
-                        .append(Component.literal(" @ " + (rx << blockShift) + "," + (rz << blockShift))
-                                .withStyle(ChatFormatting.DARK_GRAY))
-                        .append(Component.literal("  " + entities + " ent").withStyle(ChatFormatting.GOLD))
-                        .append(Component.literal("  q" + r.queue().size()).withStyle(ChatFormatting.GRAY))
-                        .append(worker != null
-                                ? Component.literal("  \u2699 " + worker.getName()).withStyle(ChatFormatting.GREEN)
-                                : Component.empty());
-                src.sendSuccess(() -> line, false);
-            }
-        }
-    }
-
-    private static void dump(CommandSourceStack src) {
-        if (requireActive(src)) return;
-        for (ServerLevel lvl : src.getServer().getAllLevels()) {
-            RegionizedServer rs = RegionScheduler.forLevel(lvl);
-            if (rs == null) continue;
-            for (Region r : rs.snapshot()) {
-                long[] chunks = r.snapshotObservedChunks();
-                StringBuilder sb = new StringBuilder();
-                int max = Math.min(chunks.length, 8);
-                for (int i = 0; i < max; i++) {
-                    long pc = chunks[i];
-                    if (i > 0) sb.append(", ");
-                    sb.append('(').append((int) pc).append(',').append((int) (pc >> 32)).append(')');
-                }
-                if (chunks.length > max) sb.append(", …+").append(chunks.length - max);
-                MutableComponent line = Component.literal(
-                        "  " + lvl.dimension().identifier() + " #" + r.id
-                                + " key=" + Long.toHexString(r.gridKey)
-                                + " ent=" + r.entityCount.get()
-                                + " chunks=" + chunks.length
-                                + " [" + sb + "]").withStyle(ChatFormatting.GRAY);
-                src.sendSuccess(() -> line, false);
-            }
-        }
-    }
-
-    private static void show(CommandSourceStack src) throws com.mojang.brigadier.exceptions.CommandSyntaxException {
-        ServerPlayer player = src.getPlayerOrException();
-        boolean on = RegionViz.toggle(player);
-        MutableComponent msg = prefix.copy().append(Component.literal(
-                on ? "Region boundary particles ON — red dust walls = grid lines, flame columns = cell corners (radius 96)"
-                   : "Region boundary particles OFF")
-                .withStyle(on ? ChatFormatting.GREEN : ChatFormatting.YELLOW));
-        src.sendSuccess(() -> msg, false);
-    }
-
-    private static boolean requireActive(CommandSourceStack src) {
-        if (RegionScheduler.isActive()) return false;
-        src.sendFailure(prefix.copy().append(
-                Component.literal("Region scheduler dormant — enable with /fabrolia regions on")
-                        .withStyle(ChatFormatting.YELLOW)));
-        return true;
-    }
-
     /** Physical-Main debug task: atomic entry, then no normal diagnostic tail
      * may cross a peer generation failure selected while Main was parked. */
     private static void fabrolia$runWedgeMainTask(int ms) {
@@ -1653,32 +1113,6 @@ public final class RegionCommand {
         return sb.isEmpty() ? null : sb.toString();
     }
 
-    /** Debug control: applied live at the next level-tick HEAD (the per-level
-     *  mode latch — between drives, forced rebuild before any dispatch stamps).
-     *  Not persisted; a restart returns to the -Dfabrolia.syncMode default. */
-    private static int setAsyncIslands(
-            com.mojang.brigadier.context.CommandContext<net.minecraft.commands.CommandSourceStack> ctx,
-            boolean turningOn) {
-        if (!com.axalotl.fabrolia.common.regions.RegionalPlayerEntityTicksV2
-                .isPhysicalServerThread(ctx.getSource().getServer())) {
-            send(ctx, "async islands: ",
-                    "REFUSED — scheduler modes may only change on the server thread", false);
-            return 0;
-        }
-        if (turningOn && !FabroliaConfig.ALLOW_INDEPENDENT_CLOCKS) {
-            send(ctx, "async islands: ", "REFUSED — this server started with a shared clock", false);
-            return 0;
-        }
-        if (turningOn && (!FabroliaConfig.regionEventScheduler || !FabroliaConfig.useRegionColorGate())) {
-            send(ctx, "async islands: ", "requires the event scheduler + color gate (both on by default)", false);
-            return 0;
-        }
-        FabroliaConfig.asyncIslands = turningOn;
-        send(ctx, "async islands: ", (turningOn ? "ON" : "OFF")
-                + " (applies at next tick; not saved)", true);
-        return 1;
-    }
-
     private static int setPlayerEntityTicks(
             com.mojang.brigadier.context.CommandContext<net.minecraft.commands.CommandSourceStack> ctx,
             boolean turningOn) {
@@ -1738,15 +1172,10 @@ public final class RegionCommand {
                     .publishAndPropagate(transitionFailure);
             throw new AssertionError("fatal player transition publication returned");
         }
-        boolean asyncVenue = com.axalotl.fabrolia.common.regions.RegionScheduler.anyAsyncActive()
-                || FabroliaConfig.asyncIslands;
         send(ctx, "regional player entity ticks: ", turningOn
-                ? (asyncVenue
-                    ? "ON — supported real players and exact Carpet fake players are owned by their autonomous island; "
-                      + "island-safe packets, entity tick and real listener/tickPlayer use the island FIFO; block use runs on Main; "
-                      + "saved and restored automatically after restart"
-                    : "ON — async is currently off, so players tick on physical main; "
-                      + "switching async on changes venue at the next safe island boundary; saved for restart")
+                ? "ON — supported real players and exact Carpet fake players are owned by their autonomous island; "
+                  + "island-safe packets, entity tick and real listener/tickPlayer use the island FIFO; block use runs on Main; "
+                  + "saved and restored automatically after restart"
                 : "off — island player ownership is disabled; "
                   + "players return to MAIN_SYNC at the next safe boundary; saved for restart",
                 true);
@@ -1851,7 +1280,7 @@ public final class RegionCommand {
     }
 
     private static int applyRate(net.minecraft.commands.CommandSourceStack src, Object[] t, float tps) {
-        if (!FabroliaConfig.asyncIslands || t != null
+        if (t != null
                 && !((com.axalotl.fabrolia.common.regions.RegionizedServer) t[0]).asyncActive) {
             src.sendFailure(net.minecraft.network.chat.Component.literal(
                     "Island rate unavailable with a shared clock; /tick rate changes the whole server."));
@@ -1868,19 +1297,26 @@ public final class RegionCommand {
         long newEff = com.axalotl.fabrolia.common.regions.TemporalControl.effectiveTargetNanos(rs, isl);
         String label = com.axalotl.fabrolia.common.regions.IslandMetrics.label(rs, isl);
         String handle = com.axalotl.fabrolia.common.regions.IslandMetrics.handle(rs, isl);
+        // No island completes a tick Main has not reached (MainClock), so a rate above Main's
+        // runs at Main's rate. Say so instead of reporting a rate the island never reaches.
+        float mainTps = src.getServer().tickRateManager().tickrate();
+        String cap = com.axalotl.fabrolia.common.regions.MainClock.ENABLED && tps > mainTps
+                ? String.format(java.util.Locale.ROOT,
+                        " | capped at the server's %.1f tps: islands never run ahead of the server's tick", mainTps)
+                : "";
         src.sendSystemMessage(net.minecraft.network.chat.Component.literal(String.format(java.util.Locale.ROOT,
-                "%s [%s] island#%d/gen%d: rate request %.1f tps | effective %.1f -> %.1f tps | %s -> session#%d | pacingGen %d -> %d",
+                "%s [%s] island#%d/gen%d: rate request %.1f tps | effective %.1f -> %.1f tps | %s -> session#%d | pacingGen %d -> %d%s",
                 label, handle, isl.id, isl.gen, tps,
                 1.0e9 / oldEff, 1.0e9 / newEff,
                 replaced.length == 0 ? "new" : "replaced session#" + java.util.Arrays.toString(replaced),
-                sess.id, genBefore, isl.pacingGen)));
+                sess.id, genBefore, isl.pacingGen, cap)));
         com.axalotl.fabrolia.common.regions.TemporalControl.awaitCommit(rs, isl, src,
                 "rate " + tps + " on " + label + " [" + handle + "]");
         return 1;
     }
 
     private static int applySprint(net.minecraft.commands.CommandSourceStack src, Object[] t, long ticks) {
-        if (!FabroliaConfig.asyncIslands || t != null
+        if (t != null
                 && !((com.axalotl.fabrolia.common.regions.RegionizedServer) t[0]).asyncActive) {
             src.sendFailure(net.minecraft.network.chat.Component.literal(
                     "Island sprint unavailable with a shared clock; /tick sprint advances the whole server."));

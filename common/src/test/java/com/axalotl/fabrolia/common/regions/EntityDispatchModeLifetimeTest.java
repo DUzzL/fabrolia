@@ -11,14 +11,10 @@ import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.Level;
 import org.junit.jupiter.api.Test;
 
-import java.lang.reflect.Field;
-import java.util.AbstractList;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -26,118 +22,21 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.get;
+import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.set;
 
 /**
- * Runs the real dispatch planner, ready consumer and empty-entity tickOwned body.
- * The setting writes isolate a mode-lifetime boundary; they do not establish that
- * a command/config reload caused any particular production watchdog incident.
+ * Runs the real dispatch planner and ready consumer for queue-only dispatches.
  */
 final class EntityDispatchModeLifetimeTest {
     private enum Step { QUEUE, HELP, PRE, POST }
-
-    @Test
-    void stableEventDispatchExecutesItsQueueAndEntityPhaseOnce() throws Exception {
-        try (Fixture fixture = new Fixture()) {
-            fixture.enqueueQueueBody();
-            CompletableFuture<Void> barrier = fixture.dispatch();
-            fixture.drainWorker();
-
-            fixture.assertEventFinished(barrier);
-            fixture.healAndDrain();
-            fixture.assertEventFinished(barrier);
-            assertEquals(List.of(Step.QUEUE, Step.PRE, Step.POST), fixture.entered);
-        }
-    }
-
-    @Test
-    void acceptedEventDispatchSurvivesDesiredModeOffBeforeReadyConsumption() throws Exception {
-        try (Fixture fixture = new Fixture()) {
-            fixture.enqueueQueueBody();
-            CompletableFuture<Void> barrier = fixture.dispatch();
-            assertSame(barrier, fixture.domain.entityBarrier);
-            assertEquals(1, fixture.domain.entityPending.get());
-            assertFalse(barrier.isDone());
-
-            // Thread.start publishes this write before the real ready consumer.
-            FabroliaConfig.regionEventScheduler = false;
-            fixture.drainWorker();
-            boolean completedByWorker = barrier.isDone();
-            fixture.assertNoLeakedWork();
-            fixture.healAndDrain();
-
-            fixture.assertEventFinished(barrier);
-            assertTrue(completedByWorker, "the accepted worker tail must not require healer repair");
-            assertEquals(List.of(Step.QUEUE, Step.PRE, Step.POST), fixture.entered);
-        }
-    }
-
-    @Test
-    void desiredModeOffInPostHookCannotLoseTheCommittedPhaseContribution() throws Exception {
-        try (Fixture fixture = new Fixture()) {
-            fixture.afterEntityTick = () -> FabroliaConfig.regionEventScheduler = false;
-            fixture.enqueueQueueBody();
-            CompletableFuture<Void> barrier = fixture.dispatch();
-            fixture.drainWorker();
-            boolean completedByWorker = barrier.isDone();
-
-            // Distinguish a lost completion tail from a body that never ran.
-            assertEquals(List.of(Step.QUEUE, Step.PRE, Step.POST), fixture.entered);
-            assertEquals(fixture.domain.epoch, fixture.region.entityEpoch);
-            assertTrue(fixture.region.hasSealedDone(fixture.domain.epoch));
-            fixture.assertNoLeakedWork();
-            fixture.healAndDrain();
-
-            fixture.assertEventFinished(barrier);
-            assertTrue(completedByWorker, "post-hook mode changes must not orphan the worker contribution");
-            assertEquals(List.of(Step.QUEUE, Step.PRE, Step.POST), fixture.entered);
-        }
-    }
-
-    @Test
-    void nextLegacyDispatchCannotBorrowThePreviousEventEpochAfterReverseToggle() throws Exception {
-        try (Fixture fixture = new Fixture()) {
-            fixture.enqueueQueueBody();
-            CompletableFuture<Void> previousBarrier = fixture.dispatch();
-            fixture.drainWorker();
-            fixture.assertEventFinished(previousBarrier);
-            long eventEpoch = fixture.domain.epoch;
-
-            fixture.domain.epoch++;
-            FabroliaConfig.regionEventScheduler = false;
-            fixture.enqueueQueueBody();
-            CompletableFuture<Void> legacy = fixture.dispatch();
-            FabroliaConfig.regionEventScheduler = true;
-
-            // workOnce selects the actually published READY before the global
-            // group root. READY may drain the queue, but only that legacy root
-            // owns this epoch's entity body, even with the desired flag now ON.
-            fixture.runWorker(() -> assertTrue(fixture.pool.workOnce(
-                    (RegionWorkerThread) Thread.currentThread(), false)));
-            assertEquals(List.of(Step.QUEUE, Step.PRE, Step.POST, Step.QUEUE), fixture.entered,
-                    "a legacy READY consumer acquired event entity-body authority");
-            assertFalse(legacy.isDone());
-            fixture.drainWorker();
-            assertTrue(legacy.isDone(), "the real legacy group root must complete its own future");
-            legacy.join();
-            fixture.healAndDrain();
-
-            assertEquals(List.of(Step.QUEUE, Step.PRE, Step.POST,
-                    Step.QUEUE, Step.PRE, Step.POST), fixture.entered);
-            assertSame(previousBarrier, fixture.domain.entityBarrier);
-            assertEquals(eventEpoch, fixture.region.entityBarrierEpoch.get(),
-                    "legacy completion must not contribute to the old event barrier");
-            assertEquals(0, fixture.domain.entityPending.get());
-            assertEquals(fixture.domain.epoch, fixture.region.entityEpoch);
-            fixture.assertNoLeakedWork();
-        }
-    }
 
     @Test
     void queueOnlyDispatchDoesNotGainAnEntityBodyWhenDesiredModeTurnsOn() throws Exception {
         try (Fixture fixture = new Fixture()) {
             FabroliaConfig.regionEventScheduler = false;
             fixture.enqueueQueueBody();
-            CompletableFuture<Void> queueOnly = fixture.dispatch(false);
+            CompletableFuture<Void> queueOnly = fixture.dispatch();
             FabroliaConfig.regionEventScheduler = true;
             fixture.drainWorker();
             fixture.healAndDrain();
@@ -147,8 +46,6 @@ final class EntityDispatchModeLifetimeTest {
             assertEquals(List.of(Step.QUEUE), fixture.entered);
             assertTrue(fixture.region.entityEpoch < fixture.domain.epoch);
             assertTrue(fixture.region.hasSealedDone(fixture.domain.epoch));
-            assertNull(fixture.domain.entityBarrier);
-            assertEquals(0, fixture.domain.entityPending.get());
             fixture.assertNoLeakedWork();
         }
     }
@@ -163,7 +60,7 @@ final class EntityDispatchModeLifetimeTest {
                                 "the late helper ran after the dispatch sealed");
                         fixture.entered.add(Step.HELP);
                     })));
-            CompletableFuture<Void> queueJoin = fixture.dispatch(false);
+            CompletableFuture<Void> queueJoin = fixture.dispatch();
             CompletableFuture<Void> observed = queueJoin.thenRun(() -> {
                 assertEquals(List.of(Step.QUEUE, Step.HELP), fixture.entered,
                         "the queue join did not wait for both bodies");
@@ -189,73 +86,6 @@ final class EntityDispatchModeLifetimeTest {
         }
     }
 
-    @Test
-    void preDispatchQueueClaimCannotEnterTheEntityBodyBeforePlanAcceptance() throws Exception {
-        CountDownLatch queueEntered = new CountDownLatch(1);
-        CountDownLatch releaseQueue = new CountDownLatch(1);
-        CountDownLatch workerStepped = new CountDownLatch(1);
-        try (Fixture fixture = new Fixture()) {
-            fixture.enqueueQueueBody(() -> {
-                queueEntered.countDown();
-                await(releaseQueue);
-            });
-            // A still-queued body makes this region an actual dispatch member;
-            // the first body has already been detached by the pre-dispatch claim.
-            fixture.enqueueQueueBody();
-            fixture.startWorker(() -> {
-                try {
-                    assertTrue(fixture.pool.workOnce(
-                            (RegionWorkerThread) Thread.currentThread(), false));
-                } finally {
-                    workerStepped.countDown();
-                }
-            });
-            try {
-                await(queueEntered);
-                List<Region> members = fixture.regionizer.snapshotAtEntityDispatchCut(fixture.domain);
-                // Pause the dispatch sweep after its real epoch/group publication,
-                // but before acceptance. The already-entered queue claimant read
-                // the previous accepted receipt before this dispatch even began.
-                List<Region> fencedMembers = new AbstractList<>() {
-                    @Override
-                    public Region get(int index) {
-                        if (fixture.domain.dispatchedEpoch == fixture.domain.epoch
-                                && !fixture.domain.entityDispatchPublication.isAccepted()) {
-                            releaseQueue.countDown();
-                            await(workerStepped);
-                            assertEquals(List.of(Step.QUEUE, Step.QUEUE), fixture.entered,
-                                    "a pre-dispatch claim entered an unaccepted entity plan");
-                        }
-                        return members.get(index);
-                    }
-
-                    @Override
-                    public int size() {
-                        return members.size();
-                    }
-                };
-                CompletableFuture<Void> barrier = fixture.runtime.dispatchEntityPhase(
-                        fixture.domain, fencedMembers, true);
-                assertEquals(0L, releaseQueue.getCount(), "the pre-acceptance overlap was not exercised");
-                fixture.joinWorker();
-                fixture.drainWorker();
-                fixture.assertEventFinished(barrier);
-                assertEquals(List.of(Step.QUEUE, Step.QUEUE, Step.PRE, Step.POST), fixture.entered);
-            } finally {
-                releaseQueue.countDown();
-            }
-        }
-    }
-
-    private static void await(CountDownLatch latch) {
-        try {
-            assertTrue(latch.await(5, TimeUnit.SECONDS), "dispatch scheduling boundary timed out");
-        } catch (InterruptedException interrupted) {
-            Thread.currentThread().interrupt();
-            throw new AssertionError(interrupted);
-        }
-    }
-
     private static final class Fixture implements AutoCloseable {
         final RegionWorkerPool pool = new RegionWorkerPool(1);
         final EpochDomain domain = new EpochDomain();
@@ -273,7 +103,6 @@ final class EntityDispatchModeLifetimeTest {
         final Object previousHealInterval;
         final boolean previousEventScheduler = FabroliaConfig.regionEventScheduler;
         final boolean previousRegionThreading = FabroliaConfig.enableRegionThreading;
-        Runnable afterEntityTick = () -> {};
         Thread worker;
         final AtomicReference<Throwable> workerFailure = new AtomicReference<>();
 
@@ -325,7 +154,6 @@ final class EntityDispatchModeLifetimeTest {
                 public void postEntityTick(Region current) {
                     assertOwned(current);
                     entered.add(Step.POST);
-                    afterEntityTick.run();
                 }
             });
         }
@@ -350,12 +178,8 @@ final class EntityDispatchModeLifetimeTest {
         }
 
         CompletableFuture<Void> dispatch() {
-            return dispatch(true);
-        }
-
-        CompletableFuture<Void> dispatch(boolean tickEntities) {
             List<Region> members = regionizer.snapshotAtEntityDispatchCut(domain);
-            CompletableFuture<Void> result = runtime.dispatchEntityPhase(domain, members, tickEntities);
+            CompletableFuture<Void> result = runtime.dispatchEntityPhase(domain, members);
             assertTrue(domain.entityDispatchPublication.isAccepted());
             return result;
         }
@@ -395,16 +219,6 @@ final class EntityDispatchModeLifetimeTest {
             set(RegionScheduler.class, null, "lastHealNanos", System.nanoTime() - 1_000_000_000L);
             RegionScheduler.healColorGate();
             drainWorker();
-        }
-
-        void assertEventFinished(CompletableFuture<Void> barrier) {
-            assertTrue(barrier.isDone(), "the dispatch-produced barrier lost its accepted obligation");
-            barrier.join();
-            assertEquals(0, domain.entityPending.get());
-            assertEquals(domain.epoch, region.entityEpoch);
-            assertEquals(domain.epoch, region.entityBarrierEpoch.get());
-            assertTrue(region.hasSealedDone(domain.epoch));
-            assertNoLeakedWork();
         }
 
         void assertNoLeakedWork() {
@@ -464,19 +278,5 @@ final class EntityDispatchModeLifetimeTest {
         @Override public ServerTickRateManager tickRateManager() { return rate; }
         @Override public ServerChunkCache getChunkSource() { return chunkSource; }
         @Override public ResourceKey<Level> dimension() { return Level.OVERWORLD; }
-    }
-
-    private static Object get(Class<?> owner, Object target, String name)
-            throws ReflectiveOperationException {
-        Field field = owner.getDeclaredField(name);
-        field.setAccessible(true);
-        return field.get(target);
-    }
-
-    private static void set(Class<?> owner, Object target, String name, Object value)
-            throws ReflectiveOperationException {
-        Field field = owner.getDeclaredField(name);
-        field.setAccessible(true);
-        field.set(target, value);
     }
 }

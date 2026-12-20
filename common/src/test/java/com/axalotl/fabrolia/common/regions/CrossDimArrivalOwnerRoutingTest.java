@@ -18,6 +18,7 @@ import java.util.Map;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.field;
 
 /** Exercises source staging, seal routing and destination publication, not queue-field copies. */
 @Isolated
@@ -173,7 +174,7 @@ class CrossDimArrivalOwnerRoutingTest {
         try (Fixture f = new Fixture(true)) {
             Field transition = field(RegionizedServer.class, "trackingTopologyTransition");
             transition.set(f.runtime, new RegionizedServer.TrackingTopologyTransitionReceipt(
-                    f.runtime, new Object(), Thread.currentThread(), 1L, null));
+                    f.runtime, new Object(), Thread.currentThread(), null));
             try {
                 f.onSource(() -> {
                     f.stage(A, "inherited-regen", f.b);
@@ -569,11 +570,5 @@ class CrossDimArrivalOwnerRoutingTest {
         private TestLevel() { super(null, null, null, null, null, null, null, false); }
         @Override public ResourceKey<Level> dimension() { return Level.OVERWORLD; }
         @Override public long getGameTime() { return 100L; }
-    }
-
-    private static Field field(Class<?> type, String name) throws ReflectiveOperationException {
-        Field field = type.getDeclaredField(name);
-        field.setAccessible(true);
-        return field;
     }
 }

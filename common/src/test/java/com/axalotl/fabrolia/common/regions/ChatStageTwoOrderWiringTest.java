@@ -2,12 +2,12 @@ package com.axalotl.fabrolia.common.regions;
 
 import org.junit.jupiter.api.Test;
 
-import java.nio.file.Files;
-import java.nio.file.Path;
+import com.axalotl.fabrolia.common.testsupport.TestSources;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static com.axalotl.fabrolia.common.testsupport.TestSources.section;
 
 /**
  * Found while testing the 3.3.0 pre-release 2 respawn fix: a dead Main-owned player sent a command
@@ -21,7 +21,7 @@ class ChatStageTwoOrderWiringTest {
 
     @Test
     void bothChatSecondStagesUseTheArrivalOrderedPublication() throws Exception {
-        String continuations = source("regions/AsyncIslandPacketContinuations.java");
+        String continuations = TestSources.commonSource("regions/AsyncIslandPacketContinuations.java");
         String command = section(continuations, "public static Runnable enqueueMainCommand(",
                 "public static <T> T register(");
         assertTrue(command.contains("AsyncIslandPlayerTicks.enqueueChatStageTwo(\n                packet, owner.listener);"));
@@ -30,7 +30,7 @@ class ChatStageTwoOrderWiringTest {
                 "public static Runnable enqueueMainCommand(");
         assertTrue(message.contains("AsyncIslandPlayerTicks.enqueueChatStageTwo("));
 
-        String mixin = source("mixin/server/ServerGamePacketListenerDeferredContinuationMixin.java");
+        String mixin = TestSources.commonSource("mixin/server/ServerGamePacketListenerDeferredContinuationMixin.java");
         String chat = section(mixin, "private void fabrolia$publishChatStageOneBeforeMainEmpty(",
                 "private void fabrolia$frameUnsignedPlayerCommand(");
         assertTrue(chat.contains("AsyncIslandPacketContinuations.enqueueMainCommand("));
@@ -40,7 +40,7 @@ class ChatStageTwoOrderWiringTest {
 
     @Test
     void aSecondStageFromInsideTheListenersHandlerGoesToTheFifoHead() throws Exception {
-        String a5 = source("regions/AsyncIslandPlayerTicks.java");
+        String a5 = TestSources.commonSource("regions/AsyncIslandPlayerTicks.java");
         String publish = section(a5, "public static boolean enqueueChatStageTwo(",
                 "Pure decoded-input validation");
         int main = publish.indexOf("physicalMain(game.player) == MinecraftThreadCheck.YES");
@@ -56,12 +56,12 @@ class ChatStageTwoOrderWiringTest {
 
     @Test
     void aCommandTaskPumpedUnderAHandlerOfItsListenerWaits() throws Exception {
-        String a5 = source("regions/AsyncIslandPlayerTicks.java");
+        String a5 = TestSources.commonSource("regions/AsyncIslandPlayerTicks.java");
         String drain = section(a5, "static void drainExactMainCommand(",
                 "private static void failExactMainCommand(String message) {");
-        assertEquals(4, count(drain, "exactMainCommandMustWaitLocked("),
+        assertEquals(4, TestSources.occurrences(drain, "exactMainCommandMustWaitLocked("),
                 "the first check, its deferral recheck, the late check and its recheck");
-        assertEquals(0, count(drain, "exactMainCommandBlockedLocked("));
+        assertEquals(0, TestSources.occurrences(drain, "exactMainCommandBlockedLocked("));
         String mustWait = section(a5, "private static boolean exactMainCommandMustWaitLocked(",
                 "The original/deferred tagged TickTask itself is the retained drain owner.");
         assertTrue(mustWait.contains("return blocked || ownListenerBodyBelowLocked(state, listener, packet);"));
@@ -71,23 +71,5 @@ class ChatStageTwoOrderWiringTest {
                 + "                || AsyncIslandPacketContinuations.exactMainCommandListenerTaskBelow(packet, listener);"),
                 "a handler body, the listener's own leased Main body or a command task of the same listener"
                         + " further up the stack");
-    }
-
-    private static int count(String text, String needle) {
-        int n = 0;
-        for (int i = text.indexOf(needle); i >= 0; i = text.indexOf(needle, i + needle.length())) n++;
-        return n;
-    }
-
-    private static String section(String source, String start, String end) {
-        int from = source.indexOf(start);
-        assertTrue(from >= 0, "missing " + start);
-        int to = source.indexOf(end, from + start.length());
-        assertTrue(to > from, "missing " + end + " after " + start);
-        return source.substring(from, to);
-    }
-
-    private static String source(String name) throws Exception {
-        return Files.readString(Path.of("src/main/java/com/axalotl/fabrolia/common/" + name));
     }
 }

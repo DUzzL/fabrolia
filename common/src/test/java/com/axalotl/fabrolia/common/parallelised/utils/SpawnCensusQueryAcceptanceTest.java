@@ -36,8 +36,6 @@ import static org.junit.jupiter.api.Assertions.*;
 class SpawnCensusQueryAcceptanceTest {
     private final Field[] fields = new Field[3];
     private final Object[] previous = new Object[3];
-    private long previousAdds;
-    private long previousRemoves;
 
     @BeforeAll
     static void bootstrapMinecraft() {
@@ -47,8 +45,6 @@ class SpawnCensusQueryAcceptanceTest {
 
     @BeforeEach
     void isolateFailureAuthority() throws Exception {
-        previousAdds = SpawnCensusDiag.EV_ADD.get();
-        previousRemoves = SpawnCensusDiag.EV_REMOVE.get();
         String[] names = {"pool", "transitionPool", "orphanFatalFailure"};
         for (int i = 0; i < names.length; i++) {
             fields[i] = RegionScheduler.class.getDeclaredField(names[i]);
@@ -60,8 +56,6 @@ class SpawnCensusQueryAcceptanceTest {
 
     @AfterEach
     void restoreFailureAuthority() throws Exception {
-        SpawnCensusDiag.EV_ADD.set(previousAdds);
-        SpawnCensusDiag.EV_REMOVE.set(previousRemoves);
         for (int i = 0; i < fields.length; i++) fields[i].set(null, previous[i]);
     }
 

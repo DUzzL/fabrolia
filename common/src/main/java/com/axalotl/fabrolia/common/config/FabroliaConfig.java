@@ -33,10 +33,6 @@ public class FabroliaConfig {
      * default since 3.1.11 (the production setting); a saved {@code false} is kept.
      */
     public static volatile boolean enablePlayerTickActor = true;
-    /** R4 phase 0: count/log block writes landing outside the writing worker's
-     *  claimed region — the certification data for the collector unlock.
-     *  Observation only; off = one volatile read per setBlock. */
-    public static boolean fabroliaDebugRegionAccess = false;
     /** Cross-region effect containment. The color gate proves cross-border effects
      *  safe up to ONE region wide (neighbours never tick concurrently); a single-tick
      *  cascade reaching a SAME-COLOR region two cells away (which DOES tick
@@ -48,17 +44,6 @@ public class FabroliaConfig {
      *  99.95% case) is untouched; only boundary-crossing effects defer, one sub-phase
      *  later in the same tick. Off = vanilla color-gate-only behaviour. */
     public static boolean fabroliaRedstoneCrossRegionGuard = true;
-    /** Reclaim idle regions (no full chunks, no entities, idle for a grace period) at
-     *  level-tick head. Without it the lazily-created region map grows unbounded as
-     *  players explore — every O(regions) scan climbs and mspt rises monotonically.
-     *  Two color-DAG hazards are handled: evicting a blocker re-arms its dependents
-     *  (ColorGate.markDone before unmapping), and a region RE-CREATED after this epoch's
-     *  dispatch sweep is stamped doneEpoch=epoch on creation (ThreadedRegionizer) so it is
-     *  never a phantom blocker. The first cut without the second deadlocked the server
-     *  (stale region-phase future never completing, all workers idle — live 2026-06-27);
-     *  the phantom-blocker stamp is the fix. Toggle: config / {@code /fabrolia regions eviction
-     *  on|off} — flip off to isolate a regression. */
-    public static boolean fabroliaRegionEviction = true;
     // R4 stage B "optimistic flip" (ColorGate-off + post-barrier serial border pass) was
     // REMOVED 2026-06-30: its serial main border pass (~44% of scattered entities) was a net
     // 2× regression vs ColorGate's all-parallel 4-wave (user-confirmed). Its border
@@ -67,14 +52,6 @@ public class FabroliaConfig {
     // synchronous mode) was removed 2026-10-11: its entry point returned early
     // unless async islands were active, where slotPartitionedAsync always takes
     // the lane first, so the partitioned body could never run.
-    /** F2 — synchronous region threading only (async islands tick their own
-     *  block entities): island-partitioned block-entity ticks. Each island's
-     *  loaded chunks dispatch their {@code LevelChunk.tickersInLevel} entries
-     *  to one worker; islands are spatially separated by ≥16 unloaded chunks
-     *  so cross-island side effects (hopper pulls, piston pushes, comparator
-     *  reads) are impossible by construction. Heaviest island stays on main.
-     *  &lt;2 islands → vanilla serial path. */
-    public static boolean fabroliaIslandBlockEntityTicks = true;
     // The LOCAL per-player mob cap can be driven by a registered LocalCapBridge provider
     // (the external Rustmi mod's off-heap arena). Ownership + toggle live in that mod;
     // Fabrolia only exposes the seam. No provider → Java LocalMobCapCalculator (correct
@@ -87,13 +64,8 @@ public class FabroliaConfig {
     // group path burned ~a core in 20µs park slices at low load and added a poll-slice
     // of latency per DAG level; 2026-07-01 profile). Identical semantics: same color DAG,
     // same per-region [spawn][random][entities] FIFO and serial entity order. false = legacy
-    // group dispatch (rollback lever). Tunable live: /fabrolia regions eventsched.
+    // group dispatch (rollback lever).
     public static boolean regionEventScheduler = true;
-    /** Opt-in synchronous diagnostic; independent island clocks are the startup default. */
-    public static final String SYNC_MODE_PROPERTY = "fabrolia.syncMode";
-    public static final boolean ALLOW_INDEPENDENT_CLOCKS =
-            !Boolean.getBoolean(SYNC_MODE_PROPERTY);
-    public static volatile boolean asyncIslands = ALLOW_INDEPENDENT_CLOCKS;
     /** Split dense entity calculations on the shared workers. Both modes commit in
      *  EntityTickList order. Sampled once per island unit, before its queue join. */
     public static volatile boolean islandEntityParallel = true;
@@ -126,8 +98,7 @@ public class FabroliaConfig {
      * restores vanilla's plain once-per-pass approval (pack completion intact,
      * parallel overshoot window back — measured 2-7x the local cap, the cod
      * runaway) and lets a reservation-blind native local-cap arena attach
-     * again. /fabrolia regions localcapreserve on|off ; measure with
-     * /fabrolia regions debug spawnrate (checks vs accepts per category).
+     * again. /fabrolia regions localcapreserve on|off.
      */
     public static volatile boolean fabroliaSpawnLocalCapReservation = true;
 

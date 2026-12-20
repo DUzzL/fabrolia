@@ -2,7 +2,6 @@ package com.axalotl.fabrolia.common.utils;
 
 import it.unimi.dsi.fastutil.longs.Long2ObjectLinkedOpenHashMap;
 import org.junit.jupiter.api.Test;
-import org.objectweb.asm.ClassReader;
 import org.objectweb.asm.Opcodes;
 import org.objectweb.asm.tree.AbstractInsnNode;
 import org.objectweb.asm.tree.ClassNode;
@@ -14,7 +13,6 @@ import org.objectweb.asm.tree.analysis.Frame;
 import org.objectweb.asm.tree.analysis.SourceInterpreter;
 import org.objectweb.asm.tree.analysis.SourceValue;
 
-import java.io.InputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -27,6 +25,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.readClass;
 
 /**
  * The always-on lock-free read of {@code ChunkMap.visibleChunkMap} (FIX10 task 1): one atomic
@@ -251,15 +250,5 @@ class VisibleChunkReadSnapshotTest {
         String plugin = Files.readString(root.resolve(
                 "java/com/axalotl/fabrolia/common/mixin/utils/SynchronisePlugin.java"));
         assertFalse(plugin.contains("ChunkMapMixin"));
-    }
-
-    private static ClassNode readClass(String internalName) throws Exception {
-        try (InputStream input = VisibleChunkReadSnapshotTest.class.getClassLoader()
-                .getResourceAsStream(internalName + ".class")) {
-            assertNotNull(input, "missing class " + internalName);
-            ClassNode type = new ClassNode();
-            new ClassReader(input).accept(type, 0);
-            return type;
-        }
     }
 }

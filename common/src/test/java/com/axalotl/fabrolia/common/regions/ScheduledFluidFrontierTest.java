@@ -13,13 +13,13 @@ import net.minecraft.world.ticks.TickPriority;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
-import java.lang.reflect.Field;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.field;
 
 class ScheduledFluidFrontierTest {
     @BeforeAll
@@ -136,10 +136,9 @@ class ScheduledFluidFrontierTest {
         final IslandRegistry.PIsland owner;
         final AtomicInteger writes = new AtomicInteger();
         final Map<ServerLevel, RegionizedServer> levels;
-        final boolean debug = FabroliaConfig.fabroliaDebugRegionAccess;
+        final boolean asyncLive = field(RegionScheduler.class, "asyncLive").getBoolean(null);
         final boolean failClosed = FabroliaConfig.asyncFailClosedTripped;
         final Object orphan = field(RegionScheduler.class, "orphanFatalFailure").get(null);
-        final boolean detectorLatched;
         final boolean active = field(RegionScheduler.class, "active").getBoolean(null);
 
         @SuppressWarnings("unchecked")
@@ -148,7 +147,6 @@ class ScheduledFluidFrontierTest {
             assertNull(field(RegionScheduler.class, "transitionPool").get(null));
             assertNull(orphan);
             levels = (Map<ServerLevel, RegionizedServer>) field(RegionScheduler.class, "PER_LEVEL").get(null);
-            detectorLatched = field(RegionAccessDetector.class, "FAIL_CLOSED_LATCHED").getBoolean(null);
             level.fabricatedLevelData = new TickDomainsProductionPathTest.TestLevelData(100);
             level.fabricatedGameTime = 100;
             level.fabricatedFluidTicks = ticks;
@@ -176,7 +174,7 @@ class ScheduledFluidFrontierTest {
             runtime.regionizer().regionForGridKey(target);
             levels.put(level, runtime);
             field(RegionScheduler.class, "active").setBoolean(null, true);
-            FabroliaConfig.fabroliaDebugRegionAccess = true;
+            field(RegionScheduler.class, "asyncLive").setBoolean(null, true);
             BlockPos source = new BlockPos(117119, 13, -54001);
             tick = new ScheduledTick<>(Fluids.WATER, source, 100, TickPriority.NORMAL, 0);
             container.fabrolia$setDomain(owner.id, owner.gen);
@@ -254,17 +252,10 @@ class ScheduledFluidFrontierTest {
 
         @Override public void close() throws Exception {
             levels.remove(level);
-            FabroliaConfig.fabroliaDebugRegionAccess = debug;
+            field(RegionScheduler.class, "asyncLive").setBoolean(null, asyncLive);
             FabroliaConfig.asyncFailClosedTripped = failClosed;
-            field(RegionAccessDetector.class, "FAIL_CLOSED_LATCHED").setBoolean(null, detectorLatched);
             field(RegionScheduler.class, "orphanFatalFailure").set(null, orphan);
             field(RegionScheduler.class, "active").setBoolean(null, active);
         }
-    }
-
-    private static Field field(Class<?> type, String name) throws Exception {
-        Field field = type.getDeclaredField(name);
-        field.setAccessible(true);
-        return field;
     }
 }

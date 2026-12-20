@@ -38,6 +38,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.method;
 
 /** Executes production entry guards, not a transformed server or the full vanilla mutation body. */
 class NetherReservationIngressTest {
@@ -207,12 +208,6 @@ class NetherReservationIngressTest {
         DataComponentMap components = DataComponentMap.builder()
                 .set(net.minecraft.core.component.DataComponents.MAX_STACK_SIZE, 64).build();
         return new ItemStack(new Holder.Direct<>(Items.STONE, components), count);
-    }
-
-    private static Method method(Class<?> owner, String name, Class<?>... arguments) throws Exception {
-        Method method = owner.getDeclaredMethod(name, arguments);
-        method.setAccessible(true);
-        return method;
     }
 
     private static ReservedEntity entity() throws Exception {

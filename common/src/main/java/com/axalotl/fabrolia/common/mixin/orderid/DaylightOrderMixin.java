@@ -25,9 +25,7 @@ abstract class DaylightOrderMixin {
     @WrapMethod(method = "tickEntity")
     private static void fabrolia$sampleOrderEpoch(Level level, BlockPos pos, BlockState state,
             DaylightDetectorBlockEntity detector, Operation<Void> original) {
-        long epoch = level instanceof ServerLevel serverLevel ? OrderIds.detectorEpoch(serverLevel)
-                : OrderIds.USE_LEGACY_DETECTOR;
-        if (epoch == OrderIds.SKIP_DETECTOR) return;
+        long epoch = level instanceof ServerLevel serverLevel ? OrderIds.detectorEpoch(serverLevel) : -1;
         if (epoch < 0) {
             original.call(level, pos, state, detector);
             return;
@@ -38,9 +36,6 @@ abstract class DaylightOrderMixin {
         if (holder.fabrolia$lastDetectorEpoch() == memo) return;
         var sample = OrderIds.detectorSample((ServerLevel) level, epoch);
         if (sample == null) {
-            // The level may not yet have published this boundary or the island may be
-            // beyond retained history. Neither case can use another tick's inputs safely.
-            if (OrderIds.needsExactDetectorSample()) return;
             original.call(level, pos, state, detector);
             return;
         }

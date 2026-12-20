@@ -14,7 +14,6 @@ import org.objectweb.asm.Opcodes;
 import org.objectweb.asm.tree.ClassNode;
 import org.objectweb.asm.tree.FieldInsnNode;
 
-import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.List;
@@ -25,6 +24,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.unsafe;
 
 /**
  * Worker-side PlayerList broadcasts (positional sounds, level events, death
@@ -76,6 +76,60 @@ final class WorkerBroadcastSnapshotTest {
         worker.start();
         worker.join();
         if (failure.get() != null) throw failure.get();
+    }
+
+    /**
+     * A command block that runs inline on its island (setblock, fill, summon, data) sends its
+     * operator feedback through {@code CommandSourceStack.broadcastToAdmins}, which iterates
+     * {@code getPlayers()} on the worker while Main adds a joining player without a fence.
+     */
+    @Test
+    void workerGetPlayersReadsThePublishedCopyOutsideAnyScope() throws Throwable {
+        List<ServerPlayer> first = List.of(player("a"));
+        List<ServerPlayer> second = List.of(player("b"), player("c"));
+        FunctionPlayerSnapshot.publish(first);
+        AtomicReference<Throwable> failure = new AtomicReference<>();
+        Thread worker = new RegionWorkerThread(() -> {
+            try {
+                assertEquals(first, getPlayers(), "a worker reads the published copy, not the live list");
+                pinned(() -> {
+                    FunctionPlayerSnapshot.publish(second);
+                    assertEquals(first, getPlayers(), "inside a pinned broadcast getPlayers keeps the pin");
+                    return null;
+                });
+                assertEquals(second, getPlayers(), "the next call reads the newest copy");
+            } catch (Throwable problem) {
+                failure.set(problem);
+            }
+        }, "feedback-worker");
+        worker.start();
+        worker.join();
+        if (failure.get() != null) throw failure.get();
+    }
+
+    @Test
+    void mainGetPlayersReadsTheLiveList() throws Exception {
+        FunctionPlayerSnapshot.publish(List.of(player("a")));
+        assertNull(getPlayers(), "Main falls through to vanilla's live list");
+    }
+
+    /** The operator feedback of a command reads the player list through {@code getPlayers()}. */
+    @Test
+    void operatorFeedbackReadsThePlayerListThroughGetPlayers() throws Exception {
+        ClassNode node = new ClassNode();
+        try (var input = net.minecraft.commands.CommandSourceStack.class
+                .getResourceAsStream("CommandSourceStack.class")) {
+            new ClassReader(input.readAllBytes()).accept(node, 0);
+        }
+        var method = node.methods.stream().filter(m -> m.name.equals("broadcastToAdmins"))
+                .findFirst().orElseThrow(() -> new AssertionError("missing broadcastToAdmins"));
+        boolean readsGetPlayers = false;
+        for (var instruction : method.instructions) {
+            if (instruction instanceof org.objectweb.asm.tree.MethodInsnNode call
+                    && call.owner.equals("net/minecraft/server/players/PlayerList")
+                    && call.name.equals("getPlayers")) readsGetPlayers = true;
+        }
+        assertTrue(readsGetPlayers, "broadcastToAdmins must iterate PlayerList.getPlayers()");
     }
 
     @Test
@@ -142,6 +196,23 @@ final class WorkerBroadcastSnapshotTest {
         }
     }
 
+    @SuppressWarnings("unchecked")
+    private static List<ServerPlayer> getPlayers() {
+        try {
+            Method method = PlayerListFunctionSnapshotMixin.class.getDeclaredMethod(
+                    "fabrolia$snapshotForWorkers",
+                    org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable.class);
+            method.setAccessible(true);
+            var cir = new org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable<List<ServerPlayer>>(
+                    "getPlayers", true);
+            Object mixin = new PlayerListFunctionSnapshotMixin() {};
+            method.invoke(mixin, cir);
+            return cir.isCancelled() ? cir.getReturnValue() : null;
+        } catch (Exception problem) {
+            throw new AssertionError(problem);
+        }
+    }
+
     private static ServerPlayer player(String name) throws Exception {
         Named player = (Named) unsafe().allocateInstance(Named.class);
         player.name = name;
@@ -152,11 +223,5 @@ final class WorkerBroadcastSnapshotTest {
         String name;
         private Named() { super(null, null, null, null); }
         @Override public String getScoreboardName() { return name; }
-    }
-
-    private static sun.misc.Unsafe unsafe() throws Exception {
-        Field field = sun.misc.Unsafe.class.getDeclaredField("theUnsafe");
-        field.setAccessible(true);
-        return (sun.misc.Unsafe) field.get(null);
     }
 }

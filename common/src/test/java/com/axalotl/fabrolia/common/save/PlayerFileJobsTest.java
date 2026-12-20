@@ -34,6 +34,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.stream.IntStream;
+import com.axalotl.fabrolia.common.testsupport.TestUnsafe;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -51,13 +52,6 @@ class PlayerFileJobsTest {
         Bootstrap.bootStrap();
     }
 
-    @SuppressWarnings("unchecked")
-    private static <T> T vanillaStatic(Class<?> owner, String name) throws ReflectiveOperationException {
-        Field field = owner.getDeclaredField(name);
-        field.setAccessible(true);
-        return (T) field.get(null);
-    }
-
     /** PlayerAdvancements.save / ServerStatsCounter.save: GSON.toJson(json, GSON.newJsonWriter(w)). */
     private static byte[] vanillaJsonBytes(Gson gson, JsonElement json) throws java.io.IOException {
         StringWriter text = new StringWriter();
@@ -69,7 +63,7 @@ class PlayerFileJobsTest {
     void detachedAdvancementsEncodeToVanillaBytesAndIgnoreLaterAwards() throws Exception {
         Codec<PlayerAdvancements.Data> codec = DataFixTypes.ADVANCEMENTS.wrapCodec(
                 PlayerAdvancements.Data.CODEC, DataFixers.getDataFixer(), 1343);
-        Gson gson = vanillaStatic(PlayerAdvancements.class, "GSON");
+        Gson gson = TestUnsafe.getStatic(PlayerAdvancements.class, "GSON");
         Map<Identifier, AdvancementProgress> live = new LinkedHashMap<>();
         for (int a = 0; a < 80; a++) {
             int seed = a;
@@ -136,8 +130,8 @@ class PlayerFileJobsTest {
         @SuppressWarnings("unchecked")
         Map<Stat<?>, Integer> stats = (Map<Stat<?>, Integer>) statsField.get(counter);
         Map<Stat<?>, Integer> snapshot = PlayerFileJobs.snapshotStats(stats);
-        Codec<Map<Stat<?>, Integer>> codec = vanillaStatic(ServerStatsCounter.class, "STATS_CODEC");
-        Gson gson = vanillaStatic(ServerStatsCounter.class, "GSON");
+        Codec<Map<Stat<?>, Integer>> codec = TestUnsafe.getStatic(ServerStatsCounter.class, "STATS_CODEC");
+        Gson gson = TestUnsafe.getStatic(ServerStatsCounter.class, "GSON");
         Path asyncFile = dir.resolve("async").resolve("stats.json");
         PlayerFileJobs.stats(asyncFile, codec, snapshot, gson).run();
         assertArrayEquals(Files.readAllBytes(vanillaFile), Files.readAllBytes(asyncFile));

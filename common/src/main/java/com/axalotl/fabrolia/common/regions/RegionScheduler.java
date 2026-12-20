@@ -58,6 +58,8 @@ public final class RegionScheduler {
 
     private static volatile RegionGrid grid;
     private static final Map<ServerLevel, RegionizedServer> PER_LEVEL = new ConcurrentHashMap<>();
+    /** Physical Main only: it repeats the post-tick boundary right now ({@link #repeatPostTickBoundary}). */
+    private static boolean boundaryRepeat;
     /**
      * Stable BE-wrapper positions (2026-08-21 universal-crafter incident).
      * Lithium's fully sleeping delegate reports {@code getPos()==null}; this
@@ -140,6 +142,34 @@ public final class RegionScheduler {
     public static void drainDeferredLifecycleTransitionsAtPostTickBoundary(
             MinecraftServer mcServer) {
         if (mcServer == null) throw new NullPointerException("mcServer");
+        servicePostTickBoundary(mcServer);
+        drainDeferredLifecycleFifo(mcServer);
+    }
+
+    /**
+     * The services of the post-tick boundary, repeated between two ticks: while Main holds its next
+     * tick for a queued Nether cohort ({@link NetherPortalTransfers#holdsNextTick}) or waits for the
+     * islands to finish its tick ({@link MainClock#awaitsIslands}). That wait is still this boundary,
+     * and the work it waits for can need any of them (a preparation turn, the claim of a coordinator
+     * parked on a routed body, a routed drain). A repetition is no tick: what ages by Main ticks asks
+     * {@link #repeatingPostTickBoundary}.
+     */
+    static void repeatPostTickBoundary(MinecraftServer mcServer) {
+        boundaryRepeat = true;
+        try {
+            servicePostTickBoundary(mcServer);
+        } finally {
+            boundaryRepeat = false;
+        }
+    }
+
+    /** Physical Main: whether the post-tick boundary it serves now is a repetition (no tick passed). */
+    static boolean repeatingPostTickBoundary() {
+        return boundaryRepeat;
+    }
+
+    /** The Main services of the post-tick boundary, in this order ({@link #repeatPostTickBoundary}). */
+    static void servicePostTickBoundary(MinecraftServer mcServer) {
         requireDeferredLifecycleBoundary(mcServer);
         NetherPortalTransfers.serviceMain(mcServer);
         // Player reconfigurations parked behind an owed listener tick: no claim or fence is held here.
@@ -158,6 +188,36 @@ public final class RegionScheduler {
         AsyncIslandPlayerTicks.landBeforeConnections(mcServer);
         drainReadyMainTracking();
         FlatOwnerTasks.drainSharedAtTickBoundary(mcServer);
+    }
+
+    /**
+     * A topology rebuild otherwise runs at a level's tick head. Main runs a pending one while it
+     * holds the next tick for a queued Nether cohort ({@link NetherPortalTransfers#holdsNextTick}):
+     * a destination chunk that no island owns joins an island only at a rebuild, and the cohort's
+     * attempt reads owned chunks only. Without this the cohort waited for the tick that waited for
+     * it (the hold's first build, 2026-12-18). The rebuild quiesces the level's islands itself; a
+     * newborn island gets the clock of one born between two Main ticks ({@link BirthClock#betweenTicks}).
+     */
+    static void rebuildPendingTopologyWhileHeld(MinecraftServer mcServer) {
+        requireDeferredLifecycleBoundary(mcServer);
+        // Level order, as the tick heads rebuild (CrossDimLinks pairs the overworld and the nether).
+        for (ServerLevel level : mcServer.getAllLevels()) {
+            RegionizedServer runtime = PER_LEVEL.get(level);
+            if (runtime != null && runtime.asyncActive && runtime.topologyRebuildPending()) {
+                // As at the level's tick head (onLevelTickStart): work the rebuild replays from Main
+                // stages into this level's lanes, not those of the level Main ticked last.
+                ServerLevel previous = mainCurrentLevel;
+                mainCurrentLevel = level;
+                try {
+                    BirthClock.betweenTicks(runtime::rebuildIslandsIfDirty);
+                } finally {
+                    mainCurrentLevel = previous;
+                }
+            }
+        }
+    }
+
+    private static void drainDeferredLifecycleFifo(MinecraftServer mcServer) {
         while (true) {
             DeferredLifecycleTransition task;
             synchronized (DEFERRED_LIFECYCLE_LOCK) {
@@ -464,7 +524,12 @@ public final class RegionScheduler {
                             + "https://github.com/DUzzL/fabrolia/issues with [region] tag",
                     n, buildDraft.grid.shift,
                     1 << buildDraft.grid.shift, 1 << buildDraft.grid.shift,
-                    FabroliaConfig.asyncIslands ? "independent (experimental)" : "shared"));
+                    "independent (experimental)"));
+            if (System.getProperty("fabrolia.syncMode") != null) {
+                // The synchronous diagnostic mode was removed; say so instead of silently ignoring it.
+                runSuccessBodyIfHealthy(() -> LOGGER.warn(
+                        "Ignoring obsolete -Dfabrolia.syncMode. Islands always tick independently."));
+            }
             boolean playerTickPreferenceApplied = callSuccessBooleanIfHealthy(
                     () -> RegionalPlayerEntityTicksV2.applyConfiguredPreference(mcServer));
             runSuccessBodyIfHealthy(() -> {
@@ -1162,19 +1227,6 @@ public final class RegionScheduler {
         return PER_LEVEL.get(level);
     }
 
-    /**
-     * Region-owned tick entry point. Each non-empty region of {@code level} gets one task
-     * that runs the full vanilla per-entity sequence over the region's OWN entity set —
-     * main does no list walk, no classify, no grouping (see RegionizedServer.tickOwned).
-     *
-     * @return future the caller MUST barrier on with
-     *         {@link ParallelProcessor#pumpUntilDone}.
-     */
-    public static CompletableFuture<Void> dispatchOwnedEntityTicks(ServerLevel level) {
-        if (!active) return CompletableFuture.completedFuture(null);
-        return forLevel(level).dispatchOwnedEntityTicks();
-    }
-
     /** Queue-only pre-entity barrier of the level entity phase. */
     public static CompletableFuture<Void> dispatchPreEntityWork(ServerLevel level) {
         if (!active) return CompletableFuture.completedFuture(null);
@@ -1360,7 +1412,6 @@ public final class RegionScheduler {
                         && !worker.islandDispatchInFlight && worker.currentRegion == null
                         && worker.currentDomain == domain
                         && owner.unitClaim.get() && owner.claimHolder == caller
-                        && domain.entityPending.get() == 0
                         // A real member helper only runs inside the unit window
                         // (ColorGate: doneEpoch < E, checked before and after its
                         // claim CAS). A holder of a region already done for E is a
@@ -1368,9 +1419,7 @@ public final class RegionScheduler {
                         // empty halo) and must not revoke this coordinator.
                         && (target == null || target.currentWorker() == null
                             || target.doneEpoch >= domain.epoch)) {
-                    CompletableFuture<Void> barrier = domain.entityBarrier;
-                    return barrier == null
-                            || barrier.isDone() && !barrier.isCompletedExceptionally();
+                    return true;
                 }
             }
         }
@@ -1414,13 +1463,6 @@ public final class RegionScheduler {
             if (owner != null) {
                 out.append(" claimHeld=").append(owner.unitClaim.get() && owner.claimHolder == caller);
             }
-        }
-        if (domain != null) {
-            CompletableFuture<Void> barrier = domain.entityBarrier;
-            out.append(" entityPending=").append(domain.entityPending.get())
-                    .append(" barrier=").append(barrier == null ? "none"
-                            : barrier.isDone() ? (barrier.isCompletedExceptionally() ? "failed" : "done")
-                            : "open");
         }
         return out.toString();
     }
@@ -1478,24 +1520,6 @@ public final class RegionScheduler {
     // ---------------------------------------------------------------------
     // Region-owned entity index maintenance (EntityTickListMixin forwards here)
     // ---------------------------------------------------------------------
-
-    /** Internal mixin hook: prepare the canonical membership CAS before entering the list monitor. */
-    public static EntityTickLease canonicalTickListLease(Object tickList, Entity entity, Level level) {
-        return level instanceof ServerLevel serverLevel && tickList == serverLevel.entityTickList
-                ? ((ParallelProcessor.TickGuard) entity).fabrolia$tickLease() : null;
-    }
-
-    /** The exact source cut, never a guess based on a destination cell's current claimant. */
-    public static Object parallelEntityRootCut(Level level) {
-        if (Thread.currentThread() instanceof RegionWorkerThread worker) {
-            Region source = worker.parallelEntityBody;
-            if (source != null && source.level == level && worker.currentRegion == source
-                    && source.currentWorker() == worker && !CrossDimArrivals.PUBLISHING.get()) {
-                return worker.parallelEntityRootCut;
-            }
-        }
-        return null;
-    }
 
     public static void onEntityAdd(Entity e) {
         if (!active) return;
@@ -2183,10 +2207,6 @@ public final class RegionScheduler {
         return failure;
     }
 
-    /** A/B switch for the island-bucketed Main claim drains (per-entity claims when false). */
-    private static final boolean MAIN_CLAIM_BATCHING =
-            !"false".equalsIgnoreCase(System.getProperty("fabrolia.mainClaimBatching", "true"));
-
     /** Main-side island owner of an entity for bucket keying; null = no island claim needed. */
     static IslandRegistry.PIsland mainClaimOwnerOf(Entity entity) {
         if (!(entity.level() instanceof ServerLevel level)) return null;
@@ -2309,24 +2329,6 @@ public final class RegionScheduler {
             // (a complete drain or a re-keyed task may have served it).
             if (mainSyncDrainDepth == 0) MainSyncService.INSTANCE.clearAll();
             return false;
-        }
-        if (!MAIN_CLAIM_BATCHING) {
-            boolean ran = false;
-            MainSyncTask queued;
-            while ((queued = MAIN_SYNC.poll()) != null) {
-                try {
-                    queued = joinLateCopperTree(queued);
-                    if (queued.awaitsGlobalJoin()) {
-                        MAIN_SYNC.addFirst(queued);
-                        break;
-                    }
-                } catch (Throwable failure) {
-                    FailStops.<RuntimeException>rethrow(cancelQueuedMainSync(queued, publishFatalAndSelectWinner(failure)));
-                }
-                runOneMainSync(fenceRemotePlayerState(queued));
-                ran = true;
-            }
-            return ran;
         }
         mainSyncDrainDepth++;
         try {
@@ -2624,8 +2626,7 @@ public final class RegionScheduler {
      * whose island is idle run immediately), then, for islands still busy, one
      * claim-waiter announcement to all of them at once and a blocking claim per
      * island (Main waits for the longest running unit, not the sum).
-     * {@link #flushReady} is the non-blocking pass alone; {@link #flushOverdue}
-     * waits only for islands with overdue work; {@link #flushReadyRequestingService}
+     * {@link #flushReady} is the non-blocking pass alone; {@link #flushReadyRequestingService}
      * never waits and leaves a standing service request with each busy island
      * whose work is overdue. A waiter's interest is announced only while Main is
      * actually waiting; a standing request is owned and reconciled by its
@@ -2635,7 +2636,7 @@ public final class RegionScheduler {
      * {@code cancel} and rethrows.
      */
     static final class IslandBuckets<T> {
-        /** {@link #flushOverdue} waits for an island whose oldest queued task is this old. */
+        /** An island whose oldest queued task is this old is overdue. */
         static final long STALE_NANOS = 50_000_000L;
         /** {@link #waitForRemaining} starts its liveness sweep once a wait is this old. */
         static final long HEAL_AFTER_WAIT_NANOS = 50_000_000L;
@@ -2649,18 +2650,6 @@ public final class RegionScheduler {
         private final java.util.ArrayDeque<T> unclaimed = new java.util.ArrayDeque<>();
         /** Nullable: a matching task (and the rest of its bucket) waits for a later drain. */
         private java.util.function.Predicate<T> postpone;
-
-        IslandBuckets(java.util.function.Consumer<T> body,
-                      java.util.function.BiFunction<T, Throwable, Throwable> cancel) {
-            this(body, cancel, null, null, null);
-        }
-
-        IslandBuckets(java.util.function.Consumer<T> body,
-                      java.util.function.BiFunction<T, Throwable, Throwable> cancel,
-                      java.util.function.ToLongFunction<T> publishedNanos,
-                      java.util.function.Predicate<T> urgent) {
-            this(body, cancel, publishedNanos, urgent, null);
-        }
 
         /**
          * {@code publishedNanos} (nullable) makes a task overdue once older than
@@ -2785,46 +2774,6 @@ public final class RegionScheduler {
             return out;
         }
 
-        /**
-         * Pass 1, then the blocking pass for islands whose work is overdue; the
-         * other busy islands stay registered. Legal only where Main may service
-         * routed batches (no Main claim held, no global-lane body running).
-         * @return ran anything
-         */
-        boolean flushOverdue() {
-            if (isEmpty()) return false;
-            Throwable failure = null;
-            boolean ran = false;
-            java.util.LinkedHashMap<IslandRegistry.PIsland, java.util.ArrayDeque<T>> onTime =
-                    new java.util.LinkedHashMap<>();
-            try {
-                ran = !unclaimed.isEmpty();
-                runQueue(unclaimed);
-                ran |= runIdle(false);
-                long now = System.nanoTime();
-                var it = buckets.entrySet().iterator();
-                while (it.hasNext()) {
-                    var entry = it.next();
-                    if (!overdue(entry.getValue(), now)) {
-                        onTime.put(entry.getKey(), entry.getValue());
-                        it.remove();
-                    }
-                }
-                if (!buckets.isEmpty()) {
-                    waitForRemaining(true);
-                    ran = true;
-                }
-            } catch (Throwable thrown) {
-                failure = publishFatalAndSelectWinner(thrown);
-            } finally {
-                // Registered again (after any unfinished overdue island) so an
-                // abort cancels them and drainRemaining returns them in order.
-                buckets.putAll(onTime);
-            }
-            if (failure != null) abort(failure);
-            return ran;
-        }
-
         private boolean runIdle(boolean ownLevel) {
             boolean ran = false;
             var it = buckets.entrySet().iterator();
@@ -2943,7 +2892,6 @@ public final class RegionScheduler {
                 long spinStart = System.nanoTime();
                 long waitedSince = spinStart;
                 final long healFrom = spinStart + HEAL_AFTER_WAIT_NANOS;
-                IslandCommands.MAIN_CLAIMS_CONTENDED.add(announced.size());
                 while (!buckets.isEmpty()) {
                     boolean progressed = false;
                     var round = buckets.entrySet().iterator();
@@ -2954,7 +2902,6 @@ public final class RegionScheduler {
                         if (!inherited && !IslandCommands.tryMainClaim(owner)) continue;
                         // Waiting ends here for this island.
                         long now = System.nanoTime();
-                        IslandCommands.MAIN_CLAIM_WAIT_NANOS.add(now - waitedSince);
                         waited += now - waitedSince;
                         waitedSince = now;
                         if (announced.remove(owner)) owner.withdrawClaimInterest();
@@ -3111,10 +3058,6 @@ public final class RegionScheduler {
      * tracker scope, and island claims are taken by the drain.
      */
     public static void publishMainTracking(MinecraftServer server, MainTrackingPublication publication) {
-        if (!MAIN_CLAIM_BATCHING) {
-            server.schedule(new TickTask(server.getTickCount(), publication));
-            return;
-        }
         MAIN_TRACKING.add(publication);
         if (MAIN_TRACKING_DRAIN_SCHEDULED.compareAndSet(false, true)) {
             server.schedule(new TickTask(server.getTickCount(), RegionScheduler::drainMainTracking));
@@ -3237,11 +3180,6 @@ public final class RegionScheduler {
         if (rs == null) {
             throw new IllegalStateException(
                     "region task targeted a level outside the active scheduler generation");
-        }
-        if (!FabroliaConfig.ALLOW_INDEPENDENT_CLOCKS && !rs.asyncActive && !exactRoot) {
-            if (ownsCurrentContext(level, pos.getWorldPosition())) runRootInlineIfHealthy(task);
-            else FlatOwnerTasks.postShared(level, pos, entity, task);
-            return;
         }
         // An idle eviction can retire the Region after lookup but before the pool's
         // in-lock ownsRuntime check. A fresh replacement starts with idleStreak=0, so one
@@ -3406,10 +3344,6 @@ public final class RegionScheduler {
      * are monotonic, so a refusal re-read as still owned is a real lifecycle
      * rejection and stays loud.
      */
-    static boolean tryEnqueueReady(Region r) {
-        return tryRearmReady(r, null, -1L);
-    }
-
     static boolean tryRearmReady(Region r, EpochDomain source, long sourceEpoch) {
         RegionizedServer owner = PER_LEVEL.get(r.level);
         if (owner == null) {
@@ -3420,33 +3354,6 @@ public final class RegionScheduler {
         if (p != null && p.rearmReady(r, source, sourceEpoch)) return true;
         if (r.state() != RegionState.ACTIVE || !owner.ownsRegion(r)) return false;
         throw new IllegalStateException("region ready task rejected by worker-pool lifecycle");
-    }
-
-    /**
-     * Publish a ready entry carrying the exact current entity-dispatch receipt.
-     * The receipt opens before CLQ visibility and follows the detached entry
-     * through its complete workOnce outcome/contribution tail.
-     */
-    static boolean enqueueEntityReady(Region r) {
-        RegionizedServer owner = PER_LEVEL.get(r.level);
-        if (owner == null || !owner.ownsRegion(r)) {
-            throw new IllegalStateException(
-                    "stale entity-ready task crossed scheduler generation");
-        }
-        EpochDomain domain = r.domain;
-        if (domain == null) {
-            throw new IllegalStateException(
-                    "entity-ready task has no epoch domain");
-        }
-        long epoch = domain.epoch;
-        EpochDomain.EntityDispatchPublication publication =
-                domain.entityDispatchPublication;
-        RegionWorkerPool p = pool;
-        if (p == null || !p.enqueueEntityReady(r, publication, epoch)) {
-            throw new IllegalStateException(
-                    "entity-ready task rejected by worker-pool lifecycle");
-        }
-        return true;
     }
 
     /** Atomically publish a region task and its ready-lane signal. */
@@ -3818,8 +3725,7 @@ public final class RegionScheduler {
      * same wall tick. Live-runtime and wall-phase state are separate cuts.
      */
     static boolean asyncModeWantedAtLevelHead() {
-        return FabroliaConfig.ALLOW_INDEPENDENT_CLOCKS && FabroliaConfig.asyncIslands
-                && !FabroliaConfig.asyncFailClosedTripped
+        return !FabroliaConfig.asyncFailClosedTripped
                 && FabroliaConfig.regionEventScheduler
                 && FabroliaConfig.useRegionColorGate()
                 && FabroliaConfig.enableRegionThreading
@@ -4185,10 +4091,6 @@ public final class RegionScheduler {
     private static long lastFullHealNanos;
     /** Full-scan cadence of the backstop. */
     static final long FULL_HEAL_INTERVAL_NANOS = 1_000_000_000L;
-    /** Full scan sooner while a pending barrier is older than this. */
-    static final long LATE_BARRIER_NANOS = 250_000_000L;
-    /** Main backstops an island barrier only once it is this old. */
-    static final long ISLAND_HEAL_BACKSTOP_NANOS = 50_000_000L;
     /** Two stranded-queue sightings count as consecutive only this close together. */
     static final long STRANDED_SIGHTING_WINDOW_NANOS = 100_000_000L;
     /** The full sweep's own pair window: consecutive full sweeps are up to 1 s apart. */
@@ -4226,14 +4128,6 @@ public final class RegionScheduler {
         if (now - lastHealNanos < healIntervalNanos) return;
         lastHealNanos = now;
         boolean full = now - lastFullHealNanos >= FULL_HEAL_INTERVAL_NANOS;
-        if (!full && now - lastFullHealNanos >= LATE_BARRIER_NANOS) {
-            for (RegionizedServer rs : PER_LEVEL.values()) {
-                if (now - oldestPendingBarrierArmedNanos(rs) > LATE_BARRIER_NANOS) {
-                    full = true;
-                    break;
-                }
-            }
-        }
         if (full) lastFullHealNanos = now;
         boolean effect = false;
         for (RegionizedServer rs : PER_LEVEL.values()) {
@@ -4245,36 +4139,11 @@ public final class RegionScheduler {
                     if (healRegion(rs, regions.get(i), now, FULL_SWEEP_SIGHTING_WINDOW_NANOS)) effect = true;
                 }
             } else {
-                if (healDomainScope(rs, rs.globalDomain, now, 0L)) effect = true;
-                if (rs.asyncActive) {
-                    for (IslandRegistry.PIsland p : rs.islandRegistry.islands()) {
-                        if (healDomainScope(rs, p.domain, now, ISLAND_HEAL_BACKSTOP_NANOS)) {
-                            effect = true;
-                        }
-                    }
-                }
+                if (healDomainScope(rs, rs.globalDomain, now)) effect = true;
             }
-            logStalledBarrier(rs, now);
         }
         throwWorkerFailureIfAny();
         healIntervalNanos = effect ? 2_000_000L : Math.min(healIntervalNanos << 1, 16_000_000L);
-    }
-
-    /** Armed time of the oldest pending entity barrier of {@code rs}'s domains, or {@code Long.MAX_VALUE}. */
-    private static long oldestPendingBarrierArmedNanos(RegionizedServer rs) {
-        long oldest = Long.MAX_VALUE;
-        if (pendingEventBarrier(rs.globalDomain)) oldest = rs.globalDomain.entityBarrierArmedNanos;
-        if (rs.asyncActive) {
-            for (IslandRegistry.PIsland p : rs.islandRegistry.islands()) {
-                EpochDomain d = p.domain;
-                if (pendingEventBarrier(d)) oldest = Math.min(oldest, d.entityBarrierArmedNanos);
-            }
-        }
-        return oldest;
-    }
-
-    private static boolean pendingEventBarrier(EpochDomain d) {
-        return d != null && d.isEventEntityEpoch(d.epoch) && d.entityPending.get() > 0;
     }
 
     /**
@@ -4284,24 +4153,14 @@ public final class RegionScheduler {
      * {@code healIslandBarrier} sweeps, and a global one may hold queue work
      * that must drain before it can complete). The walk follows not-done
      * regions outward, so an orphan chain blocking a member transitively is
-     * covered; it stops at completed regions. Only a domain whose barrier is
-     * pending: an event barrier at least {@code minBarrierAgeNanos} old, or a
-     * global-domain legacy/queue-only dispatch (no event counter to read —
-     * its pump calls this while it waits).
+     * covered; it stops at completed regions. Only global-domain queue-only
+     * dispatches run here; island coordinators own their own barrier healing.
      */
-    private static boolean healDomainScope(RegionizedServer rs, EpochDomain d, long now,
-                                           long minBarrierAgeNanos) {
+    private static boolean healDomainScope(RegionizedServer rs, EpochDomain d, long now) {
         if (d == null) return false;
         long epoch = d.epoch;
         if (d.dispatchedEpoch != epoch) return false;
-        if (d.isEventEntityEpoch(epoch)) {
-            if (d.entityPending.get() <= 0) return false;
-            if (minBarrierAgeNanos > 0L && now - d.entityBarrierArmedNanos < minBarrierAgeNanos) {
-                return false;
-            }
-        } else if (d.owner != null) {
-            return false;
-        }
+        if (d.owner != null) return false;
         java.util.List<Region> scope = d.healScope;
         boolean effect = false;
         java.util.Set<Region> visited =
@@ -4341,61 +4200,10 @@ public final class RegionScheduler {
     }
 
     /**
-     * Stall forensics: the legacy group path logged after 50k zero-progress
-     * passes; the event path has no polling loop to count, so log by age.
-     * A CLAIMED region anywhere in the level means a phase is genuinely
-     * executing (e.g. 18k TNT in one region legitimately runs for seconds —
-     * 2026-07-02 mega-polygon) — that is WARN "long phase", not a wedge;
-     * ERROR is reserved for nothing-running-and-nothing-progressing. A
-     * pending ISLAND barrier wedging would hang the combined pump just as
-     * silently, so the oldest pending island domain folds into the same age
-     * check (owesEntityPhase/diagnose are region-relative already).
-     */
-    private static void logStalledBarrier(RegionizedServer rs, long now) {
-        long oldestArmedNanos = oldestPendingBarrierArmedNanos(rs);
-        if (oldestArmedNanos == Long.MAX_VALUE || now - oldestArmedNanos <= 5_000_000_000L
-                || now - lastStallLogNanos <= 5_000_000_000L) {
-            return;
-        }
-        lastStallLogNanos = now;
-        int owingTotal = rs.entityPendingCount();
-        if (rs.asyncActive) {
-            for (IslandRegistry.PIsland p : rs.islandRegistry.islands()) {
-                EpochDomain d = p.domain;
-                if (d.isEventEntityEpoch(d.epoch)) owingTotal += d.entityPending.get();
-            }
-        }
-        var regions = rs.healSnapshot(now);
-        boolean working = false;
-        for (int i = 0, n = regions.size(); i < n; i++) {
-            Region r = regions.get(i);
-            if (r.state() == RegionState.ACTIVE && r.currentWorker() != null) {
-                working = true;
-                break;
-            }
-        }
-        for (int i = 0, n = regions.size(); i < n; i++) {
-            Region r = regions.get(i);
-            if (r.state() == RegionState.ACTIVE && rs.owesEntityPhase(r)) {
-                if (working) {
-                    LOGGER.warn("[event-sched] entity barrier waiting {}s on a LONG RUNNING phase ({} owing — not a wedge); {}",
-                            (now - oldestArmedNanos) / 1_000_000_000L,
-                            owingTotal, ColorGate.diagnose(r, rs));
-                } else {
-                    LOGGER.error("[event-sched] entity barrier STALLED {}s, {} owing, nothing running; {}",
-                            (now - oldestArmedNanos) / 1_000_000_000L,
-                            owingTotal, ColorGate.diagnose(r, rs));
-                }
-                break;
-            }
-        }
-    }
-
-    /**
      * One region of a heal pass, in the region's own timeline. Returns true
-     * only for a real rescue (orphan sealed, stranded owed/queue work re-armed
-     * with no live ready receipt, barrier contribution, dead-holder recovery):
-     * routine seals racing the participant's own completion keep the backoff.
+     * only for a real rescue (orphan sealed, stranded queue work re-armed,
+     * dead-holder recovery): routine seals racing the participant's own
+     * completion keep the backoff.
      * {@code sightingWindowNanos}: how far apart two stranded-queue sightings
      * may be and still count as consecutive — the cadence of the calling pass.
      */
@@ -4411,26 +4219,11 @@ public final class RegionScheduler {
         EpochDomain d = r.domain;
         long epoch = d.epoch;
         if (d.dispatchedEpoch != epoch) return false; // pre-dispatch: undecidable
-        boolean pending = d.isEventEntityEpoch(epoch) && d.entityPending.get() > 0;
         boolean wasSealedDone = r.hasSealedDone(epoch);
         ColorGate.tryMarkDone(r, rs);
         // Only an UNGROUPED seal is a rescue (an orphan nobody else completes);
         // a grouped participant sealed here merely raced its own completion.
         if (!wasSealedDone && r.hasSealedDone(epoch) && r.groupedEpoch != epoch) effect = true;
-        if (pending && rs.owesEntityPhase(r)) {
-            if (ColorGate.eligible(r, rs) && r.currentWorker() == null) {
-                // A live ready receipt of this dispatch will reach the region
-                // anyway; the duplicate is benign but no rescue.
-                boolean witnessed = d.entityDispatchPublication.hasReadyReceipts();
-                enqueueReady(r);
-                wakeWorkers(1);
-                if (!witnessed) effect = true;
-            }
-        } else if (pending) {
-            int before = d.entityPending.get();
-            rs.contributeEntityBarrier(r);
-            if (d.entityPending.get() != before) effect = true;
-        }
         // PRODUCTION WEDGE FIX (xaprosmp thread dump 2026-07-13): a
         // region with QUEUE-ONLY pending work (spawn/block-tick tasks
         // whose future main is pumping) has no re-arm path when it is
@@ -4488,10 +4281,9 @@ public final class RegionScheduler {
             // holder could put two threads in the same region.
             if (!holder.isAlive()) {
                 LOGGER.error("[event-sched] DEAD WORKER CLAIM on region {} ({}): holder {} terminated "
-                        + "without releasing (queue={} help={} owed={}) — force-releasing and re-arming",
+                        + "without releasing (queue={} help={}) — force-releasing and re-arming",
                         Long.toHexString(r.gridKey), r.level.dimension().identifier(),
-                        holder.getName(), r.queue().size(), r.helpQueue.size(),
-                        rs.owesEntityPhase(r));
+                        holder.getName(), r.queue().size(), r.helpQueue.size());
                 r.staleClaimSightings = 0;
                 r.staleClaimSeqSeen = -1L;
                 r.staleClaimGenSeen = -1L;
@@ -4499,23 +4291,11 @@ public final class RegionScheduler {
                 r.stampRelease("heal-dead");
                 r.release(holder);
                 try {
-                    if (!r.queue().isEmpty() || !r.helpQueue.isEmpty()
-                            || (pending && rs.owesEntityPhase(r))) {
+                    if (!r.queue().isEmpty() || !r.helpQueue.isEmpty()) {
                         enqueueReady(r);
                         wakeWorkers(1);
                     }
                     ColorGate.tryMarkDone(r, rs);
-                    // The dead worker may have committed entityEpoch and
-                    // then died before release/done/contribution.  The
-                    // earlier heal attempt could not contribute while
-                    // its claim still blocked the done seal, so recovery
-                    // owns that exact remaining success tail as well.
-                    // Keep the claim transaction open through it: domain
-                    // rebase must not overtake an old-domain barrier
-                    // decrement merely because currentWorker is null.
-                    if (pending && !rs.owesEntityPhase(r)) {
-                        rs.contributeEntityBarrier(r);
-                    }
                 } finally {
                     // The dead holder opened this receipt at tryClaim.
                     // Recovery owns its exact synthetic completion tail.
@@ -4557,7 +4337,7 @@ public final class RegionScheduler {
                                     + "', released via '" + claim.releasePath() + "')";
                     LOGGER.error("[event-sched] RETAINED CLAIM on region {} ({}): holder {} keeps acquisition #{} "
                             + "outside any claim body for {}ms over {} sightings: {} "
-                            + "(holderRegion={} holderDomain={} queue={} help={} owed={}). "
+                            + "(holderRegion={} holderDomain={} queue={} help={}). "
                             + "Holder stack, sampled after the last sighting:{}",
                             Long.toHexString(r.gridKey), r.level.dimension().identifier(),
                             holder.getName(), claim.seq(),
@@ -4567,7 +4347,6 @@ public final class RegionScheduler {
                             hw.currentDomain == null || hw.currentDomain.owner == null
                                     ? "-" : ("island#" + hw.currentDomain.owner.id),
                             r.queue().size(), r.helpQueue.size(),
-                            rs.owesEntityPhase(r),
                             sb);
                 }
             }
@@ -4579,7 +4358,6 @@ public final class RegionScheduler {
         return effect;
     }
 
-    private static long lastStallLogNanos;
     private static long lastStaleClaimLogNanos;
 
     /** Used by ParallelProcessor.isServerExecutionThread — region workers count as MC threads. */

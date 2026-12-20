@@ -81,7 +81,7 @@ class RiddenTreeLendFallbackTest {
     private IslandCommands.Invocation queueRidden(IslandRegistry.PIsland owner, AtomicBoolean ran, boolean lendable)
             throws ReflectiveOperationException {
         IslandCommands.Invocation inv = new IslandCommands.Invocation(
-                "entity_ordinal", null, owner.id, 0L, "<ridden tree (test)>");
+                "entity_ordinal", owner.id, "<ridden tree (test)>");
         inv.riddenLend = lendable;
         Object fut = newNested("RoutedResult", new Class<?>[0]);
         BooleanSupplier body = () -> {

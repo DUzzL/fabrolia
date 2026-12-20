@@ -7,7 +7,6 @@ import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import it.unimi.dsi.fastutil.longs.Long2ObjectMap;
-import it.unimi.dsi.fastutil.longs.LongLinkedOpenHashSet;
 import it.unimi.dsi.fastutil.longs.LongSet;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.entity.EntityAccess;
@@ -95,11 +94,6 @@ public abstract class PersistentEntityUnloadRetryMixin
         this.fabrolia$statusTransitions = new FabroliaStatusTransitions();
         this.fabrolia$diskPin = new ThreadLocal<>();
         this.fabrolia$unloadRetryAges = new IslandUnitAdmission.EntityUnloadRetryAges();
-        // Pass C2ME's instanceof check so its overwritten loop never replaces
-        // the set object while our outer monitor is held.
-        if (!(this.chunksToUnload instanceof LongLinkedOpenHashSet)) {
-            this.chunksToUnload = new LongLinkedOpenHashSet(this.chunksToUnload);
-        }
     }
 
     @Unique

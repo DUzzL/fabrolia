@@ -19,7 +19,6 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.parallel.Isolated;
 
-import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -29,6 +28,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.field;
 
 /**
  * Main's island-bucketed claim drain: idle islands run without waiting, busy
@@ -49,7 +49,8 @@ class IslandBucketsTest {
         try (Fixture f = new Fixture()) {
             List<String> ran = new ArrayList<>();
             RegionScheduler.IslandBuckets<String> buckets =
-                    new RegionScheduler.IslandBuckets<>(ran::add, (item, failure) -> fail("no abort expected"));
+                    new RegionScheduler.IslandBuckets<>(ran::add, (item, failure) -> fail("no abort expected"),
+                            null, null, null);
             f.busy.unitClaim.set(true);
             buckets.add(f.idle, "idle-1");
             buckets.add(f.busy, "busy-1");
@@ -75,7 +76,8 @@ class IslandBucketsTest {
         try (Fixture f = new Fixture()) {
             List<String> ran = new ArrayList<>();
             RegionScheduler.IslandBuckets<String> buckets =
-                    new RegionScheduler.IslandBuckets<>(ran::add, (item, failure) -> fail("no abort expected"));
+                    new RegionScheduler.IslandBuckets<>(ran::add, (item, failure) -> fail("no abort expected"),
+                            null, null, null);
             buckets.postponeWhile(item -> item.startsWith("fence"));
             buckets.add(f.idle, "idle-1");
             buckets.add(f.idle, "fence-idle");
@@ -98,7 +100,7 @@ class IslandBucketsTest {
             long stale = System.nanoTime() - RegionScheduler.IslandBuckets.STALE_NANOS * 2;
             RegionScheduler.IslandBuckets<long[]> buckets = new RegionScheduler.IslandBuckets<>(
                     item -> ran.add(Long.toString(item[1])), (item, failure) -> fail("no abort expected"),
-                    item -> item[0], item -> item[1] == 7);
+                    item -> item[0], item -> item[1] == 7, null);
             f.busy.unitClaim.set(true);
             buckets.add(f.busy, new long[]{stale, 1});
             buckets.add(f.busy, new long[]{stale, 7});
@@ -111,52 +113,6 @@ class IslandBucketsTest {
     }
 
     @Test
-    void overdueFlushWaitsOnlyForIslandsWithStaleOrUrgentWork() throws Exception {
-        try (Fixture f = new Fixture()) {
-            List<String> ran = new ArrayList<>();
-            long fresh = System.nanoTime();
-            long stale = fresh - RegionScheduler.IslandBuckets.STALE_NANOS * 2;
-            RegionScheduler.IslandBuckets<long[]> buckets = new RegionScheduler.IslandBuckets<>(
-                    item -> ran.add(Long.toString(item[1])), (item, failure) -> fail("no abort expected"),
-                    item -> item[0], item -> item[1] == 7);
-            // idle plays a second busy island here, holding only fresh work.
-            f.idle.unitClaim.set(true);
-            f.busy.unitClaim.set(true);
-            buckets.add(f.idle, new long[]{fresh, 1});
-            buckets.add(f.busy, new long[]{stale, 2});
-            AtomicBoolean fresherAnnounced = new AtomicBoolean();
-            Thread unit = Thread.ofPlatform().daemon().start(() -> {
-                long deadline = System.nanoTime() + 2_000_000_000L;
-                while (!f.busy.claimInterestAnnounced() && System.nanoTime() < deadline) Thread.onSpinWait();
-                fresherAnnounced.set(f.idle.claimInterestAnnounced());
-                f.busy.unitClaim.set(false);
-            });
-            assertTrue(buckets.flushOverdue());
-            unit.join(2_000L);
-            assertEquals(List.of("2"), ran, "the stale island is waited for, the fresh one is not");
-            assertFalse(fresherAnnounced.get(), "no interest for an island that is not overdue");
-            assertFalse(f.busy.claimInterestAnnounced(), "interest ends with the wait");
-            assertFalse(f.idle.claimInterestAnnounced());
-            List<long[]> left = buckets.drainRemaining();
-            assertEquals(1, left.size());
-            assertEquals(1, left.get(0)[1]);
-
-            f.busy.unitClaim.set(true);
-            buckets.add(f.busy, new long[]{fresh, 7});
-            Thread urgentUnit = Thread.ofPlatform().daemon().start(() -> {
-                long deadline = System.nanoTime() + 2_000_000_000L;
-                while (!f.busy.claimInterestAnnounced() && System.nanoTime() < deadline) Thread.onSpinWait();
-                f.busy.unitClaim.set(false);
-            });
-            assertTrue(buckets.flushOverdue());
-            urgentUnit.join(2_000L);
-            assertEquals(List.of("2", "7"), ran, "a fresh urgent task is overdue at once");
-            assertFalse(f.busy.claimInterestAnnounced());
-            assertTrue(buckets.isEmpty());
-        }
-    }
-
-    @Test
     void flushWaitsForTheBusyIslandAndRestoresItsInterestBeforeTheBody() throws Exception {
         try (Fixture f = new Fixture()) {
             List<String> ran = new ArrayList<>();
@@ -165,7 +121,7 @@ class IslandBucketsTest {
                     new RegionScheduler.IslandBuckets<>(item -> {
                         if (item.startsWith("busy")) interestSeenByBody.set(f.busy.claimInterestAnnounced());
                         ran.add(item);
-                    }, (item, failure) -> fail("no abort expected"));
+                    }, (item, failure) -> fail("no abort expected"), null, null, null);
             f.busy.unitClaim.set(true);
             buckets.add(f.busy, "busy-1");
             buckets.add(f.idle, "idle-1");
@@ -196,7 +152,7 @@ class IslandBucketsTest {
                     new RegionScheduler.IslandBuckets<>(item -> {
                         ran.add(item);
                         if (item.equals("idle-2")) throw new IllegalStateException("body failed");
-                    }, (item, failure) -> { cancelled.add(item); return failure; });
+                    }, (item, failure) -> { cancelled.add(item); return failure; }, null, null, null);
             f.busy.unitClaim.set(true);
             buckets.add(f.idle, "idle-1");
             buckets.add(f.idle, "idle-2");
@@ -604,11 +560,5 @@ class IslandBucketsTest {
             field(RegionScheduler.class, "orphanFatalFailure").set(null, oldFailure);
             field(ParallelProcessor.class, "server").set(null, oldServer);
         }
-    }
-
-    private static Field field(Class<?> type, String name) throws ReflectiveOperationException {
-        Field field = type.getDeclaredField(name);
-        field.setAccessible(true);
-        return field;
     }
 }

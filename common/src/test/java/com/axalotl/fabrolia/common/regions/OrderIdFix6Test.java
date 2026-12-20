@@ -119,24 +119,6 @@ class OrderIdFix6Test {
     }
 
     @Test
-    void aDelayedTransmitterCanJoinItsGameTickUntilThatTickCloses() {
-        var receiver = admit(10, 1, 0);
-        var first = record(receiver, 100, 1);
-        var last = record(receiver, 101, 3);
-        resolver.seal(receiver);
-        resolver.advance(12);
-
-        var transmitter = admit(10, 2, 0);
-        assertFalse(transmitter.rejected);
-        record(transmitter, 102, 2);
-        resolver.seal(transmitter);
-        resolver.advance(13);
-
-        assertEquals(2, operand(last) - operand(first));
-        assertTrue(admit(10, 3, 0).rejected);
-    }
-
-    @Test
     void failedStartupMarkerDoesNotMoveItsSuccessorIntoEstablishedRounds() {
         var start = admit(10, 2, 0);
         start.fail();

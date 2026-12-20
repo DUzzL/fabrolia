@@ -8,7 +8,6 @@ public interface IslandTrackedEntityAccess {
 
     int TRACKING_ACTIVE = 0;
     int TRACKING_RETIRED = 1;
-    int TRACKING_QUARANTINED = 2;
 
     Entity fabrolia$trackedEntity();
 
@@ -50,9 +49,6 @@ public interface IslandTrackedEntityAccess {
 
     /** Marks this tracker generation dead before vanilla pairing teardown. */
     void fabrolia$deactivateIslandTracking();
-
-    /** Permanently falls this live tracker back to its physical-Main publisher. */
-    void fabrolia$quarantineIslandTracking();
 
     /**
      * Deduplicates the non-blocking worker -> physical-Main fallback task and

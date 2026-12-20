@@ -331,14 +331,14 @@ class RegionDoneSealRaceTest {
                         "queue-only group completed without its region seal"));
         Method processGroup = RegionizedServer.class.getDeclaredMethod(
                 "processGroup", ArrayList.class, int.class,
-                CompletableFuture.class, boolean.class,
+                CompletableFuture.class,
                 EpochDomain.EntityDispatchPublication.class);
         processGroup.setAccessible(true);
         ArrayList<Region> group = new ArrayList<>();
         group.add(f.region);
         RegionWorkerThread worker = new RegionWorkerThread(() -> {
             try {
-                processGroup.invoke(runtime, group, 0, groupFuture, false,
+                processGroup.invoke(runtime, group, 0, groupFuture,
                         f.domain.entityDispatchPublication);
             } catch (Throwable thrown) {
                 Throwable cause = thrown.getCause();
@@ -421,10 +421,10 @@ class RegionDoneSealRaceTest {
         RegionWorkerPool pool = new RegionWorkerPool(1);
         Method detach = RegionWorkerPool.class.getDeclaredMethod(
                 "detachHelpForLiveClaim", Region.class,
-                RegionizedServer.class, boolean.class,
+                RegionizedServer.class,
                 EpochDomain.class, long.class);
         detach.setAccessible(true);
-        assertNull(detach.invoke(pool, f.region, null, false,
+        assertNull(detach.invoke(pool, f.region, null,
                 f.domain, f.epoch));
         assertEquals(1, f.region.helpQueue.size());
         assertEquals(0, nextEpochBodies.get());
@@ -551,8 +551,6 @@ class RegionDoneSealRaceTest {
         assertEquals(16L, f.region.doneEpoch);
         assertEquals(16L, f.region.groupedEpoch);
         assertEquals(16L, f.region.entityEpoch);
-        assertEquals(16L, f.region.entityEnqueuedEpoch.get());
-        assertEquals(16L, f.region.entityBarrierEpoch.get());
         assertTrue(f.region.tryClaim(
                 Thread.currentThread(), next, next.epoch));
         // The CAS is legal in the new epoch, but the worker's required
@@ -597,61 +595,6 @@ class RegionDoneSealRaceTest {
                 "a fresh replacement-domain token was rejected");
         f.region.release(Thread.currentThread());
         f.region.finishClaimTransaction();
-    }
-
-    @Test
-    void barrierContributionRequiresSealAndConcurrentTailsDecrementExactlyOnce()
-            throws Exception {
-        Fixture f = fixture(613L);
-        f.region.entityBarrierEpoch.set(f.epoch - 1);
-        f.domain.entityBarrierArmedEpoch = f.epoch;
-        f.domain.entityPending.set(1);
-        CompletableFuture<Void> barrier = new CompletableFuture<>();
-        AtomicInteger terminals = new AtomicInteger();
-        barrier.whenComplete((ignored, failure) -> terminals.incrementAndGet());
-        f.domain.entityBarrier = barrier;
-        RegionizedServer runtime = allocateRuntimeWithoutConstructor();
-
-        runtime.contributeEntityBarrier(f.region);
-        assertEquals(1, f.domain.entityPending.get(),
-                "an unsealed entity commit escaped into the barrier");
-        assertFalse(barrier.isDone());
-
-        assertTrue(ColorGate.publishDoneIfQuiescent(
-                f.region, f.domain, f.epoch, true, false));
-        CountDownLatch start = new CountDownLatch(1);
-        AtomicReference<Throwable> failure = new AtomicReference<>();
-        Thread first = contributionThread(runtime, f.region, start, failure, "contribute-1");
-        Thread second = contributionThread(runtime, f.region, start, failure, "contribute-2");
-        first.start();
-        second.start();
-        start.countDown();
-        first.join(2_000L);
-        second.join(2_000L);
-
-        assertFalse(first.isAlive());
-        assertFalse(second.isAlive());
-        assertNull(failure.get());
-        assertEquals(0, f.domain.entityPending.get());
-        assertTrue(barrier.isDone());
-        assertFalse(barrier.isCompletedExceptionally());
-        assertEquals(1, terminals.get());
-        runtime.contributeEntityBarrier(f.region);
-        assertEquals(0, f.domain.entityPending.get());
-        assertEquals(1, terminals.get());
-    }
-
-    private static Thread contributionThread(
-            RegionizedServer runtime, Region region, CountDownLatch start,
-            AtomicReference<Throwable> failure, String name) {
-        return new Thread(() -> {
-            try {
-                start.await();
-                runtime.contributeEntityBarrier(region);
-            } catch (Throwable thrown) {
-                failure.compareAndSet(null, thrown);
-            }
-        }, name);
     }
 
     private static void setRuntimeField(RegionizedServer runtime, String name, Object value)

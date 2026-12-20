@@ -221,7 +221,6 @@ public final class IslandFunctionHead {
         for (FunctionPlan.LinePlan line : root.lines()) {
             if (line.kind() == FunctionPlan.LineKind.REARM) runRearm(line, source);
         }
-        RegionScheduler.commitSuccessIfHealthy(FunctionFenceDiag.LOOP_REARMS::increment);
         if (firedPlan != plan) {
             FIRED.clear();
             firedPlan = plan;
@@ -270,7 +269,6 @@ public final class IslandFunctionHead {
         FunctionPartition partition = FunctionPartition.island(rs, island);
         FunctionPartition.Pass pass = partition.open(NEXT_ISLAND_PASS.getAndIncrement(), false);
         if (pass.isEmpty()) return;
-        RegionScheduler.commitSuccessIfHealthy(FunctionFenceDiag.ISLAND_ROOT_PASSES::increment);
         CommandSourceStack source = server.getFunctions().getGameLoopSender();
         // FIX11 c2 (review B1): one read-side hold for the whole pass. A command-state writer (an
         // inline command block, the Main window) lands before or after the pass, never between two
@@ -283,10 +281,6 @@ public final class IslandFunctionHead {
             if (esc == null) RegionScheduler.throwWorkerFailureIfAny();
             return;
         }
-        RegionScheduler.commitSuccessIfHealthy(() -> {
-            FunctionFenceDiag.ISLAND_ESCALATIONS.increment();
-            FunctionFenceDiag.escalated(esc.label());
-        });
         // FIX11 c3 (C): the escalated lines run on Main and can observe players (PlayerTickOrder).
         PlayerTickOrder.noteObserver(island);
         IslandCommands.routeFencedIslandBody(rs, island, "function head from " + esc.label(), () -> {
@@ -365,7 +359,6 @@ public final class IslandFunctionHead {
                                            FunctionPlan.RootPlan aborted,
                                            FunctionPartition.Pass pass, MinecraftServer server) {
         if (FunctionAnalyzer.plan() != plan) {
-            FunctionFenceDiag.STALE_ESCALATIONS.increment();
             return;
         }
         CommandSourceStack source = server.getFunctions().getGameLoopSender();
@@ -435,7 +428,6 @@ public final class IslandFunctionHead {
             // releases it. Root order and bodies are unchanged.
             com.axalotl.fabrolia.common.parallelised.advancement.AdvancementBatchScope
                     .ensureFunctionRemainderFence();
-            RegionScheduler.commitSuccessIfHealthy(FunctionFenceDiag.MAIN_REMAINDER_FENCES::increment);
             RegionScheduler.runSuccessBodyIfHealthy(() -> runMainPassMembers(roots, pass, server));
             return;
         }
@@ -454,7 +446,6 @@ public final class IslandFunctionHead {
             }
             // Armed before the body: the timer tick's end owns the release.
             timerStickyFence = true;
-            RegionScheduler.commitSuccessIfHealthy(FunctionFenceDiag.MAIN_REMAINDER_FENCES::increment);
             RegionScheduler.runSuccessBodyIfHealthy(() -> runMainPassMembers(roots, pass, server));
             return;
         }
@@ -469,7 +460,6 @@ public final class IslandFunctionHead {
         }
         Throwable failure = null;
         try {
-            RegionScheduler.commitSuccessIfHealthy(FunctionFenceDiag.MAIN_REMAINDER_FENCES::increment);
             RegionScheduler.runSuccessBodyIfHealthy(() -> runMainPassMembers(roots, pass, server));
         } catch (Throwable thrown) {
             failure = RegionScheduler.publishFatalAndSelectWinner(thrown);
@@ -479,7 +469,6 @@ public final class IslandFunctionHead {
 
     private static void runMainPassMembers(List<FunctionPlan.RootPlan> roots,
                                            FunctionPartition.Pass pass, MinecraftServer server) {
-        RegionScheduler.commitSuccessIfHealthy(FunctionFenceDiag.MAIN_ROOT_PASSES::increment);
         CommandSourceStack source = server.getFunctions().getGameLoopSender();
         for (FunctionPlan.RootPlan root : roots) {
             try {
@@ -488,11 +477,6 @@ public final class IslandFunctionHead {
                             && line.kind() != FunctionPlan.LineKind.ESCALATE) continue;
                     List<List<Entity>> matches = partitionStep(line, source, pass, server);
                     if (matches == null) continue;
-                    String label = root.id() + ":" + line.sourceLine();
-                    RegionScheduler.commitSuccessIfHealthy(() -> {
-                        FunctionFenceDiag.MAIN_ESCALATIONS.increment();
-                        FunctionFenceDiag.escalated(label);
-                    });
                     runFencedOnMain(() -> runLine(line, source, fixedFanOut(matches)));
                 }
             } catch (RuntimeException failure) {
@@ -527,7 +511,6 @@ public final class IslandFunctionHead {
         if (pass.isEmpty()) return;
         List<Step> steps = armed.steps();
         if (steps.isEmpty()) return;
-        RegionScheduler.commitSuccessIfHealthy(FunctionFenceDiag.MAIN_SYNC_ENTITY_PASSES::increment);
         CommandSourceStack source = server.getFunctions().getGameLoopSender();
         FunctionPlan.RootPlan aborted = null;
         for (int i = 0; i < steps.size(); i++) {
@@ -544,11 +527,6 @@ public final class IslandFunctionHead {
             if (matches == null) continue;
             int from = i;
             FunctionPlan.RootPlan abortedNow = aborted;
-            String label = step.root().id() + ":" + step.line().sourceLine();
-            RegionScheduler.commitSuccessIfHealthy(() -> {
-                FunctionFenceDiag.MAIN_ESCALATIONS.increment();
-                FunctionFenceDiag.escalated(label);
-            });
             runFencedOnMain(() -> runRemainderFenced(
                     armed.plan(), steps, from, matches, abortedNow, pass, server));
             return;
@@ -590,7 +568,6 @@ public final class IslandFunctionHead {
         }
         Throwable failure = null;
         try {
-            RegionScheduler.commitSuccessIfHealthy(FunctionFenceDiag.MAIN_ESCALATION_FENCES::increment);
             RegionScheduler.runSuccessBodyIfHealthy(() -> IslandFunctionScope.runUnscoped(body));
         } catch (Throwable thrown) {
             failure = RegionScheduler.publishFatalAndSelectWinner(thrown);

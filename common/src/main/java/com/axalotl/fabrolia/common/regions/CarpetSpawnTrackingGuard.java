@@ -13,15 +13,15 @@ public final class CarpetSpawnTrackingGuard {
 
     public static boolean blocked() {
         return blocked(FabroliaConfig.disabled, RegionScheduler.asyncLive(),
-                FabroliaConfig.asyncIslands, FabroliaConfig.enableRegionThreading,
+                FabroliaConfig.enableRegionThreading,
                 FabroliaConfig.enableFabroliaSpawn, ParallelProcessor.executor != null);
     }
 
-    static boolean blocked(boolean disabled, boolean asyncLive, boolean asyncRequested,
+    static boolean blocked(boolean disabled, boolean asyncLive,
                            boolean regionThreading, boolean parallelSpawn, boolean executorReady) {
         // The live flag covers an OFF request whose islands have not yet retired.
-        // The requested mode covers an ON request before its first worker can spawn.
-        return asyncLive || (!disabled && ((asyncRequested && regionThreading)
+        // Region threading covers an ON request before its first worker can spawn.
+        return asyncLive || (!disabled && (regionThreading
                 || (parallelSpawn && executorReady)));
     }
 }

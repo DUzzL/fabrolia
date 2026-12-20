@@ -92,6 +92,12 @@ public abstract class CommandsMixin {
                     () -> original.call(source, command));
             return;
         }
+        if (IslandCommands.lentBroadcastDispatch(command)) {
+            // Fence B1: the plain broadcast Main runs under its island's lent claim.
+            RegionScheduler.runSuccessBodyIfHealthy(
+                    () -> original.call(source, command));
+            return;
+        }
         if (IslandCommands.fenceWindowHeld()) {
             // Nested dispatch inside a held window (for example a fenced
             // function running commands) is already quiescent.
@@ -110,12 +116,6 @@ public abstract class CommandsMixin {
             }
             RegionScheduler.runSuccessBodyIfHealthy(
                     () -> original.call(source, command));
-            return;
-        }
-        // Design 12: a command-state-only command runs under the command-state
-        // write lock instead of the all-island fence (bounded wait, else fence).
-        if (com.axalotl.fabrolia.common.regions.CommandState.tryMainInline(
-                command, () -> original.call(source, command))) {
             return;
         }
         boolean took = cleanMainRoot
@@ -175,6 +175,12 @@ public abstract class CommandsMixin {
                     () -> original.call(source, parsed, command));
             return;
         }
+        if (IslandCommands.lentBroadcastDispatch(command)) {
+            // Fence B1: the plain broadcast Main runs under its island's lent claim.
+            RegionScheduler.runSuccessBodyIfHealthy(
+                    () -> original.call(source, parsed, command));
+            return;
+        }
         if (IslandCommands.fenceWindowHeld()) {
             RegionScheduler.runSuccessBodyIfHealthy(
                     () -> original.call(source, parsed, command));
@@ -188,10 +194,6 @@ public abstract class CommandsMixin {
             }
             RegionScheduler.runSuccessBodyIfHealthy(
                     () -> original.call(source, parsed, command));
-            return;
-        }
-        if (com.axalotl.fabrolia.common.regions.CommandState.tryMainInline(
-                command, () -> original.call(source, parsed, command))) {
             return;
         }
         boolean took = cleanPlayerRoot

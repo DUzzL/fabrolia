@@ -27,6 +27,7 @@ import java.util.function.Consumer;
 import java.util.function.Predicate;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.field;
 
 /** Actual block-event callbacks and the 26.3 native drain, with chunk gates stubbed. */
 class BlockEventPendingParityTest {
@@ -51,6 +52,35 @@ class BlockEventPendingParityTest {
             f.level.callback = event -> { if (event.paramA() == 0) f.clear(1); };
             f.drainNative();
             assertEquals(List.of(0), f.level.ran);
+        }
+    }
+
+    @Test
+    void fifoWavesRespectCancelledRootsDuplicatesAndReposts() throws Exception {
+        try (Fixture f = new Fixture(true)) {
+            List<Integer> waves = new ArrayList<>();
+            f.post(0);
+            f.post(1);
+            f.post(2);
+            f.level.callback = event -> {
+                waves.add(f.island.eventWave());
+                switch (event.paramA()) {
+                    case 0 -> {
+                        f.post(2); // duplicate of a pending root
+                        f.post(3);
+                        f.clear(1);
+                        f.clear(3); // cancelling the tail must not shorten the root wave
+                        f.post(1);
+                    }
+                    case 2 -> f.post(4);
+                    case 1 -> f.post(5);
+                }
+            };
+            f.drain();
+            f.post(6);
+            f.drain();
+            assertEquals(List.of(0, 2, 1, 4, 5, 6), f.level.ran);
+            assertEquals(List.of(0, 0, 1, 1, 2, 0), waves);
         }
     }
 
@@ -474,12 +504,6 @@ class BlockEventPendingParityTest {
             runtimes.remove(level);
             field(RegionScheduler.class, "active").setBoolean(null, oldActive);
         }
-    }
-
-    private static Field field(Class<?> type, String name) throws Exception {
-        Field field = type.getDeclaredField(name);
-        field.setAccessible(true);
-        return field;
     }
 
     private static void copyFields(Object source, Object target, Class<?> start) throws Exception {

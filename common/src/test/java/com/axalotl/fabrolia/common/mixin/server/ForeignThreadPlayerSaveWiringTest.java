@@ -28,7 +28,7 @@ class ForeignThreadPlayerSaveWiringTest {
                         < save.indexOf("fabrolia$ownerSafePlayerSaveBody(player, original)"),
                 "save hands a foreign thread over before the owner claim");
         String hop = mixin.substring(mixin.indexOf("private boolean fabrolia$runOnMainForForeignThread("),
-                mixin.indexOf("private static final java.util.concurrent.atomic.LongAdder FABROLIA$FOREIGN_SAVES"));
+                mixin.indexOf("private static final java.util.concurrent.atomic.AtomicBoolean FABROLIA$FOREIGN_SAVE_LOGGED"));
         assertTrue(hop.contains("instanceof com.axalotl.fabrolia.common.regions.RegionWorkerThread")
                         && hop.contains(".isPhysicalServerThread(this.server)")
                         && hop.contains("this.server.submit(body)")

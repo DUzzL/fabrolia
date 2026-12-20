@@ -10,7 +10,6 @@ import net.minecraft.world.attribute.EnvironmentAttributes;
 import net.minecraft.world.attribute.EnvironmentAttributeSystem;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.item.ItemEntity;
-import net.minecraft.world.level.BlockEventData;
 import net.minecraft.world.phys.Vec3;
 import net.minecraft.world.ticks.ScheduledTick;
 import org.slf4j.Logger;
@@ -43,10 +42,11 @@ import org.slf4j.LoggerFactory;
  * After a save and reload a build can therefore rank differently against another island in
  * the first G that runs the reloaded ticks. The four in-memory copy routes keep the tag.
  *
- * <p>With Main-clock pacing and detector write landing, a slot is a logical game tick. A delayed
- * island can still publish to its original slot while it is open. Closed slots fall back to native
- * IDs. Daylight detectors use inputs Main published for the matching game tick. The legacy wall-slot
- * clock keeps its earlier snapshot and early-reader rules.
+ * <p>Island detectors of one epoch share one input: the last one Main published before the
+ * wall-slot boundary or, when an island reaches the boundary before Main, the live input at that
+ * island's read, which fixes the epoch for its peers. Main never seals a future epoch itself.
+ * The owner never waits. On Main's clock slots and detector epochs count game ticks: a unit of
+ * tick U ranks in slot U, and its detectors read Main's input of the epoch's first tick.
  *
  * <p>Topology. A split fragment, a merge survivor and a new island rank like any island: by
  * round, then phase key. A unit admitted in the slot of its predecessors' last unit is that
@@ -58,12 +58,6 @@ public final class OrderIds {
     public static final boolean ENABLED = Boolean.parseBoolean(System.getProperty("fabrolia.orderIds", "true"));
     private static final boolean SLOT_DETECTORS =
             Boolean.parseBoolean(System.getProperty("fabrolia.orderIdSlotDetectors", "true"));
-    public static final long USE_LEGACY_DETECTOR = -1;
-    public static final long SKIP_DETECTOR = -2;
-
-    private static boolean logicalOrderClock() {
-        return MainClock.ENABLED && LandingGate.DETECTORS;
-    }
 
     static boolean slotDetectors() {
         return SLOT_DETECTORS;
@@ -79,6 +73,20 @@ public final class OrderIds {
     public static final int TAIL = 7;
 
     private static final ThreadLocal<Execution> EXECUTION = ThreadLocal.withInitial(Execution::new);
+
+    /** This thread's execution state. A region worker keeps it in a plain field (the ThreadLocal probe per entity
+     *  tick source cost about 1 % of island worker time); every other thread uses {@link #EXECUTION}. */
+    private static Execution execution() {
+        if (Thread.currentThread() instanceof RegionWorkerThread worker) {
+            Execution execution = (Execution) worker.orderExecution;
+            if (execution == null) {
+                execution = new Execution();
+                worker.orderExecution = execution;
+            }
+            return execution;
+        }
+        return EXECUTION.get();
+    }
 
     public interface IslandAccess {
         IslandState fabrolia$islandOrder();
@@ -102,11 +110,6 @@ public final class OrderIds {
         void fabrolia$setItemOrder(ItemOrderPhase receipt);
     }
 
-    public interface BlockEventAccess {
-        int fabrolia$depthAt(long slot);
-        void fabrolia$setDepth(long slot, int depth);
-    }
-
     public static final class IslandState {
         private final TickOrderKey.Sequence schedule = new TickOrderKey.Sequence();
         private long previousSlot = -1;
@@ -117,6 +120,8 @@ public final class OrderIds {
         private long topologySlot = -1;
         private long topologyRound;
         private OrderIdResolver.Unit unit;
+        // On Main's clock: the game tick the unit ranks and reads detectors in, fixed at admission.
+        private long unitTick;
         private volatile boolean active;
         private volatile boolean parallel;
         private int phase;
@@ -150,10 +155,8 @@ public final class OrderIds {
         }
 
         void admitted(OrderIdResolver.Unit admitted) {
-            if (admitted.slot >= previousSlot) {
-                previousSlot = admitted.slot;
-                previousRound = admitted.repeat;
-            }
+            previousSlot = admitted.slot;
+            previousRound = admitted.repeat;
             sequence++;
             unit = admitted;
         }
@@ -177,7 +180,6 @@ public final class OrderIds {
 
     private static final class Execution {
         ScheduledTick<?> tick;
-        BlockEventData blockEvent;
         DetectorScope detector;
         boolean loading;
         long source = Long.MAX_VALUE;
@@ -247,6 +249,9 @@ public final class OrderIds {
             ? new LandingGate(new LandingGate.ServerEnv(clock)) : null;
 
     public OrderIds() {
+        // Main's published tick belongs to one server: a world opened after another in the same
+        // process (an integrated server) starts from its own game time.
+        MainClock.reset();
         if (landing != null) LandingGate.install(landing);
     }
     // The tick period read at the head of processPacketsAndTick, before queued packets can
@@ -272,7 +277,7 @@ public final class OrderIds {
                 + LandingGate.diagnostics() + CouplingGroups.diagnostics()
                 + CommandState.diagnostics() + BirthClock.diagnostics() + IslandTickUnit.catchUpDiagnostics()
                 + MainClock.diagnostics() + PlayerTickOrder.diagnostics() + FreshBlockEntities.diagnostics()
-                + NewlyTickingChunks.diagnostics();
+                + NewlyTickingChunks.diagnostics() + NetherPortalTransfers.diagnostics();
     }
 
     public static LevelState registerLevel(ServerLevel level) {
@@ -291,7 +296,11 @@ public final class OrderIds {
         if (landing != null) LandingGate.uninstall(landing);
         resolver.stop();
         producer.remove();
-        EXECUTION.remove();
+        if (Thread.currentThread() instanceof RegionWorkerThread worker) {
+            worker.orderExecution = null;
+        } else {
+            EXECUTION.remove();
+        }
     }
 
     /** Physical Main, at the head of processPacketsAndTick. */
@@ -333,14 +342,19 @@ public final class OrderIds {
     }
 
     public void finishWallTick() {
-        if (logicalOrderClock()) {
-            long publishedTick = MainClock.tick();
-            if (publishedTick != Long.MIN_VALUE) resolver.advance(publishedTick);
-            return;
-        }
-        // Close against the wall slot at the end of the frame: an island admits no slot more
-        // than two behind the wall slot it reads, so nothing closed here can still be admitted.
-        resolver.advance(clock.frame().wallSlot(System.nanoTime()));
+        long slot = closingSlot(MainClock.ENABLED, MainClock.tick(), clock.frame(), System.nanoTime());
+        if (slot != Long.MIN_VALUE) resolver.advance(slot);
+    }
+
+    /**
+     * The slot Main closes against at the end of its frame. On Main's clock it is Main's published tick
+     * ({@code Long.MIN_VALUE} before the first publish: nothing closes); a unit of an island that lags
+     * Main by more than two ticks takes the oldest open slot ({@code admissibleSlot}). Otherwise it is the
+     * wall slot: an island admits no slot more than two behind the wall slot it reads, so nothing closed
+     * here can still be admitted.
+     */
+    static long closingSlot(boolean gameTicks, long mainTick, OrderSlotClock.Frame frame, long now) {
+        return gameTicks ? mainTick : frame.wallSlot(now);
     }
 
     private static IslandState state(IslandRegistry.PIsland island) {
@@ -424,7 +438,7 @@ public final class OrderIds {
             LevelState level = ((LevelAccess) island.level).fabrolia$levelOrder();
             var lane = ids.producer.get().get(ids.resolver);
             var unit = ids.admitIsland(island, state, level, lane, startNanos);
-            if (unit.rejected && !logicalOrderClock()) {
+            if (unit.rejected) {
                 // A worker can be paused between choosing a slot and publishing its marker.
                 // Re-read the clock and the floor once. A second late attempt stays native.
                 unit = ids.admitIsland(island, state, level, lane, startNanos);
@@ -437,24 +451,39 @@ public final class OrderIds {
 
     private IslandUnit admitIsland(IslandRegistry.PIsland island, IslandState state, LevelState level,
                                    OrderIdResolver.Lane lane, long startNanos) {
-        boolean logical = logicalOrderClock();
-        long slot;
-        if (logical) {
-            slot = island.domain.unitGameTime;
-        } else {
-            var frame = clock.frame();
-            long deadline = island.nextDeadlineNanos;
-            slot = frame == null ? 0 : frame.islandSlot(state.floor(),
-                    deadline == 0 ? startNanos : deadline, System.nanoTime());
-            slot = resolver.admissibleSlot(slot);
-        }
+        long deadline = island.nextDeadlineNanos;
+        state.unitTick = gameTick(island.domain.unitGameTime, MainClock.tick());
+        long slot = islandSlot(MainClock.ENABLED, clock.frame(), state.floor(), state.unitTick,
+                deadline == 0 ? startNanos : deadline, System.nanoTime());
+        slot = resolver.admissibleSlot(slot);
         var unit = new IslandUnit(slot, level.dimension, island, state.sequence, level.token);
         unit.repeat = state.nextRound(slot);
-        // A topology change can carry a later slot from a predecessor. Leave this unit native
-        // instead of mixing allocations from two game ticks into the same order slot.
-        if (logical && slot < state.floor()) unit.fail();
-        else resolver.admit(lane, unit);
+        resolver.admit(lane, unit);
         return unit;
+    }
+
+    /**
+     * The slot of an island's unit, never before {@code floor}. On Main's clock (the default) a unit takes
+     * its game tick ({@link #gameTick}) as its slot: every island's unit of one tick shares a slot at
+     * whatever wall time it runs, as every block and entity of a tick runs inside Main's tick in vanilla.
+     * The wall grid split one tick of two islands across adjacent slots whenever Main lagged its schedule:
+     * each island clamped the stale deadline to the wall slot of its own start. Islands on their own
+     * clocks keep the wall grid.
+     */
+    static long islandSlot(boolean gameTicks, OrderSlotClock.Frame frame, long floor, long gameTick,
+                           long deadline, long now) {
+        if (gameTicks) return Math.max(floor, gameTick);
+        return frame == null ? 0 : frame.islandSlot(floor, deadline, now);
+    }
+
+    /**
+     * The tick a unit of {@code unitGameTime} ranks and reads detectors in on Main's clock: its own, but
+     * never past Main's published tick. An island Main does not gate (a local sprint) runs ahead of Main;
+     * its units share Main's tick in rounds, as they shared one wall slot, instead of holding slots and
+     * sealing detector epochs Main reaches only later.
+     */
+    static long gameTick(long unitGameTime, long mainTick) {
+        return mainTick == Long.MIN_VALUE ? unitGameTime : Math.min(unitGameTime, mainTick);
     }
 
     /** Called under the existing topology quiesce claims, before the new owners are armed. */
@@ -536,47 +565,25 @@ public final class OrderIds {
     }
 
     public static ScheduledTick<?> enterScheduled(ScheduledTick<?> tick) {
-        Execution execution = EXECUTION.get();
+        Execution execution = execution();
         ScheduledTick<?> previous = execution.tick;
         execution.tick = tick;
         return previous;
     }
 
     public static void leaveScheduled(ScheduledTick<?> previous) {
-        EXECUTION.get().tick = previous;
-    }
-
-    public static BlockEventData enterBlockEvent(BlockEventData event) {
-        Execution execution = EXECUTION.get();
-        BlockEventData previous = execution.blockEvent;
-        execution.blockEvent = event;
-        return previous;
-    }
-
-    public static void leaveBlockEvent(BlockEventData previous) {
-        EXECUTION.get().blockEvent = previous;
-    }
-
-    public static void stampBlockEvent(ServerLevel level, BlockEventData event) {
-        if (!logicalOrderClock()) return;
-        BlockEventData parent = EXECUTION.get().blockEvent;
-        if (parent == null) return;
-        var island = currentIsland(level);
-        if (island == null) return;
-        long slot = state(island).unit.slot;
-        int depth = ((BlockEventAccess) (Object) parent).fabrolia$depthAt(slot);
-        ((BlockEventAccess) (Object) event).fabrolia$setDepth(slot, depth + 1);
+        execution().tick = previous;
     }
 
     public static boolean enterLoad() {
-        Execution execution = EXECUTION.get();
+        Execution execution = execution();
         boolean previous = execution.loading;
         execution.loading = true;
         return previous;
     }
 
     public static void leaveLoad(boolean previous) {
-        EXECUTION.get().loading = previous;
+        execution().loading = previous;
     }
 
     public static void tagScheduled(ServerLevel level, ScheduledTick<?> tick) {
@@ -584,27 +591,17 @@ public final class OrderIds {
         if (island == null) return;
         IslandState state = state(island);
         long slot = state.unit.slot;
-        var execution = EXECUTION.get();
-        ScheduledTick<?> parent = execution.tick;
+        ScheduledTick<?> parent = execution().tick;
         TickOrderKey.Tag parentTag = parent == null ? null : scheduleTag(parent);
         int priority = parent == null ? 0 : parent.priority().ordinal();
         int age = parent == null ? TickOrderKey.MAX_AGE : TickOrderKey.age(slot, parentTag);
         long prefix = TickOrderKey.prefix(slot, state.phase, priority, age);
-        int blockEventDepth = 0;
-        long blockEventSlot = 0;
-        if (execution.blockEvent != null) {
-            blockEventDepth = ((BlockEventAccess) (Object) execution.blockEvent).fabrolia$depthAt(slot);
-            blockEventSlot = slot;
-        } else if (parentTag != null && parentTag.stamp().hasRecentBlockEvent(slot)) {
-            blockEventDepth = parentTag.stamp().blockEventDepth();
-            blockEventSlot = parentTag.stamp().blockEventSlot();
-        }
-        var stamp = new TickOrderKey.Stamp(prefix, state.unit.repeat,
-                state.parallel ? tick.subTickOrder() : 0, blockEventDepth, blockEventSlot);
-        if (!state.parallel) stamp = state.schedule.next(stamp);
         long source = parent == null ? sourceOrder(state) : parent.subTickOrder();
-        ((ScheduledOrderAccess) (Object) tick).fabrolia$setScheduledOrder(
-                new TickOrderKey.Tag(stamp, parentTag == null ? null : parentTag.stamp(), source));
+        int wave = state.phase == BLOCK_EVENTS ? island.eventWave() : 0;
+        var tag = state.parallel
+                ? TickOrderKey.Tag.create(prefix, state.unit.repeat, tick.subTickOrder(), wave, parentTag, source)
+                : state.schedule.next(prefix, state.unit.repeat, wave, parentTag, source);
+        ((ScheduledOrderAccess) (Object) tick).fabrolia$setScheduledOrder(tag);
     }
 
     public static void copyScheduleTag(ScheduledTick<?> source, ScheduledTick<?> target) {
@@ -622,18 +619,18 @@ public final class OrderIds {
         // coordinating a different island outside the joined member body.
         EpochDomain domain = worker.currentRegion == null ? worker.currentDomain : worker.currentRegion.domain;
         if (domain == null || domain.owner == null || state(domain.owner) != state) return Long.MAX_VALUE;
-        return EXECUTION.get().source;
+        return execution().source;
     }
 
     public static long enterSource(long source) {
-        Execution execution = EXECUTION.get();
+        Execution execution = execution();
         long previous = execution.source;
         execution.source = source;
         return previous;
     }
 
     public static void leaveSource(long previous) {
-        EXECUTION.get().source = previous;
+        execution().source = previous;
     }
 
     public static void record(Entity entity, ServerLevel level, int realId) {
@@ -641,7 +638,7 @@ public final class OrderIds {
         // allocations stay on the native ID lane, including normal disk IO.
         var island = currentIsland(level);
         if (island == null) return;
-        Execution execution = EXECUTION.get();
+        Execution execution = execution();
         if (execution.loading) return;
         IslandState state = state(island);
         var unit = state.unit;
@@ -667,9 +664,10 @@ public final class OrderIds {
         ScheduledTick<?> tick = execution.tick;
         TickOrderKey.Tag tag = tick == null ? null : scheduleTag(tick);
         var key = tick == null
-                ? new OrderIdResolver.Key(state.phase, 0, false, sourceOrder(state))
+                ? new OrderIdResolver.Key(state.phase, 0, false,
+                        state.phase == BLOCK_EVENTS ? island.eventWave() : sourceOrder(state))
                 : new OrderIdResolver.Key(state.phase, tick.priority().ordinal(), tag != null,
-                        tag == null ? tick.subTickOrder() : tag.stamp().prefix(), 0, tag);
+                        tag == null ? tick.subTickOrder() : tag.prefix(), 0, tag);
         var frame = TRACE ? ids.clock.frame() : null;
         var trace = frame == null ? null : new OrderIdResolver.AllocationTrace(System.nanoTime(),
                 level.getGameTime(), frame.slot(), frame.serverTick(), island.nextDeadlineNanos);
@@ -699,58 +697,48 @@ public final class OrderIds {
         LevelState state = ((LevelAccess) level).fabrolia$levelOrder();
         DetectorOrderClock clock = state.detector;
         if (clock == null || state.token.closed()) return;
-        long wallTime = IslandClock.wallTime(level);
-        boolean logical = logicalOrderClock();
-        if (logical && DetectorOrderClock.logicalEpoch(wallTime) < 0) return;
-        var frame = logical ? null : of(level.getServer()).clock.frame();
-        if (!logical && frame == null) return;
+        var frame = of(level.getServer()).clock.frame();
+        if (frame == null) return;
+        // Stamp when the inputs are available. A long Main frame may have crossed a boundary.
         var environment = level.environmentAttributes();
         int darkness = level.getSkyDarken();
         // With no positional layer, the sampler ignores the location and
         // uses the same dimension/time inputs as the vanilla positional call.
         float angle = environment.getValue(EnvironmentAttributes.SUN_ANGLE, (Vec3) null, null);
         var inputs = new DetectorOrderClock.Sample(level.getDefaultClockTime(), angle, darkness);
-        if (logical) {
-            clock.publishLogicalFrame(wallTime, inputs);
+        if (MainClock.ENABLED) {
+            // Islands read the epoch of their unit's game tick (detectorEpoch). Main publishes a tick's
+            // inputs here, before it publishes the tick to the islands (LandingGate.levelPublished).
+            clock.publishGameTick(IslandClock.wallTime(level), inputs);
         } else {
-            // Stamp when the inputs are available. A long Main frame may have crossed a boundary.
-            clock.publishMainFrame(frame.wallSlot(System.nanoTime()), frame.slot(), wallTime, inputs);
+            clock.publishMainFrame(frame.wallSlot(System.nanoTime()), frame.slot(), IslandClock.wallTime(level), inputs);
         }
     }
 
     public static long detectorEpoch(ServerLevel level) {
-        var detector = ((LevelAccess) level).fabrolia$levelOrder().detector;
-        if (!SLOT_DETECTORS || detector == null) return USE_LEGACY_DETECTOR;
+        if (!SLOT_DETECTORS || ((LevelAccess) level).fabrolia$levelOrder().detector == null) return -1;
         var island = currentIsland(level);
-        if (island == null) return USE_LEGACY_DETECTOR;
-        var order = state(island);
         // Write landing: this island holds a daylight detector, so it waits for detector samples (W4).
-        if (LandingGate.DETECTORS) order.landing.detectorSeen = island.nextDeadlineNanos;
-        if (logicalOrderClock()) {
-            long epoch = DetectorOrderClock.logicalEpoch(island.domain.unitGameTime);
-            return epoch < 0 ? SKIP_DETECTOR : epoch;
-        }
-        return detector.epochAt(order.unit.slot);
+        if (LandingGate.DETECTORS && island != null) state(island).landing.detectorSeen = island.nextDeadlineNanos;
+        if (island == null) return -1;
+        var detector = ((LevelAccess) level).fabrolia$levelOrder().detector;
+        // The tick fixed at admission: Main may publish while an island it does not gate runs its unit.
+        return detector.epochAt(MainClock.ENABLED ? state(island).unitTick : state(island).unit.slot);
     }
 
     public static DetectorOrderClock.Sample detectorSample(ServerLevel level, long epoch) {
-        var detector = ((LevelAccess) level).fabrolia$levelOrder().detector;
-        return logicalOrderClock() ? detector.logicalSample(epoch) : detector.sample(epoch);
-    }
-
-    public static boolean needsExactDetectorSample() {
-        return logicalOrderClock();
+        return ((LevelAccess) level).fabrolia$levelOrder().detector.sample(epoch);
     }
 
     public static DetectorScope enterDetector(DetectorScope scope) {
-        Execution execution = EXECUTION.get();
+        Execution execution = execution();
         var previous = execution.detector;
         execution.detector = scope;
         return previous;
     }
 
     public static DetectorOrderClock.Sample currentDetector(EnvironmentAttributeSystem environment, BlockPos pos) {
-        DetectorScope scope = EXECUTION.get().detector;
+        DetectorScope scope = execution().detector;
         return scope != null && scope.environment == environment && scope.pos.equals(pos)
                 ? scope.sample : null;
     }

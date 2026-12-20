@@ -42,6 +42,8 @@ public final class IslandScheduledTicks {
 
     private static final Logger LOGGER = LoggerFactory.getLogger("Fabrolia-IslandTicks");
     private static final long HOLD_LOG_INTERVAL_NANOS = 10_000_000_000L;
+    private static final java.util.concurrent.atomic.LongAdder SCHEDULED_HOLDS =
+            new java.util.concurrent.atomic.LongAdder();
     private static final AtomicLong HOLDS_REPORTED = new AtomicLong();
     private static final AtomicLong HOLD_LAST_LOG_NANOS = new AtomicLong();
     /**
@@ -97,10 +99,6 @@ public final class IslandScheduledTicks {
         long holdChunk = Long.MIN_VALUE;
         ScheduledTick<?> holdHead;
         String holdReason;
-        long maxOverdue;
-        long overdueChunk;
-        long dormantRefused;
-        long dormantMaxAge;
 
         PreparedIslandLane(LevelTicksIslandAccess<T> access,
                            BiConsumer<BlockPos, T> ticker,
@@ -179,12 +177,11 @@ public final class IslandScheduledTicks {
                 + " head=" + describeHead(lane.holdHead)
                 + describeChunkReadiness(level, lane.holdChunk)
                 + " -> still holding; the refused leg above is the bug to fix";
-        FlightRecorder.record(message);
         LOGGER.warn("[scheduled-ticks] {}", message);
     }
 
     /** Every input of vanilla's exact check plus the simulation level, so a log
-     *  line says WHICH leg refused (same probe shape as PortalStuckProbe).
+     *  line says WHICH leg refused.
      *
      *  <p>Each leg is read on its own: one unreadable leg must not hide the
      *  others. The loading level is taken from the holder's ticket level, not
@@ -224,14 +221,14 @@ public final class IslandScheduledTicks {
     /** Always-on but flood-safe evidence that a whole unit stayed at the same L. */
     private static void reportHold(ServerLevel level, long islandId, long unitTime,
                                    PreparedIslandLane<?> lane) {
-        FlightRecorder.SCHEDULED_HOLDS.increment();
+        SCHEDULED_HOLDS.increment();
         long now = System.nanoTime();
         while (true) {
             long last = HOLD_LAST_LOG_NANOS.get();
             if (last != 0L && now - last < HOLD_LOG_INTERVAL_NANOS) return;
             if (HOLD_LAST_LOG_NANOS.compareAndSet(last, now)) break;
         }
-        long total = FlightRecorder.SCHEDULED_HOLDS.sum();
+        long total = SCHEDULED_HOLDS.sum();
         long sinceLast = Math.max(0L, total - HOLDS_REPORTED.getAndSet(total));
         String head = describeHead(lane.holdHead);
         String message = "SCHEDULED-HOLD total=" + total + " sinceLast=" + sinceLast
@@ -243,7 +240,6 @@ public final class IslandScheduledTicks {
                 + "," + ChunkPos.getZ(lane.holdChunk) + "]"
                 + " reason=" + lane.holdReason + " head=" + head
                 + describeChunkReadiness(level, lane.holdChunk);
-        FlightRecorder.record(message);
         LOGGER.warn("[scheduled-ticks] {}", message);
     }
 
@@ -284,7 +280,6 @@ public final class IslandScheduledTicks {
         final LevelTicksIslandAccess<T> access;
         final SliceRegistry registry;
         final long clockIsland;
-        final long clockGen;
         final Object state = new Object();
         final ArrayDeque<ScheduledTick<T>> toRun = new ArrayDeque<>();
         final ArrayList<ScheduledTick<T>> alreadyRun = new ArrayList<>();
@@ -292,11 +287,10 @@ public final class IslandScheduledTicks {
                 new ObjectOpenCustomHashSet<>(ScheduledTick.UNIQUE_TICK_HASH);
 
         SliceExecution(LevelTicksIslandAccess<T> access, SliceRegistry registry,
-                       long clockIsland, long clockGen) {
+                       long clockIsland) {
             this.access = access;
             this.registry = registry;
             this.clockIsland = clockIsland;
-            this.clockGen = clockGen;
         }
     }
 
@@ -332,7 +326,7 @@ public final class IslandScheduledTicks {
         SliceRegistry registry = access.fabrolia$sliceRegistry();
         ClockStamp clock = currentClockStamp();
         SliceExecution<T> execution = new SliceExecution<>(
-                access, registry, clock.island, clock.gen);
+                access, registry, clock.island);
         synchronized (registry.membership) {
             registry.active.add(execution);
         }
@@ -379,7 +373,9 @@ public final class IslandScheduledTicks {
         Lock write = registry.visibility.writeLock();
         write.lock();
         try {
-            synchronized (access.fabrolia$tickLock()) {
+            TickStripes stripes = access.fabrolia$tickStripes();
+            int[] held = stripes.lockAll();
+            try {
                 for (SliceExecution<?> raw : registry.active) {
                     SliceExecution lane = raw;
                     synchronized (lane.state) {
@@ -390,6 +386,8 @@ public final class IslandScheduledTicks {
                     }
                 }
                 vanillaClear.run();
+            } finally {
+                stripes.unlock(held);
             }
         } finally {
             write.unlock();
@@ -413,7 +411,9 @@ public final class IslandScheduledTicks {
         Lock write = registry.visibility.writeLock();
         write.lock();
         try {
-            synchronized (sourceAccess.fabrolia$tickLock()) {
+            TickStripes sourceStripes = sourceAccess.fabrolia$tickStripes();
+            int[] sourceHeld = sourceStripes.lockAll();
+            try {
                 // Vanilla category order: already-run, pending, durable. The
                 // custom queues are replicas of the first two categories.
                 for (ScheduledTick<T> tick
@@ -471,6 +471,8 @@ public final class IslandScheduledTicks {
                         }
                     }
                 }
+            } finally {
+                sourceStripes.unlock(sourceHeld);
             }
         } finally {
             write.unlock();
@@ -725,15 +727,13 @@ public final class IslandScheduledTicks {
         if (d.owner != null) clearHoldStreak(d.owner);
 
         runCollectedIslandLane(block, blockExecution);
-        RegionScheduler.runSuccessBodyIfHealthy(
-                () -> applyLaneDiagnosticsSafely(rs, d, unitTime, block));
 
         // Vanilla lane timing: collect fluid only AFTER every block handler.
         // It uses the ordinary exact predicate/refusal skip and can therefore
         // see delay-0 fluid ticks scheduled by the block lane. Fluid never
         // defers an already-partially-executed island unit.
         runVanillaIslandLane(rs, d, unitTime, rs.fluidTicksAccess, rs.fluidTicker,
-                new AtomicInteger(65536), false);
+                new AtomicInteger(65536));
         return true;
     }
 
@@ -767,18 +767,14 @@ public final class IslandScheduledTicks {
     private static void runVanillaIslandLane(
             RegionizedServer rs, EpochDomain d, long unitTime,
             Object accessObj, java.util.function.BiConsumer tickerRaw,
-            AtomicInteger budget, boolean blockLane) {
+            AtomicInteger budget) {
         if (accessObj == null || tickerRaw == null) return;
         LevelTicksIslandAccess access = (LevelTicksIslandAccess) accessObj;
         Long2LongMap nextTick = access.fabrolia$nextTickForContainer();
         if (nextTick.isEmpty()) return;
         LongArrayList due = discoverIslandDueChunks(rs, d, unitTime, access, nextTick, true);
         if (due == null) return;
-        PreparedIslandLane lane = new PreparedIslandLane(
-                access, tickerRaw, budget, blockLane, due);
-        runSlice(access, due, unitTime, budget, tickerRaw, lane, NewlyTickingChunks.ofOrNull(rs.level));
-        RegionScheduler.runSuccessBodyIfHealthy(
-                () -> applyLaneDiagnosticsSafely(rs, d, unitTime, lane));
+        runSlice(access, due, unitTime, budget, tickerRaw, NewlyTickingChunks.ofOrNull(rs.level));
     }
 
     @SuppressWarnings({"rawtypes"})
@@ -1062,11 +1058,6 @@ public final class IslandScheduledTicks {
             }
             if (exact) {
                 lane.prepared.add(new PreparedChunk<>(chunkPos, container, peek, true));
-                long overdue = gameTime - peek.triggerTick();
-                if (overdue > 32 && overdue > lane.maxOverdue) {
-                    lane.maxOverdue = overdue;
-                    lane.overdueChunk = chunkPos;
-                }
                 continue;
             }
             lane.prepared.add(new PreparedChunk<>(chunkPos, container, peek, false));
@@ -1080,12 +1071,6 @@ public final class IslandScheduledTicks {
             if (decision == ScheduledTickIslandAdmission.Decision.HOLD) {
                 markHold(lane, chunkPos, peek,
                         "pulse-sensitive-exact-refusal/dm-true");
-            } else {
-                long overdue = gameTime - peek.triggerTick();
-                if (overdue > 32) {
-                    lane.dormantRefused++;
-                    lane.dormantMaxAge = Math.max(lane.dormantMaxAge, overdue);
-                }
             }
             // DORMANT retains only this refused container as vanilla does.
             // HOLD is reserved for a due pulse-sensitive tick: the caller runs
@@ -1147,10 +1132,16 @@ public final class IslandScheduledTicks {
         Lock read = registry.visibility.readLock();
         read.lock();
         try {
-        // Global order is visibility -> scheduler structural lock -> slice
+        // Global order is visibility -> scheduler stripes (ascending) -> slice
         // state -> container. clear/copy use the same prefix with the write
-        // side, so a queued writer cannot form read<->tickLock AB-BA here.
-        synchronized (lane.access.fabrolia$tickLock()) {
+        // side, so a queued writer cannot form read<->stripe AB-BA here. The
+        // stripes of every prepared chunk stay held from validation through
+        // collection: no head of a container in the drain heap may move.
+        TickStripes stripes = lane.access.fabrolia$tickStripes();
+        PreparedIslandLane<?> preparedLane = lane;
+        int[] held = stripes.lockSorted(preparedLane.prepared.size(),
+                i -> ((PreparedChunk<?>) preparedLane.prepared.get((int) i)).chunkPos);
+        try {
             try {
                 if (!validatePreparedIslandLane(lane, gameTime)) {
                     return null;
@@ -1169,6 +1160,8 @@ public final class IslandScheduledTicks {
                 FailStops.<RuntimeException>rethrow(failure);
                 return null;
             }
+        } finally {
+            stripes.unlock(held);
         }
         } finally {
             read.unlock();
@@ -1176,7 +1169,7 @@ public final class IslandScheduledTicks {
     }
 
     /** Mandatory failure cleanup for the prepare -> detach -> collect
-     *  transaction. The caller still owns fabrolia$tickLock. */
+     *  transaction. The caller still holds the stripes of every prepared chunk. */
     @SuppressWarnings({"unchecked", "rawtypes"})
     private static Throwable reindexPreparedLaneAfterFailure(
             PreparedIslandLane<?> rawLane, Throwable primary) {
@@ -1204,65 +1197,6 @@ public final class IslandScheduledTicks {
         return failure;
     }
 
-    /** Apply overdue/dormant diagnostic state only after the lane's scheduler
-     *  state is safe. Same-L rejected attempts must not look completed. */
-    @SuppressWarnings({"unchecked", "rawtypes"})
-    private static void applyPreparedDiagnostics(RegionizedServer rs, EpochDomain d,
-                                                 long unitTime,
-                                                 PreparedIslandLane<?> rawLane) {
-        PreparedIslandLane lane = rawLane;
-        if (lane.access == null || lane.dueChunks == null) return;
-        if (lane.dormantRefused > 0) {
-            FlightRecorder.DORMANT_REFUSED.add(lane.dormantRefused);
-            FlightRecorder.noteDormantAge(lane.dormantMaxAge);
-        }
-        if (lane.maxOverdue <= 32) {
-            if (lane.blockLane) { d.overdueStreakB = 0; d.overdueStreakChunkB = 0; }
-            else { d.overdueStreakF = 0; d.overdueStreakChunkF = 0; }
-            return;
-        }
-
-        boolean stuck;
-        if (lane.blockLane) {
-            stuck = d.overdueStreakChunkB == lane.overdueChunk && ++d.overdueStreakB >= 3;
-            if (d.overdueStreakChunkB != lane.overdueChunk) {
-                d.overdueStreakChunkB = lane.overdueChunk;
-                d.overdueStreakB = 1;
-            }
-        } else {
-            stuck = d.overdueStreakChunkF == lane.overdueChunk && ++d.overdueStreakF >= 3;
-            if (d.overdueStreakChunkF != lane.overdueChunk) {
-                d.overdueStreakChunkF = lane.overdueChunk;
-                d.overdueStreakF = 1;
-            }
-        }
-        String dim = rs.level.dimension().identifier().toString();
-        if (FlightRecorder.DEBUG) {
-            FlightRecorder.record("OVERDUE-BURST " + dim + " island#"
-                    + (d.owner != null ? d.owner.id : -1) + " L=" + unitTime
-                    + " maxOverdue=" + lane.maxOverdue
-                    + " dueContainers=" + (lane.dueChunks == null ? 0 : lane.dueChunks.size())
-                    + " lane=" + (lane.blockLane ? "block" : "fluid"));
-            Object cObj = lane.access.fabrolia$allContainers().get(lane.overdueChunk);
-            if (stuck && cObj instanceof LevelChunkTicks<?> c) {
-                ScheduledTick<?> h = c.peek();
-                FlightRecorder.record("OVERDUE-CONTAINER " + dim
-                        + " chunk=[" + ChunkPos.getX(lane.overdueChunk)
-                        + "," + ChunkPos.getZ(lane.overdueChunk) + "]"
-                        + " island#" + (d.owner != null ? d.owner.id : -1)
-                        + " count=" + c.count() + " L=" + unitTime
-                        + " head=" + describeHead(h)
-                        + " overdue=" + lane.maxOverdue
-                        + " lane=" + (lane.blockLane ? "block" : "fluid"));
-            }
-        }
-        if (stuck) {
-            FlightRecorder.dump("TICKABLE container stuck overdue " + lane.maxOverdue
-                    + " ticks across 3+ consecutive completed units on island#"
-                    + (d.owner != null ? d.owner.id : -1) + " (" + dim + ")");
-        }
-    }
-
     /** Drain the committed block frontier into a local handler queue. This
      *  also restores every leftover nextTick index. */
     @SuppressWarnings({"unchecked", "rawtypes"})
@@ -1280,47 +1214,6 @@ public final class IslandScheduledTicks {
         PreparedIslandLane lane = rawLane;
         if (lane.access == null || lane.dueChunks == null) return;
         runCollectedSlice((SliceExecution) rawExecution, lane.ticker);
-    }
-
-    /** Budget diagnostics run only after this lane's scheduler state is safe. */
-    @SuppressWarnings({"rawtypes"})
-    private static void applyBudgetDiagnostics(RegionizedServer rs, EpochDomain d,
-                                               long unitTime,
-                                               PreparedIslandLane<?> lane) {
-        if (lane.access == null || lane.dueChunks == null) return;
-        if (lane.budget.get() <= 0) {
-            FlightRecorder.record("BUDGET-EXHAUSTED " + rs.level.dimension().identifier()
-                    + " island#" + (d.owner != null ? d.owner.id : -1)
-                    + " L=" + unitTime + " lane=" + (lane.blockLane ? "block" : "fluid")
-                    + " dueContainers=" + lane.dueChunks.size());
-            if (++d.budgetExhaustStreak >= 5) {
-                d.budgetExhaustStreak = 0;
-                FlightRecorder.dump("budget exhausted 5+ consecutive units on island#"
-                        + (d.owner != null ? d.owner.id : -1)
-                        + " (" + rs.level.dimension().identifier()
-                        + ") — fresh machine ticks are being starved behind a backlog");
-            }
-        } else {
-            d.budgetExhaustStreak = 0;
-        }
-    }
-
-    /** Diagnostics are observational: they cannot strand a collected queue or
-     *  mask a scheduled handler failure. */
-    private static void applyLaneDiagnosticsSafely(
-            RegionizedServer rs, EpochDomain d, long unitTime,
-            PreparedIslandLane<?> lane) {
-        try {
-            applyPreparedDiagnostics(rs, d, unitTime, lane);
-            applyBudgetDiagnostics(rs, d, unitTime, lane);
-        } catch (Throwable diagnostic) {
-            try {
-                LOGGER.error("[scheduled-ticks] post-lane diagnostic failed (contained)",
-                        diagnostic);
-            } catch (Throwable ignored) {
-                // Simulation state is already safe; diagnostics stay optional.
-            }
-        }
     }
 
     @SuppressWarnings({"unchecked", "rawtypes"})
@@ -1388,15 +1281,14 @@ public final class IslandScheduledTicks {
     private static <T> void runSlice(LevelTicksIslandAccess<T> access, LongArrayList dueChunks,
                                      long gameTime, AtomicInteger budget,
                                      BiConsumer<BlockPos, T> ticker) {
-        runSlice(access, dueChunks, gameTime, budget, ticker, null, null);
+        runSlice(access, dueChunks, gameTime, budget, ticker, null);
     }
 
-    /** Ordinary slice with optional post-safe-state island diagnostics. {@code stamps} (island lanes only; null on
-     *  Main) refuses a chunk below its scheduled-tick stamp as vanilla's tick check does (FIX11 26.4 step 6). */
+    /** Ordinary slice. {@code stamps} (island lanes only; null on Main) refuses
+     *  a chunk below its scheduled-tick stamp as vanilla's tick check does (FIX11 26.4 step 6). */
     private static <T> void runSlice(LevelTicksIslandAccess<T> access, LongArrayList dueChunks,
                                      long gameTime, AtomicInteger budget,
                                      BiConsumer<BlockPos, T> ticker,
-                                     PreparedIslandLane<T> diagnostics,
                                      NewlyTickingChunks stamps) {
         RegionScheduler.throwWorkerFailureIfAny();
         SliceRegistry registry = access.fabrolia$sliceRegistry();
@@ -1404,9 +1296,9 @@ public final class IslandScheduledTicks {
         LongPredicate tickCheck = access.fabrolia$tickCheck();
         ArrayList<PreparedChunk<T>> prepared = new ArrayList<>(dueChunks.size());
 
-        // Phase 1 is read-only and deliberately outside tickLock. tickCheck may
+        // Phase 1 is read-only and deliberately outside the stripes. tickCheck may
         // enter chunk-holder readiness paths whose publication side later
-        // takes tickLock; putting the predicate under that lock recreates the
+        // takes a stripe; putting the predicate under it recreates the
         // documented holder<->tickLock inversion.
         for (int i = 0, n = dueChunks.size(); i < n; i++) {
             long chunkPos = dueChunks.getLong(i);
@@ -1421,26 +1313,7 @@ public final class IslandScheduledTicks {
             } else {
                 boolean exact = tickCheck.test(chunkPos)
                         && (stamps == null || stamps.schedTicksAt(chunkPos, gameTime));
-                if (exact) {
-                    prepared.add(new PreparedChunk<>(chunkPos, container, peek, true));
-                    if (diagnostics != null) {
-                        long overdue = gameTime - peek.triggerTick();
-                        if (overdue > 32 && overdue > diagnostics.maxOverdue) {
-                            diagnostics.maxOverdue = overdue;
-                            diagnostics.overdueChunk = chunkPos;
-                        }
-                    }
-                } else {
-                    prepared.add(new PreparedChunk<>(chunkPos, container, peek, false));
-                    if (diagnostics != null) {
-                        long overdue = gameTime - peek.triggerTick();
-                        if (overdue > 32) {
-                            diagnostics.dormantRefused++;
-                            diagnostics.dormantMaxAge = Math.max(
-                                    diagnostics.dormantMaxAge, overdue);
-                        }
-                    }
-                }
+                prepared.add(new PreparedChunk<>(chunkPos, container, peek, exact));
             }
         }
 
@@ -1452,7 +1325,9 @@ public final class IslandScheduledTicks {
         Lock read = registry.visibility.readLock();
         read.lock();
         try {
-        synchronized (access.fabrolia$tickLock()) {
+        TickStripes stripes = access.fabrolia$tickStripes();
+        int[] held = stripes.lockSorted(prepared.size(), i -> prepared.get((int) i).chunkPos);
+        try {
         Long2LongMap nextTick = access.fabrolia$nextTickForContainer();
         PriorityQueue<LevelChunkTicks<T>> containersToTick =
                 new PriorityQueue<>(containerOrder());
@@ -1473,7 +1348,7 @@ public final class IslandScheduledTicks {
             }
         }
 
-        // collectSlice re-enters visibility READ safely; tickLock is reentrant.
+        // collectSlice re-enters visibility READ safely; it takes no stripe.
         // Both remain held until every selected stable head is published in the
         // SliceExecution or failure cleanup has restored/re-indexed it.
         execution = collectSlice(access, containersToTick, gameTime, budget);
@@ -1489,6 +1364,8 @@ public final class IslandScheduledTicks {
             FailStops.<RuntimeException>rethrow(failure);
             return;
         }
+        } finally {
+            stripes.unlock(held);
         }
         } finally {
             read.unlock();
@@ -1500,7 +1377,7 @@ public final class IslandScheduledTicks {
     }
 
     /** Mandatory index repair for every failure between ordinary commit and
-     * published collection. Caller holds fabrolia$tickLock. */
+     * published collection. Caller holds the stripes of every prepared chunk. */
     private static <T> Throwable reindexOrdinaryPreparedAfterFailure(
             LevelTicksIslandAccess<T> access,
             List<PreparedChunk<T>> prepared,
@@ -1629,10 +1506,10 @@ public final class IslandScheduledTicks {
             // queue even though no vanilla ticker body entered.
             failure = RegionScheduler.publishFatalAndSelectWinner(thrown);
             if (execution != null) {
-                synchronized (access.fabrolia$tickLock()) {
-                    synchronized (execution.state) {
-                        failure = restoreUnenteredCollected(access, execution, failure);
-                    }
+                // The caller (block-lane commit or ordinary slice) holds the
+                // stripes of every collected chunk; restore checks each one.
+                synchronized (execution.state) {
+                    failure = restoreUnenteredCollected(access, execution, failure);
                 }
             }
             failure = reindexUnfinishedContainers(
@@ -1685,10 +1562,16 @@ public final class IslandScheduledTicks {
         read.lock();
         try {
             if (failure != null) {
-                synchronized (access.fabrolia$tickLock()) {
+                // Handlers run with no stripe held; the unentered suffix may span
+                // any collected chunk, so take the whole lane in order.
+                TickStripes stripes = access.fabrolia$tickStripes();
+                int[] held = stripes.lockAll();
+                try {
                     synchronized (execution.state) {
                         failure = restoreUnenteredCollected(access, execution, failure);
                     }
+                } finally {
+                    stripes.unlock(held);
                 }
             }
             try {
@@ -1780,6 +1663,7 @@ public final class IslandScheduledTicks {
                     continue;
                 }
                 LevelChunkTicks<T> container = (LevelChunkTicks<T>) raw;
+                access.fabrolia$tickStripes().requireHeld(chunkKey);
                 synchronized (container) {
                     TickDomains.restoreAccepted(container, tick);
                 }
@@ -1815,20 +1699,21 @@ public final class IslandScheduledTicks {
         try {
             java.util.IdentityHashMap<LevelChunkTicks<T>, Boolean> seen =
                     new java.util.IdentityHashMap<>();
-            synchronized (access.fabrolia$tickLock()) {
-                if (active != null) seen.put(active, Boolean.TRUE);
-                for (LevelChunkTicks<T> container : remaining) {
-                    seen.put(container, Boolean.TRUE);
+            // The caller holds the stripes of every container of the drain heap.
+            if (active != null) seen.put(active, Boolean.TRUE);
+            for (LevelChunkTicks<T> container : remaining) {
+                seen.put(container, Boolean.TRUE);
+            }
+            Long2LongMap nextTick = access.fabrolia$nextTickForContainer();
+            for (LevelChunkTicks<T> container : seen.keySet()) {
+                ScheduledTick<T> head;
+                synchronized (container) {
+                    head = container.peek();
                 }
-                Long2LongMap nextTick = access.fabrolia$nextTickForContainer();
-                for (LevelChunkTicks<T> container : seen.keySet()) {
-                    ScheduledTick<T> head;
-                    synchronized (container) {
-                        head = container.peek();
-                    }
-                    if (head != null) {
-                        nextTick.put(ChunkPos.pack(head.pos()), head.triggerTick());
-                    }
+                if (head != null) {
+                    long chunkKey = ChunkPos.pack(head.pos());
+                    access.fabrolia$tickStripes().requireHeld(chunkKey);
+                    nextTick.put(chunkKey, head.triggerTick());
                 }
             }
         } catch (Throwable cleanup) {
@@ -1839,33 +1724,5 @@ public final class IslandScheduledTicks {
 
     private static void rethrowIfPresent(Throwable failure) {
         if (failure != null) FailStops.<RuntimeException>rethrow(failure);
-    }
-
-    /** Island of a chunk via the LIVE region map; freshly-populated (post-rebuild)
-     *  chunks join their single adjacent island (two are impossible — separation
-     *  invariant). The hot partition paths now use the equivalent
-     *  {@link RegionizedServer#islandForCell} table (rebuilt at tick HEAD together
-     *  with the islands — this method is its reference semantics). Kept public for
-     *  external callers and for contexts where the table may be stale. */
-    public static int islandOfChunk(RegionizedServer rs, long chunkPos) {
-        ThreadedRegionizer regionizer = rs.regionizer();
-        long gridKey = regionizer.grid.keyFor(chunkPos);
-        Region r = regionizer.peekByGridKey(gridKey);
-        if (r != null && r.islandId >= 0) {
-            return r.islandId;
-        }
-        int rx = (int) gridKey;
-        int rz = (int) (gridKey >>> 32);
-        for (int dx = -1; dx <= 1; dx++) {
-            for (int dz = -1; dz <= 1; dz++) {
-                if (dx == 0 && dz == 0) continue;
-                long key = ((rx + dx) & 0xFFFFFFFFL) | (((long) (rz + dz) & 0xFFFFFFFFL) << 32);
-                Region nb = regionizer.peekByGridKey(key);
-                if (nb != null && nb.islandId >= 0) {
-                    return nb.islandId;
-                }
-            }
-        }
-        return -1;
     }
 }

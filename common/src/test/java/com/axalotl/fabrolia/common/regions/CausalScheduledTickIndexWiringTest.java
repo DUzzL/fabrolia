@@ -1,11 +1,8 @@
 package com.axalotl.fabrolia.common.regions;
 
-import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
 
-import java.nio.file.Files;
-import java.nio.file.Path;
-import java.nio.file.Paths;
+import com.axalotl.fabrolia.common.testsupport.TestSources;
 
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -15,7 +12,7 @@ class CausalScheduledTickIndexWiringTest {
 
     @Test
     void hintIsMonotonicAndCoversPackedAndRuntimeSchedules() throws Exception {
-        String mixin = source("common/src/main/java/com/axalotl/fabrolia/common/mixin/world/LevelChunkTicksMixin.java");
+        String mixin = TestSources.repoSourceOrSkip("common/src/main/java/com/axalotl/fabrolia/common/mixin/world/LevelChunkTicksMixin.java");
         int field = mixin.indexOf("fabrolia$mayContainPulseSensitiveTick;");
         int packed = mixin.indexOf("fabrolia$indexPackedPulseTicks", field);
         int packedType = mixin.indexOf(
@@ -31,8 +28,7 @@ class CausalScheduledTickIndexWiringTest {
         assertFalse(mixin.contains("WrapMethod(method = \"schedule\")"),
                 "do not add a second allocation-bearing wrapper to the terrain schedule hot path");
 
-        String levelTicks = source(
-                "common/src/main/java/com/axalotl/fabrolia/common/mixin/world/LevelTicksMixin.java");
+        String levelTicks = TestSources.repoSourceOrSkip("common/src/main/java/com/axalotl/fabrolia/common/mixin/world/LevelTicksMixin.java");
         int schedule = levelTicks.indexOf("void fabrolia$syncSchedule");
         int rebase = levelTicks.indexOf("rebaseScheduledTick", schedule);
         int scheduleType = levelTicks.indexOf("requiresPulseCoherence(tick.type())", rebase);
@@ -48,8 +44,7 @@ class CausalScheduledTickIndexWiringTest {
 
     @Test
     void predicateCoversEveryVanillaStatefulScheduledRedstoneFamily() throws Exception {
-        String policy = source(
-                "common/src/main/java/com/axalotl/fabrolia/common/regions/ScheduledTickIslandAdmission.java");
+        String policy = TestSources.repoSourceOrSkip("common/src/main/java/com/axalotl/fabrolia/common/regions/ScheduledTickIslandAdmission.java");
         for (String type : new String[]{
                 "DiodeBlock", "ObserverBlock", "RedstoneTorchBlock",
                 "DetectorRailBlock", "DispenserBlock", "CrafterBlock",
@@ -64,15 +59,5 @@ class CausalScheduledTickIndexWiringTest {
         assertFalse(policy.contains("type instanceof LeavesBlock")
                         || policy.contains("type instanceof FallingBlock"),
                 "terrain publication storms must stay on vanilla per-container refusal");
-    }
-
-    private static String source(String relative) throws Exception {
-        Path root = Paths.get("").toAbsolutePath();
-        for (int i = 0; i < 6 && root != null; i++, root = root.getParent()) {
-            Path file = root.resolve(relative);
-            if (Files.isRegularFile(file)) return Files.readString(file);
-        }
-        Assumptions.assumeTrue(false, relative + " not found");
-        return "";
     }
 }

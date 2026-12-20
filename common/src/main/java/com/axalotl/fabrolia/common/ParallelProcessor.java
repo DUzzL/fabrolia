@@ -38,7 +38,6 @@ import java.util.concurrent.locks.LockSupport;
 
 import static com.axalotl.fabrolia.common.utils.TickStats.*;
 import com.axalotl.fabrolia.common.parallelised.advancement.AdvancementBuffer;
-import com.axalotl.fabrolia.common.regions.RegionViz;
 import com.axalotl.fabrolia.common.regions.RegionScheduler;
 import com.axalotl.fabrolia.common.regions.FailStops;
 
@@ -63,19 +62,6 @@ public final class ParallelProcessor {
          */
         default boolean fabrolia$mayBePortalCaptured() { return true; }
         default void fabrolia$setPortalCaptured(boolean captured) {}
-
-        /** task #26 stuck-in-portal probe: {@code System.nanoTime()} of this
-         *  entity's most recent tick (setOldPosAndRot head), so `regions debug
-         *  portalstuck` can tell a still-ticking-but-physically-trapped cart
-         *  (ms-ago ≈ one epoch) from a stranded/unticked one (ms-ago large).
-         *  Wall-clock nanos, NOT game-time — immune to the island-L-vs-wall
-         *  offset that would make a healthy island-driven cart look stalled.
-         *  0 = never ticked. One volatile write per entity tick. */
-        default long fabrolia$lastTickNanos() { return 0L; }
-
-        /** task #26 stuck-in-portal probe: portal cooldown + portalProcess
-         *  entry/expiry, the "portal-entry state" discriminator. */
-        default String fabrolia$portalStateInfo() { return "?"; }
 
         EntityTickLease fabrolia$tickLease();
         default boolean fabrolia$tryBeginTick() { return fabrolia$tickLease().tryBegin(); }
@@ -266,10 +252,6 @@ public final class ParallelProcessor {
         // this epoch) must land same-tick — a leftover here would slide a
         // phase or race next tick's island slices on main.
         RegionScheduler.runSuccessBodyIfHealthy(RegionScheduler::drainMainSafeNow);
-        // Region-boundary debug particles (/fabrolia regions show). One isEmpty check when off.
-        if (!RegionViz.isEmpty()) {
-            RegionScheduler.runSuccessBodyIfHealthy(RegionViz::tick);
-        }
         // Success-only publication: an advancement/portal/arrival/main-safe
         // tail failure is part of this batch and may not consume a recording
         // slot or report the partial turn as completed.
@@ -778,7 +760,10 @@ public final class ParallelProcessor {
     private static void tickVanillaGuarded(ServerLevel world, Entity entity, boolean fabrolia,
                                            Runnable guardedBody) {
         if (((TickGuard) entity).fabrolia$tickLease().isArrivalPending()) return;
-        long start = System.nanoTime();
+        // Only a recording reads the clock: on macOS every nanoTime call CASes
+        // one JVM-wide word, so concurrent workers stall each other on it.
+        boolean recording = RECORDING_TICKS_LEFT.get() > 0;
+        long start = recording ? System.nanoTime() : 0L;
         boolean prevInTick = IN_ENTITY_TICK.get();
         IN_ENTITY_TICK.set(Boolean.TRUE);
         Throwable failure = null;
@@ -802,7 +787,7 @@ public final class ParallelProcessor {
             }
             if (failure == null) {
                 try {
-                    if (RECORDING_TICKS_LEFT.get() > 0) {
+                    if (recording && RECORDING_TICKS_LEFT.get() > 0) {
                         commitTickMetrics(entity.getType(), fabrolia,
                                 System.nanoTime() - start);
                     } else {

@@ -55,6 +55,15 @@ public final class ClockTrace {
                 w, us(oldDeadline), us(newDeadline), missed, us(island.lagNanos));
     }
 
+    /** An island unit that held at {@code l}: on its open halo frontier for Main's pending rebuild, or in the
+     *  scheduled-tick preflight. */
+    static void held(IslandRegistry.PIsland island, long l, boolean frontier) {
+        if (!take()) return;
+        ServerLevel level = island.level;
+        LOGGER.info("CT hold t={} dim={} island={} L={} frontier={}", us(System.nanoTime()),
+                level == null ? "?" : level.dimension().identifier(), island.id, l, frontier);
+    }
+
     /** Main runs a routed island body (a routed command, plain or leased) bound to its island's L. */
     static void routed(long ownerTime, long island, String command) {
         if (!take()) return;
@@ -73,12 +82,30 @@ public final class ClockTrace {
                 server == null ? -1 : server.getTickCount(), player.isDeadOrDying());
     }
 
+    /** A purge pass kept a ticket whose chunk still loads ({@code IslandTicketSteps.waitsForLoad}). */
+    public static void ticketAwaitsLoad(ServerLevel level, net.minecraft.server.level.TicketType type, long chunkPos) {
+        if (!take()) return;
+        MinecraftServer server = RegionScheduler.getServer();
+        LOGGER.info("CT ticket-load t={} dim={} type={} chunk={},{} G={}", us(System.nanoTime()),
+                level.dimension().identifier(), net.minecraft.core.registries.BuiltInRegistries.TICKET_TYPE.getKey(type),
+                net.minecraft.world.level.ChunkPos.getX(chunkPos), net.minecraft.world.level.ChunkPos.getZ(chunkPos),
+                server == null ? -1 : server.getTickCount());
+    }
+
     /** A Main edge: the {@code #tick} head, the connection tick, a publish. */
     public static void mainEdge(String edge) {
         if (!take()) return;
         MinecraftServer server = RegionScheduler.getServer();
         LOGGER.info("CT main t={} edge={} mainTick={} G={}", us(System.nanoTime()), edge, MainClock.tick(),
                 server == null ? -1 : server.getTickCount());
+    }
+
+    /** A Main edge with a duration in µs: the end of the lead wait, or a call nested in it. */
+    static void mainSpan(String edge, long nanos) {
+        if (!take()) return;
+        MinecraftServer server = RegionScheduler.getServer();
+        LOGGER.info("CT main t={} edge={} dt={} mainTick={} G={}", us(System.nanoTime()), edge, nanos / 1_000L,
+                MainClock.tick(), server == null ? -1 : server.getTickCount());
     }
 
     /** A lifecycle mutation of an A5 player on Main (routed tp, kill, dimension change). */
@@ -216,6 +243,17 @@ public final class ClockTrace {
                         + " mainBehindUs={}", us(now), level == null ? "?" : level.dimension().identifier(), island.id,
                 cls, island.logicalTick, level == null ? -1L : IslandClock.wallTime(level), us(boundary), us(next),
                 us(started), MainClock.tick(), server == null ? 0L : us(now - server.getNextTickTime()));
+    }
+
+    /** A Nether portal body ran: its source tick, the tick its destination islands had to have run,
+     *  the lowest tick they had, Main's tick and how long the body waited for them. */
+    static void netherBody(ServerLevel source, long sourceTick, long through, long destinationTick, long waitedNanos,
+                           boolean bounded, boolean denied) {
+        if (!take()) return;
+        LOGGER.info("CT nether t={} from={} S={} through={} D={} mainTick={} waitedUs={} bounded={} denied={}",
+                us(System.nanoTime()), source.dimension().identifier(), sourceTick,
+                through == Long.MIN_VALUE ? "-" : String.valueOf(through), destinationTick, MainClock.tick(),
+                us(waitedNanos), bounded, denied);
     }
 
     static void fence(String edge) {
