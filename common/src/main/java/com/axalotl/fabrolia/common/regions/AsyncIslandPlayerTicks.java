@@ -7276,7 +7276,14 @@ public final class AsyncIslandPlayerTicks {
         private boolean waitsForLifecycleBody(boolean fromQueue) {
             synchronized (state) {
                 if (state.lifecycleMutationBodyDepth == 0) return false;
-                if (fromQueue) state.parkedCloser = this;
+                if (fromQueue) {
+                    if (state.parkedCloser != null && state.parkedCloser != this) {
+                        // Overwriting would drop a closer and freeze its player silently.
+                        throw new IllegalStateException(
+                                "A5 a second Main handoff continuation parked behind one lifecycle body");
+                    }
+                    state.parkedCloser = this;
+                }
             }
             HANDOFF_BODY_WAITS.increment();
             return true;
