@@ -103,6 +103,61 @@ class TransferredLateHandoffRaceTest {
         }
     }
 
+    /**
+     * Owner crash 2026-12-19: a mob killed an island player (a lifecycle body on the
+     * player's region worker) while Main ran the player's already accepted Main handoff.
+     * The continuation must wait for the body's end instead of failing the server: it
+     * stays accepted, parks on the player state, and the body's depth-zero edge queues it
+     * again.
+     */
+    @Test
+    void aCloserMainPollsDuringALifecycleBodyWaitsForItsEnd() throws Exception {
+        try (Fixture f = new Fixture()) {
+            AsyncIslandPlayerTicks.PendingLate pending = f.lateRunningAfterSoftCutBetweenHalves();
+            f.completeRealLateSuccess(pending, true);
+            assertEquals(1, f.tasks.size());
+            Object closer = get(TickTask.class, f.tasks.peek(), "runnable");
+            AsyncIslandPlayerTicks.LifecycleBodyToken token = f.beginBody();
+
+            f.tasks.poll().run();
+
+            assertEquals(IslandPlayerTurnSession.Phase.MAIN_HANDOFF, f.state.session.view().phase());
+            assertTrue(f.tasks.isEmpty(), "the consumed task is parked, not queued again yet");
+            assertEquals("ACCEPTED", invokeOn(closer, "executionStateName"));
+            assertSame(closer, f.state.parkedCloser);
+
+            assertNull(AsyncIslandPlayerTicks.finishLifecycleMutationBody(token, null));
+
+            assertNull(f.state.parkedCloser);
+            assertEquals(1, f.tasks.size(), "the depth-zero edge queues the closer again");
+            assertSame(closer, get(TickTask.class, f.tasks.peek(), "runnable"));
+            assertEquals("ACCEPTED", invokeOn(closer, "executionStateName"));
+        }
+    }
+
+    /** An early landing during a body leaves the queued task as the one ticket. */
+    @Test
+    void anEarlyLandingDuringALifecycleBodyLeavesTheQueuedTask() throws Exception {
+        try (Fixture f = new Fixture()) {
+            AsyncIslandPlayerTicks.PendingLate pending = f.lateRunningAfterSoftCutBetweenHalves();
+            f.completeRealLateSuccess(pending, true);
+            Object closer = get(TickTask.class, f.tasks.peek(), "runnable");
+            AsyncIslandPlayerTicks.LifecycleBodyToken token = f.beginBody();
+
+            Method landEarly = closer.getClass().getDeclaredMethod("landEarly", long.class);
+            landEarly.setAccessible(true);
+            assertEquals(Boolean.FALSE, landEarly.invoke(closer, 0L));
+
+            assertEquals(1, f.tasks.size());
+            assertNull(f.state.parkedCloser, "an early landing parks nothing");
+            assertEquals("ACCEPTED", invokeOn(closer, "executionStateName"));
+            assertEquals(Boolean.FALSE, get(closer.getClass(), closer, "landedEarly"));
+
+            assertNull(AsyncIslandPlayerTicks.finishLifecycleMutationBody(token, null));
+            assertEquals(1, f.tasks.size(), "nothing parked, nothing queued twice");
+        }
+    }
+
     /** Any other state keeps the guard strict: the same flags in ISLAND_READY still fail stop. */
     @Test
     void theGuardStaysStrictWithoutTheHandoff() throws Exception {
@@ -197,6 +252,16 @@ class TransferredLateHandoffRaceTest {
                     AsyncIslandPlayerTicks.PendingLate.class, boolean.class);
             close.setAccessible(true);
             invoke(close, pending, postPhysicsHandoff);
+        }
+
+        AsyncIslandPlayerTicks.LifecycleBodyToken beginBody() throws Exception {
+            java.lang.reflect.Constructor<AsyncIslandPlayerTicks.LifecycleBodyToken> ctor =
+                    AsyncIslandPlayerTicks.LifecycleBodyToken.class.getDeclaredConstructor(
+                            AsyncIslandPlayerTicks.PlayerState.class);
+            ctor.setAccessible(true);
+            AsyncIslandPlayerTicks.LifecycleBodyToken token = ctor.newInstance(state);
+            AsyncIslandPlayerTicks.beginLifecycleMutationBody(token);
+            return token;
         }
 
         void requireTopologyGapBinding(IslandPlayerTurnSession.Phase phase) throws Exception {

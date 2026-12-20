@@ -899,6 +899,7 @@ public final class PlayerTickOrder {
                 + " d12HandoffSkipQueued=" + AsyncIslandPlayerTicks.HANDOFF_SKIP_QUEUED.sum()
                 + " d12LandedSkipHandoffs=" + AsyncIslandPlayerTicks.LANDED_SKIP_HANDOFFS.sum()
                 + " d12SkipHandoffMisses=" + AsyncIslandPlayerTicks.SKIP_HANDOFF_MISSES.sum()
+                + " d12HandoffBodyWaits=" + AsyncIslandPlayerTicks.HANDOFF_BODY_WAITS.sum()
                 + " d12ClosedListenerSkips=" + AsyncIslandPlayerTicks.CLOSED_LISTENER_SKIPS.sum()
                 + " d12ClosedListenerDeferrals=" + AsyncIslandPlayerTicks.CLOSED_LISTENER_DEFERRALS.sum()
                 + " d12DisconnectsAfterIslandListener="
