@@ -4,6 +4,8 @@
   "package": "com.axalotl.fabrolia.common.mixin",
   "compatibilityLevel": "JAVA_25",
   "mixins": [
+    "world.PistonTrapdoorWaterMixin",
+    "world.RestoredTrapdoorFluidMixin",
     "advancement.AdvancementRewardsMixin",
     "advancement.EntityNbtPredicateMixin",
     "advancement.NbtPredicateMixin",
