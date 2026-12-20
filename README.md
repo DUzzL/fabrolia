@@ -153,8 +153,14 @@ movement-gate decision the item has already made.
 Only allocations inside a running island unit enter the resolver. Allocations
 on Main, on detached or chunk workers, and while loading from disk keep their
 native IDs. Ticks unpacked from disk have no transient order tag and sort before
-tagged ticks of the same phase and priority. Islands on different clock phases
-can still produce a different set of allocations in a slot than a vanilla server.
+tagged ticks of the same phase and priority. For piston chains the rank also
+distinguishes waves of block events: events already waiting precede those
+posted by their callbacks. Scheduled descendants keep the initiating event's
+wave even across long delays. For clocks that settle into the same rhythm,
+the last change in scheduling takes precedence over the original wave.
+Earlier changes are not retained. This does not define a global order within a wave.
+Islands on different clock phases can still produce a different set of
+allocations in a slot than a vanilla server.
 
 A producer buffers up to 2,048 entries. Main budgets 16,384 entries each for
 draining and ranking and keeps up to 32,768 staged entries between cuts.

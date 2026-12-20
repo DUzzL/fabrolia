@@ -56,6 +56,35 @@ class BlockEventPendingParityTest {
     }
 
     @Test
+    void fifoWavesRespectCancelledRootsDuplicatesAndReposts() throws Exception {
+        try (Fixture f = new Fixture(true)) {
+            List<Integer> waves = new ArrayList<>();
+            f.post(0);
+            f.post(1);
+            f.post(2);
+            f.level.callback = event -> {
+                waves.add(f.island.eventWave());
+                switch (event.paramA()) {
+                    case 0 -> {
+                        f.post(2); // duplicate of a pending root
+                        f.post(3);
+                        f.clear(1);
+                        f.clear(3); // cancelling the tail must not shorten the root wave
+                        f.post(1);
+                    }
+                    case 2 -> f.post(4);
+                    case 1 -> f.post(5);
+                }
+            };
+            f.drain();
+            f.post(6);
+            f.drain();
+            assertEquals(List.of(0, 2, 1, 4, 5, 6), f.level.ran);
+            assertEquals(List.of(0, 0, 1, 1, 2, 0), waves);
+        }
+    }
+
+    @Test
     void mainCallbackCannotDuplicateThePendingSuffix() throws Exception { duplicate(false); }
 
     @Test

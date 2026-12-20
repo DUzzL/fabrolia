@@ -34,6 +34,107 @@ class OrderIdResolverTest {
     }
 
     @Test
+    void aLaterDrainOrSchedulingRoundCannotSplitTwoEarlierReceiverDrops() {
+        for (boolean laterDrain : new boolean[]{false, true}) {
+            var resolver = new OrderIdResolver(1);
+            var lane = resolver.register(Thread.currentThread());
+            var r = admit(resolver, lane, 20, 2);
+            var t = admit(resolver, lane, 20, 1);
+            var a = scheduledDrop(lane, r, 100, deferred(10, 0, 0));
+            var b = scheduledDrop(lane, r, 101, deferred(10, 2, 0));
+            scheduledDrop(lane, t, 102, laterDrain ? deferred(11, 1, 0) : deferred(10, 1, 1));
+            resolver.seal(r);
+            resolver.seal(t);
+            resolver.advance(23);
+            assertEquals(1, b.read(101, 5) - a.read(100, 5), laterDrain ? "later event" : "later round");
+        }
+    }
+
+    private static TickOrderKey.Tag deferred(int origin, int wave, long round) {
+        long event = TickOrderKey.prefix(origin, OrderIds.BLOCK_EVENTS, 0, TickOrderKey.MAX_AGE);
+        var tag = TickOrderKey.Tag.create(event, 0, 0, wave, null, Long.MAX_VALUE);
+        for (int slot = 12; slot <= 18; slot += 2) {
+            long prefix = TickOrderKey.prefix(slot, OrderIds.BLOCK_TICKS, 3, TickOrderKey.age(slot, tag));
+            tag = TickOrderKey.Tag.create(prefix, slot == 12 ? round : 0, 0, 0, tag, Long.MAX_VALUE);
+        }
+        return tag;
+    }
+
+    @Test
+    void convergedClocksKeepTheirArrivalOrderEvenWhenTheTransmitterStartedFirst() {
+        for (int receiver : new int[]{1, 2}) {
+            var resolver = new OrderIdResolver(1);
+            var lane = resolver.register(Thread.currentThread());
+            var r = admit(resolver, lane, 1040, receiver);
+            var t = admit(resolver, lane, 1040, 3 - receiver);
+            var rx = new TickOrderKey.Sequence();
+            var tx = new TickOrderKey.Sequence();
+            var receiverStart = scheduled(rx, 2, null);
+            var first = scheduled(rx, 4, receiverStart);
+            var middle = scheduled(tx, 6, scheduled(tx, 0, null));
+            var last = scheduled(rx, 8, receiverStart);
+            for (int slot = 10; slot <= 1038; slot += 2) {
+                first = scheduled(rx, slot, first);
+                middle = scheduled(tx, slot, middle);
+                last = scheduled(rx, slot, last);
+            }
+            var a = scheduledDrop(lane, r, 100, first);
+            var b = scheduledDrop(lane, r, 101, last);
+            scheduledDrop(lane, t, 102, middle);
+            resolver.seal(r);
+            resolver.seal(t);
+            resolver.advance(1043);
+            assertEquals(2, b.read(101, 5) - a.read(100, 5));
+        }
+    }
+
+    private static TickOrderKey.Tag scheduled(TickOrderKey.Sequence series, int slot, TickOrderKey.Tag parent) {
+        int phase = parent == null ? OrderIds.BLOCK_EVENTS : OrderIds.BLOCK_TICKS;
+        long prefix = TickOrderKey.prefix(slot, phase, 0, TickOrderKey.age(slot, parent));
+        return series.next(prefix, 0, 0, parent, Long.MAX_VALUE);
+    }
+
+    @Test
+    void pistonWavesInterleaveDropsRegardlessOfIslandIdOrSchedulerHops() {
+        for (int hops : new int[]{0, 1, 3, 512}) {
+            for (int receiver : new int[]{1, 2}) {
+                var resolver = new OrderIdResolver(1);
+                var lane = resolver.register(Thread.currentThread());
+                long slot = 12 + 2L * hops;
+                var r = admit(resolver, lane, slot, receiver);
+                var t = admit(resolver, lane, slot, 3 - receiver);
+                var first = pistonDrop(lane, r, 100, 0, 0, hops);
+                var last = pistonDrop(lane, r, 101, 2, 1, hops);
+                pistonDrop(lane, t, 102, 1, 0, hops);
+                resolver.seal(r);
+                resolver.seal(t);
+                resolver.advance(slot + 3);
+                assertEquals(2, last.read(101, 5) - first.read(100, 5),
+                        "receiver " + receiver + ", scheduled hops " + hops);
+            }
+        }
+    }
+
+    private static ItemOrderPhase pistonDrop(OrderIdResolver.Lane lane, OrderIdResolver.Unit unit,
+                                             int id, int wave, int local, int hops) {
+        TickOrderKey.Tag cause = null;
+        for (int step = 0; step <= hops; step++) {
+            long prefix = TickOrderKey.prefix(8 + 2L * step,
+                    step == 0 ? OrderIds.BLOCK_EVENTS : OrderIds.BLOCK_TICKS, 0, step == 0 ? 127 : 2);
+            cause = TickOrderKey.Tag.create(prefix, 0, local, step == 0 ? wave : 0, cause, Long.MAX_VALUE);
+        }
+        return scheduledDrop(lane, unit, id, cause);
+    }
+
+    private static ItemOrderPhase scheduledDrop(OrderIdResolver.Lane lane, OrderIdResolver.Unit unit,
+                                                int id, TickOrderKey.Tag cause) {
+        var item = new ItemOrderPhase(unit);
+        var key = new OrderIdResolver.Key(OrderIds.BLOCK_TICKS, 0, true, cause.prefix(), 0, cause);
+        lane.append(new OrderIdResolver.Record(unit, item, id, key, null));
+        return item;
+    }
+
+    @Test
     void firstCutRanksAlreadySealedUnitsIncludingMembersOnOtherLanes() {
         var resolver = new OrderIdResolver(2);
         var a = resolver.register(Thread.currentThread());

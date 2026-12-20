@@ -599,12 +599,12 @@ public final class OrderIds {
         int priority = parent == null ? 0 : parent.priority().ordinal();
         int age = parent == null ? TickOrderKey.MAX_AGE : TickOrderKey.age(slot, parentTag);
         long prefix = TickOrderKey.prefix(slot, state.phase, priority, age);
-        var stamp = new TickOrderKey.Stamp(prefix, state.unit.repeat,
-                state.parallel ? tick.subTickOrder() : 0);
-        if (!state.parallel) stamp = state.schedule.next(stamp);
         long source = parent == null ? sourceOrder(state) : parent.subTickOrder();
-        ((ScheduledOrderAccess) (Object) tick).fabrolia$setScheduledOrder(
-                new TickOrderKey.Tag(stamp, parentTag == null ? null : parentTag.stamp(), source));
+        int wave = state.phase == BLOCK_EVENTS ? island.eventWave() : 0;
+        var tag = state.parallel
+                ? TickOrderKey.Tag.create(prefix, state.unit.repeat, tick.subTickOrder(), wave, parentTag, source)
+                : state.schedule.next(prefix, state.unit.repeat, wave, parentTag, source);
+        ((ScheduledOrderAccess) (Object) tick).fabrolia$setScheduledOrder(tag);
     }
 
     public static void copyScheduleTag(ScheduledTick<?> source, ScheduledTick<?> target) {
@@ -667,9 +667,10 @@ public final class OrderIds {
         ScheduledTick<?> tick = execution.tick;
         TickOrderKey.Tag tag = tick == null ? null : scheduleTag(tick);
         var key = tick == null
-                ? new OrderIdResolver.Key(state.phase, 0, false, sourceOrder(state))
+                ? new OrderIdResolver.Key(state.phase, 0, false,
+                        state.phase == BLOCK_EVENTS ? island.eventWave() : sourceOrder(state))
                 : new OrderIdResolver.Key(state.phase, tick.priority().ordinal(), tag != null,
-                        tag == null ? tick.subTickOrder() : tag.stamp().prefix(), 0, tag);
+                        tag == null ? tick.subTickOrder() : tag.prefix(), 0, tag);
         var frame = TRACE ? ids.clock.frame() : null;
         var trace = frame == null ? null : new OrderIdResolver.AllocationTrace(System.nanoTime(),
                 level.getGameTime(), frame.slot(), frame.serverTick(), island.nextDeadlineNanos);
