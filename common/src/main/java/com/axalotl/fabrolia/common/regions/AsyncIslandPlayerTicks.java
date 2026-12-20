@@ -98,6 +98,8 @@ public final class AsyncIslandPlayerTicks {
     /** FIX11 c5 (item 7): the part of {@link #LANDED_SKIP_HANDOFFS} landed before the skip wait. */
     static final LongAdder LANDED_SKIP_HANDOFFS_BEFORE_WAIT = new LongAdder();
     static final LongAdder SKIP_HANDOFF_MISSES = new LongAdder();
+    /** Main reached an accepted Main handoff continuation while a lifecycle body of its player ran. */
+    static final LongAdder HANDOFF_BODY_WAITS = new LongAdder();
     /**
      * FIX11 26.4 (owner question 13, the logout tick): vanilla's connection loop ticks a listener
      * only while its channel is open and drops a closed one before its listener tick, so the
@@ -408,6 +410,12 @@ public final class AsyncIslandPlayerTicks {
         volatile int lifecycleMutationBodyDepth;
         Throwable lifecycleMutationFailure;
         MainHandoffContinuation pendingLifecycleHandoff;
+        /**
+         * State lock: an accepted continuation whose queued task ran while a lifecycle body of
+         * this player was active. It holds no queued task; the body's depth-zero edge
+         * ({@link #finishLifecycleMutationBody}) queues it again.
+         */
+        MainHandoffContinuation parkedCloser;
         volatile boolean fallbackEntityAfterHandoff;
         /** FIX11 c3: the game tick of this player's last island late turn. */
         volatile long lastIslandTurnL = Long.MIN_VALUE;
@@ -4779,6 +4787,7 @@ public final class AsyncIslandPlayerTicks {
         }
         PlayerState state = token.state;
         MainHandoffContinuation closer = null;
+        MainHandoffContinuation parked = null;
         Throwable lifecycleFailure = null;
         synchronized (state) {
             if (!token.armed || state.lifecycleMutationBodyDepth <= 0) {
@@ -4793,6 +4802,8 @@ public final class AsyncIslandPlayerTicks {
             if (state.lifecycleMutationBodyDepth == 0) {
                 closer = state.pendingLifecycleHandoff;
                 state.pendingLifecycleHandoff = null;
+                parked = state.parkedCloser;
+                state.parkedCloser = null;
                 lifecycleFailure = state.lifecycleMutationFailure;
                 state.lifecycleMutationFailure = null;
             }
@@ -4801,6 +4812,16 @@ public final class AsyncIslandPlayerTicks {
         // every later primary was attached to it above. Do not merge it back into
         // the later object and create a suppressed-reference cycle.
         Throwable failure = lifecycleFailure == null ? primary : lifecycleFailure;
+        if (parked != null) {
+            // Main reached this accepted continuation during the body. Queue it again, also
+            // after a failure: its own run reports W and rolls its handoff back.
+            try {
+                parked.requeueAfterLifecycleBody();
+            } catch (Throwable requeueFailure) {
+                failure = cancelAndAbortMainHandoff(parked,
+                        FailStops.mergeFailure(failure, requeueFailure));
+            }
+        }
         if (closer == null) return failure;
         if (failure != null) return cancelAndAbortMainHandoff(closer, failure);
         if (token.completedHandoff != null) {
@@ -4853,13 +4874,6 @@ public final class AsyncIslandPlayerTicks {
                 ? cancelStagedLifecycleHandoffs(tokens, markedBodyCount, failure)
                 : batch.cancelAndAbortAll(failure);
         return publishFatalFailure(contained);
-    }
-
-    private static boolean lifecycleMutationBodyActive(PlayerState state) {
-        // This volatile read is now an invariant guard, not a polling/retry branch:
-        // lifecycle-created closers are staged only after the exact depth reaches
-        // zero and published after the whole enclosing scope retires cleanly.
-        return state.lifecycleMutationBodyDepth != 0;
     }
 
     /** Monotonic lifecycle update for an installed tracker receipt. */
@@ -7236,23 +7250,51 @@ public final class AsyncIslandPlayerTicks {
             }
             if (landedEarly || executionState != ACCEPTED) return false;
             landedEarly = true;
-            runOnce();
-            return true;
+            if (runOnce(false)) return true;
+            // A lifecycle body of the player is active: the queued task runs the continuation.
+            landedEarly = false;
+            return false;
         }
 
         @Override
         public void run() {
             if (landedEarly) return;
-            runOnce();
+            runOnce(true);
         }
 
-        private void runOnce() {
+        /**
+         * Physical Main, this monitor, before RUNNING. A lifecycle body of this player that
+         * began after the continuation was offered is still active: on an island coordinator
+         * (a mob kills the player, its pearl lands, it mounts, inside the serial entity pass)
+         * or further up Main's own stack. The close waits for the body's end, as a closer
+         * staged inside a body does. One state-lock cut with begin/finishLifecycleMutationBody:
+         * either this reads depth 0, or the depth-zero edge finds the parked continuation.
+         * {@code fromQueue}: the caller consumed the queued task, so the continuation is parked;
+         * an early landing leaves its queued task as the one ticket. A session has one
+         * MAIN_HANDOFF claim, so at most one accepted continuation can be parked.
+         */
+        private boolean waitsForLifecycleBody(boolean fromQueue) {
+            synchronized (state) {
+                if (state.lifecycleMutationBodyDepth == 0) return false;
+                if (fromQueue) state.parkedCloser = this;
+            }
+            HANDOFF_BODY_WAITS.increment();
+            return true;
+        }
+
+        /** The depth-zero edge of the body this continuation was parked behind; any thread. */
+        private void requeueAfterLifecycleBody() {
+            server.schedule(new TickTask(server.getTickCount(), this));
+        }
+
+        /** False: a lifecycle body of the player is active and the continuation did not start. */
+        private boolean runOnce(boolean fromQueue) {
             if (executionState == OFFERING
                     && Thread.currentThread() == publisherThread) {
                 // A direct scheduler is an ambiguous offer, never authority to run
                 // inline under PlayerState. The publisher selects W and cancels.
                 inlineAttempt = true;
-                return;
+                return true;
             }
             while (executionState == OFFERING) {
                 Thread.onSpinWait();
@@ -7271,6 +7313,10 @@ public final class AsyncIslandPlayerTicks {
                 } else if (executionState != ACCEPTED) {
                     failure = publishFatalFailure(new IllegalStateException(
                             "A5 Main handoff continuation executed more than once"));
+                } else if (server.isSameThread() && waitsForLifecycleBody(fromQueue)) {
+                    // Still ACCEPTED: no body entered, no rollback owed. Off physical Main the
+                    // check below fails loud instead.
+                    return false;
                 } else {
                     executionState = RUNNING;
                 }
@@ -7284,10 +7330,6 @@ public final class AsyncIslandPlayerTicks {
                         if (Thread.holdsLock(state)) {
                             throw new IllegalStateException(
                                     "A5 Main handoff continuation executed inline under state lock");
-                        }
-                        if (lifecycleMutationBodyActive(state)) {
-                            throw new IllegalStateException(
-                                    "A5 Main handoff continuation overtook its lifecycle body");
                         }
                         validateMainHandoffSource(handoff.oldOwner(), source);
                         RegionScheduler.runSuccessBodyIfHealthy(() ->
@@ -7326,6 +7368,7 @@ public final class AsyncIslandPlayerTicks {
                 throw AsyncIslandPlayerTicks.<RuntimeException>rethrowAs(
                         publishFatalFailure(failure));
             }
+            return true;
         }
 
         /** Cancel an unentered publication, including an accepted failed-generation carrier. */
