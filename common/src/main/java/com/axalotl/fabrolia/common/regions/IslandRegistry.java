@@ -116,6 +116,10 @@ public final class IslandRegistry {
          * preserving dedup and clearBlockEvents for the unconsumed suffix. */
         private final it.unimi.dsi.fastutil.objects.ObjectLinkedOpenHashSet<net.minecraft.world.level.BlockEventData>
                 unitBlockEvents = new it.unimi.dsi.fastutil.objects.ObjectLinkedOpenHashSet<>();
+        // The prefix present at the start of a FIFO wave runs before any of its callbacks'
+        // new posts. Keep one live set: cancellation and dedup still see the entire suffix.
+        private int waveRemaining;
+        private int eventWave;
         /** Dedup for the drive+lane duplicate race: a queued-but-not-started
          *  unit must not be enqueued again. The flag stays set through the
          *  task's claim attempt so opportunistic c2me incremental saves yield
@@ -161,6 +165,8 @@ public final class IslandRegistry {
          * event lock covers this transfer and every admission/dequeue. */
         void prepareUnitBlockEvents() {
             synchronized (pendingBlockEvents) {
+                waveRemaining = 0;
+                eventWave = -1;
                 if (pendingStampedEvents.isEmpty() && nextUnitEvents.isEmpty()) return;
                 var merged = new it.unimi.dsi.fastutil.objects.ObjectLinkedOpenHashSet<net.minecraft.world.level.BlockEventData>();
                 for (StampedEvent event : pendingStampedEvents) merged.add(event.ev());
@@ -175,12 +181,28 @@ public final class IslandRegistry {
 
         net.minecraft.world.level.BlockEventData pollUnitBlockEvent() {
             synchronized (pendingBlockEvents) {
-                return unitBlockEvents.isEmpty() ? null : unitBlockEvents.removeFirst();
+                if (unitBlockEvents.isEmpty()) {
+                    eventWave = 0;
+                    return null;
+                }
+                if (waveRemaining == 0) {
+                    waveRemaining = unitBlockEvents.size();
+                    eventWave++;
+                }
+                waveRemaining--;
+                return unitBlockEvents.removeFirst();
             }
+        }
+
+        /** Only the serial event drain reads this during a callback; producers never write it. */
+        int eventWave() {
+            return eventWave;
         }
 
         ArrayList<net.minecraft.world.level.BlockEventData> takeCapturedBlockEvents() {
             synchronized (pendingBlockEvents) {
+                waveRemaining = 0;
+                eventWave = 0;
                 if (unitBlockEvents.isEmpty()) return null;
                 var out = new ArrayList<>(unitBlockEvents);
                 unitBlockEvents.clear();
@@ -192,7 +214,16 @@ public final class IslandRegistry {
             synchronized (pendingBlockEvents) {
                 boolean changed = pendingStampedEvents.removeIf(event -> filter.test(event.ev()));
                 changed |= nextUnitEvents.removeIf(filter);
-                changed |= unitBlockEvents.removeIf(filter);
+                int prefix = waveRemaining;
+                var it = unitBlockEvents.iterator();
+                while (it.hasNext()) {
+                    boolean inWave = prefix-- > 0;
+                    if (filter.test(it.next())) {
+                        it.remove();
+                        if (inWave) waveRemaining--;
+                        changed = true;
+                    }
+                }
                 return changed;
             }
         }
