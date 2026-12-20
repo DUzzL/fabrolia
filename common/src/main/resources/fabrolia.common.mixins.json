@@ -54,6 +54,7 @@
     "entity.EntityLevelCallbackAccessor",
     "entity.EntityHardColliderPlacementMixin",
     "entity.EntityMixin",
+    "entity.EntityFluidInteractionMixin",
     "entity.EntityNetherPortalInvoker",
     "entity.NetherSpectatorCandidatesMixin",
     "entity.EnderDragonEntityIdsMixin",
