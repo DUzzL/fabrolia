@@ -122,6 +122,7 @@ public final class OrderIds {
         private OrderIdResolver.Unit unit;
         // On Main's clock: the game tick the unit ranks and reads detectors in, fixed at admission.
         private long unitTick;
+        private DetectorSky pistonSky;
         private volatile boolean active;
         private volatile boolean parallel;
         private int phase;
@@ -448,6 +449,7 @@ public final class OrderIds {
             }
             state.admitted(unit);
         }
+        state.pistonSky = null;
         state.phase = HEAD;
         state.active = true;
     }
@@ -533,6 +535,7 @@ public final class OrderIds {
 
     public static void endIslandBody(IslandRegistry.PIsland island) {
         IslandState state = state(island);
+        state.pistonSky = null;
         state.active = false;
         state.parallel = false;
     }
@@ -716,6 +719,25 @@ public final class OrderIds {
         } else {
             clock.publishMainFrame(frame.wallSlot(System.nanoTime()), frame.slot(), IslandClock.wallTime(level), inputs);
         }
+    }
+
+    public static void beforePiston(ServerLevel level, java.util.List<BlockPos> moved) {
+        if (!LandingGate.DETECTORS || !MainClock.ENABLED) return;
+        var island = currentIsland(level);
+        if (island == null) return;
+        var state = state(island);
+        if (state.phase != BLOCK_EVENTS || state.unitTick % 20 != 0 || state.landing.detectorSeen == 0) return;
+        // Main can publish new skylight between a piston event and the detector pass.
+        // Reading that light now can fire the observer a full 20 ticks early.
+        if (state.pistonSky == null) state.pistonSky = DetectorSky.capture(level);
+        if (state.pistonSky != null) state.pistonSky.include(moved);
+    }
+
+    public static int detectorBrightness(ServerLevel level, BlockPos pos, int live) {
+        var island = currentIsland(level);
+        if (island == null) return live;
+        var state = state(island);
+        return state.phase == BLOCK_ENTITIES && state.pistonSky != null ? state.pistonSky.read(pos, live) : live;
     }
 
     public static long detectorEpoch(ServerLevel level) {
