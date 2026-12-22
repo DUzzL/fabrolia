@@ -6,6 +6,7 @@ import com.axalotl.fabrolia.common.commands.FabroliaCommand;
 import com.axalotl.fabrolia.common.regions.FreshBlockEntities;
 import com.axalotl.fabrolia.common.regions.RegionScheduler;
 import com.axalotl.fabrolia.neoforge.platform.NeoForgePermissions;
+import com.axalotl.fabrolia.neoforge.world.NeoForgeFreshBlockEntities;
 import com.mojang.brigadier.CommandDispatcher;
 import com.mojang.logging.LogUtils;
 import net.minecraft.commands.CommandSourceStack;
@@ -36,7 +37,7 @@ public class FabroliaNeoForge extends FabroliaCommon {
         // load), and that comes before ServerAboutToStartEvent.
         this.initialize();
         // FIX11 26.4 (owner question 8): the owner of a fresh block entity calls its onLoad.
-        FreshBlockEntities.install(net.minecraft.world.level.block.entity.BlockEntity::onLoad);
+        FreshBlockEntities.install(new NeoForgeFreshBlockEntities());
         NeoForge.EVENT_BUS.register(this);
         LOGGER.info("Initializing Fabrolia Config...");
         // FML 12 (NeoForge 26.3) renamed COMMON to LOCAL: both sides, not synced.

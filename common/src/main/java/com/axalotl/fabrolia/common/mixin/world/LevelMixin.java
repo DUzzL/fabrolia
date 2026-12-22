@@ -236,8 +236,8 @@ public abstract class LevelMixin implements LevelAccessor, AutoCloseable,
      */
     @WrapMethod(method = "tickBlockEntities")
     private void fabrolia$regionizedTickBlockEntities(Operation<Void> original) {
-        // FIX11 26.4 (owner question 8): NeoForge's onLoad of the fresh block entities Main owns,
-        // at the head of this phase as in NeoForge (FreshBlockEntities; a no-op on Fabric).
+        // FIX11 26.4 (owner question 8): onLoad (NeoForge, Balm) of the fresh block entities Main owns,
+        // at the head of this phase as in vanilla (FreshBlockEntities).
         com.axalotl.fabrolia.common.regions.FreshBlockEntities.drainMain((Level) (Object) this);
         // FIX11 26.4 (owner question 11): Main's block-entity slot of this level starts; later input changes
         // are visible to block entities from the next tick (NewlyTickingChunks).

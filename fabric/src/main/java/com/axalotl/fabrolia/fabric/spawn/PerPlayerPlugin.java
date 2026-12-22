@@ -30,7 +30,11 @@ public final class PerPlayerPlugin implements IMixinConfigPlugin, MixinCanceller
     // These methods were abstract on the older Sponge Mixin shipped by Fabric Loader.
     @Override public void onLoad(String mixinPackage) {}
     @Override public String getRefMapperConfig() { return null; }
-    @Override public boolean shouldApplyMixin(String target, String mixin) { return true; }
+    @Override public boolean shouldApplyMixin(String target, String mixin) {
+        // Targets a method Balm merges into Level.
+        return !mixin.startsWith("com.axalotl.fabrolia.fabric.mixin.balm.")
+                || FabricLoader.getInstance().isModLoaded("balm");
+    }
     @Override public void acceptTargets(Set<String> mine, Set<String> others) {}
 
     @Override public List<String> getMixins() {

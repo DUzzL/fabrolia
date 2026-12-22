@@ -2028,9 +2028,9 @@ public final class RegionizedServer {
                 }
             }
         }
-        // FIX11 26.4 (owner question 8): NeoForge onLoad entries go to the owner the fresh topology
+        // FIX11 26.4 (owner question 8): onLoad entries (NeoForge, Balm) go to the owner the fresh topology
         // gives their chunk, so that owner's unit of this tick loads them, not the one after Main's
-        // block-entity phase (FreshBlockEntities.carryAtRebuild; a no-op on Fabric).
+        // block-entity phase (FreshBlockEntities.carryAtRebuild).
         if (asyncActive) {
             FreshBlockEntities.carryAtRebuild(this);
         }
