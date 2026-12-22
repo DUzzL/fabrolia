@@ -214,9 +214,10 @@ public class SynchronisePlugin implements IMixinConfigPlugin {
         return tracker != null && tracker.isClassLoaded(className);
     }
 
+    /** Asks like Mixin itself does: NeoForge's loader refuses to hand out untransformed bytes. */
     private static boolean classExists(String className) {
         try {
-            return MixinService.getService().getBytecodeProvider().getClassNode(className, false) != null;
+            return MixinService.getService().getBytecodeProvider().getClassNode(className, true) != null;
         } catch (ClassNotFoundException | IOException absent) {
             return false;
         }

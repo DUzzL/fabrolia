@@ -85,6 +85,14 @@ class ModCompatWiringTest {
     }
 
     @Test
+    void aModClassIsLookedUpTheWayBothLoadersSupport() throws IOException {
+        String lookup = section(fabroliaSource("common/mixin/utils/SynchronisePlugin.java"),
+                "private static boolean classExists(", "\n    }");
+        assertTrue(lookup.contains("getClassNode(className, true)"),
+                "NeoForge's loader throws when asked for untransformed bytes, and the server does not start");
+    }
+
+    @Test
     void aTicketAndItsLoadGoToMainTogether() throws IOException {
         String source = fabroliaSource("common/mixin/server/WorkerTicketRouteMixin.java");
         String route = section(source, "fabrolia$routeWorkerTicketLoadToMain(", "\n    }\n");
