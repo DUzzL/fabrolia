@@ -11,11 +11,13 @@ import org.objectweb.asm.tree.ClassNode;
 import org.objectweb.asm.tree.MethodNode;
 
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -27,7 +29,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.FutureTask;
 import java.util.zip.ZipEntry;
-import java.util.zip.ZipFile;
+import java.util.zip.ZipInputStream;
 
 import static com.axalotl.fabrolia.common.testsupport.TestAsm.annotation;
 import static com.axalotl.fabrolia.common.testsupport.TestAsm.annotationValueNonNull;
@@ -88,6 +90,13 @@ class ModSharedStateTest {
         assertEquals(List.of(), missing);
     }
 
+    /** Mixins that bring the state into a vanilla class, with the mod whose entries of that class name it. */
+    private static final Map<String, List<String>> MERGED = Map.of(
+            "eu.pb4.polymer.virtualentity.mixin.ServerPlayNetworkHandlerMixin",
+            List.of("net.minecraft.server.network.ServerGamePacketListenerImpl", "polymer-virtual-entity"),
+            "eu.pb4.polymer.core.mixin.other.ServerGamePacketListenerImplMixin",
+            List.of("net.minecraft.server.network.ServerGamePacketListenerImpl", "polymer-core"));
+
     /**
      * Applies every entry for a class that comes with the mod itself to that mod's jar.
      * Run with {@code -Pfabrolia.modJars=<directory>[:<directory>]}.
@@ -99,15 +108,8 @@ class ModSharedStateTest {
         Map<String, ClassNode> found = new HashMap<>();
         for (String directory : directories.split(File.pathSeparator)) {
             for (File jar : new File(directory).listFiles((dir, name) -> name.endsWith(".jar"))) {
-                try (ZipFile zip = new ZipFile(jar)) {
-                    for (String owner : ModSharedState.owners()) {
-                        ZipEntry entry = zip.getEntry(owner.replace('.', '/') + ".class");
-                        if (entry != null) {
-                            try (InputStream in = zip.getInputStream(entry)) {
-                                found.put(jar.getName() + " " + owner, readClass(in.readAllBytes()));
-                            }
-                        }
-                    }
+                try (InputStream in = new FileInputStream(jar)) {
+                    readClassesOfTheTable(in, jar.getName(), found);
                 }
             }
         }
@@ -115,7 +117,10 @@ class ModSharedStateTest {
         List<String> problems = new ArrayList<>();
         for (Map.Entry<String, ClassNode> mod : found.entrySet()) {
             String owner = mod.getKey().substring(mod.getKey().lastIndexOf(' ') + 1);
-            Set<ModSharedState.Entry> entries = new HashSet<>(ModSharedState.entries(owner, id -> true));
+            List<String> merged = MERGED.get(owner);
+            Set<ModSharedState.Entry> entries = new HashSet<>(merged == null
+                    ? ModSharedState.entries(owner, id -> true)
+                    : ModSharedState.entries(merged.get(0), merged.get(1)::equals));
             assertFalse(entries.isEmpty(), owner);
             List<String> missing = new ArrayList<>();
             for (ModSharedState.Change change : entries.iterator().next().changes()) {
@@ -131,6 +136,22 @@ class ModSharedStateTest {
         }
         System.out.println("checked " + new TreeSet<>(found.keySet()));
         assertEquals(List.of(), problems);
+    }
+
+    private static void readClassesOfTheTable(InputStream jar, String name, Map<String, ClassNode> found)
+            throws IOException {
+        ZipInputStream zip = new ZipInputStream(jar);
+        for (ZipEntry entry; (entry = zip.getNextEntry()) != null; ) {
+            String file = entry.getName();
+            if (file.endsWith(".jar")) {
+                readClassesOfTheTable(zip, name + "/" + file.substring(file.lastIndexOf('/') + 1), found);
+            } else if (file.endsWith(".class")) {
+                String owner = file.substring(0, file.length() - ".class".length()).replace('/', '.');
+                if (ModSharedState.owners().contains(owner) || MERGED.containsKey(owner)) {
+                    found.put(name + " " + owner, readClass(zip.readAllBytes()));
+                }
+            }
+        }
     }
 
     // --- the changes, on classes of this test ---
@@ -181,6 +202,50 @@ class ModSharedStateTest {
         assertSame(ConcurrentHashMap.class, all[4].getClass());
     }
 
+    static class Lists {
+        private final List<String> players = new ArrayList<>(List.of("a", "b"));
+        private final Collection<String> displays = new ArrayList<>(List.of("c", "d"));
+        private final List<String> waiting = new ArrayList<>();
+
+        Object[] all() {
+            return new Object[]{players, displays, waiting};
+        }
+    }
+
+    @Test
+    void aListCanBeRunThroughWhileOthersChangeIt() throws Exception {
+        List<String> missing = new ArrayList<>();
+        Class<?> changed = change(Lists.class, missing,
+                ModSharedState.copyOnWrite("players", "displays"), ModSharedState.handOff("waiting"));
+        assertEquals(List.of(), missing);
+        var constructor = changed.getDeclaredConstructor();
+        constructor.setAccessible(true);
+        Object[] all = (Object[]) invoke(changed, "all", constructor.newInstance());
+        for (int i = 0; i < 2; i++) {
+            @SuppressWarnings("unchecked")
+            Collection<String> list = (Collection<String>) all[i];
+            for (String element : list) {
+                list.remove(element);
+                list.add(element + element);
+            }
+            assertEquals(i == 0 ? List.of("aa", "bb") : List.of("cc", "dd"), new ArrayList<>(list));
+        }
+
+        @SuppressWarnings("unchecked")
+        List<String> waiting = (List<String>) all[2];
+        waiting.add("first");
+        waiting.add("second");
+        for (String element : waiting) {
+            waiting.add("after " + element);
+        }
+        waiting.clear();
+        assertEquals(List.of("after first", "after second"), waiting, "nobody has seen these yet");
+        waiting.iterator();
+        waiting.clear();
+        assertTrue(waiting.isEmpty());
+        assertSame(waiting, SharedCollections.handOff(waiting));
+    }
+
     @Test
     void aSharedMapAnswersNullLookupsLikeAPlainMap() {
         Map<String, String> plain = new HashMap<>(Map.of("a", "b"));
@@ -190,6 +255,8 @@ class ModSharedStateTest {
         assertFalse(shared.containsKey(null));
         assertEquals("c", shared.getOrDefault(null, "c"));
         assertNull(shared.remove(null));
+        assertEquals("b", shared.put("a", null));
+        assertNull(shared.get("a"), "an entry without a value reads like none");
         assertFalse(SharedCollections.sharedSet(new HashSet<>()).contains(null));
         assertSame(shared, SharedCollections.sharedMap(shared));
         assertNull(SharedCollections.sharedMap(null));

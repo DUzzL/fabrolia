@@ -19,6 +19,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
 import java.util.function.Predicate;
+import java.util.function.UnaryOperator;
 
 /**
  * State other mods keep once per server, made safe for islands that tick on several
@@ -34,6 +35,7 @@ import java.util.function.Predicate;
  * <li>{@link #monitor}: the methods that use the state run one at a time. Only for bodies
  * that never wait for another thread.</li>
  * <li>{@link #shared}: the collection stored in the field is replaced by a concurrent one.</li>
+ * <li>{@link #copyOnWrite}, {@link #handOff}: for lists that are run through while others change them.</li>
  * <li>{@link #perThread}, {@link #perThreadFlag}, {@link #perThreadCollection}: every thread
  * has its own value. For state that belongs to the running call; a lock would keep the value
  * of the wrong call.</li>
@@ -59,6 +61,10 @@ public final class ModSharedState {
             "Ljava/util/Map;", "sharedMap",
             "Ljava/util/Set;", "sharedSet",
             "Ljava/util/List;", "sharedList");
+
+    private static final Map<String, String> ITERATED = Map.of(
+            "Ljava/util/List;", "copyOnWrite",
+            "Ljava/util/Collection;", "copyOnWrite");
 
     /** Static collections: declared type, and the method that returns this thread's own one. */
     private static final Map<String, String> THREAD_COLLECTIONS = Map.of(
@@ -139,6 +145,17 @@ public final class ModSharedState {
                     shared("enderManMaskCache")),
             entry("waystones", "net.blay09.mods.waystones.core.WarpPortalManager",
                     monitor("canUsePortal")),
+            // Who sees a display: changed by the island (or Main) that sends its chunk or entity and by
+            // the player's own when it leaves, read by the display's own to send its changes.
+            entry("polymer-virtual-entity", "eu.pb4.polymer.virtualentity.api.ElementHolder",
+                    copyOnWrite("players", "elements")),
+            entry("polymer-virtual-entity", "net.minecraft.server.network.ServerGamePacketListenerImpl",
+                    copyOnWrite("polymerVE$holders")),
+            // Block data that any island sends the player while its last action is not acknowledged yet.
+            entry("polymer-core", "net.minecraft.server.network.ServerGamePacketListenerImpl",
+                    handOff("polymer$afterSequence")),
+            entry("polymer-common", "eu.pb4.polymer.common.impl.entity.InternalEntityHelpers",
+                    shared("EXAMPLE_ENTITIES", "TRACKED_DATA")),
             entry("alternate-current", "net.minecraft.server.level.ServerLevel",
                     WireHandlerTransform::changeLevel),
             entry("alternate-current", "alternate.current.wire.WireHandler",
@@ -249,13 +266,27 @@ public final class ModSharedState {
 
     /** The map, set or list stored in each of the named fields becomes a concurrent one. */
     static Change shared(String... fields) {
+        return stored(CONVERSIONS::get, fields);
+    }
+
+    /** The lists in the named fields change seldom, and an iteration sees them as they were when it began. */
+    static Change copyOnWrite(String... fields) {
+        return stored(ITERATED::get, fields);
+    }
+
+    /** One thread runs through the lists in the named fields and clears them while others add to them. */
+    static Change handOff(String... fields) {
+        return stored(Map.of("Ljava/util/List;", "handOff")::get, fields);
+    }
+
+    private static Change stored(UnaryOperator<String> conversions, String... fields) {
         return (owner, missing) -> {
             for (String name : fields) {
                 FieldNode field = field(owner, name);
                 if (field == null) {
                     missing.add(name);
                 } else if (!field.desc.startsWith("Ljava/util/concurrent/")) {
-                    String conversion = CONVERSIONS.get(field.desc);
+                    String conversion = conversions.apply(field.desc);
                     if (conversion == null || convertStores(owner, field, conversion) == 0) {
                         missing.add(name + " as a plain collection");
                     }
