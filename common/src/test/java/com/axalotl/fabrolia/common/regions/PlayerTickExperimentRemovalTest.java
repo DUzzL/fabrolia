@@ -234,24 +234,28 @@ class PlayerTickExperimentRemovalTest {
     @Test
     void masterToggleIsOneRollbackCapableLifecycleTransaction() throws Exception {
         MethodNode master = method(readClass(RegionCommand.class), "setEnabled",
-                "(Lnet/minecraft/commands/CommandSourceStack;Z)V");
+                "(Lnet/minecraft/commands/CommandSourceStack;Ljava/util/function/BooleanSupplier;)V");
         String playerTicks = "com/axalotl/fabrolia/common/regions/RegionalPlayerEntityTicksV2";
         String scheduler = "com/axalotl/fabrolia/common/regions/RegionScheduler";
         String config = "com/axalotl/fabrolia/common/config/FabroliaConfig";
         String platform = "com/axalotl/fabrolia/common/platform/PlatformUtils";
+        String commands = "com/axalotl/fabrolia/common/commands/FabroliaCommand";
         String source = "net/minecraft/commands/CommandSourceStack";
 
         int physicalPreflight = TestAsm.callIndex(master, playerTicks, "isPhysicalServerThread");
         int phasePreflight = TestAsm.callIndex(master, playerTicks, "schedulerLifecycleTransitionAllowed");
         List<Integer> configWrites = fieldIndices(master, Opcodes.PUTSTATIC,
                 config, "enableRegionThreading");
-        List<Integer> saves = callIndices(master, platform, "saveConfig");
-        assertEquals(3, configWrites.size(),
-                "target persist plus the persist-failure and lifecycle-failure rollbacks are required");
-        assertEquals(2, saves.size(),
-                "the target and a lifecycle-failure rollback must each be persisted exactly once");
+        // The target goes through the save that reports an unwritable file to the sender: such a
+        // file is no reason to stop the server, and the switch then holds until it stops.
+        List<Integer> targetSaves = callIndices(master, commands, "saveConfig");
+        assertEquals(2, configWrites.size(),
+                "target persist plus the lifecycle-failure rollback are required");
+        assertEquals(1, targetSaves.size(), "the target must be persisted exactly once");
+        assertEquals(1, callIndices(master, platform, "saveConfig").size(),
+                "a lifecycle-failure rollback must be persisted exactly once");
         int targetWrite = configWrites.getFirst();
-        int targetSave = saves.getFirst();
+        int targetSave = targetSaves.getFirst();
         assertTrue(physicalPreflight >= 0 && phasePreflight > physicalPreflight);
         assertTrue(dominates(master, physicalPreflight, targetWrite)
                         && dominates(master, physicalPreflight, targetSave)

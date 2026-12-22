@@ -167,14 +167,18 @@ public class FabroliaConfig {
 
         if (!CONFIG.getFile().exists()) {
             LOGGER.warn("Configuration not found. Creating defaults...");
-            saveConfig();
-            com.axalotl.fabrolia.common.config.FabroliaConfig.onConfigLoaded();
         } else {
             CONFIG.load();
             loadConfigValues();
-            saveConfig();
-            com.axalotl.fabrolia.common.config.FabroliaConfig.onConfigLoaded();
         }
+        try {
+            saveConfig();
+        } catch (RuntimeException unwritable) {
+            // A read-only config folder is normal in containers: the values are read, and
+            // only the tidied file is missing.
+            LOGGER.warn("config/fabrolia.toml could not be written: {}", unwritable.toString());
+        }
+        com.axalotl.fabrolia.common.config.FabroliaConfig.onConfigLoaded();
     }
 
     public static void saveConfig() {

@@ -52,8 +52,13 @@ public class ConfigCommand {
                         return 0;
                     }
                     LifecycleKeys live = LifecycleKeys.capture();
-                    PlatformUtils.reloadConfig();
-                    String kept = live.restoreChanged();
+                    String kept;
+                    try {
+                        PlatformUtils.reloadConfig();
+                    } finally {
+                        // Also after a reload that failed halfway (a broken file).
+                        kept = live.restoreChanged();
+                    }
 
                     boolean playerPreferenceApplied = com.axalotl.fabrolia.common.regions
                             .RegionalPlayerEntityTicksV2.applyConfiguredPreference(
@@ -99,7 +104,7 @@ public class ConfigCommand {
                 return 0;
             }
             FabroliaConfig.disabled = !FabroliaConfig.disabled;
-            PlatformUtils.saveConfig();
+            FabroliaCommand.saveConfig(ctx.getSource());
 
             sendMessage(ctx, "Fabrolia is now ",
                     FabroliaConfig.disabled ? "disabled" : "enabled",
@@ -227,7 +232,7 @@ public class ConfigCommand {
                         .executes(ctx -> {
                             boolean value = BooleanArgument.getBool(ctx, "value");
                             FabroliaConfig.enableFabroliaVmpTracking = value;
-                            PlatformUtils.saveConfig();
+                            FabroliaCommand.saveConfig(ctx.getSource());
 
                             sendMessage(ctx, "Fabrolia VMP Tracking set to ",
                                     String.valueOf(value),
@@ -272,6 +277,7 @@ public class ConfigCommand {
         }
 
         FabroliaConfig.syncEntity(id.toString());
+        FabroliaCommand.saveConfig(ctx.getSource());
         sendMessage(ctx, "Entity class ", id.toString(),
                 " has been added to the synchronized list.");
         return 1;
@@ -289,6 +295,7 @@ public class ConfigCommand {
             return 0;
         }
         FabroliaConfig.syncEntity(namespace);
+        FabroliaCommand.saveConfig(ctx.getSource());
         sendMessage(ctx, "All entities with namespace ", namespace,
                 " have been added to the synchronized list.");
         return 1;
@@ -313,6 +320,7 @@ public class ConfigCommand {
         }
 
         FabroliaConfig.removeEntity(id.toString());
+        FabroliaCommand.saveConfig(ctx.getSource());
         sendMessage(ctx, "Entity class ", id.toString(),
                 " has been removed from synchronized list.");
         return 1;
@@ -327,6 +335,7 @@ public class ConfigCommand {
         }
 
         FabroliaConfig.removeEntity(namespace);
+        FabroliaCommand.saveConfig(ctx.getSource());
         sendMessage(ctx, "All entities with namespace ", namespace,
                 " have been removed from synchronized list.");
         return 1;

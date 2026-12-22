@@ -1,16 +1,21 @@
 package com.axalotl.fabrolia.common.commands;
 
 import com.axalotl.fabrolia.common.platform.PlatformPermission;
+import com.axalotl.fabrolia.common.platform.PlatformUtils;
 import com.mojang.brigadier.CommandDispatcher;
 import com.mojang.brigadier.builder.LiteralArgumentBuilder;
+import net.minecraft.ChatFormatting;
 import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.network.chat.Component;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import java.util.function.Predicate;
 
 import static net.minecraft.commands.Commands.literal;
 
 public class FabroliaCommand {
+    private static final Logger LOGGER = LoggerFactory.getLogger(FabroliaCommand.class);
     public final static Component prefix = Component.literal("§8[§f\uD83C\uDF00§8]§7 ");
 
     public static void register(CommandDispatcher<CommandSourceStack> dispatcher) {
@@ -42,5 +47,20 @@ public class FabroliaCommand {
                         .then(net.minecraft.commands.Commands.argument("ticks",
                                 net.minecraft.commands.arguments.LongArgument.longArg(1, 1000000))
                                 .executes(RegionCommand::tickSprintIslandHere))))));
+    }
+
+    /**
+     * Writes a changed setting to the config file. A file that cannot be written (read-only
+     * folder, full disk) does not undo the change: it then lasts until the server stops.
+     */
+    static void saveConfig(CommandSourceStack source) {
+        try {
+            PlatformUtils.saveConfig();
+        } catch (RuntimeException unwritable) {
+            LOGGER.warn("config/fabrolia.toml could not be written", unwritable);
+            source.sendFailure(prefix.copy().append(Component.literal(
+                    "config/fabrolia.toml could not be written (" + unwritable.getMessage()
+                            + "). The change lasts until the server stops.").withStyle(ChatFormatting.RED)));
+        }
     }
 }

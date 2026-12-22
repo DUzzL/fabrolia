@@ -505,7 +505,7 @@ class PlayerTickV2WiringTest {
                 "stop must revalidate inside the lifecycle lock before mutation");
 
         MethodNode masterCommand = method(readClass(RegionCommand.class), "setEnabled",
-                "(Lnet/minecraft/commands/CommandSourceStack;Z)V");
+                "(Lnet/minecraft/commands/CommandSourceStack;Ljava/util/function/BooleanSupplier;)V");
         int commandPhysical = callIndex(masterCommand,
                 internal(RegionalPlayerEntityTicksV2.class), "isPhysicalServerThread");
         int commandPreflight = callIndex(masterCommand,
@@ -514,7 +514,7 @@ class PlayerTickV2WiringTest {
         int commandMutation = fieldIndex(masterCommand, Opcodes.PUTSTATIC,
                 internal(FabroliaConfig.class), "enableRegionThreading");
         int configSave = callIndex(masterCommand,
-                "com/axalotl/fabrolia/common/platform/PlatformUtils", "saveConfig");
+                "com/axalotl/fabrolia/common/commands/FabroliaCommand", "saveConfig");
         assertTrue(commandPhysical >= 0 && commandPreflight > commandPhysical
                         && commandMutation > commandPreflight && configSave > commandMutation,
                 "master command must reject an open phase before mutation and persistence");

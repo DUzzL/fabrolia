@@ -23,6 +23,7 @@ import net.minecraft.server.level.ServerPlayer;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Locale;
+import java.util.function.BooleanSupplier;
 
 import static com.axalotl.fabrolia.common.commands.FabroliaCommand.prefix;
 import static net.minecraft.commands.Commands.literal;
@@ -207,7 +208,7 @@ public final class RegionCommand {
                 })
                 .then(literal("on").executes(ctx -> {
                     com.axalotl.fabrolia.common.config.FabroliaConfig.fabroliaCrossDimCoupling = true;
-                    PlatformUtils.saveConfig();
+                    FabroliaCommand.saveConfig(ctx.getSource());
                     send(ctx, "crossdim coupling: ",
                             "ON — linked Overworld↔Nether islands share one deadline anchor + rate "
                             + "(links form at the next rebuild pass)", false);
@@ -215,7 +216,7 @@ public final class RegionCommand {
                 }))
                 .then(literal("off").executes(ctx -> {
                     com.axalotl.fabrolia.common.config.FabroliaConfig.fabroliaCrossDimCoupling = false;
-                    PlatformUtils.saveConfig();
+                    FabroliaCommand.saveConfig(ctx.getSource());
                     send(ctx, "crossdim coupling: ",
                             "off — islands pace independently; existing links drop at the next tick",
                             false);
@@ -233,7 +234,7 @@ public final class RegionCommand {
                 })
                 .then(literal("vanilla").executes(ctx -> {
                     FabroliaConfig.islandEntityParallel = false;
-                    PlatformUtils.saveConfig();
+                    FabroliaCommand.saveConfig(ctx.getSource());
                     send(ctx, "island entity phase: ",
                             "vanilla — each island ticks its entities in one serial pass "
                             + "in insertion order (from its next unit)", true);
@@ -241,7 +242,7 @@ public final class RegionCommand {
                 }))
                 .then(literal("parallel").executes(ctx -> {
                     FabroliaConfig.islandEntityParallel = true;
-                    PlatformUtils.saveConfig();
+                    FabroliaCommand.saveConfig(ctx.getSource());
                     send(ctx, "island entity phase: ",
                             "parallel — split dense calculations, keep vanilla tick order "
                             + "(from the next unit)", true);
@@ -425,13 +426,13 @@ public final class RegionCommand {
                 .executes(ctx -> { localCapReserveReport(ctx); return 1; })
                 .then(literal("on").executes(ctx -> {
                     FabroliaConfig.fabroliaSpawnLocalCapReservation = true;
-                    PlatformUtils.saveConfig();
+                    FabroliaCommand.saveConfig(ctx.getSource());
                     localCapReserveReport(ctx);
                     return 1;
                 }))
                 .then(literal("off").executes(ctx -> {
                     FabroliaConfig.fabroliaSpawnLocalCapReservation = false;
-                    PlatformUtils.saveConfig();
+                    FabroliaCommand.saveConfig(ctx.getSource());
                     localCapReserveReport(ctx);
                     return 1;
                 })));
@@ -450,12 +451,12 @@ public final class RegionCommand {
                     return 1;
                 }));
         regionsCmd.then(literal("on").requires(PlatformPermission.require("command.regions.toggle", 4))
-                        .executes(ctx -> { setEnabled(ctx.getSource(), true); return 1; }));
+                        .executes(ctx -> { setEnabled(ctx.getSource(), () -> true); return 1; }));
         regionsCmd.then(literal("off").requires(PlatformPermission.require("command.regions.toggle", 4))
-                        .executes(ctx -> { setEnabled(ctx.getSource(), false); return 1; }));
+                        .executes(ctx -> { setEnabled(ctx.getSource(), () -> false); return 1; }));
         regionsCmd.then(literal("toggle").requires(PlatformPermission.require("command.regions.toggle", 4))
                         .executes(ctx -> {
-                            setEnabled(ctx.getSource(), !FabroliaConfig.enableRegionThreading);
+                            setEnabled(ctx.getSource(), () -> !FabroliaConfig.enableRegionThreading);
                             return 1;
                         }));
         LiteralArgumentBuilder<CommandSourceStack> dbg = literal("debug")
@@ -939,9 +940,10 @@ public final class RegionCommand {
 
     /**
      * Runtime toggle. Goes live on the NEXT tick — current in-flight ticks finish on
-     * their current path. Persisted to config; idempotent.
+     * their current path. Persisted to config; idempotent. The target is read when the
+     * switch really runs: two toggles in one tick are two switches.
      */
-    private static void setEnabled(CommandSourceStack src, boolean enable) {
+    private static void setEnabled(CommandSourceStack src, BooleanSupplier target) {
         if (!com.axalotl.fabrolia.common.regions.RegionalPlayerEntityTicksV2
                 .isPhysicalServerThread(src.getServer())) {
             src.sendFailure(prefix.copy().append(Component.literal(
@@ -961,14 +963,23 @@ public final class RegionCommand {
                     .withStyle(ChatFormatting.RED)));
             return;
         }
+        // Only a player still reads a reply once this command has returned. RCON has sent its
+        // answer by then, and its buffer belongs to the next command: that result goes to the log.
+        CommandSourceStack later = src.getPlayer() != null ? src : src.withSource(src.getServer());
         if (RegionScheduler.deferLifecycleTransitionFromCurrentBody(
-                src.getServer(), () -> setEnabled(src, enable))) {
+                src.getServer(), () -> setEnabled(later, target))) {
             // The current command is itself represented by a pool ExternalPermit.
             // Its raw Main baton begins only after this complete command stack
             // returns and retires that permit; stop() can then await every older
             // obligation without waiting for itself.
+            if (later != src) {
+                src.sendSuccess(() -> prefix.copy().append(Component.literal(
+                        "Region threading switches at the end of this tick; the server log has the result")
+                        .withStyle(ChatFormatting.GRAY)), false);
+            }
             return;
         }
+        boolean enable = target.getAsBoolean();
         if (enable && FabroliaConfig.disabled) {
             // Workers would start with every Fabrolia guard switched off (audit D-02).
             src.sendFailure(prefix.copy().append(Component.literal(
@@ -986,15 +997,7 @@ public final class RegionCommand {
         }
 
         FabroliaConfig.enableRegionThreading = enable;
-        try {
-            PlatformUtils.saveConfig();
-        } catch (Throwable t) {
-            Throwable winner = RegionScheduler.publishFatalAndSelectWinner(t);
-            FabroliaConfig.enableRegionThreading = previous;
-            com.axalotl.fabrolia.common.regions.IslandCommands
-                    .publishAndPropagate(winner);
-            throw new AssertionError("fatal config publication returned");
-        }
+        FabroliaCommand.saveConfig(src);
 
         Throwable transitionFailure = null;
         try {
@@ -1132,6 +1135,15 @@ public final class RegionCommand {
                     "REFUSED — mode transitions may only run on the server thread", false);
             return 0;
         }
+        // An island can be parked in the middle of its players' ticks here, and the
+        // switch cannot take the players over from it.
+        if (!com.axalotl.fabrolia.common.regions.RegionalPlayerEntityTicksV2
+                .schedulerLifecycleTransitionAllowed(server)
+                || com.axalotl.fabrolia.common.regions.IslandCommands.inRoutedBatch()) {
+            send(ctx, "regional player entity ticks v2: ",
+                    "REFUSED — not inside a running server tick; retry next tick", false);
+            return 0;
+        }
         boolean previousPreference = FabroliaConfig.enablePlayerTickActor;
         String refusal = turningOn
                 ? com.axalotl.fabrolia.common.regions.RegionalPlayerEntityTicksV2
@@ -1144,16 +1156,7 @@ public final class RegionCommand {
         }
 
         FabroliaConfig.enablePlayerTickActor = turningOn;
-        try {
-            PlatformUtils.saveConfig();
-        } catch (Throwable persistenceFailure) {
-            Throwable winner = RegionScheduler.publishFatalAndSelectWinner(
-                    persistenceFailure);
-            FabroliaConfig.enablePlayerTickActor = previousPreference;
-            com.axalotl.fabrolia.common.regions.IslandCommands
-                    .publishAndPropagate(winner);
-            throw new AssertionError("fatal player-config publication returned");
-        }
+        FabroliaCommand.saveConfig(ctx.getSource());
 
         Throwable transitionFailure = null;
         try {

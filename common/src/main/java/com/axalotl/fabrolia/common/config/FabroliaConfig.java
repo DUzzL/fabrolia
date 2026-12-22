@@ -1,6 +1,5 @@
 package com.axalotl.fabrolia.common.config;
 
-import com.axalotl.fabrolia.common.platform.PlatformUtils;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.resources.Identifier;
 import org.slf4j.Logger;
@@ -203,7 +202,6 @@ public class FabroliaConfig {
     public static void syncEntity(String entity) {
         if (synchronizedEntities.add(entity)) {
             rebuildCaches();
-            PlatformUtils.saveConfig();
             LOGGER.info("Added sync entity: {}", entity);
         } else {
             LOGGER.warn("Entity already synchronized: {}", entity);
@@ -213,7 +211,6 @@ public class FabroliaConfig {
     public static void removeEntity(String entity) {
         if (synchronizedEntities.remove(entity)) {
             rebuildCaches();
-            PlatformUtils.saveConfig();
             LOGGER.info("Removed sync entity: {}", entity);
         } else {
             LOGGER.warn("Entity not found: {}", entity);
