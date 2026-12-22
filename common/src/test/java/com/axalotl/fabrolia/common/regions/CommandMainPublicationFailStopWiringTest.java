@@ -4,6 +4,7 @@ import org.junit.jupiter.api.Test;
 
 import com.axalotl.fabrolia.common.testsupport.TestSources;
 
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static com.axalotl.fabrolia.common.testsupport.TestSources.section;
 
@@ -35,24 +36,29 @@ final class CommandMainPublicationFailStopWiringTest {
                 "peer W selected during the park must surface before the released diagnostic");
     }
 
+    /**
+     * The report of a recording comes from the server tick that ends it. The command used to
+     * queue itself again and again until the recording was over; while Main waited for work,
+     * that filled every idle moment with polling.
+     */
     @Test
-    void recursiveStatsCallbacksGatePublicationEntryAndNormalTails()
+    void aRecordingReportsFromTheServerTickAndItsScanHasSeparateStages()
             throws Exception {
         String source = TestSources.fabroliaSourceOrSkip("common/commands/StatsCommand.java");
 
-        String polling = section(source, "private static void pollUntilDone(",
+        String recording = section(source, "private static int startRecordingAndShow(",
                 "private static void showGeneralStats(");
-        int publicationCut = polling.indexOf("RegionScheduler.runSuccessBodyIfHealthy");
-        int execute = polling.indexOf("server.execute(", publicationCut);
-        int entry = polling.indexOf(
-                "RegionScheduler.callSuccessBooleanIfHealthy(TickStats::isRecording)",
-                execute);
-        int recursive = polling.indexOf("pollUntilDone(source, topCount, ticks)", entry);
-        int terminal = polling.indexOf("showEntityStats(source, topCount, true, ticks)",
-                recursive);
-        assertTrue(publicationCut >= 0 && execute > publicationCut && entry > execute
-                        && recursive > entry && terminal > recursive,
-                "each recursive callback must atomically enter and republish through a fresh cut");
+        assertTrue(recording.contains("RegionScheduler.callSuccessBooleanIfHealthy(() -> TickStats.startRecording("),
+                "a recording may not start past a peer W");
+        assertTrue(recording.contains("ticks, () -> showEntityStats(source, topCount, true, ticks))"),
+                "the report is the recording's own end");
+        assertFalse(recording.contains("server.execute("), "nothing may poll for the end of a recording");
+
+        String tick = section(TestSources.fabroliaSourceOrSkip("common/mixin/server/MinecraftServerMixin.java"),
+                "private void fabrolia$regionalPlayerServerPhase(", "\n    }\n");
+        int levels = tick.indexOf("original.call(");
+        int clock = tick.indexOf("RegionScheduler.runSuccessBodyIfHealthy(TickStats::endServerTick)", levels);
+        assertTrue(levels >= 0 && clock > levels, "one completed server tick is one recorded tick");
 
         String entity = section(source, "private static void showEntityStats(", "\n}");
         int entityPublishCut = entity.indexOf("RegionScheduler.runSuccessBodyIfHealthy");

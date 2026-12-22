@@ -22,9 +22,29 @@ public class TickStats {
 
     public static final AtomicInteger RECORDING_TICKS_LEFT = new AtomicInteger(0);
 
-    public static void startRecording(int ticks) {
+    /** What the running recording does when it ends; null while none runs. Main only. */
+    private static Runnable whenRecorded;
+
+    /**
+     * Records the next {@code ticks} server ticks. The counters are global, so there is one
+     * recording at a time.
+     *
+     * @return false while another recording runs
+     */
+    public static boolean startRecording(int ticks, Runnable whenDone) {
+        if (whenRecorded != null) return false;
         clean();
+        whenRecorded = whenDone;
         RECORDING_TICKS_LEFT.set(ticks);
+        return true;
+    }
+
+    /** Main, after every completed server tick: the clock of the running recording. */
+    public static void endServerTick() {
+        Runnable done = whenRecorded;
+        if (done == null || RECORDING_TICKS_LEFT.decrementAndGet() > 0) return;
+        whenRecorded = null;
+        done.run();
     }
 
     public static void clean() {
@@ -81,8 +101,10 @@ public class TickStats {
     public static long getTotalSyncTicks() { return TOTAL_SYNC_COUNT.get(); }
     public static long getTotalFabroliaTicks() { return TOTAL_FABROLIA_COUNT.get(); }
 
+    /** Drops the counters and a recording that is still running, with its report. */
     public static void resetEntityTickStats() {
         clean();
         RECORDING_TICKS_LEFT.set(0);
+        whenRecorded = null;
     }
 }

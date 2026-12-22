@@ -8,6 +8,7 @@ import com.axalotl.fabrolia.common.regions.PlayerTickOrder;
 import com.axalotl.fabrolia.common.regions.RegionScheduler;
 import com.axalotl.fabrolia.common.regions.RegionalPlayerEntityTicksV2;
 import com.axalotl.fabrolia.common.regions.FailStops;
+import com.axalotl.fabrolia.common.utils.TickStats;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
@@ -225,6 +226,7 @@ public class MinecraftServerMixin {
         if (failure != null) {
             FailStops.<RuntimeException>rethrow(failure);
         }
+        if (TickStats.isRecording()) RegionScheduler.runSuccessBodyIfHealthy(TickStats::endServerTick);
     }
 
     /*

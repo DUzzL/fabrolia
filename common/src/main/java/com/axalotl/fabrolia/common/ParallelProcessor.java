@@ -253,13 +253,12 @@ public final class ParallelProcessor {
         // phase or race next tick's island slices on main.
         RegionScheduler.runSuccessBodyIfHealthy(RegionScheduler::drainMainSafeNow);
         // Success-only publication: an advancement/portal/arrival/main-safe
-        // tail failure is part of this batch and may not consume a recording
-        // slot or report the partial turn as completed.
+        // tail failure is part of this batch and may not report the partial turn
+        // as completed. One batch per level: TickStats.endServerTick counts the ticks.
         long elapsed = System.nanoTime() - batchStartNanos;
         RegionScheduler.commitSuccessIfHealthy(() -> {
             if (RECORDING_TICKS_LEFT.get() > 0) {
                 TOTAL_BATCH_WALL_NS.addAndGet(elapsed);
-                RECORDING_TICKS_LEFT.decrementAndGet();
             }
         });
     }

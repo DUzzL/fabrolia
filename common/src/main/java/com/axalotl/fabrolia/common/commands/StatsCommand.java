@@ -51,44 +51,27 @@ public class StatsCommand {
                                     showEntityStats(cmdCtx.getSource(), count, false, 0);
                                     return 1;
                                 })
-                                // Bounded: the stats command is open to every
-                                // player, and recording polls on Main until it
-                                // ends (an unbounded window never ended).
+                                // Bounded: the stats command is open to every player.
                                 .then(argument("ticks", IntegerArgument.integer(1, MAX_RECORDING_TICKS))
                                         .executes(cmdCtx -> {
                                             int count = IntegerArgument.getInteger(cmdCtx, "count");
                                             int ticks = IntegerArgument.getInteger(cmdCtx, "ticks");
-                                            startRecordingAndShow(cmdCtx.getSource(), count, ticks);
-                                            return 1;
+                                            return startRecordingAndShow(cmdCtx.getSource(), count, ticks);
                                         })))));
     }
 
-    private static void startRecordingAndShow(CommandSourceStack source, int topCount, int ticks) {
-        RegionScheduler.runSuccessBodyIfHealthy(() -> TickStats.startRecording(ticks));
+    /** The report comes from the server tick that ends the recording; nothing polls for it. */
+    private static int startRecordingAndShow(CommandSourceStack source, int topCount, int ticks) {
+        boolean started = RegionScheduler.callSuccessBooleanIfHealthy(() -> TickStats.startRecording(
+                ticks, () -> showEntityStats(source, topCount, true, ticks)));
+        int shown = started ? ticks : TickStats.RECORDING_TICKS_LEFT.get();
+        String duration = shown + " ticks (about " + Math.max(1, shown / 20) + " s)";
         RegionScheduler.runSuccessBodyIfHealthy(() -> source.sendSystemMessage(
-                prefix.copy().append(Component.literal(
-                        "Recording entity ticks for " + ticks + " ticks (about "
-                                + Math.max(1, ticks / 20) + " s)...")
-                        .withStyle(ChatFormatting.YELLOW))));
-        pollUntilDone(source, topCount, ticks);
-    }
-
-    private static void pollUntilDone(CommandSourceStack source, int topCount, int ticks) {
-        MinecraftServer server = source.getServer();
-        RegionScheduler.runSuccessBodyIfHealthy(() -> server.execute(
-                () -> fabrolia$pollUntilDoneEntered(source, topCount, ticks)));
-    }
-
-    /** One raw MinecraftServer callback entry.  Its recursive publication is
-     * separately admitted by pollUntilDone/showEntityStats, so a peer W cannot
-     * create another callback after this stage returns normally. */
-    private static void fabrolia$pollUntilDoneEntered(
-            CommandSourceStack source, int topCount, int ticks) {
-        if (RegionScheduler.callSuccessBooleanIfHealthy(TickStats::isRecording)) {
-            pollUntilDone(source, topCount, ticks);
-        } else {
-            showEntityStats(source, topCount, true, ticks);
-        }
+                prefix.copy().append(Component.literal(started
+                        ? "Recording entity ticks for " + duration + "..."
+                        : "A recording is already running; it ends in " + duration + ".")
+                        .withStyle(started ? ChatFormatting.YELLOW : ChatFormatting.RED))));
+        return started ? 1 : 0;
     }
 
     private static void showGeneralStats(CommandSourceStack source) {
@@ -248,7 +231,8 @@ public class StatsCommand {
                 out.more("/fabrolia stats entity 10 200");
                 out.note("(the second number records entity tick times for that many ticks)");
             }
-            RegionScheduler.runSuccessBodyIfHealthy(() -> resetEntityTickStats());
+            // A plain listing leaves a running recording alone.
+            if (showTickStats) RegionScheduler.runSuccessBodyIfHealthy(() -> resetEntityTickStats());
             RegionScheduler.runSuccessBodyIfHealthy(
                     () -> source.sendSystemMessage(out.build()));
         });
