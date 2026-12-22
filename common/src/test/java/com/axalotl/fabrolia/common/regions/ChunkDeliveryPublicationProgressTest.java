@@ -1,7 +1,10 @@
 package com.axalotl.fabrolia.common.regions;
 
+import com.axalotl.fabrolia.common.platform.MinecraftPlatform;
+import com.axalotl.fabrolia.common.platform.PlatformUtils;
 import io.netty.channel.DefaultEventLoop;
 import net.minecraft.SharedConstants;
+import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.network.protocol.Packet;
 import net.minecraft.network.protocol.game.ClientboundChunkBatchFinishedPacket;
 import net.minecraft.network.protocol.game.ClientboundChunkBatchStartPacket;
@@ -589,7 +592,7 @@ class ChunkDeliveryPublicationProgressTest {
             assertTrue(ChunkDelivery.isPending(fixture.player, key));
 
             // A loader chunk-sent event owed to the predecessor is not fired for the new player.
-            fixture.state.pendingChunkSent.add(new ChunkDelivery.SentChunk(fixture.chunk, fixture.player));
+            fixture.state.pendingChunkSent.add(new ChunkDelivery.SentChunk(live, fixture.chunk, fixture.player));
             ChunkDelivery.sendNextChunks(replacement, fixture.level, 0);
             assertTrue(fixture.state.pendingChunkSent.isEmpty());
 
@@ -598,6 +601,43 @@ class ChunkDeliveryPublicationProgressTest {
             assertTrue(fixture.state.closed);
             assertNull(fixture.players().get(fixture.listener));
             assertTrue(live.isTerminal());
+        }
+    }
+
+    @Test
+    void aRetrackedChunkGetsItsLoaderEventOnlyAfterItsOwnSend() throws Exception {
+        List<LevelChunk> fired = new ArrayList<>();
+        Field platform = field(PlatformUtils.class, "minecraftPlatform");
+        Object previous = platform.get(null);
+        platform.set(null, new MinecraftPlatform() {
+            @Override public boolean hasPermission(CommandSourceStack source, String node, int level) {
+                return false;
+            }
+            @Override public boolean firesChunkSent() { return true; }
+            @Override public void chunkSent(ServerPlayer player, LevelChunk chunk, ServerLevel level) {
+                fired.add(chunk);
+            }
+        });
+        try (Fixture fixture = new Fixture()) {
+            fixture.ready();
+            fixture.listener.release.countDown();
+            ChunkDelivery.sendNextChunks(fixture.player, fixture.level, 1);
+            fixture.awaitReceipts();
+            assertEquals(1, ChunkDelivery.applyCompletedChunkBatch(fixture.player));
+
+            // The client forgets the sent chunk and is owed it again before the event ran.
+            assertTrue(ChunkDelivery.untrack(fixture.player, fixture.chunk.position));
+            fixture.ready();
+            ChunkDelivery.sendNextChunks(fixture.player, fixture.level, 1);
+            assertTrue(fired.isEmpty(), "the client does not have the re-tracked chunk yet");
+
+            fixture.awaitReceipts();
+            assertEquals(1, ChunkDelivery.applyCompletedChunkBatch(fixture.player));
+            ChunkDelivery.sendNextChunks(fixture.player, fixture.level, 0);
+            assertEquals(1, fired.size());
+            assertSame(fixture.chunk, fired.getFirst());
+        } finally {
+            platform.set(null, previous);
         }
     }
 
@@ -615,7 +655,7 @@ class ChunkDeliveryPublicationProgressTest {
             fixture.publish(fixture.chunkAt(40, 40).position.pack(), fixture.entry(0L));
             assertFalse(fixture.cache().isEmpty());
             assertTrue(cacheBytes.get() > bytesBefore);
-            fixture.state.pendingChunkSent.add(new ChunkDelivery.SentChunk(fixture.chunk, fixture.player));
+            fixture.state.pendingChunkSent.add(new ChunkDelivery.SentChunk(ready, fixture.chunk, fixture.player));
 
             fixture.physicalMain(fixture.level);
             ChunkDelivery.retireAllForServerStop();

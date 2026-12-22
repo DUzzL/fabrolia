@@ -400,9 +400,10 @@ public final class ChunkDelivery {
 
     record PIslandRef(IslandRegistry.PIsland island) {}
 
-    /** A committed send whose loader event is still owed, with the player it was sent to:
-     *  a respawn keeps the listener's session, but not the predecessor's sends. */
-    record SentChunk(LevelChunk chunk, ServerPlayer recipient) {}
+    /** A committed send whose loader event is still owed, with the record it delivered (a
+     *  re-track of the same chunk is another send) and the player it was sent to: a respawn
+     *  keeps the listener's session, but not the predecessor's sends. */
+    record SentChunk(Rec rec, LevelChunk chunk, ServerPlayer recipient) {}
 
     // ------------------------------------------------------------------
     // per-player state
@@ -428,7 +429,8 @@ public final class ChunkDelivery {
          *  Main send slot. */
         final ArrayDeque<Batch> outstanding = new ArrayDeque<>();
         /** Main-only: chunks whose send committed and whose loader event
-         *  (NeoForge ChunkWatchEvent.Sent) still waits for the owner's claim. */
+         *  (NeoForge ChunkWatchEvent.Sent, Fabric API's initial attachment sync)
+         *  still waits for the owner's claim. */
         final ArrayList<SentChunk> pendingChunkSent = new ArrayList<>();
         /** At most one offered batch awaits real EventLoop completion/Main commit. */
         volatile BatchPublication activePublication;
@@ -778,8 +780,8 @@ public final class ChunkDelivery {
                         owner.enqueued += admittedCount;
                         owner.lastFullSendNanos = nanosCommit;
                         owner.batches++;
-                        for (LevelChunk sent : sentChunks) {
-                            owner.pendingChunkSent.add(new SentChunk(sent, recipient));
+                        for (int i = 0; i < sentChunks.length; i++) {
+                            owner.pendingChunkSent.add(new SentChunk(admittedRecords[i], sentChunks[i], recipient));
                         }
                         state = APPLIED;
                         owner.activePublication = null;
@@ -1436,13 +1438,14 @@ public final class ChunkDelivery {
      *  {@link #applyCompletedChunkBatch}. */
     /**
      * Main, sender pass: the loader's chunk-sent event for chunks whose send
-     * committed (NeoForge ChunkWatchEvent.Sent; its attachment sync reads the
-     * chunk's block entities). Fired in send order under the chunk owner's claim,
-     * taken only when free: a busy island keeps the rest for the next pass, so
-     * the sender never waits for a running unit (audit A-12). A chunk the player
-     * no longer tracks is dropped, and so is one sent to a respawned player's
-     * predecessor: the respawn retired that view, and the new player gets the
-     * event with its own send.
+     * committed (NeoForge ChunkWatchEvent.Sent, Fabric API's initial attachment
+     * sync; both read the chunk's block entities). Fired in send order under the
+     * chunk owner's claim, taken only when free: a busy island keeps the rest for
+     * the next pass, so the sender never waits for a running unit (audit A-12). A
+     * chunk the player no longer tracks is dropped, also when it tracks the chunk
+     * again: the client forgot the sent one, and the new record's send brings its
+     * own event. So is one sent to a respawned player's predecessor: the respawn
+     * retired that view, and the new player gets the event with its own send.
      */
     private static void fireChunkSentEvents(PlayerState ps, ServerPlayer p, ServerLevel level) {
         RegionizedServer rs = RegionScheduler.forLevel(level);
@@ -1450,7 +1453,7 @@ public final class ChunkDelivery {
             SentChunk sent = ps.pendingChunkSent.getFirst();
             LevelChunk chunk = sent.chunk();
             long key = chunk.getPos().pack();
-            if (sent.recipient() != p || chunk.getLevel() != level || !ps.records.containsKey(key)) {
+            if (sent.recipient() != p || chunk.getLevel() != level || ps.records.get(key) != sent.rec()) {
                 ps.pendingChunkSent.removeFirst();
                 continue;
             }

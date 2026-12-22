@@ -175,6 +175,15 @@ public class SynchronisePlugin implements IMixinConfigPlugin {
 
     @Override
     public boolean shouldApplyMixin(String targetClassName, String mixinClassName) {
+        if (mixinClassName.startsWith("com.axalotl.fabrolia.common.mixin.alternatecurrent.")) {
+            return MixinCanceller.modLoaded("alternate-current") || MixinCanceller.modLoaded("alternate_current");
+        }
+        if (mixinClassName.startsWith("com.axalotl.fabrolia.common.mixin.servercore.")) {
+            return MixinCanceller.modLoaded("servercore");
+        }
+        if (mixinClassName.startsWith("com.axalotl.fabrolia.common.mixin.modernfix.")) {
+            return MixinCanceller.modLoaded("modernfix");
+        }
         if (mixinClassName.startsWith(VMP_MIXIN_PREFIX)) {
             if (vmpLoaded == null) {
                 vmpLoaded = MixinCanceller.modLoaded("vmp");

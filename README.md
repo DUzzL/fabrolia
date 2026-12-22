@@ -44,6 +44,10 @@ Fabrolia works together with Lithium and C2ME. It is not compatible with Moonris
 and Open Parties and Claims. When updating, stop the server and replace the jar;
 never keep two Fabrolia jars in `mods/`.
 
+Alternate Current, ModernFix and ServerCore are optional. Keep their original
+jars; Fabrolia supplies the compatibility changes. On Fabric, initial chunk
+attachments follow the delivered chunk batch and can arrive on a later tick.
+
 ## Commands
 
 Everyone:

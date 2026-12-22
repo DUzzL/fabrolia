@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "id": "fabrolia_modcheck",
+  "version": "1.0.0",
+  "name": "Fabrolia mod check fixture",
+  "environment": "client",
+  "entrypoints": {
+    "client": ["com.axalotl.fabrolia.modcheck.ModCheck"]
+  },
+  "mixins": ["fabrolia-modcheck.mixins.json"],
+  "depends": {
+    "fabricloader": ">=0.20.1",
+    "minecraft": "~26.4",
+    "fabric-data-attachment-api-v1": "*",
+    "fabric-lifecycle-events-v1": "*"
+  }
+}
