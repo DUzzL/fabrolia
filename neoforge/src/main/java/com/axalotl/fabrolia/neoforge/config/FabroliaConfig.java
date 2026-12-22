@@ -1,7 +1,15 @@
 package com.axalotl.fabrolia.neoforge.config;
 
+import com.electronwill.nightconfig.core.CommentedConfig;
+import com.electronwill.nightconfig.core.UnmodifiableConfig;
+import com.electronwill.nightconfig.toml.TomlParser;
+import net.neoforged.fml.config.ModConfigs;
 import net.neoforged.neoforge.common.ModConfigSpec;
 
+import java.io.IOException;
+import java.io.Reader;
+import java.io.UncheckedIOException;
+import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
@@ -18,6 +26,7 @@ import static com.axalotl.fabrolia.common.config.FabroliaConfig.*;
  * regions, islands): renaming one resets its saved values.
  */
 public class FabroliaConfig {
+    public static final String FILE_NAME = "fabrolia.toml";
     public static final ModConfigSpec SPEC;
     private static final ModConfigSpec.Builder BUILDER = new ModConfigSpec.Builder();
 
@@ -116,6 +125,34 @@ public class FabroliaConfig {
         if (!entries.isEmpty()) entities.addAll(entries);
         com.axalotl.fabrolia.common.config.FabroliaConfig.synchronizedEntities = entities;
         com.axalotl.fabrolia.common.config.FabroliaConfig.onConfigLoaded();
+    }
+
+    /**
+     * Reads the file and applies it. NeoForge itself reads the file again only when its file watcher
+     * reports a change: some time later, on some file systems never. A missing or invalid value
+     * becomes its default, as in NeoForge's own load; an unreadable file changes nothing.
+     */
+    public static void reloadConfig() {
+        CommentedConfig onDisk;
+        try (Reader file = Files.newBufferedReader(ModConfigs.getFileMap().get(FILE_NAME).getFullPath())) {
+            onDisk = new TomlParser().parse(file);
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+        SPEC.correct(onDisk);
+        setValues(SPEC.getValues(), onDisk);
+        loadConfig();
+    }
+
+    @SuppressWarnings("unchecked")
+    private static void setValues(UnmodifiableConfig values, UnmodifiableConfig onDisk) {
+        for (Object node : values.valueMap().values()) {
+            if (node instanceof ModConfigSpec.ConfigValue<?> value) {
+                ((ModConfigSpec.ConfigValue<Object>) value).set(onDisk.get(value.getPath()));
+            } else if (node instanceof UnmodifiableConfig table) {
+                setValues(table, onDisk);
+            }
+        }
     }
 
     public static void saveConfig() {

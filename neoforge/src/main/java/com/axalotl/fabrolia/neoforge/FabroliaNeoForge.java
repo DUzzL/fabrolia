@@ -20,6 +20,7 @@ import net.neoforged.neoforge.event.level.LevelEvent;
 import org.slf4j.Logger;
 
 import static com.axalotl.fabrolia.common.config.FabroliaConfig.getParallelism;
+import static com.axalotl.fabrolia.neoforge.config.FabroliaConfig.FILE_NAME;
 import static com.axalotl.fabrolia.neoforge.config.FabroliaConfig.SPEC;
 import static com.axalotl.fabrolia.neoforge.config.FabroliaConfig.loadConfig;
 
@@ -39,7 +40,7 @@ public class FabroliaNeoForge extends FabroliaCommon {
         NeoForge.EVENT_BUS.register(this);
         LOGGER.info("Initializing Fabrolia Config...");
         // FML 12 (NeoForge 26.3) renamed COMMON to LOCAL: both sides, not synced.
-        container.registerConfig(ModConfig.Type.LOCAL, SPEC, "fabrolia.toml");
+        container.registerConfig(ModConfig.Type.LOCAL, SPEC, FILE_NAME);
         LOGGER.info("Fabrolia Initialized Successfully!");
     }
 

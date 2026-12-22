@@ -13,7 +13,7 @@ public class NeoForgeModPlatform implements ModPlatform {
 
     @Override
     public void reloadConfig() {
-        FabroliaConfig.loadConfig();
+        FabroliaConfig.reloadConfig();
     }
 
     @Override
