@@ -1,0 +1,97 @@
+name: Fabrolia island regressions
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  correctness:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - minecraft: '26.4'
+            api: '0.169.3+26.4'
+            lithium: 'mc26.4-0.27.0'
+          - minecraft: '26.4.1'
+            api: '0.170.0+26.4.1'
+            lithium: 'mc26.4-0.27.1'
+    env:
+      ORG_GRADLE_PROJECT_minecraft_version: ${{ matrix.minecraft }}
+      ORG_GRADLE_PROJECT_fabric_version: ${{ matrix.api }}
+      ORG_GRADLE_PROJECT_lithium_version: ${{ matrix.lithium }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Compare path scores, POI order and invalidation against vanilla
+        run: |
+          ./gradlew :common:test --stacktrace \
+            --tests '*PathCalculationTest' --tests '*PathTypeSlotsTest' \
+            --tests '*FlatWalkTest' --tests '*SealedPathTest' \
+            --tests '*PoiChunkLoadFenceTest' --tests '*PoiTakeTicketAtomicityTest' \
+            --tests '*IslandEntityPhaseScopeTest.trackerPagesUseTheSampledIslandModeAndFallBackOnTheOwner' \
+            --tests '*RegionWorkerPoolSchedulerTest.pureCalculation*' \
+            --tests '*StatsRecordingTest' --tests '*ServerClockIsolationTest' \
+            --tests '*PlayerTickOrderTest' --tests '*TransferredLateHandoffRaceTest' \
+            --tests '*TrackedEntityPendingPairingTest' --tests '*ArrivalViewerPairingTest' \
+            --tests '*IslandEntityPairingStateModelTest' --tests '*EntityFluidInteractionCopyOnWriteTest'
+      - name: Compare villager paths with the original search, with and without Lithium
+        run: |
+          ./gradlew :fabric:runSpawnGameTest --stacktrace
+          ./gradlew :fabric:runSpawnGameTest -PtestWithLithium --stacktrace
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: core-tests-${{ matrix.minecraft }}
+          path: common/build/test-results/test/TEST-*.xml
+          if-no-files-found: warn
+          retention-days: 7
+
+  # PRs already run these live cases in fabrolia-stability.yml. Allow a focused rerun
+  # without activating the unrelated canary suite or reusing a previous vanilla result.
+  live:
+    if: github.event_name == 'workflow_dispatch' && vars.MC_EULA == 'true'
+    needs: correctness
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Build the production candidate
+        run: |
+          ./gradlew :fabric:jar --stacktrace
+          cp fabric/build/libs/fabrolia-alpha_*.jar candidate.jar
+      - name: Compare real villager POI reservations, pickup, respawn and tracking
+        env:
+          MC_EULA: ${{ vars.MC_EULA }}
+        run: |
+          python3 -B tools/stability/run.py --jar candidate.jar --profiles fabric stack \
+            --case storage entities parallel_items respawn riders transfers --fresh-vanilla --output results
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: core-live-results
+          path: |
+            results/results.json
+            results/junit.xml
+            results/*/*/*.log
+            results/*/*/observations.json
+          if-no-files-found: warn
+          retention-days: 7

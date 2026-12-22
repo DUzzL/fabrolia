@@ -4,7 +4,10 @@
   "version": "1.0.0",
   "environment": "server",
   "entrypoints": {
-    "fabric-gametest": ["com.axalotl.fabrolia.fabric.gametest.PerPlayerSpawnGameTest"]
+    "fabric-gametest": [
+      "com.axalotl.fabrolia.fabric.gametest.PerPlayerSpawnGameTest",
+      "com.axalotl.fabrolia.fabric.gametest.PathFinderGameTest"
+    ]
   },
   "mixins": ["fabrolia.spawn-test.mixins.json"],
   "depends": {

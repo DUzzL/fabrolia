@@ -31,6 +31,7 @@ modrinth {
 
 def perPlayerSpawns = "maven.modrinth:fabric-per-player-spawns:3.2.2"
 def testWithPerPlayerSpawns = providers.gradleProperty('testWithPerPlayerSpawns').isPresent()
+def testWithLithium = providers.gradleProperty('testWithLithium').isPresent()
 
 // Separate, opt-in headless tests. Neither the test mod nor the optional
 // addon belongs in the normal server runtime or distributable.
@@ -64,6 +65,12 @@ dependencies {
     }
 }
 
+if (!testWithLithium) {
+    configurations.named('gametestRuntimeClasspath') {
+        exclude group: 'maven.modrinth', module: 'lithium'
+    }
+}
+
 loom {
     accessWidenerPath.set(project(':common').file('src/main/resources/fabrolia.accesswidener'))
     mods {
@@ -84,7 +91,7 @@ loom {
             runDir("build/run/spawnGameTest-${testWithPerPlayerSpawns ? 'addon' : 'standalone'}")
             property 'fabric-api.gametest'
             property 'fabrolia.test.perplayerspawns', testWithPerPlayerSpawns.toString()
-            property 'fabrolia.syncMode', 'true'
+            property 'fabrolia.test.lithium', testWithLithium.toString()
             vmArgs '-Xmx2G', '--add-modules=jdk.incubator.vector'
         }
         server {
