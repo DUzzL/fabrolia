@@ -633,6 +633,13 @@ public abstract class ServerLevelMixin extends Level implements WorldGenLevel,
             net.minecraft.util.debug.LevelDebugSynchronizers instance,
             net.minecraft.util.debug.ServerDebugSubscribers subscribers,
             Operation<Void> original) {
+        if (((com.axalotl.fabrolia.common.regions.DebugSynchronizersAccess) instance)
+                .fabrolia$readsWorldNext(subscribers)) {
+            // An operator looks at mobs or blocks through a debug renderer: one fence per tick of this level.
+            com.axalotl.fabrolia.common.regions.AsyncIslandPlayerTicks.runFencedMainMutation(
+                    "debug renderers", () -> original.call(instance, subscribers));
+            return;
+        }
         RegionScheduler.runSuccessBodyIfHealthy(
                 () -> original.call(instance, subscribers));
     }

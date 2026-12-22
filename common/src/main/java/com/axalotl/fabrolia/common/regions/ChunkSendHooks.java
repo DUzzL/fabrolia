@@ -1,6 +1,7 @@
 package com.axalotl.fabrolia.common.regions;
 
 import com.axalotl.fabrolia.common.platform.PlatformUtils;
+import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.network.PlayerChunkSender;
 import org.objectweb.asm.ClassReader;
 import org.objectweb.asm.tree.AnnotationNode;
@@ -56,9 +57,11 @@ public final class ChunkSendHooks {
         static final Set<?> FABRIC_SYNCED = HOOKS.fabricAttachments ? syncedFabricAttachments() : Set.of();
     }
 
-    /** Whether something is to run after a chunk was sent. */
-    static boolean followChunks() {
-        return PlatformUtils.firesChunkSent() || Installed.HOOKS.afterChunk || !Installed.FABRIC_SYNCED.isEmpty();
+    /** Whether something is to run after a chunk of this level was sent. */
+    static boolean followChunks(ServerLevel level) {
+        return PlatformUtils.firesChunkSent() || Installed.HOOKS.afterChunk || !Installed.FABRIC_SYNCED.isEmpty()
+                // Vanilla's own: the first values for an operator's debug renderer.
+                || level.debugSynchronizers() instanceof DebugSynchronizersAccess debug && debug.fabrolia$awake();
     }
 
     /** Whether vanilla's own body has to build and send the batches. */

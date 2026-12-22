@@ -561,7 +561,7 @@ public final class ChunkDelivery {
 
         void publish(ServerPlayer player) {
             finishPublicationOnMain(admitPublication(player));
-            if (admittedCount == 0 || !ChunkSendHooks.followChunks()) return;
+            if (admittedCount == 0 || !ChunkSendHooks.followChunks(recipient.level())) return;
             // The batch has its place in the connection's queue: whatever follows its chunks comes after it.
             for (int i = 0; i < admittedCount; i++) {
                 Entry sent = admitted[i].entry;
