@@ -13,6 +13,8 @@ import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
 
+import java.util.concurrent.CompletableFuture;
+
 /**
  * Route worker-thread ticket writes to main (2026-08-15 ender-pearl chunk
  * loading incident).
@@ -72,5 +74,32 @@ public abstract class WorkerTicketRouteMixin {
         }
         ServerChunkCache self = (ServerChunkCache) (Object) this;
         RegionScheduler.enqueueGlobalMainOnly(() -> self.addTicket(ticket, pos));
+    }
+
+    /**
+     * The ticket together with the load it starts. Vanilla calls this on the server thread
+     * only, but mods call it from a tick (Waystones: a warp plate, a warp portal or a bound
+     * scroll whose target is not loaded). It fetches the holder its own ticket creates; with
+     * the ticket still on its way to Main there was none, and the tick failed. The whole call
+     * goes to Main; the caller gets a future that completes with the one Main got.
+     */
+    @WrapMethod(method = "addTicketAndLoadWithRadius")
+    private CompletableFuture<?> fabrolia$routeWorkerTicketLoadToMain(
+            TicketType type, ChunkPos pos, int radius, Operation<CompletableFuture<?>> original) {
+        if (RegionalPlayerEntityTicksV2.isPhysicalServerThread(this.level.getServer())
+                || !type.doesLoad() || type.canExpireIfUnloaded()) { // vanilla refuses these types
+            return original.call(type, pos, radius);
+        }
+        ServerChunkCache self = (ServerChunkCache) (Object) this;
+        CompletableFuture<Object> loaded = new CompletableFuture<>();
+        RegionScheduler.enqueueGlobalMainOnly(() ->
+                self.addTicketAndLoadWithRadius(type, pos, radius).whenComplete((result, failure) -> {
+                    if (failure == null) {
+                        loaded.complete(result);
+                    } else {
+                        loaded.completeExceptionally(failure);
+                    }
+                }));
+        return loaded;
     }
 }
