@@ -23,6 +23,10 @@ import java.util.function.Supplier;
  * caller path. Every capability is identity-bound and one-shot. The methods
  * below use {@code finally} only to retire provenance frames; no command body is
  * caught, retried, replayed, skipped, or acknowledged early.</p>
+ *
+ * <p>A receipt nobody used is retired without an error: another mod may answer or stop
+ * an RCON command before it is dispatched, which vanilla allows. A missing link only
+ * keeps the bounded path.</p>
  */
 public final class RconCommandFenceScope {
 
@@ -63,12 +67,9 @@ public final class RconCommandFenceScope {
                         || frame.originServer != server
                         || frame.originCommand != command) {
                     invariant = "exact RCON client root frame was replaced";
-                } else if (!frame.runCommandClaimed) {
-                    invariant = "exact RCON client root did not enter runCommand";
-                } else if (!frame.executeTaskWrapped
-                        || frame.runCommandDepth != 0
+                } else if (frame.runCommandDepth != 0
                         || frame.exactRunCommandDepth != 0) {
-                    invariant = "exact RCON client root did not publish its Main task";
+                    invariant = "exact RCON client root did not close cleanly";
                 }
             }
             clearOrigin(frame);
@@ -112,8 +113,6 @@ public final class RconCommandFenceScope {
             String invariant = null;
             if (returned && frame.runCommandDepth != enteredDepth) {
                 invariant = "RCON runCommand entry depth was corrupted";
-            } else if (returned && exact && !frame.executeTaskWrapped) {
-                invariant = "exact RCON runCommand did not wrap executeBlocking";
             }
             frame.runCommandDepth = enteredDepth - 1;
             if (exact) frame.exactRunCommandDepth = 0;
@@ -162,8 +161,6 @@ public final class RconCommandFenceScope {
                 if (!frame.serverLoopRootActive
                         || frame.serverLoopServer != server) {
                     invariant = "exact MinecraftServer runServer root was replaced";
-                } else if (!frame.runServerClaimed) {
-                    invariant = "exact MinecraftServer runServer root did not enter";
                 } else if (frame.runServerDepth != 0
                         || frame.exactRunServerDepth != 0
                         || frame.waitRootActive) {
@@ -238,11 +235,7 @@ public final class RconCommandFenceScope {
             if (returned) {
                 if (!frame.waitRootActive || frame.waitServer != server) {
                     invariant = "exact runServer wait root frame was replaced";
-                } else if (!frame.waitEntryClaimed) {
-                    invariant = "exact runServer wait root did not enter its method";
-                } else if (!frame.runAllTasksClaimed
-                        || !frame.managedBlockClaimed
-                        || frame.waitEntryDepth != 0
+                } else if (frame.waitEntryDepth != 0
                         || frame.exactWaitEntryDepth != 0
                         || frame.cleanDrainActive
                         || frame.rconMainTaskActive) {
@@ -330,8 +323,6 @@ public final class RconCommandFenceScope {
             String invariant = null;
             if (returned && frame.rconLambdaDepth != enteredDepth) {
                 invariant = "RCON lambda entry depth was corrupted";
-            } else if (returned && exact && !frame.rconPrefixedEdgeClaimed) {
-                invariant = "exact RCON lambda did not enter its command edge";
             }
             frame.rconLambdaDepth = enteredDepth - 1;
             if (exact) frame.exactRconLambdaDepth = 0;
@@ -366,15 +357,11 @@ public final class RconCommandFenceScope {
             returned = true;
         } finally {
             String invariant = null;
-            if (returned) {
-                if (!frame.rconPrefixedActive
-                        || frame.rconCommands != commands
-                        || frame.rconSource != source
-                        || frame.rconInvokeCommand != command) {
-                    invariant = "exact RCON prefixed-command frame was replaced";
-                } else if (!frame.rconPrefixedClaimed) {
-                    invariant = "exact RCON prefixed-command capability was not claimed";
-                }
+            if (returned && (!frame.rconPrefixedActive
+                    || frame.rconCommands != commands
+                    || frame.rconSource != source
+                    || frame.rconInvokeCommand != command)) {
+                invariant = "exact RCON prefixed-command frame was replaced";
             }
             clearRconPrefixed(frame);
             if (invariant != null) throw fatalInvariant(invariant);
@@ -493,9 +480,7 @@ public final class RconCommandFenceScope {
                         || frame.rconMainTaskServer != server
                         || frame.rconMainTaskCommand != command) {
                     invariant = "exact RCON Main task frame was replaced";
-                } else if (!frame.rconLambdaClaimed
-                        || !frame.rconPrefixedEdgeClaimed
-                        || frame.rconLambdaDepth != 0
+                } else if (frame.rconLambdaDepth != 0
                         || frame.exactRconLambdaDepth != 0
                         || frame.rconPrefixedActive) {
                     invariant = "exact RCON Main task did not close its command chain";

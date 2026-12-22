@@ -96,17 +96,22 @@ final class ConsoleCommandFenceScopeTest {
                                         commands, source, command)));
     }
 
+    /** A command filter of another mod wraps the call and does not dispatch: vanilla goes on. */
     @Test
-    void returningWithoutTheExactCommandsClaimFailsStopAndCleansUp() {
+    void aCommandAnotherModStopsLeavesNoCapabilityBehind() {
         Object server = new Object();
-        IllegalStateException failure = assertThrows(IllegalStateException.class,
-                () -> runExactConsoleCommand(server,
-                        new Object(), new Object(), new Object(), () -> {}));
-        assertTrue(failure.getMessage().contains("was not claimed"));
-
         Object commands = new Object();
         Object source = new Object();
         Object command = new Object();
+        runExactConsoleCommand(server, commands, source, command, () -> {});
+        assertFalse(ConsoleCommandFenceScope.claimDedicatedConsolePrefixedCommand(
+                commands, source, command), "an unused capability ends with its call");
+        // The same for a console drain or connection tick that another mod replaces as a whole.
+        ConsoleCommandFenceScope.runDedicatedTickConnection(server, () -> {});
+        ConsoleCommandFenceScope.runDedicatedTickConnection(server, () ->
+                ConsoleCommandFenceScope.runDedicatedTickConnectionEntry(server, () ->
+                        ConsoleCommandFenceScope.runDedicatedConsoleInputs(server, () -> {})));
+
         runExactConsoleCommand(server, commands, source, command, () -> assertTrue(
                         ConsoleCommandFenceScope
                                 .claimDedicatedConsolePrefixedCommand(

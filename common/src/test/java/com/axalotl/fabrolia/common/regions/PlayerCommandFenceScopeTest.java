@@ -140,19 +140,29 @@ class PlayerCommandFenceScopeTest {
                 commands, parsed, command));
     }
 
+    /** A command filter of another mod stops the command before it is dispatched: vanilla goes on. */
     @Test
-    void exactParsedEdgeMustBeClaimedBeforeItReturns() {
+    void aCommandAnotherModStopsLeavesNoCapabilityBehind() {
         Object server = new Object();
         Object listener = new Object();
         Object packet = new Object();
+        Object source = new Object();
+        Object parsed = new Object();
+        Object command = new Object();
 
-        IllegalStateException thrown = assertThrows(IllegalStateException.class, () ->
-                PlayerCommandFenceScope.runCleanMainTask(server, listener, packet, () ->
-                        PlayerCommandFenceScope.runPlayerCommandEntry(listener, () ->
-                                PlayerCommandFenceScope.runParsedCommandEdge(
-                                        listener, new Object(), new Object(), new Object(),
-                                        () -> {}))));
+        PlayerCommandFenceScope.runCleanMainTask(server, listener, packet, () -> {});
+        PlayerCommandFenceScope.runCleanMainTask(server, listener, packet, () ->
+                PlayerCommandFenceScope.runPlayerCommandEntry(listener, () ->
+                        PlayerCommandFenceScope.runParsedCommandEdge(
+                                listener, source, parsed, command, () -> {})));
+        assertFalse(PlayerCommandFenceScope.claimParsedCommand(source, parsed, command),
+                "an unused capability ends with its call");
 
-        assertTrue(thrown.getMessage().contains("was not claimed"));
+        PlayerCommandFenceScope.runCleanMainTask(server, listener, packet, () ->
+                PlayerCommandFenceScope.runPlayerCommandEntry(listener, () ->
+                        PlayerCommandFenceScope.runParsedCommandEdge(
+                                listener, source, parsed, command, () -> assertTrue(
+                                        PlayerCommandFenceScope.claimParsedCommand(
+                                                source, parsed, command)))));
     }
 }

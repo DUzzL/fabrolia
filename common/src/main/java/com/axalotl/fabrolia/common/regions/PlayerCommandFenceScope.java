@@ -15,6 +15,9 @@ package com.axalotl.fabrolia.common.regions;
  * <p>Failure handling below only retires ThreadLocal provenance and rethrows the
  * exact primary. It never acknowledges, retries, skips, or replays a command
  * body.</p>
+ *
+ * <p>A receipt nobody used is retired without an error: another mod may stop or
+ * replace the command before it is dispatched, which vanilla allows.</p>
  */
 public final class PlayerCommandFenceScope {
 
@@ -115,9 +118,6 @@ public final class PlayerCommandFenceScope {
                 || frame.edgeCommand != command) {
             cleanup = new IllegalStateException(
                     "A5 player parsed-command capability frame was replaced");
-        } else if (!frame.edgeClaimed) {
-            cleanup = new IllegalStateException(
-                    "A5 player parsed-command capability was not claimed");
         }
         clearEdge(frame);
         finishAndRethrow(failure, cleanup);
@@ -158,7 +158,6 @@ public final class PlayerCommandFenceScope {
                 || frame.rootServer != server
                 || frame.rootListener != listener
                 || frame.rootPacket != packet
-                || !frame.entryOffered
                 || frame.entryDepth != 0
                 || frame.exactEntryDepth != 0
                 || frame.edgeActive) {

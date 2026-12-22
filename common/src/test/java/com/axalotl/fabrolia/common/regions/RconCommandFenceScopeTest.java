@@ -68,42 +68,33 @@ final class RconCommandFenceScopeTest {
                 "the token must be retired after the exact command edge");
     }
 
+    /** Another mod may answer or stop the call at any link; vanilla goes on, so nothing is fatal. */
     @Test
-    void everyOuterReceiptIsRequiredBeforeACommandCapabilityCanExist() {
+    void aMissingOuterLinkOffersNoCapabilityAndIsNoError() {
         TestServer server = new TestServer(1);
         Object command = new Object();
+        Object answer = new Object();
 
-        assertThrows(
-                IllegalStateException.class,
-                () -> RconCommandFenceScope.runRconClientCommand(
-                        server, command, Object::new));
+        assertSame(answer, RconCommandFenceScope.runRconClientCommand(
+                server, command, () -> answer));
+        assertSame(answer, RconCommandFenceScope.runRconClientCommand(
+                server, command, () ->
+                        RconCommandFenceScope.runDedicatedRconCommandEntry(
+                                server, command, () -> answer)));
+        RconCommandFenceScope.runServerLoopRoot(server, () -> {});
+        RconCommandFenceScope.runServerLoopRoot(server, () ->
+                RconCommandFenceScope.runServerEntry(server, () ->
+                        RconCommandFenceScope.runServerWaitUntilNextTick(
+                                server, () -> {})));
+        RconCommandFenceScope.runServerLoopRoot(server, () ->
+                RconCommandFenceScope.runServerEntry(server, () ->
+                        RconCommandFenceScope.runServerWaitUntilNextTick(server, () ->
+                                RconCommandFenceScope.runWaitUntilNextTickEntry(server, () ->
+                                        assertFalse(RconCommandFenceScope
+                                                        .exactMonitorFreeMainTask(server),
+                                                "no drain, no proof")))));
 
-        assertThrows(
-                IllegalStateException.class,
-                () -> RconCommandFenceScope.runRconClientCommand(
-                        server, command, () ->
-                                RconCommandFenceScope.runDedicatedRconCommandEntry(
-                                        server, command, Object::new)));
-
-        assertThrows(
-                IllegalStateException.class,
-                () -> RconCommandFenceScope.runServerLoopRoot(server, () -> {}));
-
-        assertThrows(
-                IllegalStateException.class,
-                () -> RconCommandFenceScope.runServerLoopRoot(server, () ->
-                        RconCommandFenceScope.runServerEntry(server, () ->
-                                RconCommandFenceScope.runServerWaitUntilNextTick(
-                                        server, () -> {}))));
-
-        assertThrows(
-                IllegalStateException.class,
-                () -> RconCommandFenceScope.runServerLoopRoot(server, () ->
-                        RconCommandFenceScope.runServerEntry(server, () ->
-                                RconCommandFenceScope.runServerWaitUntilNextTick(server, () ->
-                                        RconCommandFenceScope
-                                                .runWaitUntilNextTickEntry(
-                                                        server, () -> {})))));
+        exactFullChainTransfersOneIdentityBoundTokenToTopLevelMainDrain();
     }
 
     @Test
@@ -138,37 +129,30 @@ final class RconCommandFenceScopeTest {
     }
 
     @Test
-    void exactMainTaskRequiresLambdaPrefixedEdgeAndClaim() {
+    void aCommandAnotherModStopsOnMainLeavesNoCapabilityBehind() {
         TestServer server = new TestServer(1);
         Object commands = new Object();
         Object source = new Object();
         Object command = new Object();
 
-        Runnable missingLambda = publishExactTask(
-                server, command, new AtomicReference<>(), () -> {});
-        assertThrows(
-                IllegalStateException.class,
-                () -> runTopLevelMainWait(server, missingLambda));
-
-        Runnable missingPrefixedEdge = publishExactTask(
+        runTopLevelMainWait(server, publishExactTask(
+                server, command, new AtomicReference<>(), () -> {}));
+        runTopLevelMainWait(server, publishExactTask(
                 server, command, new AtomicReference<>(), () ->
                         RconCommandFenceScope.runDedicatedRconLambdaEntry(
-                                server, command, () -> {}));
-        assertThrows(
-                IllegalStateException.class,
-                () -> runTopLevelMainWait(server, missingPrefixedEdge));
-
-        Runnable missingClaim = publishExactTask(
+                                server, command, () -> {})));
+        runTopLevelMainWait(server, publishExactTask(
                 server, command, new AtomicReference<>(), () ->
                         RconCommandFenceScope.runDedicatedRconLambdaEntry(
                                 server, command, () ->
                                         RconCommandFenceScope
                                                 .runDedicatedRconPrefixedCommand(
                                                         server, commands, source, command,
-                                                        () -> {})));
-        assertThrows(
-                IllegalStateException.class,
-                () -> runTopLevelMainWait(server, missingClaim));
+                                                        () -> {}))));
+        assertFalse(RconCommandFenceScope.claimDedicatedRconPrefixedCommand(
+                commands, source, command), "an unused capability ends with its call");
+
+        exactFullChainTransfersOneIdentityBoundTokenToTopLevelMainDrain();
     }
 
     @Test

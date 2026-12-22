@@ -18,6 +18,9 @@ package com.axalotl.fabrolia.common.regions;
  * {@code CommandsMixin} before any fast path. Catches below perform mandatory
  * frame cleanup and rethrow the exact primary Throwable; nothing is retried,
  * deferred, skipped or acknowledged.</p>
+ *
+ * <p>A receipt nobody used is retired without an error: another mod may stop or
+ * replace the call it was offered to (a command filter), which vanilla allows.</p>
  */
 public final class ConsoleCommandFenceScope {
 
@@ -28,24 +31,18 @@ public final class ConsoleCommandFenceScope {
      * the per-tick root/drain path. */
     private static final IllegalStateException NESTED_ROOT = invariant(
             "nested exact dedicated tickConnection root");
-    private static final IllegalStateException ROOT_NOT_ENTERED = invariant(
-            "exact dedicated tickConnection root did not enter its method");
     private static final IllegalStateException ROOT_FRAME_CORRUPT = invariant(
             "exact dedicated tickConnection root frame was not closed cleanly");
     private static final IllegalStateException TICK_DEPTH_OVERFLOW = invariant(
             "dedicated tickConnection provenance depth overflow");
     private static final IllegalStateException NESTED_DRAIN = invariant(
             "nested exact dedicated console-input drain");
-    private static final IllegalStateException DRAIN_NOT_ENTERED = invariant(
-            "exact dedicated console-input drain did not enter its method");
     private static final IllegalStateException DRAIN_FRAME_CORRUPT = invariant(
             "exact dedicated console-input drain frame was not closed cleanly");
     private static final IllegalStateException DRAIN_DEPTH_OVERFLOW = invariant(
             "dedicated console-input provenance depth overflow");
     private static final IllegalStateException NESTED_COMMAND = invariant(
             "nested exact dedicated console command capability");
-    private static final IllegalStateException COMMAND_NOT_CLAIMED = invariant(
-            "exact dedicated console command capability was not claimed");
     private static final IllegalStateException COMMAND_FRAME_CORRUPT = invariant(
             "exact dedicated console command capability frame was replaced");
 
@@ -194,8 +191,6 @@ public final class ConsoleCommandFenceScope {
                 || frame.commandSource != source
                 || frame.commandText != command) {
             cleanup = COMMAND_FRAME_CORRUPT;
-        } else if (!frame.commandClaimed) {
-            cleanup = COMMAND_NOT_CLAIMED;
         }
         clearCommand(frame);
         finishAndRethrow(failure, cleanup);
@@ -234,8 +229,6 @@ public final class ConsoleCommandFenceScope {
         Throwable cleanup = null;
         if (!frame.drainActive || frame.drainServer != server) {
             cleanup = DRAIN_FRAME_CORRUPT;
-        } else if (!frame.drainEntryClaimed) {
-            cleanup = DRAIN_NOT_ENTERED;
         } else if (frame.drainEntryDepth != 0
                 || frame.exactDrainEntryDepth != 0 || frame.commandActive) {
             cleanup = DRAIN_FRAME_CORRUPT;
@@ -253,8 +246,6 @@ public final class ConsoleCommandFenceScope {
         Throwable cleanup = null;
         if (!frame.rootActive || frame.rootServer != server) {
             cleanup = ROOT_FRAME_CORRUPT;
-        } else if (!frame.tickEntryClaimed) {
-            cleanup = ROOT_NOT_ENTERED;
         } else if (frame.tickEntryDepth != 0
                 || frame.exactTickEntryDepth != 0
                 || frame.drainActive || frame.commandActive) {
