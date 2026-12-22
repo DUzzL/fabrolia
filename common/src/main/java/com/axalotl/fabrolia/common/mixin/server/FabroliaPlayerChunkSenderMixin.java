@@ -24,6 +24,7 @@ import net.minecraft.server.network.ServerGamePacketListenerImpl;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.lighting.LevelLightEngine;
+import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
@@ -62,6 +63,7 @@ public abstract class FabroliaPlayerChunkSenderMixin implements FabroliaSenderPl
      *  ACK work and is sufficient to retire every possible live obligation. */
     @Unique private static final int FABROLIA_MAX_PENDING_ACKS = 10;
 
+    @Shadow @Final private boolean memoryConnection;
     @Shadow private int unacknowledgedBatches;
     @Shadow private int maxUnacknowledgedBatches;
     @Shadow private float batchQuota;
@@ -287,7 +289,7 @@ public abstract class FabroliaPlayerChunkSenderMixin implements FabroliaSenderPl
                     VanillaChunkSends.sendBatch(player, level, batch -> fabrolia$runBody(player, batch));
                 } else {
                     // A receipt offer is not success; a later pass commits completion.
-                    ChunkDelivery.sendNextChunks(player, level, (int) batchQuota);
+                    ChunkDelivery.sendNextChunks(player, level, (int) fabrolia$batchSize());
                 }
             }
             // Also while the client has to catch up: these chunks are on their way.
@@ -364,7 +366,13 @@ public abstract class FabroliaPlayerChunkSenderMixin implements FabroliaSenderPl
                     + "Lnet/minecraft/server/level/ChunkMap;Lnet/minecraft/world/level/ChunkPos;)Ljava/util/List;"))
     private List<LevelChunk> fabrolia$chunksOfBody(PlayerChunkSender sender, ChunkMap map, ChunkPos playerPos,
                                                    Operation<List<LevelChunk>> original) {
-        return fabrolia$sendBody.chunks(batchQuota);
+        return fabrolia$sendBody.chunks(fabrolia$batchSize());
+    }
+
+    /** In singleplayer everything that is ready goes out at once, as in vanilla's collectChunksToSend. */
+    @Unique
+    private float fabrolia$batchSize() {
+        return memoryConnection ? Integer.MAX_VALUE : batchQuota;
     }
 
     @WrapOperation(method = "sendNextChunks", require = 0, at = @At(value = "INVOKE",

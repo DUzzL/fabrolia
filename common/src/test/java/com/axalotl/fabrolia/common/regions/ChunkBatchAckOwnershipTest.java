@@ -255,6 +255,20 @@ class ChunkBatchAckOwnershipTest {
                 "vanilla exposes the batch only after sender replacement returns/commits");
     }
 
+    /** Vanilla's collectChunksToSend: the quota limits a batch only over a real network. */
+    @Test
+    void singleplayerSendsEverythingThatIsReady() throws Exception {
+        class Sender extends com.axalotl.fabrolia.common.mixin.server.FabroliaPlayerChunkSenderMixin { }
+        Class<?> mixin = Sender.class.getSuperclass();
+        Sender sender = new Sender();
+        var size = mixin.getDeclaredMethod("fabrolia$batchSize");
+        size.setAccessible(true);
+        com.axalotl.fabrolia.common.testsupport.TestUnsafe.set(mixin, sender, "batchQuota", 9.5f);
+        assertEquals(9.5f, size.invoke(sender));
+        com.axalotl.fabrolia.common.testsupport.TestUnsafe.set(mixin, sender, "memoryConnection", true);
+        assertEquals(Integer.MAX_VALUE, (int) (float) size.invoke(sender));
+    }
+
     @Test
     void cappedLatestValueCompactionMatchesEveryLegal262PacingAndLedgerState() {
         float[] values = {
