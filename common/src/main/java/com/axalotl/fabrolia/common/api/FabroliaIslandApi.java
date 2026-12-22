@@ -21,10 +21,10 @@ import net.minecraft.world.level.ChunkPos;
  * go through {@link #executeOnOwner} (or trigger a merge via interaction, when
  * async time is active). Global collections (player lists, global entity
  * iteration), scoreboards, bossbars and other W-lane state stay safe to touch
- * from the global/main context only. A player's advancements may be awarded or
- * revoked only on the thread that currently owns that player (its island turn,
- * or Main for a Main-owned player or under the global fence); elsewhere
- * {@code PlayerAdvancements.award/revoke} throw.
+ * from the global/main context only. A player's advancements change on the
+ * thread that currently owns that player (its island turn, or Main for a
+ * Main-owned player); an award or revoke from Main or from another island's
+ * tick stops all islands for the call, and one from any other thread throws.
  */
 public final class FabroliaIslandApi {
 

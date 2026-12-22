@@ -6,25 +6,37 @@ import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import net.minecraft.advancements.AdvancementHolder;
+import net.minecraft.advancements.AdvancementNode;
+import net.minecraft.advancements.AdvancementProgress;
+import net.minecraft.advancements.CriterionProgress;
 import net.minecraft.network.chat.Component;
 import net.minecraft.server.PlayerAdvancements;
 import net.minecraft.server.ServerAdvancementManager;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.players.PlayerList;
+import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
+import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
+
+import java.util.Set;
 
 /**
  * Contract C1: award, revoke and flushDirty run synchronously on the player's owner
- * thread with vanilla's return value; anywhere else they are rejected loudly (no
- * deferral, no fabricated {@code false}). The listener/progress monitors keep an
- * off-owner trigger's listener snapshot consistent against the owner's mutations.
+ * thread with vanilla's return value; another mod's call from elsewhere on the server
+ * goes through {@link AdvancementOwnership#mutateOnOwner}. The listener/progress monitors
+ * keep an off-owner trigger's listener snapshot consistent against the owner's mutations.
  */
 @Mixin(PlayerAdvancements.class)
 public abstract class PlayerAdvancementsMixin {
 
     @Shadow private ServerPlayer player;
+    @Shadow private boolean isFirstPacket;
+    @Shadow @Final private Set<AdvancementHolder> progressChanged;
+    @Shadow @Final private Set<AdvancementNode> rootsToUpdate;
+
+    @Shadow public abstract AdvancementProgress getOrStartProgress(AdvancementHolder holder);
 
     @WrapMethod(method = "registerListeners(Lnet/minecraft/server/ServerAdvancementManager;)V")
     private void fabrolia$lockRegisterAll(ServerAdvancementManager manager, Operation<Void> original) {
@@ -70,30 +82,44 @@ public abstract class PlayerAdvancementsMixin {
     /** Reload clears every listener and progress map: only a quiescent Main may do it. */
     @WrapMethod(method = "reload(Lnet/minecraft/server/ServerAdvancementManager;)V")
     private void fabrolia$quiescentReload(ServerAdvancementManager manager, Operation<Void> original) {
-        if (!AdvancementOwnership.quiescentContext()) {
-            throw new IllegalStateException("PlayerAdvancements.reload outside quiescent Main ownership");
-        }
-        original.call(manager);
+        AdvancementOwnership.runQuiescent("reload", () -> original.call(manager));
     }
 
     @WrapMethod(method = "flushDirty(Lnet/minecraft/server/level/ServerPlayer;Z)V")
     private void fabrolia$ownerFlush(ServerPlayer player, boolean force, Operation<Void> original) {
-        if (!AdvancementOwnership.ownsPlayer(player)) {
-            throw AdvancementOwnership.offOwnerMutation("flushDirty", player, force);
+        if (!AdvancementOwnership.ownsPlayer(player)
+                && !this.isFirstPacket && this.rootsToUpdate.isEmpty() && this.progressChanged.isEmpty()) {
+            return; // Nothing to send; the owner's next tick sends what it changes meanwhile.
         }
-        original.call(player, force);
+        AdvancementOwnership.mutateOnOwner("flushDirty", player, force, () -> {
+            original.call(player, force);
+            return true;
+        });
     }
 
     @WrapMethod(method = "award(Lnet/minecraft/advancements/AdvancementHolder;Ljava/lang/String;)Z")
     private boolean fabrolia$ownerAward(AdvancementHolder holder, String criterion, Operation<Boolean> original) {
+        // Mods repeat the same award every tick; without a change it needs no owner.
+        if (!AdvancementOwnership.ownsPlayer(this.player) && fabrolia$isCriterion(holder, criterion, true)) {
+            return false;
+        }
         return AdvancementOwnership.mutateOnOwner("award", this.player, holder.id(),
                 () -> original.call(holder, criterion));
     }
 
     @WrapMethod(method = "revoke(Lnet/minecraft/advancements/AdvancementHolder;Ljava/lang/String;)Z")
     private boolean fabrolia$ownerRevoke(AdvancementHolder holder, String criterion, Operation<Boolean> original) {
+        if (!AdvancementOwnership.ownsPlayer(this.player) && fabrolia$isCriterion(holder, criterion, false)) {
+            return false;
+        }
         return AdvancementOwnership.mutateOnOwner("revoke", this.player, holder.id(),
                 () -> original.call(holder, criterion));
+    }
+
+    @Unique
+    private boolean fabrolia$isCriterion(AdvancementHolder holder, String criterion, boolean done) {
+        CriterionProgress progress = this.getOrStartProgress(holder).getCriterion(criterion);
+        return progress == null || progress.isDone() == done;
     }
 
     /** The completion announcement in {@code award}: Main owns the player list. */

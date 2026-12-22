@@ -2,7 +2,9 @@ package com.axalotl.fabrolia.common.regions;
 
 import com.axalotl.fabrolia.api.utils.SyncItemPickup;
 import com.axalotl.fabrolia.common.config.FabroliaConfig;
+import com.axalotl.fabrolia.common.parallelised.advancement.AdvancementOwnership;
 import com.axalotl.fabrolia.common.regions.RegionPreparationRoutedCommandTest.Fixture;
+import com.axalotl.fabrolia.common.testsupport.TestUnsafe;
 import com.axalotl.fabrolia.common.utils.EffectMap;
 import example.foreignmod.ForeignMod;
 import net.minecraft.server.TickTask;
@@ -11,6 +13,7 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.parallel.Isolated;
 
+import java.lang.reflect.Field;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -195,6 +198,40 @@ final class IslandMainCallTest {
             assertTrue(message.contains("waits for java.lang.Object@") && message.contains(f.main.getName()), message);
         } finally {
             FabroliaConfig.asyncFailClosedTripped = tripped;
+        }
+    }
+
+    /** A mod awards an advancement in its end-of-tick handler, or in the tick of another player's island. */
+    @Test
+    void anAdvancementChangeOffItsOwnerRunsWhileNoIslandTicks() throws Exception {
+        Field asyncLive = TestUnsafe.field(RegionScheduler.class, "asyncLive");
+        boolean live = asyncLive.getBoolean(null);
+        try (Fixture f = new Fixture()) {
+            f.pool.start();
+            asyncLive.setBoolean(null, true);
+            List<Boolean> quiescent = new CopyOnWriteArrayList<>();
+            Runnable change = () -> AdvancementOwnership.runQuiescent("reload", () -> quiescent.add(
+                    Thread.currentThread() == f.main && AdvancementOwnership.quiescentContext()));
+            assertFalse(AdvancementOwnership.quiescentContext());
+            change.run();
+            assertFalse(IslandCommands.fenceWindowHeld(), "Main's handler gives the fence back");
+            runUnits(f, List.of(change));
+            assertEquals(List.of(true, true), quiescent);
+
+            AtomicReference<Throwable> refused = new AtomicReference<>();
+            Thread modThread = new Thread(() -> {
+                try {
+                    change.run();
+                } catch (IllegalStateException thrown) {
+                    refused.set(thrown);
+                }
+            }, "a mod's thread");
+            modThread.start();
+            modThread.join(5_000L);
+            assertNotNull(refused.get());
+            assertEquals(2, quiescent.size(), "vanilla is not entered there");
+        } finally {
+            asyncLive.setBoolean(null, live);
         }
     }
 
