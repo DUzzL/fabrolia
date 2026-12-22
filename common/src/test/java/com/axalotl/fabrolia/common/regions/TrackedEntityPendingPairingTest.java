@@ -480,6 +480,7 @@ class TrackedEntityPendingPairingTest {
 
         Tracker(Entity entity) throws Exception {
             this.entity = entity;
+            TestServerEntity.installIn(this);
             invoke(ChunkMapTrackedEntityMixin.class.getDeclaredMethod(
                     "fabrolia$initializeIslandTrackingState", CallbackInfo.class), this,
                     new CallbackInfo("<init>", false));

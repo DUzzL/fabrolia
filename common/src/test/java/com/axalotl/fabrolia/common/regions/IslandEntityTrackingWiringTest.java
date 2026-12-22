@@ -72,6 +72,8 @@ class IslandEntityTrackingWiringTest {
     private static final String TRACKER_ACCESS =
             "com/axalotl/fabrolia/common/regions/IslandTrackedEntityAccess";
     private static final String SERVER_ENTITY = "net/minecraft/server/level/ServerEntity";
+    private static final String SERVER_ENTITY_TRACKER =
+            "com/axalotl/fabrolia/common/regions/ServerEntityTrackerAccess";
     private static final String SERVER_ENTITY_MIXIN =
             "com/axalotl/fabrolia/common/mixin/server/ServerEntityIslandTrackingMixin";
     private static final String TRACKED_ENTITY_MIXIN =
@@ -118,18 +120,8 @@ class IslandEntityTrackingWiringTest {
 
         int monitorEnter = opcodeIndex(wrapper, Opcodes.MONITORENTER);
         assertTrue(monitorEnter >= 0, "publication venue selection needs the tracker monitor");
-        AbstractInsnNode enter = realInstructionAt(wrapper, monitorEnter);
-        AbstractInsnNode monitorStore = previousReal(enter);
-        AbstractInsnNode monitorDup = previousReal(monitorStore);
-        AbstractInsnNode monitorField = previousReal(monitorDup);
-        assertTrue(monitorStore instanceof VarInsnNode store
-                        && store.getOpcode() == Opcodes.ASTORE
-                        && monitorDup != null && monitorDup.getOpcode() == Opcodes.DUP
-                        && monitorField instanceof FieldInsnNode field
-                        && field.getOpcode() == Opcodes.GETFIELD
-                        && SERVER_ENTITY_MIXIN.equals(field.owner)
-                        && "synchronizer".equals(field.name),
-                "the monitor must be the exact ServerEntity.Synchronizer/TrackedEntity");
+        assertTrue(monitorVariable(wrapper, boundTrackerVariable(wrapper)) >= 0,
+                "the monitor must be the exact TrackedEntity");
 
         int route = callIndex(wrapper, TRACKING, "route",
                 "(Ljava/lang/Object;Lnet/minecraft/world/entity/Entity;)L"
@@ -165,6 +157,39 @@ class IslandEntityTrackingWiringTest {
             FieldNode field = field(mixin, fieldName);
             assertNotNull(annotation(field, "Lorg/spongepowered/asm/mixin/Shadow;"));
             assertNotNull(annotation(field, "Lorg/spongepowered/asm/mixin/Final;"));
+        }
+    }
+
+    @Test
+    void aWrappedSynchronizerDoesNotHideTheTracker() throws Exception {
+        // Polymer wraps the synchronizer of every tracker. The tracker therefore binds
+        // itself, at the end of its constructor and nowhere else.
+        List<String> binders = new ArrayList<>();
+        for (ClassNode type : commonMainClasses()) {
+            for (MethodNode m : type.methods) {
+                if (callCount(m, SERVER_ENTITY_TRACKER, "fabrolia$bindTracker") != 0) {
+                    binders.add(type.name + "." + m.name);
+                }
+            }
+        }
+        assertEquals(List.of(TRACKED_ENTITY_MIXIN + ".fabrolia$initializeIslandTrackingState"), binders);
+        MethodNode initialise = uniqueMethod(readClass(TRACKED_ENTITY_MIXIN),
+                "fabrolia$initializeIslandTrackingState");
+        assertTrue(callIndex(initialise, SERVER_ENTITY_TRACKER, "fabrolia$bindTracker")
+                        < callIndex(initialise, TRACKING, "registerPlayerTracker"),
+                "a registered player tracker may publish at once");
+
+        // The bound tracker first, vanilla's synchronizer only without one.
+        ClassNode mixin = readClass(SERVER_ENTITY_MIXIN);
+        assertTrue(mixin.interfaces.contains(SERVER_ENTITY_TRACKER));
+        MethodNode read = uniqueMethod(mixin, "fabrolia$tracker");
+        assertEquals(1, fieldCount(read, Opcodes.GETFIELD, SERVER_ENTITY_MIXIN, "fabrolia$boundTracker"));
+        assertEquals(1, fieldCount(read, Opcodes.GETFIELD, SERVER_ENTITY_MIXIN, "synchronizer"));
+        assertTrue(fieldIndex(read, Opcodes.GETFIELD, SERVER_ENTITY_MIXIN, "fabrolia$boundTracker")
+                < fieldIndex(read, Opcodes.GETFIELD, SERVER_ENTITY_MIXIN, "synchronizer"));
+        for (MethodNode m : mixin.methods) {
+            if (m != read) assertEquals(0, fieldCount(m, Opcodes.GETFIELD, SERVER_ENTITY_MIXIN, "synchronizer"),
+                    m.name + " asks for the tracker, not for the synchronizer");
         }
     }
 
@@ -1641,60 +1666,51 @@ class IslandEntityTrackingWiringTest {
                         opcodeIndex(current, Opcodes.MONITORENTER)), monitor),
                 "negative control: the monitor entry itself lies outside the held range");
 
-        // The sendChanges wrapper: route receives the final field it synchronizes on.
+        // The sendChanges wrapper: route receives the tracker it synchronizes on, one local
+        // that is read once and never reassigned.
         ClassNode serverEntityMixin = readClass(SERVER_ENTITY_MIXIN);
         MethodNode wrapper = method(serverEntityMixin, wrapperName, wrapperDesc);
         assertEquals(0, wrapper.access & Opcodes.ACC_STATIC, "the wrapper is an instance method");
         assertEquals(1, opcodeCount(wrapper, Opcodes.MONITORENTER), "the wrapper enters one monitor");
+        int boundTracker = boundTrackerVariable(wrapper);
+        int wrapperMonitor = monitorVariable(wrapper, boundTracker);
+        assertTrue(wrapperMonitor >= 0, "the wrapper synchronizes on its tracker");
         AbstractInsnNode enter = realInstructionAt(wrapper, opcodeIndex(wrapper, Opcodes.MONITORENTER));
-        AbstractInsnNode monitorStore = previousReal(enter);
-        AbstractInsnNode monitorDup = previousReal(monitorStore);
-        AbstractInsnNode monitorField = previousReal(monitorDup);
-        AbstractInsnNode monitorThis = previousReal(monitorField);
-        assertTrue(monitorStore instanceof VarInsnNode store && store.getOpcode() == Opcodes.ASTORE
-                        && monitorDup.getOpcode() == Opcodes.DUP
-                        && monitorField instanceof FieldInsnNode field && field.getOpcode() == Opcodes.GETFIELD
-                        && field.owner.equals(SERVER_ENTITY_MIXIN) && field.name.equals("synchronizer")
-                        && monitorThis instanceof VarInsnNode self && self.getOpcode() == Opcodes.ALOAD
-                        && self.var == 0,
-                "the wrapper synchronizes on this.synchronizer");
-        int wrapperMonitor = ((VarInsnNode) monitorStore).var;
-        // Both reads of the field see one object: final in vanilla, never made @Mutable, never
-        // written (the class scan above).
-        assertTrue((field(readClass(SERVER_ENTITY), "synchronizer").access & Opcodes.ACC_FINAL) != 0,
-                "ServerEntity.synchronizer is final");
-        FieldNode shadow = field(serverEntityMixin, "synchronizer");
-        for (List<AnnotationNode> annotations : List.of(
-                shadow.visibleAnnotations == null ? List.<AnnotationNode>of() : shadow.visibleAnnotations,
-                shadow.invisibleAnnotations == null ? List.<AnnotationNode>of() : shadow.invisibleAnnotations)) {
-            for (AnnotationNode annotation : annotations) {
-                assertFalse(annotation.desc.equals("Lorg/spongepowered/asm/mixin/Mutable;"),
-                        "the shadowed synchronizer stays final");
-            }
-        }
         MethodInsnNode routeCall = (MethodInsnNode) wrapper.instructions.get(
                 callIndex(wrapper, TRACKING, "route"));
         AbstractInsnNode entityArg = previousReal(routeCall);
         AbstractInsnNode thisForEntity = previousReal(entityArg);
-        AbstractInsnNode synchronizerArg = previousReal(thisForEntity);
-        AbstractInsnNode thisForSynchronizer = previousReal(synchronizerArg);
-        assertTrue(synchronizerArg instanceof FieldInsnNode field && field.getOpcode() == Opcodes.GETFIELD
-                        && field.owner.equals(SERVER_ENTITY_MIXIN) && field.name.equals("synchronizer")
-                        && thisForSynchronizer instanceof VarInsnNode self && self.getOpcode() == Opcodes.ALOAD
-                        && self.var == 0
+        AbstractInsnNode routedTracker = previousReal(thisForEntity);
+        assertTrue(routedTracker instanceof VarInsnNode local && local.getOpcode() == Opcodes.ALOAD
+                        && local.var == boundTracker
                         && entityArg instanceof FieldInsnNode entity && entity.name.equals("entity")
-                        && thisForEntity instanceof VarInsnNode self2 && self2.getOpcode() == Opcodes.ALOAD
-                        && self2.var == 0
+                        && thisForEntity instanceof VarInsnNode self && self.getOpcode() == Opcodes.ALOAD
+                        && self.var == 0
                         && insideSynchronized(wrapper, routeCall, wrapperMonitor),
-                "route runs inside synchronized (this.synchronizer) on that synchronizer");
+                "route runs inside synchronized (tracker) on that tracker");
         assertFalse(insideSynchronized(wrapper, enter, wrapperMonitor),
                 "negative control: the monitor entry itself lies outside the held range");
         int wrapperStores = 0;
+        int trackerStores = 0;
         for (AbstractInsnNode insn : wrapper.instructions) {
-            if (insn instanceof VarInsnNode local && local.getOpcode() == Opcodes.ASTORE
-                    && local.var == wrapperMonitor) wrapperStores++;
+            if (!(insn instanceof VarInsnNode local) || local.getOpcode() != Opcodes.ASTORE) continue;
+            if (local.var == wrapperMonitor) wrapperStores++;
+            if (local.var == boundTracker) trackerStores++;
         }
-        assertEquals(1, wrapperStores, "the wrapper's monitor variable holds only the synchronizer");
+        assertEquals(1, wrapperStores, "the wrapper's monitor variable holds only the tracker");
+        assertEquals(1, trackerStores, "the wrapper reads its tracker once");
+    }
+
+    /** The local that holds {@code this.fabrolia$tracker()} in the sendChanges wrapper. */
+    private static int boundTrackerVariable(MethodNode wrapper) {
+        AbstractInsnNode read = realInstructionAt(wrapper,
+                callIndex(wrapper, SERVER_ENTITY_MIXIN, "fabrolia$tracker"));
+        AbstractInsnNode self = previousReal(read);
+        AbstractInsnNode store = nextReal(read);
+        assertTrue(self instanceof VarInsnNode load && load.getOpcode() == Opcodes.ALOAD && load.var == 0
+                        && store instanceof VarInsnNode write && write.getOpcode() == Opcodes.ASTORE,
+                "the wrapper keeps its own tracker in a local");
+        return ((VarInsnNode) store).var;
     }
 
     /** Every class of common's main output (the Gradle main-class directory). */

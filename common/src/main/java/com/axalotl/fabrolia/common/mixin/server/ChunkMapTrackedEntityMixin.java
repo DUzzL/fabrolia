@@ -6,6 +6,7 @@ import com.axalotl.fabrolia.common.regions.IslandPairingQueue;
 import com.axalotl.fabrolia.common.regions.IslandPendingPairing;
 import com.axalotl.fabrolia.common.regions.IslandTrackedEntityAccess;
 import com.axalotl.fabrolia.common.regions.RegionScheduler;
+import com.axalotl.fabrolia.common.regions.ServerEntityTrackerAccess;
 import com.axalotl.fabrolia.common.regions.TrackedEntityPassAccess;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
@@ -169,6 +170,7 @@ public abstract class ChunkMapTrackedEntityMixin
         this.fabrolia$lastMainTrackingServerTick = Integer.MIN_VALUE;
         this.fabrolia$pendingIslandPairings = new IslandPairingQueue<>(2);
         this.fabrolia$identityKey = new ConcurrentIdentitySet.IdentityKey<>(this);
+        ((ServerEntityTrackerAccess) this.serverEntity).fabrolia$bindTracker(this);
         IslandEntityTracking.registerPlayerTracker(this);
     }
 

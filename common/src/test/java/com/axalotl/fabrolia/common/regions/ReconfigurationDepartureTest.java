@@ -911,6 +911,7 @@ class ReconfigurationDepartureTest {
     private static final class Tracker extends ChunkMapTrackedEntityMixin {
         Tracker(Entity entity) throws Exception {
             this.entity = entity;
+            TestServerEntity.installIn(this);
             invoke(ChunkMapTrackedEntityMixin.class.getDeclaredMethod(
                     "fabrolia$initializeIslandTrackingState", CallbackInfo.class), this,
                     new CallbackInfo("<init>", false));
