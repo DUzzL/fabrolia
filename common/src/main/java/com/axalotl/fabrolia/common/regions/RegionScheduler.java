@@ -464,6 +464,7 @@ public final class RegionScheduler {
                         new java.util.IdentityHashMap<>();
                 buildDraft.grid = startedGrid;
                 buildDraft.levels = startedLevels;
+                TemporalControl.adoptServerRate(mcServer);
 
                 // Build the entire generation off to the side. Nothing publishes
                 // active=true, a grid, or a partially-filled PER_LEVEL map yet.

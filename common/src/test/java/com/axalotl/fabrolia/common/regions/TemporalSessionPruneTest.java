@@ -1,11 +1,14 @@
 package com.axalotl.fabrolia.common.regions;
 
+import com.axalotl.fabrolia.common.testsupport.TestUnsafe;
 import it.unimi.dsi.fastutil.longs.LongArrayList;
+import net.minecraft.server.level.ServerLevel;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
 import java.lang.reflect.Field;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
 
 import static com.axalotl.fabrolia.common.regions.CrossDimProjection.cellKey;
@@ -87,5 +90,32 @@ class TemporalSessionPruneTest {
         assertEquals(List.of(next), List.copyOf(rs.temporalSessions));
         assertTrue(TemporalControl.isSprinting(rs, b));
         assertFalse(rs.temporalSessions.contains(done));
+    }
+
+    /** Vanilla's {@code /tick rate} sets a rate; it used to delete coherence pins as well. */
+    @Test
+    void theServerRateReplacesIslandRatesAndKeepsPinsAndSprints() throws Exception {
+        RegionizedServer rs = runtime();
+        IslandRegistry.PIsland a = rs.islandRegistry.byCell(cellKey(0, 0));
+        IslandRegistry.PIsland b = rs.islandRegistry.byCell(cellKey(10, 10));
+        TemporalControl.addRateSession(rs, a, 10.0, "rate");
+        TemporalControl.Session sprint = TemporalControl.addSprintSession(rs, b, 50, "sprint");
+        TemporalControl.Session pin = TemporalControl.addCoherentSession(rs, b, "pin");
+
+        Map<ServerLevel, RegionizedServer> levels = TestUnsafe.getStatic(RegionScheduler.class, "PER_LEVEL");
+        boolean active = TestUnsafe.getStatic(RegionScheduler.class, "active");
+        long target = TemporalControl.globalIslandTargetNanos;
+        ServerLevel level = TestUnsafe.allocate(ServerLevel.class);
+        levels.put(level, rs);
+        TestUnsafe.setStatic(RegionScheduler.class, "active", true);
+        try {
+            TemporalControl.setGlobalRate(40.0F);
+            assertEquals(List.of(sprint, pin), List.copyOf(rs.temporalSessions));
+            assertEquals(25_000_000L, TemporalControl.effectiveTargetNanos(rs, a));
+        } finally {
+            TestUnsafe.setStatic(RegionScheduler.class, "active", active);
+            levels.remove(level);
+            TemporalControl.globalIslandTargetNanos = target;
+        }
     }
 }

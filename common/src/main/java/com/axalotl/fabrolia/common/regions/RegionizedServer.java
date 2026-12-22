@@ -1234,8 +1234,8 @@ public final class RegionizedServer {
      */
     void prepareForSchedulerStop() {
         if (!asyncActive && !domainsIslandized) return;
-        asyncActive = false;
-        RegionScheduler.updateAsyncLive();
+        // A unit admitted before the stop may still schedule ticks on its island's clock.
+        if (asyncActive) switchToWallUnderQuiesce();
         islandsDirty = true;
         rebuildIslandsIfDirty();
         if (asyncActive || domainsIslandized || mainHoldsAllClaims()) {

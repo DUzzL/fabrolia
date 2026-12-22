@@ -81,13 +81,24 @@ public final class TemporalControl {
 
     private TemporalControl() {}
 
+    /** Scheduler-start hook. The target is static and outlives a server, but every
+     *  world starts at vanilla's own rate, and vanilla's constructor sets it without
+     *  {@code setTickRate}. */
+    static void adoptServerRate(net.minecraft.server.MinecraftServer server) {
+        globalIslandTargetNanos = server.tickRateManager().nanosecondsPerTick();
+    }
+
     /** Scheduler-stop hook: drop queued pacer fires from the closing session
      *  (the fire-time forLevel identity check is the belt; this is the
      *  suspenders — audit #5). The pacer service is reusable across sessions;
-     *  normal teardown interrupts and retires the exact old daemon identity. */
+     *  normal teardown interrupts and retires the exact old daemon identity.
+     *  Commands still waiting for a unit of that session never get one. */
     public static void drainPacer() {
         Pacer p = PACER;
         if (p != null) p.shutdownNormally();
+        synchronized (PENDING_ACKS) {
+            PENDING_ACKS.clear();
+        }
     }
 
     /**
@@ -1373,8 +1384,11 @@ public final class TemporalControl {
 
     public static void awaitCommit(RegionizedServer rs, IslandRegistry.PIsland island,
                                    net.minecraft.commands.CommandSourceStack src, String what) {
+        // Only a player still reads it: RCON has sent its answer by then, and what is written
+        // later lands in the answer to another command.
+        var reader = src.getPlayer() != null ? src : src.withSource(src.getServer());
         synchronized (PENDING_ACKS) {
-            PENDING_ACKS.add(new Object[]{rs, island, island.pacingGen, 0L, src, what});
+            PENDING_ACKS.add(new Object[]{rs, island, island.pacingGen, 0L, reader, what});
         }
     }
 
@@ -1406,7 +1420,7 @@ public final class TemporalControl {
                     src.sendSystemMessage(net.minecraft.network.chat.Component.literal(
                             "WARN " + a[5] + " NOT committed after 100 main ticks — island #"
                             + island.id + " units are not completing (pacingGen " + island.pacingGen
-                            + " applied " + island.appliedPacingGen + "); check /fabrolia regions island list"));
+                            + " applied " + island.appliedPacingGen + "); check /fabrolia regions list"));
                     it.remove();
                 }
             }
@@ -1414,16 +1428,12 @@ public final class TemporalControl {
     }
 
     /** Vanilla /tick rate: every domain gets the same target; explicit island
-     *  rate overrides are cleared (the command means "set every domain"). */
+     *  rate overrides are cleared (the command means "set every domain").
+     *  Sprints are tick-count obligations and pins are no rate: both stay. */
     public static void setGlobalRate(float tps) {
         globalIslandTargetNanos = (long) (1_000_000_000.0 / Math.max(0.01, tps));
         for (RegionizedServer rs : RegionScheduler.allLevels()) {
-            rs.temporalSessions.removeIf(s -> {
-                if (s.sprintRemaining.get() > 0) {
-                    return false; // sprints are tick-count obligations, keep
-                }
-                return true;
-            });
+            rs.temporalSessions.removeIf(s -> !s.coherent && s.sprintRemaining.get() <= 0);
             for (IslandRegistry.PIsland p : rs.islandRegistry.islands()) {
                 p.pacingGen++;
                 PACER.reseed(rs, p);
