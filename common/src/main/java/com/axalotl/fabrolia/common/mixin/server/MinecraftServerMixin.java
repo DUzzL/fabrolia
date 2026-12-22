@@ -1,5 +1,6 @@
 package com.axalotl.fabrolia.common.mixin.server;
 
+import com.axalotl.fabrolia.common.ParallelProcessor;
 import com.axalotl.fabrolia.common.regions.IslandCommands;
 import com.axalotl.fabrolia.common.regions.MainClock;
 import com.axalotl.fabrolia.common.regions.NetherPortalTransfers;
@@ -113,6 +114,8 @@ public class MinecraftServerMixin {
     private void fabrolia$drainDeferredLifecycleAfterTickServer(
             MinecraftServer server, BooleanSupplier haveTime,
             Operation<Void> original) {
+        // Ahead of the tick start: a finished recording's report is not part of the tick.
+        ParallelProcessor.onServerTickStart(server.getTickCount());
         MainClock.noteTickStart(server);
         // Never put this in a finally: a failed vanilla tick selects fail-stop
         // and cannot expose a queued lifecycle transition as later success.

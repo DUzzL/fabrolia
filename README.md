@@ -57,7 +57,7 @@ Everyone:
 | `/fabrolia regions list` | Every island on one line. |
 | `/fabrolia regions top [count] [mspt\|maxmspt\|lag\|tps]` | The slowest islands. |
 | `/fabrolia stats` | Mod status and enabled features. |
-| `/fabrolia stats entity [count] [ticks]` | Entities per dimension and type; `ticks` also records their tick times. |
+| `/fabrolia stats entity [count] [ticks]` | Entities per dimension and type. With `ticks`, record that many complete server ticks. Count queries still work during a recording, but a second recording is refused until the first finishes. |
 
 Operators:
 

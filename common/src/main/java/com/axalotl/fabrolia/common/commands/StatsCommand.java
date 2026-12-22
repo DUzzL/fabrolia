@@ -25,7 +25,6 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 import static com.axalotl.fabrolia.common.ParallelProcessor.getPoolSize;
 import static com.axalotl.fabrolia.common.commands.FabroliaCommand.prefix;
-import static com.axalotl.fabrolia.common.utils.TickStats.resetEntityTickStats;
 import static net.minecraft.commands.Commands.argument;
 import static net.minecraft.commands.Commands.literal;
 
@@ -42,53 +41,42 @@ public class StatsCommand {
                 })
                 .then(literal("entity")
                         .executes(cmdCtx -> {
-                            showEntityStats(cmdCtx.getSource(), 10, false, 0);
+                            showEntityStats(cmdCtx.getSource(), 10);
                             return 1;
                         })
                         .then(argument("count", IntegerArgument.integer(1, 100))
                                 .executes(cmdCtx -> {
                                     int count = IntegerArgument.getInteger(cmdCtx, "count");
-                                    showEntityStats(cmdCtx.getSource(), count, false, 0);
+                                    showEntityStats(cmdCtx.getSource(), count);
                                     return 1;
                                 })
                                 // Bounded: the stats command is open to every
-                                // player, and recording polls on Main until it
-                                // ends (an unbounded window never ended).
+                                // player, and one recording refuses all others
+                                // until it ends.
                                 .then(argument("ticks", IntegerArgument.integer(1, MAX_RECORDING_TICKS))
                                         .executes(cmdCtx -> {
                                             int count = IntegerArgument.getInteger(cmdCtx, "count");
                                             int ticks = IntegerArgument.getInteger(cmdCtx, "ticks");
-                                            startRecordingAndShow(cmdCtx.getSource(), count, ticks);
-                                            return 1;
+                                            return startRecordingAndShow(cmdCtx.getSource(), count, ticks) ? 1 : 0;
                                         })))));
     }
 
-    private static void startRecordingAndShow(CommandSourceStack source, int topCount, int ticks) {
-        RegionScheduler.runSuccessBodyIfHealthy(() -> TickStats.startRecording(ticks));
-        RegionScheduler.runSuccessBodyIfHealthy(() -> source.sendSystemMessage(
-                prefix.copy().append(Component.literal(
-                        "Recording entity ticks for " + ticks + " ticks (about "
-                                + Math.max(1, ticks / 20) + " s)...")
-                        .withStyle(ChatFormatting.YELLOW))));
-        pollUntilDone(source, topCount, ticks);
-    }
-
-    private static void pollUntilDone(CommandSourceStack source, int topCount, int ticks) {
-        MinecraftServer server = source.getServer();
-        RegionScheduler.runSuccessBodyIfHealthy(() -> server.execute(
-                () -> fabrolia$pollUntilDoneEntered(source, topCount, ticks)));
-    }
-
-    /** One raw MinecraftServer callback entry.  Its recursive publication is
-     * separately admitted by pollUntilDone/showEntityStats, so a peer W cannot
-     * create another callback after this stage returns normally. */
-    private static void fabrolia$pollUntilDoneEntered(
-            CommandSourceStack source, int topCount, int ticks) {
-        if (RegionScheduler.callSuccessBooleanIfHealthy(TickStats::isRecording)) {
-            pollUntilDone(source, topCount, ticks);
-        } else {
-            showEntityStats(source, topCount, true, ticks);
-        }
+    /** The report arrives from {@link ParallelProcessor#onServerTickStart} once the ticks are complete. */
+    private static boolean startRecordingAndShow(CommandSourceStack source, int topCount, int ticks) {
+        boolean started = RegionScheduler.callSuccessBooleanIfHealthy(() -> TickStats.startRecording(ticks,
+                recording -> fabrolia$runEntityStatsTask(source.getServer(), source, topCount, recording)));
+        RegionScheduler.runSuccessBodyIfHealthy(() -> {
+            if (started) {
+                source.sendSystemMessage(prefix.copy().append(Component.literal(
+                        "Recording entity ticks for " + ticks + " server ticks (about "
+                                + Math.max(1, ticks / 20) + " s at 20 TPS)...")
+                        .withStyle(ChatFormatting.YELLOW)));
+            } else {
+                source.sendFailure(prefix.copy().append(Component.literal(
+                        "Another entity tick recording is still running. Try again when it has ended.")));
+            }
+        });
+        return started;
     }
 
     private static void showGeneralStats(CommandSourceStack source) {
@@ -127,18 +115,19 @@ public class StatsCommand {
         source.sendSystemMessage(out.build());
     }
 
-    private static void showEntityStats(CommandSourceStack source, int topCount, boolean showTickStats, int ticks) {
+    private static void showEntityStats(CommandSourceStack source, int topCount) {
         MinecraftServer server = source.getServer();
         RegionScheduler.runSuccessBodyIfHealthy(() -> server.execute(
-                () -> fabrolia$runEntityStatsTask(
-                        server, source, topCount, showTickStats, ticks)));
+                () -> fabrolia$runEntityStatsTask(server, source, topCount, null)));
     }
 
-    /** Atomic entry for the queued scan.  The reset and command reply are
-     * successor stages, not part of an already-entered scan body. */
+    /** Atomic entry for the scan.  The command reply is a successor stage, not
+     * part of an already-entered scan body.
+     *
+     * @param recording the finished recording to report, or null for the counts alone */
     private static void fabrolia$runEntityStatsTask(
             MinecraftServer server, CommandSourceStack source, int topCount,
-            boolean showTickStats, int ticks) {
+            TickStats.Recording recording) {
         RegionScheduler.runSuccessBodyIfHealthy(() -> {
             Map<EntityType<?>, Integer> entityTypeCounts = new HashMap<>();
             Map<EntityType<?>, Boolean> entityTypeFabrolia = new HashMap<>();
@@ -183,33 +172,7 @@ public class StatsCommand {
             out.line("Total", entitySplit(totalEntities.get(), totalFabroliaEntities.get()));
             out.note("parallel = worker-eligible, not a measured tick; ordered entity passes may still run on main");
 
-            if (showTickStats && ticks > 0) {
-                long syncCount = TickStats.getTotalSyncTicks();
-                long fabroliaCount = TickStats.getTotalFabroliaTicks();
-                double totalMspt = TickStats.getTotalMSPT(ticks);
-                double wallMspt = TickStats.getBatchWallMSPT(ticks);
-                double fabroliaShare = (syncCount + fabroliaCount) == 0 ? 0.0
-                        : (fabroliaCount * 100.0) / (syncCount + fabroliaCount);
-
-                int pool = getPoolSize();
-                double speedup = wallMspt <= 0 ? 0.0
-                        : (TickStats.TOTAL_SYNC_TIME_NS.get() + TickStats.TOTAL_FABROLIA_TIME_NS.get())
-                          / (double) TickStats.TOTAL_BATCH_WALL_NS.get();
-
-                out.section("Recorded " + ticks + " ticks");
-                out.line("Entity ticks", InfoText.join(
-                        InfoText.text(InfoText.count(syncCount + fabroliaCount), ChatFormatting.WHITE),
-                        InfoText.text(InfoText.count(fabroliaCount) + " parallel", ChatFormatting.AQUA),
-                        InfoText.text(InfoText.count(syncCount) + " main", ChatFormatting.RED),
-                        InfoText.text(String.format(Locale.ROOT, "%.1f%% parallel", fabroliaShare),
-                                ChatFormatting.GRAY)));
-                out.line("Entity time per tick", InfoText.text(
-                        String.format(Locale.ROOT, "%.3f ms", totalMspt), ChatFormatting.GREEN));
-                out.line("Wall time per tick", InfoText.join(
-                        InfoText.text(String.format(Locale.ROOT, "%.3f ms", wallMspt), ChatFormatting.GREEN),
-                        InfoText.text(String.format(Locale.ROOT, "%d threads, %.2fx speedup", pool, speedup),
-                                ChatFormatting.GRAY)));
-            }
+            if (recording != null) appendRecording(out, recording);
 
             if (topCount > 0 && !entityTypeCounts.isEmpty()) {
                 out.section("Top " + Math.min(topCount, entityTypeCounts.size()) + " entity types");
@@ -233,25 +196,49 @@ public class StatsCommand {
                                             ? InfoText.text("parallel", ChatFormatting.AQUA)
                                             : InfoText.text("main", ChatFormatting.RED));
 
-                            if (showTickStats && ticks > 0) {
-                                double mspt = TickStats.getMSPTForType(type, ticks);
+                            if (recording != null) {
                                 row.append(InfoText.text(" · ", ChatFormatting.DARK_GRAY))
-                                        .append(InfoText.text(String.format(Locale.ROOT, "%.3f ms/tick", mspt),
-                                                ChatFormatting.GREEN));
+                                        .append(InfoText.text(perTick(recording, recording.nanosOf(type))
+                                                + " work/tick", ChatFormatting.GREEN));
                             }
                             out.line(row);
 
                             rank[0]++;
                         });
             }
-            if (!showTickStats) {
+            if (recording == null) {
                 out.more("/fabrolia stats entity 10 200");
-                out.note("(the second number records entity tick times for that many ticks)");
+                out.note("(the second number records entity tick times for that many server ticks)");
             }
-            RegionScheduler.runSuccessBodyIfHealthy(() -> resetEntityTickStats());
             RegionScheduler.runSuccessBodyIfHealthy(
                     () -> source.sendSystemMessage(out.build()));
         });
+    }
+
+    private static void appendRecording(InfoText out, TickStats.Recording recording) {
+        TickStats.Work total = recording.total();
+        long entityTicks = total.workerTicks() + total.mainTicks();
+        double workerShare = entityTicks == 0 ? 0.0 : total.workerTicks() * 100.0 / entityTicks;
+
+        out.section("Recorded " + InfoText.plural(recording.ticks(), "server tick", "server ticks"));
+        out.line("Entity ticks", InfoText.join(
+                InfoText.text(InfoText.count(entityTicks), ChatFormatting.WHITE),
+                InfoText.text(InfoText.count(total.workerTicks()) + " on workers", ChatFormatting.AQUA),
+                InfoText.text(InfoText.count(total.mainTicks()) + " on main", ChatFormatting.RED),
+                InfoText.text(String.format(Locale.ROOT, "%.1f%% on workers", workerShare),
+                        ChatFormatting.GRAY)));
+        out.line("Entity work per tick", InfoText.join(
+                InfoText.text(perTick(recording, total.workerNanos() + total.mainNanos()), ChatFormatting.GREEN),
+                InfoText.text(perTick(recording, total.workerNanos()) + " on workers", ChatFormatting.AQUA),
+                InfoText.text(perTick(recording, total.mainNanos()) + " on main", ChatFormatting.RED)));
+        out.line("Main's entity phase per tick", InfoText.text(
+                perTick(recording, recording.entityPhaseNanos()) + " wall time", ChatFormatting.GREEN));
+        out.note("work = time inside entity ticks (passengers within their vehicle's), added up over all threads");
+        out.note("islands also tick outside main's entity phase, so the two do not give a speedup");
+    }
+
+    private static String perTick(TickStats.Recording recording, long nanos) {
+        return String.format(Locale.ROOT, "%.3f ms", recording.millisPerTick(nanos));
     }
 
     /** "1,234 · 1,200 parallel · 34 main". */

@@ -33,13 +33,12 @@ import java.util.concurrent.ForkJoinPool;
 import java.util.concurrent.ForkJoinWorkerThread;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.LockSupport;
 
-import static com.axalotl.fabrolia.common.utils.TickStats.*;
 import com.axalotl.fabrolia.common.parallelised.advancement.AdvancementBuffer;
 import com.axalotl.fabrolia.common.regions.RegionScheduler;
 import com.axalotl.fabrolia.common.regions.FailStops;
+import com.axalotl.fabrolia.common.utils.TickStats;
 
 public final class ParallelProcessor {
 
@@ -226,6 +225,19 @@ public final class ParallelProcessor {
         return executor instanceof ForkJoinPool pool ? pool.getParallelism() : 0;
     }
 
+    /**
+     * Main, before each {@code tickServer} call: opens a waiting entity tick recording, or closes
+     * one whose ticks are complete and delivers its result.
+     */
+    public static void onServerTickStart(int tickCount) {
+        if (!TickStats.hasRecording()) return;
+        RegionScheduler.runSuccessBodyIfHealthy(() -> {
+            TickStats.Recording finished = TickStats.onTickStart(tickCount);
+            // The reply is a successor stage: a W selected meanwhile keeps it from entering.
+            if (finished != null) RegionScheduler.runSuccessBodyIfHealthy(finished::complete);
+        });
+    }
+
     public static void onEntityTickBatchEnd(long batchStartNanos) {
         // Each fallible stage is admitted atomically against the generation fatal
         // cut.  Once admitted it may exhaust its own finally chain, but a W which
@@ -253,14 +265,11 @@ public final class ParallelProcessor {
         // phase or race next tick's island slices on main.
         RegionScheduler.runSuccessBodyIfHealthy(RegionScheduler::drainMainSafeNow);
         // Success-only publication: an advancement/portal/arrival/main-safe
-        // tail failure is part of this batch and may not consume a recording
-        // slot or report the partial turn as completed.
-        long elapsed = System.nanoTime() - batchStartNanos;
+        // tail failure is part of this batch and may not record it as completed.
+        TickStats.Recording recording = TickStats.runningOrNull();
+        long elapsed = recording == null ? 0L : System.nanoTime() - batchStartNanos;
         RegionScheduler.commitSuccessIfHealthy(() -> {
-            if (RECORDING_TICKS_LEFT.get() > 0) {
-                TOTAL_BATCH_WALL_NS.addAndGet(elapsed);
-                RECORDING_TICKS_LEFT.decrementAndGet();
-            }
+            if (recording != null) recording.addEntityPhase(elapsed);
         });
     }
 
@@ -762,8 +771,8 @@ public final class ParallelProcessor {
         if (((TickGuard) entity).fabrolia$tickLease().isArrivalPending()) return;
         // Only a recording reads the clock: on macOS every nanoTime call CASes
         // one JVM-wide word, so concurrent workers stall each other on it.
-        boolean recording = RECORDING_TICKS_LEFT.get() > 0;
-        long start = recording ? System.nanoTime() : 0L;
+        TickStats.Recording recording = TickStats.runningOrNull();
+        long start = recording != null ? System.nanoTime() : 0L;
         boolean prevInTick = IN_ENTITY_TICK.get();
         IN_ENTITY_TICK.set(Boolean.TRUE);
         Throwable failure = null;
@@ -787,9 +796,11 @@ public final class ParallelProcessor {
             }
             if (failure == null) {
                 try {
-                    if (recording && RECORDING_TICKS_LEFT.get() > 0) {
-                        commitTickMetrics(entity.getType(), fabrolia,
-                                System.nanoTime() - start);
+                    if (recording != null && recording.isRunning()) {
+                        long elapsed = System.nanoTime() - start;
+                        // A nested tick's time is already inside the enclosing tick's.
+                        recordEntityTick(recording, entity.getType(), fabrolia,
+                                prevInTick || recording.inOrderedMainTick() ? 0L : elapsed);
                     } else {
                         // The success cut itself (no metric write): a W selected
                         // after the guarded body still refuses this tick's tails.
@@ -820,29 +831,14 @@ public final class ParallelProcessor {
     /** Shared empty success cut for the per-entity tick when no metrics are recorded. */
     private static final Runnable NO_METRIC_COMMIT = () -> {};
 
-    /** Metric lookups stay outside the success cut; only the atomic adds commit. */
-    private static void commitTickMetrics(EntityType<?> type, boolean fabrolia, long elapsedNanos) {
-        AtomicLong elapsedMetric;
-        AtomicLong countMetric;
-        AtomicLong totalElapsedMetric;
-        AtomicLong totalCountMetric;
-        if (fabrolia) {
-            elapsedMetric = FABROLIA_TICK_TIME_NS.computeIfAbsent(type, _ -> new AtomicLong());
-            countMetric = FABROLIA_TICK_COUNT.computeIfAbsent(type, _ -> new AtomicLong());
-            totalElapsedMetric = TOTAL_FABROLIA_TIME_NS;
-            totalCountMetric = TOTAL_FABROLIA_COUNT;
-        } else {
-            elapsedMetric = TICK_TIME_NS.computeIfAbsent(type, _ -> new AtomicLong());
-            countMetric = TICK_COUNT.computeIfAbsent(type, _ -> new AtomicLong());
-            totalElapsedMetric = TOTAL_SYNC_TIME_NS;
-            totalCountMetric = TOTAL_SYNC_COUNT;
-        }
-        RegionScheduler.commitSuccessIfHealthy(() -> {
-            elapsedMetric.addAndGet(elapsedNanos);
-            countMetric.incrementAndGet();
-            totalElapsedMetric.addAndGet(elapsedNanos);
-            totalCountMetric.incrementAndGet();
-        });
+    /**
+     * Books one completed entity tick in the recording it started in, unless that one closed
+     * meanwhile. The counter lookup stays outside the success cut; only the atomic adds commit.
+     */
+    public static void recordEntityTick(TickStats.Recording recording, EntityType<?> type,
+                                        boolean worker, long elapsedNanos) {
+        TickStats.Work work = recording.workOf(type);
+        RegionScheduler.commitSuccessIfHealthy(() -> recording.commit(work, worker, elapsedNanos));
     }
 
     /**
@@ -966,7 +962,7 @@ public final class ParallelProcessor {
             failure = FailStops.mergeFailure(failure, cleanup);
         }
         try {
-            resetEntityTickStats();
+            TickStats.discardRecording();
         } catch (Throwable cleanup) {
             failure = FailStops.mergeFailure(failure, cleanup);
         }

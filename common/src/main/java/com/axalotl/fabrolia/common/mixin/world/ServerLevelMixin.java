@@ -5,6 +5,7 @@ import com.axalotl.fabrolia.common.config.FabroliaConfig;
 import com.axalotl.fabrolia.common.parallelised.utils.FabroliaNavigationBatch;
 import com.axalotl.fabrolia.common.parallelised.utils.SpawnIndex;
 import com.axalotl.fabrolia.common.regions.RegionScheduler;
+import com.axalotl.fabrolia.common.utils.TickStats;
 import com.axalotl.fabrolia.api.utils.ConcurrentCollections;
 import com.axalotl.fabrolia.api.utils.SnapshotList;
 import com.llamalad7.mixinextras.injector.ModifyExpressionValue;
@@ -417,10 +418,16 @@ public abstract class ServerLevelMixin extends Level implements WorldGenLevel,
     private void fabrolia$exactOrdinalPlayerBody(
             ServerLevel level, Consumer<Entity> ticker, Entity entity,
             Operation<Void> original) {
-        // A fresh body permit prevents a peer W from being followed by this
-        // vanilla guard body at its canonical ordinal.
-        RegionScheduler.runSuccessBodyIfHealthy(
-                () -> original.call(level, ticker, entity));
+        // Main's ordered pass uses the vanilla list consumer, not tickVanillaGuarded.
+        RegionScheduler.runSuccessBodyIfHealthy(() -> {
+            var recording = TickStats.runningOrNull();
+            if (recording == null || ((ParallelProcessor.TickGuard) entity).fabrolia$tickLease().isArrivalPending()) {
+                original.call(level, ticker, entity);
+                return;
+            }
+            long elapsed = recording.measureOrderedMain(() -> original.call(level, ticker, entity));
+            ParallelProcessor.recordEntityTick(recording, entity.getType(), false, elapsed);
+        });
     }
 
     @WrapOperation(method = "tick(Ljava/util/function/BooleanSupplier;)V",

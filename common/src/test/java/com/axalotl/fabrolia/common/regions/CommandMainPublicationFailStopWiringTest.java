@@ -36,23 +36,8 @@ final class CommandMainPublicationFailStopWiringTest {
     }
 
     @Test
-    void recursiveStatsCallbacksGatePublicationEntryAndNormalTails()
-            throws Exception {
+    void statsScanGatesPublicationEntryAndReply() throws Exception {
         String source = TestSources.fabroliaSourceOrSkip("common/commands/StatsCommand.java");
-
-        String polling = section(source, "private static void pollUntilDone(",
-                "private static void showGeneralStats(");
-        int publicationCut = polling.indexOf("RegionScheduler.runSuccessBodyIfHealthy");
-        int execute = polling.indexOf("server.execute(", publicationCut);
-        int entry = polling.indexOf(
-                "RegionScheduler.callSuccessBooleanIfHealthy(TickStats::isRecording)",
-                execute);
-        int recursive = polling.indexOf("pollUntilDone(source, topCount, ticks)", entry);
-        int terminal = polling.indexOf("showEntityStats(source, topCount, true, ticks)",
-                recursive);
-        assertTrue(publicationCut >= 0 && execute > publicationCut && entry > execute
-                        && recursive > entry && terminal > recursive,
-                "each recursive callback must atomically enter and republish through a fresh cut");
 
         String entity = section(source, "private static void showEntityStats(", "\n}");
         int entityPublishCut = entity.indexOf("RegionScheduler.runSuccessBodyIfHealthy");
@@ -62,17 +47,13 @@ final class CommandMainPublicationFailStopWiringTest {
         int scanCut = entity.indexOf("RegionScheduler.runSuccessBodyIfHealthy(() -> {",
                 scanEntry);
         int scan = entity.indexOf("server.getAllLevels().forEach", scanCut);
-        int resetCut = entity.indexOf("RegionScheduler.runSuccessBodyIfHealthy",
-                scan + 1);
-        int reset = entity.indexOf("resetEntityTickStats()", resetCut);
-        int replyCut = entity.indexOf("RegionScheduler.runSuccessBodyIfHealthy", reset + 1);
+        int replyCut = entity.indexOf("RegionScheduler.runSuccessBodyIfHealthy", scan + 1);
         // The reply is a system message: sendSuccess is dropped for players
         // while the sendCommandFeedback gamerule is off.
         int reply = entity.indexOf("source.sendSystemMessage", replyCut);
         assertTrue(entityPublishCut >= 0 && entityExecute > entityPublishCut
                         && scanEntry > entityExecute && scanCut > scanEntry && scan > scanCut
-                        && resetCut > scan && reset > resetCut
-                        && replyCut > reset && reply > replyCut,
-                "scan, reset and reply must not collapse into one post-W continuation");
+                        && replyCut > scan && reply > replyCut,
+                "scan and reply must not collapse into one post-W continuation");
     }
 }
