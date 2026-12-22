@@ -52,10 +52,10 @@ public final class IslandScheduledTicks {
      * by the pacer after {@code TemporalControl.Pacer.READINESS_RETRY_NANOS}
      * = 50 ms, so 200 attempts ≈ 10 s of wall time at 0 TPS: far beyond any
      * genuine publication race (chunk future completion, entity status drain
-     * — tens of milliseconds). Detection only: the unit keeps holding, since
-     * a refused pulse-sensitive head that never heals is a pipeline bug to
-     * fix at its source (2026-09-27: deferred entity status transitions),
-     * never a reason to silently run the island incoherently.
+     * — tens of milliseconds). Detection only: the unit keeps holding. A hold
+     * for one container's exact refusal ends long before that
+     * ({@link ScheduledTickIslandAdmission#HOLD_LIMIT_NANOS}), so a stuck
+     * island waits for Main's rebuild (an open write frontier).
      */
     static final int SCHEDULED_HOLD_STUCK_STREAK = 200;
     /** Logical LevelTicks phase of the handler currently running on this
@@ -90,6 +90,9 @@ public final class IslandScheduledTicks {
         final BiConsumer<BlockPos, T> ticker;
         final AtomicInteger budget;
         final boolean blockLane;
+        /** False for a unit that must complete its tick (a global sprint or step frame): it takes
+         *  vanilla's per-container refusal wherever a paced unit would hold. */
+        final boolean mayHold;
         final LongArrayList dueChunks;
         final ArrayList<PreparedChunk<T>> prepared;
         /** A transient exact-readiness refusal or structural drift makes this
@@ -102,12 +105,13 @@ public final class IslandScheduledTicks {
 
         PreparedIslandLane(LevelTicksIslandAccess<T> access,
                            BiConsumer<BlockPos, T> ticker,
-                           AtomicInteger budget, boolean blockLane,
+                           AtomicInteger budget, boolean blockLane, boolean mayHold,
                            LongArrayList dueChunks) {
             this.access = access;
             this.ticker = ticker;
             this.budget = budget;
             this.blockLane = blockLane;
+            this.mayHold = mayHold;
             this.dueChunks = dueChunks;
             this.prepared = dueChunks == null
                     ? new ArrayList<>(0) : new ArrayList<>(dueChunks.size());
@@ -592,7 +596,7 @@ public final class IslandScheduledTicks {
         if (hold == null) return true;
 
         PreparedIslandLane diagnostic = new PreparedIslandLane(
-                access, null, new AtomicInteger(0), true, null);
+                access, null, new AtomicInteger(0), true, true, null);
         markHold(diagnostic, hold.chunkPos(), hold.head(), hold.reason());
         noteHold(rs, owner, unitTime, diagnostic);
         return false;
@@ -641,9 +645,12 @@ public final class IslandScheduledTicks {
 
             boolean entityDmBefore = inEntityTickingRange(rs.level, chunkPos);
             boolean exact = access.fabrolia$tickCheck().test(chunkPos);
-            if (exact) continue;
+            if (exact) {
+                endHold(container);
+                continue;
+            }
             boolean entityDmAfter = inEntityTickingRange(rs.level, chunkPos);
-            if (entityDmBefore || entityDmAfter) {
+            if ((entityDmBefore || entityDmAfter) && holdsFor(rs.level, chunkPos, container)) {
                 return new CausalPreflightHold(chunkPos, head,
                         "pulse-sensitive-head-preflight/exact-refusal/dm-true");
             }
@@ -659,13 +666,47 @@ public final class IslandScheduledTicks {
      * distance manager alone (simulation level {@code <= 31}) answers neither.
      * A chunk outside DM entity-ticking range is refused by vanilla for the
      * distance reason itself, so holding for it can only be a freeze: it takes
-     * vanilla's per-container refusal. A chunk inside that range is a readiness
-     * hole the island holds for until it heals; a hole that does not heal is
-     * reported as stuck ({@link #SCHEDULED_HOLD_STUCK_STREAK}) with every leg
-     * printed, never papered over.
+     * vanilla's per-container refusal. Inside that range {@link #holdsFor}
+     * decides whether the refusal is a readiness hole worth holding for.
      */
     private static boolean inEntityTickingRange(ServerLevel level, long chunkPos) {
         return level.getChunkSource().chunkMap.getDistanceManager().inEntityTickingRange(chunkPos);
+    }
+
+    /**
+     * Whether a due pulse-sensitive container of the simulated area, refused by the exact check, holds
+     * the island at this L. Only a refusal that can heal is worth the wait: the chunk's loading level
+     * must ask for a ticking chunk. With a simulation distance above the view distance the outermost
+     * loaded chunks are simulated but never tick, and vanilla leaves just their containers alone. And
+     * it holds for at most {@link ScheduledTickIslandAdmission#HOLD_LIMIT_NANOS}: entities that load
+     * slowly, or never (an unreadable entity file), then cost this container its ticks, as in vanilla.
+     */
+    private static boolean holdsFor(ServerLevel level, long chunkPos, LevelChunkTicks<?> container) {
+        CausalScheduledTickIndex index = (CausalScheduledTickIndex) (Object) container;
+        var holder = level.getChunkSource().getVisibleChunkIfPresent(chunkPos);
+        if (holder == null || !ScheduledTickIslandAdmission.loadsToTicking(holder.getTicketLevel())) {
+            endHold(container);
+            return false;
+        }
+        long before = index.fabrolia$holdState();
+        long after = ScheduledTickIslandAdmission.nextHoldState(before, System.nanoTime());
+        if (after != before) index.fabrolia$setHoldState(after);
+        if (after != ScheduledTickIslandAdmission.HOLD_USED_UP) return true;
+        if (before != after) {
+            LOGGER.warn("[scheduled-ticks] SCHEDULED-HOLD-LIMIT dim={} chunk=[{},{}]{} -> the island goes on; "
+                            + "this chunk's scheduled ticks wait until it is ready, as in vanilla",
+                    level.dimension().identifier(), ChunkPos.getX(chunkPos), ChunkPos.getZ(chunkPos),
+                    describeChunkReadiness(level, chunkPos));
+        }
+        return false;
+    }
+
+    /** The container was ready, or its refusal cannot heal: its next hold starts afresh. */
+    private static void endHold(LevelChunkTicks<?> container) {
+        CausalScheduledTickIndex index = (CausalScheduledTickIndex) (Object) container;
+        if (index.fabrolia$holdState() != ScheduledTickIslandAdmission.NOT_HELD) {
+            index.fabrolia$setHoldState(ScheduledTickIslandAdmission.NOT_HELD);
+        }
     }
 
     /** Unit coordinator, FIRST unit segment (before block events): the
@@ -679,10 +720,12 @@ public final class IslandScheduledTicks {
      * retries this candidate L after one normal tick period. Ordinary terrain
      * ticks use vanilla's per-container refusal and never hold the island.</p>
      *
+     * @param mayHold false for a unit that must complete this tick (a global sprint or step frame):
+     *         a refused pulse then waits in its container alone, as in vanilla.
      * @return true when the scheduled frontier was admitted; false when the
      *         complete island unit must remain at the same logical tick.
      */
-    static boolean runIslandScheduled(RegionizedServer rs, EpochDomain d, long unitTime) {
+    static boolean runIslandScheduled(RegionizedServer rs, EpochDomain d, long unitTime, boolean mayHold) {
         // BUDGET SEMANTICS FIX (2026-07-13 production overdue-burst trace):
         // the island lanes used the SHARED per-level budget, which main's slot
         // resets once per MAIN tick — while islands consume at THEIR cadence.
@@ -701,7 +744,7 @@ public final class IslandScheduledTicks {
         // container: the complete unit must stay at the same L. Leaves/sand/
         // gravel retain vanilla's local refusal and do not enter this path.
         PreparedIslandLane<?> block = prepareIslandLane(rs, d, unitTime,
-                rs.blockTicksAccess, rs.blockTicker, new AtomicInteger(65536), true);
+                rs.blockTicksAccess, rs.blockTicker, new AtomicInteger(65536), true, mayHold);
         if (block.hold) {
             noteHold(rs, d.owner, unitTime, block);
             return false;
@@ -741,18 +784,18 @@ public final class IslandScheduledTicks {
     private static PreparedIslandLane<?> prepareIslandLane(
             RegionizedServer rs, EpochDomain d, long unitTime,
             Object accessObj, java.util.function.BiConsumer tickerRaw,
-            AtomicInteger budget, boolean blockLane) {
+            AtomicInteger budget, boolean blockLane, boolean mayHold) {
         if (accessObj == null || tickerRaw == null) {
-            return new PreparedIslandLane<>(null, null, budget, blockLane, null);
+            return new PreparedIslandLane<>(null, null, budget, blockLane, mayHold, null);
         }
         LevelTicksIslandAccess access = (LevelTicksIslandAccess) accessObj;
         Long2LongMap nextTick = access.fabrolia$nextTickForContainer();
         if (nextTick.isEmpty()) {
-            return new PreparedIslandLane<>(access, tickerRaw, budget, blockLane, null);
+            return new PreparedIslandLane<>(access, tickerRaw, budget, blockLane, mayHold, null);
         }
         LongArrayList due = discoverIslandDueChunks(rs, d, unitTime, access, nextTick, false);
         PreparedIslandLane lane = new PreparedIslandLane(
-                access, tickerRaw, budget, blockLane, due);
+                access, tickerRaw, budget, blockLane, mayHold, due);
         if (due != null) {
             prepareBlockSlice(rs, d, lane, unitTime);
         }
@@ -1035,7 +1078,7 @@ public final class IslandScheduledTicks {
             }
             if (!frontierClosed) {
                 lane.prepared.add(new PreparedChunk<>(chunkPos, container, peek, false));
-                if (hasDuePulseSensitiveTick(container, peek, gameTime)) {
+                if (lane.mayHold && hasDuePulseSensitiveTick(container, peek, gameTime)) {
                     markHold(lane, chunkPos, peek, "pulse-sensitive-open-write-frontier");
                 }
                 continue;
@@ -1045,8 +1088,7 @@ public final class IslandScheduledTicks {
             // readiness authority. The DM entity-ticking snapshot is sampled
             // before it and, on refusal, once after it only as a narrowing
             // heuristic: outside that range vanilla refuses for distance alone
-            // (DORMANT); inside it the refusal is a readiness hole and the
-            // unit holds until it heals (a stall is reported, not degraded).
+            // (DORMANT); inside it holdsFor says whether the unit waits.
             boolean entityDmBefore = inEntityTickingRange(level, chunkPos);
             boolean exact = tickCheck.test(chunkPos);
             if (exact && stamps != null && !stamps.schedTicksAt(chunkPos, gameTime)) {
@@ -1057,14 +1099,16 @@ public final class IslandScheduledTicks {
                 continue;
             }
             if (exact) {
+                endHold(container);
                 lane.prepared.add(new PreparedChunk<>(chunkPos, container, peek, true));
                 continue;
             }
             lane.prepared.add(new PreparedChunk<>(chunkPos, container, peek, false));
             boolean entityDmAfter = inEntityTickingRange(level, chunkPos);
             boolean entityDmReady = entityDmBefore || entityDmAfter;
-            boolean pulseCoherenceRequired = entityDmReady
-                    && hasDuePulseSensitiveTick(container, peek, gameTime);
+            boolean pulseCoherenceRequired = lane.mayHold && entityDmReady
+                    && hasDuePulseSensitiveTick(container, peek, gameTime)
+                    && holdsFor(level, chunkPos, container);
             ScheduledTickIslandAdmission.Decision decision =
                     ScheduledTickIslandAdmission.classify(
                             false, entityDmReady, pulseCoherenceRequired);
@@ -1105,7 +1149,7 @@ public final class IslandScheduledTicks {
                                 prepared.head.type());
                 boolean currentPulse = current != null
                         && hasDuePulseSensitiveTick(current, currentHead, unitTime);
-                if (preparedPulse || currentPulse) {
+                if (lane.mayHold && (preparedPulse || currentPulse)) {
                     markHold(lane, prepared.chunkPos,
                             currentPulse ? currentHead : prepared.head,
                             current == prepared.container

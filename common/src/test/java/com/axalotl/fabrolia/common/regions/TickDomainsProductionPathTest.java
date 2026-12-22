@@ -106,12 +106,13 @@ class TickDomainsProductionPathTest {
         final TickStripes stripes = new TickStripes();
         final IslandScheduledTicks.SliceRegistry sliceRegistry =
                 new IslandScheduledTicks.SliceRegistry();
+        java.util.function.LongPredicate check = k -> true;
 
         TestLevelTicks() { super(k -> true); }
 
         @Override public it.unimi.dsi.fastutil.longs.Long2ObjectMap<LevelChunkTicks<T>> fabrolia$allContainers() { return containers; }
         @Override public it.unimi.dsi.fastutil.longs.Long2LongMap fabrolia$nextTickForContainer() { return next; }
-        @Override public java.util.function.LongPredicate fabrolia$tickCheck() { return k -> true; }
+        @Override public java.util.function.LongPredicate fabrolia$tickCheck() { return check; }
         @Override public TickStripes fabrolia$tickStripes() { return stripes; }
         @Override public IslandScheduledTicks.SliceRegistry fabrolia$sliceRegistry() { return sliceRegistry; }
         @Override public java.util.Queue<ScheduledTick<T>> fabrolia$vanillaToRunThisTick() { return new java.util.ArrayDeque<>(); }
@@ -139,7 +140,7 @@ class TickDomainsProductionPathTest {
         LevelTicks<Block> fabricatedBlockTicks;
         LevelTicks<Fluid> fabricatedFluidTicks;
 
-        private TestLevel() {
+        TestLevel() {
             super(null, null, null, null, null, null, null, false);
             throw new AssertionError("never constructed — allocated via Unsafe");
         }

@@ -105,10 +105,15 @@ class ScheduledFluidFrontierTest {
                 assertFalse(IslandScheduledTicks.preflightIslandScheduled(
                         fixture.runtime, fixture.owner.domain, 100));
                 assertFalse(IslandScheduledTicks.runIslandScheduled(
-                        fixture.runtime, fixture.owner.domain, 100));
+                        fixture.runtime, fixture.owner.domain, 100, true));
             });
             assertSame(head, pulse.peek());
             assertSame(fixture.tick, fixture.container.peek(), "whole-unit hold precedes fluid collection");
+            assertEquals(0, fixture.writes.get());
+            fixture.run(() -> assertTrue(IslandScheduledTicks.runIslandScheduled(
+                    fixture.runtime, fixture.owner.domain, 100, false),
+                    "a sprint frame completes its tick; the pulse alone waits for the frontier"));
+            assertSame(head, pulse.peek());
             assertEquals(0, fixture.writes.get());
         }
     }
@@ -124,6 +129,8 @@ class ScheduledFluidFrontierTest {
         @Override public void fabrolia$setDomain(long id, long gen) { this.id = id; this.gen = gen; }
         @Override public boolean fabrolia$mayContainPulseSensitiveTick() { return true; }
         @Override public void fabrolia$markPulseSensitiveTick() {}
+        @Override public long fabrolia$holdState() { return 0L; }
+        @Override public void fabrolia$setHoldState(long state) {}
     }
 
 
@@ -226,7 +233,7 @@ class ScheduledFluidFrontierTest {
 
 
         void run() throws Exception {
-            run(() -> assertTrue(IslandScheduledTicks.runIslandScheduled(runtime, owner.domain, 100)));
+            run(() -> assertTrue(IslandScheduledTicks.runIslandScheduled(runtime, owner.domain, 100, true)));
         }
 
         void run(Runnable body) throws Exception {

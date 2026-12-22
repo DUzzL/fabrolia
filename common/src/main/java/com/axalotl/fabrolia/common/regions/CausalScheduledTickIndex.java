@@ -18,4 +18,10 @@ public interface CausalScheduledTickIndex {
      * schedule wrapper, avoiding another allocation-bearing hot-path wrapper
      * on every terrain LevelChunkTicks schedule. */
     void fabrolia$markPulseSensitiveTick();
+
+    /** Whether and since when this container's refusal holds its island
+     *  ({@link ScheduledTickIslandAdmission#nextHoldState}). Island units only. */
+    long fabrolia$holdState();
+
+    void fabrolia$setHoldState(long state);
 }

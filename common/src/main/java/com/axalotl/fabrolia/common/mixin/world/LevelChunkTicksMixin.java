@@ -129,6 +129,19 @@ public abstract class LevelChunkTicksMixin implements FabroliaTickDomain,
         fabrolia$mayContainPulseSensitiveTick = true;
     }
 
+    @Unique
+    private long fabrolia$holdState;
+
+    @Override
+    public long fabrolia$holdState() {
+        return fabrolia$holdState;
+    }
+
+    @Override
+    public void fabrolia$setHoldState(long state) {
+        fabrolia$holdState = state;
+    }
+
     // ------------------------------------------------------------------
     // Task #41 — the two read-SHAPED but write-BEHAVING members of the
     // container API, plus containment for Lithium's data-destroying invariant

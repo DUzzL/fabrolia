@@ -893,17 +893,15 @@ public final class IslandTickUnit {
                     && IslandScheduledTicks.hasOpenPopulatedFrontier(rs, d);
             frontierHeld = frontierHold;
             frontierHeldRebuild = rebuildsSeen;
+            // A sprint or step frame must end in L+1 and cannot hold: a pulse in a chunk that is
+            // still loading waits there alone, as in vanilla's sprint.
+            boolean mayHold = globalSprintRequest == null;
             boolean scheduledHeadAdmitted = !frontierHold
-                    && IslandScheduledTicks.preflightIslandScheduled(
-                            rs, d, d.unitGameTime);
+                    && (!mayHold || IslandScheduledTicks.preflightIslandScheduled(
+                            rs, d, d.unitGameTime));
             RegionScheduler.throwWorkerFailureIfAny();
             if (!scheduledHeadAdmitted) {
                 scheduledHold = true;
-                if (globalSprintRequest != null) {
-                    throw new IllegalStateException(
-                            "global sprint unit reached scheduled-tick head HOLD at L="
-                                    + d.unitGameTime);
-                }
                 return false;
             }
             // Cadence-bound work applies before scheduled ticks.
@@ -953,11 +951,11 @@ public final class IslandTickUnit {
             // First segment: vanilla order [scheduled → events →
             // entities → BEs] island-relative.
             boolean scheduledAdmitted = IslandScheduledTicks.runIslandScheduled(
-                    rs, d, d.unitGameTime);
+                    rs, d, d.unitGameTime, mayHold);
             RegionScheduler.throwWorkerFailureIfAny();
             if (!scheduledAdmitted) {
                 scheduledHold = true;
-                if (globalSprintRequest != null) {
+                if (!mayHold) {
                     throw new IllegalStateException(
                             "global sprint unit reached scheduled-tick HOLD at L="
                                     + d.unitGameTime);

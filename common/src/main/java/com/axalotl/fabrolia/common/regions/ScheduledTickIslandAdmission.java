@@ -1,5 +1,6 @@
 package com.axalotl.fabrolia.common.regions;
 
+import net.minecraft.server.level.ChunkLevel;
 import net.minecraft.world.level.block.BasePressurePlateBlock;
 import net.minecraft.world.level.block.ButtonBlock;
 import net.minecraft.world.level.block.CommandBlock;
@@ -37,7 +38,11 @@ import net.minecraft.world.level.block.TripWireHookBlock;
  *   <li>the same transient refusal for a unique redstone pulse tick — hold the
  *       complete island unit at the same logical tick.  A later block-event,
  *       entity or block-entity phase must not reach the same Observer/Diode
- *       while its old pos+type entry still occupies vanilla's dedup set.</li>
+ *       while its old pos+type entry still occupies vanilla's dedup set.
+ *       The hold bridges a readiness hole. Where the refusal cannot heal
+ *       ({@link #loadsToTicking}) or has not healed in time
+ *       ({@link #HOLD_LIMIT_NANOS}), and in a unit that must complete its tick
+ *       (a global sprint or step), the container gets vanilla's refusal.</li>
  * </ul>
  */
 public final class ScheduledTickIslandAdmission {
@@ -48,16 +53,42 @@ public final class ScheduledTickIslandAdmission {
         HOLD
     }
 
+    /**
+     * How long one refused container may hold its island: far longer than the hole a chunk needs to
+     * become ready (its ticking future completes, its entity status drains), short enough that a slow
+     * disk or an entity file that cannot be read does not stop the players and farms around it.
+     */
+    static final long HOLD_LIMIT_NANOS = 1_000_000_000L;
+    /** Hold state of a container: no hold runs. */
+    static final long NOT_HELD = 0L;
+    /** Hold state of a container that has used up its hold: it holds again only after it was ready.
+     *  Even, so no hold start ({@code nanoTime | 1}) equals it. */
+    static final long HOLD_USED_UP = 2L;
+
     private ScheduledTickIslandAdmission() {}
+
+    /** The hold state after a refusal at {@code now} (nanoTime) that can still heal: a hold starts,
+     *  goes on, or has reached {@link #HOLD_LIMIT_NANOS}. */
+    static long nextHoldState(long state, long now) {
+        if (state == NOT_HELD) return now | 1L;
+        return state == HOLD_USED_UP || now - state >= HOLD_LIMIT_NANOS ? HOLD_USED_UP : state;
+    }
+
+    /** Whether a chunk with this loading ticket level becomes a ticking chunk. The simulation level
+     *  does not say so: with a simulation distance above the view distance the outermost loaded chunks
+     *  are simulated, but only loaded to {@code FULL}. */
+    static boolean loadsToTicking(int loadingLevel) {
+        return ChunkLevel.isBlockTicking(loadingLevel);
+    }
 
     /** {@code entityTickingRange}: the distance manager's simulation-level
      *  answer (level {@code <= 31}), a narrowing heuristic only. It is NOT
      *  vanilla's exact check, which also needs the ready BLOCK_TICKING future
      *  and loaded entities. Outside that range vanilla refuses for distance
      *  alone, so the refusal is stable and stays DORMANT; inside it the exact
-     *  refusal is a readiness hole the caller holds for until it heals (a
-     *  stall is reported every {@code IslandScheduledTicks.SCHEDULED_HOLD_STUCK_STREAK}
-     *  holds, never degraded). */
+     *  refusal is a readiness hole. {@code pulseCoherenceRequired}: a due pulse
+     *  waits behind it and the caller may hold for it
+     *  ({@code IslandScheduledTicks.holdsFor}). */
     static Decision classify(boolean exactTickCheck, boolean entityTickingRange,
                              boolean pulseCoherenceRequired) {
         if (exactTickCheck) return Decision.ADMIT;
