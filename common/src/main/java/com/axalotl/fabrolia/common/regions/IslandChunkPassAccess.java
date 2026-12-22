@@ -10,4 +10,12 @@ public interface IslandChunkPassAccess {
 
     void fabrolia$tickIslandChunks(RegionizedServer rs, IslandRegistry.PIsland island,
                                    long islandTime);
+
+    /**
+     * Publishes the level's border for the islands' spawn gates. Main only, before the level's first
+     * unit can run: with a player online from the first level tick (singleplayer, a server that started
+     * frozen, a new dimension) an island reaches its chunk pass before Main's own chunk phase, which
+     * refreshes the field every tick.
+     */
+    void fabrolia$publishWorldBorder();
 }

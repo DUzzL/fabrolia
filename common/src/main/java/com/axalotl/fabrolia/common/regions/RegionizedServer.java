@@ -225,6 +225,9 @@ public final class RegionizedServer {
                 // SYNC→ASYNC: no island unit of this level is in a body (every
                 // claimer since the OFF switch read OFF and retired), and the
                 // rebuild below quiesces before it islandizes any region.
+                if (level.getChunkSource() instanceof IslandChunkPassAccess chunkPass) {
+                    chunkPass.fabrolia$publishWorldBorder();
+                }
                 asyncActive = true;
                 RegionScheduler.updateAsyncLive();
                 islandsDirty = true;   // force a rebuild → domain (re)assignment pass

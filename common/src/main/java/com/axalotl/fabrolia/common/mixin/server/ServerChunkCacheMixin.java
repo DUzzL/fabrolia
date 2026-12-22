@@ -1149,7 +1149,7 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
             LocalMobCapCalculator localMobCapCalculator, Operation<NaturalSpawner.SpawnState> original,
             ProfilerFiller profiler) {
         fabrolia$spawnLaunchedThisTick = false;
-        fabrolia$worldBorder = this.level.getWorldBorder();
+        fabrolia$publishWorldBorder();
         // Belt-and-suspenders: the previous tick's spawn
         // future is normally taken (and awaited) by ServerLevelMixin's entity barrier.
         // If some path skipped the entity phase, don't let last tick's spawn run
@@ -1837,6 +1837,11 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
             if (rs.islandOwnerOfChunk(c.getPos().pack()) == null) owned.add(c);
         }
         return owned;
+    }
+
+    @Override
+    public void fabrolia$publishWorldBorder() {
+        fabrolia$worldBorder = this.level.getWorldBorder();
     }
 
     /**
