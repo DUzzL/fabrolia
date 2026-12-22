@@ -103,6 +103,20 @@ class ModCompatWiringTest {
         assertFalse(route.contains(".join()"), "a worker never waits for Main here");
     }
 
+    /** A warp plate sent an item to another island, and that island ran the plate again. */
+    @Test
+    void anItemDoesNotRepeatAMovementOnAnotherIsland() throws IOException {
+        String mixins = json("common/src/main/resources/fabrolia.common.mixins.json").getAsJsonArray("mixins").toString();
+        assertTrue(mixins.contains("\"entity.EntityLastMovementsMixin\"")
+                && mixins.contains("\"entity.EntityMovementAccessor\""));
+        String source = fabroliaSource("common/mixin/entity/EntityLastMovementsMixin.java");
+        assertTrue(source.contains("@Inject(method = \"applyEffectsFromBlocksForLastMovements()V\", at = @At(\"HEAD\"), require = 1)"));
+        String body = section(source, "private void fabrolia$forgetMovementOnAnotherIsland(", "\n    }\n");
+        int foreign = body.indexOf("if (rs.islandOwnerOfChunk(start) != owner || rs.islandOwnerOfChunk(end) != owner) {");
+        assertTrue(foreign > 0 && body.indexOf("finalMovementsThisTick.clear();") > foreign,
+                "on its own island an item repeats the movement as in vanilla");
+    }
+
     private static JsonObject json(String path) throws IOException {
         return JsonParser.parseString(repoSource(path)).getAsJsonObject();
     }
