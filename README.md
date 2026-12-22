@@ -93,7 +93,7 @@ With Carpet, `/log tps` shows the main thread and the island you are on.
 | `enableRegionThreading` | `true` | Enable regional workers; does not select the clock. |
 | `enablePlayerTickActor` | `true` | Tick eligible players on their own island. |
 | `regionWorkerCount` | `-1` | Worker threads; `-1` uses the core count minus two. |
-| `islandEntityParallel` | `true` | Allow workers to share Java AI sensor sorts (2,048+ candidates), tracker page preparation and C2ME holder probes. The island owner runs entity ticks and callbacks in tick-list order. `false` keeps these calculations on the calling thread. |
+| `islandEntityParallel` | `true` | Share large AI sensor and POI sorts, distance calculations for large multi-target paths, tracker page preparation and C2ME holder probes. The island owner still runs entity ticks, path expansion and world callbacks in order. `false` keeps these calculations on the calling thread. |
 | `fabroliaCrossDimCoupling` | `true` | Overworld and Nether islands that overlap share one clock anchor. |
 | `synchronizedEntities` | TNT, item, XP orb | Entity types ticked serially; used only with `enableRegionThreading = false`. |
 | `maxThreads` | `-1` | Threads of the helper pool; `-1` uses the core count. |

@@ -107,6 +107,19 @@ public final class RegionWorkerThread extends Thread {
         });
     }
 
+    /** Check before allocating any path scratch on a single-worker server. */
+    public boolean canSharePathCalculations() {
+        return allowsParallelCalculations() && readyOwner.size() > 1;
+    }
+
+    /** Only captured distance inputs and disjoint outputs. No path or world callbacks on helpers. */
+    public boolean tryCalculatePath(int size, int minimumBatch, RegionScheduler.IntRangeTask body) {
+        if (!canSharePathCalculations()) return false;
+        // Limit a single query to four ranges even when the pool serves many islands.
+        int batch = Math.max(minimumBatch, Math.ceilDiv(size, 4));
+        return readyOwner.tryRunEntityCalculation(size, batch, body);
+    }
+
     /** Same-generation calculation only. Helpers never encounter a live entity. */
     public boolean tryRankSensor(int runs, RegionScheduler.IntRangeTask ranking) {
         if (!allowsParallelCalculations()) return false;

@@ -1,0 +1,57 @@
+package com.axalotl.fabrolia.common.parallelised.utils;
+
+import java.util.List;
+
+/** No Minecraft types here: MixinSquared calls this before the target classes can be loaded. */
+public final class PathSearchCompatibility {
+    private static volatile boolean nativeDistance = true;
+    private static volatile boolean nativeWalk = true;
+    private static volatile boolean nativePoiOrder = true;
+
+    private PathSearchCompatibility() {}
+
+    public static void observeTargets(List<String> targets, String mixin) {
+        if (mixin.startsWith("com.axalotl.fabrolia.common.mixin.")) return;
+        // ServerCore changes only the target map construction, not the distance function.
+        if (targets.contains("net.minecraft.world.level.pathfinder.Node")
+                || targets.contains("net.minecraft.world.level.pathfinder.Target")
+                || (targets.contains("net.minecraft.world.level.pathfinder.PathFinder")
+                    && !mixin.equals("me.wesley1808.servercore.mixin.optimizations.misc.PathFinderMixin"))) {
+            nativeDistance = false;
+        }
+        if (targets.contains("net.minecraft.world.level.pathfinder.NodeEvaluator")
+                || targets.contains("net.minecraft.world.level.pathfinder.BinaryHeap")
+                || targets.contains("net.minecraft.world.level.pathfinder.PathType")
+                || (targets.contains("net.minecraft.world.level.pathfinder.WalkNodeEvaluator")
+                    && !mixin.equals("net.caffeinemc.mods.lithium.mixin.ai.pathing.WalkNodeEvaluatorMixin")
+                    && !mixin.equals("net.fabricmc.fabric.mixin.content.registry.WalkNodeEvaluatorMixin"))
+                || (targets.contains("net.minecraft.world.level.pathfinder.PathfindingContext")
+                    && !mixin.equals("net.caffeinemc.mods.lithium.mixin.ai.pathing.PathfindingContextMixin")
+                    && !mixin.equals("net.caffeinemc.mods.lithium.mixin.ai.pathing.PathfindingContextAccessor")
+                    && !mixin.equals("net.fabricmc.fabric.mixin.content.registry.PathfindingContextMixin"))) {
+            disableWalkShortcuts();
+        }
+        // Wover repairs old bed entries in checkConsistencyWithBlocks. Any other
+        // transformer might replace the comparator or wrap Stream.sorted itself.
+        if (targets.contains("net.minecraft.world.entity.ai.village.poi.PoiManager")
+                && !mixin.equals("org.betterx.wover.poi.mixin.PoiManagerMixin")) {
+            nativePoiOrder = false;
+        }
+    }
+
+    public static void disableWalkShortcuts() {
+        nativeWalk = false;
+    }
+
+    public static boolean nativeWalk() {
+        return nativeWalk && nativeDistance;
+    }
+
+    public static boolean nativePoiOrder() {
+        return nativePoiOrder;
+    }
+
+    static boolean nativeDistance() {
+        return nativeDistance;
+    }
+}

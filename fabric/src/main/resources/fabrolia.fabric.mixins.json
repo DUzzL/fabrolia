@@ -5,6 +5,7 @@
   "plugin": "com.axalotl.fabrolia.fabric.spawn.PerPlayerPlugin",
   "compatibilityLevel": "JAVA_25",
   "mixins": [
+    "server.LandPathTypeRegistryMixin",
     "server.ServerLevelSleepClockMixin",
     "server.ServerWatchdogMixin"
   ],
