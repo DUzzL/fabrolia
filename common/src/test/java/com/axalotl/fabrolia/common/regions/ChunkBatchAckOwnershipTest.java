@@ -210,7 +210,7 @@ class ChunkBatchAckOwnershipTest {
 
         MethodNode send = method(mixin, "fabrolia$send",
                 "(Lnet/minecraft/server/level/ServerPlayer;"
-                        + "Lorg/spongepowered/asm/mixin/injection/callback/CallbackInfo;)V");
+                        + "Lcom/llamalad7/mixinextras/injector/wrapoperation/Operation;)V");
         int fatalGate = callIndex(send, REGION_SCHEDULER,
                 "throwWorkerFailureIfAny");
         int ackSnapshot = callIndex(send, SENDER_MIXIN,
@@ -221,6 +221,8 @@ class ChunkBatchAckOwnershipTest {
         int gate = fieldIndex(send, Opcodes.GETFIELD, SENDER_MIXIN,
                 "unacknowledgedBatches");
         int delivery = callIndex(send, DELIVERY, "sendNextChunks");
+        int following = callIndex(send, "com/axalotl/fabrolia/common/regions/VanillaChunkSends", "follow");
+        assertTrue(following > delivery, "what mods send with a chunk goes out behind its batch");
         assertTrue(fatalGate >= 0 && ackSnapshot > fatalGate && completed > ackSnapshot
                         && successSequence > completed && gate > successSequence
                         && delivery > gate,

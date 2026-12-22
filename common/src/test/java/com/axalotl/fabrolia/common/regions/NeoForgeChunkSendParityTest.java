@@ -8,7 +8,10 @@ import com.axalotl.fabrolia.common.testsupport.TestSources;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-/** Audit A-12: Fabrolia's chunk sender keeps NeoForge's aux-light bundle and ChunkWatchEvent.Sent. */
+/**
+ * Audit A-12: Fabrolia's chunk sender keeps NeoForge's aux-light bundle, and has NeoForge's own
+ * sendChunk run for ChunkWatchEvent.Sent ({@link VanillaChunkSendsTest}).
+ */
 final class NeoForgeChunkSendParityTest {
 
     @Test
@@ -18,22 +21,18 @@ final class NeoForgeChunkSendParityTest {
     }
 
     @Test
-    void senderUsesTheLoaderPacketAndEvent() throws Exception {
+    void senderUsesTheLoaderPacketAndItsSendChunk() throws Exception {
         String delivery = TestSources.repoSource("common/src/main/java/com/axalotl/fabrolia/common/regions/ChunkDelivery.java");
         assertTrue(delivery.contains("this.packet = com.axalotl.fabrolia.common.platform.PlatformUtils.chunkPacket(chunk, packet);"),
                 "the sealed packet is the loader's packet");
-        int commit = delivery.indexOf("owner.batches++;");
-        int queue = delivery.indexOf("owner.pendingChunkSent.add(new SentChunk(sent, recipient));", commit);
-        assertTrue(commit >= 0 && queue > commit, "events queue only for committed sends");
-        int drain = delivery.indexOf("private static void fireChunkSentEvents(");
-        int tryClaim = delivery.indexOf("IslandCommands.tryMainClaim(owner, \"chunk sent event\")", drain);
-        int fire = delivery.indexOf("PlatformUtils.chunkSent(p, chunk, level);", tryClaim);
-        int busy = delivery.indexOf("return;", fire);
-        assertTrue(drain >= 0 && tryClaim > drain && fire > tryClaim && busy > fire,
-                "the event fires under the owner's claim, never waiting for it");
+        int offered = delivery.indexOf("finishPublicationOnMain(admitPublication(player));");
+        int queue = delivery.indexOf("owner.pendingChunkSent.add(new VanillaChunkSends.SentChunk(", offered);
+        assertTrue(offered >= 0 && queue > offered, "what follows a chunk is queued behind its batch");
+        String hooks = TestSources.repoSource("common/src/main/java/com/axalotl/fabrolia/common/regions/ChunkSendHooks.java");
+        assertTrue(hooks.contains("return PlatformUtils.firesChunkSent() || "));
 
         String neo = TestSources.repoSource("neoforge/src/main/java/com/axalotl/fabrolia/neoforge/platform/NeoForgeMinecraftPlatform.java");
         assertTrue(neo.contains("chunk.getAuxLightManager(chunk.getPos()).sendLightDataTo(packet)")
-                && neo.contains("EventHooks.fireChunkSent(player, chunk, level)"));
+                && neo.contains("public boolean firesChunkSent() {\n        return true;"));
     }
 }

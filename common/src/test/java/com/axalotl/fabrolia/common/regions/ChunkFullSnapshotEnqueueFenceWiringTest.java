@@ -269,7 +269,15 @@ class ChunkFullSnapshotEnqueueFenceWiringTest {
         MethodNode mark = method(sender, "fabrolia$track");
         MethodNode drop = method(sender, "fabrolia$untrack");
         assertCancellableLifecycleHandler(mark, DELIVERY, "track");
-        assertCancellableLifecycleHandler(drop, DELIVERY, "untrack");
+        assertNotNull(annotation(drop, "Lcom/llamalad7/mixinextras/injector/wrapmethod/WrapMethod;"));
+        int modsInDrop = callIndex(drop, "com/axalotl/fabrolia/common/regions/ChunkSendHooks", "followDrops");
+        int vanillaBody = callIndex(drop, OPERATION, "call");
+        int directDrop = callIndex(drop, DELIVERY, "untrack");
+        assertTrue(modsInDrop >= 0 && vanillaBody > modsInDrop
+                        && opcodeIndexAfter(drop, Opcodes.GOTO, vanillaBody) < directDrop && directDrop > vanillaBody,
+                "vanilla's body runs only for the code mods have in it, never beside the direct drop");
+        assertEquals(1, callCount(method(sender, "fabrolia$untrackInVanillaDrop"), DELIVERY, "untrackInVanillaDrop"),
+                "and then retires the record in place of vanilla's pendingChunks.remove");
 
         ClassNode vanillaSender = readClass(
                 "net/minecraft/server/network/PlayerChunkSender");

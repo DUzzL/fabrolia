@@ -27,15 +27,9 @@ public class NeoForgeMinecraftPlatform implements MinecraftPlatform {
         return chunk.getAuxLightManager(chunk.getPos()).sendLightDataTo(packet);
     }
 
+    /** ChunkWatchEvent.Sent (attachment first sync, mods), fired by NeoForge's sendChunk. */
     @Override
     public boolean firesChunkSent() {
         return true;
-    }
-
-    /** ChunkWatchEvent.Sent (attachment first sync, mods), as NeoForge's sendChunk fires it. */
-    @Override
-    public void chunkSent(ServerPlayer player, net.minecraft.world.level.chunk.LevelChunk chunk,
-                          net.minecraft.server.level.ServerLevel level) {
-        EventHooks.fireChunkSent(player, chunk, level);
     }
 }

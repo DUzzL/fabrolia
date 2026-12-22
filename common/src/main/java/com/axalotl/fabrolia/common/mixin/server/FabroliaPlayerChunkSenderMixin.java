@@ -2,21 +2,37 @@ package com.axalotl.fabrolia.common.mixin.server;
 
 import com.axalotl.fabrolia.common.regions.ChunkBatchAckReplay;
 import com.axalotl.fabrolia.common.regions.ChunkDelivery;
+import com.axalotl.fabrolia.common.regions.ChunkSendBody;
+import com.axalotl.fabrolia.common.regions.ChunkSendHooks;
+import com.axalotl.fabrolia.common.regions.FabroliaSenderPlayer;
 import com.axalotl.fabrolia.common.regions.RegionScheduler;
 import com.axalotl.fabrolia.common.regions.NetherPortalPlayerAccess;
+import com.axalotl.fabrolia.common.regions.VanillaChunkSends;
+import com.llamalad7.mixinextras.injector.ModifyExpressionValue;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
+import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
+import com.llamalad7.mixinextras.sugar.Local;
+import it.unimi.dsi.fastutil.longs.LongSet;
+import net.minecraft.network.protocol.Packet;
+import net.minecraft.network.protocol.game.ClientboundLevelChunkWithLightPacket;
+import net.minecraft.server.level.ChunkMap;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.network.PlayerChunkSender;
+import net.minecraft.server.network.ServerGamePacketListenerImpl;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.chunk.LevelChunk;
+import net.minecraft.world.level.lighting.LevelLightEngine;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+
+import java.util.BitSet;
+import java.util.List;
 
 /**
  * 2026-07-14 delivery rewrite: this mixin is now a THIN adapter between the
@@ -33,10 +49,14 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
  * isPending to ChunkDelivery, so one concurrent lifecycle owns selection and
  * publication. dropChunk's old {@code pendingChunks.remove == false} heuristic
  * is replaced by the exact record's "full EventLoop task was accepted" result.
+ *
+ * <p>The vanilla bodies of sendNextChunks, sendChunk and dropChunk still run where the
+ * loader or a mod has code in them ({@link VanillaChunkSends}). The wraps marked
+ * {@code require = 0} answer their vanilla parts; they do without a call that a mod's
+ * overwrite removed, and {@link ChunkSendHooks} then leaves the bodies alone.
  */
 @Mixin(PlayerChunkSender.class)
-public abstract class FabroliaPlayerChunkSenderMixin
-        implements com.axalotl.fabrolia.common.regions.FabroliaSenderPlayer {
+public abstract class FabroliaPlayerChunkSenderMixin implements FabroliaSenderPlayer {
 
     /** Exact 26.2 post-first-ack batch window. Also bounds hostile surplus
      *  ACK work and is sufficient to retire every possible live obligation. */
@@ -56,6 +76,9 @@ public abstract class FabroliaPlayerChunkSenderMixin
     @Unique private int fabrolia$latestAckDesiredBits;
     /** Terminal connection fence; guarded by the same monitor. */
     @Unique private boolean fabrolia$ackMailboxClosed;
+    /** Main only: set while vanilla's sendNextChunks runs, with the quota this pass really has. */
+    @Unique private ChunkSendBody fabrolia$sendBody;
+    @Unique private float fabrolia$bodyQuota;
 
     @Override
     public void fabrolia$setPlayer(ServerPlayer player) {
@@ -214,10 +237,21 @@ public abstract class FabroliaPlayerChunkSenderMixin
      * and sendNextChunks name the listener's current player. ChunkDelivery rejects
      * a drop for a respawned player's predecessor.
      */
-    @Inject(method = "dropChunk", at = @At("HEAD"), cancellable = true)
-    private void fabrolia$untrack(ServerPlayer player, ChunkPos pos, CallbackInfo ci) {
-        ChunkDelivery.untrack(player, pos);
-        ci.cancel();
+    @WrapMethod(method = "dropChunk")
+    private void fabrolia$untrack(ServerPlayer player, ChunkPos pos, Operation<Void> original) {
+        if (ChunkSendHooks.followDrops()) {
+            original.call(player, pos);
+        } else {
+            ChunkDelivery.untrack(player, pos);
+        }
+    }
+
+    /** In vanilla's dropChunk: a chunk that is still pending needs no Forget. */
+    @WrapOperation(method = "dropChunk", require = 0, at = @At(value = "INVOKE",
+            target = "Lit/unimi/dsi/fastutil/longs/LongSet;remove(J)Z"))
+    private boolean fabrolia$untrackInVanillaDrop(LongSet pendingChunks, long chunkKey, Operation<Boolean> original,
+                                                  @Local(argsOnly = true) ServerPlayer player) {
+        return !ChunkDelivery.untrackInVanillaDrop(player, chunkKey);
     }
 
     /**
@@ -226,10 +260,13 @@ public abstract class FabroliaPlayerChunkSenderMixin
      * intent is applied first, so quota and unacknowledged state cannot advance
      * before Start, every real full send, and Finished all succeeded.
      */
-    @Inject(method = "sendNextChunks", at = @At("HEAD"), cancellable = true)
-    private void fabrolia$send(ServerPlayer player, CallbackInfo ci) {
+    @WrapMethod(method = "sendNextChunks")
+    private void fabrolia$send(ServerPlayer player, Operation<Void> original) {
+        if (fabrolia$sendBody != null) {
+            original.call(player);
+            return;
+        }
         RegionScheduler.throwWorkerFailureIfAny();
-        ci.cancel();
         // A Nether worker may already have changed player.level while Respawn
         // remains in its Main metadata outbox. Exclude the whole sender pass
         // against capture, not just a racy level comparison before selection.
@@ -241,18 +278,120 @@ public abstract class FabroliaPlayerChunkSenderMixin
             long ackSnapshot = fabrolia$takeChunkBatchAcks();
             int completed = ChunkDelivery.applyCompletedChunkBatch(player);
             fabrolia$applyCompletedAndReplay(completed, ackSnapshot);
-            if (unacknowledgedBatches >= maxUnacknowledgedBatches) {
-                return;
-            }
-            if (batchQuota < 1.0f) {
-                return;
-            }
             ServerLevel level = player.level() instanceof ServerLevel sl ? sl : null;
             if (level == null) {
                 return;
             }
-            // A receipt offer is not success; a later pass commits completion.
-            ChunkDelivery.sendNextChunks(player, level, (int) batchQuota);
+            if (unacknowledgedBatches < maxUnacknowledgedBatches && batchQuota >= 1.0f) {
+                if (ChunkSendHooks.changeBatches()) {
+                    VanillaChunkSends.sendBatch(player, level, batch -> fabrolia$runBody(player, batch));
+                } else {
+                    // A receipt offer is not success; a later pass commits completion.
+                    ChunkDelivery.sendNextChunks(player, level, (int) batchQuota);
+                }
+            }
+            // Also while the client has to catch up: these chunks are on their way.
+            VanillaChunkSends.follow(player, level, sent -> fabrolia$runFollowing(player, sent));
         }
+    }
+
+    @Override
+    public void fabrolia$sendOwed(ServerPlayer player) {
+        // On its way to another level: the next send slot looks again.
+        if (!fabrolia$sendScope.tryEnter(player)) return;
+        try (var ignored = fabrolia$sendScope) {
+            if (!(player.level() instanceof ServerLevel level)) return;
+            if (!ChunkSendHooks.changeBatches()) {
+                VanillaChunkSends.follow(player, level, sent -> fabrolia$runFollowing(player, sent));
+            } else if (unacknowledgedBatches < maxUnacknowledgedBatches && batchQuota >= 1.0f) {
+                VanillaChunkSends.sendBatch(player, level, batch -> fabrolia$runBody(player, batch));
+            }
+        }
+    }
+
+    @Override
+    public ChunkSendBody fabrolia$sendBody() {
+        return fabrolia$sendBody;
+    }
+
+    /** Vanilla's sendNextChunks with everything the loader and mods have in it. */
+    @Unique
+    private void fabrolia$runBody(ServerPlayer player, ChunkSendBody body) {
+        fabrolia$bodyQuota = batchQuota;
+        fabrolia$sendBody = body;
+        try {
+            ((PlayerChunkSender) (Object) this).sendNextChunks(player);
+        } finally {
+            fabrolia$sendBody = null;
+        }
+    }
+
+    /** The body for a chunk whose batch has already gone out and been accounted for. */
+    @Unique
+    private void fabrolia$runFollowing(ServerPlayer player, ChunkSendBody sent) {
+        int unacknowledged = unacknowledgedBatches;
+        int maxUnacknowledged = maxUnacknowledgedBatches;
+        float quota = batchQuota;
+        unacknowledgedBatches = 0;
+        maxUnacknowledgedBatches = 1;
+        batchQuota = 1.0f;
+        try {
+            fabrolia$runBody(player, sent);
+        } finally {
+            unacknowledgedBatches = unacknowledged;
+            maxUnacknowledgedBatches = maxUnacknowledged;
+            batchQuota = quota;
+        }
+    }
+
+    /** Of the body that sends {@code connection} a chunk; null also if a mod calls sendChunk by itself. */
+    @Unique
+    private static ClientboundLevelChunkWithLightPacket fabrolia$sentPacket(ServerGamePacketListenerImpl connection) {
+        ChunkSendBody body = ((FabroliaSenderPlayer) connection.chunkSender).fabrolia$sendBody();
+        return body == null ? null : body.sentPacket();
+    }
+
+    /** In vanilla's body. The pass has had its refill already: the one the body just made is taken back. */
+    @ModifyExpressionValue(method = "sendNextChunks", require = 0, at = @At(value = "INVOKE",
+            target = "Lit/unimi/dsi/fastutil/longs/LongSet;isEmpty()Z"))
+    private boolean fabrolia$askChunkDelivery(boolean nothingPending) {
+        batchQuota = fabrolia$bodyQuota;
+        return false;
+    }
+
+    @WrapOperation(method = "sendNextChunks", require = 0, at = @At(value = "INVOKE",
+            target = "Lnet/minecraft/server/network/PlayerChunkSender;collectChunksToSend("
+                    + "Lnet/minecraft/server/level/ChunkMap;Lnet/minecraft/world/level/ChunkPos;)Ljava/util/List;"))
+    private List<LevelChunk> fabrolia$chunksOfBody(PlayerChunkSender sender, ChunkMap map, ChunkPos playerPos,
+                                                   Operation<List<LevelChunk>> original) {
+        return fabrolia$sendBody.chunks(batchQuota);
+    }
+
+    @WrapOperation(method = "sendNextChunks", require = 0, at = @At(value = "INVOKE",
+            target = "Lnet/minecraft/server/network/ServerGamePacketListenerImpl;send("
+                    + "Lnet/minecraft/network/protocol/Packet;)V"))
+    private void fabrolia$sendBatchEdge(ServerGamePacketListenerImpl connection, Packet<?> packet,
+                                        Operation<Void> original) {
+        if (fabrolia$sendBody.sentPacket() == null) original.call(connection, packet);
+    }
+
+    @WrapOperation(method = "sendChunk", require = 0, at = @At(value = "INVOKE",
+            target = "Lnet/minecraft/server/network/ServerGamePacketListenerImpl;send("
+                    + "Lnet/minecraft/network/protocol/Packet;)V"))
+    private static void fabrolia$sendChunkOfBody(ServerGamePacketListenerImpl connection, Packet<?> packet,
+                                                 Operation<Void> original) {
+        if (fabrolia$sentPacket(connection) == null) original.call(connection, packet);
+    }
+
+    @WrapOperation(method = "sendChunk", require = 0, at = @At(value = "NEW",
+            target = "(Lnet/minecraft/world/level/chunk/LevelChunk;Lnet/minecraft/world/level/lighting/LevelLightEngine;"
+                    + "Ljava/util/BitSet;Ljava/util/BitSet;)"
+                    + "Lnet/minecraft/network/protocol/game/ClientboundLevelChunkWithLightPacket;"))
+    private static ClientboundLevelChunkWithLightPacket fabrolia$packetOfBody(
+            LevelChunk chunk, LevelLightEngine light, BitSet skyLight, BitSet blockLight,
+            Operation<ClientboundLevelChunkWithLightPacket> original,
+            @Local(argsOnly = true) ServerGamePacketListenerImpl connection) {
+        ClientboundLevelChunkWithLightPacket sent = fabrolia$sentPacket(connection);
+        return sent != null ? sent : original.call(chunk, light, skyLight, blockLight);
     }
 }

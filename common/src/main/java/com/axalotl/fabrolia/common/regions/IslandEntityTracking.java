@@ -2097,8 +2097,8 @@ public final class IslandEntityTracking {
         }
 
         @Override
-        public Entity trackedEntity() {
-            return entity;
+        public IslandRegistry.PIsland claimOwner() {
+            return RegionScheduler.mainClaimOwnerOf(entity);
         }
 
         @Override

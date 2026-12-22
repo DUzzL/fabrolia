@@ -588,9 +588,9 @@ class ChunkDeliveryPublicationProgressTest {
             // isPending is listener-scoped, like vanilla's player-less isPending(long).
             assertTrue(ChunkDelivery.isPending(fixture.player, key));
 
-            // A loader chunk-sent event owed to the predecessor is not fired for the new player.
-            fixture.state.pendingChunkSent.add(new ChunkDelivery.SentChunk(fixture.chunk, fixture.player));
-            ChunkDelivery.sendNextChunks(replacement, fixture.level, 0);
+            // What had to follow a chunk sent to the predecessor is not sent to the new player.
+            fixture.state.pendingChunkSent.add(new VanillaChunkSends.SentChunk(live, fixture.chunk, null, fixture.player));
+            VanillaChunkSends.follow(replacement, fixture.level, sent -> org.junit.jupiter.api.Assertions.fail());
             assertTrue(fixture.state.pendingChunkSent.isEmpty());
 
             // The teardown is the listener's: even naming the predecessor it retires the session.
@@ -615,13 +615,13 @@ class ChunkDeliveryPublicationProgressTest {
             fixture.publish(fixture.chunkAt(40, 40).position.pack(), fixture.entry(0L));
             assertFalse(fixture.cache().isEmpty());
             assertTrue(cacheBytes.get() > bytesBefore);
-            fixture.state.pendingChunkSent.add(new ChunkDelivery.SentChunk(fixture.chunk, fixture.player));
+            fixture.state.pendingChunkSent.add(new VanillaChunkSends.SentChunk(ready, fixture.chunk, null, fixture.player));
 
             fixture.physicalMain(fixture.level);
             ChunkDelivery.retireAllForServerStop();
             assertNull(fixture.cache(), "no level's snapshots outlive the stop");
             assertEquals(0L, cacheBytes.get());
-            assertTrue(fixture.state.pendingChunkSent.isEmpty(), "owed chunk-sent events die with the session");
+            assertTrue(fixture.state.pendingChunkSent.isEmpty(), "what follows its chunks dies with the session");
             ChunkDelivery.dropLevelCache(fixture.level);
             assertEquals(0L, cacheBytes.get(), "a later level close finds nothing to subtract");
             assertNull(fixture.players().get(fixture.listener));

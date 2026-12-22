@@ -264,8 +264,7 @@ class ChunkDeliveryLifecycleWiringTest {
         assertEquals(List.of("fabrolia$setPlayer", "fabrolia$send"), writers,
                 "a drop for any player must not rebind the sender");
         MethodNode untrack = method(sender, "fabrolia$untrack",
-                "(L" + PLAYER + ";Lnet/minecraft/world/level/ChunkPos;"
-                        + "Lorg/spongepowered/asm/mixin/injection/callback/CallbackInfo;)V");
+                "(L" + PLAYER + ";Lnet/minecraft/world/level/ChunkPos;L" + OPERATION + ";)V");
         assertEquals(1, callCount(untrack, DELIVERY, "untrack"));
 
         // The membership begins inside the Nether capture's updatePlayerStatus wrap, before the

@@ -3081,7 +3081,8 @@ public final class RegionScheduler {
     }
 
     // ---------------------------------------------------------------------
-    // Main-owned tracker publications (IslandEntityTracking.MainTrackingTask).
+    // Main-owned tracker publications (IslandEntityTracking.MainTrackingTask), and chunks
+    // that wait for the code of mods (VanillaChunkSends).
     // One TickTask per publication took the island claim per entity; here the
     // publications accumulate and one TickTask drains them island-bucketed.
     // ---------------------------------------------------------------------
@@ -3093,7 +3094,8 @@ public final class RegionScheduler {
 
     /** A Main publication body with its abort path. */
     public interface MainTrackingPublication extends Runnable {
-        Entity trackedEntity();
+        /** The island the body needs, asked again at each drain; null = no island claim needed. */
+        IslandRegistry.PIsland claimOwner();
         /** Called instead of {@link #run} when a Main drain aborts before this body. */
         void cancelUnrun();
         /** Wall nanos at publication; a stale publication asks its island to yield. */
@@ -3171,7 +3173,7 @@ public final class RegionScheduler {
         IslandBuckets<MainTrackingPublication> buckets = trackingBuckets();
         MainTrackingPublication queued;
         while ((queued = MAIN_TRACKING.poll()) != null) {
-            buckets.add(mainClaimOwnerOf(queued.trackedEntity()), queued);
+            buckets.add(queued.claimOwner(), queued);
         }
         boolean ran;
         mainTrackingDrainDepth++;
@@ -3196,7 +3198,7 @@ public final class RegionScheduler {
         IslandBuckets<MainTrackingPublication> buckets = trackingBuckets();
         MainTrackingPublication queued;
         while ((queued = MAIN_TRACKING.poll()) != null) {
-            buckets.add(mainClaimOwnerOf(queued.trackedEntity()), queued);
+            buckets.add(queued.claimOwner(), queued);
         }
         buckets.flush();
     }

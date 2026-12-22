@@ -199,6 +199,19 @@ public final class ChunkDelivery {
             e.refs.incrementAndGet(); // reservation's own strong reference
             return new Reservation(this, e);
         }
+
+        /**
+         * Vanilla's own body builds and sends this chunk next, on Main under the chunk owner's claim
+         * ({@link VanillaChunkSends}). From here on block updates go to the client: the packet holds
+         * what was written before, and nothing can write in between.
+         */
+        boolean beginVanillaSend() {
+            synchronized (transportRetireGate) {
+                if (!cas(St.TRACKED, St.ENQUEUED)) return false;
+                clientMayHaveChunk = true;
+                return true;
+            }
+        }
     }
 
     /**
@@ -376,6 +389,8 @@ public final class ChunkDelivery {
         final LevelChunk chunk;                 // identity = lifecycle witness
         /** The loader's chunk packet: NeoForge bundles aux light data (audit A-12). */
         final Packet<?> packet;
+        /** Vanilla's packet in it. */
+        final ClientboundLevelChunkWithLightPacket chunkPacket;
         final long sealL;
         /** Witness sampled before copying block/BE/light payload. A light update
          *  may publish concurrently with an owner-held seal; a post-copy sample
@@ -390,6 +405,7 @@ public final class ChunkDelivery {
         Entry(LevelChunk chunk, long writeGenBeforeCopy, ClientboundLevelChunkWithLightPacket packet,
               long sealL, IslandRegistry.PIsland island) {
             this.chunk = chunk;
+            this.chunkPacket = packet;
             this.packet = com.axalotl.fabrolia.common.platform.PlatformUtils.chunkPacket(chunk, packet);
             this.sealL = sealL;
             this.writeGenAtSeal = writeGenBeforeCopy;
@@ -399,10 +415,6 @@ public final class ChunkDelivery {
     }
 
     record PIslandRef(IslandRegistry.PIsland island) {}
-
-    /** A committed send whose loader event is still owed, with the player it was sent to:
-     *  a respawn keeps the listener's session, but not the predecessor's sends. */
-    record SentChunk(LevelChunk chunk, ServerPlayer recipient) {}
 
     // ------------------------------------------------------------------
     // per-player state
@@ -427,9 +439,13 @@ public final class ChunkDelivery {
          *  only bounded ACK intent; PlayerChunkSender drains it here from its
          *  Main send slot. */
         final ArrayDeque<Batch> outstanding = new ArrayDeque<>();
-        /** Main-only: chunks whose send committed and whose loader event
-         *  (NeoForge ChunkWatchEvent.Sent) still waits for the owner's claim. */
-        final ArrayList<SentChunk> pendingChunkSent = new ArrayList<>();
+        /** Main-only: admitted chunks for which the loader's and mods' own code of vanilla's
+         *  sender still has to run ({@link VanillaChunkSends}). */
+        final ArrayList<VanillaChunkSends.SentChunk> pendingChunkSent = new ArrayList<>();
+        /** Main-only: a vanilla pass over this player's chunks runs; since when one is owed; who brings Main back. */
+        boolean inVanillaSend;
+        long owedSinceNanos;
+        RegionScheduler.MainTrackingPublication owed;
         /** At most one offered batch awaits real EventLoop completion/Main commit. */
         volatile BatchPublication activePublication;
         volatile boolean closed;
@@ -446,6 +462,20 @@ public final class ChunkDelivery {
             this.connGen = gen;
             // Born in the player's level: two first marks never race into changeLevel.
             this.level = p.level();
+        }
+
+        boolean hasUnsent() {
+            return awaitingAdmission.get() != 0;
+        }
+
+        /** Main: vanilla's own body sends these chunks as one batch, which the client acknowledges like any other. */
+        void vanillaSends(Rec[] sent) {
+            Batch batch = new Batch(BATCH_IDS.incrementAndGet(), sent, sent.length);
+            batch.acceptPublication();
+            outstanding.addLast(batch);
+            enqueued += sent.length;
+            batches++;
+            lastFullSendNanos = System.nanoTime();
         }
     }
 
@@ -531,6 +561,13 @@ public final class ChunkDelivery {
 
         void publish(ServerPlayer player) {
             finishPublicationOnMain(admitPublication(player));
+            if (admittedCount == 0 || !ChunkSendHooks.followChunks()) return;
+            // The batch has its place in the connection's queue: whatever follows its chunks comes after it.
+            for (int i = 0; i < admittedCount; i++) {
+                Entry sent = admitted[i].entry;
+                owner.pendingChunkSent.add(new VanillaChunkSends.SentChunk(
+                        admittedRecords[i], sent.chunk, sent.chunkPacket, recipient));
+            }
         }
 
         private Throwable admitPublication(ServerPlayer player) {
@@ -766,9 +803,6 @@ public final class ChunkDelivery {
                     completedBatch = completedSlot[0];
                     final Batch batchCommit = completedBatch;
                     final long nanosCommit = completedNanos[0];
-                    final LevelChunk[] sentChunks = new LevelChunk[
-                            com.axalotl.fabrolia.common.platform.PlatformUtils.firesChunkSent() ? admittedCount : 0];
-                    for (int i = 0; i < sentChunks.length; i++) sentChunks[i] = admitted[i].entry.chunk;
                     RegionScheduler.commitSuccessIfHealthy(() -> {
                         batchCommit.acceptPublication();
                         for (int i = 0; i < admittedCount; i++) {
@@ -778,9 +812,6 @@ public final class ChunkDelivery {
                         owner.enqueued += admittedCount;
                         owner.lastFullSendNanos = nanosCommit;
                         owner.batches++;
-                        for (LevelChunk sent : sentChunks) {
-                            owner.pendingChunkSent.add(new SentChunk(sent, recipient));
-                        }
                         state = APPLIED;
                         owner.activePublication = null;
                     });
@@ -853,6 +884,11 @@ public final class ChunkDelivery {
     // vanilla ChunkMap/VMP watching structures are main-owned — that boundary
     // belongs to player-session ownership, not to this class.)
     // ------------------------------------------------------------------
+
+    /** The session of the player's listener; null before its first level and after it left the world. */
+    static PlayerState session(ServerPlayer p) {
+        return PLAYERS.get(p.connection);
+    }
 
     // ------------------------------------------------------------------
     // Stage 1: tracking decisions (main thread, from the sender mixin)
@@ -940,7 +976,7 @@ public final class ChunkDelivery {
         ps.records.clear();
         ps.candidates.changed();
         ps.outstanding.clear(); // connection gone: obligations die with it
-        // Loader chunk-sent events still owed to this listener: its player left the world.
+        // What still had to follow its chunks: the player left the world.
         ps.pendingChunkSent.clear();
     }
 
@@ -1130,6 +1166,12 @@ public final class ChunkDelivery {
      */
     public static boolean untrack(ServerPlayer p, ChunkPos pos) {
         return untrack(p, pos.pack(), pos);
+    }
+
+    /** {@link #untrack(ServerPlayer, ChunkPos)} inside vanilla's dropChunk, which sends the Forget itself
+     *  (mods may keep it back). Returns whether the client may have the chunk. */
+    public static boolean untrackInVanillaDrop(ServerPlayer p, long chunkKey) {
+        return untrack(p, chunkKey, null);
     }
 
     private static boolean untrack(ServerPlayer p, long chunkKey, ChunkPos forgetPos) {
@@ -1429,59 +1471,14 @@ public final class ChunkDelivery {
     // Stage 4+5: per-player transactional batching + acks (main thread)
     // ------------------------------------------------------------------
 
-    /** Replaces vanilla sendNextChunks entirely. Returns the number of full
+    /** Replaces the transport of vanilla's sendNextChunks. Returns the number of full
      *  chunk packets synchronously completed. Publication is asynchronous, so
      *  this method returns zero after offering a batch; the next Main sender
      *  pass obtains the real completed count from
      *  {@link #applyCompletedChunkBatch}. */
-    /**
-     * Main, sender pass: the loader's chunk-sent event for chunks whose send
-     * committed (NeoForge ChunkWatchEvent.Sent; its attachment sync reads the
-     * chunk's block entities). Fired in send order under the chunk owner's claim,
-     * taken only when free: a busy island keeps the rest for the next pass, so
-     * the sender never waits for a running unit (audit A-12). A chunk the player
-     * no longer tracks is dropped, and so is one sent to a respawned player's
-     * predecessor: the respawn retired that view, and the new player gets the
-     * event with its own send.
-     */
-    private static void fireChunkSentEvents(PlayerState ps, ServerPlayer p, ServerLevel level) {
-        RegionizedServer rs = RegionScheduler.forLevel(level);
-        while (!ps.pendingChunkSent.isEmpty()) {
-            SentChunk sent = ps.pendingChunkSent.getFirst();
-            LevelChunk chunk = sent.chunk();
-            long key = chunk.getPos().pack();
-            if (sent.recipient() != p || chunk.getLevel() != level || !ps.records.containsKey(key)) {
-                ps.pendingChunkSent.removeFirst();
-                continue;
-            }
-            IslandRegistry.PIsland owner = rs == null || !rs.asyncActive ? null : rs.islandOwnerOfChunk(key);
-            if (owner == null || IslandCommands.mainHolds(owner) || IslandCommands.fenceWindowHeld()) {
-                ps.pendingChunkSent.removeFirst();
-                com.axalotl.fabrolia.common.platform.PlatformUtils.chunkSent(p, chunk, level);
-            } else if (IslandCommands.tryMainClaim(owner, "chunk sent event")) {
-                ps.pendingChunkSent.removeFirst();
-                Throwable failure = null;
-                try {
-                    com.axalotl.fabrolia.common.platform.PlatformUtils.chunkSent(p, chunk, level);
-                } catch (Throwable thrown) {
-                    failure = RegionScheduler.publishFatalAndSelectWinner(thrown);
-                }
-                try {
-                    IslandCommands.mainRelease(owner);
-                } catch (Throwable cleanup) {
-                    failure = RegionScheduler.publishFatalAndSelectWinner(mergeFailure(failure, cleanup));
-                }
-                if (failure != null) FailStops.<RuntimeException>rethrow(failure);
-            } else {
-                return;
-            }
-        }
-    }
-
     public static int sendNextChunks(ServerPlayer p, ServerLevel level, int maxToSend) {
         RegionScheduler.throwWorkerFailureIfAny();
         PlayerState ps = PLAYERS.get(p.connection);
-        if (ps != null && !ps.pendingChunkSent.isEmpty()) fireChunkSentEvents(ps, p, level);
         if (ps == null || ps.closed || ps.activePublication != null
                 || ps.records.isEmpty() || maxToSend <= 0) return 0;
         RegionizedServer[] runtime = new RegionizedServer[1];

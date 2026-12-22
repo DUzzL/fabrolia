@@ -62,12 +62,6 @@ public class PlatformUtils {
         return platform != null && platform.firesChunkSent();
     }
 
-    public static void chunkSent(net.minecraft.server.level.ServerPlayer player,
-                                 net.minecraft.world.level.chunk.LevelChunk chunk,
-                                 net.minecraft.server.level.ServerLevel level) {
-        minecraftPlatform.chunkSent(player, chunk, level);
-    }
-
     private static <T> T load(Class<T> clazz) {
         return ServiceLoader.load(clazz, clazz.getClassLoader()).findFirst().orElseThrow(() -> new NullPointerException("Failed to load service for " + clazz.getName()));
     }

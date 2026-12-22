@@ -23,4 +23,10 @@ public interface FabroliaSenderPlayer {
 
     /** Connection teardown: discard intents and permanently close the mailbox. */
     void fabrolia$discardChunkBatchAcks();
+
+    /** What the running vanilla body of {@code sendNextChunks} is about ({@link VanillaChunkSends}); null outside it. */
+    ChunkSendBody fabrolia$sendBody();
+
+    /** Main, between two send slots: the chunks a running island held up. */
+    void fabrolia$sendOwed(ServerPlayer player);
 }

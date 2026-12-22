@@ -45,13 +45,11 @@ public interface MinecraftPlatform {
         return packet;
     }
 
-    /** Whether {@link #chunkSent} does anything; vanilla (Fabric) fires nothing. */
+    /**
+     * Whether the loader itself has code behind the packet in {@code PlayerChunkSender#sendChunk}
+     * (NeoForge's {@code ChunkWatchEvent.Sent}); vanilla (Fabric) has none.
+     */
     default boolean firesChunkSent() {
         return false;
-    }
-
-    /** NeoForge's {@code EventHooks.fireChunkSent}, after the chunk reached the connection. */
-    default void chunkSent(ServerPlayer player, net.minecraft.world.level.chunk.LevelChunk chunk,
-                           net.minecraft.server.level.ServerLevel level) {
     }
 }
