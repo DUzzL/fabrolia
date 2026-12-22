@@ -1,7 +1,8 @@
 package com.axalotl.fabrolia.common.mixin.entity;
 
+import com.axalotl.fabrolia.common.testsupport.TestAsm;
+import com.axalotl.fabrolia.common.testsupport.TestSources;
 import org.junit.jupiter.api.Test;
-import org.objectweb.asm.ClassReader;
 import org.objectweb.asm.tree.AbstractInsnNode;
 import org.objectweb.asm.tree.ClassNode;
 import org.objectweb.asm.tree.FieldInsnNode;
@@ -9,9 +10,6 @@ import org.objectweb.asm.tree.FieldNode;
 import org.objectweb.asm.tree.MethodInsnNode;
 import org.objectweb.asm.tree.MethodNode;
 
-import java.io.InputStream;
-import java.nio.file.Files;
-import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
@@ -19,7 +17,6 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -39,11 +36,7 @@ final class EntityFluidInteractionCopyOnWriteTest {
 
     @Test
     void vanillaUsesOnlyCopyOnWriteSafeOperationsOnTheTrackers() throws Exception {
-        ClassNode cls = new ClassNode();
-        try (InputStream in = getClass().getResourceAsStream("/" + OWNER + ".class")) {
-            assertNotNull(in, "mapped vanilla EntityFluidInteraction must be on the test classpath");
-            new ClassReader(in).accept(cls, 0);
-        }
+        ClassNode cls = TestAsm.readResource("/" + OWNER + ".class");
         FieldNode field = cls.fields.stream().filter(f -> f.name.equals("fluidTrackers"))
                 .findFirst().orElseThrow(() -> new AssertionError("fluidTrackers is gone: re-audit"));
         assertEquals("Ljava/util/List;", field.desc);
@@ -104,12 +97,11 @@ final class EntityFluidInteractionCopyOnWriteTest {
 
     @Test
     void theMixinSwapsTheListAndIsRegistered() throws Exception {
-        String mixin = Files.readString(Path.of(
-                "src/main/java/com/axalotl/fabrolia/common/mixin/entity/EntityFluidInteractionMixin.java"));
+        String mixin = TestSources.commonSource("mixin/entity/EntityFluidInteractionMixin.java");
         assertTrue(mixin.contains("@Mixin(EntityFluidInteraction.class)"));
         assertTrue(mixin.contains("@Inject(method = \"<init>\", at = @At(\"RETURN\"))"));
         assertTrue(mixin.contains("new CopyOnWriteArrayList<>(this.fluidTrackers)"));
-        String config = Files.readString(Path.of("src/main/resources/fabrolia.common.mixins.json"));
+        String config = TestSources.resourceOrThrow("fabrolia.common.mixins.json");
         assertTrue(config.contains("\"entity.EntityFluidInteractionMixin\""));
     }
 }
