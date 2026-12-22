@@ -188,6 +188,7 @@ public final class RegionScheduler {
         AsyncIslandPlayerTicks.landBeforeConnections(mcServer);
         drainReadyMainTracking();
         FlatOwnerTasks.drainSharedAtTickBoundary(mcServer);
+        CrossDimArrivals.sealAtPostTickBoundary();
     }
 
     /**

@@ -19,7 +19,8 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
  * from the source thread mid-phase. Players pass through untouched (main-
  * owned, vanilla path); main-thread teleports into GLOBAL-owned destinations
  * also pass through — main is that domain's executor and level ticks are
- * sequential there, which IS the vanilla ordering.
+ * sequential there, which IS the vanilla ordering — and so do those of a
+ * command, which holds the destination island.
  */
 @Mixin(ServerLevel.class)
 public abstract class CrossDimTeleportMixin {
@@ -67,8 +68,8 @@ public abstract class CrossDimTeleportMixin {
             return;
         }
         if (!(Thread.currentThread() instanceof RegionWorkerThread)) {
-            if (!CrossDimArrivals.islandOwnedDestination(destRs, chunkKey)) {
-                return; // main → global-owned destination: main is the executor
+            if (CrossDimArrivals.mainInsertsAtOnce(destRs, chunkKey)) {
+                return;
             }
         }
         // Re-mint the destination id AT PUBLISH, not at stage. Vanilla mints the

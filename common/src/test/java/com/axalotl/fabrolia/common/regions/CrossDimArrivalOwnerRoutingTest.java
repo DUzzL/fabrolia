@@ -453,6 +453,51 @@ class CrossDimArrivalOwnerRoutingTest {
         }
     }
 
+    /** /tp of an entity from the console: The End, empty for 300 ticks, ran no entity batch any more. */
+    @Test
+    void whatMainStagedForALevelThatRunsNoEntityBatchLeavesAtThePostTickBoundary() throws Exception {
+        try (Fixture f = new Fixture(true)) {
+            f.runtime.globalDomain.crossDimStage.add(new CrossDimArrivals.StagedOp(
+                    f.level, A, () -> f.delivered.add("pig"), "entity", 100L, 0L));
+            f.publish(f.a);
+            assertEquals(List.of(), f.delivered, "still on Main's stage");
+            CrossDimArrivals.sealAtPostTickBoundary();
+            assertTrue(f.runtime.globalDomain.crossDimStage.isEmpty());
+            f.publish(f.a);
+            assertEquals(List.of("pig"), f.delivered);
+            CrossDimArrivals.sealAtPostTickBoundary();
+            f.publish(f.a);
+            assertEquals(List.of("pig"), f.delivered, "once");
+        }
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void mainInsertsAtOnceWhereItHoldsTheDestination() throws Exception {
+        var held = (ArrayList<IslandRegistry.PIsland>) field(IslandCommands.class, "MAIN_HELD").get(null);
+        try (Fixture f = new Fixture(true)) {
+            assertFalse(CrossDimArrivals.mainInsertsAtOnce(f.runtime, A), "the island may be running");
+            assertTrue(CrossDimArrivals.mainInsertsAtOnce(f.runtime, ChunkPos.pack(500, 500)), "no island owns it");
+            f.a.unitClaim.set(true);
+            f.a.noteClaim("test");
+            held.add(f.a);
+            try {
+                assertTrue(CrossDimArrivals.mainInsertsAtOnce(f.runtime, A));
+                assertFalse(CrossDimArrivals.mainInsertsAtOnce(f.runtime, B), "another island");
+            } finally {
+                held.remove(f.a);
+                f.a.clearClaim();
+                f.a.unitClaim.set(false);
+            }
+            assertTrue(com.axalotl.fabrolia.common.testsupport.TestSources
+                    .fabroliaSource("common/mixin/world/CrossDimTeleportMixin.java")
+                    .contains("if (CrossDimArrivals.mainInsertsAtOnce(destRs, chunkKey)) {"));
+            assertTrue(com.axalotl.fabrolia.common.testsupport.TestSources
+                    .fabroliaSource("common/regions/CrossDimArrivals.java")
+                    .contains("return source == null || source.crossDimStage.isEmpty();"), "behind a staged platform");
+        }
+    }
+
     private static final class Fixture implements AutoCloseable {
         final TestLevel level;
         final RegionizedServer runtime;

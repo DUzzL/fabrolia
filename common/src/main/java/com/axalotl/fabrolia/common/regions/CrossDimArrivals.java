@@ -297,6 +297,35 @@ public final class CrossDimArrivals {
         return destRs.islandOwnerOfChunk(chunkKey) != null;
     }
 
+    /**
+     * Physical Main: whether it inserts an arrival at {@code chunkKey} at once, as vanilla does. It is
+     * the executor of a chunk no island owns, and it holds the owning island while it runs a command:
+     * the next command of the tick finds the entity. An earlier operation of the same source that still
+     * waits (an End platform) keeps its place before the arrival, so that one is staged behind it.
+     */
+    public static boolean mainInsertsAtOnce(RegionizedServer destRs, long chunkKey) {
+        IslandRegistry.PIsland owner = destRs.islandOwnerOfChunk(chunkKey);
+        if (owner == null) return true;
+        if (!IslandCommands.fenceWindowHeld() && !IslandCommands.mainHolds(owner)
+                && !IslandCommands.mainFenceOwns(owner)) return false;
+        EpochDomain source = currentSourceDomain();
+        return source == null || source.crossDimStage.isEmpty();
+    }
+
+    /**
+     * Physical Main at its post-tick boundary. A level's entity batch seals what Main staged in it.
+     * What Main staged after that batch, or for a level that runs none (nobody in The End for 300
+     * ticks, a frozen game), is sealed here; before, it waited for that level's next batch, and the
+     * entity was in no level until then or until the next save.
+     */
+    static void sealAtPostTickBoundary() {
+        for (RegionizedServer rs : RegionScheduler.publishedLevels()) {
+            if (!rs.globalDomain.crossDimStage.isEmpty()) {
+                RegionScheduler.runSuccessBodyIfHealthy(rs::sealGlobalStage);
+            }
+        }
+    }
+
     /** Stage one destination-side op on the CURRENT execution context's
      *  domain buffer (worker: its island/current domain; main: the source
      *  level's global domain). Order within a domain buffer is preserved.
