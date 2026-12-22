@@ -47,12 +47,16 @@ public interface MinecraftPlatform {
         return packet;
     }
 
-    /** Whether {@link #chunkSent} does anything; vanilla (Fabric) fires nothing. */
+    /** Whether {@link #chunkSent} has anything to do now; asked once per completed batch. */
     default boolean firesChunkSent() {
         return false;
     }
 
-    /** NeoForge's {@code EventHooks.fireChunkSent}, after the chunk reached the connection. */
+    /**
+     * The loader's work after a chunk reached the connection: NeoForge's
+     * {@code EventHooks.fireChunkSent}, Fabric API's initial attachment sync.
+     * Runs on Main under the chunk owner.
+     */
     default void chunkSent(ServerPlayer player, net.minecraft.world.level.chunk.LevelChunk chunk,
                            net.minecraft.server.level.ServerLevel level) {
     }
