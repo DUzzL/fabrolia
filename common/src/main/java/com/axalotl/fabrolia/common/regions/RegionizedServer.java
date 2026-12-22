@@ -225,6 +225,9 @@ public final class RegionizedServer {
                 // SYNC→ASYNC: no island unit of this level is in a body (every
                 // claimer since the OFF switch read OFF and retired), and the
                 // rebuild below quiesces before it islandizes any region.
+                // The pacer may start an island before Main reaches its first spawn census.
+                // Resolving the border there would race the level's saved-data map.
+                ((SpawnBorderPublisher) level.getChunkSource()).fabrolia$publishSpawnBorder();
                 asyncActive = true;
                 RegionScheduler.updateAsyncLive();
                 islandsDirty = true;   // force a rebuild → domain (re)assignment pass

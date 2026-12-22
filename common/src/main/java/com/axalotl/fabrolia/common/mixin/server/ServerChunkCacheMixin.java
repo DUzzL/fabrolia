@@ -63,6 +63,7 @@ import com.axalotl.fabrolia.common.regions.RegionWorkerThread;
 import com.axalotl.fabrolia.common.regions.IslandChunkPassAccess;
 import com.axalotl.fabrolia.common.regions.NaturalSpawnChunks;
 import com.axalotl.fabrolia.common.regions.RegionalHolderLookup;
+import com.axalotl.fabrolia.common.regions.SpawnBorderPublisher;
 import com.axalotl.fabrolia.common.regions.SpawnCapLanes;
 import com.axalotl.fabrolia.common.parallelised.utils.ParallelSpawnHelper;
 import com.axalotl.fabrolia.common.regions.FailStops;
@@ -71,7 +72,7 @@ import java.util.concurrent.atomic.AtomicIntegerArray;
 
 @Mixin(value = ServerChunkCache.class, priority = 1500)
 public abstract class ServerChunkCacheMixin extends ChunkSource implements SpawnFutureTaker,
-        IslandBlockUpdateAccess, IslandChunkPassAccess {
+        IslandBlockUpdateAccess, IslandChunkPassAccess, SpawnBorderPublisher {
 
     @Shadow @Final public ChunkMap chunkMap;
     @Shadow @Final
@@ -340,8 +341,13 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
     @Unique private volatile CompletableFuture<Void> fabrolia$spawnFuture;
     @Unique private volatile CompletableFuture<Void> fabrolia$blockTicksFuture;
     @Unique private boolean fabrolia$spawnLaunchedThisTick;
-    /** The level's border, resolved on Main every chunk phase for off-main gates. */
+    /** Seeded before island activation and refreshed by Main's spawn census. */
     @Unique private volatile net.minecraft.world.level.border.WorldBorder fabrolia$worldBorder;
+
+    @Override
+    public void fabrolia$publishSpawnBorder() {
+        fabrolia$worldBorder = this.level.getWorldBorder();
+    }
 
 
     /**
@@ -1149,7 +1155,7 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
             LocalMobCapCalculator localMobCapCalculator, Operation<NaturalSpawner.SpawnState> original,
             ProfilerFiller profiler) {
         fabrolia$spawnLaunchedThisTick = false;
-        fabrolia$worldBorder = this.level.getWorldBorder();
+        fabrolia$publishSpawnBorder();
         // Belt-and-suspenders: the previous tick's spawn
         // future is normally taken (and awaited) by ServerLevelMixin's entity barrier.
         // If some path skipped the entity phase, don't let last tick's spawn run
