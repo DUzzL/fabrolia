@@ -181,6 +181,7 @@ public class SynchronisePlugin implements IMixinConfigPlugin {
     /** Both exist for classes of {@link ModSharedState}'s table; rejected here like the VMP ones. */
     private static final String MOD_COMPAT_MIXIN_PREFIX = "com.axalotl.fabrolia.common.mixin.compat.";
     private static final String MOD_SHARED_STATE_MIXIN = MOD_COMPAT_MIXIN_PREFIX + "ModSharedStateMixin";
+    private static final String TOMS_MIXIN_PREFIX = MOD_COMPAT_MIXIN_PREFIX + "toms.";
 
     @Override
     public boolean shouldApplyMixin(String targetClassName, String mixinClassName) {
@@ -196,6 +197,9 @@ public class SynchronisePlugin implements IMixinConfigPlugin {
             LOGGER.warn("Another mod used {} before mixins were applied; Fabrolia leaves that class unchanged",
                     targetClassName);
             return false;
+        }
+        if (mixinClassName.startsWith(TOMS_MIXIN_PREFIX)) {
+            return MixinCanceller.modLoaded("toms_storage") && classExists(targetClassName);
         }
         if (mixinClassName.startsWith(MOD_COMPAT_MIXIN_PREFIX)) {
             return ModSharedState.wants(targetClassName, MixinCanceller::modLoaded, SynchronisePlugin::classExists);

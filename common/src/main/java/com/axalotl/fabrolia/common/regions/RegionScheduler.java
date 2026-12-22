@@ -913,6 +913,7 @@ public final class RegionScheduler {
         if (!failedGeneration && clearFailure != null) FailStops.rethrow(clearFailure);
         try {
             PER_LEVEL.clear();
+            RemoteLinks.clear();
         } catch (Throwable cleanup) {
             clearFailure = FailStops.mergeFailureCapped(clearFailure, cleanup);
         }

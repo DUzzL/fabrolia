@@ -25,14 +25,14 @@ final class PlayerRemoteStateWiringTest {
                 "private static boolean islandVenueAvailable(");
         int portal = eligible.indexOf("guard.fabrolia$isPortalPending()");
         int remote = eligible.indexOf(
-                "if (PlayerRemoteState.reachesOutsideOwnIsland(player)) return false;", portal);
+                "if (PlayerRemoteState.leavesIslandVenue(player)) return false;", portal);
         int loaded = eligible.indexOf("player.connection.hasClientLoaded()", remote);
         assertTrue(portal >= 0 && remote > portal && loaded > remote,
                 "eligible() is shared by tryRunEarly, the Main listener gate and venue reattach");
         String cause = section(a5, "private static String ineligibleCause(",
                 "private static String earlyAdmissionFallbackCause(");
         assertTrue(cause.contains(
-                "if (PlayerRemoteState.reachesOutsideOwnIsland(player)) return \"state in another island\";"));
+                "if (PlayerRemoteState.leavesIslandVenue(player)) return \"state in another island\";"));
         String early = section(a5, "public static boolean tryRunEarly(Region region, ServerPlayer player)",
                 "PlayerState state = state(player);");
         assertTrue(early.contains("|| !eligible(player, level, kind)) {"));
@@ -138,13 +138,27 @@ final class PlayerRemoteStateWiringTest {
                 "private void withPlayerOwner(Runnable body) {");
         int raw = menu.indexOf("!fabrolia$rawEntry()");
         int remote = menu.indexOf(".reachesOutsideOwnIsland(this.player)", raw);
-        int replay = menu.indexOf("AsyncIslandPlayerTicks.inPacketReplay(this.player)", remote);
+        int linked = menu.indexOf(".menuReachesLinkedIsland(this.player)", remote);
+        int replay = menu.indexOf("AsyncIslandPlayerTicks.inPacketReplay(this.player)", linked);
         int fail = menu.indexOf("throw AsyncIslandPlayerTicks.packetInteractionFailure(", replay);
         int fence = menu.indexOf("AsyncIslandPlayerTicks.runFencedMainMutation(", fail);
         assertTrue(menu.contains("PlayerRemoteState.FENCE_MENU_PACKET, body);"));
         int local = menu.indexOf("withPlayerOwner(body);", fence);
-        assertTrue(raw >= 0 && remote > raw && replay > remote && fail > replay
+        assertTrue(raw >= 0 && remote > raw && linked > remote && replay > linked && fail > replay
                 && fence > fail && local > fence);
+    }
+
+    /** A worker must not close a remote barrel or click in it: that changes another island's blocks. */
+    @Test
+    void packetsOfARemoteMenuGoToMain() throws Exception {
+        String policy = TestSources.fabroliaSourceOrThrow("common/regions/AsyncIslandPacketPolicy.java");
+        String menus = section(policy, "private static final Set<Class<?>> MENU_PACKETS = Set.of(", ");");
+        for (String packet : new String[]{"ContainerClick", "ContainerClose", "ContainerButtonClick",
+                "ContainerSlotStateChanged", "SelectTrade", "PlaceRecipe", "RenameItem", "SetBeacon"}) {
+            assertTrue(menus.contains("Serverbound" + packet + "Packet.class"), packet);
+        }
+        assertTrue(section(policy, "static boolean requiresMainInteraction(", "\n    }\n").contains(
+                "if (MENU_PACKETS.contains(packet.getClass())) return PlayerRemoteState.remoteMenuOpen(player);"));
     }
 
     @Test
@@ -154,11 +168,24 @@ final class PlayerRemoteStateWiringTest {
         String open = section(player,
                 "method = \"initMenu(Lnet/minecraft/world/inventory/AbstractContainerMenu;)V\"",
                 "fabrolia$anchorValidatedMenu");
-        assertTrue(open.contains("At(\"HEAD\")") && open.contains("fabrolia$recordMenuAnchor(menu);"));
+        assertTrue(open.contains("At(\"HEAD\")") && open.contains(
+                "fabrolia$menuAnchor = com.axalotl.fabrolia.common.regions.PlayerRemoteState.opened("));
+        String provider = section(player,
+                "@WrapMethod(method = \"openMenu(Lnet/minecraft/world/MenuProvider;)Ljava/util/OptionalInt;\")",
+                "\n    }\n");
+        int later = provider.indexOf("PlayerRemoteState.opensLater(");
+        int named = provider.indexOf("fabrolia$menuProvider = provider;", later);
+        int opens = provider.indexOf("return original.call(provider);", named);
+        assertTrue(later > 0 && named > later && opens > named
+                && provider.indexOf("fabrolia$menuProvider = outer;", opens) > opens);
         String valid = section(player, "method = {\"tick()V\", \"doTick()V\"},",
                 "@WrapMethod(method = \"teleport");
         assertTrue(valid.contains("stillValid(Lnet/minecraft/world/entity/player/Player;)Z"));
-        assertTrue(valid.contains("if (valid && menu != this.inventoryMenu) fabrolia$recordMenuAnchor(menu);"));
+        assertTrue(valid.contains("if (menu == this.inventoryMenu) return valid;"));
+        assertTrue(valid.contains("PlayerRemoteState.validated("));
+        int closing = valid.indexOf("PlayerRemoteState.closesOnMain(fabrolia$menuAnchor, menu);");
+        assertTrue(closing > 0 && valid.indexOf("if (closing == null) return false;", closing) > closing,
+                "a menu in the own island closes at once, as in vanilla");
         String mixins = Files.readString(resource("fabrolia.common.mixins.json"));
         assertTrue(mixins.contains("\"server.ServerPlayerGameModeDestroyAccessor\""));
         String accessor = TestSources.fabroliaSourceOrThrow("common/mixin/server/ServerPlayerGameModeDestroyAccessor.java");

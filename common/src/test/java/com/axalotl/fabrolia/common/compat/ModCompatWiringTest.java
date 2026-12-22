@@ -2,10 +2,21 @@ package com.axalotl.fabrolia.common.compat;
 
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
+import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
+import org.objectweb.asm.Type;
+import org.objectweb.asm.tree.ClassNode;
+import org.objectweb.asm.tree.MethodNode;
 
+import java.io.File;
 import java.io.IOException;
+import java.util.Arrays;
+import java.util.zip.ZipFile;
 
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.assertField;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.callCount;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.readJarClass;
+import static com.axalotl.fabrolia.common.testsupport.TestAsm.uniqueMethod;
 import static com.axalotl.fabrolia.common.testsupport.TestSources.fabroliaSource;
 import static com.axalotl.fabrolia.common.testsupport.TestSources.repoSource;
 import static com.axalotl.fabrolia.common.testsupport.TestSources.section;
@@ -115,6 +126,47 @@ class ModCompatWiringTest {
         int foreign = body.indexOf("if (rs.islandOwnerOfChunk(start) != owner || rs.islandOwnerOfChunk(end) != owner) {");
         assertTrue(foreign > 0 && body.indexOf("finalMovementsThisTick.clear();") > foreign,
                 "on its own island an item repeats the movement as in vanilla");
+    }
+
+    @Test
+    void tomsConnectorsLinkTheirIslandsBeforeTheyUseEachOther() throws IOException {
+        String mixins = json("common/src/main/resources/fabrolia.common.mixins.json").getAsJsonArray("mixins").toString();
+        assertTrue(mixins.contains("\"compat.toms.TomsRemoteChannelMixin\"")
+                && mixins.contains("\"compat.toms.TomsWorldPosAccessor\""));
+        assertTrue(section(fabroliaSource("common/mixin/utils/SynchronisePlugin.java"),
+                "if (mixinClassName.startsWith(TOMS_MIXIN_PREFIX)) {", "\n        }")
+                .contains("MixinCanceller.modLoaded(\"toms_storage\") && classExists(targetClassName)"));
+        String source = fabroliaSource("common/mixin/compat/toms/TomsRemoteChannelMixin.java");
+        assertTrue(source.contains("require = 0"), "another version of the mod must not stop the start");
+        int ask = source.indexOf("!RemoteLinks.use(level, connector, otherLevel, place.fabrolia$pos())");
+        int missing = source.indexOf("return null;", ask);
+        assertTrue(ask > 0 && missing > ask && source.indexOf("return original.call(other, level);", missing) > missing);
+    }
+
+    /** The names the two mixins use. Run with {@code -Pfabrolia.modJars=<directory>[:<directory>]}. */
+    @Test
+    void tomsStorageStillLooksUpItsConnectorsThisWay() throws IOException {
+        String directories = System.getProperty("fabrolia.modJars");
+        Assumptions.assumeTrue(directories != null, "the mod jars are optional");
+        int checked = 0;
+        for (String directory : directories.split(File.pathSeparator)) {
+            for (File jar : new File(directory).listFiles((dir, name) -> name.startsWith("toms_storage"))) {
+                try (ZipFile zip = new ZipFile(jar)) {
+                    ClassNode channel = readJarClass(zip, "com/tom/storagemod/inventory/RemoteConnections$Channel");
+                    MethodNode lookup = uniqueMethod(channel, "findOthers");
+                    assertEquals(1, callCount(lookup, "com/tom/storagemod/components/WorldPos", "getBlockEntity",
+                            "(Lnet/minecraft/server/level/ServerLevel;)"
+                                    + "Lnet/minecraft/world/level/block/entity/BlockEntity;"), jar.getName());
+                    assertEquals(1, Arrays.stream(Type.getArgumentTypes(lookup.desc))
+                            .filter(type -> type.getInternalName().equals("net/minecraft/core/BlockPos")).count());
+                    ClassNode place = readJarClass(zip, "com/tom/storagemod/components/WorldPos");
+                    assertField(place, "dim", "Lnet/minecraft/resources/ResourceKey;");
+                    assertField(place, "pos", "Lnet/minecraft/core/BlockPos;");
+                }
+                checked++;
+            }
+        }
+        assertTrue(checked > 0, "no jar of the mod in " + directories);
     }
 
     private static JsonObject json(String path) throws IOException {

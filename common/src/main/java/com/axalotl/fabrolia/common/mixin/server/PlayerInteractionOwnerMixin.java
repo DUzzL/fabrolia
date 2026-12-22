@@ -300,11 +300,14 @@ public abstract class PlayerInteractionOwnerMixin {
      * it (stillValid read, close writes). Then only the global fence owns both
      * islands ({@link com.axalotl.fabrolia.common.regions.PlayerRemoteState}).
      * Island admission refuses such a player, so an island replay never sees it.
+     * A menu can also reach other islands because a mod connects their storage.
      */
     private void withMenuOwner(Runnable body) {
         if (!fabrolia$rawEntry()
-                && com.axalotl.fabrolia.common.regions.PlayerRemoteState
-                .reachesOutsideOwnIsland(this.player)) {
+                && (com.axalotl.fabrolia.common.regions.PlayerRemoteState
+                .reachesOutsideOwnIsland(this.player)
+                || com.axalotl.fabrolia.common.regions.PlayerRemoteState
+                .menuReachesLinkedIsland(this.player))) {
             if (AsyncIslandPlayerTicks.inPacketReplay(this.player)) {
                 throw AsyncIslandPlayerTicks.packetInteractionFailure(
                         "A5 menu packet reached another island inside an island packet body");

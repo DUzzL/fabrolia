@@ -483,6 +483,18 @@ public final class IslandRegistry {
                         && unitClaim.compareAndSet(false, true);
             }
         }
+        /** {@link #tryClaimAutonomousWork} for a save, which also reads storage that a mod shares
+         *  with islands linked to this one ({@link RemoteLinks}). */
+        public boolean tryClaimToSave() {
+            if (!tryClaimAutonomousWork()) return false;
+            boolean admitted = false;
+            try {
+                admitted = RemoteLinks.admits(this, false, own -> false);
+            } finally {
+                if (!admitted) unitClaim.set(false);
+            }
+            return admitted;
+        }
         /** Real missed-deadline count once async is live (diagnostics). */
         public volatile long missedDeadlines;
         /** Ticket-purge progress memo (main-only; TicketStorageMixin): the
@@ -611,6 +623,14 @@ public final class IslandRegistry {
         /** A different unit can reserve this idle island for a native container interaction.
          * Publication lends no authority on its own; callers must verify the actual claim. */
         volatile PIsland containerClaimSource;
+
+        /** {@link RemoteLinks}: the islands that cannot start a unit while this island's current one
+         *  runs. Written by the thread that just took the claim for that unit. */
+        volatile PIsland[] linkedPartners = RemoteLinks.NO_ISLANDS;
+        /** {@link RemoteLinks}: {@code nanoTime} of the first refusal since the last unit (0: none)
+         *  and of the latest one. */
+        volatile long linkWaitSince;
+        volatile long linkWaitSeen;
 
         boolean hasRoutedWaiter() {
             PIsland source = containerClaimSource;

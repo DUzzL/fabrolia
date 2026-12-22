@@ -344,6 +344,8 @@
     "carpet.CarpetThreadValueBlockingWaitMixin",
     "compat.AlternateCurrentWireHandlerMixin",
     "compat.ModSharedStateMixin",
+    "compat.toms.TomsRemoteChannelMixin",
+    "compat.toms.TomsWorldPosAccessor",
     "servux.ServuxStructureWatchMainRouteMixin"
   ],
   "client": [],

@@ -55,8 +55,16 @@ public final class CopperIslandClaims {
         return false;
     }
 
+    /** False owns nothing: the claim is busy, or an island linked to this one by a mod is running. */
     private static boolean trySource(IslandRegistry.PIsland source, IslandTickUnit.GlobalSprintRequest sprint) {
-        return sprint == null ? source.tryClaimAutonomousWork() : sprint.tryClaim();
+        if (!(sprint == null ? source.tryClaimAutonomousWork() : sprint.tryClaim())) return false;
+        boolean admitted = false;
+        try {
+            admitted = RemoteLinks.admitsUnit(source);
+        } finally {
+            if (!admitted) source.unitClaim.set(false);
+        }
+        return admitted;
     }
 
     /** Borrowed, read-only membership snapshot; null for an empty cell. Checking membership
@@ -178,6 +186,11 @@ public final class CopperIslandClaims {
                         || !strict && (owner.mainInterest() || NetherPortalTransfers.blocksAutonomousUnit(owner)
                             || owners.isEmpty() && FlatOwnerTasks.newContainerWindowMustYield())
                         || !owner.unitClaim.compareAndSet(false, true)) {
+                    missed = true;
+                    return false;
+                }
+                if (!RemoteLinks.admits(owner, false, own -> own == source || owners.contains(own))) {
+                    owner.unitClaim.set(false);
                     missed = true;
                     return false;
                 }

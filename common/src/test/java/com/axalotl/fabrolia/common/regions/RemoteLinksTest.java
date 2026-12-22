@@ -1,0 +1,265 @@
+package com.axalotl.fabrolia.common.regions;
+
+import com.axalotl.fabrolia.common.testsupport.TestSources;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicIntegerArray;
+
+import static com.axalotl.fabrolia.common.testsupport.TestSources.fabroliaSource;
+import static com.axalotl.fabrolia.common.testsupport.TestSources.section;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+/** {@link RemoteLinks}: islands whose storage a mod connects never tick at the same time. */
+class RemoteLinksTest {
+
+    /** A place whose island the test sets. Compared by identity, like a cell by its key. */
+    private static final class Place implements RemoteLinks.End {
+        volatile IslandRegistry.PIsland island;
+
+        Place(IslandRegistry.PIsland island) {
+            this.island = island;
+        }
+
+        @Override
+        public IslandRegistry.PIsland owner() {
+            return island;
+        }
+    }
+
+    private final IslandRegistry.PIsland a = new IslandRegistry.PIsland(1, 100);
+    private final IslandRegistry.PIsland b = new IslandRegistry.PIsland(2, 100);
+    private final IslandRegistry.PIsland c = new IslandRegistry.PIsland(3, 100);
+    private final IslandRegistry.PIsland d = new IslandRegistry.PIsland(4, 100);
+    private final Place inA = new Place(a);
+    private final Place inB = new Place(b);
+    private final Place inC = new Place(c);
+
+    @BeforeEach
+    @AfterEach
+    void clear() {
+        RemoteLinks.clear();
+    }
+
+    /** What {@code CopperIslandClaims.trySource} does for a unit. */
+    private static boolean startUnit(IslandRegistry.PIsland island) {
+        if (!island.tryClaimAutonomousWork()) return false;
+        if (RemoteLinks.admitsUnit(island)) return true;
+        island.unitClaim.set(false);
+        return false;
+    }
+
+    private static void endUnit(IslandRegistry.PIsland island) {
+        island.unitClaim.set(false);
+    }
+
+    @Test
+    void islandsWithoutALinkTickTogether() {
+        assertTrue(startUnit(a) && startUnit(b));
+        assertFalse(RemoteLinks.excludes(a, b));
+        assertFalse(RemoteLinks.linked(a));
+    }
+
+    @Test
+    void linkedIslandsTickOneAfterTheOther() {
+        RemoteLinks.link(inA, inB);
+        assertTrue(RemoteLinks.linked(a) && RemoteLinks.linked(b));
+        assertFalse(RemoteLinks.linked(d));
+        assertTrue(startUnit(a));
+        assertTrue(RemoteLinks.excludes(a, b), "the storage of b may be used in this unit");
+        assertFalse(startUnit(b));
+        assertFalse(b.unitClaim.get(), "a refused unit owns nothing");
+        assertTrue(startUnit(d), "an island without a link is not held up");
+        endUnit(a);
+        assertTrue(startUnit(b));
+        assertFalse(startUnit(a), "the link holds in both directions");
+        endUnit(b);
+        assertTrue(startUnit(a));
+    }
+
+    @Test
+    void anIslandLinkedOverAnotherOneIsExcludedToo() {
+        RemoteLinks.link(inA, inB);
+        RemoteLinks.link(new Place(c), inB);
+        assertTrue(startUnit(a));
+        assertTrue(RemoteLinks.excludes(a, c));
+        assertFalse(startUnit(c), "both work on the storage of b");
+    }
+
+    @Test
+    void aNewLinkCountsFromTheNextUnitOn() {
+        assertTrue(startUnit(a) && startUnit(b));
+        RemoteLinks.link(inA, inB);
+        assertFalse(RemoteLinks.excludes(a, b), "b runs right now");
+        endUnit(a);
+        assertFalse(startUnit(a));
+        endUnit(b);
+        assertTrue(startUnit(a));
+        assertTrue(RemoteLinks.excludes(a, b));
+    }
+
+    @Test
+    void aLinkFollowsItsPlaces() {
+        RemoteLinks.link(inA, inB);
+        inB.island = c; // the islands were rebuilt
+        assertTrue(startUnit(a));
+        assertTrue(startUnit(b));
+        assertFalse(startUnit(c));
+        endUnit(a);
+        endUnit(b);
+        inB.island = a; // they merged
+        assertTrue(startUnit(a) && startUnit(c));
+        endUnit(a);
+        inB.island = null; // the storage was unloaded
+        assertTrue(startUnit(a));
+    }
+
+    @Test
+    void aLinkEndsWhenTheUsingIslandNoLongerUsesIt() {
+        RemoteLinks.link(inA, inB);
+        for (int i = 0; i < 3 * RemoteLinks.KEEP_UNITS; i++) {
+            assertTrue(startUnit(b));
+            endUnit(b);
+        }
+        assertEquals(1, RemoteLinks.count(), "units of the other island do not count");
+        for (int i = 0; i < 3 * RemoteLinks.KEEP_UNITS; i++) {
+            if (i % 20 == 0) RemoteLinks.link(inA, inB); // used again: the same link
+            assertTrue(startUnit(a));
+            endUnit(a);
+        }
+        assertEquals(1, RemoteLinks.count());
+        for (int i = 0; i <= RemoteLinks.KEEP_UNITS + 20; i++) {
+            assertTrue(startUnit(a));
+            endUnit(a);
+        }
+        assertEquals(0, RemoteLinks.count());
+        assertTrue(startUnit(a) && startUnit(b));
+        assertFalse(RemoteLinks.excludes(a, b));
+    }
+
+    @Test
+    void aLinkOfAPlaceThatIsGoneEndsToo() {
+        RemoteLinks.link(inA, inB);
+        inA.island = null;
+        for (int i = 0; i <= RemoteLinks.KEEP_UNITS; i++) {
+            assertTrue(startUnit(d));
+            endUnit(d);
+        }
+        assertEquals(0, RemoteLinks.count());
+    }
+
+    @Test
+    void theIslandThatWaitedGoesNext() throws Exception {
+        RemoteLinks.link(inA, inB);
+        assertTrue(startUnit(a));
+        assertFalse(startUnit(b));
+        endUnit(a);
+        assertFalse(startUnit(a), "a is behind its schedule and would never let b start");
+        assertTrue(startUnit(b));
+        endUnit(b);
+        assertTrue(startUnit(a), "b does not wait any more");
+        // An island that gave up keeps nobody waiting.
+        assertFalse(startUnit(b));
+        endUnit(a);
+        Thread.sleep(20);
+        assertTrue(startUnit(a));
+    }
+
+    @Test
+    void aBodyThatDoesNotTryAgainKeepsNoPlaceInTheLine() {
+        RemoteLinks.link(inA, inB);
+        assertTrue(startUnit(a));
+        assertFalse(RemoteLinks.admits(b, false, own -> false));
+        endUnit(a);
+        assertTrue(startUnit(a));
+    }
+
+    @Test
+    void theCallersOwnClaimsDoNotRefuseIt() {
+        RemoteLinks.link(inA, inB);
+        assertTrue(startUnit(a));
+        assertTrue(b.tryClaimAutonomousWork());
+        assertFalse(RemoteLinks.admits(b, false, own -> false));
+        assertTrue(RemoteLinks.admits(b, false, own -> own == a));
+    }
+
+    @Test
+    void aSaveWaitsForALinkedIsland() {
+        RemoteLinks.link(inA, inB);
+        assertTrue(startUnit(a));
+        assertFalse(b.tryClaimToSave(), "a moves items in and out of the chests it would write");
+        assertFalse(b.unitClaim.get());
+        endUnit(a);
+        assertTrue(b.tryClaimToSave());
+    }
+
+    /** Real threads: never two linked islands at once, and everyone gets its turn. */
+    @Test
+    void linkedIslandsNeverOverlapUnderLoad() throws Exception {
+        RemoteLinks.link(inA, inB);
+        RemoteLinks.link(inC, inB);
+        IslandRegistry.PIsland[] islands = {a, b, c};
+        AtomicInteger running = new AtomicInteger();
+        AtomicInteger overlaps = new AtomicInteger();
+        AtomicIntegerArray units = new AtomicIntegerArray(islands.length);
+        long end = System.nanoTime() + 300_000_000L;
+        List<FutureTask<Void>> tasks = new ArrayList<>();
+        for (int i = 0; i < islands.length; i++) {
+            int index = i;
+            Place user = index == 0 ? inA : index == 2 ? inC : null;
+            FutureTask<Void> task = new FutureTask<>(() -> {
+                while (System.nanoTime() < end) {
+                    if (!startUnit(islands[index])) {
+                        Thread.onSpinWait();
+                        continue;
+                    }
+                    if (user != null) RemoteLinks.link(user, inB);
+                    if (running.incrementAndGet() != 1) overlaps.incrementAndGet();
+                    for (int spin = 0; spin < 200; spin++) Thread.onSpinWait();
+                    running.decrementAndGet();
+                    units.incrementAndGet(index);
+                    endUnit(islands[index]);
+                }
+            }, null);
+            tasks.add(task);
+            Thread.ofPlatform().daemon().start(task);
+        }
+        for (FutureTask<Void> task : tasks) task.get(30, TimeUnit.SECONDS);
+        assertEquals(0, overlaps.get());
+        for (int i = 0; i < islands.length; i++) {
+            assertTrue(units.get(i) > 10, "island " + i + " starved: " + units);
+        }
+    }
+
+    @Test
+    void everyClaimOnStorageAsksForTheLinks() throws Exception {
+        String copper = fabroliaSource("common/regions/CopperIslandClaims.java");
+        assertTrue(section(copper, "private static boolean trySource(", "\n    }\n")
+                .contains("admitted = RemoteLinks.admitsUnit(source);"), "units");
+        assertTrue(section(copper, "@Override public boolean test(", "owners.add(owner);")
+                .contains("if (!RemoteLinks.admits(owner, false, own -> own == source || owners.contains(own))) {"),
+                "golem windows: the source's claim has no holder yet, so it is named here");
+        String commands = fabroliaSource("common/regions/IslandCommands.java");
+        assertTrue(section(commands, "public static void mainClaim(IslandRegistry.PIsland owner) {", "\n    }\n")
+                .contains("while (!claimWithLinked(owner, true)) {"));
+        assertTrue(section(commands, "public static boolean tryMainClaim(IslandRegistry.PIsland owner, String site) {",
+                "\n    }\n").contains("!claimWithLinked(owner, false)"));
+        String claim = section(commands, "private static boolean claimWithLinked(", "\n    }\n");
+        assertTrue(claim.contains("other -> mainHolds(other) || mainFenceOwns(other)"),
+                "Main may ask inside a fence it is still taking, and would wait for itself");
+        assertTrue(claim.contains("if (!admitted) owner.unitClaim.set(false);"));
+        assertTrue(fabroliaSource("common/mixin/server/ChunkMapMixin.java").contains("if (!owner.tryClaimToSave()) {"));
+        assertTrue(fabroliaSource("common/regions/RegionScheduler.java").contains("RemoteLinks.clear();"),
+                "a link names levels of the session that ended");
+        assertTrue(TestSources.fabroliaSource("common/mixin/world/LevelMixin.java")
+                .contains("RemoteLinks.onBlockEntityWrite((Level) (Object) this, pos);"));
+    }
+}

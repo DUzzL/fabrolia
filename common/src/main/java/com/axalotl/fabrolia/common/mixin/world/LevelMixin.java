@@ -3,6 +3,7 @@ package com.axalotl.fabrolia.common.mixin.world;
 import com.axalotl.fabrolia.common.parallelised.utils.FabroliaRandomStriping;
 import com.axalotl.fabrolia.common.regions.FabroliaLocks;
 import com.axalotl.fabrolia.common.regions.RegionWorkerThread;
+import com.axalotl.fabrolia.common.regions.RemoteLinks;
 import com.axalotl.fabrolia.common.utils.ContainerQueryOwners;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
@@ -97,6 +98,12 @@ public abstract class LevelMixin implements LevelAccessor, AutoCloseable,
     @Redirect(method = "getBlockEntity", at = @At(value = "INVOKE", target = "Ljava/lang/Thread;currentThread()Ljava/lang/Thread;"))
     private Thread overwriteCurrentThread() {
         return this.thread;
+    }
+
+    /** Every block entity reports its changes here, also those a mod makes from far away. */
+    @Inject(method = "blockEntityChanged", at = @At("HEAD"))
+    private void fabrolia$noticeRemoteStorage(BlockPos pos, CallbackInfo ci) {
+        RemoteLinks.onBlockEntityWrite((Level) (Object) this, pos);
     }
 
     @Unique

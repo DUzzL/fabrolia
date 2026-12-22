@@ -167,7 +167,9 @@ class FenceParkLendWiringTest {
         String commands = TestSources.commonRegionsSource("IslandCommands.java");
         String claim = section(commands, "public static void mainClaim(IslandRegistry.PIsland owner)",
                 "public static boolean tryMainClaim(IslandRegistry.PIsland owner)");
-        assertTrue(claim.contains("if (hasRoutedPending() && (owner.hasRoutedWaiter() || owner.playerOrderPark() != null)"));
+        assertTrue(claim.contains("if (hasRoutedPending() && (owner.hasRoutedWaiter() || owner.playerOrderPark() != null\n"
+                        + "                        || RemoteLinks.linked(owner))"),
+                "or the unit of an island whose storage a mod connects with this one");
         assertFalse(commands.contains(".playerOrderParked"), "IslandCommands reads the park through the window");
         assertFalse(TestSources.commonRegionsSource("RegionizedServer.java").contains(".playerOrderParked"));
         assertFalse(TestSources.commonRegionsSource("RegionScheduler.java").contains(".playerOrderParked"));

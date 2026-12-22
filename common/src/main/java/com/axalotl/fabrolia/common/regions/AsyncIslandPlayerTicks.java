@@ -6061,7 +6061,7 @@ public final class AsyncIslandPlayerTicks {
         if (player instanceof ParallelProcessor.TickGuard guard && guard.fabrolia$isPortalPending()) {
             return "portal pending";
         }
-        if (PlayerRemoteState.reachesOutsideOwnIsland(player)) return "state in another island";
+        if (PlayerRemoteState.leavesIslandVenue(player)) return "state in another island";
         if (kind != IslandPlayerTurnSession.PlayerKind.CARPET
                 && (!player.connection.hasClientLoaded() || player.hasDisconnected())) {
             return "client not loaded";
@@ -6108,7 +6108,7 @@ public final class AsyncIslandPlayerTicks {
         // An open menu or a block break that still points into another island
         // (left behind by a same-level teleport) is resolved by this player's next
         // tick and menu packets: they run on Main under the global fence.
-        if (PlayerRemoteState.reachesOutsideOwnIsland(player)) return false;
+        if (PlayerRemoteState.leavesIslandVenue(player)) return false;
         return kind == IslandPlayerTurnSession.PlayerKind.CARPET
                 || (player.connection.hasClientLoaded() && !player.hasDisconnected());
     }

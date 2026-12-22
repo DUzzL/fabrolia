@@ -2344,13 +2344,14 @@ public final class IslandCommands {
         boolean contended = false;
         int stuck = 0;
         try {
-            while (!owner.unitClaim.compareAndSet(false, true)) {
+            while (!claimWithLinked(owner, true)) {
                 if (!contended) {
                     spinStart = System.nanoTime();
                     waitStart = spinStart;
                     contended = true;
                 }
-                if (hasRoutedPending() && (owner.hasRoutedWaiter() || owner.playerOrderPark() != null)
+                if (hasRoutedPending() && (owner.hasRoutedWaiter() || owner.playerOrderPark() != null
+                        || RemoteLinks.linked(owner))
                         && runnableRoutedQueued(System.nanoTime())) {
                     // A routed park, or FIX11 c4: parked for the player order, the unit waits for
                     // other islands' routed commands; run the ones that are due, then keep
@@ -2422,8 +2423,7 @@ public final class IslandCommands {
         if (server != null && !RegionalPlayerEntityTicksV2.isPhysicalServerThread(server)) {
             throw new IllegalStateException("tryMainClaim entered off physical Main");
         }
-        if (owner.retired || mainHolds(owner)
-                || !owner.unitClaim.compareAndSet(false, true)) {
+        if (owner.retired || mainHolds(owner) || !claimWithLinked(owner, false)) {
             return false;
         }
         MAIN_CLAIMS.increment();
@@ -2438,6 +2438,22 @@ public final class IslandCommands {
             FailStops.<RuntimeException>rethrow(publishFatalPreserving(failure));
         }
         return true;
+    }
+
+    /**
+     * The bare claim of Main. It also covers the storage of islands that a mod connects with
+     * this one, so none of them may be running ({@link RemoteLinks}). False owns nothing.
+     */
+    private static boolean claimWithLinked(IslandRegistry.PIsland owner, boolean waits) {
+        if (!owner.unitClaim.compareAndSet(false, true)) return false;
+        boolean admitted = false;
+        try {
+            // A chunk callback inside a fence that is still being taken may own the others already.
+            admitted = RemoteLinks.admits(owner, waits, other -> mainHolds(other) || mainFenceOwns(other));
+        } finally {
+            if (!admitted) owner.unitClaim.set(false);
+        }
+        return admitted;
     }
 
     /** Exact Main-owned claim; a parked native-service requester lends no authority. */

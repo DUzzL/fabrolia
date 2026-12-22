@@ -111,7 +111,7 @@ public abstract class ChunkMapMixin extends SimpleRegionStorage implements Chunk
                 .opportunisticSaveMayClaim(owner.submitQueued.get())) {
             return false;
         }
-        if (!owner.tryClaimAutonomousWork()) {
+        if (!owner.tryClaimToSave()) {
             return false;   // unit in flight — cooldown machinery retries
         }
         // Submission may publish between the pre-check and our CAS. Back out

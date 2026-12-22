@@ -179,6 +179,13 @@ public final class AsyncIslandPacketPolicy {
             Map.entry(ServerboundCookieResponsePacket.class, M)
     );
 
+    /** Packets whose handler works on the player's open menu. */
+    private static final Set<Class<?>> MENU_PACKETS = Set.of(
+            ServerboundContainerClickPacket.class, ServerboundContainerClosePacket.class,
+            ServerboundContainerButtonClickPacket.class, ServerboundContainerSlotStateChangedPacket.class,
+            ServerboundSelectTradePacket.class, ServerboundPlaceRecipePacket.class,
+            ServerboundRenameItemPacket.class, ServerboundSetBeaconPacket.class);
+
     private AsyncIslandPacketPolicy() {}
 
     /** Returns the queue that must own this exact packet implementation. */
@@ -204,11 +211,12 @@ public final class AsyncIslandPacketPolicy {
 
     /**
      * Owner-only refinement immediately before packet.handle, never at decoded
-     * Netty ingress. Another player's lifecycle and remote fishing hooks owe a
-     * whole fenced Main packet, not a continuation appended behind the already
-     * reserved island prefix.
+     * Netty ingress. Another player's lifecycle, remote fishing hooks and the menu
+     * of a block in another island owe a whole fenced Main packet, not a
+     * continuation appended behind the already reserved island prefix.
      */
     static boolean requiresMainInteraction(Packet<?> packet, ServerPlayer player) {
+        if (MENU_PACKETS.contains(packet.getClass())) return PlayerRemoteState.remoteMenuOpen(player);
         if (packet instanceof ServerboundUseItemPacket use) {
             return player.fishing != null
                     && player.getItemInHand(use.hand()).getItem() instanceof FishingRodItem;
