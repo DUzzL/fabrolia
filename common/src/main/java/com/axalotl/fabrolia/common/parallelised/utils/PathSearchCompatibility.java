@@ -19,16 +19,20 @@ public final class PathSearchCompatibility {
                     && !mixin.equals("me.wesley1808.servercore.mixin.optimizations.misc.PathFinderMixin"))) {
             nativeDistance = false;
         }
+        // Passable Foliage's two hooks classify leaves in the live evaluator/context, including
+        // the mob's Leaf Walker state. We still ask that evaluator for every certified step.
         if (targets.contains("net.minecraft.world.level.pathfinder.NodeEvaluator")
                 || targets.contains("net.minecraft.world.level.pathfinder.BinaryHeap")
                 || targets.contains("net.minecraft.world.level.pathfinder.PathType")
                 || (targets.contains("net.minecraft.world.level.pathfinder.WalkNodeEvaluator")
                     && !mixin.equals("net.caffeinemc.mods.lithium.mixin.ai.pathing.WalkNodeEvaluatorMixin")
-                    && !mixin.equals("net.fabricmc.fabric.mixin.content.registry.WalkNodeEvaluatorMixin"))
+                    && !mixin.equals("net.fabricmc.fabric.mixin.content.registry.WalkNodeEvaluatorMixin")
+                    && !mixin.equals("snownee.passablefoliage.mixin.fabric.WalkNodeEvaluatorMixin"))
                 || (targets.contains("net.minecraft.world.level.pathfinder.PathfindingContext")
                     && !mixin.equals("net.caffeinemc.mods.lithium.mixin.ai.pathing.PathfindingContextMixin")
                     && !mixin.equals("net.caffeinemc.mods.lithium.mixin.ai.pathing.PathfindingContextAccessor")
-                    && !mixin.equals("net.fabricmc.fabric.mixin.content.registry.PathfindingContextMixin"))) {
+                    && !mixin.equals("net.fabricmc.fabric.mixin.content.registry.PathfindingContextMixin")
+                    && !mixin.equals("snownee.passablefoliage.mixin.PathfindingContextMixin"))) {
             disableWalkShortcuts();
         }
         // Wover repairs old bed entries in checkConsistencyWithBlocks. Any other

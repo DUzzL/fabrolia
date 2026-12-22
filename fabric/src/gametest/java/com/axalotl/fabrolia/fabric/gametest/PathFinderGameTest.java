@@ -79,6 +79,24 @@ public final class PathFinderGameTest {
     }
 
     @GameTest
+    public void foliageUsesTheActiveWalkingRules(GameTestHelper test) {
+        try (var arena = new Arena(test)) {
+            arena.scene("leaves", false);
+            arena.stand(7, 1, 7);
+            arena.set(10, 1, 7, Blocks.OAK_LEAVES);
+            arena.set(10, 2, 7, Blocks.OAK_LEAVES);
+            BlockPos goal = arena.at(13, 1, 7);
+            PathState path = arena.expectReached(VILLAGER, goal);
+            // Both legal outcomes exist: an ordinary evaluator detours; a mod may allow passage.
+            if (path.nodes.stream().anyMatch(node -> node.at(arena.at(10, 1, 7)))) {
+                arena.requireShortcut(goal);
+            }
+            arena.expectReached(VILLAGER, arena.at(13, 1, 12));
+        }
+        test.succeed();
+    }
+
+    @GameTest
     public void scaledVillagerUsesItsWholeFootprint(GameTestHelper test) {
         try (var arena = new Arena(test)) {
             arena.scene("scaled villager", false);
