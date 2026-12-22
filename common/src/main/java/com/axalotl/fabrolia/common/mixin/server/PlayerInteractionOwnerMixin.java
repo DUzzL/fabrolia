@@ -233,6 +233,25 @@ public abstract class PlayerInteractionOwnerMixin {
         AsyncIslandPlayerTicks.runVanillaPacketBody(this::withMenuOwner, () -> original.call(packet));
     }
 
+    /** The crafter's slot toggles are part of its block entity. */
+    @WrapMethod(method = "handleContainerSlotStateChanged")
+    private void fabrolia$ownSlotState(net.minecraft.network.protocol.game.ServerboundContainerSlotStateChangedPacket packet, Operation<Void> original) {
+        AsyncIslandPlayerTicks.runVanillaPacketBody(this::withMenuOwner, () -> original.call(packet));
+    }
+
+    /**
+     * Buttons that mods add to a menu (sort, transfer, a storage terminal) send their own
+     * packet, and its handler works on the container like a click. Other mod packets come
+     * without an open menu, some of them many times per second; they do not wait for the island.
+     */
+    @WrapMethod(method = "handleCustomPayload")
+    private void fabrolia$ownMenuPayload(net.minecraft.network.protocol.common.ServerboundCustomPayloadPacket packet, Operation<Void> original) {
+        AsyncIslandPlayerTicks.runVanillaPacketBody(body -> {
+            if (fabrolia$rawEntry() || this.player.containerMenu == this.player.inventoryMenu) body.run();
+            else withMenuOwner(body);
+        }, () -> original.call(packet));
+    }
+
     /** The sign write runs in a DEFERRED main task (after async chat
      *  filtering), not in handleSignUpdate itself — claim at the actual
      *  mutation point so the SignBlockEntity write is exclusive with the

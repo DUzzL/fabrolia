@@ -112,6 +112,17 @@ final class PlayerRemoteStateWiringTest {
         assertTrue(ownership > 0 && nether > ownership && queued > nether && finished > queued);
     }
 
+    /** Buttons of mods: a claim only while a menu is open, other payloads can come every tick. */
+    @Test
+    void modPayloadsClaimTheIslandWhileAMenuIsOpen() throws Exception {
+        String payload = section(
+                TestSources.fabroliaSourceOrThrow("common/mixin/server/PlayerInteractionOwnerMixin.java"),
+                "private void fabrolia$ownMenuPayload(", "\n    }\n");
+        assertTrue(payload.contains(
+                "if (fabrolia$rawEntry() || this.player.containerMenu == this.player.inventoryMenu) body.run();"));
+        assertTrue(payload.contains("else withMenuOwner(body);"));
+    }
+
     @Test
     void menuPacketsTakeTheFenceForARemoteMenu() throws Exception {
         String mixin = TestSources.fabroliaSourceOrThrow("common/mixin/server/PlayerInteractionOwnerMixin.java");
@@ -119,7 +130,7 @@ final class PlayerRemoteStateWiringTest {
                 "fabrolia$ownContainerClick", "fabrolia$ownButtonClick",
                 "fabrolia$ownSelectTrade", "fabrolia$ownPlaceRecipe",
                 "fabrolia$ownRenameItem", "fabrolia$ownSetBeacon",
-                "fabrolia$ownContainerClose"}) {
+                "fabrolia$ownContainerClose", "fabrolia$ownSlotState"}) {
             String wrap = section(mixin, "private void " + handler + "(", "@WrapMethod");
             assertTrue(wrap.contains("runVanillaPacketBody(this::withMenuOwner,"), handler);
         }
