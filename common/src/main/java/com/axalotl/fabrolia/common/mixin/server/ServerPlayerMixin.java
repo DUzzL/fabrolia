@@ -8,6 +8,7 @@ import com.axalotl.fabrolia.common.regions.NetherPortalTransfers;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.mojang.authlib.GameProfile;
+import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.damagesource.DamageSource;
 import net.minecraft.world.entity.Entity;
@@ -652,6 +653,18 @@ public abstract class ServerPlayerMixin extends Player implements
         if (com.axalotl.fabrolia.common.regions.ClockTrace.ENABLED) {
             com.axalotl.fabrolia.common.regions.ClockTrace.playerBody('D', (ServerPlayer) (Object) this);
         }
+    }
+
+    /** Damage that the tick of another island deals to this player, such as a mod's answer to an arrow. */
+    @WrapMethod(method = "hurtServer")
+    private boolean fabrolia$damageFromAnotherIsland(ServerLevel level, DamageSource source, float damage,
+                                                    Operation<Boolean> original) {
+        if (!(Thread.currentThread() instanceof com.axalotl.fabrolia.common.regions.RegionWorkerThread)) {
+            return original.call(level, source, damage);
+        }
+        return com.axalotl.fabrolia.common.regions.ForeignEntityEffects.apply(level,
+                (ServerPlayer) (Object) this, "damage to a distant player",
+                () -> original.call(level, source, damage));
     }
 
     @WrapMethod(method = "startRiding(Lnet/minecraft/world/entity/Entity;ZZ)Z")

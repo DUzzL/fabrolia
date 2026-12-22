@@ -1,5 +1,6 @@
 package com.axalotl.fabrolia.common.regions;
 
+import com.axalotl.fabrolia.common.mixin.entity.FireworkRocketAttachmentAccessor;
 import com.axalotl.fabrolia.common.testsupport.TestSources;
 import com.google.common.collect.ImmutableList;
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
@@ -10,8 +11,11 @@ import net.minecraft.server.Bootstrap;
 import net.minecraft.server.level.ServerChunkCache;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.animal.pig.Pig;
 import net.minecraft.world.entity.item.FallingBlockEntity;
+import net.minecraft.world.entity.projectile.FireworkRocketEntity;
+import net.minecraft.world.entity.projectile.FishingHook;
 import net.minecraft.world.entity.projectile.arrow.Arrow;
 import net.minecraft.world.entity.projectile.throwableitemprojectile.ThrownEnderpearl;
 import net.minecraft.world.level.ChunkPos;
@@ -84,6 +88,28 @@ final class EntityStepReachTest {
         }
     }
 
+    /** The rocket of a gliding player who used /home would push that player from here and land beside them. */
+    @Test
+    void aRocketOrHookThatFollowsAnEntityToAnotherIslandIsFenced() throws Exception {
+        Fixture f = new Fixture(Level.OVERWORLD);
+        Pig passenger = (Pig) at(Pig.class, CENTRE, Vec3.ZERO);
+        set(Entity.class, passenger, "level", f.runtime.level);
+        Rocket rocket = (Rocket) at(Rocket.class, CENTRE, Vec3.ZERO);
+        assertFalse(f.fenced(rocket), "a firework on the ground");
+        rocket.pushed = passenger;
+        FishingHook hook = (FishingHook) at(FishingHook.class, CENTRE, Vec3.ZERO);
+        set(FishingHook.class, hook, "hookedIn", passenger);
+        set(Entity.class, passenger, "chunkPosition", new ChunkPos(4, 4));
+        assertFalse(f.fenced(rocket));
+        assertFalse(f.fenced(hook));
+        set(Entity.class, passenger, "chunkPosition", new ChunkPos(190, 4));
+        assertTrue(f.fenced(rocket));
+        assertTrue(f.fenced(hook));
+        set(Entity.class, passenger, "chunkPosition", new ChunkPos(4, 4));
+        set(Entity.class, passenger, "level", new Fixture(Level.NETHER).runtime.level);
+        assertTrue(f.fenced(rocket), "it still jumps to the coordinates of the passenger");
+    }
+
     @Test
     void theEntityTickAsksBeforeTheWorkerBody() throws Exception {
         String source = TestSources.fabroliaSource("common/regions/RegionizedServer.java");
@@ -147,6 +173,19 @@ final class EntityStepReachTest {
         boolean fenced(Entity entity) throws Exception {
             set(Entity.class, entity, "level", runtime.level);
             return EntityStepReach.needsFence(runtime, region, entity);
+        }
+    }
+
+    private static final class Rocket extends FireworkRocketEntity implements FireworkRocketAttachmentAccessor {
+        LivingEntity pushed;
+
+        private Rocket() {
+            super(null, null);
+        }
+
+        @Override
+        public LivingEntity fabrolia$attachedToEntity() {
+            return pushed;
         }
     }
 
