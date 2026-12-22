@@ -425,20 +425,6 @@ final class ResidualFailStopWiringTest {
     }
 
     @Test
-    void acceptedCarpetMutationPreservesItsExactBodyFailure() throws Exception {
-        String router = TestSources.fabroliaSourceOrThrow("common/regions/CarpetPlayerMutationRouter.java");
-        String body = section(router,
-                "private void run(RegionizedServer runtime", "private static boolean supportedExactClass");
-        int mutation = body.indexOf("mutation.run()");
-        int bodyCatch = body.indexOf("catch (Throwable thrown)", mutation);
-        int select = body.indexOf("publishFatalAndSelectWinner(thrown)", bodyCatch);
-        int exact = body.indexOf("rethrow(winner)", select);
-        assertTrue(mutation >= 0 && bodyCatch > mutation && select > bodyCatch && exact > select,
-                "an accepted mutation body must select and rethrow its exact global winner");
-    }
-
-
-    @Test
     void routedCommandAndClaimCleanupPreserveThePrimary() throws Exception {
         String commands = TestSources.fabroliaSourceOrThrow("common/regions/IslandCommands.java");
         String drain = section(commands, "public static void drainRoutedBatch",

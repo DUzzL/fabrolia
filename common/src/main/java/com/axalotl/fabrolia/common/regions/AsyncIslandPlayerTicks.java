@@ -618,11 +618,17 @@ public final class AsyncIslandPlayerTicks {
         void run(RegionizedServer runtime, Region region, IslandRegistry.PIsland island);
     }
 
-    /** In-process only; exact-class packet policy intentionally routes it to Main. */
+    /**
+     * In-process only; exact-class packet policy intentionally routes it to Main. The command of another mod
+     * belongs to the player object that it named. The second part of a client's own packet
+     * ({@code ofConnection}) belongs to the connection and takes the player it has by then, as vanilla's
+     * callback does.
+     */
     private record RoutedMutationPacket(PlayerState expectedState,
                                         ServerPlayer expectedPlayer,
                                         String operation,
-                                        RoutedPlayerMutation mutation)
+                                        RoutedPlayerMutation mutation,
+                                        boolean ofConnection)
             implements Packet<ServerGamePacketListenerImpl>, InProcessListenerPacket {
 
         @Override
@@ -634,8 +640,6 @@ public final class AsyncIslandPlayerTicks {
         public void handle(ServerGamePacketListenerImpl listener) {
             synchronized (expectedState) {
                 if (expectedState.listenerGate != listener
-                        || expectedPlayer.connection != listener
-                        || listener.player != expectedPlayer
                         || expectedState.session.view().phase()
                         != IslandPlayerTurnSession.Phase.MAIN
                         || !expectedState.mainIngressScheduled
@@ -644,6 +648,21 @@ public final class AsyncIslandPlayerTicks {
                             "A5 routed player mutation '" + operation
                                     + "' lost its exact Main listener session");
                 }
+            }
+            run(listener);
+        }
+
+        /**
+         * Physical Main, which owns the listener's player. A player who died is still the listener's player and
+         * the command works on them, as in vanilla. After a respawn the named object is out of use: the
+         * command ends with it.
+         */
+        private void run(ServerGamePacketListenerImpl listener) {
+            if (!ofConnection
+                    && (listener.player != expectedPlayer || expectedPlayer.connection != listener)) {
+                LOGGER.debug("Dropped '{}' for {}, who respawned in the meantime",
+                        operation, expectedPlayer.getScoreboardName());
+                return;
             }
             runFencedRoutedMutation(operation, mutation);
         }
@@ -818,6 +837,7 @@ public final class AsyncIslandPlayerTicks {
             Objects.requireNonNull(body, "body");
             Throwable failure = null;
             try {
+                if (terminalizationArmed) runRoutedBeforeDisconnect(state, listener);
                 if (!skipBody) RegionScheduler.runSuccessBodyIfHealthy(body);
             } catch (Throwable thrown) {
                 failure = state == null ? thrown : publishFatalFailure(thrown);
@@ -4084,6 +4104,44 @@ public final class AsyncIslandPlayerTicks {
         scope.execute(disconnect);
     }
 
+    /**
+     * Physical Main under the disconnect's fence, before vanilla's disconnect body: the routed mutations
+     * that were accepted before the disconnect. Carpet runs each {@code /player} command at once, so
+     * {@code /player Bot dropStack all} drops the items although {@code /kill Bot} comes in the same tick;
+     * here the command waits in the player's ingress, which ends with the connection. While the disconnect
+     * is pending no further one is accepted ({@link #offerRoutedMutation}).
+     */
+    private static void runRoutedBeforeDisconnect(
+            PlayerState state, ServerGamePacketListenerImpl listener) {
+        while (true) {
+            InboundPacket next;
+            synchronized (state) {
+                next = pollRoutedMutationLocked(state);
+            }
+            if (next == null) return;
+            RoutedMutationPacket mutation = (RoutedMutationPacket) next.packet();
+            try {
+                mutation.run(listener);
+            } catch (Exception failure) {
+                if (!vanillaContainsPacketFailure(failure)) throw failure;
+                logInProcessFailure(mutation, failure);
+            }
+        }
+    }
+
+    /** State lock: takes the oldest routed mutation out of the ingress, past the packets in front of it. */
+    private static InboundPacket pollRoutedMutationLocked(PlayerState state) {
+        if (state.routedIngressCount == 0) return null;
+        for (var entries = state.mainIngress.iterator(); entries.hasNext(); ) {
+            InboundPacket candidate = entries.next();
+            if (!candidate.isRoutedMutation()) continue;
+            entries.remove();
+            accountRoutedRemovalLocked(state, candidate);
+            return candidate;
+        }
+        throw new IllegalStateException("A5 routed ingress count without a routed entry");
+    }
+
     /** Owner question 13 (diagnostic): see {@link #DISCONNECTS_AFTER_ISLAND_LISTENER}. */
     private static void noteDisconnectAfterIslandListener(
             ServerGamePacketListenerImpl listener, MinecraftServer server) {
@@ -4451,18 +4509,18 @@ public final class AsyncIslandPlayerTicks {
      *
      * @return false only when the player class is outside the audited exact envelope,
      *         or A5 is inactive and this listener has no older A5 obligation left;
-     *         true means the mutation was appended.
+     *         true means the mutation was appended, or that the player is leaving and it has nobody
+     *         to act on.
      */
     public static boolean enqueueRoutedMutation(ServerPlayer player, String operation,
                                                 RoutedPlayerMutation mutation) {
-        return offerRoutedMutation(player, operation, mutation, false) == ClientRoutedOffer.ACCEPTED;
+        return offerRoutedMutation(player, operation, mutation, false) != ClientRoutedOffer.NOT_OWNED;
     }
 
     /**
      * {@link #enqueueRoutedMutation} for the continuation of a packet of the player's
-     * own client. What the client controls never fail-stops here: a continuation
-     * whose listener is disconnecting is dropped (its player lifetime ended), and so
-     * is one beyond {@link #MAX_CLIENT_ROUTED_MUTATIONS} unprocessed entries.
+     * own client. What the client controls never fail-stops here: one beyond
+     * {@link #MAX_CLIENT_ROUTED_MUTATIONS} unprocessed entries is dropped.
      */
     public static ClientRoutedOffer offerClientRoutedMutation(ServerPlayer player, String operation,
                                                               RoutedPlayerMutation mutation) {
@@ -4500,10 +4558,7 @@ public final class AsyncIslandPlayerTicks {
             }
             if (view.phase() == IslandPlayerTurnSession.Phase.DISCONNECTED
                     || state.mainDisconnectPending) {
-                if (clientDriven) return ClientRoutedOffer.DROPPED;
-                throw new IllegalStateException(
-                        "A5 routed player mutation '" + label
-                                + "' targeted a disconnecting listener");
+                return ClientRoutedOffer.DROPPED;
             }
             if (state.listenerGate != null && state.listenerGate != listener) {
                 throw new IllegalStateException(
@@ -4525,7 +4580,7 @@ public final class AsyncIslandPlayerTicks {
             state.nextRoutedSequence = sequence + 1L;
             state.routedIngressCount++;
             InboundPacket inbound = new InboundPacket(
-                    new RoutedMutationPacket(state, player, label, mutation),
+                    new RoutedMutationPacket(state, player, label, mutation, clientDriven),
                     listener, sequence);
             enqueueMainIngressLocked(state, listener, inbound);
             if (isReentrantMainBodyPublisherLocked(state, player)) {
@@ -5673,13 +5728,19 @@ public final class AsyncIslandPlayerTicks {
         } catch (Exception failure) {
             if (!vanillaContainsPacketFailure(failure)) throw failure;
             if (packet instanceof InProcessListenerPacket) {
-                // No packet of the client: the second part of a chat message, sign or book, which vanilla
-                // runs as a task or a link of the chat chain. Those log or drop a failure and go on.
-                LOGGER.error("Failed to run {} of a player, continuing", packet.type(), failure);
+                logInProcessFailure(packet, failure);
                 return;
             }
             onPacketError(listener, packet, failure);
         }
+    }
+
+    /**
+     * No packet of the client: the second part of a chat message, sign or book, which vanilla runs as a task
+     * or a link of the chat chain, or the command of another mod. Those log or drop a failure and go on.
+     */
+    private static void logInProcessFailure(Packet<?> packet, Exception failure) {
+        LOGGER.error("Failed to run {} of a player, continuing", packet.type(), failure);
     }
 
     /**

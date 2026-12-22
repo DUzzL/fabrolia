@@ -154,7 +154,7 @@ class MainIngressCausalScanTest {
         for (int i = 0; i < routed.length; i++) {
             if (routed[i]) {
                 Packet<?> packet = (Packet<?>) routedCtor.newInstance(state, null, "test",
-                        (AsyncIslandPlayerTicks.RoutedPlayerMutation) (runtime, region, island) -> { });
+                        (AsyncIslandPlayerTicks.RoutedPlayerMutation) (runtime, region, island) -> { }, false);
                 entries.add(new AsyncIslandPlayerTicks.InboundPacket(packet, LISTENER, i + 1L));
                 state.routedIngressCount++;
             } else {

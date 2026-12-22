@@ -16,12 +16,16 @@ import java.util.Objects;
  * while {@code PlayerCommand.manipulate} would otherwise mutate the same action pack and
  * player immediately on Main.
  *
-     * <p>A5's listener-lifetime Main FIFO is the linearization point. Every command for one
-     * exact player/listener state appends to the same lane as MAIN-class packets and returns
-     * immediately. The rare command may hand one turn to Main; ordinary fake-player ticks
-     * remain island-owned. This avoids racing {@code actionPack.onUpdate()}, preserves FIFO
-     * across region migration, and prevents a command reached from another island's chat
-     * replay from mutating the target inline on that foreign worker.
+ * <p>A5's listener-lifetime Main FIFO is the linearization point. Every command for one
+ * exact player/listener state appends to the same lane as MAIN-class packets and returns
+ * immediately. The rare command may hand one turn to Main; ordinary fake-player ticks
+ * remain island-owned. This avoids racing {@code actionPack.onUpdate()}, preserves FIFO
+ * across region migration, and prevents a command reached from another island's chat
+ * replay from mutating the target inline on that foreign worker.
+ *
+ * <p>Carpet runs the command at once, so whatever ends the player afterwards comes later than the
+ * command: a disconnect runs the waiting commands first. An exception of the command is logged and
+ * the server goes on, as vanilla does with a failed command.
  */
 public final class CarpetPlayerMutationRouter {
 
@@ -30,62 +34,21 @@ public final class CarpetPlayerMutationRouter {
     private CarpetPlayerMutationRouter() {}
 
     /**
-     * @return true when A5 accepted the mutation into the per-player FIFO; false only
-     *         outside the exact supported/enabled A5 envelope, where the caller retains
-     *         Carpet's original inline call.
+     * @return true when A5 accepted the mutation into the per-player FIFO, or dropped it because
+     *         the player is leaving; false only outside the exact supported/enabled A5 envelope,
+     *         where the caller retains Carpet's original inline call.
      */
     public static boolean route(ServerPlayer player, Runnable mutation, String operation) {
         Objects.requireNonNull(mutation, "mutation");
         if (!supportedExactClass(player)) return false;
 
-        RoutedMutation routed = new RoutedMutation(player, mutation, operation);
-        return AsyncIslandPlayerTicks.enqueueRoutedMutation(
-                player, operation, routed::run);
-    }
-
-    /** Runs only after A5 dequeues this exact FIFO entry on physical Main. */
-    private static final class RoutedMutation {
-        private final ServerPlayer player;
-        private final Runnable mutation;
-        private final String operation;
-
-        private RoutedMutation(ServerPlayer player, Runnable mutation, String operation) {
-            this.player = player;
-            this.mutation = mutation;
-            this.operation = operation;
-        }
-
-        private void run(RegionizedServer runtime, Region region,
-                         IslandRegistry.PIsland island) {
-            try {
-                if (player.isRemoved() || !supportedExactClass(player)) {
-                    throw failure(this, "player lifecycle ended before Main commit", null);
-                }
-                if (runtime != null || region != null || island != null) {
-                    throw failure(this, "mutation escaped the physical-Main FIFO", null);
-                }
-                if (player.connection == null || player.connection.player != player) {
-                    throw failure(this, "listener no longer points at the exact player", null);
-                }
-                mutation.run();
-            } catch (Throwable thrown) {
-                Throwable winner = RegionScheduler.publishFatalAndSelectWinner(thrown);
-                FailStops.<RuntimeException>rethrow(winner);
-            }
-        }
+        return AsyncIslandPlayerTicks.enqueueRoutedMutation(player, operation,
+                (runtime, region, island) -> mutation.run());
     }
 
     private static boolean supportedExactClass(ServerPlayer player) {
         if (player == null) return false;
         Class<?> type = player.getClass();
         return type == ServerPlayer.class || CARPET_FAKE.equals(type.getName());
-    }
-
-    private static IllegalStateException failure(RoutedMutation routed, String reason,
-                                                 Throwable cause) {
-        return new IllegalStateException(
-                "Routed Carpet /player mutation '" + routed.operation + "' for "
-                        + routed.player.getGameProfile().name() + " failed: " + reason,
-                cause);
     }
 }

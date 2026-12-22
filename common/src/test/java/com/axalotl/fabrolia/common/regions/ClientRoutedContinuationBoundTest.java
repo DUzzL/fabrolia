@@ -26,17 +26,13 @@ class ClientRoutedContinuationBoundTest {
     }
 
     @Test
-    void aClientOfferIsDroppedBeforeEitherFailStop() throws Exception {
+    void aClientOfferIsDroppedBeforeTheFailStop() throws Exception {
         String ticks = source("regions/AsyncIslandPlayerTicks.java");
         String offer = section(ticks, "private static ClientRoutedOffer offerRoutedMutation(",
                 "private static void droppedClientRoutedMutation(");
-        int disconnectingDrop = offer.indexOf("if (clientDriven) return ClientRoutedOffer.DROPPED;");
-        int disconnectingThrow = offer.indexOf("' targeted a disconnecting listener\"");
         int clientBound = offer.indexOf("clientDriven && state.routedIngressCount >= MAX_CLIENT_ROUTED_MUTATIONS");
         int fatalBound = offer.indexOf("state.routedIngressCount >= MAX_ROUTED_MUTATIONS");
         int append = offer.indexOf("state.routedIngressCount++");
-        assertTrue(disconnectingDrop >= 0 && disconnectingDrop < disconnectingThrow,
-                "a client continuation for a disconnecting listener is dropped, not fatal");
         assertTrue(clientBound >= 0 && clientBound < fatalBound && fatalBound < append,
                 "the client bound is checked before the fatal bound and before the append");
     }
@@ -48,7 +44,7 @@ class ClientRoutedContinuationBoundTest {
                 "public static boolean enqueueMain(");
         assertTrue(enqueuePlayer.contains("AsyncIslandPlayerTicks.offerClientRoutedMutation("));
         assertFalse(enqueuePlayer.contains("AsyncIslandPlayerTicks.enqueueRoutedMutation("),
-                "enqueueRoutedMutation fail-stops on overflow and on a disconnecting listener");
+                "enqueueRoutedMutation fail-stops on overflow");
         assertTrue(enqueuePlayer.contains("offer != AsyncIslandPlayerTicks.ClientRoutedOffer.NOT_OWNED"),
                 "a dropped continuation is owned by A5: it must not fall back to vanilla's inline path");
     }

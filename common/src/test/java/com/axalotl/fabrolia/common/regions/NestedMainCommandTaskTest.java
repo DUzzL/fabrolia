@@ -566,15 +566,16 @@ final class NestedMainCommandTaskTest {
     }
 
     /** An A5 listener-lane entry whose handler runs {@code body} (a chat first stage, a respawn). */
-    private record InProcess(Runnable body)
+    record InProcess(Runnable body)
             implements Packet<ServerGamePacketListenerImpl>, InProcessListenerPacket {
         @Override public PacketType<? extends Packet<ServerGamePacketListenerImpl>> type() { return null; }
         @Override public void handle(ServerGamePacketListenerImpl listener) { body.run(); }
     }
 
-    private interface CheckedBody { void run() throws Exception; }
+    interface CheckedBody { void run() throws Exception; }
 
-    private static final class Fixture implements AutoCloseable {
+    /** Two Main-owned players of one level and the server's task queue; also of {@link RoutedMutationLifetimeTest}. */
+    static final class Fixture implements AutoCloseable {
         final RegionWorkerPool pool;
         final IslandRegistry.PIsland island;
         final TestLevel level;
@@ -620,7 +621,7 @@ final class NestedMainCommandTaskTest {
         }
 
         /** A Main-owned player: its turn session has published MAIN. */
-        private TestPlayer player(String name, long sequence) throws Exception {
+        TestPlayer player(String name, long sequence) throws Exception {
             TestPlayer player = (TestPlayer) unsafe().allocateInstance(TestPlayer.class);
             player.name = name;
             player.localLevel = level;
@@ -812,14 +813,14 @@ final class NestedMainCommandTaskTest {
         }
     }
 
-    private static final class TestLevel extends ServerLevel {
+    static final class TestLevel extends ServerLevel {
         MinecraftServer server;
         private TestLevel() { super(null, null, null, null, null, null, null, false); }
         @Override public MinecraftServer getServer() { return server; }
         @Override public ResourceKey<Level> dimension() { return Level.OVERWORLD; }
     }
 
-    private static final class TestPlayer extends ServerPlayer
+    static final class TestPlayer extends ServerPlayer
             implements AsyncIslandPlayerAccess, PlayerTickPhaseStamp {
         AsyncIslandPlayerTicks.PlayerState state;
         ServerLevel localLevel;
