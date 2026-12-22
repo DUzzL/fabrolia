@@ -2525,10 +2525,12 @@ public final class IslandCommands {
         return quiesceAllExcept(except, Long.MAX_VALUE);
     }
 
-    /** Budgeted fence: if a RUNNING (non-waiting) unit outlasts the spin
-     *  budget, release everything taken and report a pre-body ownership miss.
-     *  Current exact command/function callers fail-stop on that receipt; they
-     *  never acknowledge, defer, replay, or skip the vanilla invocation. */
+    /** Budgeted fence of a caller that may hold a monitor (another mod's command, a nested
+     *  dispatch, a JSON-RPC method). A unit that outlasts the budget is waited for, as vanilla
+     *  waits for a long tick, unless it waits for a lock of this thread ({@link LockCircle}):
+     *  only then release everything taken and report a pre-body ownership miss. The callers
+     *  fail-stop on that receipt; they never acknowledge, defer, replay, or skip the vanilla
+     *  invocation. The routed batch gives up at its deadline and tries again later. */
     public static boolean quiesceAllExcept(IslandRegistry.PIsland except, long spinBudgetNanos) {
         offMainBelt("quiesceAllExcept");
         CommandState.forbidInMainWindow("all-island fence");
@@ -2540,6 +2542,7 @@ public final class IslandCommands {
         long deadline = routedBatch || spinBudgetNanos == Long.MAX_VALUE
                 ? spinBudgetNanos : System.nanoTime() + spinBudgetNanos;
         GlobalFenceFrame frame = null;
+        String seenCircle = null;
         try {
             if (except != null) {
                 throw new IllegalArgumentException(
@@ -2621,7 +2624,18 @@ public final class IslandCommands {
                                     drainRoutedFirst = true;
                                     break;
                                 }
-                                if (fenceBudgetExpired(deadline)) return releaseExpiredFence(frame);
+                                if (fenceBudgetExpired(deadline)) {
+                                    if (frame.routedBatch) return releaseExpiredFence(frame);
+                                    String circle = LockCircle.throughCurrentThread();
+                                    if (circle != null && circle.equals(seenCircle)) {
+                                        LOGGER.error("[async-islands] fence can never be taken: {}; {}",
+                                                circle, claimForensics(island));
+                                        return releaseExpiredFence(frame);
+                                    }
+                                    seenCircle = circle;
+                                    deadline = System.nanoTime() + (circle != null ? CIRCLE_CONFIRM_NANOS
+                                            : Math.max(spinBudgetNanos, CIRCLE_CONFIRM_NANOS));
+                                }
                                 if (System.nanoTime() - spinStarted > 5_000_000_000L) {
                                     spinStarted = System.nanoTime();
                                     LOGGER.error("[async-islands] fence stuck {}x5s (L={}) — retained-claim forensics: {}",
@@ -2714,6 +2728,9 @@ public final class IslandCommands {
             return false;
         }
     }
+
+    /** Between the two readings that prove a {@link LockCircle}. */
+    private static final long CIRCLE_CONFIRM_NANOS = 500_000_000L;
 
     private static boolean fenceBudgetExpired(long deadline) {
         return deadline != Long.MAX_VALUE && System.nanoTime() - deadline >= 0L;

@@ -35,7 +35,8 @@ import java.util.concurrent.locks.LockSupport;
  *
  * <p><b>Bounded fence (2026-07-17 deadlock redesign):</b> same discipline as
  * the function fence — main may hold vanilla monitors at any dispatch site,
- * so one bounded quiesce attempt is allowed. If ownership cannot be acquired,
+ * so past the budget the fence looks for a unit that waits for one of them. If
+ * there is one, ownership can never be acquired,
  * the exact invocation cannot be preserved and the physical Main fails-stop;
  * it is never acknowledged and replayed later after its caller continued.
  * The unbounded cases are identity-bound one-shot receipts for the exact
@@ -53,12 +54,10 @@ import java.util.concurrent.locks.LockSupport;
 @Mixin(Commands.class)
 public abstract class CommandsMixin {
 
-    // Seconds, not 50 ms (audit D-01): a unit running past the budget fail-stopped
-    // the server for an ordinary command (OP sign click, mod server.execute, a
-    // nested managedBlock drain) under load, with production units at 37-100 ms.
-    // The quiesce pumps Main's chunk services while it waits, as mainClaim does;
-    // a real deadlock against a foreign monitor still ends in the fail-stop, well
-    // before the vanilla watchdog.
+    // Not a limit for the unit (one of 6 s stopped the server): only when a unit takes
+    // longer does the fence look for a real deadlock against a monitor Main holds, which
+    // still ends in the fail-stop, well before the vanilla watchdog. The quiesce pumps
+    // Main's chunk services while it waits, as mainClaim does.
     @org.spongepowered.asm.mixin.Unique
     private static final long FENCE_TRY_NANOS = 5_000_000_000L;
 

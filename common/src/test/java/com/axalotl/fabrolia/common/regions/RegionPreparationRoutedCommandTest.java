@@ -249,19 +249,61 @@ class RegionPreparationRoutedCommandTest {
         }
     }
 
+    /** A unit of 6 s stopped the server when a mod's command met it. Vanilla waits for a long tick. */
     @Test
-    void boundedFenceStillReturnsAMissForRunningWork() throws Exception {
+    void boundedFenceWaitsForAUnitThatOutlastsItsBudget() throws Exception {
         try (Fixture f = new Fixture()) {
             f.pool.start();
-            assertTrue(f.island.tryClaimAutonomousWork());
-            try {
-                assertFalse(IslandCommands.quiesceAllExcept(null, 0L));
+            CountDownLatch claimed = new CountDownLatch(1);
+            CountDownLatch end = new CountDownLatch(1);
+            assertTrue(f.pool.enqueueUnit(() -> {
+                assertTrue(f.island.tryClaimAutonomousWork());
+                f.island.noteClaim("long unit");
+                claimed.countDown();
+                try {
+                    end.await(1200, TimeUnit.MILLISECONDS);
+                } catch (InterruptedException stopped) {
+                    Thread.currentThread().interrupt();
+                } finally {
+                    f.island.clearClaim();
+                    f.island.unitClaim.set(false);
+                }
+            }));
+            await(claimed, "the unit never took its claim");
+            long started = System.nanoTime();
+            assertTrue(IslandCommands.quiesceAllExcept(null, TimeUnit.MILLISECONDS.toNanos(50)));
+            assertTrue(System.nanoTime() - started > TimeUnit.MILLISECONDS.toNanos(500), "past the budget");
+            assertTrue(f.runtime.currentThreadHoldsAllClaims());
+            IslandCommands.releaseAllExcept();
+            assertFalse(f.island.unitClaim.get());
+        }
+    }
+
+    @Test
+    void boundedFenceReturnsAMissForAUnitThatWaitsForALockOfThisThread() throws Exception {
+        Object monitor = new Object();
+        try (Fixture f = new Fixture()) {
+            f.pool.start();
+            CountDownLatch claimed = new CountDownLatch(1);
+            CountDownLatch done = new CountDownLatch(1);
+            synchronized (monitor) {
+                assertTrue(f.pool.enqueueUnit(() -> {
+                    assertTrue(f.island.tryClaimAutonomousWork());
+                    f.island.noteClaim("blocked unit");
+                    claimed.countDown();
+                    synchronized (monitor) {
+                        f.island.clearClaim();
+                        f.island.unitClaim.set(false);
+                    }
+                    done.countDown();
+                }));
+                await(claimed, "the unit never took its claim");
+                assertFalse(IslandCommands.quiesceAllExcept(null, TimeUnit.MILLISECONDS.toNanos(50)));
                 assertTrue(f.island.unitClaim.get());
                 assertFalse(f.runtime.mainClaimsFenceActive());
                 assertFalse(f.island.mainInterest());
-            } finally {
-                f.island.unitClaim.set(false);
             }
+            await(done, "the unit never ended");
         }
     }
 
