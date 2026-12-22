@@ -54,6 +54,7 @@ dependencies {
     implementation(jarJar("com.github.bawnorton.mixinsquared:mixinsquared-neoforge:${mixinsquared_version}"))
     implementation "maven.modrinth:lithium:${lithium_version}-neoforge"
     compileOnly("maven.modrinth:vmp-fabric:${vmp_version}") { transitive = false }
+    compileOnly("maven.modrinth:alternate-current:${alternate_current_version}") { transitive = false }
     implementation(jarJar(project(':api')))
     implementation(jarJar(project(':scheduler')))
 }

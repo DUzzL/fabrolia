@@ -12,6 +12,8 @@ repositories {
     maven { url = 'https://api.modrinth.com/maven' }
 }
 
+def alternateCurrent = "maven.modrinth:alternate-current:${alternate_current_version}"
+
 dependencies {
     minecraft("com.mojang:minecraft:${minecraft_version}")
     compileOnly("net.fabricmc:fabric-loader:$fabric_loader_version")
@@ -21,6 +23,7 @@ dependencies {
     implementation("org.ow2.asm:asm-tree:9.10.1")
     implementation "maven.modrinth:lithium:${lithium_version}-neoforge"
     compileOnly("maven.modrinth:vmp-fabric:${vmp_version}") { transitive = false }
+    compileOnly(alternateCurrent) { transitive = false }
     implementation project(":api")
     implementation project(":scheduler")
 
@@ -33,6 +36,8 @@ dependencies {
     testImplementation "net.fabricmc.fabric-api:fabric-api:${fabric_version}"
     // Differential coverage executes the exact pinned VMP AreaMap implementation.
     testImplementation("maven.modrinth:vmp-fabric:${vmp_version}") { transitive = false }
+    // The entry points the Alternate Current mixin isolates are checked against this jar.
+    testImplementation(alternateCurrent) { transitive = false }
 }
 
 tasks.named('test') {
