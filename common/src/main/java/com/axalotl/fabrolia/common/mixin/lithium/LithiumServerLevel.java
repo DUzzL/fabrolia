@@ -54,6 +54,9 @@ public abstract class LithiumServerLevel extends Level implements WorldGenLevel,
     @Override
     public List<Entity> fabrolia$getPushableEntitiesOrNull(
             Entity pusher, AABB boundingBox, java.util.function.Predicate<? super Entity> selector) {
+        if (WorldHelper.CUSTOM_TYPE_FILTERABLE_LIST_DISABLED) {
+            return null; // Lithium's option chunk.entity_class_groups is off: there is no class-group index
+        }
         var cache = WorldHelper.getEntityCacheOrNull(this);
         if (cache == null) {
             return null;

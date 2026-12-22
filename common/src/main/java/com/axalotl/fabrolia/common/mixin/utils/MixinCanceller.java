@@ -1,10 +1,37 @@
 package com.axalotl.fabrolia.common.mixin.utils;
 
+import com.axalotl.fabrolia.common.compat.OtherModOptions;
 import com.axalotl.fabrolia.common.utils.ProximityRosterTransform;
 
 import java.util.List;
+import java.util.Map;
 
 public class MixinCanceller implements com.bawnorton.mixinsquared.api.MixinCanceller {
+    private static final String FABROLIA_LITHIUM = "com.axalotl.fabrolia.common.mixin.lithium.";
+
+    /**
+     * Fabrolia's Lithium mixins that hook members a Lithium mixin adds, or take the place of a Lithium mixin, with
+     * that mixin. They apply only while Lithium applies it: its optimisations can be switched off one by one.
+     * The others of the package need no more than an installed Lithium: their targets are classes of
+     * Lithium's own, or they check at run time what is there.
+     */
+    static final Map<String, String> LITHIUM_COMPANIONS = Map.ofEntries(
+            Map.entry("FabroliaLithiumBrainMemoryCounterMixin", "ai.task.memory_changes.BrainMixin"),
+            Map.entry("FabroliaLithiumBrainMemoryBumpMixin", "ai.task.memory_changes.BrainMixin"),
+            Map.entry("FabroliaLithiumPoiStorageMixin", "ai.poi.SectionStorageMixin"),
+            Map.entry("FabroliaLithiumPoiSectionSnapshotMixin", "ai.poi.PoiSectionMixin"),
+            Map.entry("FabroliaLithiumPoiTakeAtMixin", "ai.poi.PoiManagerMixin"),
+            Map.entry("FabroliaLithiumHopperSleepMixin", "block.hopper.HopperBlockEntityMixin"),
+            Map.entry("FabroliaLithiumInBlockStateMixin",
+                    "entity.collisions.unpushable_cramming.EntityMixin"),
+            Map.entry("FabroliaLithiumLevelActorThreadMixin", "util.block_entity_retrieval.LevelMixin"),
+            // The last three replace what they name (cancelled below) or work only with the replacement.
+            Map.entry("FabroliaLithiumClassGroupFilterableListMixin",
+                    "chunk.entity_class_groups.ClassInstanceMultiMapMixin"),
+            Map.entry("FabroliaLithiumEntitySectionMixin", "util.entity_movement_tracking.EntitySectionMixin"),
+            Map.entry("FabroliaLithiumEntityMovementTrackerMixin",
+                    "util.entity_movement_tracking.EntitySectionMixin"));
+
     // Seeded from the loader's mod list (audit D-18): MixinSquared asks per target
     // class while transforming, so a Fabrolia compat mixin whose target loads before
     // any Lithium/C2ME/VMP mixin name was seen used to be dropped silently. The
@@ -152,29 +179,9 @@ public class MixinCanceller implements com.bawnorton.mixinsquared.api.MixinCance
             case "me.drex.vanish.mixin.interaction.SimpleCriterionTriggerMixin":
                 return true;
         }
-        // Fabrolia mixins that reference lithium types or lithium-merged members
-        // directly: they must not even load without lithium present.
-        if (mixinClassName.endsWith("com.axalotl.fabrolia.common.mixin.lithium.LithiumServerLevel") ||
-                mixinClassName.endsWith("com.axalotl.fabrolia.common.mixin.lithium.LithiumGameEventDispatcherStorage") ||
-                mixinClassName.endsWith("com.axalotl.fabrolia.common.mixin.lithium.ReferenceMaskedListMixin") ||
-                mixinClassName.endsWith("com.axalotl.fabrolia.common.mixin.lithium.FabroliaLithiumEntitySectionMixin") ||
-                mixinClassName.endsWith("com.axalotl.fabrolia.common.mixin.lithium.FabroliaLithiumEntityMovementTrackerMixin") ||
-                mixinClassName.endsWith("com.axalotl.fabrolia.common.mixin.lithium.FabroliaLithiumInternerMixin") ||
-                // Task #41: cast to Lithium's MemoryModificationCounter / target
-                // Lithium's own mixin class, so neither may load without Lithium.
-                mixinClassName.endsWith("com.axalotl.fabrolia.common.mixin.lithium.FabroliaLithiumBrainMemoryCounterMixin") ||
-                mixinClassName.endsWith("com.axalotl.fabrolia.common.mixin.lithium.FabroliaLithiumBrainMemoryBumpMixin") ||
-                mixinClassName.endsWith("com.axalotl.fabrolia.common.mixin.lithium.FabroliaLithiumClassGroupFilterableListMixin") ||
-                // A5 owner-turn compatibility: wraps a method Lithium merges
-                // onto Level, so it may not load without Lithium.
-                mixinClassName.endsWith("com.axalotl.fabrolia.common.mixin.lithium.FabroliaLithiumLevelActorThreadMixin") ||
-                // These hooks require Lithium-merged members, including the hopper search stamps.
-                mixinClassName.endsWith("com.axalotl.fabrolia.common.mixin.lithium.FabroliaLithiumHopperSleepMixin") ||
-                mixinClassName.endsWith("com.axalotl.fabrolia.common.mixin.lithium.FabroliaLithiumInBlockStateMixin") ||
-                mixinClassName.endsWith("com.axalotl.fabrolia.common.mixin.lithium.FabroliaLithiumPoiStorageMixin") ||
-                mixinClassName.endsWith("com.axalotl.fabrolia.common.mixin.lithium.FabroliaLithiumPoiSectionSnapshotMixin") ||
-                mixinClassName.endsWith("com.axalotl.fabrolia.common.mixin.lithium.FabroliaLithiumPoiTakeAtMixin")) {
-            return !LITHIUM;
+        if (mixinClassName.startsWith(FABROLIA_LITHIUM)) {
+            String provider = LITHIUM_COMPANIONS.get(mixinClassName.substring(FABROLIA_LITHIUM.length()));
+            return !LITHIUM || provider != null && !OtherModOptions.lithiumApplies(provider);
         }
         if (mixinClassName.endsWith("com.axalotl.fabrolia.common.mixin.c2me.TheChunkSystemMixin") ||
                 // Task #38 (review D3): wraps the C2ME-merged c2me$unloadPoi.
@@ -201,10 +208,14 @@ public class MixinCanceller implements com.bawnorton.mixinsquared.api.MixinCance
                 || mixinClassName.endsWith("com.axalotl.fabrolia.common.mixin.vmp."
                 + "FabroliaVmpAreaPlayerChunkWatchingManagerMixin")
                 || mixinClassName.endsWith("com.axalotl.fabrolia.common.mixin.vmp."
-                + "FabroliaVmpSpawnCandidateMixin")
-                || mixinClassName.endsWith("com.axalotl.fabrolia.common.mixin.vmp."
-                + "FabroliaVmpPairingRefreshMixin")) {
+                + "FabroliaVmpSpawnCandidateMixin")) {
             return !VMP;
+        }
+        // Hooks vmp$tickAlways, which VMP adds only with use_optimized_entity_tracking.
+        if (mixinClassName.endsWith("com.axalotl.fabrolia.common.mixin.vmp."
+                + "FabroliaVmpPairingRefreshMixin")) {
+            return !VMP || !OtherModOptions.vmpApplies(
+                    "playerwatching.optimize_nearby_entity_tracking_lookups.MixinEntityTrackerEntry");
         }
         return mixinClassName.endsWith("com.cupboard.mixin.ServerAddEntityMixin");
     }

@@ -1,5 +1,6 @@
 package com.axalotl.fabrolia.common.regions;
 
+import com.axalotl.fabrolia.common.mixin.utils.MixinCanceller;
 import net.caffeinemc.mods.lithium.common.world.interests.PointOfInterestSetExtended;
 import org.junit.jupiter.api.Test;
 
@@ -8,6 +9,7 @@ import java.lang.reflect.Modifier;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Arrays;
+import java.util.List;
 import java.util.Set;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
@@ -35,8 +37,6 @@ class PoiSectionMembershipSnapshotWiringTest {
             "common/src/main/java/com/axalotl/fabrolia/common/utils/PoiSectionReadSnapshot.java";
     private static final String MIXIN_CONFIG =
             "common/src/main/resources/fabrolia.common.mixins.json";
-    private static final String MIXIN_CANCELLER =
-            "common/src/main/java/com/axalotl/fabrolia/common/mixin/utils/MixinCanceller.java";
 
     @Test
     void genericCaptureEagerlyCopiesRawGroupsBeforeAnyCallbackSurface() throws Exception {
@@ -277,12 +277,8 @@ class PoiSectionMembershipSnapshotWiringTest {
                         "\"lithium." + simpleName + "\""),
                 "the Lithium PoiSection reader replacement must be registered exactly once");
 
-        String canceller = read(MIXIN_CANCELLER);
-        int gate = canceller.indexOf(
-                "mixinClassName.endsWith(\"com.axalotl.fabrolia.common.mixin.lithium."
-                        + simpleName + "\")");
-        int decision = canceller.indexOf("return !LITHIUM;", gate);
-        assertTrue(gate >= 0 && decision > gate,
+        assertTrue(new MixinCanceller().shouldCancel(List.of(),
+                        "com.axalotl.fabrolia.common.mixin.lithium." + simpleName),
                 "the mixin references Lithium-merged method names and must disappear without Lithium");
 
         String source = read(LITHIUM_MIXIN);
