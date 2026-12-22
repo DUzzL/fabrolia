@@ -8,6 +8,7 @@
     "server.ServerStopRuntimeMixin",
     "server.ServerWatchdogMixin",
     "world.BlockDropCaptureMixin",
+    "world.CapabilityListenerHolderMixin",
     "world.CommonHooksBlockSnapshotCaptureMixin",
     "world.CommonHooksPoiUnloadMixin",
     "world.LevelFreshBlockEntitiesMixin",
