@@ -45,6 +45,9 @@ public abstract class SpawnStateMixin implements FabroliaSpawnStateView {
         throw new AssertionError("shadow");
     }
 
+    // The two overwritten methods are public although vanilla's are private: a mod's access
+    // widener may already have opened them, and an overwrite must not narrow the target again.
+
     // The task-#32 per-candidate LOCAL-cap recheck used to live here
     // (@Inject at canSpawn HEAD, cancellable). It bounded the parallel
     // overshoot but STARVED farms sitting AT the cap: after the cap filled,
@@ -62,7 +65,7 @@ public abstract class SpawnStateMixin implements FabroliaSpawnStateView {
      * @reason A SpawnState spans region workers; candidate costs must remain method-local.
      */
     @Overwrite
-    private boolean canSpawn(EntityType<?> type, Level level, BlockPos testPos, ChunkAccess chunk) {
+    public boolean canSpawn(EntityType<?> type, Level level, BlockPos testPos, ChunkAccess chunk) {
         MobSpawnSettings.MobSpawnCost cost = level.environmentAttributes()
                 .getValue(EnvironmentAttributes.NATURAL_MOB_SPAWNS, testPos)
                 .getMobSpawnCost(type);
@@ -79,7 +82,7 @@ public abstract class SpawnStateMixin implements FabroliaSpawnStateView {
      * @reason Select the accepted mob's own spawn cost, never another worker's last check.
      */
     @Overwrite
-    private void afterSpawn(Mob mob, ChunkAccess chunk) {
+    public void afterSpawn(Mob mob, ChunkAccess chunk) {
         EntityType<?> type = mob.getType();
         BlockPos pos = mob.blockPosition();
         // Re-read at the accepted position: a prior check may belong to another
