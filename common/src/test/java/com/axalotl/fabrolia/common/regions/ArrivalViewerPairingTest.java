@@ -263,6 +263,43 @@ class ArrivalViewerPairingTest {
     }
 
     @Test
+    void returnBehindAnArrivalWaitRemovesAtTheTailAndSpawnsAfterSettlement() throws Exception {
+        try (Fixture f = new Fixture()) {
+            f.tracker.updatePlayer(f.viewer);
+            assertTrue(f.tracker.fabrolia$queueIslandRemoval(f.viewer));
+            Arrival arrival = f.arrive(f.viewer);
+            f.tracker.updatePlayer(f.viewer);
+            f.tracker.fabrolia$commitIslandPairings();
+            assertEquals(List.of("spawn", "remove"), f.tracker.wire,
+                    "the old pairing leaves now; the arriving viewer is not shown the entity yet");
+            assertTrue(f.tracker.fabrolia$hasPendingIslandPairings());
+            arrival.settle();
+            f.tasks.remove().run();
+            assertEquals(List.of("spawn", "remove", "spawn"), f.tracker.wire);
+            assertFalse(f.tracker.fabrolia$hasPendingIslandPairings());
+            assertTrue(f.tasks.isEmpty());
+        }
+    }
+
+    /** With no island runtime updatePlayer runs at once, ahead of the staged removal's task. */
+    @Test
+    void immediateUpdateRunsTheStagedRemovalFirst() throws Exception {
+        try (Fixture f = new Fixture()) {
+            f.tracker.updatePlayer(f.viewer);
+            f.tracker.updatePlayer(f.ready);
+            assertTrue(f.tracker.fabrolia$queueIslandRemoval(f.viewer));
+            assertTrue(f.tracker.fabrolia$queueIslandRemoval(f.ready));
+            f.tracker.updatePlayer(f.viewer);
+            assertEquals(List.of("spawn", "spawn", "remove", "spawn"), f.tracker.wire);
+            assertTrue(f.tracker.viewers().contains(f.viewer.connection));
+            assertTrue(f.tracker.fabrolia$hasPendingIslandPairings(), "another viewer's removal stays staged");
+            f.tracker.fabrolia$commitIslandPairings();
+            assertEquals(Set.of(f.viewer.connection), f.tracker.viewers(),
+                    "the settled removal must not run again behind the new pairing");
+        }
+    }
+
+    @Test
     void unseenRemovalCannotInventStatePublicationToExistingViewers() throws Exception {
         try (Fixture f = new Fixture()) {
             f.tracker.updatePlayer(f.ready);
@@ -297,6 +334,8 @@ class ArrivalViewerPairingTest {
     private static final class Tracker extends ChunkMapTrackedEntityMixin {
         final List<ServerPlayer> nativeEntries = new ArrayList<>();
         final List<ServerGamePacketListenerImpl> stateRecipients = new ArrayList<>();
+        /** What vanilla's bodies send: only a real seenBy change reaches a client. */
+        final List<String> wire = new ArrayList<>();
 
         Tracker(Entity entity) throws Exception {
             this.entity = entity;
@@ -312,7 +351,7 @@ class ArrivalViewerPairingTest {
                         (Operation<Void>) args -> {
                             ServerPlayer viewer = (ServerPlayer) args[0];
                             nativeEntries.add(viewer);
-                            viewers().add(viewer.connection);
+                            if (viewers().add(viewer.connection)) wire.add("spawn");
                             return null;
                         });
             } catch (Exception failure) { throw new AssertionError(failure); }
@@ -323,7 +362,7 @@ class ArrivalViewerPairingTest {
         }
 
         @Override public void removePlayer(ServerPlayer player) {
-            viewers().remove(player.connection);
+            if (viewers().remove(player.connection)) wire.add("remove");
         }
 
         @Override public synchronized boolean fabrolia$sendIslandChanges() {

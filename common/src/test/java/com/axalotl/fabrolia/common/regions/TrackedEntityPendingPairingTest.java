@@ -121,6 +121,148 @@ class TrackedEntityPendingPairingTest {
         }
     }
 
+    /** A dimension round trip keeps the player and its listener; the client dropped every entity. */
+    @Test
+    void roundTripBeforeTheTailRemovesThenSpawnsOnceOnTheUnchangedListener() throws Exception {
+        try (Fixture f = new Fixture()) {
+            GuardedPlayer traveller = f.player(), bystander = f.player();
+            var listener = traveller.connection;
+            f.tracker.viewers().add(listener);
+            f.tracker.viewers().add(bystander.connection);
+            for (int trip = 0; trip < 2; trip++) {
+                assertTrue(f.tracker.fabrolia$queueIslandRemoval(traveller));
+                field(Entity.class, "level").set(traveller, f.otherLevel());
+                field(Entity.class, "level").set(traveller, f.level);
+                assertTrue(f.tracker.fabrolia$queueIslandPairing(traveller));
+                assertTrue(f.tracker.fabrolia$queueIslandPairing(traveller));
+            }
+            assertTrue(f.tracker.wire.isEmpty(), "staging sends nothing");
+
+            f.tracker.fabrolia$commitIslandPairings();
+
+            assertEquals(List.of(new Sent("remove", listener), new Sent("spawn", listener)), f.tracker.wire);
+            assertEquals(Set.of(listener, bystander.connection), f.tracker.viewers());
+            assertFalse(f.tracker.fabrolia$hasPendingIslandPairings());
+            f.tracker.fabrolia$commitIslandPairings();
+            assertEquals(2, f.tracker.wire.size(), "a later tail repeats nothing");
+        }
+    }
+
+    @Test
+    void returnWithdrawnOrInvalidByTheTailLeavesOnlyTheRemoval() throws Exception {
+        try (Fixture f = new Fixture()) {
+            GuardedPlayer leftAgain = f.player(), elsewhere = f.player(), replaced = f.player();
+            for (GuardedPlayer viewer : List.of(leftAgain, elsewhere, replaced)) {
+                f.tracker.viewers().add(viewer.connection);
+                assertTrue(f.tracker.fabrolia$queueIslandRemoval(viewer));
+                assertTrue(f.tracker.fabrolia$queueIslandPairing(viewer));
+            }
+            assertTrue(f.tracker.fabrolia$queueIslandRemoval(leftAgain));
+            field(Entity.class, "level").set(elsewhere, f.otherLevel());
+            replaced.connection.player = f.player();
+
+            f.tracker.fabrolia$commitIslandPairings();
+
+            assertEquals(List.of(new Sent("remove", elsewhere.connection),
+                    new Sent("remove", replaced.connection),
+                    new Sent("remove", leftAgain.connection)), f.tracker.wire);
+            assertTrue(f.tracker.viewers().isEmpty());
+            assertFalse(f.tracker.fabrolia$hasPendingIslandPairings());
+        }
+    }
+
+    @Test
+    void bulkRefreshEvaluatesReturnedAndRespawnedViewersBehindTheirRemovals() throws Exception {
+        try (Fixture f = new Fixture()) {
+            GuardedPlayer returned = f.player(), old = f.player(), successor = f.player();
+            f.tracker.viewers().add(returned.connection);
+            f.tracker.viewers().add(old.connection);
+            assertTrue(f.tracker.fabrolia$queueIslandRemoval(returned));
+            assertTrue(f.tracker.fabrolia$queueIslandPairing(returned));
+            assertTrue(f.tracker.fabrolia$queueIslandRemoval(old));
+            successor.connection = old.connection;
+            successor.connection.player = successor;
+            field(ServerLevel.class, "players").set(f.level, List.of(returned, successor));
+            assertTrue(f.tracker.fabrolia$queueIslandBulkPairingRefresh());
+
+            f.tracker.fabrolia$commitIslandPairings();
+
+            assertEquals(List.of(new Sent("remove", returned.connection),
+                    new Sent("remove", successor.connection),
+                    new Sent("spawn", returned.connection),
+                    new Sent("spawn", successor.connection)), f.tracker.wire);
+            assertFalse(f.tracker.fabrolia$hasPendingIslandPairings());
+        }
+    }
+
+    @Test
+    void declinedRemovalKeepsTheReturnBehindItsRetry() throws Exception {
+        try (Fixture f = new Fixture()) {
+            GuardedPlayer returned = f.player();
+            var sequence = List.of(new Sent("remove", returned.connection),
+                    new Sent("spawn", returned.connection));
+            f.tracker.viewers().add(returned.connection);
+            assertTrue(f.tracker.fabrolia$queueIslandRemoval(returned));
+            assertTrue(f.tracker.fabrolia$queueIslandPairing(returned));
+            f.tracker.declineRemovals = 1;
+            f.tracker.fabrolia$commitIslandPairings();
+            assertTrue(f.tracker.wire.isEmpty() && f.tracker.paired.isEmpty());
+            assertTrue(f.tracker.fabrolia$hasPendingIslandPairings());
+            f.tracker.fabrolia$commitIslandPairings();
+            assertEquals(sequence, f.tracker.wire);
+
+            // The same viewer is owed only by the bulk refresh, which found it still paired.
+            f.tracker.wire.clear();
+            field(ServerLevel.class, "players").set(f.level, List.of(returned));
+            assertTrue(f.tracker.fabrolia$queueIslandRemoval(returned));
+            assertTrue(f.tracker.fabrolia$queueIslandBulkPairingRefresh());
+            f.tracker.declineRemovals = 1;
+            f.tracker.fabrolia$commitIslandPairings();
+            assertTrue(f.tracker.fabrolia$hasPendingIslandPairings());
+            f.tracker.fabrolia$commitIslandPairings();
+            assertEquals(sequence, f.tracker.wire);
+            assertFalse(f.tracker.fabrolia$hasPendingIslandPairings());
+        }
+    }
+
+    @Test
+    void declinedPredecessorRemovalStaysAheadOfItsRespawnSuccessor() throws Exception {
+        try (Fixture f = new Fixture()) {
+            GuardedPlayer old = f.player(), successor = f.player(), other = f.player();
+            var listener = old.connection;
+            f.tracker.viewers().add(listener);
+            assertTrue(f.tracker.fabrolia$queueIslandRemoval(old));
+            successor.connection = listener;
+            listener.player = successor;
+            assertTrue(f.tracker.fabrolia$queueIslandPairing(successor));
+            assertTrue(f.tracker.fabrolia$queueIslandPairing(other));
+            f.tracker.declineRemovals = 1;
+
+            f.tracker.fabrolia$commitIslandPairings();
+            f.tracker.fabrolia$commitIslandPairings();
+
+            assertEquals(List.of(new Sent("spawn", other.connection),
+                    new Sent("remove", listener), new Sent("spawn", listener)), f.tracker.wire);
+            assertFalse(f.tracker.fabrolia$hasPendingIslandPairings());
+        }
+    }
+
+    @Test
+    void immediateDepartureCommitRemovesAReturnedViewerWithoutShowingItAgain() throws Exception {
+        try (Fixture f = new Fixture()) {
+            GuardedPlayer leaving = f.player();
+            f.tracker.viewers().add(leaving.connection);
+            assertTrue(f.tracker.fabrolia$queueIslandRemoval(leaving));
+            assertTrue(f.tracker.fabrolia$queueIslandPairing(leaving));
+
+            f.tracker.fabrolia$commitStagedPairingNow(leaving);
+            f.tracker.fabrolia$commitIslandPairings();
+
+            assertEquals(List.of(new Sent("remove", leaving.connection)), f.tracker.wire);
+            assertFalse(f.tracker.fabrolia$hasPendingIslandPairings());
+        }
+    }
+
     @Test
     void retiredTrackerRefusesAndDropsStagedWork() throws Exception {
         try (Fixture f = new Fixture()) {
@@ -251,13 +393,13 @@ class TrackedEntityPendingPairingTest {
             assertTrue(f.tracker.fabrolia$queueIslandPairing(rebound));
             assertTrue(f.tracker.fabrolia$queueIslandPairing(later));
             assertTrue(f.tracker.fabrolia$queueIslandPairing(returning),
-                    "reversing a same-session removal keeps its original position");
+                    "a return behind a same-session removal keeps its original position");
             assertTrue(f.tracker.fabrolia$queueIslandPairing(rebound));
 
             f.tracker.fabrolia$commitIslandPairings();
 
             assertViewerOrder(f.tracker.paired, unchanged, returning, rebound, later);
-            assertTrue(f.tracker.removed.isEmpty());
+            assertViewerOrder(f.tracker.removed, returning);
             assertEquals(Set.of(unchanged.connection, returning.connection, rebound.connection, later.connection),
                     f.tracker.viewers());
         }
@@ -269,6 +411,7 @@ class TrackedEntityPendingPairingTest {
             var viewers = new ArrayList<ServerPlayer>(200);
             for (int i = 0; i < 200; i++) viewers.add(f.player());
             GuardedPlayer departing = f.player();
+            boolean firstSeen = false;
 
             for (int count : new int[]{200, 2, 200, 0, 193}) {
                 for (int i = 0; i < count; i++) {
@@ -290,8 +433,10 @@ class TrackedEntityPendingPairingTest {
                     assertSame(viewers.get((i + 1) % count), f.tracker.paired.get(i),
                             "viewer at position " + i + " for batch of " + count);
                 }
-                if (count > 0) assertViewerOrder(f.tracker.removed, departing);
-                else assertTrue(f.tracker.removed.isEmpty());
+                if (count == 0) assertTrue(f.tracker.removed.isEmpty());
+                else if (firstSeen) assertViewerOrder(f.tracker.removed, viewers.getFirst(), departing);
+                else assertViewerOrder(f.tracker.removed, departing);
+                firstSeen |= count > 0;
                 assertTrue(f.tracker.fabrolia$passAbsentAndIdle(departing));
                 f.tracker.paired.clear();
                 f.tracker.removed.clear();
@@ -471,10 +616,16 @@ class TrackedEntityPendingPairingTest {
         @Override public void fabrolia$setSyncCache(byte value) {}
     }
 
+    /** One spawn or removal a client receives; listeners compare by identity. */
+    private record Sent(String kind, ServerGamePacketListenerImpl client) {}
+
     /** The transformed bodies only record membership; commit order is the subject. */
     private static final class Tracker extends ChunkMapTrackedEntityMixin implements AutoCloseable {
         final List<ServerPlayer> paired = new ArrayList<>();
         final List<ServerPlayer> removed = new ArrayList<>();
+        /** As in vanilla, only a real seenBy change reaches the client. */
+        final List<Sent> wire = new ArrayList<>();
+        int declineRemovals;
         Runnable afterPairing;
         boolean retired;
 
@@ -487,7 +638,7 @@ class TrackedEntityPendingPairingTest {
 
         @Override public void updatePlayer(ServerPlayer player) {
             paired.add(player);
-            viewers().add(player.connection);
+            if (viewers().add(player.connection)) wire.add(new Sent("spawn", player.connection));
             if (afterPairing != null) afterPairing.run();
         }
 
@@ -496,8 +647,12 @@ class TrackedEntityPendingPairingTest {
         }
 
         @Override public void removePlayer(ServerPlayer player) {
+            if (declineRemovals > 0) {
+                declineRemovals--;
+                return;
+            }
             removed.add(player);
-            viewers().remove(player.connection);
+            if (viewers().remove(player.connection)) wire.add(new Sent("remove", player.connection));
         }
 
         @SuppressWarnings("unchecked")
@@ -543,6 +698,12 @@ class TrackedEntityPendingPairingTest {
             field(RegionScheduler.class, "active").set(null, false);
             field(RegionScheduler.class, "server").set(null, server);
             field(RegionScheduler.class, "orphanFatalFailure").set(null, null);
+        }
+
+        ServerLevel otherLevel() throws Exception {
+            var other = (ServerLevel) unsafe.allocateInstance(ServerLevel.class);
+            field(ServerLevel.class, "server").set(other, server);
+            return other;
         }
 
         GuardedFrame newFrame() throws Exception {

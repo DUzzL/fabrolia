@@ -347,6 +347,17 @@ final class CommandLevelOrder {
         return o == null ? -1 : o;
     }
 
+    /**
+     * Physical Main, with no region worker live (the scheduler stopped, or a new server starts):
+     * drops the islands and levels of the old runtime. Its islands never tick again, so a new
+     * island would wait for them.
+     */
+    static void reset() {
+        PARTICIPANTS.clear();
+        ORDER.clear();
+        LAST_BOTH_L.set(Long.MIN_VALUE);
+    }
+
     static String diagnostics() {
         StringBuilder b = new StringBuilder(" d12LevelOrder=").append(ENABLED)
                 .append(" d12OrderWaits=").append(WAITS.sum())

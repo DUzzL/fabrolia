@@ -41,7 +41,10 @@ public final class TemporalControl {
     private static final Logger LOGGER = LoggerFactory.getLogger("Fabrolia-Temporal");
     private static final AtomicLong SESSION_IDS = new AtomicLong();
 
-    /** Global island target (nanos per logical tick). Vanilla /tick rate sets it. */
+    /**
+     * Global island target (nanos per logical tick). Vanilla /tick rate sets it; each server starts
+     * from its own tick rate ({@link #startServer}).
+     */
     public static volatile long globalIslandTargetNanos = 50_000_000L;
 
     /** Main publishes a single control bit to the pacer and unit workers. */
@@ -1410,6 +1413,22 @@ public final class TemporalControl {
                     it.remove();
                 }
             }
+        }
+    }
+
+    /**
+     * Physical Main, a new server starts: the global target is that server's tick rate, not the
+     * last {@code /tick rate} of a world opened before it in the same process.
+     */
+    static void startServer(net.minecraft.server.MinecraftServer server) {
+        globalIslandTargetNanos = server.tickRateManager().nanosecondsPerTick();
+        clearAcks();
+    }
+
+    /** The server stops or is replaced: its unanswered acknowledgements hold its levels and sources. */
+    static void clearAcks() {
+        synchronized (PENDING_ACKS) {
+            PENDING_ACKS.clear();
         }
     }
 

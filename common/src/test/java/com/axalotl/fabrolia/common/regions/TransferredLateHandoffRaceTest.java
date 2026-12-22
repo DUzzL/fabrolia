@@ -135,6 +135,27 @@ class TransferredLateHandoffRaceTest {
         }
     }
 
+    @Test
+    void conflictingParkingPublishesTheFailureAndRollsBackTheConsumedTicket() throws Exception {
+        try (Fixture prior = new Fixture()) {
+            prior.completeRealLateSuccess(prior.lateRunningAfterSoftCutBetweenHalves(), true);
+            Object existing = get(TickTask.class, prior.tasks.peek(), "runnable");
+            try (Fixture f = new Fixture()) {
+                f.completeRealLateSuccess(f.lateRunningAfterSoftCutBetweenHalves(), true);
+                Object consumed = get(TickTask.class, f.tasks.peek(), "runnable");
+                f.beginBody();
+                set(AsyncIslandPlayerTicks.PlayerState.class, f.state, "parkedCloser", existing);
+
+                IllegalStateException failure = assertThrows(IllegalStateException.class, f.tasks.remove()::run);
+                assertSame(failure, RegionScheduler.workerFailureOrNull());
+                assertSame(existing, f.state.parkedCloser);
+                assertEquals("TERMINAL", invokeOn(consumed, "executionStateName"));
+                assertEquals(IslandPlayerTurnSession.Phase.ISLAND_READY, f.state.session.view().phase());
+                assertFalse(f.state.eligible);
+            }
+        }
+    }
+
     /** An early landing during a body leaves the queued task as the one ticket. */
     @Test
     void anEarlyLandingDuringALifecycleBodyLeavesTheQueuedTask() throws Exception {

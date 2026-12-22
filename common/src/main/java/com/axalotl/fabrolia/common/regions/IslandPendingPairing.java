@@ -3,11 +3,19 @@ package com.axalotl.fabrolia.common.regions;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.network.ServerGamePacketListenerImpl;
 
-/** Exact viewer/session identity staged for an owner-venue membership commit. */
+/**
+ * Exact viewer/session identity staged for an owner-venue membership commit.
+ *
+ * @param reentry the PRESENT staged after this REMOVE, or null. The viewer came back
+ *                before the owner committed its removal: its client already dropped the
+ *                entity, so the commit removes the old pairing first and only then
+ *                re-evaluates visibility. Always null on a PRESENT.
+ */
 public record IslandPendingPairing(
         ServerPlayer player,
         ServerGamePacketListenerImpl listener,
-        Intent intent) {
+        Intent intent,
+        IslandPendingPairing reentry) {
 
     // updatePlayer rechecks live visibility at commit, including after a bulk
     // refresh. Whether the viewer was seen at staging cannot affect this action.
@@ -18,9 +26,22 @@ public record IslandPendingPairing(
         IslandPendingPairing fabrolia$presentPairing();
     }
 
+    public IslandPendingPairing(ServerPlayer player, ServerGamePacketListenerImpl listener, Intent intent) {
+        this(player, listener, intent, null);
+    }
+
     public static IslandPendingPairing present(ServerPlayer player) {
         return player instanceof Source source ? source.fabrolia$presentPairing()
                 : new IslandPendingPairing(player, player.connection, Intent.PRESENT);
+    }
+
+    public boolean removes() {
+        return intent == Intent.REMOVE;
+    }
+
+    /** This removal, followed by a re-evaluation of {@code present}. */
+    public IslandPendingPairing withReentry(IslandPendingPairing present) {
+        return new IslandPendingPairing(player, listener, intent, present);
     }
 
     public boolean matchesExactly(ServerPlayer candidate) {

@@ -365,14 +365,15 @@ class IslandEntityTrackingWiringTest {
                         + "and enters each bounded intent");
         assertEquals(2, fieldCount(commit, Opcodes.PUTFIELD, TRACKED_ENTITY_MIXIN, "fabrolia$pendingBulkPairingRefresh"),
                 "only retirement or a normally returned bulk commit may consume the bit");
-        assertEquals(2, callCount(entryBody, TRACKING,
-                        "commitPairingInAdmittedBody"),
-                "desired-PRESENT and desired-ABSENT both use the admitted commit scope");
+        int stagedRemoval = callIndex(entryBody, TRACKED_ENTITY_MIXIN,
+                "fabrolia$commitStagedRemoval", "(L" + PENDING_PAIRING + ";)Z");
+        assertTrue(stagedRemoval > removalPlayer && exactSession > stagedRemoval,
+                "a returning viewer is evaluated only behind its admitted removal");
         assertEquals(0, callCount(entryBody, "java/util/Set", "contains"),
                 "a failed pairing body must escape without rollback publication work");
         List<MethodNode> retryBodies = tracker.methods.stream()
                 .filter(method -> method.name.startsWith(
-                        "lambda$fabrolia$commitIslandPairings$"))
+                        "lambda$fabrolia$commitStagedRemoval$"))
                 .filter(method -> callCount(method, TRACKED_ENTITY_MIXIN,
                         "fabrolia$restagePairing") == 1)
                 .toList();
@@ -397,7 +398,7 @@ class IslandEntityTrackingWiringTest {
         assertEquals(1, pairingBodies.size(),
                 "the owner-tail commit must re-enter the exact transformed updatePlayer method");
         List<MethodNode> removalBodies = tracker.methods.stream()
-                .filter(method -> method.name.startsWith("lambda$fabrolia$commitIslandPairings$"))
+                .filter(method -> method.name.startsWith("lambda$fabrolia$commitStagedRemoval$"))
                 .filter(method -> callCount(method, TRACKED_ENTITY_MIXIN,
                         "fabrolia$removeCapturedPairing") == 1)
                 .toList();

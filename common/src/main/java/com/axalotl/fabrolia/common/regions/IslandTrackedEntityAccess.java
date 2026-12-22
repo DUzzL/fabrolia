@@ -23,7 +23,10 @@ public interface IslandTrackedEntityAccess {
     /** Deduplicates VMP tickStaging's updatePlayers(all players) burst. */
     boolean fabrolia$queueIslandBulkPairingRefresh();
 
-    /** Identity-deduplicated; caller owns the exact tracker monitor. */
+    /**
+     * Identity-deduplicated; caller owns the exact tracker monitor. A removal already
+     * staged for this viewer still commits first, then its visibility is re-evaluated.
+     */
     boolean fabrolia$queueIslandPairing(ServerPlayer player);
 
     /** Stages desired-ABSENT membership after cancelling an unseen add. */
@@ -35,8 +38,9 @@ public interface IslandTrackedEntityAccess {
     /**
      * Applies every staged record for {@code viewer}'s client at once instead of at the owner's
      * tail, in queue order: the viewer's own and one a respawn's predecessor left on the same
-     * listener. A REMOVE runs the transformed vanilla removePlayer now, a PRESENT is dropped. Only
-     * for a viewer leaving for the configuration phase, on physical Main inside its all-island fence.
+     * listener. A REMOVE runs the transformed vanilla removePlayer now, a PRESENT (also one staged
+     * behind that REMOVE) is dropped. Only for a viewer leaving for the configuration phase, on
+     * physical Main inside its all-island fence.
      */
     void fabrolia$commitStagedPairingNow(ServerPlayer viewer);
 

@@ -222,17 +222,25 @@ public abstract class ChunkMapTrackedEntityMixin
         var staged = this.fabrolia$pendingIslandPairings.putIfAbsent(player, present);
         if (staged == null) {
             if (this.fabrolia$pendingIslandPairings.size() == 1) this.fabrolia$publishStagedMembershipWork();
-        } else if (!staged.matchesExactly(player)) {
-            // Defensive only: vanilla assigns ServerPlayer.connection once per
-            // instance and every stager authenticates connection.player, so a
-            // record of another session for this identity is not reachable
-            // from vanilla. Should a mod rebind the listener in place, the
-            // stale record would be dropped at commit anyway; the fresh
-            // session takes the tail like any new obligation.
-            this.fabrolia$pendingIslandPairings.putAndMoveToLast(player, present);
-        } else if (staged.intent() == IslandPendingPairing.Intent.REMOVE) {
-            // Same queue position: the session's obligation was already ordered.
-            this.fabrolia$pendingIslandPairings.put(player, present);
+        } else {
+            var visible = staged.removes() ? staged.reentry() : staged;
+            if (visible == null || !visible.matchesExactly(player)) {
+                if (staged.removes()) {
+                    // The viewer left and came back before the owner tail. The
+                    // listener is still in seenBy, so a bare PRESENT would commit as
+                    // a no-op while the client has already dropped the entity.
+                    // Same queue position: the session's obligation was already ordered.
+                    this.fabrolia$pendingIslandPairings.put(player, staged.withReentry(present));
+                } else {
+                    // Defensive only: vanilla assigns ServerPlayer.connection once per
+                    // instance and every stager authenticates connection.player, so a
+                    // record of another session for this identity is not reachable
+                    // from vanilla. Should a mod rebind the listener in place, the
+                    // stale record would be dropped at commit anyway; the fresh
+                    // session takes the tail like any new obligation.
+                    this.fabrolia$pendingIslandPairings.putAndMoveToLast(player, present);
+                }
+            }
         }
         return true;
     }
@@ -242,12 +250,13 @@ public abstract class ChunkMapTrackedEntityMixin
         if (this.fabrolia$islandTrackingState
                 == IslandTrackedEntityAccess.TRACKING_RETIRED
                 || player == null || player.connection == null) return false;
-        this.fabrolia$pendingIslandPairings.remove(player);
-        if (this.seenBy.contains(player.connection)) {
-            this.fabrolia$pendingIslandPairings.put(player,
-                    new com.axalotl.fabrolia.common.regions.IslandPendingPairing(
-                            player, player.connection,
-                            com.axalotl.fabrolia.common.regions.IslandPendingPairing.Intent.REMOVE));
+        IslandPendingPairing staged = this.fabrolia$pendingIslandPairings.remove(player);
+        // Withdraws a staged re-entry, never the uncommitted removal it waits behind.
+        ServerGamePacketListenerImpl listener = staged != null && staged.removes()
+                ? staged.listener() : player.connection;
+        if (this.seenBy.contains(listener)) {
+            this.fabrolia$pendingIslandPairings.put(player, new IslandPendingPairing(
+                    player, listener, IslandPendingPairing.Intent.REMOVE));
         }
         this.fabrolia$publishStagedMembershipWork();
         return true;
@@ -290,9 +299,9 @@ public abstract class ChunkMapTrackedEntityMixin
         for (ServerPlayer key : matched) records.add(this.fabrolia$pendingIslandPairings.remove(key));
         this.fabrolia$publishStagedMembershipWork();
         for (com.axalotl.fabrolia.common.regions.IslandPendingPairing pending : records) {
-            // A staged add is dropped: the client leaves before it was ever shown the entity.
-            if (pending.intent() == com.axalotl.fabrolia.common.regions.IslandPendingPairing.Intent.REMOVE
-                    && pending.matchesRemovalPlayer(pending.player())) {
+            // A staged add, alone or behind a removal, is dropped: a departing client is never
+            // shown the entity, and an immediate updatePlayer evaluates it right after this.
+            if (pending.removes() && pending.matchesRemovalPlayer(pending.player())) {
                 this.fabrolia$removeCapturedPairing(pending);
             }
         }
@@ -322,11 +331,15 @@ public abstract class ChunkMapTrackedEntityMixin
                 // SnapshotList under owner/tracker authority. Failure escapes
                 // immediately; this method neither catches it nor runs/requeues a
                 // recovery body. The pre-existing bit is consumed only on success.
+                boolean removalsSettled = this.fabrolia$commitRemovalsBeforeBulk();
                 IslandEntityTracking.commitBulkPairingRefresh(this,
                         () -> this.updatePlayers(level.players()));
-                this.fabrolia$pendingBulkPairingRefresh = false;
+                // A declined removal hid its listener from this pass: refresh again behind it.
+                this.fabrolia$pendingBulkPairingRefresh = !removalsSettled
+                        && this.fabrolia$islandTrackingState
+                        != IslandTrackedEntityAccess.TRACKING_RETIRED;
             }
-            // Try each identity at most once per publication generation. A normal
+            // Attempt at most the records staged at entry per publication generation. A normal
             // exact-range ADD decline is terminal: installed VMP's staging window
             // calls updatePlayers for every coarse candidate again, and retaining
             // every decline would turn 12k trackers x 100 players into a permanent
@@ -339,17 +352,17 @@ public abstract class ChunkMapTrackedEntityMixin
                     // Detach, validate and enter the exact transformed body under
                     // one admission. commitPairingInAdmittedBody deliberately has
                     // no nested W gate which could refuse this already-owned item.
-                    com.axalotl.fabrolia.common.regions.IslandPendingPairing pending =
-                            this.fabrolia$pendingIslandPairings.removeFirst();
-                    boolean removal = pending.intent()
-                            == com.axalotl.fabrolia.common.regions.IslandPendingPairing.Intent.REMOVE;
-                    if (removal) {
-                        // Desired-ABSENT remains valid after disconnect, respawn or a
-                        // dimension move. Those lifecycle edges are exactly when VMP
-                        // invokes removePlayer and the old listener can still be in
-                        // seenBy. Only the captured player/listener identity matters.
-                        if (!pending.matchesRemovalPlayer(pending.player())) return true;
-                    } else if (!pending.matchesExactly(pending.player())
+                    IslandPendingPairing staged = this.fabrolia$pendingIslandPairings.removeFirst();
+                    // Desired-ABSENT remains valid after disconnect, respawn or a
+                    // dimension move. Those lifecycle edges are exactly when VMP
+                    // invokes removePlayer and the old listener can still be in
+                    // seenBy. Only the captured player/listener identity matters.
+                    // A declined removal is restaged together with its re-entry.
+                    if (staged.removes() && staged.matchesRemovalPlayer(staged.player())
+                            && !this.fabrolia$commitStagedRemoval(staged)) return true;
+                    // A viewer which came back is evaluated only now, behind its removal.
+                    IslandPendingPairing pending = staged.removes() ? staged.reentry() : staged;
+                    if (pending == null || !pending.matchesExactly(pending.player())
                             || pending.player().isRemoved()
                             || pending.player().hasDisconnected()
                             || this.entity.isRemoved()
@@ -361,22 +374,8 @@ public abstract class ChunkMapTrackedEntityMixin
                     // tracking, then preserves seenBy -> bundle -> callback -> debug
                     // order. The commit scope suppresses VMP's redundant pre-add
                     // tickAlways because the cache refresh just completed above.
-                    if (removal) {
-                        IslandEntityTracking.commitPairingInAdmittedBody(
-                                this, pending,
-                                () -> this.fabrolia$removeCapturedPairing(pending));
-                    } else {
-                        IslandEntityTracking.commitPairingInAdmittedBody(
-                                this, pending, () -> this.updatePlayer(pending.player()));
-                    }
-                    if (fabrolia$mustRetry(pending)
-                            && this.fabrolia$islandTrackingState
-                            != IslandTrackedEntityAccess.TRACKING_RETIRED) {
-                        // This is a post-body successor, not cleanup. A peer W
-                        // selected while the transformed body ran forbids re-arm.
-                        RegionScheduler.runSuccessBodyIfHealthy(
-                                () -> this.fabrolia$restagePairing(pending));
-                    }
+                    IslandEntityTracking.commitPairingInAdmittedBody(
+                            this, pending, () -> this.updatePlayer(pending.player()));
                     return true;
                 });
                 if (!consumed) break;
@@ -388,9 +387,66 @@ public abstract class ChunkMapTrackedEntityMixin
     }
 
     /**
+     * The bulk refresh adds only listeners absent from seenBy, so it would skip a
+     * viewer which returned (or respawned on the same listener) while its removal is
+     * still staged, and that removal would then hide the entity for good. Commit
+     * staged removals first; the refresh evaluates current visibility behind them.
+     *
+     * @return false when a removal did not commit and stays staged
+     */
+    @Unique
+    private boolean fabrolia$commitRemovalsBeforeBulk() {
+        java.util.ArrayList<ServerPlayer> leaving = null;
+        for (var entry : this.fabrolia$pendingIslandPairings.entrySet()) {
+            if (!entry.getValue().removes()) continue;
+            if (leaving == null) leaving = new java.util.ArrayList<>(2);
+            leaving.add(entry.getKey());
+        }
+        if (leaving == null) return true;
+        boolean settled = true;
+        for (ServerPlayer player : leaving) {
+            settled &= RegionScheduler.callSuccessBooleanIfHealthy(() -> {
+                // A callback of an earlier removal may have changed the queue.
+                IslandPendingPairing staged = this.fabrolia$pendingIslandPairings.get(player);
+                if (staged == null || !staged.removes()) return true;
+                this.fabrolia$pendingIslandPairings.remove(player);
+                if (!this.fabrolia$commitStagedRemoval(staged)) return false;
+                // Kept: a viewer still joining is not in the level's player list yet.
+                if (staged.reentry() != null) {
+                    this.fabrolia$pendingIslandPairings.putIfAbsent(player, staged.reentry());
+                }
+                return true;
+            });
+        }
+        return settled;
+    }
+
+    /**
+     * Runs one detached REMOVE inside its caller's admission.
+     *
+     * @return false when nothing may follow it: the listener is still paired (the
+     *         record is staged again) or the tracker retired
+     */
+    @Unique
+    private boolean fabrolia$commitStagedRemoval(IslandPendingPairing pending) {
+        IslandEntityTracking.commitPairingInAdmittedBody(
+                this, pending, () -> this.fabrolia$removeCapturedPairing(pending));
+        if (this.fabrolia$islandTrackingState
+                == IslandTrackedEntityAccess.TRACKING_RETIRED) return false;
+        if (!fabrolia$mustRetry(pending)) return true;
+        // This is a post-body successor, not cleanup. A peer W
+        // selected while the transformed body ran forbids re-arm.
+        RegionScheduler.runSuccessBodyIfHealthy(
+                () -> this.fabrolia$restagePairing(pending));
+        return false;
+    }
+
+    /**
      * Re-arms a detached REMOVE at the tail. Every stager validates that the
      * viewer's session is current, and a staged ADD never re-enters seenBy, so
-     * a second record for the retried identity is a broken invariant.
+     * a second record for the retried identity is a broken invariant. A respawn
+     * successor staged on the same listener moves behind the retried removal:
+     * committed ahead of it, its ADD would be a no-op and the removal final.
      */
     @Unique
     private void fabrolia$restagePairing(
@@ -399,6 +455,17 @@ public abstract class ChunkMapTrackedEntityMixin
                 pending.player(), pending) != null) {
             throw new IllegalStateException(
                     "island pairing retry found a second record for its viewer identity");
+        }
+        java.util.ArrayList<ServerPlayer> successors = null;
+        for (var entry : this.fabrolia$pendingIslandPairings.entrySet()) {
+            if (entry.getKey() == pending.player()
+                    || entry.getValue().listener() != pending.listener()) continue;
+            if (successors == null) successors = new java.util.ArrayList<>(1);
+            successors.add(entry.getKey());
+        }
+        if (successors == null) return;
+        for (ServerPlayer successor : successors) {
+            this.fabrolia$pendingIslandPairings.getAndMoveToLast(successor);
         }
     }
 
@@ -679,6 +746,9 @@ public abstract class ChunkMapTrackedEntityMixin
                 original.call(player);
             } else {
                 if (IslandEntityTracking.stagePairingIfOwned(this, player)) return;
+                // Immediate evaluation overtakes the owner tail: a removal of this
+                // client staged earlier still comes first.
+                this.fabrolia$commitStagedPairingNowLocked(player);
                 original.call(player);
             }
         }

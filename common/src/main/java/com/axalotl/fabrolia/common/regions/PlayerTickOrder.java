@@ -843,9 +843,19 @@ public final class PlayerTickOrder {
         MAIN_PARK_YIELD_MAX_NANOS.accumulateAndGet(waited, Math::max);
     }
 
-    static void resetForTest() {
+    /**
+     * Physical Main, with no region worker live (the scheduler stopped, or a new server starts):
+     * drops the islands, the function plan and the tick of the old runtime. A world opened after
+     * another in the same process has its own game time, so an old {@link #markedTick} would hide
+     * every arrival until the new world passed it.
+     */
+    static void reset() {
         OBSERVERS.clear();
         PARKED.set(0);
+        DEFERRED.set(0);
+        DEFER_WAKE_AT.set(Long.MAX_VALUE);
+        observedPlan = null;
+        ROOT_SCANS.clear();
         markedTick = Long.MIN_VALUE;
     }
 

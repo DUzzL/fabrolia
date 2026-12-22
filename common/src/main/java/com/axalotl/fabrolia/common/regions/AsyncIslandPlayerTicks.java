@@ -5253,7 +5253,7 @@ public final class AsyncIslandPlayerTicks {
                 if (beforeSkipWait) LANDED_SKIP_HANDOFFS_BEFORE_WAIT.increment();
                 landed = true;
             } else {
-                // Not accepted within the bound, already run, or another handoff's continuation.
+                // A live lifecycle body also leaves delivery to the queued continuation.
                 SKIP_HANDOFF_MISSES.increment();
             }
         }
@@ -7240,7 +7240,7 @@ public final class AsyncIslandPlayerTicks {
          * FIX11 c4 (item 2): physical Main, before its connection tick, outside the player's state
          * lock: runs the accepted continuation now instead of from the task queue (which then skips
          * it). Waits at most {@code boundNanos} while the publisher still offers it; false when it
-         * was not accepted by then, already ran or was cancelled.
+         * was not accepted by then, already ran, was cancelled or has to wait for a lifecycle body.
          */
         private boolean landEarly(long boundNanos) {
             long start = System.nanoTime();
@@ -7273,7 +7273,7 @@ public final class AsyncIslandPlayerTicks {
          * an early landing leaves its queued task as the one ticket. A session has one
          * MAIN_HANDOFF claim, so at most one accepted continuation can be parked.
          */
-        private boolean waitsForLifecycleBody(boolean fromQueue) {
+        private boolean deferForLifecycleBody(boolean fromQueue) {
             synchronized (state) {
                 if (state.lifecycleMutationBodyDepth == 0) return false;
                 if (fromQueue) {
@@ -7320,20 +7320,21 @@ public final class AsyncIslandPlayerTicks {
                 } else if (executionState != ACCEPTED) {
                     failure = publishFatalFailure(new IllegalStateException(
                             "A5 Main handoff continuation executed more than once"));
-                } else if (server.isSameThread() && waitsForLifecycleBody(fromQueue)) {
-                    // Still ACCEPTED: no body entered, no rollback owed. Off physical Main the
-                    // check below fails loud instead.
-                    return false;
-                } else {
-                    executionState = RUNNING;
                 }
+                boolean deferred = false;
                 try {
                     if (failure == null) {
-                        RegionScheduler.throwWorkerFailureIfAny();
-                        if (!server.isSameThread()) {
+                        if (!RegionalPlayerEntityTicksV2.isPhysicalServerThread(server)) {
                             throw new IllegalStateException(
                                     "A5 Main handoff continuation ran off physical Main");
                         }
+                        // Only successful parking leaves the claim ACCEPTED. A conflicting
+                        // closer must pass through the same fatal publication and rollback
+                        // as a failed body: vanilla logs ordinary queued-task exceptions.
+                        deferred = deferForLifecycleBody(fromQueue);
+                        if (deferred) return false;
+                        executionState = RUNNING;
+                        RegionScheduler.throwWorkerFailureIfAny();
                         if (Thread.holdsLock(state)) {
                             throw new IllegalStateException(
                                     "A5 Main handoff continuation executed inline under state lock");
@@ -7349,16 +7350,14 @@ public final class AsyncIslandPlayerTicks {
                     // while this exact continuation exhausts terminal cleanup.
                     failure = publishFatalFailure(thrown);
                 } finally {
-                    // A failure from the first FIFO-copy step can leave
-                    // MAIN_HANDOFF intact. Roll it back before this unique Runnable
-                    // becomes terminal; successful MAIN publication is a no-op here.
-                    try {
-                        failure = containMainHandoffFailure(
-                                state, handoff, failure);
-                    } catch (Throwable cleanup) {
-                        failure = FailStops.mergeFailure(failure, cleanup);
+                    if (!deferred) {
+                        try {
+                            failure = containMainHandoffFailure(state, handoff, failure);
+                        } catch (Throwable cleanup) {
+                            failure = FailStops.mergeFailure(failure, cleanup);
+                        }
+                        executionState = TERMINAL;
                     }
-                    executionState = TERMINAL;
                 }
             }
             if (failure == null) {

@@ -13,6 +13,7 @@ import net.minecraft.world.level.block.entity.TickingBlockEntity;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.lang.ref.WeakReference;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collection;
@@ -52,6 +53,12 @@ public final class RegionScheduler {
     private RegionScheduler() {}
 
     private static volatile MinecraftServer server;
+    /**
+     * The server the static clock state belongs to ({@link #adoptServerClocks}). Kept over a
+     * scheduler stop, since regions off and on again is the same server; weak, so it does not
+     * retain a closed one.
+     */
+    private static volatile WeakReference<MinecraftServer> clockServer = new WeakReference<>(null);
     private static volatile RegionWorkerPool pool;
     /** Startup failure/admission authority before the runtime is scheduler-visible. */
     private static volatile RegionWorkerPool transitionPool;
@@ -398,6 +405,23 @@ public final class RegionScheduler {
         return expectedPool.runPacerBodyIfHealthy(body);
     }
 
+    /**
+     * Physical Main, at every scheduler start, also with region threading off: the first start of a
+     * server drops the clock state of the server before it (an integrated server opens world after
+     * world in one process). A later start on the same server keeps its tick rate. Never while a
+     * runtime is live.
+     */
+    static void adoptServerClocks(MinecraftServer mcServer) {
+        if (clockServer.get() == mcServer) return;
+        synchronized (LIFECYCLE_LOCK) {
+            if (lifecycleState != LifecycleState.STOPPED) return;
+        }
+        TemporalControl.startServer(mcServer);
+        PlayerTickOrder.reset();
+        CommandLevelOrder.reset();
+        clockServer = new WeakReference<>(mcServer);
+    }
+
     public static void start(MinecraftServer mcServer) {
         if (!RegionalPlayerEntityTicksV2.schedulerLifecycleTransitionAllowed(mcServer)) {
             throw new IllegalStateException(
@@ -406,6 +430,7 @@ public final class RegionScheduler {
         if (ParallelProcessor.serverStopping(mcServer)) {
             throw new IllegalStateException("region scheduler cannot start during server shutdown");
         }
+        adoptServerClocks(mcServer);
         boolean regionThreadingEnabled = callSuccessBooleanIfHealthy(() -> {
             if (!FabroliaConfig.enableRegionThreading) {
                 LOGGER.debug("RegionScheduler: enableRegionThreading=false, scheduler dormant");
@@ -585,6 +610,8 @@ public final class RegionScheduler {
             }
         }
         PER_LEVEL.clear();
+        PlayerTickOrder.reset();
+        CommandLevelOrder.reset();
         synchronized (LIFECYCLE_LOCK) {
             Throwable retiredWinner = startedPool == null
                     ? null : startedPool.fatalFailureOrNull();
@@ -912,6 +939,12 @@ public final class RegionScheduler {
         if (!failedGeneration && clearFailure != null) FailStops.rethrow(clearFailure);
         try {
             PER_LEVEL.clear();
+            // The workers are joined and the islands gone: release what the clocks hold of them.
+            // The tick rate stays, regions can come back on in this server.
+            PlayerTickOrder.reset();
+            CommandLevelOrder.reset();
+            MinecraftServer stopped = server;
+            if (stopped != null && ParallelProcessor.serverStopping(stopped)) TemporalControl.clearAcks();
         } catch (Throwable cleanup) {
             clearFailure = FailStops.mergeFailureCapped(clearFailure, cleanup);
         }

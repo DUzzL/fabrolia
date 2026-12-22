@@ -73,8 +73,22 @@ class IslandEntityPairingStateModelTest {
         assertEquals(List.of(Intent.REMOVE), tracker.pendingIntents(viewer),
                 "desired-ABSENT replaces an outstanding REVALIDATE");
         assertTrue(tracker.stagePresent(viewer));
-        assertEquals(List.of(Intent.PRESENT), tracker.pendingIntents(viewer),
-                "a later desired-PRESENT wins without duplicating the session");
+        assertTrue(tracker.stagePresent(viewer));
+        assertEquals(List.of(Intent.REMOVE, Intent.PRESENT), tracker.pendingIntents(viewer),
+                "a return never erases the uncommitted removal and stays one obligation");
+
+        assertTrue(tracker.islandTail(island));
+        assertEquals(List.of(Kind.SPAWN, Kind.DELTA, Kind.REMOVE, Kind.SPAWN),
+                tracker.eventsFor(viewer.connection));
+        assertEquals(List.of(), tracker.pendingIntents(viewer));
+
+        assertTrue(tracker.stageAbsent(viewer));
+        assertTrue(tracker.stagePresent(viewer));
+        assertTrue(tracker.stageAbsent(viewer));
+        assertEquals(List.of(Intent.REMOVE), tracker.pendingIntents(viewer),
+                "leaving again withdraws only the return");
+        assertTrue(tracker.islandTail(island));
+        assertFalse(tracker.visible(viewer.connection));
     }
 
     @Test
@@ -593,7 +607,11 @@ class IslandEntityPairingStateModelTest {
         }
     }
 
-    private record Pending(Viewer player, Listener listener, Intent intent) {
+    /** {@code reentry}: the PRESENT staged behind this uncommitted REMOVE, or null. */
+    private record Pending(Viewer player, Listener listener, Intent intent, Pending reentry) {
+        Pending(Viewer player, Listener listener, Intent intent) {
+            this(player, listener, intent, null);
+        }
         boolean matchesExactly(Viewer candidate) {
             return candidate == player && candidate != null
                     && candidate.connection == listener
@@ -661,14 +679,14 @@ class IslandEntityPairingStateModelTest {
                     || viewer.removed || viewer.disconnected
                     || viewer.level != ModelLevel.INSTANCE
                     || viewer.connection.player != viewer) return false;
-            Intent intent = Intent.PRESENT;
+            Pending present = new Pending(viewer, viewer.connection, Intent.PRESENT);
             Pending staged = pending.get(viewer);
-            if (staged == null || !staged.matchesExactly(viewer)) {
+            if (staged != null && staged.intent() == Intent.REMOVE) {
+                pending.put(viewer, new Pending(viewer, staged.listener(), Intent.REMOVE, present));
+            } else if (staged == null || !staged.matchesExactly(viewer)) {
                 // Rebound session (defensive-only in production): stale record dropped, live one at the tail.
                 pending.remove(viewer);
-                pending.put(viewer, new Pending(viewer, viewer.connection, intent));
-            } else if (staged.intent() != intent) {
-                pending.put(viewer, new Pending(viewer, viewer.connection, intent));
+                pending.put(viewer, present);
             }
             return true;
         }
@@ -677,9 +695,11 @@ class IslandEntityPairingStateModelTest {
             if (state == State.RETIRED || viewer == null || viewer.connection == null) {
                 return false;
             }
-            pending.remove(viewer);
-            if (visible.containsKey(viewer.connection)) {
-                pending.put(viewer, new Pending(viewer, viewer.connection, Intent.REMOVE));
+            Pending staged = pending.remove(viewer);
+            Listener listener = staged != null && staged.intent() == Intent.REMOVE
+                    ? staged.listener() : viewer.connection;
+            if (visible.containsKey(listener)) {
+                pending.put(viewer, new Pending(viewer, listener, Intent.REMOVE));
             }
             return true;
         }
@@ -770,41 +790,47 @@ class IslandEntityPairingStateModelTest {
             int attempts = pending.size();
             for (int attempt = 0; attempt < attempts && !pending.isEmpty(); attempt++) {
                 Pending candidate = pending.pollFirstEntry().getValue();
-                boolean removal = candidate.intent() == Intent.REMOVE;
-                if (removal) {
-                    if (!candidate.matchesRemovalPlayer(candidate.player())) continue;
-                } else if (!candidate.matchesExactly(candidate.player())
-                        || candidate.player().removed || candidate.player().disconnected
-                        || candidate.player().level != ModelLevel.INSTANCE) {
-                    continue;
+                commit(candidate, venue);
+                if (mustRetry(candidate)) {
+                    if (pending.putIfAbsent(candidate.player(), candidate) != null) throw new ModelFailure();
+                } else if (candidate.reentry() != null) {
+                    commit(candidate.reentry(), venue);
                 }
-                if (failNext == candidate.intent()) {
-                    failNext = null;
-                    requeueAfterFailure(candidate);
-                    throw new ModelFailure();
-                }
-                switch (candidate.intent()) {
-                    case PRESENT -> {
-                        if (visible.containsKey(candidate.listener())) break;
-                        if (declineNextAdd) {
-                            declineNextAdd = false;
-                        } else {
-                            visible.put(candidate.listener(), candidate.player());
-                            timeline.add(new Event(Kind.SPAWN, candidate.player(),
-                                    candidate.listener(), venue));
-                        }
+            }
+        }
+
+        private void commit(Pending candidate, Object venue) {
+            boolean removal = candidate.intent() == Intent.REMOVE;
+            if (removal) {
+                if (!candidate.matchesRemovalPlayer(candidate.player())) return;
+            } else if (!candidate.matchesExactly(candidate.player())
+                    || candidate.player().removed || candidate.player().disconnected
+                    || candidate.player().level != ModelLevel.INSTANCE) {
+                return;
+            }
+            if (failNext == candidate.intent()) {
+                failNext = null;
+                requeueAfterFailure(candidate);
+                throw new ModelFailure();
+            }
+            switch (candidate.intent()) {
+                case PRESENT -> {
+                    if (visible.containsKey(candidate.listener())) break;
+                    if (declineNextAdd) {
+                        declineNextAdd = false;
+                    } else {
+                        visible.put(candidate.listener(), candidate.player());
+                        timeline.add(new Event(Kind.SPAWN, candidate.player(),
+                                candidate.listener(), venue));
                     }
-                    case REMOVE -> {
-                        if (declineNextRemove) {
-                            declineNextRemove = false;
-                        } else if (visible.remove(candidate.listener()) != null) {
-                            timeline.add(new Event(Kind.REMOVE, candidate.player(),
-                                    candidate.listener(), venue));
-                        }
-                    }
                 }
-                if (mustRetry(candidate) && pending.putIfAbsent(candidate.player(), candidate) != null) {
-                    throw new ModelFailure();
+                case REMOVE -> {
+                    if (declineNextRemove) {
+                        declineNextRemove = false;
+                    } else if (visible.remove(candidate.listener()) != null) {
+                        timeline.add(new Event(Kind.REMOVE, candidate.player(),
+                                candidate.listener(), venue));
+                    }
                 }
             }
         }
@@ -856,7 +882,9 @@ class IslandEntityPairingStateModelTest {
 
         synchronized List<Intent> pendingIntents(Viewer viewer) {
             Pending staged = pending.get(viewer);
-            return staged == null ? List.of() : List.of(staged.intent());
+            if (staged == null) return List.of();
+            return staged.reentry() == null ? List.of(staged.intent())
+                    : List.of(staged.intent(), staged.reentry().intent());
         }
 
         synchronized List<Kind> eventsFor(Listener listener) {
