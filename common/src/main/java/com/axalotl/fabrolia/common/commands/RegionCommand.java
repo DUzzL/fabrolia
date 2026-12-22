@@ -7,6 +7,7 @@ import com.axalotl.fabrolia.common.regions.Region;
 import com.axalotl.fabrolia.common.regions.RegionScheduler;
 import com.axalotl.fabrolia.common.regions.RegionizedServer;
 import com.axalotl.fabrolia.common.regions.FailStops;
+import com.axalotl.fabrolia.common.regions.ForeignMainWork;
 import com.axalotl.fabrolia.common.regions.MainFallbackStats;
 import net.minecraft.commands.arguments.IntegerArgument;
 import com.mojang.brigadier.builder.LiteralArgumentBuilder;
@@ -685,6 +686,10 @@ public final class RegionCommand {
                 MainFallbackStats.BUCKET_WAITS, false);
         waitSection(out, "Island stops: standing Main service requests (request until served)",
                 MainFallbackStats.SERVICE_STOPS, false);
+        List<String> mods = ForeignMainWork.known();
+        out.section("Code of other mods that changes the world on Main (" + mods.size() + ")");
+        if (mods.isEmpty()) out.note("none");
+        for (String mod : mods) out.line(InfoText.text(mod, ChatFormatting.GRAY));
         out.note("Wait = time Main spent blocked in the call, including the services it ran"
                 + " while spinning; a fence's hold = time it kept every island stopped."
                 + " An island stop is time an island stayed stopped at a unit boundary for Main."

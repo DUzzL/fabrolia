@@ -43,6 +43,7 @@ public final class RegionAccessDetector {
         }
         Thread t = Thread.currentThread();
         if (!(t instanceof RegionWorkerThread w)) {
+            ForeignMainWork.changesBlock(level, pos);
             return false;
         }
         if (w.exclusiveEntityPhase != null && w.exclusiveEntityPhase.ownsTarget(level, pos)) {

@@ -5,6 +5,7 @@ import com.axalotl.fabrolia.common.parallelised.utils.ConcurrentIdentitySet;
 import com.axalotl.fabrolia.common.regions.FabroliaLocks;
 import com.axalotl.fabrolia.common.regions.FailStops;
 import com.axalotl.fabrolia.common.regions.ForeignEntityEffects;
+import com.axalotl.fabrolia.common.regions.ForeignMainWork;
 import com.axalotl.fabrolia.common.regions.IslandMainCall;
 import com.axalotl.fabrolia.common.regions.IslandPendingPairing;
 import com.axalotl.fabrolia.common.regions.NetherPortalTransfers;
@@ -128,6 +129,7 @@ public abstract class ServerPlayerMixin extends Player implements
     @WrapMethod(method = "openMenu(Lnet/minecraft/world/MenuProvider;)Ljava/util/OptionalInt;")
     private java.util.OptionalInt fabrolia$openMenuWhereItsBlockIsHeld(
             net.minecraft.world.MenuProvider provider, Operation<java.util.OptionalInt> original) {
+        ForeignMainWork.changes((ServerPlayer) (Object) this);
         if (com.axalotl.fabrolia.common.regions.PlayerRemoteState.opensLater(
                 (ServerPlayer) (Object) this, provider)) {
             return java.util.OptionalInt.empty();

@@ -2,6 +2,7 @@ package com.axalotl.fabrolia.common.mixin.world;
 
 import com.axalotl.fabrolia.common.parallelised.utils.FabroliaRandomStriping;
 import com.axalotl.fabrolia.common.regions.FabroliaLocks;
+import com.axalotl.fabrolia.common.regions.ForeignMainWork;
 import com.axalotl.fabrolia.common.regions.IslandMainCall;
 import com.axalotl.fabrolia.common.regions.RegionAccessDetector;
 import com.axalotl.fabrolia.common.regions.RegionWorkerThread;
@@ -117,6 +118,7 @@ public abstract class LevelMixin implements LevelAccessor, AutoCloseable,
     @Inject(method = "blockEntityChanged", at = @At("HEAD"))
     private void fabrolia$noticeRemoteStorage(BlockPos pos, CallbackInfo ci) {
         RemoteLinks.onBlockEntityWrite((Level) (Object) this, pos);
+        ForeignMainWork.changesBlockEntity((Level) (Object) this, pos);
     }
 
     @Unique

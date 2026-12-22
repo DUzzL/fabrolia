@@ -73,11 +73,21 @@ final class LockCircle {
         static final long FIRST_NANOS = 10_000_000L;
         private static final long LONGEST_NANOS = 500_000_000L;
 
-        private long pause = FIRST_NANOS;
-        private long due = System.nanoTime() + FIRST_NANOS;
+        private long pause;
+        private long due;
         private Reading last = Reading.NOTHING;
         private String circle;
         private boolean main;
+
+        Watch() {
+            this(FIRST_NANOS);
+        }
+
+        /** For a wait that is seldom part of a circle and often lasts longer than {@link #FIRST_NANOS}. */
+        Watch(long firstNanos) {
+            pause = firstNanos;
+            due = System.nanoTime() + firstNanos;
+        }
 
         /** Proven by two readings; stays true. */
         boolean closed() {

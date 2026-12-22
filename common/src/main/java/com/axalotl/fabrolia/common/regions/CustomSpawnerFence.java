@@ -13,7 +13,7 @@ import net.minecraft.world.level.gamerules.GameRules;
  * zero they pick players, read blocks around them and add mobs, in chunks that
  * a running island may own (audit C-02). That one tick runs under the global
  * fence; every other tick only counts down and keeps its vanilla place.
- * Spawners Fabrolia does not know keep running unfenced.
+ * Another mod's spawner runs like its other work on Main ({@link ForeignMainWork}).
  */
 public final class CustomSpawnerFence {
     private CustomSpawnerFence() {}
@@ -22,7 +22,7 @@ public final class CustomSpawnerFence {
         RegionizedServer rs = RegionScheduler.forLevel(level);
         if (rs == null || !rs.asyncActive || rs.currentThreadHoldsAllClaims()
                 || IslandCommands.fenceWindowHeld() || !worksThisTick(level, spawner, spawnEnemies)) {
-            body.run();
+            ForeignMainWork.run(spawner, level, body);
             return;
         }
         AsyncIslandPlayerTicks.runFencedMainMutation("custom spawner world work", body);

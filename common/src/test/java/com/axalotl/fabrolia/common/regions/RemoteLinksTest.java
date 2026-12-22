@@ -248,7 +248,8 @@ class RemoteLinksTest {
                 .contains("if (!RemoteLinks.admits(owner, false, own -> own == source || owners.contains(own))) {"),
                 "golem windows: the source's claim has no holder yet, so it is named here");
         String commands = fabroliaSource("common/regions/IslandCommands.java");
-        assertTrue(section(commands, "public static void mainClaim(IslandRegistry.PIsland owner) {", "\n    }\n")
+        assertTrue(section(commands,
+                "static boolean mainClaim(IslandRegistry.PIsland owner, String site, LockCircle.Watch locks) {", "\n    }\n")
                 .contains("while (!claimWithLinked(owner, true)) {"));
         assertTrue(section(commands, "public static boolean tryMainClaim(IslandRegistry.PIsland owner, String site) {",
                 "\n    }\n").contains("!claimWithLinked(owner, false)"));

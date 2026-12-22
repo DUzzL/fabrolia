@@ -65,6 +65,7 @@ import com.axalotl.fabrolia.common.utils.SpawnFutureTaker;
 import com.axalotl.fabrolia.common.regions.FabroliaLocks;
 import com.axalotl.fabrolia.common.regions.FailStops;
 import com.axalotl.fabrolia.common.regions.FlatEntityTickListAccess;
+import com.axalotl.fabrolia.common.regions.ForeignMainWork;
 import com.axalotl.fabrolia.common.regions.IslandMainCall;
 import com.axalotl.fabrolia.common.regions.RegionizedServer;
 import com.axalotl.fabrolia.common.regions.TntExplosionFootprint;
@@ -1196,6 +1197,8 @@ public abstract class ServerLevelMixin extends Level implements WorldGenLevel,
                     particleInfo, explosionSound, original));
             return;
         }
+        // The entity query reaches two radii far; see TntExplosionFootprint for the margin.
+        ForeignMainWork.changesBlocksAround(this.getLevel(), x, z, radius * 2.0 + 4.0);
         synchronized (FabroliaLocks.tickLockOr(this.fabrolia$explosionLock)) {
             FabroliaNavigationBatch navigationState = (Object) this instanceof FabroliaNavigationBatch batch
                     ? batch : null;

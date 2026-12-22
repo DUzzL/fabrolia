@@ -325,8 +325,11 @@ region tick on a worker thread, and several regions tick at the same time.
   another region) runs on the server thread while the tick waits for it. The result is the
   same as in vanilla, but every other region has to stop for it. If the work need not happen
   at once, hand it over with `MinecraftServer.execute`.
-- Code in a server or level tick event runs on the server thread. To change a block or an
-  entity of a region from there, hand the work to its owner with
+- Code in a server or level tick event, a task given to the server and a packet handler run
+  on the server thread, beside the ticking regions. Once such code has changed the world, the
+  server thread waits for every region whose entities, items or block entities it reads or
+  whose blocks it changes, and holds them until the code returns. The result stays exact, but
+  the wait costs time. If you know the place, hand the work to its owner instead with
   `FabroliaIslandApi.executeOnOwner`.
 
 `FabroliaIslandApi.executeOnOwner` runs inline under an existing spatial claim.

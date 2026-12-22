@@ -1012,6 +1012,8 @@ public final class RegionizedServer {
                 // claim pass waits approximately for their MAX instead.
                 intentIslands = publishAllIslandClaimIntents(islandRegistry.islands());
                 for (IslandRegistry.PIsland p : intentIslands.islands) {
+                    // Code of another mod, whose window holds this island, saves the level.
+                    if (IslandCommands.mainHolds(p)) continue;
                     current = p;
                     currentClaimed = false;
                     long spinStart = System.nanoTime();

@@ -3,6 +3,7 @@ package com.axalotl.fabrolia.common.mixin.entity;
 import com.axalotl.fabrolia.common.utils.EffectMap;
 import com.axalotl.fabrolia.common.regions.FabroliaLocks;
 import com.axalotl.fabrolia.common.regions.ForeignEntityEffects;
+import com.axalotl.fabrolia.common.regions.ForeignMainWork;
 import com.axalotl.fabrolia.common.regions.IslandMainCall;
 import com.axalotl.fabrolia.common.regions.RaidOwnership;
 import net.minecraft.server.level.ServerPlayer;
@@ -82,6 +83,7 @@ public abstract class LivingEntityMixin extends Entity {
     @WrapMethod(method = "hurtServer")
     private boolean fabrolia$damageFromAnotherIsland(ServerLevel level, DamageSource source, float damage,
                                                     Operation<Boolean> original) {
+        ForeignMainWork.changes(this);
         if (ForeignEntityEffects.isForeign(this)) {
             return IslandMainCall.call("damage to another island's entity",
                     () -> original.call(level, source, damage), () -> false);
@@ -130,6 +132,7 @@ public abstract class LivingEntityMixin extends Entity {
 
     @WrapMethod(method = "addEffect(Lnet/minecraft/world/effect/MobEffectInstance;Lnet/minecraft/world/entity/Entity;)Z")
     private boolean addEffect(MobEffectInstance newEffect, Entity source, Operation<Boolean> original) {
+        ForeignMainWork.changes(this);
         synchronized (FabroliaLocks.entityLock(this.fabrolia$lock)) {
             return newEffect != null ? original.call(newEffect, source) : false;
         }
@@ -137,6 +140,7 @@ public abstract class LivingEntityMixin extends Entity {
 
     @WrapMethod(method = "removeEffect")
     private boolean removeEffect(Holder<MobEffect> effect, Operation<Boolean> original) {
+        ForeignMainWork.changes(this);
         synchronized (FabroliaLocks.entityLock(this.fabrolia$lock)) {
             return effect != null ? original.call(effect) : false;
         }
@@ -149,6 +153,7 @@ public abstract class LivingEntityMixin extends Entity {
 
     @WrapMethod(method = "removeAllEffects")
     private boolean removeAllEffects(Operation<Boolean> original) {
+        ForeignMainWork.changes(this);
         synchronized (FabroliaLocks.entityLock(this.fabrolia$lock)) {
             return original.call();
         }

@@ -1,5 +1,6 @@
 package com.axalotl.fabrolia.common.mixin.utils;
 
+import com.axalotl.fabrolia.common.compat.ForeignTickHandlers;
 import com.axalotl.fabrolia.common.compat.ModSharedState;
 import com.axalotl.fabrolia.common.utils.C2meRegionalHolderCompatibility;
 import com.axalotl.fabrolia.common.utils.ProximityRosterTransform;
@@ -274,6 +275,11 @@ public class SynchronisePlugin implements IMixinConfigPlugin {
         rewriteFastutilInstantiations(targetClassName, targetClass);
         if ("net.minecraft.server.level.ChunkMap".equals(targetClassName)) {
             ProximityRosterTransform.registerExtensionOnce();
+        }
+        if (mixinClassName.endsWith(".common.mixin.server.MinecraftServerMixin")
+                || mixinClassName.endsWith(".common.mixin.world.ServerLevelMixin")) {
+            List<String> handlers = ForeignTickHandlers.apply(targetClassName, targetClass);
+            if (!handlers.isEmpty()) LOGGER.info("Tick handlers of other mods in {}: {}", targetClassName, handlers);
         }
         if (mixinClassName.endsWith(".server.ServerWaypointManagerMixin")) {
             for (MethodNode method : targetClass.methods) {

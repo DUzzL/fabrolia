@@ -8,6 +8,7 @@ import com.axalotl.fabrolia.common.regions.IslandRegistry;
 import com.axalotl.fabrolia.common.regions.RegionScheduler;
 import com.axalotl.fabrolia.common.regions.RegionizedServer;
 import com.axalotl.fabrolia.common.regions.FailStops;
+import com.axalotl.fabrolia.common.regions.ForeignMainWork;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import net.minecraft.network.protocol.game.*;
@@ -242,14 +243,15 @@ public abstract class PlayerInteractionOwnerMixin {
     /**
      * Buttons that mods add to a menu (sort, transfer, a storage terminal) send their own
      * packet, and its handler works on the container like a click. Other mod packets come
-     * without an open menu, some of them many times per second; they do not wait for the island.
+     * without an open menu, some of them many times per second; they wait only for an island
+     * that they change ({@link ForeignMainWork}).
      */
     @WrapMethod(method = "handleCustomPayload")
     private void fabrolia$ownMenuPayload(net.minecraft.network.protocol.common.ServerboundCustomPayloadPacket packet, Operation<Void> original) {
         AsyncIslandPlayerTicks.runVanillaPacketBody(body -> {
             if (fabrolia$rawEntry() || this.player.containerMenu == this.player.inventoryMenu) body.run();
             else withMenuOwner(body);
-        }, () -> original.call(packet));
+        }, () -> ForeignMainWork.runPacket(packet.payload(), this.player, () -> original.call(packet)));
     }
 
     /** The sign write runs in a DEFERRED main task (after async chat

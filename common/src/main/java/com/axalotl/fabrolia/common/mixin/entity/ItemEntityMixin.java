@@ -2,6 +2,7 @@ package com.axalotl.fabrolia.common.mixin.entity;
 
 import com.axalotl.fabrolia.api.utils.SyncItemPickup;
 import com.axalotl.fabrolia.common.regions.FabroliaLocks;
+import com.axalotl.fabrolia.common.regions.ForeignMainWork;
 import com.axalotl.fabrolia.common.regions.NetherPortalTransfers;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
@@ -36,6 +37,7 @@ public abstract class ItemEntityMixin implements SyncItemPickup.Guarded {
     @WrapMethod(method = "hurtServer")
     private boolean fabrolia$guardReservedDamage(ServerLevel level, DamageSource source,
                                                 float damage, Operation<Boolean> original) {
+        if (ForeignMainWork.open()) ForeignMainWork.changes((ItemEntity) (Object) this);
         fabrolia$guard.enterConsumption();
         try {
             if (NetherPortalTransfers.isSourceMutationBlocked(this)) return false;
@@ -81,6 +83,7 @@ public abstract class ItemEntityMixin implements SyncItemPickup.Guarded {
     @WrapMethod(method = "playerTouch")
     private void fabrolia$syncPlayerPickup(Player player, Operation<Void> original) {
         ItemEntity self = (ItemEntity) (Object) this;
+        ForeignMainWork.changes(self);
         if (self.level() instanceof ServerLevel serverLevel) {
             SyncItemPickup.wrap(serverLevel, self, () -> {
                 if (self.level() != player.level()) return;

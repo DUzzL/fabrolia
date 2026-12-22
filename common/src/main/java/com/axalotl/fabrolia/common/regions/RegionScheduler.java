@@ -915,6 +915,7 @@ public final class RegionScheduler {
         try {
             PER_LEVEL.clear();
             RemoteLinks.clear();
+            ForeignMainWork.clear();
         } catch (Throwable cleanup) {
             clearFailure = FailStops.mergeFailureCapped(clearFailure, cleanup);
         }

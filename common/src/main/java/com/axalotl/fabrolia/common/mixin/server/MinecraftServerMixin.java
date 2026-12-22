@@ -1,5 +1,7 @@
 package com.axalotl.fabrolia.common.mixin.server;
 
+import com.axalotl.fabrolia.common.mixin.modwork.TickTaskAccessor;
+import com.axalotl.fabrolia.common.regions.ForeignMainWork;
 import com.axalotl.fabrolia.common.regions.IslandCommands;
 import com.axalotl.fabrolia.common.regions.IslandMainCall;
 import com.axalotl.fabrolia.common.regions.MainClock;
@@ -15,6 +17,7 @@ import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import net.minecraft.gametest.framework.GameTestTicker;
 import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.TickTask;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.network.PlayerChunkSender;
 import net.minecraft.server.network.ServerGamePacketListenerImpl;
@@ -345,7 +348,22 @@ public class MinecraftServerMixin {
             allow = 1)
     private void fabrolia$admitTickable(
             Runnable instance, Operation<Void> original) {
-        RegionScheduler.runSuccessBodyIfHealthy(() -> original.call(instance));
+        RegionScheduler.runSuccessBodyIfHealthy(
+                () -> ForeignMainWork.run(instance, null, () -> original.call(instance)));
+    }
+
+    /** A task that another mod gave to the server. */
+    @WrapMethod(method = "doRunTask(Lnet/minecraft/server/TickTask;)V")
+    private void fabrolia$ownModTask(TickTask task, Operation<Void> original) {
+        Runnable body = task;
+        while (body instanceof TickTaskAccessor wrapper) body = wrapper.fabrolia$runnable();
+        Object window = ForeignMainWork.enterTask(body);
+        try {
+            original.call(task);
+        } catch (Throwable thrown) {
+            throw ForeignMainWork.exitAfter(thrown, window);
+        }
+        ForeignMainWork.exit(window);
     }
 
     @WrapOperation(method = "tickChildren(Ljava/util/function/BooleanSupplier;)V",

@@ -5,6 +5,7 @@ import com.axalotl.fabrolia.common.parallelised.utils.FabroliaTrackingDirtyFlag;
 import com.axalotl.fabrolia.common.regions.EntityTickLease;
 import com.axalotl.fabrolia.common.regions.FabroliaLocks;
 import com.axalotl.fabrolia.common.regions.ForeignEntityEffects;
+import com.axalotl.fabrolia.common.regions.ForeignMainWork;
 import com.axalotl.fabrolia.common.regions.IslandMainCall;
 import com.axalotl.fabrolia.common.regions.RegionScheduler;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
@@ -312,6 +313,7 @@ public abstract class EntityMixin implements ParallelProcessor.TickGuard, Region
     @WrapMethod(method = "setRemoved(Lnet/minecraft/world/entity/Entity$RemovalReason;)V")
     private void setRemoved(Entity.RemovalReason reason, Operation<Void> original) {
         Entity self = (Entity) (Object) this;
+        ForeignMainWork.changes(self);
         if (fabrolia$portalPending && !(self instanceof ServerPlayer)
                 && !com.axalotl.fabrolia.common.regions.NetherPortalTransfers.isResolvingSource(self)) {
             // Once vanilla's portal transfer wins the serial order, later

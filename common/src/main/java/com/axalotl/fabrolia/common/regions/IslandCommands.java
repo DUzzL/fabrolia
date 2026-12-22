@@ -2320,7 +2320,12 @@ public final class IslandCommands {
         // VMP enforces it with a CME that kicks the triggering player). Any
         // future off-main caller of a claim spin gets a no-op, never a drain.
         if (server == null || !server.isSameThread()) return 0;
-        return pumpChunkExecutors(server.getAllLevels(), System.nanoTime());
+        Object wait = ForeignMainWork.enterWait();
+        try {
+            return pumpChunkExecutors(server.getAllLevels(), System.nanoTime());
+        } finally {
+            ForeignMainWork.exit(wait);
+        }
     }
 
     /** The bounded round-robin body of {@link #drainMainChunkServices}. */
@@ -2419,6 +2424,16 @@ public final class IslandCommands {
      *  ensureRunningOnSameThread requeue — now passes through in the mixin;
      *  any new off-main entry is a bug and trips the belt log. */
     public static void mainClaim(IslandRegistry.PIsland owner) {
+        mainClaim(owner, "mainClaim", null);
+    }
+
+    /**
+     * {@link #mainClaim(IslandRegistry.PIsland)} inside the code of another mod, which may hold a lock that the
+     * island waits for. Then {@code locks} ends the wait, and the caller owns nothing.
+     *
+     * @param site names the claim in its ledger and, with {@code locks}, in the statistics of Main's waits
+     */
+    static boolean mainClaim(IslandRegistry.PIsland owner, String site, LockCircle.Watch locks) {
         offMainBelt("mainClaim");
         CommandState.forbidInMainWindow("blocking mainClaim");
         if (mainHolds(owner) || mainFenceOwns(owner)) {
@@ -2471,6 +2486,7 @@ public final class IslandCommands {
                                         + claimForensics(owner));
                     }
                 }
+                if (locks != null && locks.closed()) return false;
                 drainMainChunkServices();
                 LockSupport.parkNanos(20_000L);
             }
@@ -2478,7 +2494,8 @@ public final class IslandCommands {
             owner.withdrawClaimInterest();
             if (contended) {
                 long waited = System.nanoTime() - waitStart;
-                MainFallbackStats.CLAIM_WAITS.record(waited);
+                if (locks == null) MainFallbackStats.CLAIM_WAITS.record(waited);
+                else MainFallbackStats.CLAIM_WAITS.record(site, waited);
             }
         }
         // ACQUIRED. Publication must be leak-proof: every caller arms its
@@ -2489,7 +2506,7 @@ public final class IslandCommands {
         // contract is already broken — release and rethrow, never leak.
         try {
             RegionScheduler.commitSuccessIfHealthy(() -> {
-                owner.noteClaim("mainClaim");
+                owner.noteClaim(site);
                 MAIN_HELD.add(owner);
             });
         } catch (Throwable t) {
@@ -2498,6 +2515,7 @@ public final class IslandCommands {
             FailStops.<RuntimeException>rethrow(
                     publishFatalPreserving(failure));
         }
+        return true;
     }
 
     /**
