@@ -39,6 +39,8 @@ jobs:
           ./gradlew :common:test --stacktrace \
             --tests '*PathCalculationTest' --tests '*PathTypeSlotsTest' \
             --tests '*FlatWalkTest' --tests '*SealedPathTest' \
+            --tests '*BrainFlatBehaviorTest' --tests '*GateBehaviorMixinTest' \
+            --tests '*HardColliderIndexTest' --tests '*LithiumAiTaskCancellationTest' \
             --tests '*PoiChunkLoadFenceTest' --tests '*PoiTakeTicketAtomicityTest' \
             --tests '*IslandEntityPhaseScopeTest.trackerPagesUseTheSampledIslandModeAndFallBackOnTheOwner' \
             --tests '*RegionWorkerPoolSchedulerTest.pureCalculation*' \
