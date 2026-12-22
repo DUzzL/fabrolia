@@ -988,6 +988,7 @@ class IslandEntityPhaseScopeTest {
             return probe;
         }
 
+        @Override public Vec3 getDeltaMovement() { return Vec3.ZERO; }
         @Override public ChunkPos chunkPosition() {
             if (bodyOwner != null) {
                 assertSame(bodyOwner, ((RegionWorkerThread) Thread.currentThread()).currentRegion,

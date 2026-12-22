@@ -4409,7 +4409,7 @@ public final class RegionizedServer {
             RegionScheduler.queueMainSyncFencedTick(e, () -> fabrolia$admitFencedTick(e, lvl), null);
             return;
         }
-        if (ParallelProcessor.usesEndGateway(e)) {
+        if (ParallelProcessor.usesDistantPortal(e)) {
             RegionScheduler.queueMainSyncFencedTick(e, () -> fabrolia$admitFencedTick(e, lvl), null);
             return;
         }
@@ -4418,6 +4418,12 @@ public final class RegionizedServer {
             return;
         }
         if (ParallelProcessor.exitsTheEnd(e)) {
+            RegionScheduler.queueMainSyncFencedTick(e, () -> fabrolia$admitFencedTick(e, lvl), null);
+            return;
+        }
+        // The portal checks above know a portal the entity already stands in; a projectile
+        // touches and uses it in one tick.
+        if (EntityStepReach.needsFence(this, region, e)) {
             RegionScheduler.queueMainSyncFencedTick(e, () -> fabrolia$admitFencedTick(e, lvl), null);
             return;
         }

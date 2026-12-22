@@ -471,6 +471,7 @@ final class IslandUnitContinuationTest {
             world.tickVisits.add(new TickVisit(getId(), clock, region));
         }
         @Override public Level level() { return world; }
+        @Override public net.minecraft.world.phys.Vec3 getDeltaMovement() { return net.minecraft.world.phys.Vec3.ZERO; }
         @Override public EntityType<? extends ItemEntity> getType() { return EntityTypes.ITEM; }
         @Override public EntityTickLease fabrolia$tickLease() { return lease; }
         @Override public byte fabrolia$getSyncCache() { return syncCache; }

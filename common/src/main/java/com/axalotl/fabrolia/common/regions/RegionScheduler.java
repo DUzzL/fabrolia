@@ -2131,6 +2131,47 @@ public final class RegionScheduler {
      * island claim, so {@link #runWithMainEntityClaim} inherits it) or, for
      * fenced tasks, in queue order under the global fence.
      */
+    /** The head of the queue can run in the fence of the task before it. */
+    private static boolean nextSharesFence() {
+        MainSyncTask next = MAIN_SYNC.peek();
+        return next != null && next.allIslandsFenced() && !next.awaitsGlobalJoin()
+                && joinLateCopperTree(next) == next;
+    }
+
+    /**
+     * Runs {@code first} and every fenced task directly behind it in one fence. A volley of
+     * TNT or arrows that leaves its island queues hundreds of them in one tick, and a fence of
+     * its own would make each one wait for the units that started since the last.
+     */
+    private static void runFencedMainSyncs(MainSyncTask first) {
+        if (!nextSharesFence()) {
+            runOneMainSync(first);
+            return;
+        }
+        java.util.ArrayList<MainSyncTask> outer = DEFERRED_TAILS.get();
+        java.util.ArrayList<MainSyncTask> tails = new java.util.ArrayList<>();
+        boolean[] started = new boolean[1];
+        Throwable failure = null;
+        DEFERRED_TAILS.set(tails);
+        try {
+            AsyncIslandPlayerTicks.runFencedMainMutation("globally fenced MAIN_SYNC entity tick", () -> {
+                started[0] = true;
+                runOneMainSync(first);
+                while (nextSharesFence()) runOneMainSync(MAIN_SYNC.poll());
+            });
+        } catch (Throwable thrown) {
+            failure = publishFatalAndSelectWinner(thrown);
+            // Without the fence the first task is out of the queue and its permit still open.
+            if (!started[0]) failure = cancelQueuedMainSync(first, failure);
+        } finally {
+            if (outer == null) DEFERRED_TAILS.remove(); else DEFERRED_TAILS.set(outer);
+        }
+        // Completion edges run after the fence, like those of a claimed bucket after its claim.
+        if (outer != null) outer.addAll(tails);
+        else failure = runDeferredTails(tails, failure);
+        if (failure != null) FailStops.<RuntimeException>rethrow(failure);
+    }
+
     private static void runOneMainSync(MainSyncTask queued) {
         Throwable failure = null;
         boolean permitStarted = false;
@@ -2412,7 +2453,7 @@ public final class RegionScheduler {
                     return ran;
                 }
                 if (queued.allIslandsFenced()) {
-                    runOneMainSync(queued);
+                    runFencedMainSyncs(queued);
                     ran = true;
                 } else {
                     // A nested prefix drain completed the join. Preserve normal source

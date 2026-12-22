@@ -36,17 +36,23 @@ final class EndGatewayFenceTest {
     @Test
     void nonPlayerGatewayProcessRequiresTheGlobalFence() throws Exception {
         Entity idle = entity(Pig.class, null);
-        assertFalse(ParallelProcessor.usesEndGateway(idle));
+        assertFalse(ParallelProcessor.usesDistantPortal(idle));
 
         Entity nether = entity(Pig.class, (Portal) Blocks.NETHER_PORTAL);
-        assertFalse(ParallelProcessor.usesEndGateway(nether),
+        assertFalse(ParallelProcessor.usesDistantPortal(nether),
                 "Nether portals keep their worker-side NetherPortalTransfers path");
 
         Entity gateway = entity(Pig.class, (Portal) Blocks.END_GATEWAY);
-        assertTrue(ParallelProcessor.usesEndGateway(gateway));
+        assertTrue(ParallelProcessor.usesDistantPortal(gateway));
+
+        assertFalse(ParallelProcessor.usesDistantPortal(entity(Pig.class, (Portal) Blocks.END_PORTAL)),
+                "an End portal has a fixed destination");
+        Portal modded = (level, moving, entry) -> null;
+        assertTrue(ParallelProcessor.usesDistantPortal(entity(Pig.class, modded)),
+                "the portal of a mod can build its exit in another level");
 
         Entity player = entity(ServerPlayer.class, (Portal) Blocks.END_GATEWAY);
-        assertFalse(ParallelProcessor.usesEndGateway(player),
+        assertFalse(ParallelProcessor.usesDistantPortal(player),
                 "players defer the gateway lookup through their listener Main FIFO");
     }
 
@@ -57,16 +63,16 @@ final class EndGatewayFenceTest {
         Entity rider = entity(Pig.class, (Portal) Blocks.END_GATEWAY);
         passengers(root, middle);
         passengers(middle, rider);
-        assertTrue(ParallelProcessor.usesEndGateway(root));
+        assertTrue(ParallelProcessor.usesDistantPortal(root));
         passengers(middle);
-        assertFalse(ParallelProcessor.usesEndGateway(root));
+        assertFalse(ParallelProcessor.usesDistantPortal(root));
     }
 
     @Test
     void entityTickRoutesGatewayUseBeforeTheWorkerBody() throws Exception {
         String text = TestSources.fabroliaSource("common/regions/RegionizedServer.java");
         int tnt = text.indexOf("TntExplosionFootprint.requiresGlobalFence(this, region, tnt)");
-        int gateway = text.indexOf("ParallelProcessor.usesEndGateway(e)", tnt);
+        int gateway = text.indexOf("ParallelProcessor.usesDistantPortal(e)", tnt);
         int fenced = text.indexOf("RegionScheduler.queueMainSyncFencedTick(e,", gateway);
         int plainMain = text.indexOf("ParallelProcessor.requiresMainThread(e)", gateway);
         int workerBody = text.indexOf("ParallelProcessor.tickEntity(lvl, e, true)", gateway);

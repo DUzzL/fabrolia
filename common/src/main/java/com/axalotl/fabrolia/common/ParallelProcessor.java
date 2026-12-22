@@ -526,25 +526,28 @@ public final class ParallelProcessor {
     }
 
     /**
-     * True when a non-player in {@code entity}'s tree holds an End-gateway portal
-     * process. Vanilla {@code baseTick} runs {@code handlePortal} before the rest
-     * of the tick; for a gateway without an exit,
+     * True when a non-player in {@code entity}'s tree holds the process of a portal
+     * whose destination code reaches anywhere: an End gateway or a portal of a mod.
+     * Vanilla {@code baseTick} runs {@code handlePortal} before the rest of the tick;
+     * for a gateway without an exit,
      * {@code TheEndGatewayBlockEntity.findOrCreateValidTeleportPos} loads chunks
      * about 1000 blocks away and builds the exit gateway there, and every gateway
-     * teleport moves the entity into another domain. Such a tick must run under
-     * the global fence ({@link RegionScheduler#queueMainSyncFencedTick}), like a
-     * possibly transferring TNT. Players take {@code PlayerDimensionTransition.deferPortal}.
+     * teleport moves the entity into another domain. A mod's portal usually searches
+     * or builds its exit in another level. Such a tick must run under the global
+     * fence ({@link RegionScheduler#queueMainSyncFencedTick}), like a possibly
+     * transferring TNT. Players take {@code PlayerDimensionTransition.deferPortal}.
      */
-    public static boolean usesEndGateway(Entity entity) {
+    public static boolean usesDistantPortal(Entity entity) {
         if (!(entity instanceof ServerPlayer)) {
             var process = entity.portalProcess;
             if (process != null
-                    && process.portal instanceof net.minecraft.world.level.block.EndGatewayBlock) {
+                    && !(process.portal instanceof net.minecraft.world.level.block.NetherPortalBlock)
+                    && !(process.portal instanceof net.minecraft.world.level.block.EndPortalBlock)) {
                 return true;
             }
         }
         for (Entity passenger : entity.getPassengers()) {
-            if (usesEndGateway(passenger)) return true;
+            if (usesDistantPortal(passenger)) return true;
         }
         return false;
     }
