@@ -16,7 +16,7 @@ import net.minecraft.world.entity.PositionMoveRotation;
 import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.entity.projectile.throwableitemprojectile.ThrownEnderpearl;
 import net.minecraft.world.level.ChunkPos;
-import net.minecraft.world.level.block.Portal;
+import net.minecraft.world.level.block.NetherPortalBlock;
 import net.minecraft.world.level.portal.TeleportTransition;
 import net.minecraft.world.level.storage.ValueInput;
 import net.minecraft.world.level.storage.ValueOutput;
@@ -115,7 +115,7 @@ public final class NetherPortalTransfers {
     }
 
     /** Returns true only for synchronous vanilla execution, never for queue acceptance. */
-    public static boolean submit(Entity root, Portal portal, BlockPos entry, ServerLevel level) {
+    public static boolean submit(Entity root, NetherPortalBlock portal, BlockPos entry, ServerLevel level) {
         if (SOURCES.containsKey(root.getUUID()) || NetherPortalPlayerAccess.requestForLifecycle(root) != null) return false;
         RegionizedServer runtime = RegionScheduler.forLevel(level);
         // Physical Main can pump static MAIN_SYNC work before region workers finish.
@@ -151,7 +151,8 @@ public final class NetherPortalTransfers {
                 transfer.cancel(null);
                 return false;
             }
-            NetherPortalPreparation.Request preparation = NetherPortalPreparation.capture(root, entry, level);
+            NetherPortalPreparation.Request preparation =
+                    NetherPortalPreparation.capture(root, portal, entry, level);
             Source source;
             boolean accepted;
             do {

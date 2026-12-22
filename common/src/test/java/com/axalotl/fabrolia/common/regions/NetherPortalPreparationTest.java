@@ -13,6 +13,11 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import static com.axalotl.fabrolia.common.testsupport.TestSources.commonRegionsSource;
+import static com.axalotl.fabrolia.common.testsupport.TestSources.commonSource;
+import static com.axalotl.fabrolia.common.testsupport.TestSources.occurrences;
+import static com.axalotl.fabrolia.common.testsupport.TestSources.resourceOrThrow;
+import static com.axalotl.fabrolia.common.testsupport.TestSources.section;
 import static org.junit.jupiter.api.Assertions.*;
 import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.field;
 
@@ -164,6 +169,31 @@ class NetherPortalPreparationTest {
         destination.publications.submit(() -> { throw failure; }, fifo::add);
         assertSame(failure, assertThrows(IllegalStateException.class, fifo.remove()::run));
         assertSame(failure, assertThrows(IllegalStateException.class, request::resolve));
+    }
+
+    /**
+     * Mods change the exit in vanilla's getExitPortal (NetherPortalFix sends a player back through
+     * the portal it came from). The worker calls that method; only its search and its creation are
+     * answered from the prepared request.
+     */
+    @Test
+    void theExitComesFromVanillasOwnMethod() throws Exception {
+        String source = commonRegionsSource("NetherPortalPreparation.java");
+        String resolve = section(source, "public synchronized boolean resolve() {", "public Optional<BlockPos> closestExit()");
+        assertTrue(resolve.contains(".fabrolia$getExitPortal(destination, root, entry,"));
+        assertTrue(resolve.indexOf("openScope(READ, this)") < resolve.indexOf("fabrolia$getExitPortal("));
+        assertFalse(resolve.contains("closest("), "no second search beside vanilla's method");
+
+        String mixin = commonSource("mixin/world/NetherPortalExitMixin.java");
+        for (String call : List.of("findClosestPortalPosition(", "createPortal(")) {
+            int at = mixin.indexOf("target = \"Lnet/minecraft/world/level/portal/PortalForcer;" + call);
+            assertTrue(at > 0, call);
+            assertEquals("getExitPortal", mixin.substring(mixin.lastIndexOf("method = \"", at) + 10,
+                    mixin.indexOf('"', mixin.lastIndexOf("method = \"", at) + 10)));
+        }
+        assertEquals(2, occurrences(mixin, "return request != null ? request."),
+                "every other caller runs vanilla's search and creation");
+        assertTrue(resourceOrThrow("fabrolia.common.mixins.json").contains("\"world.NetherPortalExitMixin\""));
     }
 
     private static NetherPortalPreparation.Request deniedRequest(

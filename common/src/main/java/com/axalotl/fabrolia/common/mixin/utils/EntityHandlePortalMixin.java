@@ -50,8 +50,8 @@ public abstract class EntityHandlePortalMixin {
         if (process.processPortalTeleportation(serverLevel, self, this.canUsePortal(false))) {
             Portal portal = process.portal;
 
-            if (portal instanceof NetherPortalBlock) {
-                boolean executedNow = NetherPortalTransfers.submit(self, portal, process.getEntryPosition(), serverLevel);
+            if (portal instanceof NetherPortalBlock netherPortal) {
+                boolean executedNow = NetherPortalTransfers.submit(self, netherPortal, process.getEntryPosition(), serverLevel);
                 if (executedNow) {
                     this.portalProcess = null;
                 }

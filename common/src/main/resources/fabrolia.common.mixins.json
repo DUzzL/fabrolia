@@ -294,6 +294,7 @@
     "world.NeighborUpdaterMixin",
     "world.NetherPortalBlockInvoker",
     "world.NetherPortalDimensionsMixin",
+    "world.NetherPortalExitMixin",
     "world.PalettedContainerLockMixin",
     "world.PlayerTeamMixin",
     "world.PrimaryLevelDataMixin",

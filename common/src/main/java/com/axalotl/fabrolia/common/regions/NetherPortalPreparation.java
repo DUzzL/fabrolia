@@ -17,6 +17,7 @@ import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.ai.village.poi.PoiTypes;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.Level;
+import net.minecraft.world.level.block.NetherPortalBlock;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.block.state.properties.BlockStateProperties;
 import net.minecraft.world.level.border.WorldBorder;
@@ -27,6 +28,8 @@ import net.minecraft.world.level.dimension.DimensionType;
 import net.minecraft.world.level.portal.TeleportTransition;
 import net.minecraft.world.phys.Vec3;
 import net.minecraft.world.entity.EntityDimensions;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -54,6 +57,7 @@ public final class NetherPortalPreparation {
         ChunkAccess fabrolia$portalChunkNow(int x, int z, ChunkStatus status);
     }
 
+    private static final Logger LOGGER = LoggerFactory.getLogger(NetherPortalPreparation.class);
     private static final ThreadLocal<Request> READ = new ThreadLocal<>();
     private static final Map<Object, Request> TRANSFER_BORDERS = new java.util.concurrent.ConcurrentHashMap<>();
     private static final Map<ServerLevel, PortalBorderSnapshot> BORDERS = new java.util.concurrent.ConcurrentHashMap<>();
@@ -80,8 +84,8 @@ public final class NetherPortalPreparation {
     // Unique, nonpersistent, loading-only type per request prevents shared-ticket removal.
     private NetherPortalPreparation() {}
 
-    public static Request capture(Entity root, BlockPos entry, ServerLevel source) {
-        Request request = new Request(root, entry.immutable(), source);
+    public static Request capture(Entity root, NetherPortalBlock portal, BlockPos entry, ServerLevel source) {
+        Request request = new Request(root, portal, entry.immutable(), source);
         STAGED.add(request);
         return request;
     }
@@ -272,6 +276,9 @@ public final class NetherPortalPreparation {
 
     public static boolean readScopeActive() { return READ.get() != null; }
 
+    /** The request whose exit this thread works out with vanilla's {@code getExitPortal}, or null. */
+    public static Request resolving() { return chunkScopesOpen() ? READ.get() : null; }
+
     private static void openScope(ThreadLocal<Request> scope, Request request) {
         OPEN_CHUNK_SCOPES.incrementAndGet();
         try {
@@ -377,8 +384,15 @@ public final class NetherPortalPreparation {
         private ReadinessMiss() { super(null, null, false, false); }
     }
 
+    /** Vanilla's {@code getExitPortal} wants a new portal: only Main builds one. */
+    private static final class CreationNeeded extends RuntimeException {
+        static final CreationNeeded INSTANCE = new CreationNeeded();
+        private CreationNeeded() { super(null, null, false, false); }
+    }
+
     public static final class Request implements AutoCloseable {
         private final Entity root;
+        private final NetherPortalBlock portal;
         private final ServerLevel source;
         private final ServerLevel destination;
         final BlockPos entry;
@@ -404,10 +418,13 @@ public final class NetherPortalPreparation {
         private Object transferIdentity;
         private TeleportTransition transition;
         private BlockUtil.FoundRectangle created;
+        /** This attempt found the portal Main created for the request, as large as it is now. */
+        private BlockUtil.FoundRectangle createdNow;
         private Direction.Axis sourceAxis;
 
-        private Request(Entity root, BlockPos entry, ServerLevel source) {
+        private Request(Entity root, NetherPortalBlock portal, BlockPos entry, ServerLevel source) {
             this.root = root;
+            this.portal = portal;
             this.entry = entry;
             this.source = source;
             this.sourcePosition = root.position();
@@ -510,50 +527,54 @@ public final class NetherPortalPreparation {
             if (denied) return true;
             if (border == null || BORDERS.get(destination) != border) return false;
             transferIdentity = NetherPortalTransfers.currentTransfer();
+            createdNow = null;
             openScope(READ, this);
             try {
-                BlockState state = source.getBlockState(entry);
-                Vec3 relative;
-                sourceAxis = state.getOptionalValue(BlockStateProperties.HORIZONTAL_AXIS).orElse(Direction.Axis.X);
-                if (state.hasProperty(BlockStateProperties.HORIZONTAL_AXIS)) {
-                    BlockUtil.FoundRectangle sourceRectangle = BlockUtil.getLargestRectangleAround(entry,
-                            sourceAxis, 21, Direction.Axis.Y, 21, pos -> source.getBlockState(pos) == state);
-                    relative = root.getRelativePortalPosition(sourceAxis, sourceRectangle);
-                } else {
-                    relative = new Vec3(0.5, 0.0, 0.0);
-                }
-                List<BlockPos> positions = snapshotPositions(false);
-                if (positions == null) throw ReadinessMiss.INSTANCE;
-                BlockPos selected = closest(positions, center, radius, pos -> border.isWithinBounds(pos)
-                        && destination.getBlockState(pos).hasProperty(BlockStateProperties.HORIZONTAL_AXIS));
-                BlockUtil.FoundRectangle rectangle;
-                TeleportTransition.PostTeleportTransition post;
-                if (selected != null) {
-                    BlockState portal = destination.getBlockState(selected);
-                    rectangle = BlockUtil.getLargestRectangleAround(selected,
-                            portal.getValue(BlockStateProperties.HORIZONTAL_AXIS), 21, Direction.Axis.Y, 21,
-                            pos -> destination.getBlockState(pos) == portal);
-                    post = created != null && rectangle.minCorner.equals(created.minCorner)
-                            ? TeleportTransition.PLAY_PORTAL_SOUND.then(TeleportTransition.PLACE_PORTAL_TICKET)
-                            : TeleportTransition.PLAY_PORTAL_SOUND.then(entity -> entity.placePortalTicket(selected));
-                } else if (root.isSpectator()) {
-                    // 26.3 NetherPortalBlock#getExitPortal: a spectator with no
-                    // existing exit portal gets no destination, never a new portal.
-                    return true;
-                } else {
-                    generate = true;
-                    requestMain();
-                    return false;
-                }
-                transition = NetherPortalBlockInvoker.fabrolia$createDimensionTransition(destination,
-                        rectangle, sourceAxis, relative, root, post);
-                if (transferIdentity != null) TRANSFER_BORDERS.put(transferIdentity, this);
+                sourceAxis = source.getBlockState(entry)
+                        .getOptionalValue(BlockStateProperties.HORIZONTAL_AXIS).orElse(Direction.Axis.X);
+                // Vanilla's own method, so that what other mods change in it counts (NetherPortalFix
+                // returns the portal the player came through). NetherPortalExitMixin answers its search
+                // and its creation from this request.
+                transition = ((NetherPortalBlockInvoker) portal).fabrolia$getExitPortal(destination, root, entry,
+                        center, destination.dimension() == Level.NETHER, border);
+                if (transition != null && transferIdentity != null) TRANSFER_BORDERS.put(transferIdentity, this);
                 return true;
+            } catch (CreationNeeded create) {
+                generate = true;
+                requestMain();
+                return false;
             } catch (ReadinessMiss miss) {
                 return false;
             } finally {
                 closeScope(READ);
             }
+        }
+
+        /**
+         * Vanilla's {@code PortalForcer.findClosestPortalPosition} on the prepared columns. For the
+         * portal Main created for this request it is empty, as it was for vanilla when it created one:
+         * {@link #createdExit} returns that portal then.
+         */
+        public Optional<BlockPos> closestExit() {
+            List<BlockPos> positions = snapshotPositions(false);
+            if (positions == null) throw ReadinessMiss.INSTANCE;
+            BlockPos selected = closest(positions, center, radius, pos -> border.isWithinBounds(pos)
+                    && destination.getBlockState(pos).hasProperty(BlockStateProperties.HORIZONTAL_AXIS));
+            // A spectator gets no new portal, but it may use this one.
+            if (selected == null || created == null || root.isSpectator()) return Optional.ofNullable(selected);
+            BlockState state = destination.getBlockState(selected);
+            BlockUtil.FoundRectangle rectangle = BlockUtil.getLargestRectangleAround(selected,
+                    state.getValue(BlockStateProperties.HORIZONTAL_AXIS), 21, Direction.Axis.Y, 21,
+                    pos -> destination.getBlockState(pos) == state);
+            if (!rectangle.minCorner.equals(created.minCorner)) return Optional.of(selected);
+            createdNow = rectangle;
+            return Optional.empty();
+        }
+
+        /** Vanilla's {@code PortalForcer.createPortal}: Main's turn does it, unless it already has. */
+        public Optional<BlockUtil.FoundRectangle> createdExit() {
+            if (createdNow == null) throw CreationNeeded.INSTANCE;
+            return Optional.of(createdNow);
         }
 
         public synchronized TeleportTransition transition() { return transition; }
@@ -728,6 +749,7 @@ public final class NetherPortalPreparation {
                             Optional<BlockUtil.FoundRectangle> result = destination.getPortalForcer().createPortal(center, sourceAxis);
                             created = result.orElse(null);
                             denied = created == null;
+                            if (denied) LOGGER.error("Unable to create a portal, likely target out of worldborder");
                         });
                 generate = !decided;
                 if (!decided || !published(source) || !published(destination)) requestMain();

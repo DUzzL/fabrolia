@@ -26,7 +26,7 @@ import net.minecraft.world.entity.monster.Endermite;
 import net.minecraft.world.entity.projectile.throwableitemprojectile.ThrowableItemProjectile;
 import net.minecraft.world.entity.projectile.throwableitemprojectile.ThrownEnderpearl;
 import net.minecraft.world.level.block.Blocks;
-import net.minecraft.world.level.block.Portal;
+import net.minecraft.world.level.block.NetherPortalBlock;
 import net.minecraft.world.level.portal.TeleportTransition;
 import net.minecraft.world.phys.Vec3;
 import org.spongepowered.asm.mixin.Mixin;
@@ -88,7 +88,7 @@ public abstract class ThrownEnderpearlMixin implements NetherPortalTransfers.Res
     private boolean fabrolia$resumeBeforeFlight(ThrowableItemProjectile pearl) {
         BlockPos entry = this.fabrolia$netherEntry;
         if (entry == null || !(pearl.level() instanceof ServerLevel level)) return true;
-        if (NetherPortalTransfers.submit(pearl, (Portal) Blocks.NETHER_PORTAL, entry, level)) {
+        if (NetherPortalTransfers.submit(pearl, (NetherPortalBlock) Blocks.NETHER_PORTAL, entry, level)) {
             // Synchronous vanilla path. A queued transfer consumes it only at execution.
             this.fabrolia$netherEntry = null;
             pearl.portalProcess = null;
