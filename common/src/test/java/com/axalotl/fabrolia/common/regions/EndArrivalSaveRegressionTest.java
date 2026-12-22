@@ -39,12 +39,14 @@ class EndArrivalSaveRegressionTest {
     @Test void snapshotOfPredecessorsKeepsGateClosedUntilTheirActualLanding() {
         boolean[] settled = {false};
         Object handle = new Object();
-        var tracker = new EndPlatformHandoff.Tracker(ignored -> settled[0]);
-        tracker.track(123, handle);
+        var tracker = new EndPlatformHandoff.Tracker(ignored -> settled[0], ignored -> 9);
+        tracker.track(123, handle, 17, 40, true);
         var saved = tracker.snapshot();
-        var restored = new EndPlatformHandoff.Tracker(ignored -> settled[0]);
+        var restored = new EndPlatformHandoff.Tracker(ignored -> settled[0],
+                ignored -> { throw new AssertionError("unresolved UUID has no age"); });
         saved.forEach(landing -> restored.track(landing.chunkKey(), landing.handle()));
         assertTrue(restored.airborne(123));
+        assertTrue(restored.blocks(123, 17, 41, true));
         assertSame(handle, saved.getFirst().handle());
         settled[0] = true;
         assertFalse(restored.airborne(123));
@@ -53,10 +55,6 @@ class EndArrivalSaveRegressionTest {
 
     @Test void saveAndShutdownUseTheLandingGateAndSaveBeforeVanillaDataCollection() throws Exception {
         Path root = Path.of("src/main/java/com/axalotl/fabrolia/common");
-        String arrivals = Files.readString(root.resolve("regions/CrossDimArrivals.java"));
-        String save = arrivals.substring(arrivals.indexOf("private static void publishLevelPending"));
-        assertTrue(save.contains("extractForSave(p.pendingArrivals, rs.platformHandoff)"));
-        assertTrue(save.contains("rs.globalArrivals.addAll(pending)"), "held global prefix must stay queued");
         String level = Files.readString(root.resolve("mixin/world/ServerLevelMixin.java"));
         String wrapper = level.substring(level.indexOf("private void fabrolia$quiesceIslandsForLevelSave"));
         assertTrue(wrapper.indexOf(".beforeLevelSave(this.getLevel())")

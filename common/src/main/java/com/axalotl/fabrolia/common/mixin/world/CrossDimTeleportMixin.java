@@ -17,9 +17,8 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
  * destination insertion half of a teleport is deferred to the destination
  * owner's next phase head instead of mutating destination entity structures
  * from the source thread mid-phase. Players pass through untouched (main-
- * owned, vanilla path); main-thread teleports into GLOBAL-owned destinations
- * also pass through — main is that domain's executor and level ticks are
- * sequential there, which IS the vanilla ordering.
+ * owned, vanilla path). Main normally handles global destinations inline,
+ * except for End-bound falling blocks that can follow an older held cohort.
  */
 @Mixin(ServerLevel.class)
 public abstract class CrossDimTeleportMixin {
@@ -67,7 +66,7 @@ public abstract class CrossDimTeleportMixin {
             return;
         }
         if (!(Thread.currentThread() instanceof RegionWorkerThread)) {
-            if (!CrossDimArrivals.islandOwnedDestination(destRs, chunkKey)) {
+            if (!CrossDimArrivals.stageFromMain(destRs, chunkKey, entity)) {
                 return; // main → global-owned destination: main is the executor
             }
         }

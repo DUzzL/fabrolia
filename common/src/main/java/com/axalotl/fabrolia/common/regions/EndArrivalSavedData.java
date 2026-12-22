@@ -57,6 +57,7 @@ public final class EndArrivalSavedData extends SavedData {
 
     private static final class Fallback {
         final ArrayList<CrossDimArrivals.StagedOp> pending;
+        final EndArrivalPrefix held = new EndArrivalPrefix();
         final EndPlatformHandoff.Tracker tracker;
         final long domain = RECOVERY_DOMAINS.getAndDecrement();
         Fallback(ArrayList<CrossDimArrivals.StagedOp> pending, EndPlatformHandoff.Tracker tracker) {
@@ -87,6 +88,11 @@ public final class EndArrivalSavedData extends SavedData {
         return manager(level).getEntityGetter().get(uuid);
     }
 
+    static EndPlatformHandoff.Tracker tracker(ServerLevel level) {
+        return new EndPlatformHandoff.Tracker(h -> settled(level, h),
+                h -> ((EndPlatformHandoff.Flight) h).fabrolia$completedFalls());
+    }
+
     static boolean settled(ServerLevel level, Object handle) {
         if (handle instanceof Entity entity) return entity.isRemoved();
         RestoredLanding restored = (RestoredLanding) handle;
@@ -106,17 +112,18 @@ public final class EndArrivalSavedData extends SavedData {
     public static void restoreInto(RegionizedServer rs) {
         if (rs.endArrivalsRestored) return;
         EndArrivalSavedData data = rs.level.getDataStorage().get(TYPE);
-        rs.endArrivalsRestored = true;
-        if (data == null) return;
-        Fallback state = data.takeState(rs.level);
-        if (state == null) return;
-        for (var landing : state.tracker.snapshot()) {
-            rs.platformHandoff.track(landing.chunkKey(), landing.handle());
+        Fallback state = data == null ? null : data.takeState(rs.level);
+        if (state != null) {
+            for (var landing : state.tracker.snapshot()) {
+                rs.platformHandoff.track(landing.chunkKey(), landing.handle());
+            }
+            state.held.restore(state.pending);
+            int count = state.pending.size();
+            CrossDimArrivals.restorePending(rs, state.pending);
+            if (count != 0) org.slf4j.LoggerFactory.getLogger("Fabrolia-XDim").info(
+                    "Restored {} gate-held End arrival operations for {}", count, rs.level.dimension().identifier());
         }
-        CrossDimArrivals.appendGlobalLane(rs.globalArrivals, rs.globalArrivalsLock, state.pending);
-        if (!state.pending.isEmpty()) org.slf4j.LoggerFactory.getLogger("Fabrolia-XDim").info(
-                "Restored {} gate-held End arrival operations for {}", state.pending.size(),
-                rs.level.dimension().identifier());
+        rs.endArrivalsRestored = true;
     }
 
     private Fallback takeState(ServerLevel level) {
@@ -146,6 +153,7 @@ public final class EndArrivalSavedData extends SavedData {
             if (data == null) return;
             data.ensureFallback(level);
             if (data.fallback != null) {
+                data.fallback.held.restore(data.fallback.pending);
                 store(level, data.fallback.pending, data.fallback.tracker);
             } else {
                 data.snapshot = emptySnapshot();
@@ -176,9 +184,15 @@ public final class EndArrivalSavedData extends SavedData {
                 "Retained {} gate-held End arrival operations on Main for {}", pending.size(),
                 rs.level.dimension().identifier());
         for (var island : rs.islandRegistry.islands()) {
-            synchronized (island.pendingArrivals) { island.pendingArrivals.clear(); }
+            synchronized (island.pendingArrivals) {
+                island.heldArrivals.clear();
+                island.pendingArrivals.clear();
+            }
         }
-        synchronized (rs.globalArrivalsLock) { rs.globalArrivals.clear(); }
+        synchronized (rs.globalArrivalsLock) {
+            rs.heldGlobalArrivals.clear();
+            rs.globalArrivals.clear();
+        }
     }
 
     private void ensureFallback(ServerLevel level) {
@@ -192,7 +206,7 @@ public final class EndArrivalSavedData extends SavedData {
         EndArrivalSavedData data = level.getDataStorage().get(TYPE);
         if (data == null) return false;
         data.ensureFallback(level);
-        return data.fallback != null && (!data.fallback.pending.isEmpty()
+        return data.fallback != null && (!data.fallback.held.isEmpty() || !data.fallback.pending.isEmpty()
                 || !data.fallback.tracker.snapshot().isEmpty());
     }
 
@@ -210,16 +224,29 @@ public final class EndArrivalSavedData extends SavedData {
         if (!hasFallback(level)) return;
         EndArrivalSavedData data = level.getDataStorage().get(TYPE);
         Fallback state = data.fallback;
-        for (var op : state.pending) lease(level, op.chunkKey());
-        rearmRestoredLeases(level, state.tracker);
-        ArrayList<CrossDimArrivals.StagedOp> released = CrossDimArrivals.extractForSave(
-                state.pending, state.tracker);
+        var chunks = new it.unimi.dsi.fastutil.longs.LongLinkedOpenHashSet();
+        collectLandingChunks(state.tracker, chunks::add);
+        if (!state.held.isEmpty()) chunks.add(state.held.chunk());
+        for (var op : state.pending) chunks.add(op.chunkKey());
+        for (var it = chunks.iterator(); it.hasNext();) lease(level, it.nextLong());
+        ArrayList<CrossDimArrivals.StagedOp> released = CrossDimArrivals.extractAccepted(
+                state.pending, state.held, state.tracker);
         CrossDimArrivals.publishRecovered(released);
     }
 
-    static void rearmRestoredLeases(ServerLevel level, EndPlatformHandoff.Tracker tracker) {
+    static void collectLandingChunks(EndPlatformHandoff.Tracker tracker, java.util.function.LongConsumer pin) {
         for (var landing : tracker.snapshot()) {
-            if (landing.handle() instanceof RestoredLanding restored) lease(level, restored.entityChunk);
+            Object handle = landing.handle();
+            if (handle instanceof RestoredLanding restored) {
+                Entity resolved = restored.resolved;
+                pin.accept(resolved == null ? restored.entityChunk : resolved.chunkPosition().pack());
+            } else {
+                Entity entity = (Entity) handle;
+                long chunk = entity.chunkPosition().pack();
+                // A launch can carry the block out of the entity-ticking ring
+                // of the platform ticket while it is still loaded and airborne.
+                if (chunk != landing.chunkKey()) pin.accept(chunk);
+            }
         }
     }
 
@@ -272,7 +299,8 @@ public final class EndArrivalSavedData extends SavedData {
             } else {
                 RestoredLanding restored = (RestoredLanding) landing.handle();
                 entry.putString("uuid", restored.uuid.toString());
-                entry.putLong("chunk", restored.entityChunk);
+                Entity resolved = restored.resolved;
+                entry.putLong("chunk", resolved == null ? restored.entityChunk : resolved.chunkPosition().pack());
             }
             landings.add(entry);
         }
@@ -284,7 +312,7 @@ public final class EndArrivalSavedData extends SavedData {
         if (snapshot.getIntOr("schema", -1) != 1) {
             throw new IllegalStateException("Unsupported End arrival snapshot schema");
         }
-        var tracker = new EndPlatformHandoff.Tracker(handle -> settled(level, handle));
+        var tracker = EndArrivalSavedData.tracker(level);
         for (var tag : snapshot.getListOrEmpty("airborne")) {
             CompoundTag entry = (CompoundTag) tag;
             tracker.track(entry.getLongOr("platform", 0), new RestoredLanding(

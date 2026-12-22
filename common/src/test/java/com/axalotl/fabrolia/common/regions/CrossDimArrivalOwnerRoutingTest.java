@@ -5,6 +5,7 @@ import net.minecraft.SharedConstants;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.Bootstrap;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.world.entity.item.FallingBlockEntity;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.Level;
 import org.junit.jupiter.api.BeforeAll;
@@ -56,7 +57,7 @@ class CrossDimArrivalOwnerRoutingTest {
     void coldPublishedCellsStillWaitForTheirActualOwner() throws Exception {
         try (Fixture f = new Fixture(false)) {
             assertNull(f.runtime.regionizer().peekRegionForChunk(B));
-            assertTrue(CrossDimArrivals.islandOwnedDestination(f.runtime, B),
+            assertTrue(CrossDimArrivals.stageFromMain(f.runtime, B, fallingBlock()),
                     "Main must stage a cold cell instead of publishing outside its island");
             f.onSource(() -> {
                 f.stage(A, "a", f.a);
@@ -247,7 +248,8 @@ class CrossDimArrivalOwnerRoutingTest {
                     unsafe.allocateInstance(net.minecraft.world.entity.item.FallingBlockEntity.class);
             java.util.concurrent.atomic.AtomicBoolean landed = new java.util.concurrent.atomic.AtomicBoolean();
             field(RegionizedServer.class, "platformHandoff").set(f.runtime,
-                    new EndPlatformHandoff.Tracker(handle -> handle == first && landed.get()));
+                    new EndPlatformHandoff.Tracker(handle -> handle == first && landed.get(),
+                            handle -> ((net.minecraft.world.entity.Entity) handle).tickCount));
             f.publishTopology(new Long2ObjectOpenHashMap<>());
             f.onSource(() -> {
                 f.stage(A, "first-regen", f.a);
@@ -273,6 +275,116 @@ class CrossDimArrivalOwnerRoutingTest {
             f.publish(f.a);
             assertEquals(List.of("first-regen", "first-entity", "second-regen", "second-entity"),
                     f.delivered);
+        }
+    }
+
+    private static final class Falling extends FallingBlockEntity implements EndPlatformHandoff.Flight {
+        private Falling() { super(null, null); }
+        @Override public int fabrolia$completedFalls() { return tickCount; }
+    }
+
+    private static FallingBlockEntity fallingBlock() throws Exception {
+        var unsafe = (sun.misc.Unsafe) field(sun.misc.Unsafe.class, "theUnsafe").get(null);
+        return (FallingBlockEntity) unsafe.allocateInstance(Falling.class);
+    }
+
+    @Test
+    void lazyRestorePrecedesAnOfferFromAnEarlierLevelTick() throws Exception {
+        try (Fixture f = new Fixture(true)) {
+            f.runtime.endArrivalsRestored = false;
+            f.publishTopology(new Long2ObjectOpenHashMap<>());
+            f.onSource(() -> {
+                f.stage(A, "fresh", null);
+                CrossDimArrivals.seal(f.source);
+            });
+            var saved = new ArrayList<CrossDimArrivals.StagedOp>();
+            saved.add(new CrossDimArrivals.StagedOp(f.level, A, () -> f.delivered.add("old"),
+                    "entity", 19, -5));
+            CrossDimArrivals.restorePending(f.runtime, saved);
+            f.runtime.endArrivalsRestored = true;
+            CrossDimArrivals.publishGlobal(f.runtime);
+            assertEquals(List.of("old", "fresh"), f.delivered);
+        }
+    }
+
+    @Test
+    void savedBacklogMigratesFromGlobalToIslandAndSurvivesRetirement() throws Exception {
+        try (Fixture f = new Fixture(true)) {
+            FallingBlockEntity first = fallingBlock();
+            first.tickCount = 50; // time in the source world is not flight time in the End
+            FallingBlockEntity second = fallingBlock();
+            FallingBlockEntity third = fallingBlock();
+            f.publishTopology(new Long2ObjectOpenHashMap<>());
+            f.onSource(() -> {
+                CrossDimArrivals.CARRIED_SOURCE.set(new long[]{100L, -4L});
+                f.stage(A, "first-regen", null);
+                f.stage(A, "first-entity", null, first);
+                CrossDimArrivals.CARRIED_SOURCE.set(new long[]{102L, -4L});
+                f.stage(A, "second-regen", f.a);
+                f.stage(A, "second-entity", f.a, second);
+                CrossDimArrivals.CARRIED_SOURCE.set(new long[]{103L, -4L});
+                f.stage(A, "third-regen", f.a);
+                f.stage(A, "third-entity", f.a, third);
+                CrossDimArrivals.seal(f.source);
+            });
+            CrossDimArrivals.publishGlobal(f.runtime);
+            assertEquals(List.of("first-regen", "first-entity"), f.delivered);
+            var saved = CrossDimArrivals.snapshotPending(f.runtime);
+            assertEquals(List.of(102L, 102L, 103L, 103L), saved.stream()
+                    .map(CrossDimArrivals.StagedOp::sourceTick).toList());
+            assertSame(second, saved.get(1).entity());
+            assertSame(third, saved.get(3).entity());
+
+            f.publishTopology(f.domains);
+            CrossDimArrivals.publishGlobal(f.runtime);
+            first.tickCount++;
+            f.publish(f.a);
+            assertEquals(List.of("first-regen", "first-entity"), f.delivered);
+            f.a.retired = true;
+            var next = f.domains.clone();
+            next.put(f.cell(A), f.b.domain);
+            f.publishTopology(next);
+            f.expectedSuccessor = f.b;
+            CrossDimArrivals.reroute(f.runtime, f.a);
+            first.tickCount++;
+            f.publish(f.b);
+            assertEquals(List.of("first-regen", "first-entity", "second-regen", "second-entity"), f.delivered);
+            first.tickCount++;
+            second.tickCount++;
+            f.publish(f.b);
+            f.publish(f.b);
+            assertEquals(List.of("first-regen", "first-entity", "second-regen", "second-entity",
+                    "third-regen", "third-entity"), f.delivered);
+        }
+    }
+
+    @Test
+    void sameTickTailJoinsTheHeldCohortButIndependentArrivalsBypassIt() throws Exception {
+        try (Fixture f = new Fixture(true)) {
+            var first = fallingBlock();
+            var second = fallingBlock();
+            f.onSource(() -> {
+                f.stage(A, "first-regen", f.a);
+                f.stage(A, "first-entity", f.a, first);
+                CrossDimArrivals.CARRIED_SOURCE.set(new long[]{22L, 91L});
+                f.stage(A, "second-regen", f.a);
+                f.stage(A, "second-entity", f.a, second);
+                CrossDimArrivals.seal(f.source);
+            });
+            f.publish(f.a);
+            f.onSource(() -> {
+                CrossDimArrivals.CARRIED_SOURCE.set(new long[]{22L, 91L});
+                f.stage(A, "same-tick-item", f.a);
+                CrossDimArrivals.CARRIED_SOURCE.set(new long[]{23L, 91L});
+                f.stage(A, "independent-item", f.a);
+                CrossDimArrivals.seal(f.source);
+            });
+            f.publish(f.a);
+            assertEquals(List.of("first-regen", "first-entity", "independent-item"), f.delivered);
+            first.tickCount += 2;
+            f.publish(f.a);
+            assertEquals(List.of("first-regen", "first-entity", "independent-item",
+                    "second-regen", "second-entity", "same-tick-item"), f.delivered);
         }
     }
 
@@ -473,6 +585,7 @@ class CrossDimArrivalOwnerRoutingTest {
             level = (TestLevel) unsafe.allocateInstance(TestLevel.class);
             runtime = new RegionizedServer(level, new RegionGrid(3));
             runtime.asyncActive = true;
+            runtime.endArrivalsRestored = true;
             a = island(1L);
             b = island(2L);
             domains.put(cell(A), a.domain);

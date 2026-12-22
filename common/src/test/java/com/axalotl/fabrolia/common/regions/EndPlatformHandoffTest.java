@@ -13,10 +13,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * End-portal falling-block handoff barrier ({@link EndPlatformHandoff}) —
  * the phase-drift fix.
  *
- * <p>The machine invariant under test, stated event-wise (no tick constants):
- * <blockquote>an End-platform regeneration belonging to a falling-block cohort
- * never executes while a previously published falling-block cohort for that
- * platform still has airborne members.</blockquote>
+ * <p>A long-period machine must see the predecessor land. Shorter streams
+ * can overlap, but not before their source spacing has elapsed in entity ticks.
  *
  * <p>The fall duration is NOT assumed anywhere: the first test DERIVES it from
  * the vanilla FallingBlockEntity lifecycle (gravity 0.04, drag 0.98 applied
@@ -66,9 +64,11 @@ class EndPlatformHandoffTest {
      *  lands — placement and removal are the same atomic tick. */
     private static final class Fbe {
         int ticksToLand;
+        int ticks;
         boolean settled;
         Fbe(int ticksToLand) { this.ticksToLand = ticksToLand; }
         void entityTick() {
+            if (!settled) ticks++;
             if (!settled && --ticksToLand <= 0) {
                 settled = true;
             }
@@ -92,15 +92,17 @@ class EndPlatformHandoffTest {
         final ArrayList<Op> queue = new ArrayList<>();
         final ArrayList<Fbe> airborne = new ArrayList<>();
         final EndPlatformHandoff.Tracker tracker;
+        boolean aligned;
 
         Sim() {
             tracker = new EndPlatformHandoff.Tracker(
-                    h -> ((Fbe) h).settled);
+                    h -> ((Fbe) h).settled, h -> ((Fbe) h).ticks);
         }
 
         EndPlatformHandoff.Ops view() {
             return new EndPlatformHandoff.Ops() {
                 @Override public int size() { return queue.size(); }
+                @Override public boolean aligned(int i) { return aligned; }
                 @Override public long sourceDomain(int i) { return queue.get(i).domain(); }
                 @Override public long sourceTick(int i) { return queue.get(i).tick(); }
                 @Override public long chunkKey(int i) { return queue.get(i).chunk(); }
@@ -161,6 +163,54 @@ class EndPlatformHandoffTest {
     // ------------------------------------------------------------------
     // (i) + the danger band: inter-cohort destination-phase spacing
     // ------------------------------------------------------------------
+
+    @Test
+    void shortPeriodStreamsCanOverlapWithoutAccumulatingAQueue() {
+        int fall = derivedLandingTicks();
+        for (int period = 1; period < fall; period++) {
+            Sim sim = new Sim();
+            for (int tick = 0; tick < 200; tick++) {
+                if (tick % period == 0) {
+                    sim.queue.addAll(machineCohort(-3, tick, 2, fall));
+                    assertTrue(containsMachineRegen(sim.head(), tick), "period " + period + ", tick " + tick);
+                }
+                sim.entityPhase();
+            }
+            assertTrue(sim.queue.isEmpty());
+        }
+    }
+
+    @Test
+    void twoSourcesOnMainsGridDoNotSerializeTheirOverlappingFlights() {
+        Sim sim = new Sim();
+        sim.aligned = true;
+        for (int tick = 0; tick < 100; tick++) {
+            if (tick % 5 == 0) {
+                sim.queue.addAll(machineCohort(tick % 10 == 0 ? 7 : 8, tick, 1, derivedLandingTicks()));
+                assertTrue(containsMachineRegen(sim.head(), tick));
+            }
+            sim.entityPhase();
+        }
+    }
+
+    @Test
+    void overlappingCohortsRequireEveryMemberToHaveActuallyTicked() {
+        Sim sim = new Sim();
+        sim.queue.addAll(machineCohort(7, 100, 2, 12));
+        sim.head();
+        sim.queue.addAll(machineCohort(7, 102, 1, 12));
+        sim.entityPhase();
+        sim.airborne.getFirst().entityTick();
+        assertTrue(sim.head().isEmpty(), "one frozen member still needs its second tick");
+        assertTrue(sim.head().isEmpty(), "polling the same head must not advance the gate");
+        sim.airborne.getLast().entityTick();
+        assertTrue(containsMachineRegen(sim.head(), 102));
+        sim.queue.addAll(machineCohort(8, 103, 1, 12));
+        sim.entityPhase();
+        assertTrue(sim.head().isEmpty(), "a different source has no comparable tick origin");
+        for (int i = 0; i < 11; i++) sim.entityPhase();
+        assertTrue(containsMachineRegen(sim.head(), 103));
+    }
 
     @Test
     void interCohortDestinationSpacingCanNeverLandInTheDangerBand() {

@@ -45,7 +45,8 @@ class CrossDimArrivalAdmissionTest {
         Set<UUID> known = (Set<UUID>) field(PersistentEntitySectionManager.class, "knownUuids").get(manager);
         // An existing UUID can belong to a hidden section: visible lookup is not admission.
         known.add(arrival.getUUID());
-        EndPlatformHandoff.Tracker tracker = new EndPlatformHandoff.Tracker(h -> ((Entity) h).isRemoved());
+        EndPlatformHandoff.Tracker tracker = new EndPlatformHandoff.Tracker(
+                h -> ((Entity) h).isRemoved(), h -> ((Entity) h).tickCount);
         tracker.track(1L, arrival);
         CrossDimTeleportMixin adapter = new CrossDimTeleportMixin() {};
         Method admission = CrossDimTeleportMixin.class.getDeclaredMethod("fabrolia$observeArrivalAdmission",

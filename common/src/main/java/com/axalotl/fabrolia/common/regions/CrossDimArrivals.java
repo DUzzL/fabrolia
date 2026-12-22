@@ -84,6 +84,10 @@ public final class CrossDimArrivals {
                     RouteReceipt.ACCEPTED_RECEIPT);
         }
 
+        boolean aligned() {
+            return sourceTick >= 0 && sourceTick == routeReceipt.mainTick;
+        }
+
         StagedOp withRouteReceipt(RouteReceipt receipt) {
             return new StagedOp(dest, chunkKey, op, kind, sourceTick, sourceDomain,
                     entity, receipt, regenPos, regenDrops);
@@ -99,6 +103,7 @@ public final class CrossDimArrivals {
                 new RouteReceipt(ACCEPTED);
 
         private final java.util.concurrent.atomic.AtomicInteger state;
+        private final long mainTick;
 
         private RouteReceipt() {
             this(OFFERING);
@@ -106,6 +111,7 @@ public final class CrossDimArrivals {
 
         private RouteReceipt(int initial) {
             state = new java.util.concurrent.atomic.AtomicInteger(initial);
+            mainTick = initial == OFFERING && MainClock.ENABLED ? MainClock.tick() : Long.MIN_VALUE;
         }
 
         void accept() {
@@ -242,6 +248,8 @@ public final class CrossDimArrivals {
                                 island.domain.crossDimStage, owner, ownerUuid, seen));
                 RegionScheduler.runSuccessBodyIfHealthy(() -> {
                     synchronized (island.pendingArrivals) {
+                        if (!island.heldArrivals.isEmpty()) fabrolia$registerPendingPearls(
+                                island.heldArrivals.members(), owner, ownerUuid, seen);
                         fabrolia$registerPendingPearls(
                                 island.pendingArrivals, owner, ownerUuid, seen);
                     }
@@ -249,6 +257,8 @@ public final class CrossDimArrivals {
             }
             RegionScheduler.runSuccessBodyIfHealthy(() -> {
                 synchronized (rs.globalArrivalsLock) {
+                    if (!rs.heldGlobalArrivals.isEmpty()) fabrolia$registerPendingPearls(
+                            rs.heldGlobalArrivals.members(), owner, ownerUuid, seen);
                     fabrolia$registerPendingPearls(
                             rs.globalArrivals, owner, ownerUuid, seen);
                 }
@@ -290,11 +300,17 @@ public final class CrossDimArrivals {
         owner.registerEnderPearl(pearl);
     }
 
-    /** Is this destination chunk owned by an ISLAND domain (vs global/main)?
-     *  Used by the staging mixin's main-thread decision (package access to
-     *  Region/EpochDomain internals). */
-    public static boolean islandOwnedDestination(RegionizedServer destRs, long chunkKey) {
-        return destRs.islandOwnerOfChunk(chunkKey) != null;
+    /** Both halves of a Main crossing must agree on immediate versus staged delivery. */
+    public static boolean stageFromMain(RegionizedServer destRs, long chunkKey, Entity entity) {
+        if (destRs.islandOwnerOfChunk(chunkKey) != null) return true;
+        // A Main-ticked farm must not jump ahead of a previously island-owned
+        // stream after a topology change or while a saved tail is draining.
+        if (!(entity instanceof net.minecraft.world.entity.item.FallingBlockEntity)
+                || destRs.level.dimension() != net.minecraft.world.level.Level.END
+                || !RegionalPlayerEntityTicksV2.isPhysicalServerThread(destRs.level.getServer())) return false;
+        ServerLevel source = RegionScheduler.mainCurrentLevel;
+        RegionizedServer runtime = source == null ? null : RegionScheduler.forLevel(source);
+        return runtime != null && runtime.tickingGlobalEntities;
     }
 
     /** Stage one destination-side op on the CURRENT execution context's
@@ -388,6 +404,11 @@ public final class CrossDimArrivals {
 
     /** Offer every bucket but keep it non-executable until {@link PreparedSeal#commit()}. */
     static PreparedSeal prepareSeal(EpochDomain d) {
+        return prepareSeal(d, null);
+    }
+
+    private static PreparedSeal prepareSeal(EpochDomain d,
+            java.util.IdentityHashMap<ServerLevel, RegionizedServer> retiringLevels) {
         NetherSourceCohorts.Prepared<?> nether = NetherPortalTransfers.prepareSeal(d);
         if ((d == null || d.crossDimStage.isEmpty()) && nether.isEmpty()) return PreparedSeal.EMPTY;
         PreparedSeal prepared = null;
@@ -397,7 +418,7 @@ public final class CrossDimArrivals {
                 StagedOp op;
                 while ((op = d.crossDimStage.poll()) != null) batch.add(op);
             }
-            prepared = batch.isEmpty() ? new PreparedSeal(null) : prepareRoute(batch);
+            prepared = batch.isEmpty() ? new PreparedSeal(null) : prepareRoute(batch, retiringLevels);
             prepared.nether = nether;
             return prepared;
         } catch (Throwable thrown) {
@@ -433,12 +454,13 @@ public final class CrossDimArrivals {
 
     private record RouteTarget(IslandRegistry.PIsland owner, ArrayList<StagedOp> ops) {}
 
-    private static PreparedSeal prepareRoute(ArrayList<StagedOp> batch) {
+    private static PreparedSeal prepareRoute(ArrayList<StagedOp> batch,
+            java.util.IdentityHashMap<ServerLevel, RegionizedServer> retiringLevels) {
         RouteReceipt receipt = new RouteReceipt();
         try {
             ArrayList<StagedOp> offered = new ArrayList<>(batch.size());
             for (StagedOp op : batch) offered.add(op.withRouteReceipt(receipt));
-            ArrayList<StagedOp> inline = offerRoutes(offered, false);
+            ArrayList<StagedOp> inline = offerRoutes(offered, false, retiringLevels);
             // Queued destinations remain OFFERING until all inline work succeeds.
             if (inline != null) {
                 for (StagedOp op : inline) {
@@ -465,14 +487,15 @@ public final class CrossDimArrivals {
      * it never waits for the rebuild while holding its source claim.
      */
     private static ArrayList<StagedOp> offerRoutes(
-            ArrayList<StagedOp> ordered, boolean prepend) {
-        java.util.IdentityHashMap<ServerLevel, RegionizedServer> destinations =
-                new java.util.IdentityHashMap<>();
+            ArrayList<StagedOp> ordered, boolean prepend,
+            java.util.IdentityHashMap<ServerLevel, RegionizedServer> retiringLevels) {
+        var destinations = retiringLevels == null
+                ? new java.util.IdentityHashMap<ServerLevel, RegionizedServer>() : retiringLevels;
         java.util.IdentityHashMap<RegionizedServer, ArrayList<StagedOp>> batches =
                 new java.util.IdentityHashMap<>();
         ArrayList<StagedOp> inline = null;
         for (StagedOp op : ordered) {
-            if (!destinations.containsKey(op.dest())) {
+            if (retiringLevels == null && !destinations.containsKey(op.dest())) {
                 destinations.put(op.dest(), RegionScheduler.forLevel(op.dest()));
             }
             RegionizedServer destination = destinations.get(op.dest());
@@ -492,12 +515,16 @@ public final class CrossDimArrivals {
                     // Once a prefix is retained, later seals follow it. Otherwise
                     // fresh direct offers could overtake the older transport lane.
                     var current = (transition != null && transition.owner != Thread.currentThread())
-                            || (!prepend && !destination.globalArrivals.isEmpty())
+                            || (!prepend && (!destination.endArrivalsRestored
+                                    || !destination.heldGlobalArrivals.isEmpty()
+                                    || !destination.globalArrivals.isEmpty()))
                             ? null : currentTargets(destination, entry.getValue());
                     ArrayList<StagedOp> global = current == null
                             ? entry.getValue() : offerCurrentTargets(current, prepend);
                     if (global != null) {
                         if (prepend) {
+                            destination.heldGlobalArrivals.copyTo(global);
+                            destination.heldGlobalArrivals.clear();
                             prependGlobalLane(destination.globalArrivals,
                                     destination.globalArrivalsLock, global);
                         } else {
@@ -513,6 +540,12 @@ public final class CrossDimArrivals {
         return inline;
     }
 
+    private static IslandRegistry.PIsland ownerOf(RegionizedServer rs,
+            it.unimi.dsi.fastutil.longs.Long2ObjectMap<EpochDomain> snapshot, long chunk) {
+        EpochDomain domain = snapshot == null ? null : snapshot.get(rs.regionizer().grid.keyFor(chunk));
+        return domain == null ? null : domain.owner;
+    }
+
     /** Caller holds routing admission and the level's transport monitor. */
     private static ArrayList<RouteTarget> currentTargets(
             RegionizedServer destination, ArrayList<StagedOp> ordered) {
@@ -520,9 +553,7 @@ public final class CrossDimArrivals {
         java.util.IdentityHashMap<IslandRegistry.PIsland, ArrayList<StagedOp>> buckets =
                 new java.util.IdentityHashMap<>();
         for (StagedOp op : ordered) {
-            EpochDomain domain = snapshot == null ? null
-                    : snapshot.get(destination.regionizer().grid.keyFor(op.chunkKey()));
-            IslandRegistry.PIsland owner = domain == null ? null : domain.owner;
+            IslandRegistry.PIsland owner = ownerOf(destination, snapshot, op.chunkKey());
             // The retirement-to-snapshot window is not global ownership.
             if (owner != null && owner.retired) return null;
             buckets.computeIfAbsent(owner, p -> new ArrayList<>()).add(op);
@@ -547,8 +578,10 @@ public final class CrossDimArrivals {
                 global = target.ops();
             } else {
                 synchronized (owner.pendingArrivals) {
-                    if (prepend) owner.pendingArrivals.addAll(0, target.ops());
-                    else if (!enqueueUnlessRetired(owner, target.ops())) {
+                    if (prepend) {
+                        owner.heldArrivals.restore(owner.pendingArrivals);
+                        owner.pendingArrivals.addAll(0, target.ops());
+                    } else if (!enqueueUnlessRetired(owner, target.ops())) {
                         throw new IllegalStateException("arrival owner retired inside topology admission");
                     }
                 }
@@ -602,6 +635,7 @@ public final class CrossDimArrivals {
     private static EndPlatformHandoff.Ops fabrolia$gateView(java.util.List<StagedOp> ops, int take) {
         return new EndPlatformHandoff.Ops() {
             @Override public int size() { return take; }
+            @Override public boolean aligned(int i) { return ops.get(i).aligned(); }
             @Override public long sourceDomain(int i) { return ops.get(i).sourceDomain(); }
             @Override public long sourceTick(int i) { return ops.get(i).sourceTick(); }
             @Override public long chunkKey(int i) { return ops.get(i).chunkKey(); }
@@ -626,33 +660,35 @@ public final class CrossDimArrivals {
      *
      * @return the ops to publish now, or null if none
      */
-    private static ArrayList<StagedOp> fabrolia$gatedExtract(java.util.List<StagedOp> pending,
-                                                             int take,
-                                                             EndPlatformHandoff.Tracker tracker) {
-        if (tracker == null) {
-            ArrayList<StagedOp> ops = new ArrayList<>(pending.subList(0, take));
-            pending.subList(0, take).clear();
-            return ops;
-        }
+    static ArrayList<StagedOp> extractAccepted(java.util.List<StagedOp> pending,
+                                              EndArrivalPrefix held, EndPlatformHandoff.Tracker tracker) {
+        ArrayList<StagedOp> released = held.release(pending, tracker);
+        if (pending.isEmpty()) return released;
+        int take = fabrolia$eligiblePrefix(pending);
+        if (take == 0) return released;
+        var prefix = pending.subList(0, take);
         boolean[] release = EndPlatformHandoff.selectReleasable(
-                fabrolia$gateView(pending, take), tracker);
-        ArrayList<StagedOp> released = new ArrayList<>(take);
-        ArrayList<StagedOp> held = null;
+                fabrolia$gateView(prefix, take), tracker, held.isEmpty() ? null : held.chunk());
+        int kept = 0;
         for (int i = 0; i < take; i++) {
+            StagedOp op = prefix.get(i);
             if (release[i]) {
-                released.add(pending.get(i));
+                if (released == null) released = new ArrayList<>();
+                released.add(op);
             } else {
-                if (held == null) {
-                    held = new ArrayList<>(take - i);
-                }
-                held.add(pending.get(i));
+                if (kept != i) prefix.set(kept, op);
+                kept++;
             }
         }
-        pending.subList(0, take).clear();
-        if (held != null) {
-            pending.addAll(0, held); // held ops keep their queue position
+        prefix.subList(kept, take).clear();
+        held.retain(prefix);
+        return released;
+    }
+
+    static boolean hasPending(IslandRegistry.PIsland island) {
+        synchronized (island.pendingArrivals) {
+            return !island.heldArrivals.isEmpty() || !island.pendingArrivals.isEmpty();
         }
-        return released.isEmpty() ? null : released;
     }
 
     /** Publish every arrival queued for this island. Called at the unit head
@@ -671,42 +707,31 @@ public final class CrossDimArrivals {
         // could strand an accepted cohort when peer W wins in the gap; a second
         // per-member admission after removal could refuse the detached suffix.
         RegionScheduler.runSuccessBodyIfHealthy(() -> {
-            ArrayList<StagedOp> ops = null;
-            int capturedSize = -1;
-            for (;;) {
-                RouteReceipt offering;
-                synchronized (island.pendingArrivals) {
-                    if (capturedSize < 0) capturedSize = island.pendingArrivals.size();
-                    // The claim excludes another consumer. Producers may append
-                    // while we await an offer, but that tail belongs to the next head.
-                    java.util.List<StagedOp> prefix =
-                            island.pendingArrivals.subList(0, capturedSize);
-                    offering = firstOffering(prefix);
-                    if (offering == null) {
-                        discardCancelledRoutes(prefix);
-                        if (!prefix.isEmpty()) {
-                            int take = fabrolia$eligiblePrefix(prefix);
-                            if (take > 0) {
-                                RegionizedServer destRs =
-                                        RegionScheduler.forLevel(island.domainLevel());
-                                ops = fabrolia$gatedExtract(prefix, take,
-                                        destRs != null ? destRs.platformHandoff : null);
-                            }
-                        }
-                        break;
-                    }
-                }
-                // Never hold a queue monitor while waiting for the producer:
-                // its remaining owner buckets may need that same monitor.
-                offering.awaitAccepted();
-            }
-            publishEntered(ops);
+            if (!hasPending(island)) return;
+            var rs = RegionScheduler.forLevel(island.domainLevel());
+            publishEntered(takeIslandBatch(island, rs != null ? rs.platformHandoff : null));
         });
     }
 
-    static ArrayList<StagedOp> extractForSave(java.util.List<StagedOp> pending,
-                                            EndPlatformHandoff.Tracker tracker) {
-        return fabrolia$gatedExtract(pending, pending.size(), tracker);
+    private static ArrayList<StagedOp> takeIslandBatch(IslandRegistry.PIsland island,
+                                                       EndPlatformHandoff.Tracker tracker) {
+        var pending = island.pendingArrivals;
+        int capturedSize = -1;
+        for (;;) {
+            RouteReceipt offering;
+            synchronized (pending) {
+                // The claim excludes another consumer. Appends while waiting
+                // for an offer belong to the next head, including during save.
+                if (capturedSize < 0) capturedSize = pending.size();
+                var prefix = pending.subList(0, capturedSize);
+                offering = firstOffering(prefix);
+                if (offering == null) {
+                    discardCancelledRoutes(prefix);
+                    return extractAccepted(prefix, island.heldArrivals, tracker);
+                }
+            }
+            offering.awaitAccepted();
+        }
     }
 
     static void publishRecovered(ArrayList<StagedOp> released) {
@@ -717,11 +742,27 @@ public final class CrossDimArrivals {
     static ArrayList<StagedOp> snapshotPending(RegionizedServer rs) {
         ArrayList<StagedOp> result = new ArrayList<>();
         for (var island : rs.islandRegistry.islands()) {
-            synchronized (island.pendingArrivals) { result.addAll(island.pendingArrivals); }
+            synchronized (island.pendingArrivals) {
+                island.heldArrivals.copyTo(result);
+                result.addAll(island.pendingArrivals);
+            }
         }
-        synchronized (rs.globalArrivalsLock) { result.addAll(rs.globalArrivals); }
+        synchronized (rs.globalArrivalsLock) {
+            rs.heldGlobalArrivals.copyTo(result);
+            result.addAll(rs.globalArrivals);
+        }
         result.removeIf(op -> !op.routeReceipt().awaitAccepted());
         return result;
+    }
+
+    /** A lazily created level can receive offers before its first tick. */
+    static void restorePending(RegionizedServer rs, ArrayList<StagedOp> recovered) {
+        if (recovered.isEmpty()) return;
+        synchronized (rs.globalArrivalsLock) {
+            rs.heldGlobalArrivals.copyTo(recovered);
+            rs.heldGlobalArrivals.clear();
+            prependGlobalLane(rs.globalArrivals, rs.globalArrivalsLock, recovered);
+        }
     }
 
     /** audit13 — atomic global-lane batch append (package-private for the unit
@@ -775,9 +816,10 @@ public final class CrossDimArrivals {
     private static ArrayList<StagedOp> takeGlobalBatch(
             ConcurrentLinkedQueue<StagedOp> lane, Object lock,
             EndPlatformHandoff.Tracker tracker, RegionizedServer rs) {
+        EndArrivalPrefix held = rs == null ? null : rs.heldGlobalArrivals;
         ArrayList<StagedOp> pending;
         synchronized (lock) {
-            if (lane.isEmpty()) {
+            if (lane.isEmpty() && (held == null || held.isEmpty())) {
                 return null;
             }
             pending = new ArrayList<>(lane);
@@ -791,18 +833,23 @@ public final class CrossDimArrivals {
                 if (rs != null) {
                     var transition = rs.trackingTopologyTransitionReceipt();
                     if (transition != null && transition.owner != Thread.currentThread()) return null;
+                    // The compact prefix may now have an island owner. Resolve it
+                    // at the same committed cut as the ordinary transport tail.
+                    var snapshot = rs.arrivalOwnerSnapshot();
+                    boolean migrate = !held.isEmpty() && snapshot != null
+                            && ownerOf(rs, snapshot, held.chunk()) != null;
+                    if (migrate) pending.addAll(0, held.members());
                     targets = currentTargets(rs, pending);
-                    if (targets == null) return null;
+                    if (targets == null || rs.arrivalOwnerSnapshot() != snapshot) return null;
+                    if (migrate) held.clear();
                 }
                 for (int i = 0; i < capturedSize; i++) lane.remove();
                 ArrayList<StagedOp> global = targets == null
                         ? pending : offerCurrentTargets(targets, false);
-                if (global == null || global.isEmpty()) {
-                    return null;
-                }
-                int take = fabrolia$eligiblePrefix(global);
-                ArrayList<StagedOp> released = take > 0
-                        ? fabrolia$gatedExtract(global, take, tracker) : null;
+                if (global == null) global = new ArrayList<>();
+                if (held == null) held = new EndArrivalPrefix();
+                ArrayList<StagedOp> released = extractAccepted(global, held, tracker);
+                if (rs == null) held.restore(global);
                 prependGlobalLane(lane, lock, global);
                 return released;
             }
@@ -900,6 +947,13 @@ public final class CrossDimArrivals {
     public static void reroute(RegionizedServer rs, IslandRegistry.PIsland retiring) {
         ArrayList<StagedOp> ops;
         synchronized (retiring.pendingArrivals) {
+            if (!retiring.heldArrivals.isEmpty()) {
+                var snapshot = rs.arrivalOwnerSnapshot();
+                if (!retiring.retired && ownerOf(rs, snapshot, retiring.heldArrivals.chunk()) == retiring
+                        && retiring.pendingArrivals.stream().allMatch(op -> ownerOf(rs, snapshot, op.chunkKey()) == retiring)
+                        && rs.arrivalOwnerSnapshot() == snapshot) return;
+                retiring.heldArrivals.restore(retiring.pendingArrivals);
+            }
             if (retiring.pendingArrivals.isEmpty()) return;
             for (StagedOp op : retiring.pendingArrivals) {
                 if (RegionScheduler.forLevel(op.dest()) != rs) {
@@ -912,7 +966,7 @@ public final class CrossDimArrivals {
         // Main owns the affected claims. Release the old queue before acquiring
         // routing admission / the transport monitor (producer order is the
         // opposite: admission -> transport -> destination queue).
-        offerRoutes(ops, true);
+        offerRoutes(ops, true, null);
     }
 
     /**
@@ -930,33 +984,21 @@ public final class CrossDimArrivals {
      * cadence coupling or cross-island stall. Main-only.
      */
     public static void rearmPendingLeases(RegionizedServer rs) {
-        EndArrivalSavedData.rearmRestoredLeases(rs.level, rs.platformHandoff);
         RegionScheduler.runSuccessBodyIfHealthy(() -> fabrolia$rearmPendingLeasesEntered(rs));
     }
 
     private static void fabrolia$rearmPendingLeasesEntered(RegionizedServer rs) {
-        // Handoff-tracker housekeeping (main, wall-paced, cheap): purge settled
-        // members even if the machine never queries that chunk again, so a
-        // stopped duper's last cohort is not strongly retained. Unconditional —
-        // tracked state may outlive an async ON→OFF flip.
-        rs.platformHandoff.sweep();
-        if (!rs.asyncActive) return;
-        it.unimi.dsi.fastutil.longs.Long2ByteOpenHashMap armedRadius =
-                new it.unimi.dsi.fastutil.longs.Long2ByteOpenHashMap(8);
+        var armedRadius = new it.unimi.dsi.fastutil.longs.Long2ByteLinkedOpenHashMap(8);
         armedRadius.defaultReturnValue((byte) -1);
+        // snapshot() also purges settled members, even after async is turned off.
+        EndArrivalSavedData.collectLandingChunks(rs.platformHandoff,
+                key -> armedRadius.put(key, (byte) DESTINATION_LEASE_RADIUS));
         for (IslandRegistry.PIsland p : rs.islandRegistry.islands()) {
             java.util.ArrayList<StagedOp> pend = p.pendingArrivals;
-            // isEmpty() must be read under the same monitor every mutator uses; a
-            // stale size skipped the whole island's PORTAL lease re-arm for a tick,
-            // which is exactly the expiry this lease exists to prevent.
-            java.util.ArrayList<StagedOp> pendingSnapshot;
+            // Read the compact front and the fresh tail under one monitor.
             synchronized (pend) {
-                if (pend.isEmpty()) continue;
-                pendingSnapshot = new java.util.ArrayList<>(pend);
-            }
-            for (StagedOp op : pendingSnapshot) {
-                RegionScheduler.runSuccessBodyIfHealthy(() -> fabrolia$rearmLease(
-                        armedRadius, op.dest(), op.chunkKey(), DESTINATION_LEASE_RADIUS));
+                if (!p.heldArrivals.isEmpty()) armedRadius.put(p.heldArrivals.chunk(), (byte) DESTINATION_LEASE_RADIUS);
+                for (StagedOp op : pend) armedRadius.put(op.chunkKey(), (byte) DESTINATION_LEASE_RADIUS);
             }
         }
         // task #26 lease completion (portal-minecart audit): the contract is
@@ -969,12 +1011,22 @@ public final class CrossDimArrivals {
         //     nether portal pad) could expire and unload UNDER the queued
         //     entity, which then publishes into an unloaded chunk and goes
         //     inert in pending-entity storage until a player wanders by.
-        for (StagedOp op : rs.globalArrivals) {
-            if (op.dest() == rs.level) {
-                RegionScheduler.runSuccessBodyIfHealthy(() -> fabrolia$rearmLease(
-                        armedRadius, rs.level, op.chunkKey(), DESTINATION_LEASE_RADIUS));
+        synchronized (rs.globalArrivalsLock) {
+            if (!rs.heldGlobalArrivals.isEmpty()) {
+                armedRadius.put(rs.heldGlobalArrivals.chunk(), (byte) DESTINATION_LEASE_RADIUS);
+            }
+            for (StagedOp op : rs.globalArrivals) {
+                if (op.dest() == rs.level) armedRadius.put(op.chunkKey(), (byte) DESTINATION_LEASE_RADIUS);
             }
         }
+        // Never call the chunk source under transport locks. One admission per
+        // actual ticket, even on the first head after a large save was restored.
+        for (var it = armedRadius.keySet().iterator(); it.hasNext();) {
+            long key = it.nextLong();
+            RegionScheduler.runSuccessBodyIfHealthy(() ->
+                    addPortalTicket(rs.level, key, DESTINATION_LEASE_RADIUS));
+        }
+        if (!rs.asyncActive) return;
         // (b) The SOURCE chunk of every queued PTM handoff: the entity is
         //     frozen portal-pending IN the source world until main drains the
         //     transfer — an unload there tears the transaction (the entity
@@ -996,11 +1048,15 @@ public final class CrossDimArrivals {
     }
 
     private static void fabrolia$rearmLease(
-            it.unimi.dsi.fastutil.longs.Long2ByteOpenHashMap armedRadius,
+            it.unimi.dsi.fastutil.longs.Long2ByteMap armedRadius,
             ServerLevel level, long chunkKey, int radius) {
         int previousRadius = armedRadius.get(chunkKey);
         if (previousRadius >= radius) return;
         armedRadius.put(chunkKey, (byte) radius);
+        addPortalTicket(level, chunkKey, radius);
+    }
+
+    private static void addPortalTicket(ServerLevel level, long chunkKey, int radius) {
         level.getChunkSource().addTicketWithRadius(
                 net.minecraft.server.level.TicketType.PORTAL,
                 new net.minecraft.world.level.ChunkPos(
@@ -1051,10 +1107,17 @@ public final class CrossDimArrivals {
      */
     public static void flushAll(java.util.Collection<RegionizedServer> levels) {
         long[] flushed = new long[1];
+        // stop() has already hidden the live registry. A last source seal must
+        // still queue behind arrivals already waiting in the destination.
+        java.util.IdentityHashMap<ServerLevel, RegionizedServer> retiring = null;
+        if (!RegionScheduler.isActive()) {
+            retiring = new java.util.IdentityHashMap<>();
+            for (var rs : levels) retiring.put(rs.level, rs);
+        }
         for (RegionizedServer rs : levels) {
-            seal(rs.globalDomain);
+            commitPreparedSeal(prepareSeal(rs.globalDomain, retiring));
             for (IslandRegistry.PIsland p : rs.islandRegistry.islands()) {
-                seal(p.domain);
+                commitPreparedSeal(prepareSeal(p.domain, retiring));
             }
         }
         for (RegionizedServer rs : levels) {
@@ -1101,33 +1164,19 @@ public final class CrossDimArrivals {
      *  for {@code rs} — its islands' pending cohorts and its global lane. No
      *  sealing: callers seal first (per their ownership scope). */
     private static void publishLevelPending(RegionizedServer rs, long[] flushedOut) {
+        if (!rs.endArrivalsRestored) EndArrivalSavedData.restoreInto(rs);
+        // A transport tail can belong to an island with an older held head.
+        // Route first, then use the same receipt and cohort cut as a live tick.
+        RegionScheduler.runSuccessBodyIfHealthy(() -> {
+            int n = publishEntered(takeGlobalBatch(rs.globalArrivals, rs.globalArrivalsLock,
+                    rs.platformHandoff, rs));
+            if (flushedOut != null) flushedOut[0] += n;
+        });
         for (IslandRegistry.PIsland p : rs.islandRegistry.islands()) {
             RegionScheduler.runSuccessBodyIfHealthy(() -> {
-                ArrayList<StagedOp> ops;
-                synchronized (p.pendingArrivals) {
-                    discardCancelledRoutes(p.pendingArrivals);
-                    // Save follows the normal landing rule. Held operations
-                    // stay queued and are captured by EndArrivalSavedData.
-                    ops = extractForSave(p.pendingArrivals, rs.platformHandoff);
-                }
-                int n = publishEntered(ops);
+                int n = publishEntered(takeIslandBatch(p, rs.platformHandoff));
                 if (flushedOut != null) flushedOut[0] += n;
             });
         }
-        // Ignore pacing at this exclusive save cut, while retaining the landing
-        // gate. Drain and restore the held prefix under the ordering monitor so
-        // a concurrent route() batch stays whole and cannot overtake it.
-        RegionScheduler.runSuccessBodyIfHealthy(() -> {
-            ArrayList<StagedOp> released;
-            synchronized (rs.globalArrivalsLock) {
-                ArrayList<StagedOp> pending = new ArrayList<>(rs.globalArrivals);
-                rs.globalArrivals.clear();
-                discardCancelledRoutes(pending);
-                released = extractForSave(pending, rs.platformHandoff);
-                rs.globalArrivals.addAll(pending);
-            }
-            int n = publishEntered(released);
-            if (flushedOut != null) flushedOut[0] += n;
-        });
     }
 }

@@ -6,9 +6,11 @@ import com.axalotl.fabrolia.common.regions.RegionScheduler;
 import com.axalotl.fabrolia.common.regions.RegionWorkerThread;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
+import com.llamalad7.mixinextras.sugar.Local;
 import net.minecraft.core.BlockPos;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.world.entity.Entity;
 import net.minecraft.world.level.ServerLevelAccessor;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.block.EndPortalBlock;
@@ -44,7 +46,7 @@ public abstract class EndPortalBlockMixin {
      * including publication from physical Main.
      */
     @org.spongepowered.asm.mixin.Unique
-    private static boolean fabrolia$shouldStageRegen(ServerLevel dest, BlockPos pos) {
+    private static boolean fabrolia$shouldStageRegen(ServerLevel dest, BlockPos pos, Entity entity) {
         if (Thread.currentThread() instanceof RegionWorkerThread) {
             return true;
         }
@@ -54,17 +56,17 @@ public abstract class EndPortalBlockMixin {
             return false; // no regional runtime owns the destination
         }
         long chunkKey = ChunkPos.pack(pos.getX() >> 4, pos.getZ() >> 4);
-        return CrossDimArrivals.islandOwnedDestination(destRs, chunkKey);
+        return CrossDimArrivals.stageFromMain(destRs, chunkKey, entity);
     }
 
     @WrapOperation(method = "getPortalDestination",
             at = @org.spongepowered.asm.mixin.injection.At(value = "INVOKE",
                     target = "Lnet/minecraft/world/level/levelgen/feature/EndPlatformFeature;createEndPlatform(Lnet/minecraft/world/level/ServerLevelAccessor;Lnet/minecraft/core/BlockPos;Z)V"))
     private void fabrolia$stageRegen(ServerLevelAccessor level, BlockPos pos, boolean dropResources,
-                                     Operation<Void> original) {
+                                     Operation<Void> original, @Local(argsOnly = true) Entity entity) {
         if (!CrossDimArrivals.PUBLISHING.get()
                 && level instanceof ServerLevel sl
-                && ((RegionScheduler.isActive() && fabrolia$shouldStageRegen(sl, pos))
+                && ((RegionScheduler.isActive() && fabrolia$shouldStageRegen(sl, pos, entity))
                     || com.axalotl.fabrolia.common.regions.EndArrivalSavedData.hasFallback(sl))) {
             CrossDimArrivals.stagePlatform(sl, pos, dropResources);
             return;

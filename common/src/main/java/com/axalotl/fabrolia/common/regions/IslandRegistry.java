@@ -458,6 +458,8 @@ public final class IslandRegistry {
          *  whole at the unit head (monitor-guarded, rebuild-carried). */
         public final java.util.ArrayList<CrossDimArrivals.StagedOp> pendingArrivals =
                 new java.util.ArrayList<>(4);
+        /** Older, accepted arrivals, guarded by the same pendingArrivals monitor. */
+        final EndArrivalPrefix heldArrivals = new EndArrivalPrefix();
 
         // Profiler metrics (single-writer: the unit coordinator).
         public volatile long emaUnitNanos;

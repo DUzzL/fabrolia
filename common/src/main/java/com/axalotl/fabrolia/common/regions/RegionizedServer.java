@@ -62,7 +62,7 @@ public final class RegionizedServer {
         this.level = level;
         this.regionizer = new ThreadedRegionizer(level, grid);
         this.regionizer.owner = this;   // epoch source for fresh-region doneEpoch stamping
-        this.platformHandoff = new EndPlatformHandoff.Tracker(h -> EndArrivalSavedData.settled(level, h));
+        this.platformHandoff = EndArrivalSavedData.tracker(level);
     }
 
     public ThreadedRegionizer regionizer() { return regionizer; }
@@ -107,6 +107,7 @@ public final class RegionizedServer {
      *  or the leaf handoff tracker. No receipt waits, destination callbacks,
      *  or world mutation run under those monitors. */
     final Object globalArrivalsLock = new Object();
+    final EndArrivalPrefix heldGlobalArrivals = new EndArrivalPrefix();
 
     /** End-platform falling-block handoff tracker for THIS destination level
      *  (phase-drift fix 2026-07-27). Per LEVEL, not per island: player-driven
@@ -119,7 +120,7 @@ public final class RegionizedServer {
      *  same entity tick it places its block, breaks, or drops as an item. */
     final EndPlatformHandoff.Tracker platformHandoff;
     /** Main restores once, after the ServerLevel storage is fully initialized. */
-    boolean endArrivalsRestored;
+    volatile boolean endArrivalsRestored;
 
     private static boolean failClosedMarkerChecked;
 
@@ -2833,6 +2834,8 @@ public final class RegionizedServer {
     // Physical Main only. Set before publishing the first global chunk callback;
     // a failed dispatch/join leaves admission closed for the failed generation.
     boolean globalPreEntityWorkPending;
+    /** Physical Main only; mainCurrentLevel alone also names a level between passes. */
+    boolean tickingGlobalEntities;
 
     void armGlobalPreEntityWork() {
         if (globalPreEntityWorkPending) throw new IllegalStateException("overlapping global entity phases");
@@ -2873,6 +2876,16 @@ public final class RegionizedServer {
         // rebuild, so the global remainder is normally empty: skip copying the
         // whole level list then (it cost Main a full-list walk every tick).
         if (!hasGlobalDomainEntities()) return;
+        boolean previous = tickingGlobalEntities;
+        tickingGlobalEntities = true;
+        try {
+            tickGlobalSnapshot(consumer);
+        } finally {
+            tickingGlobalEntities = previous;
+        }
+    }
+
+    private void tickGlobalSnapshot(java.util.function.Consumer<Entity> consumer) {
         List<Entity> snapshot = ((EntityTickListSnapshotAccess) level.entityTickList)
                 .fabrolia$snapshotEntities();
         // One region lookup per grid key instead of one per entity. Global
@@ -3339,7 +3352,7 @@ public final class RegionizedServer {
                     // publishes against the quiescent island (regen-before-add
                     // FIFO preserved by publishIsland itself).
                     if (!level.getServer().tickRateManager().runsNormally()) {
-                        if (!p.pendingArrivals.isEmpty()) {
+                        if (CrossDimArrivals.hasPending(p)) {
                             boolean arrivalClaimed = false;
                             Throwable arrivalFailure = null;
                             try {

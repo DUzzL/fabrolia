@@ -5,6 +5,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.function.Predicate;
+import java.util.function.ToIntFunction;
 
 /**
  * Narrow End-portal falling-block handoff barrier (2026-07-27, phase-drift
@@ -23,38 +24,16 @@ import java.util.function.Predicate;
  *   <li>B's falling blocks then tick over a clean platform.</li>
  * </ol>
  *
- * {@code createEndPlatform} mutates block states only: it can never clear an
- * AIRBORNE FallingBlockEntity. So if B's regen runs while any of A's members
- * are still airborne, there is no block to remove; A then lands AFTER the
- * regen, B collides with A's late block, and the cohort scatters (the y=50 /
- * time=5 anomaly). Vanilla can't reach that state because source and
- * destination share one tick clock: consecutive activations are ≥ one full
- * fall apart in DESTINATION ticks by construction. Fabrolia decouples the
- * clocks, so a publication spacing of 1..fall-1 destination epochs becomes
- * reachable — that band is exactly the field failure.
+ * {@code createEndPlatform} cannot remove an airborne falling block. A machine
+ * whose activations span a full fall depends on the order above even when the
+ * destination runs behind. But a faster machine can legitimately have several
+ * batches airborne in vanilla. Serializing every batch through a complete fall
+ * makes such a stream build up indefinitely even at identical island rates.
  *
- * <h2>The rule</h2>
- *
- * The invariant is not a tick count — it is the vanilla event ordering:
- * <blockquote>an End-platform regeneration belonging to a falling-block cohort
- * must not execute while a previously published falling-block cohort for that
- * platform still has airborne members.</blockquote>
- *
- * Enforced event-based at the destination's publish boundary:
- * <ul>
- *   <li>When a cohort containing a platform regen AND falling-block members is
- *       released, its members are registered as airborne for the regen's
- *       chunk.</li>
- *   <li>A later such cohort for the same chunk is HELD (left queued, order
- *       preserved) until every registered member has settled — i.e. the
- *       entity was removed, which for a FallingBlockEntity happens on the tick
- *       it places its block, breaks, or drops as an item. "Settled" therefore
- *       means "its placement, if any, has already happened".</li>
- * </ul>
- *
- * No tick constant appears anywhere: at any island TPS the gate opens exactly
- * when the previous cohort's landing phase has completed, because it watches
- * the entities themselves, not a clock.
+ * <p>For comparable source ticks, wait for each predecessor to land or to
+ * simulate the interval between the two sends. A stalled entity makes no
+ * progress. For unrelated clocks or a recovered airborne UUID without a
+ * baseline, only its actual removal opens the gate.
  *
  * <h2>What is deliberately NOT held</h2>
  * <ul>
@@ -68,20 +47,16 @@ import java.util.function.Predicate;
  *       actively wrong — the player's arrival is not staged, so their platform
  *       must regenerate immediately.</li>
  * </ul>
- * So the ONLY thing this mechanism ever delays is the machine's own next
- * falling-block cohort — the exact delay vanilla's shared clock imposes.
- *
- * <h2>Liveness</h2>
- *
- * A held cohort is released only when the tracked members settle. A falling
- * block settles by landing (placing/breaking), dropping after its lifetime cap,
- * or removal on unload/kill — all reach {@code Entity.isRemoved()}. Publication
- * failure is fail-stop elsewhere; wall time may never manufacture a successful
- * landing or release a successor cohort over an unfinished predecessor.
+ * A wall-clock timeout may never manufacture a landing or entity progress.
  */
 public final class EndPlatformHandoff {
 
     private EndPlatformHandoff() {}
+
+    /** Published at the end of an actual falling-block tick, not at commonTick entry. */
+    public interface Flight {
+        int fabrolia$completedFalls();
+    }
 
     /** Index-addressable view of the queued arrival prefix under decision. */
     public interface Ops {
@@ -90,6 +65,8 @@ public final class EndPlatformHandoff {
         long sourceDomain(int i);
         /** Source simulation epoch, or negative if unknown. */
         long sourceTick(int i);
+        /** The send was sealed on Main's published game tick of the same number. */
+        boolean aligned(int i);
         /** Destination chunk key of the op. */
         long chunkKey(int i);
         /** True for an End-platform regeneration op. */
@@ -114,19 +91,39 @@ public final class EndPlatformHandoff {
      * per End platform with in-flight machine traffic — almost always 0 or 1).
      */
     public static final class Tracker {
-        private record Entry(Object handle) {}
+        private record Entry(Object handle, long domain, long tick, boolean aligned, int initialTicks) {}
 
         private final Predicate<Object> settled;
+        private final ToIntFunction<Object> entityTicks;
         private final HashMap<Long, ArrayList<Entry>> airborneByChunk = new HashMap<>(4);
 
-        public Tracker(Predicate<Object> settled) {
+        public Tracker(Predicate<Object> settled, ToIntFunction<Object> entityTicks) {
             this.settled = settled;
+            this.entityTicks = entityTicks;
         }
 
-        /** Register a published falling-block member as airborne at {@code chunkKey}. */
-        public synchronized void track(long chunkKey, Object handle) {
+        /** Recovery has an identity, but not the original publication-time age. */
+        public void track(long chunkKey, Object handle) {
+            track(chunkKey, handle, 0, -1, false);
+        }
+
+        synchronized void track(long chunkKey, Object handle, long domain, long tick, boolean aligned) {
+            int baseline = tick < 0 ? 0 : entityTicks.applyAsInt(handle);
             airborneByChunk.computeIfAbsent(chunkKey, k -> new ArrayList<>(12))
-                    .add(new Entry(handle));
+                    .add(new Entry(handle, domain, tick, aligned, baseline));
+        }
+
+        /** Called under destination ownership, before inserting the next cohort. */
+        synchronized boolean blocks(long chunkKey, long domain, long tick, boolean aligned) {
+            if (!airborne(chunkKey)) return false;
+            for (Entry e : airborneByChunk.get(chunkKey)) {
+                // Separate clocks are comparable only for sends known to be on
+                // Main's grid. A restart, missing stamp or clock rollback isn't progress.
+                if (e.tick < 0 || tick < e.tick || (e.domain != domain && !(aligned && e.aligned))) return true;
+                long age = (long) entityTicks.applyAsInt(e.handle) - e.initialTicks;
+                if (age < tick - e.tick) return true;
+            }
+            return false;
         }
 
         /** True iff any tracked member at {@code chunkKey} has not yet settled.
@@ -192,8 +189,7 @@ public final class EndPlatformHandoff {
      * i.e. it is a machine falling-block cohort. Only gate-eligible cohorts can
      * ever be held:
      * <ul>
-     *   <li>held if any of its regen chunks still has airborne members from a
-     *       previously released cohort, or</li>
+     *   <li>held if any predecessor still owes simulation steps to this regen, or</li>
      *   <li>held if an earlier gate-eligible cohort touching one of its chunks
      *       was held at this head (per-chunk FIFO between machine cohorts —
      *       cohort C must never overtake held cohort B for the same platform).</li>
@@ -203,13 +199,21 @@ public final class EndPlatformHandoff {
      * than double-published into one destination epoch.
      */
     public static boolean[] selectReleasable(Ops ops, Tracker tracker) {
+        return selectReleasable(ops, tracker, null);
+    }
+
+    static boolean[] selectReleasable(Ops ops, Tracker tracker, Long heldPrefixChunk) {
         int n = ops.size();
         boolean[] release = new boolean[n];
         java.util.Arrays.fill(release, true);
         if (n == 0 || tracker == null) {
             return release;
         }
-        HashSet<Long> heldChunks = null; // lazily allocated — hold is the rare path
+        HashSet<Long> heldChunks = null;
+        if (heldPrefixChunk != null) {
+            heldChunks = new HashSet<>(4);
+            heldChunks.add(heldPrefixChunk);
+        }
         int i = 0;
         while (i < n) {
             int j = i;
@@ -233,8 +237,8 @@ public final class EndPlatformHandoff {
                     long c = ops.chunkKey(k);
                     if (heldChunks != null && heldChunks.contains(c)) {
                         hold = true; // FIFO behind an earlier held machine cohort
-                    } else if (ops.isRegen(k) && tracker.airborne(c)) {
-                        hold = true; // previous cohort's landing phase incomplete
+                    } else if (ops.isRegen(k) && tracker.blocks(c, dom, tick, ops.aligned(i))) {
+                        hold = true;
                     }
                 }
                 if (hold) {
@@ -252,7 +256,7 @@ public final class EndPlatformHandoff {
                     for (int k = i; k <= j; k++) {
                         Object h = ops.landingHandle(k);
                         if (h != null) {
-                            tracker.track(ops.chunkKey(k), h);
+                            tracker.track(ops.chunkKey(k), h, dom, tick, ops.aligned(i));
                         }
                     }
                 }

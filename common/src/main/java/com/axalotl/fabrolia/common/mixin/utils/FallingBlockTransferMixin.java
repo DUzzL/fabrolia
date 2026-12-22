@@ -1,5 +1,6 @@
 package com.axalotl.fabrolia.common.mixin.utils;
 
+import com.axalotl.fabrolia.common.regions.EndPlatformHandoff;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import net.minecraft.core.BlockPos;
@@ -7,7 +8,10 @@ import net.minecraft.world.entity.item.FallingBlockEntity;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.state.BlockState;
 import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
+import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 /**
  * Deferred-landing verification for gravity blocks (2026-07-15 source-loss
@@ -19,7 +23,21 @@ import org.spongepowered.asm.mixin.injection.At;
  * conserved.
  */
 @Mixin(FallingBlockEntity.class)
-public abstract class FallingBlockTransferMixin {
+public abstract class FallingBlockTransferMixin implements EndPlatformHandoff.Flight {
+    // The entity tick lease admits one writer. A fall can leave the arrival
+    // island, so the original platform must observe completed steps, not a
+    // concurrent owner's tickCount increment at the start of a step.
+    @Unique private volatile int fabrolia$fallTicks;
+
+    @Inject(method = "tick", at = @At("RETURN"))
+    private void fabrolia$finishFall(CallbackInfo ci) {
+        fabrolia$fallTicks++;
+    }
+
+    @Override
+    public int fabrolia$completedFalls() {
+        return fabrolia$fallTicks;
+    }
 
     /** Source-side landing write inside tick(): verify deferred placements. */
     @WrapOperation(method = "tick",
