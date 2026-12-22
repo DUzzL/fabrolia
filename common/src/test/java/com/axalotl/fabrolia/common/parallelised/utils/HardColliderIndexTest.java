@@ -1,7 +1,13 @@
 package com.axalotl.fabrolia.common.parallelised.utils;
 
+import net.minecraft.world.entity.npc.villager.Villager;
+import net.minecraft.world.entity.projectile.hurtingprojectile.windcharge.AbstractWindCharge;
+import net.minecraft.world.entity.vehicle.boat.AbstractBoat;
+import net.minecraft.world.entity.vehicle.minecart.AbstractMinecart;
 import net.minecraft.world.phys.AABB;
 import org.junit.jupiter.api.Test;
+import org.objectweb.asm.Opcodes;
+import org.objectweb.asm.tree.ClassNode;
 
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -149,6 +155,49 @@ final class HardColliderIndexTest {
                         stop.maxX, stop.maxY, stop.maxZ), "round " + round + " resurrected a removed collider");
             }
         }
+    }
+
+    @Test
+    void sectionsAreConservativeForCollidersWhoseStateCanChange() {
+        assertFalse(HardColliderIndex.mayCollide(Villager.class));
+        assertTrue(HardColliderIndex.mayCollide(AbstractBoat.class));
+        assertTrue(HardColliderIndex.mayCollide(net.minecraft.world.entity.monster.Shulker.class));
+        assertTrue(HardColliderIndex.mayCollide(net.minecraft.world.entity.animal.happyghast.HappyGhast.class));
+    }
+
+    @Test
+    void onlySourcesWithVanillaCollisionRulesMaySkipTheWalk() {
+        assertTrue(HardColliderIndex.collidesOnlyWithHard(Villager.class));
+        // These also collide with pushable mobs, which the index does not hold.
+        assertFalse(HardColliderIndex.collidesOnlyWithHard(AbstractBoat.class));
+        assertFalse(HardColliderIndex.collidesOnlyWithHard(AbstractMinecart.class));
+        assertFalse(HardColliderIndex.collidesOnlyWithHard(AbstractWindCharge.class));
+    }
+
+    @Test
+    void modMixinIsRecognisedByInjectorTargetAndByOverwrite() {
+        ClassNode injector = mixinClass();
+        injector.visitMethod(Opcodes.ACC_PRIVATE | Opcodes.ACC_ABSTRACT, "mod$solid", "()V", null, null)
+                .visitAnnotation("Lorg/spongepowered/asm/mixin/injection/Inject;", true)
+                .visitArray("method").visit(null, "canBeCollidedWith(Lnet/minecraft/world/entity/Entity;)Z");
+        assertTrue(HardColliderIndex.mentions(injector, "canBeCollidedWith", "canCollideWith"));
+
+        ClassNode overwrite = mixinClass();
+        overwrite.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_ABSTRACT, "canCollideWith",
+                "(Lnet/minecraft/world/entity/Entity;)Z", null, null);
+        assertTrue(HardColliderIndex.mentions(overwrite, "canBeCollidedWith", "canCollideWith"));
+
+        ClassNode unrelated = mixinClass();
+        unrelated.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_ABSTRACT, "setBoundingBox",
+                "(Lnet/minecraft/world/phys/AABB;)V", null, null);
+        assertFalse(HardColliderIndex.mentions(unrelated, "canBeCollidedWith", "canCollideWith"));
+    }
+
+    private static ClassNode mixinClass() {
+        ClassNode node = new ClassNode();
+        node.visit(Opcodes.V25, Opcodes.ACC_PUBLIC | Opcodes.ACC_ABSTRACT, "mod/EntityMixin", null,
+                "java/lang/Object", null);
+        return node;
     }
 
     private static void awaitQuietly(java.util.concurrent.CountDownLatch latch) {

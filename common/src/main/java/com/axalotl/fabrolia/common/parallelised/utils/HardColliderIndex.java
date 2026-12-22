@@ -1,13 +1,34 @@
 package com.axalotl.fabrolia.common.parallelised.utils;
 
+import com.axalotl.fabrolia.common.mixin.world.ServerLevelEntityManagerAccessor;
+import com.mojang.logging.LogUtils;
 import it.unimi.dsi.fastutil.longs.Long2ObjectMap;
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.util.AbortableIterationConsumer;
+import net.minecraft.util.Continuation;
 import net.minecraft.util.Mth;
 import net.minecraft.world.entity.Entity;
+import net.minecraft.world.level.EntityGetter;
+import net.minecraft.world.level.Level;
+import net.minecraft.world.level.entity.EntityAccess;
+import net.minecraft.world.level.entity.EntitySection;
+import net.minecraft.world.level.entity.EntitySectionStorage;
+import net.minecraft.world.level.entity.LevelEntityGetter;
+import net.minecraft.world.level.entity.LevelEntityGetterAdapter;
 import net.minecraft.world.phys.AABB;
+import org.jetbrains.annotations.Nullable;
+import org.objectweb.asm.ClassWriter;
+import org.objectweb.asm.tree.ClassNode;
+import org.slf4j.Logger;
+import org.spongepowered.asm.mixin.Mixins;
+import org.spongepowered.asm.mixin.extensibility.IMixinInfo;
+import org.spongepowered.asm.service.MixinService;
 
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
+import java.util.function.Predicate;
 
 /**
  * Per-level spatial index of HARD-COLLIDABLE entities (boats, shulkers, happy
@@ -20,6 +41,8 @@ import java.util.Arrays;
  * collapses to probing a few 128-block cells of this index and testing LIVE
  * bounding boxes. A positive only routes the call to vanilla's precise path —
  * false positives cost a vanilla walk; false negatives must be impossible.
+ * Vanilla collision searches below use a separate conservative bit on the
+ * actual sections, not this index: their reads can race a bounding-box store.
  *
  * <p>Exactness: every indexed entity is filed in each cell its CURRENT
  * bounding box touches. {@code Entity.setBoundingBox} — the only writer of the
@@ -361,5 +384,130 @@ public final class HardColliderIndex {
         return bb.minX - 0.5 < maxX && bb.maxX + 0.5 > minX
                 && bb.minY - 0.5 < maxY && bb.maxY + 0.5 > minY
                 && bb.minZ - 0.5 < maxZ && bb.maxZ + 0.5 > minZ;
+    }
+
+    public interface Section {
+        boolean fabrolia$mayHaveCollider();
+    }
+
+    public static boolean mayCollide(Class<?> type) {
+        return CAN_EVER_COLLIDE.get(type);
+    }
+
+    /** The same section walk as vanilla. Stop at the first uncertain section, before visiting any entities. */
+    private static final class HardOnly implements Predicate<Entity>, AbortableIterationConsumer<EntitySection<EntityAccess>> {
+        private final Predicate<Entity> selector;
+        private boolean uncertain;
+
+        HardOnly(Predicate<Entity> selector) {
+            this.selector = selector;
+        }
+
+        @Override public boolean test(Entity entity) {
+            return selector.test(entity);
+        }
+
+        @Override public Continuation accept(EntitySection<EntityAccess> section) {
+            if (section.getClass() == EntitySection.class && !((Section) section).fabrolia$mayHaveCollider()) {
+                return Continuation.CONTINUE;
+            }
+            uncertain = true;
+            return Continuation.ABORT;
+        }
+    }
+
+    /**
+     * Tags the selector of a vanilla {@code getEntityCollisions} call when
+     * nothing but {@code canBeCollidedWith} can admit an entity. Boats and
+     * minecarts also collide with anything pushable, so a source class with its
+     * own {@code canCollideWith} keeps the plain selector and the full walk.
+     */
+    public static Predicate<Entity> selector(EntityGetter getter, @Nullable Entity source,
+                                             Predicate<Entity> selector) {
+        return getter.getClass() == ServerLevel.class && source != null && source.level() == getter
+                && collidesOnlyWithHard(source.getClass())
+                && VanillaRules.INTACT
+                ? new HardOnly(selector) : selector;
+    }
+
+    /** Part entities (dragon and loader multiparts) are outside this walk and always tested. */
+    public static boolean mustWalk(Level level, LevelEntityGetter<Entity> storage, AABB area,
+                                   Predicate<? super Entity> selector) {
+        if (!(selector instanceof HardOnly query) || !(level instanceof ServerLevel server)
+                || storage.getClass() != LevelEntityGetterAdapter.class) return true;
+        var manager = ((ServerLevelEntityManagerAccessor) server).fabrolia$entityManager();
+        if (storage != manager.getEntityGetter()) return true;
+        var sections = ((TickingChunksAccess) manager).fabrolia$sectionStorage();
+        if (sections.getClass() != EntitySectionStorage.class) return true;
+        sections.forEachAccessibleNonEmptySection(area, query);
+        return query.uncertain;
+    }
+
+    public static boolean nativeSectionWalk() {
+        return VanillaRules.SECTIONS;
+    }
+
+    private static final ClassValue<Boolean> COLLIDES_ONLY_WITH_HARD = new ClassValue<>() {
+        @Override
+        protected Boolean computeValue(Class<?> cls) {
+            try {
+                return cls.getMethod("canCollideWith", Entity.class).getDeclaringClass() == Entity.class;
+            } catch (ReflectiveOperationException | SecurityException unavailable) {
+                return Boolean.FALSE;
+            }
+        }
+    };
+
+    static boolean collidesOnlyWithHard(Class<?> source) {
+        return COLLIDES_ONLY_WITH_HARD.get(source);
+    }
+
+    /**
+     * Membership is decided by overrides below {@code Entity}. A mod that patches
+     * the defaults in {@code Entity} itself, or the query that applies them, can
+     * admit entities this index never saw; vanilla's walk then stays in charge.
+     * Read on the first query, after the target classes were transformed.
+     */
+    private static final class VanillaRules {
+        private static final Logger LOGGER = LogUtils.getLogger();
+        private static final String STORAGE = "net.minecraft.world.level.entity.";
+
+        static final boolean SECTIONS =
+                untouched(STORAGE + "EntitySectionStorage", "getEntities", "getSection", "forEachAccessibleNonEmptySection")
+                        && untouched(STORAGE + "EntitySection", "getEntities", "add", "getStatus", "isEmpty");
+
+        static final boolean INTACT = SECTIONS
+                && untouched("net.minecraft.world.entity.Entity", "canBeCollidedWith", "canCollideWith", "getBoundingBox")
+                        && untouched("net.minecraft.world.level.EntityGetter", "getEntityCollisions")
+                        && untouched("net.minecraft.world.level.Level", "getEntities")
+                        && untouched(STORAGE + "LevelEntityGetterAdapter", "get");
+
+        private static boolean untouched(String target, String... methods) {
+            for (IMixinInfo mixin : Mixins.getMixinsForClass(target)) {
+                String name = mixin.getClassName();
+                if (name.startsWith("com.axalotl.fabrolia.")) continue;
+                try {
+                    if (!mentions(MixinService.getService().getBytecodeProvider().getClassNode(name), methods)) {
+                        continue;
+                    }
+                } catch (ClassNotFoundException | IOException | RuntimeException unreadable) {
+                    // It cannot be classified, so it counts as changing the rules.
+                }
+                LOGGER.info("Entity collision queries keep the full section walk: {} may change {}", name, target);
+                return false;
+            }
+            return true;
+        }
+    }
+
+    /** Whether the class names any of the methods: in an injector, an overwrite or a call. */
+    static boolean mentions(ClassNode mixin, String... methods) {
+        ClassWriter writer = new ClassWriter(0);
+        mixin.accept(writer);
+        String constants = new String(writer.toByteArray(), StandardCharsets.ISO_8859_1);
+        for (String method : methods) {
+            if (constants.contains(method)) return true;
+        }
+        return false;
     }
 }

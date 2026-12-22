@@ -1,5 +1,6 @@
 package com.axalotl.fabrolia.common.mixin.entity.movement;
 
+import com.axalotl.fabrolia.common.parallelised.utils.HardColliderIndex;
 import com.axalotl.fabrolia.common.parallelised.utils.SpawnIndex;
 import com.axalotl.fabrolia.common.regions.CopperSectionAccess;
 import com.axalotl.fabrolia.common.regions.RegionizedServer;
@@ -40,7 +41,22 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
  */
 @Mixin(value = EntitySection.class, priority = 900)
 public abstract class EntitySectionAddIndexMixin<T extends EntityAccess>
-        implements CopperSectionAccess, PearlSectionScan.Section {
+        implements CopperSectionAccess, PearlSectionScan.Section, HardColliderIndex.Section {
+
+    // Publish before membership. Never clear on a removal: a false positive costs a scan,
+    // but clearing while a concurrent add publishes could let a boat disappear.
+    @Unique private volatile boolean fabrolia$mayHaveCollider;
+
+    @Override public boolean fabrolia$mayHaveCollider() {
+        return fabrolia$mayHaveCollider;
+    }
+
+    @Inject(method = "add", at = @At("HEAD"))
+    private void fabrolia$noteColliderClass(T entity, CallbackInfo ci) {
+        if (!fabrolia$mayHaveCollider && HardColliderIndex.mayCollide(entity.getClass())) {
+            fabrolia$mayHaveCollider = true;
+        }
+    }
 
     @Shadow
     private Visibility chunkStatus;
