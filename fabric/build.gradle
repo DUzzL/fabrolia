@@ -1,6 +1,7 @@
 plugins {
-    id 'multiloader-loader'
+    // Register Loom's Minecraft and Fabric repositories before the shared Central fallback.
     id 'net.fabricmc.fabric-loom'
+    id 'multiloader-loader'
     id "com.modrinth.minotaur" version "2.10.0"
     id 'idea'
 }

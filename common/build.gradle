@@ -7,10 +7,6 @@ plugins {
 // Common is consumed as a project dependency by both loader modules. Pin its
 // published JVM variant as well as its compiler so launching Gradle on JDK 26
 // cannot silently emit/advertise class major 70 to a Java 25 server build.
-repositories {
-    maven { url = 'https://maven.bawnorton.com/releases' }
-}
-
 dependencies {
     minecraft("com.mojang:minecraft:${minecraft_version}")
     compileOnly("net.fabricmc:fabric-loader:$fabric_loader_version")

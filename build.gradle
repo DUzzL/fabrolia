@@ -5,12 +5,28 @@ plugins {
     id 'net.neoforged.moddev' version '2.0.148' apply false
 }
 
-// These coordinates are not published on Central. A rate limit there must not block Modrinth.
+// Keep mod-only coordinates off Central, even when a loader adds repositories later.
 configure([project(':common'), project(':fabric'), project(':neoforge')]) {
     repositories {
         exclusiveContent {
             forRepository { maven { url = 'https://api.modrinth.com/maven' } }
             filter { includeGroup 'maven.modrinth' }
+        }
+        exclusiveContent {
+            forRepository { maven { url = 'https://maven.bawnorton.com/releases' } }
+            filter { includeGroup 'com.github.bawnorton.mixinsquared' }
+        }
+    }
+}
+
+configure([project(':common'), project(':fabric')]) {
+    repositories {
+        exclusiveContent {
+            forRepository { maven { url = 'https://maven.fabricmc.net/' } }
+            filter {
+                includeGroup 'net.fabricmc'
+                includeGroup 'net.fabricmc.fabric-api'
+            }
         }
     }
 }

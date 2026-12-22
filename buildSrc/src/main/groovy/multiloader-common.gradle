@@ -6,7 +6,6 @@ plugins {
 
 repositories {
     mavenCentral()
-    maven { url = 'https://maven.bawnorton.com/releases' }
 }
 
 jar {
