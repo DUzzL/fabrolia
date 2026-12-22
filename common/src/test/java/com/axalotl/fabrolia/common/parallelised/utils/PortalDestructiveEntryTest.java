@@ -2,18 +2,25 @@ package com.axalotl.fabrolia.common.parallelised.utils;
 
 import com.axalotl.fabrolia.api.utils.SyncItemPickup.PortalReservation;
 import com.axalotl.fabrolia.common.mixin.entity.ContainerVehiclePortalReservationMixin;
+import com.axalotl.fabrolia.common.mixin.entity.MobConversionPortalReservationMixin;
 import com.axalotl.fabrolia.common.mixin.entity.TntVehiclePortalReservationMixin;
 import com.axalotl.fabrolia.common.mixin.entity.VehiclePortalReservationMixin;
+import com.axalotl.fabrolia.common.testsupport.TestSources;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.damagesource.DamageSource;
+import net.minecraft.world.entity.ConversionParams;
+import net.minecraft.world.entity.EntitySpawnReason;
+import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.item.Item;
 import org.junit.jupiter.api.Test;
 
 import java.lang.reflect.Method;
+import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.method;
 
@@ -89,6 +96,41 @@ class PortalDestructiveEntryTest {
         assertEquals(1, explosions.get());
     }
 
+    /** Bucket, shears and lightning make a second mob of the source before they discard it. */
+    @Test
+    void aReplacementIsNeverMadeOfAPendingMob() throws Exception {
+        Converting source = new Converting();
+        AtomicInteger bodies = new AtomicInteger();
+        Method convert = method(MobConversionPortalReservationMixin.class, "fabrolia$departedMobDoesNotConvert",
+                EntityType.class, ConversionParams.class, EntitySpawnReason.class,
+                ConversionParams.AfterConversion.class, Operation.class);
+        Operation<Object> body = args -> { bodies.incrementAndGet(); return null; };
+        assertNull(convert.invoke(source, null, null, null, null, body));
+        assertEquals(0, bodies.get());
+        source.pending = false;
+        convert.invoke(source, null, null, null, null, body);
+        assertEquals(1, bodies.get(), "a mob without a transfer converts");
+
+        String clicks = TestSources.commonSource("mixin/entity/PlayerTargetPortalReservationMixin.java");
+        for (String entry : List.of("@WrapMethod(method = \"interactOn\")", "@WrapMethod(method = \"attack\")")) {
+            int at = clicks.indexOf(entry);
+            int body0 = clicks.indexOf(") {", at);
+            assertTrue(at >= 0 && clicks.startsWith(
+                    "if (NetherPortalTransfers.isSourceMutationBlocked(entity)) return",
+                    clicks.indexOf("if (", body0)), entry);
+        }
+        String mixins = TestSources.resourceOrThrow("fabrolia.common.mixins.json");
+        assertTrue(mixins.contains("\"entity.PlayerTargetPortalReservationMixin\"")
+                && mixins.contains("\"entity.MobConversionPortalReservationMixin\""));
+    }
+
+    private static final class Converting extends MobConversionPortalReservationMixin implements PortalReservation {
+        boolean pending = true;
+        @Override public boolean fabrolia$isPortalPending() { return pending; }
+        @Override public boolean fabrolia$isPortalResolutionOwner() {
+            return resolver.get() == this;
+        }
+    }
     private static final class Vehicle extends VehiclePortalReservationMixin implements PortalReservation {
         @Override public boolean fabrolia$isPortalPending() { return true; }
         @Override public boolean fabrolia$isPortalResolutionOwner() {

@@ -81,6 +81,8 @@
     "entity.ItemEntityMixin",
     "entity.LivingEntityMixin",
     "entity.LivingPortalReservationMixin",
+    "entity.MobConversionPortalReservationMixin",
+    "entity.PlayerTargetPortalReservationMixin",
     "entity.LivingDamageOverridePortalReservationMixin",
     "entity.MemoryModuleTypeMixin",
     "entity.MinecartHopperMixin",
