@@ -1,5 +1,8 @@
 package com.axalotl.fabrolia.common.compat;
 
+import it.unimi.dsi.fastutil.objects.Object2LongMap;
+import it.unimi.dsi.fastutil.objects.Object2LongOpenHashMap;
+
 import java.util.AbstractList;
 import java.util.ArrayList;
 import java.util.Collection;
@@ -52,6 +55,10 @@ public final class SharedCollections {
         return list == null ? null : Collections.synchronizedList(list);
     }
 
+    public static <K> Object2LongOpenHashMap<K> sharedCounts(Object2LongOpenHashMap<K> counts) {
+        return counts == null || counts instanceof SharedCounts ? counts : new SharedCounts<>(counts);
+    }
+
     public static <E> List<E> copyOnWrite(List<E> list) {
         return list == null || list instanceof CopyOnWriteArrayList ? list : new CopyOnWriteArrayList<>(list);
     }
@@ -102,6 +109,51 @@ public final class SharedCollections {
         public synchronized void clear() {
             waiting.subList(0, taken).clear();
             taken = 0;
+        }
+    }
+
+    /** Sums that several threads add to; an iteration sees them as they were when it began. */
+    private static final class SharedCounts<K> extends Object2LongOpenHashMap<K> {
+
+        SharedCounts(Object2LongMap<K> content) {
+            super(content);
+        }
+
+        @Override
+        public synchronized long put(K key, long value) {
+            return super.put(key, value);
+        }
+
+        @Override
+        public synchronized long addTo(K key, long value) {
+            return super.addTo(key, value);
+        }
+
+        @Override
+        public synchronized long getLong(Object key) {
+            return super.getLong(key);
+        }
+
+        @Override
+        public synchronized boolean containsKey(Object key) {
+            return super.containsKey(key);
+        }
+
+        @Override
+        public synchronized long removeLong(Object key) {
+            return super.removeLong(key);
+        }
+
+        @Override
+        public synchronized void clear() {
+            super.clear();
+        }
+
+        @Override
+        public synchronized FastEntrySet<K> object2LongEntrySet() {
+            Object2LongOpenHashMap<K> now = new Object2LongOpenHashMap<>(size());
+            super.object2LongEntrySet().fastForEach(entry -> now.put(entry.getKey(), entry.getLongValue()));
+            return now.object2LongEntrySet();
         }
     }
 

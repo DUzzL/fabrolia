@@ -1,6 +1,7 @@
 package com.axalotl.fabrolia.common.regions;
 
 import com.axalotl.fabrolia.api.utils.SyncItemPickup;
+import com.axalotl.fabrolia.common.compat.SharedTurn;
 import net.minecraft.commands.CommandSource;
 import net.minecraft.commands.Commands;
 import net.minecraft.core.BlockPos;
@@ -599,6 +600,17 @@ public final class IslandCommands {
 
     private static boolean routeAndPark(RegionizedServer rs, IslandRegistry.PIsland owner,
                                         Invocation inv, BooleanSupplier body, String lane) {
+        // The body may need the turn, and so may an island that Main's fence waits for.
+        int turn = SharedTurn.pause();
+        try {
+            return parkForMain(rs, owner, inv, body, lane);
+        } finally {
+            SharedTurn.resume(turn);
+        }
+    }
+
+    private static boolean parkForMain(RegionizedServer rs, IslandRegistry.PIsland owner,
+                                       Invocation inv, BooleanSupplier body, String lane) {
         // FIX11 c2 (B1): a command-block run's write hold ends before this island parks for Main.
         CommandState.beforeIslandPark();
         // Design 12 p3: inside this island's own fence lease Main runs the body at once,
@@ -2320,6 +2332,7 @@ public final class IslandCommands {
         // VMP enforces it with a CME that kicks the triggering player). Any
         // future off-main caller of a claim spin gets a no-op, never a drain.
         if (server == null || !server.isSameThread()) return 0;
+        SharedTurn.giveWay();
         Object wait = ForeignMainWork.enterWait();
         try {
             return pumpChunkExecutors(server.getAllLevels(), System.nanoTime());

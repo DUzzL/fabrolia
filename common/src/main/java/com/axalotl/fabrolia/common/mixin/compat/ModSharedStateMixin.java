@@ -13,6 +13,13 @@ import org.spongepowered.asm.mixin.Pseudo;
 @Pseudo
 @Mixin(targets = {
         "alternate.current.wire.WireHandler",
+        "carpet.helpers.HopperCounter",
+        "carpet.helpers.OptimizedExplosion",
+        "carpet.script.CarpetEventServer",
+        "carpet.script.CarpetEventServer$CallbackList",
+        "carpet.script.CarpetScriptHost",
+        "carpet.script.api.Threading",
+        "carpet.utils.CarpetProfiler",
         "com.natamus.collective.fabric.events.CollectiveFabricEvents",
         "com.serilum.collective.fabric.events.CollectiveFabricEvents",
         "com.serilum.collective_common_fabric.features.PlayerPlacedBlocksFeature",
@@ -35,6 +42,7 @@ import org.spongepowered.asm.mixin.Pseudo;
         "net.minecraft.server.level.ServerLevel",
         "net.minecraft.server.network.ServerGamePacketListenerImpl",
         "net.minecraft.world.level.block.Block",
+        "net.minecraft.world.level.block.RedstoneWireBlock",
         "net.minecraft.world.level.entity.PersistentEntitySectionManager",
         "net.neoforged.neoforge.common.world.chunk.ForcedChunkManager$TicketTracker",
         "noobanidus.mods.lootr.common.block.entity.BlockEntityTicker",

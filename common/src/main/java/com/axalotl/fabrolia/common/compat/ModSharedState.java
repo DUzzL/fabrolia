@@ -6,6 +6,7 @@ import org.objectweb.asm.tree.ClassNode;
 import org.objectweb.asm.tree.FieldInsnNode;
 import org.objectweb.asm.tree.FieldNode;
 import org.objectweb.asm.tree.InsnList;
+import org.objectweb.asm.tree.InsnNode;
 import org.objectweb.asm.tree.LdcInsnNode;
 import org.objectweb.asm.tree.MethodInsnNode;
 import org.objectweb.asm.tree.MethodNode;
@@ -34,11 +35,15 @@ import java.util.function.UnaryOperator;
  * <ul>
  * <li>{@link #monitor}: the methods that use the state run one at a time. Only for bodies
  * that never wait for another thread.</li>
+ * <li>{@link #turn}: the same for bodies that can wait for Main or for a chunk ({@link SharedTurn}).</li>
  * <li>{@link #shared}: the collection stored in the field is replaced by a concurrent one.</li>
  * <li>{@link #copyOnWrite}, {@link #handOff}: for lists that are run through while others change them.</li>
  * <li>{@link #perThread}, {@link #perThreadFlag}, {@link #perThreadCollection}: every thread
  * has its own value. For state that belongs to the running call; a lock would keep the value
  * of the wrong call.</li>
+ * <li>{@link #perThreadCopy}: every thread has its own helper object.</li>
+ * <li>{@link #inServerTick}: code that asks whether it runs on the server thread hears "yes" in
+ * an island's tick, as in vanilla.</li>
  * </ul>
  *
  * <p>The changes are made to the finished class ({@code ModSharedStateMixin}, applied by
@@ -55,12 +60,16 @@ public final class ModSharedState {
 
     private static final String COLLECTIONS = "com/axalotl/fabrolia/common/compat/SharedCollections";
     private static final String THREAD_FIELDS = "com/axalotl/fabrolia/common/compat/ThreadFields";
+    private static final String WIRE_SIGNAL = "com/axalotl/fabrolia/common/utils/WireSignal";
+    private static final String SERVER_TASKS = "com/axalotl/fabrolia/common/regions/IslandServerTasks";
+    private static final String SERVER = "net/minecraft/server/MinecraftServer";
 
     /** Collection fields: declared type, and the method that makes the stored value shareable. */
     private static final Map<String, String> CONVERSIONS = Map.of(
             "Ljava/util/Map;", "sharedMap",
             "Ljava/util/Set;", "sharedSet",
-            "Ljava/util/List;", "sharedList");
+            "Ljava/util/List;", "sharedList",
+            "Lit/unimi/dsi/fastutil/objects/Object2LongOpenHashMap;", "sharedCounts");
 
     private static final Map<String, String> ITERATED = Map.of(
             "Ljava/util/List;", "copyOnWrite",
@@ -163,7 +172,36 @@ public final class ModSharedState {
             entry("alternate_current", "net.minecraft.server.level.ServerLevel",
                     WireHandlerTransform::changeLevel),
             entry("alternate_current", "alternate.current.wire.WireHandler",
-                    WireHandlerTransform::changeHandler));
+                    WireHandlerTransform::changeHandler),
+            // Apps: one function at a time on the whole server. An app and the lists and maps in its variables
+            // know no threads, and its events come from every island and, each tick, from Main.
+            entry("carpet", "carpet.script.CarpetEventServer$CallbackList",
+                    turn("lambda$call$0", "signal")),
+            entry("carpet", "carpet.script.CarpetEventServer",
+                    turn("tick", "runEventCall")),
+            // canSynchronouslyExecute() also decides whether an app may wait for its task. In a tick it may not.
+            entry("carpet", "carpet.script.CarpetScriptHost",
+                    turn("callUDF", "call", "callLegacy"), inServerTick("canSynchronouslyExecute")),
+            // task_join() throws an error in the app instead of waiting on the server thread.
+            entry("carpet", "carpet.script.api.Threading",
+                    inServerTick("lambda$apply$0", "lambda$apply$1")),
+            // The event player_switches_slot.
+            entry("carpet", "net.minecraft.server.network.ServerGamePacketListenerImpl",
+                    inServerTick("onUpdatedSelectedSLot")),
+            // Rule optimizedTNT. Reading a block can wait for its chunk.
+            entry("carpet", "carpet.helpers.OptimizedExplosion",
+                    turn("doExplosionA")),
+            // Rule fastRedstoneDust: its helper holds the running update, and its accessors wrote the field that
+            // RedstoneWireSignalMixin no longer reads.
+            entry("carpet", "net.minecraft.world.level.block.RedstoneWireBlock",
+                    perThreadCopy("wireTurbo"),
+                    fieldCalls("shouldSignal", WIRE_SIGNAL, "setWiresGivePower", "getWiresGivePower")),
+            // Rule hopperCounters.
+            entry("carpet", "carpet.helpers.HopperCounter",
+                    monitor("add", "reset", "format", "getTotalItems")),
+            // Command /profile.
+            entry("carpet", "carpet.utils.CarpetProfiler",
+                    shared("SECTION_STATS", "ENTITY_TIMES", "ENTITY_COUNT")));
 
     private ModSharedState() {
     }
@@ -264,6 +302,45 @@ public final class ModSharedState {
         };
     }
 
+    /** One thread at a time is inside the named methods of all entries; it gives way while it waits. */
+    static Change turn(String... methods) {
+        return (owner, missing) -> {
+            for (String name : methods) {
+                if (SharedTurnTransform.wrap(owner, name) == 0) {
+                    missing.add(name + "()");
+                }
+            }
+        };
+    }
+
+    /**
+     * {@code MinecraftServer.isSameThread()} in the named methods is true in an island's tick, too. A handler that a
+     * mixin of the mod put into a vanilla class is named without what Mixin puts before its name.
+     */
+    static Change inServerTick(String... methods) {
+        return (owner, missing) -> {
+            for (String name : methods) {
+                int calls = 0;
+                for (MethodNode method : owner.methods) {
+                    if (!method.name.equals(name) && !method.name.endsWith("$" + name)) {
+                        continue;
+                    }
+                    for (AbstractInsnNode node : method.instructions.toArray()) {
+                        if (node instanceof MethodInsnNode call && call.owner.equals(SERVER)
+                                && call.name.equals("isSameThread") && call.desc.equals("()Z")) {
+                            method.instructions.set(call, new MethodInsnNode(Opcodes.INVOKESTATIC,
+                                    SERVER_TASKS, "inServerTick", "(L" + SERVER + ";)Z", false));
+                            calls++;
+                        }
+                    }
+                }
+                if (calls == 0) {
+                    missing.add("isSameThread() in " + name + "()");
+                }
+            }
+        };
+    }
+
     /** The map, set or list stored in each of the named fields becomes a concurrent one. */
     static Change shared(String... fields) {
         return stored(CONVERSIONS::get, fields);
@@ -348,6 +425,69 @@ public final class ModSharedState {
             }
         }
         return accesses;
+    }
+
+    /**
+     * Every thread works with its own object in place of the one in {@code field}, made with the constructor that
+     * takes the object the field belongs to.
+     */
+    static Change perThreadCopy(String field) {
+        return (owner, missing) -> {
+            int reads = 0;
+            for (MethodNode method : owner.methods) {
+                for (AbstractInsnNode node : method.instructions.toArray()) {
+                    if (!(node instanceof FieldInsnNode access) || access.getOpcode() != Opcodes.GETFIELD
+                            || !access.owner.equals(owner.name) || !access.name.equals(field)) {
+                        continue;
+                    }
+                    method.instructions.insertBefore(access, new InsnNode(Opcodes.DUP));
+                    InsnList own = new InsnList();
+                    own.add(new MethodInsnNode(Opcodes.INVOKESTATIC, THREAD_FIELDS, "copy",
+                            "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;", false));
+                    own.add(new TypeInsnNode(Opcodes.CHECKCAST, access.desc.substring(1, access.desc.length() - 1)));
+                    method.instructions.insert(access, own);
+                    method.maxStack++;
+                    reads++;
+                }
+            }
+            if (reads == 0) {
+                missing.add(field);
+            }
+        };
+    }
+
+    /**
+     * The named accessors of a boolean object field call {@code set(boolean)} and {@code get()} of {@code helper}
+     * instead, which keep one value for each thread.
+     */
+    static Change fieldCalls(String field, String helper, String... accessors) {
+        return (owner, missing) -> {
+            for (String name : accessors) {
+                int accesses = 0;
+                for (MethodNode method : owner.methods) {
+                    for (AbstractInsnNode node : method.name.equals(name)
+                            ? method.instructions.toArray() : new AbstractInsnNode[0]) {
+                        if (!(node instanceof FieldInsnNode access) || !isAccess(access, owner.name, field, "Z")) {
+                            continue;
+                        }
+                        boolean read = access.getOpcode() == Opcodes.GETFIELD;
+                        InsnList replacement = new InsnList();
+                        if (!read) {
+                            replacement.add(new InsnNode(Opcodes.SWAP));
+                        }
+                        replacement.add(new InsnNode(Opcodes.POP));
+                        replacement.add(new MethodInsnNode(Opcodes.INVOKESTATIC, helper,
+                                read ? "get" : "set", read ? "()Z" : "(Z)V", false));
+                        method.instructions.insertBefore(access, replacement);
+                        method.instructions.remove(access);
+                        accesses++;
+                    }
+                }
+                if (accesses == 0) {
+                    missing.add(field + " in " + name + "()");
+                }
+            }
+        };
     }
 
     /** Every thread has its own value of the static flag {@code field}, as the class of the entry sees it. */

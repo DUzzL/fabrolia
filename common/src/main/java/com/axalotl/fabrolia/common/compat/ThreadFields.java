@@ -1,5 +1,9 @@
 package com.axalotl.fabrolia.common.compat;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+import java.lang.reflect.Constructor;
 import java.util.ArrayDeque;
 import java.util.HashSet;
 import java.util.Map;
@@ -19,10 +23,13 @@ import java.util.concurrent.ConcurrentHashMap;
  */
 public final class ThreadFields {
 
+    private static final Logger LOGGER = LoggerFactory.getLogger("Fabrolia");
+
     private static final Map<String, ThreadLocal<Map<Object, Object>>> FIELDS = new ConcurrentHashMap<>();
     private static final ThreadLocal<Set<String>> FLAGS = ThreadLocal.withInitial(HashSet::new);
     private static final Map<String, ThreadLocal<ArrayDeque<Object>>> DEQUES = new ConcurrentHashMap<>();
     private static final Map<String, ThreadLocal<WeakHashMap<Object, Object>>> WEAK_MAPS = new ConcurrentHashMap<>();
+    private static final ThreadLocal<Map<Object, Object>> COPIES = ThreadLocal.withInitial(WeakHashMap::new);
 
     private ThreadFields() {
     }
@@ -63,6 +70,29 @@ public final class ThreadFields {
     /** This thread's weak map in place of the static {@code field}. */
     public static WeakHashMap<?, ?> weakMap(String field) {
         return WEAK_MAPS.computeIfAbsent(field, name -> ThreadLocal.withInitial(WeakHashMap::new)).get();
+    }
+
+    /**
+     * This thread's object of the class of {@code shared}, which {@code owner} has in a field and which holds the
+     * data of a running call.
+     */
+    public static Object copy(Object owner, Object shared) {
+        return shared == null ? null : COPIES.get().computeIfAbsent(shared, field -> newCopy(owner, field));
+    }
+
+    private static Object newCopy(Object owner, Object shared) {
+        try {
+            for (Constructor<?> constructor : shared.getClass().getConstructors()) {
+                if (constructor.getParameterCount() == 1 && constructor.getParameterTypes()[0].isInstance(owner)) {
+                    return constructor.newInstance(owner);
+                }
+            }
+        } catch (ReflectiveOperationException failed) {
+            LOGGER.debug("No own {} for a thread", shared.getClass().getName(), failed);
+        }
+        LOGGER.warn("Fabrolia does not know this version of {}: regions share one object of it",
+                shared.getClass().getName());
+        return shared;
     }
 
     private static Map<Object, Object> values(String field) {

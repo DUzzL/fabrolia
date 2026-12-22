@@ -95,7 +95,11 @@ class ModSharedStateTest {
             "eu.pb4.polymer.virtualentity.mixin.ServerPlayNetworkHandlerMixin",
             List.of("net.minecraft.server.network.ServerGamePacketListenerImpl", "polymer-virtual-entity"),
             "eu.pb4.polymer.core.mixin.other.ServerGamePacketListenerImplMixin",
-            List.of("net.minecraft.server.network.ServerGamePacketListenerImpl", "polymer-core"));
+            List.of("net.minecraft.server.network.ServerGamePacketListenerImpl", "polymer-core"),
+            "carpet.mixins.ServerGamePacketListenerImpl_scarpetEventsMixin",
+            List.of("net.minecraft.server.network.ServerGamePacketListenerImpl", "carpet"),
+            "carpet.mixins.RedstoneWireBlock_fastMixin",
+            List.of("net.minecraft.world.level.block.RedstoneWireBlock", "carpet"));
 
     /**
      * Applies every entry for a class that comes with the mod itself to that mod's jar.
@@ -122,6 +126,9 @@ class ModSharedStateTest {
                     ? ModSharedState.entries(owner, id -> true)
                     : ModSharedState.entries(merged.get(0), merged.get(1)::equals));
             assertFalse(entries.isEmpty(), owner);
+            if (merged != null) {
+                writeAccessors(mod.getValue());
+            }
             List<String> missing = new ArrayList<>();
             for (ModSharedState.Change change : entries.iterator().next().changes()) {
                 change.apply(mod.getValue(), missing);
@@ -136,6 +143,28 @@ class ModSharedStateTest {
         }
         System.out.println("checked " + new TreeSet<>(found.keySet()));
         assertEquals(List.of(), problems);
+    }
+
+    /** Mixin writes the bodies of {@code @Accessor} methods when it merges them. Only for boolean object fields. */
+    private static void writeAccessors(ClassNode mixin) {
+        for (MethodNode method : mixin.methods) {
+            AnnotationNode accessor = annotation(method.visibleAnnotations, method.invisibleAnnotations,
+                    "Lorg/spongepowered/asm/mixin/gen/Accessor;");
+            boolean read = method.desc.equals("()Z");
+            if (accessor == null || (method.access & Opcodes.ACC_ABSTRACT) == 0
+                    || !read && !method.desc.equals("(Z)V")) {
+                continue;
+            }
+            method.access &= ~Opcodes.ACC_ABSTRACT;
+            method.visitVarInsn(Opcodes.ALOAD, 0);
+            if (!read) {
+                method.visitVarInsn(Opcodes.ILOAD, 1);
+            }
+            method.visitFieldInsn(read ? Opcodes.GETFIELD : Opcodes.PUTFIELD, mixin.name,
+                    (String) annotationValueNonNull(accessor, "value"), "Z");
+            method.visitInsn(read ? Opcodes.IRETURN : Opcodes.RETURN);
+            method.visitMaxs(2, 2);
+        }
     }
 
     private static void readClassesOfTheTable(InputStream jar, String name, Map<String, ClassNode> found)
@@ -328,6 +357,223 @@ class ModSharedStateTest {
         assertEquals("mainmain7", invoke(changed, "end", calls));
         invoke(changed, "add", calls, 1);
         assertFalse(Flags.busy, "the mod's own field is not used any more");
+    }
+
+    static class App {
+        final int[] running = new int[2];
+        String log = "";
+
+        String call(String name, long amount, double factor) {
+            running[0]++;
+            running[1] = Math.max(running[1], running[0]);
+            Thread.yield();
+            if (name.isEmpty()) {
+                throw new IllegalArgumentException("no name");
+            }
+            running[0]--;
+            return log += name + amount + factor;
+        }
+
+        static long call(long amount) {
+            return amount + 1;
+        }
+
+        void call(byte[] data, Runnable inside) {
+            inside.run();
+        }
+    }
+
+    @Test
+    void oneThreadAtATimeIsInAnApp() throws Exception {
+        List<String> missing = new ArrayList<>();
+        Class<?> changed = change(App.class, missing, ModSharedState.turn("call", "gone"));
+        assertEquals(List.of("gone()"), missing);
+        var constructor = changed.getDeclaredConstructor();
+        constructor.setAccessible(true);
+        Object app = constructor.newInstance();
+        List<Thread> threads = new ArrayList<>();
+        List<Throwable> failures = new java.util.concurrent.CopyOnWriteArrayList<>();
+        for (int i = 0; i < 4; i++) {
+            Thread thread = new Thread(() -> {
+                try {
+                    for (int round = 0; round < 500; round++) {
+                        invoke(changed, "call", app, "a", 1L, 2.0);
+                    }
+                } catch (Throwable thrown) {
+                    failures.add(thrown);
+                }
+            });
+            threads.add(thread);
+            thread.start();
+        }
+        for (Thread thread : threads) {
+            thread.join();
+        }
+        assertEquals(List.of(), failures);
+        var running = changed.getDeclaredField("running");
+        running.setAccessible(true);
+        assertEquals(List.of(0, 1), java.util.Arrays.stream((int[]) running.get(app)).boxed().toList());
+        assertEquals(4L, invoke(changed, "call", null, 3L));
+        assertEquals(4 * 500 * "a12.0".length() + "b34.5".length(),
+                ((String) invoke(changed, "call", app, "b", 3L, 4.5)).length());
+
+        // Inside the call it is this thread's turn, and an exception ends it.
+        int[] depth = new int[2];
+        invoke(changed, "call", app, new byte[0], (Runnable) () -> {
+            depth[0] = SharedTurn.pause();
+            SharedTurn.resume(depth[0]);
+        });
+        assertEquals(1, depth[0]);
+        var thrown = org.junit.jupiter.api.Assertions.assertThrows(java.lang.reflect.InvocationTargetException.class,
+                () -> invoke(changed, "call", app, "", 1L, 2.0));
+        assertEquals("no name", thrown.getCause().getMessage());
+        assertEquals(0, SharedTurn.pause());
+    }
+
+    static class AsksForTheThread {
+        static boolean handler$abc000$somemod$onSwitch(net.minecraft.server.MinecraftServer server) {
+            return server.isSameThread();
+        }
+
+        static boolean other(net.minecraft.server.MinecraftServer server) {
+            return server.isSameThread();
+        }
+    }
+
+    @Test
+    void theNamedMethodsSeeTheServersTick() throws Exception {
+        ClassNode node = readClass(AsksForTheThread.class);
+        List<String> missing = new ArrayList<>();
+        ModSharedState.inServerTick("onSwitch", "gone").apply(node, missing);
+        assertEquals(List.of("isSameThread() in gone()"), missing);
+        bytes(node);
+        for (MethodNode method : node.methods) {
+            method.instructions.forEach(instruction -> {
+                if (instruction instanceof org.objectweb.asm.tree.MethodInsnNode call
+                        && method.name.contains("$onSwitch")) {
+                    assertEquals("com/axalotl/fabrolia/common/regions/IslandServerTasks.inServerTick"
+                            + "(Lnet/minecraft/server/MinecraftServer;)Z", call.owner + "." + call.name + call.desc);
+                } else if (method.name.equals("other")
+                        && instruction instanceof org.objectweb.asm.tree.MethodInsnNode call) {
+                    assertEquals("isSameThread", call.name);
+                }
+            });
+        }
+        assertEquals(boolean.class, com.axalotl.fabrolia.common.regions.IslandServerTasks.class
+                .getMethod("inServerTick", net.minecraft.server.MinecraftServer.class).getReturnType());
+    }
+
+    public static class Turbo {
+        final Wire block;
+        int updates;
+
+        public Turbo(Wire block) {
+            this.block = block;
+        }
+    }
+
+    public static class Wire {
+        private boolean shouldSignal = true;
+        private final Turbo turbo = new Turbo(this);
+
+        void setGivePower(boolean value) {
+            this.shouldSignal = value;
+        }
+
+        boolean getGivePower() {
+            return this.shouldSignal;
+        }
+
+        int update() {
+            this.turbo.updates++;
+            return this.turbo.updates;
+        }
+    }
+
+    @Test
+    void everyThreadUpdatesWiresWithItsOwnHelper() throws Exception {
+        List<String> missing = new ArrayList<>();
+        ClassNode node = readClass(Wire.class);
+        for (ModSharedState.Change change : List.of(
+                ModSharedState.perThreadCopy("turbo"), ModSharedState.perThreadCopy("gone"),
+                ModSharedState.fieldCalls("shouldSignal", "com/axalotl/fabrolia/common/utils/WireSignal",
+                        "setGivePower", "getGivePower", "update"))) {
+            change.apply(node, missing);
+        }
+        assertEquals(List.of("gone", "shouldSignal in update()"), missing);
+        // The two classes have to agree on each other.
+        Map<String, byte[]> classes = Map.of(Wire.class.getName(), bytes(node),
+                Turbo.class.getName(), bytes(readClass(Turbo.class)));
+        Class<?> changed = new ChildFirst(classes).loadClass(Wire.class.getName());
+        Object wire = changed.getDeclaredConstructor().newInstance();
+
+        assertEquals(1, invoke(changed, "update", wire));
+        assertEquals(2, invoke(changed, "update", wire));
+        assertEquals(true, invoke(changed, "getGivePower", wire));
+        invoke(changed, "setGivePower", wire, false);
+        assertEquals(false, invoke(changed, "getGivePower", wire));
+        assertFalse(com.axalotl.fabrolia.common.utils.WireSignal.get(), "vanilla's reads see it, too");
+        FutureTask<Object> other = new FutureTask<>(() ->
+                List.of(invoke(changed, "update", wire), invoke(changed, "getGivePower", wire)));
+        new Thread(other).start();
+        assertEquals(List.of(1, true), other.get());
+        invoke(changed, "setGivePower", wire, true);
+        assertTrue(com.axalotl.fabrolia.common.utils.WireSignal.get());
+        var field = changed.getDeclaredField("shouldSignal");
+        field.setAccessible(true);
+        assertEquals(true, field.get(wire), "the field itself is not used any more");
+
+        Object shared = new Object();
+        assertSame(shared, ThreadFields.copy(wire, shared), "a class without the constructor is shared as before");
+        assertNull(ThreadFields.copy(wire, null));
+    }
+
+    static class Profile {
+        static final it.unimi.dsi.fastutil.objects.Object2LongOpenHashMap<String> TIMES =
+                new it.unimi.dsi.fastutil.objects.Object2LongOpenHashMap<>();
+
+        static it.unimi.dsi.fastutil.objects.Object2LongOpenHashMap<String> times() {
+            return TIMES;
+        }
+    }
+
+    @Test
+    void sumsAreCountedFromSeveralThreads() throws Exception {
+        List<String> missing = new ArrayList<>();
+        Class<?> changed = change(Profile.class, missing, ModSharedState.shared("TIMES"));
+        assertEquals(List.of(), missing);
+        @SuppressWarnings("unchecked")
+        var times = (it.unimi.dsi.fastutil.objects.Object2LongOpenHashMap<String>) invoke(changed, "times", null);
+        assertSame(times, SharedCollections.sharedCounts(times));
+        assertNull(SharedCollections.sharedCounts(null));
+        List<Thread> threads = new ArrayList<>();
+        for (int i = 0; i < 4; i++) {
+            Thread thread = new Thread(() -> {
+                for (int round = 0; round < 5_000; round++) {
+                    times.addTo("type" + round % 700, 2L);
+                    times.addTo("all", 1L);
+                    times.put("last", round);
+                }
+            });
+            threads.add(thread);
+            thread.start();
+        }
+        for (int i = 0; i < 50; i++) {
+            long sum = 0L;
+            for (var entry : times.object2LongEntrySet()) {
+                sum += entry.getLongValue();
+            }
+            assertTrue(sum >= 0L);
+        }
+        for (Thread thread : threads) {
+            thread.join();
+        }
+        assertEquals(20_000L, times.getLong("all"));
+        assertEquals(702, times.object2LongEntrySet().size());
+        assertTrue(times.containsKey("last"));
+        assertEquals(20_000L, times.removeLong("all"));
+        times.clear();
+        assertTrue(times.isEmpty());
     }
 
     static class Locks {
