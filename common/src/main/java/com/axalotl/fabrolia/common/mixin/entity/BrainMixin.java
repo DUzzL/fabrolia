@@ -2,6 +2,7 @@ package com.axalotl.fabrolia.common.mixin.entity;
 
 import com.axalotl.fabrolia.api.utils.AtomicMemoryStorage;
 import com.axalotl.fabrolia.common.regions.CopperContainerFootprint;
+import com.axalotl.fabrolia.common.utils.FlatBehaviors;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.world.entity.LivingEntity;
@@ -25,14 +26,14 @@ public class BrainMixin<E extends LivingEntity> implements CopperContainerFootpr
     // startEachNonRunningBehavior walked TreeMap -> HashMap -> LinkedHashSet
     // every tick per brain-mob (1.7 core-ms self just iterating on the
     // 2026-07-11 profiles). The structure only changes in addActivity /
-    // removeAllBehaviors, so a flattened (activity, behaviors[]) array in the
+    // removeAllBehaviors, so a flattened snapshot (FlatBehaviors) in the
     // exact original iteration order (TreeMap ascending priority, inner maps'
     // own order, LinkedHashSet insertion order) is observably identical. As in
     // vanilla, activeActivities is read live once per (priority, activity)
     // entry, before that entry's behaviors; the STOPPED filter stays live per
     // behavior.
     @org.spongepowered.asm.mixin.Unique
-    private volatile Object[] fabrolia$flatBehaviors;
+    private volatile FlatBehaviors fabrolia$flatBehaviors;
 
     @Shadow
     @org.spongepowered.asm.mixin.Final
@@ -55,34 +56,32 @@ public class BrainMixin<E extends LivingEntity> implements CopperContainerFootpr
     @com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod(method = "startEachNonRunningBehavior")
     private void fabrolia$startEachFlat(net.minecraft.server.level.ServerLevel level, E body,
                                         com.llamalad7.mixinextras.injector.wrapoperation.Operation<Void> original) {
-        Object[] flat = fabrolia$flat();
+        FlatBehaviors flat = fabrolia$flat();
+        net.minecraft.world.entity.schedule.Activity[] activities = flat.activities();
+        int[] ends = flat.ends();
+        net.minecraft.world.entity.ai.behavior.BehaviorControl<?>[] behaviors = flat.behaviors();
         long time = level.getGameTime();
-        for (int i = 0, n = flat.length; i < n; i += 2) {
-            if (this.activeActivities.contains((net.minecraft.world.entity.schedule.Activity) flat[i])) {
-                for (var control : (net.minecraft.world.entity.ai.behavior.BehaviorControl<?>[]) flat[i + 1]) {
+        for (int i = 0, start = 0; i < activities.length; i++) {
+            int end = ends[i];
+            if (this.activeActivities.contains(activities[i])) {
+                for (int j = start; j < end; j++) {
                     @SuppressWarnings("unchecked")
-                    var behavior = (net.minecraft.world.entity.ai.behavior.BehaviorControl<? super E>) control;
-                    if (behavior.getStatus() == net.minecraft.world.entity.ai.behavior.Behavior.Status.STOPPED) {
+                    var behavior = (net.minecraft.world.entity.ai.behavior.BehaviorControl<? super E>) behaviors[j];
+                    if (FlatBehaviors.status(behavior) == net.minecraft.world.entity.ai.behavior.Behavior.Status.STOPPED) {
                         behavior.tryStart(level, body, time);
                     }
                 }
             }
+            start = end;
         }
     }
 
-    /** The flat (activity, behaviors[]) snapshot, rebuilt after addActivity / removeAllBehaviors. */
+    /** The flat snapshot, rebuilt after addActivity / removeAllBehaviors. */
     @org.spongepowered.asm.mixin.Unique
-    private Object[] fabrolia$flat() {
-        Object[] flat = fabrolia$flatBehaviors;
+    private FlatBehaviors fabrolia$flat() {
+        FlatBehaviors flat = fabrolia$flatBehaviors;
         if (flat == null) {
-            java.util.ArrayList<Object> tmp = new java.util.ArrayList<>();
-            for (var byActivity : this.availableBehaviorsByPriority.values()) {
-                for (var entry : byActivity.entrySet()) {
-                    tmp.add(entry.getKey());
-                    tmp.add(entry.getValue().toArray(new net.minecraft.world.entity.ai.behavior.BehaviorControl<?>[0]));
-                }
-            }
-            flat = tmp.toArray();
+            flat = FlatBehaviors.of(this.availableBehaviorsByPriority);
             fabrolia$flatBehaviors = flat;
         }
         return flat;
@@ -92,13 +91,10 @@ public class BrainMixin<E extends LivingEntity> implements CopperContainerFootpr
     public BlockPos fabrolia$retainedCopperContainerPos() {
         // CopperGolemAi installs one native transport behavior directly in its activity.
         // Even STOPPED can retain its target. Read the actual behavior, not a memory proxy.
-        Object[] flat = fabrolia$flat();
-        for (int i = 1; i < flat.length; i += 2) {
-            for (Object behavior : (Object[]) flat[i]) {
-                if (behavior instanceof CopperContainerFootprint.RetainedTarget transport) {
-                    BlockPos pos = transport.fabrolia$retainedCopperContainerPos();
-                    if (pos != null) return pos;
-                }
+        for (Object behavior : fabrolia$flat().behaviors()) {
+            if (behavior instanceof CopperContainerFootprint.RetainedTarget transport) {
+                BlockPos pos = transport.fabrolia$retainedCopperContainerPos();
+                if (pos != null) return pos;
             }
         }
         return null;
@@ -122,16 +118,13 @@ public class BrainMixin<E extends LivingEntity> implements CopperContainerFootpr
     private java.util.List<net.minecraft.world.entity.ai.behavior.BehaviorControl<? super E>> fabrolia$runningFromFlat(
             Brain<E> self,
             com.llamalad7.mixinextras.injector.wrapoperation.Operation<java.util.List<net.minecraft.world.entity.ai.behavior.BehaviorControl<? super E>>> original) {
-        Object[] flat = fabrolia$flat();
         it.unimi.dsi.fastutil.objects.ObjectArrayList<net.minecraft.world.entity.ai.behavior.BehaviorControl<? super E>> running =
                 new it.unimi.dsi.fastutil.objects.ObjectArrayList<>();
-        for (int i = 1, n = flat.length; i < n; i += 2) {
-            for (var control : (net.minecraft.world.entity.ai.behavior.BehaviorControl<?>[]) flat[i]) {
-                if (control.getStatus() == net.minecraft.world.entity.ai.behavior.Behavior.Status.RUNNING) {
-                    @SuppressWarnings("unchecked")
-                    var behavior = (net.minecraft.world.entity.ai.behavior.BehaviorControl<? super E>) control;
-                    running.add(behavior);
-                }
+        for (var control : fabrolia$flat().behaviors()) {
+            if (FlatBehaviors.status(control) == net.minecraft.world.entity.ai.behavior.Behavior.Status.RUNNING) {
+                @SuppressWarnings("unchecked")
+                var behavior = (net.minecraft.world.entity.ai.behavior.BehaviorControl<? super E>) control;
+                running.add(behavior);
             }
         }
         return running;

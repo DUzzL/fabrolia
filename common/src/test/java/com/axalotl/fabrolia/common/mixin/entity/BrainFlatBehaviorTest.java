@@ -7,6 +7,7 @@ import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.ai.behavior.Behavior;
 import net.minecraft.world.entity.ai.behavior.BehaviorControl;
+import net.minecraft.world.entity.ai.behavior.OneShot;
 import net.minecraft.world.entity.ai.memory.MemoryModuleType;
 import net.minecraft.world.entity.schedule.Activity;
 import net.minecraft.world.level.Level;
@@ -105,6 +106,70 @@ class BrainFlatBehaviorTest {
         assertEquals(3, running(brain).size());
     }
 
+    @Test
+    void callbacksSteerTheRestOfTheWalk() throws Exception {
+        BrainMixin<LivingEntity> brain = new BrainMixin<>();
+        Set<Activity> active = new HashSet<>(Set.of(Activity.CORE));
+        List<String> started = new ArrayList<>();
+        Recording startedByFirst = new Recording("startedByFirst", started, null);
+        Recording first = new Recording("first", started, () -> {
+            startedByFirst.status(Behavior.Status.RUNNING);
+            active.add(Activity.WORK);
+        });
+
+        Map<Integer, Map<Activity, Set<BehaviorControl<? super LivingEntity>>>> byPriority = new TreeMap<>();
+        // Inactive entries of different sizes, before and between the active ones.
+        byPriority.put(0, entry(Activity.REST, new Recording("rest0", started, null),
+                new Recording("rest1", started, null)));
+        byPriority.put(1, entry(Activity.WORK, new Recording("workBeforeActivation", started, null)));
+        byPriority.put(2, entry(Activity.CORE, first, startedByFirst, new Recording("last", started, null)));
+        byPriority.put(3, entry(Activity.REST, new Recording("rest2", started, null)));
+        byPriority.put(4, entry(Activity.WORK, new Recording("work", started, null)));
+        set(brain, "availableBehaviorsByPriority", byPriority);
+        set(brain, "activeActivities", active);
+
+        start(brain, level());
+
+        assertEquals(List.of("first", "last", "work"), started);
+    }
+
+    @Test
+    void everyKindOfBehaviorReportsItsOwnStatus() throws Exception {
+        BrainMixin<LivingEntity> brain = new BrainMixin<>();
+        List<String> started = new ArrayList<>();
+        OneShot<LivingEntity> oneShot = new OneShot<>() {
+            @Override public Set<MemoryModuleType<?>> getRequiredMemories() { return Set.of(); }
+
+            @Override
+            public boolean trigger(ServerLevel level, LivingEntity body, long time) {
+                started.add("oneShot");
+                return true;
+            }
+        };
+        Behavior<LivingEntity> stopped = new RefusingBehavior("stopped", started);
+        // A mod may override getStatus: Behavior's own field still says STOPPED here.
+        Behavior<LivingEntity> overriding = new RefusingBehavior("overriding", started) {
+            @Override public Behavior.Status getStatus() { return Behavior.Status.RUNNING; }
+        };
+        Recording other = new Recording("other", started, null).status(Behavior.Status.RUNNING);
+
+        Set<BehaviorControl<? super LivingEntity>> behaviors =
+                new LinkedHashSet<>(List.of(oneShot, stopped, overriding, other));
+        Map<Integer, Map<Activity, Set<BehaviorControl<? super LivingEntity>>>> byPriority = new TreeMap<>();
+        byPriority.put(0, new HashMap<>(Map.of(Activity.CORE, behaviors)));
+        set(brain, "availableBehaviorsByPriority", byPriority);
+        set(brain, "activeActivities", new HashSet<>(Set.of(Activity.CORE)));
+
+        assertEquals(List.of(overriding, other), running(brain));
+        start(brain, level());
+        assertEquals(List.of("oneShot", "stopped"), started);
+        assertEquals(List.of(oneShot, overriding, other), running(brain));
+
+        // The one-shot is running now, so only the refusing behavior is tried again.
+        start(brain, level());
+        assertEquals(List.of("oneShot", "stopped", "stopped"), started);
+    }
+
     @SuppressWarnings("unchecked")
     private static List<BehaviorControl<? super LivingEntity>> running(BrainMixin<LivingEntity> brain) throws Exception {
         Method method = BrainMixin.class.getDeclaredMethod("fabrolia$runningFromFlat",
@@ -143,6 +208,23 @@ class BrainFlatBehaviorTest {
         Field field = BrainMixin.class.getDeclaredField(name);
         field.setAccessible(true);
         field.set(target, value);
+    }
+
+    private static class RefusingBehavior extends Behavior<LivingEntity> {
+        private final String name;
+        private final List<String> started;
+
+        RefusingBehavior(String name, List<String> started) {
+            super(Map.of());
+            this.name = name;
+            this.started = started;
+        }
+
+        @Override
+        protected boolean checkExtraStartConditions(ServerLevel level, LivingEntity body) {
+            started.add(name);
+            return false;
+        }
     }
 
     private static final class Recording implements BehaviorControl<LivingEntity> {

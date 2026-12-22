@@ -97,6 +97,8 @@
     "entity.SulfurCubeMixin",
     "entity.TransportItemsBetweenContainersMixin",
     "entity.VillagerMixin",
+    "entity.behavior.GateBehaviorMixin",
+    "entity.behavior.ShufflingListEntriesAccessor",
     "entity.breed.AnimalMakeLoveMixin",
     "entity.breed.FrogMixin",
     "entity.breed.SnifferMixin",

@@ -64,6 +64,14 @@ public class MixinCanceller implements com.bawnorton.mixinsquared.api.MixinCance
                 "com.ishland.c2me.fixes.worldgen.threading_issues.mixin.threading.MixinServerWorld")) {
             return true;
         }
+        // Do not install competing gate overwrites or a second small-box traversal.
+        if (LITHIUM && (mixinClassName.equals("com.axalotl.fabrolia.common.mixin.entity.behavior.GateBehaviorMixin")
+                || mixinClassName.equals("com.axalotl.fabrolia.common.mixin.entity.behavior.ShufflingListEntriesAccessor")
+                || mixinClassName.equals("com.axalotl.fabrolia.common.mixin.entity.movement.NarrowSectionQueryMixin")
+                || mixinClassName.equals("com.axalotl.fabrolia.common.mixin.entity.movement.EntityGetterColliderSelectorMixin")
+                || mixinClassName.equals("com.axalotl.fabrolia.common.mixin.entity.movement.LevelColliderWalkMixin"))) {
+            return true;
+        }
         // ai.task.launch — a genuine target conflict, NOT a crutch.
         //
         // lithium's launch/BrainMixin @Overwrite's Brain.startEachNonRunningBehavior
