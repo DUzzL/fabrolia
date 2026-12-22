@@ -201,7 +201,10 @@ final class IslandMainCallTest {
         }
     }
 
-    /** A mod awards an advancement in its end-of-tick handler, or in the tick of another player's island. */
+    /**
+     * A mod awards an advancement in its end-of-tick handler, in the tick of another player's island or on a
+     * thread of its own.
+     */
     @Test
     void anAdvancementChangeOffItsOwnerRunsWhileNoIslandTicks() throws Exception {
         Field asyncLive = TestUnsafe.field(RegionScheduler.class, "asyncLive");
@@ -218,21 +221,86 @@ final class IslandMainCallTest {
             runUnits(f, List.of(change));
             assertEquals(List.of(true, true), quiescent);
 
-            AtomicReference<Throwable> refused = new AtomicReference<>();
-            Thread modThread = new Thread(() -> {
-                try {
-                    change.run();
-                } catch (IllegalStateException thrown) {
-                    refused.set(thrown);
-                }
-            }, "a mod's thread");
-            modThread.start();
-            modThread.join(5_000L);
-            assertNotNull(refused.get());
-            assertEquals(2, quiescent.size(), "vanilla is not entered there");
+            assertNull(onModThread(f, change));
+            assertEquals(List.of(true, true, true), quiescent, "the thread waits for the server thread");
         } finally {
             asyncLive.setBoolean(null, live);
         }
+    }
+
+    /** A teleport or respawn on a mod's thread is Main's; the mod gets its result or exception, as in vanilla. */
+    @Test
+    void aCallOnAModsOwnThreadRunsOnMain() throws Exception {
+        try (Fixture f = new Fixture()) {
+            f.pool.start();
+            AtomicInteger answer = new AtomicInteger();
+            assertNull(onModThread(f, () -> {
+                assertTrue(IslandMainCall.besideMain());
+                assertFalse(IslandMainCall.inIslandTick());
+                answer.set(IslandMainCall.call("test call", () -> {
+                    assertSame(f.main, Thread.currentThread());
+                    return 42;
+                }, () -> -1));
+            }));
+            assertEquals(42, answer.get());
+            IllegalArgumentException refusal = ForeignMod.exception("the call fails");
+            assertSame(refusal, onModThread(f, () -> IslandMainCall.run("test call", () -> { throw refusal; })));
+
+            TestUnsafe.field(net.minecraft.server.MinecraftServer.class, "running").setBoolean(f.server, false);
+            AtomicReference<Thread> ran = new AtomicReference<>();
+            Thread stopping = new Thread(() -> IslandMainCall.run("test call", () -> ran.set(Thread.currentThread())));
+            stopping.start();
+            stopping.join(5_000L);
+            assertSame(stopping, ran.get(), "a server that starts or stops runs no tasks: vanilla's call");
+        }
+    }
+
+    /** Fabrolia's own mistake: a region worker outside an island's tick owns no player. */
+    @Test
+    void aWorkerWithoutAnIslandMayNotChangeAdvancements() throws Exception {
+        try (Fixture f = new Fixture()) {
+            AtomicReference<Throwable> refused = new AtomicReference<>();
+            AtomicBoolean entered = new AtomicBoolean();
+            Field asyncLive = TestUnsafe.field(RegionScheduler.class, "asyncLive");
+            boolean live = asyncLive.getBoolean(null);
+            asyncLive.setBoolean(null, false);
+            try {
+                Thread worker = new RegionWorkerThread(() -> {
+                    try {
+                        AdvancementOwnership.runQuiescent("reload", () -> entered.set(true));
+                    } catch (IllegalStateException thrown) {
+                        refused.set(thrown);
+                    }
+                }, "worker without an island");
+                worker.start();
+                worker.join(5_000L);
+            } finally {
+                asyncLive.setBoolean(null, live);
+            }
+            assertNotNull(refused.get());
+            assertFalse(entered.get(), "vanilla is not entered there");
+        }
+    }
+
+    /** Runs {@code body} on a plain thread of a running server while this thread is Main; its exception or null. */
+    private static Throwable onModThread(Fixture f, Runnable body) throws Exception {
+        TestUnsafe.field(net.minecraft.server.MinecraftServer.class, "running").setBoolean(f.server, true);
+        AtomicReference<Throwable> failure = new AtomicReference<>();
+        Thread thread = new Thread(() -> {
+            try {
+                body.run();
+            } catch (Throwable thrown) {
+                failure.set(thrown);
+            }
+        }, "a mod's thread");
+        thread.start();
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while (thread.isAlive()) {
+            for (TickTask task; (task = f.tasks.poll()) != null;) task.run();
+            assertTrue(System.nanoTime() < deadline, "the mod's thread did not get its answer");
+            thread.join(1L);
+        }
+        return failure.get();
     }
 
     @Test

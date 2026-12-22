@@ -63,8 +63,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
  * Owner-thread advancement contract with one live async level: awards/revokes return
- * vanilla's synchronous result on the owner and are rejected off it; routing decisions
- * of the C2 point; routed work survives removal; no fence without routed work.
+ * vanilla's synchronous result on the owner; routing decisions of the C2 point; routed work survives removal; no fence without routed work.
  */
 @Isolated
 @Timeout(20)
@@ -77,7 +76,7 @@ final class AdvancementOwnerRoutingTest {
     }
 
     @Test
-    void ownerAwardAndRevokeReturnVanillaResultsSynchronouslyAndOffOwnerIsRejected() throws Exception {
+    void ownerAwardAndRevokeReturnVanillaResultsSynchronously() throws Exception {
         try (Fixture fixture = new Fixture()) {
             fixture.publishAsyncLevel();
             AdvancementHolder holder = advancement("pair", AdvancementRewards.EMPTY, "a", "b");
@@ -93,26 +92,6 @@ final class AdvancementOwnerRoutingTest {
             assertTrue(revoke(advancements, player, holder, "a"));
             assertFalse(advancements.getOrStartProgress(holder).getCriterion("a").isDone());
             assertFalse(revoke(advancements, player, holder, "a"), "a repeated revoke is vanilla's false");
-
-            AtomicBoolean entered = new AtomicBoolean();
-            AtomicReference<Throwable> offOwner = new AtomicReference<>();
-            Thread producer = new Thread(() -> {
-                try {
-                    AdvancementOwnership.mutateOnOwner("award", player, holder.id(), () -> {
-                        entered.set(true);
-                        return advancements.award(holder, "a");
-                    });
-                } catch (Throwable thrown) {
-                    offOwner.set(thrown);
-                }
-            }, "off-owner-producer");
-            producer.start();
-            producer.join();
-            assertInstanceOf(IllegalStateException.class, offOwner.get(),
-                    "an off-owner award is rejected loudly, never answered with a fabricated false");
-            assertFalse(entered.get(), "vanilla is not entered off the owner");
-            assertFalse(advancements.getOrStartProgress(holder).getCriterion("a").isDone());
-            assertEquals(0, fixture.routed.size(), "nothing is deferred for a rejected award");
         }
     }
 

@@ -1,5 +1,7 @@
 package com.axalotl.fabrolia.common.regions;
 
+import com.axalotl.fabrolia.common.ParallelProcessor;
+import net.minecraft.server.MinecraftServer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -18,7 +20,10 @@ import java.util.function.Supplier;
  * mod's call, Main runs the vanilla method under the all-island fence, and the mod goes on with its
  * result or exception at the same point of the tick, as in vanilla.
  *
- * <p>A thread that cannot park leaves the work to Main, which does it after this island tick, and gets
+ * <p>A thread that a mod starts itself, such as the callback of a web request, waits for Main in the same
+ * way while islands run ({@link ForeignThreadHandoff}).
+ *
+ * <p>A worker that cannot park leaves the work to Main, which does it after this island tick, and gets
  * the answer that the caller names for this case: a parallel entity helper, a function that runs under a
  * shared lease, or a coordinator that holds a lock which Main or another island waits for
  * ({@link LockCircle}). This is a deviation from vanilla's order.
@@ -41,6 +46,11 @@ public final class IslandMainCall {
                 && NetherPortalTransfers.currentTransfer() == null;
     }
 
+    /** {@link #inIslandTick}, or a thread of another mod beside the running islands. */
+    public static boolean besideMain() {
+        return inIslandTick() || ForeignThreadHandoff.isForeign(ParallelProcessor.getServer());
+    }
+
     /** The island whose tick runs on this region worker; null for a worker of the global domain. */
     static IslandRegistry.PIsland runningIsland() {
         if (!(Thread.currentThread() instanceof RegionWorkerThread worker)) return null;
@@ -55,7 +65,11 @@ public final class IslandMainCall {
      * @param unanswered the result where the call has to wait until this island tick is over
      */
     public static <T> T call(String label, Supplier<T> vanillaCall, Supplier<T> unanswered) {
-        if (!(Thread.currentThread() instanceof RegionWorkerThread worker)) return vanillaCall.get();
+        if (!(Thread.currentThread() instanceof RegionWorkerThread worker)) {
+            MinecraftServer server = ParallelProcessor.getServer();
+            return ForeignThreadHandoff.isForeign(server)
+                    ? ForeignThreadHandoff.callOnMain(server, label, vanillaCall, unanswered.get()) : vanillaCall.get();
+        }
         report(label);
         VanillaOutcome<T> outcome = parked(worker, label, vanillaCall);
         if (outcome != null) return outcome.get();

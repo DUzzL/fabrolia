@@ -82,11 +82,14 @@ public abstract class ServerGamePacketListenerIslandMixin implements AsyncIsland
                 () -> original.call());
     }
 
-    /** A mod's teleport from the tick of another island: it moves the player and this listener's anchor. */
+    /**
+     * A mod's teleport from the tick of another island or from a thread of its own: it moves the player and
+     * this listener's anchor.
+     */
     @WrapMethod(method = "teleport(Lnet/minecraft/world/entity/PositionMoveRotation;Ljava/util/Set;)V")
     private void fabrolia$teleportFromAnotherIsland(
             PositionMoveRotation destination, Set<Relative> relatives, Operation<Void> original) {
-        if (ForeignEntityEffects.isForeign(this.player)) {
+        if (ForeignEntityEffects.isOutOfReach(this.player)) {
             IslandMainCall.run("a player's teleport", () -> original.call(destination, relatives));
             return;
         }

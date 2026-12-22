@@ -331,6 +331,10 @@ region tick on a worker thread, and several regions tick at the same time.
   whose blocks it changes, and holds them until the code returns. The result stays exact, but
   the wait costs time. If you know the place, hand the work to its owner instead with
   `FabroliaIslandApi.executeOnOwner`.
+- A thread that your mod starts itself waits when it changes a player (a teleport, a respawn, a
+  game mode, a ride, an advancement) or saves the world: the server thread makes the change as
+  one of its tasks. Never let the server thread wait for such a thread; the call then gives up
+  after 30 seconds. For blocks and other entities use `FabroliaIslandApi.executeOnOwner`.
 
 `FabroliaIslandApi.executeOnOwner` runs inline under an existing spatial claim.
 With regions enabled, other submissions go to the queue of the region that owns

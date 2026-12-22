@@ -206,7 +206,7 @@ public abstract class EntityMixin implements ParallelProcessor.TickGuard, Region
                 com.axalotl.fabrolia.common.regions.RegionalPlayerEntityTicksV2
                         .beginLifecycleMutation(kind, participants);
         if (scope.belongsToMain()) {
-            return IslandMainCall.call("a change of another island's player",
+            return IslandMainCall.call("a change of a player",
                     () -> fabrolia$withPlayerLifecycleLease(kind, participants, body), () -> null);
         }
         // Vanilla's callers (packets, commands) outlive another mod's exception.

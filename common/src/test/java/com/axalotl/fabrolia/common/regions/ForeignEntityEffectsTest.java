@@ -88,7 +88,7 @@ final class ForeignEntityEffectsTest {
 
     private static void assertForeignRoute(String source, String wrap) {
         String body = section(source, wrap, "\n    }\n");
-        assertTrue(body.contains("oreign(") && body.contains("IslandMainCall."), wrap);
+        assertTrue((body.contains("oreign(") || body.contains("isOutOfReach(")) && body.contains("IslandMainCall."), wrap);
     }
 
     interface Body {

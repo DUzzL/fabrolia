@@ -181,7 +181,7 @@ public abstract class ServerPlayerMixin extends Player implements
     @WrapMethod(method = "setCamera(Lnet/minecraft/world/entity/Entity;)V")
     private void fabrolia$publishNetherCameraLink(Entity camera, Operation<Void> original) {
         ServerPlayer self = (ServerPlayer) (Object) this;
-        if (ForeignEntityEffects.isForeign(self)) {
+        if (ForeignEntityEffects.isOutOfReach(self)) {
             IslandMainCall.run("a camera change", () -> com.axalotl.fabrolia.common.regions.NetherPortalPlayerAccess
                     .changeCamera(self, camera, () -> original.call(camera)));
             return;
@@ -688,10 +688,10 @@ public abstract class ServerPlayerMixin extends Player implements
                 () -> original.call(level, source, damage));
     }
 
-    /** A game mode change that another island's tick makes: it moves the camera and ends the ride. */
+    /** A game mode change that another island's tick or a mod's thread makes: it moves the camera and ends the ride. */
     @WrapMethod(method = "setGameMode")
     private boolean fabrolia$gameModeFromAnotherIsland(GameType mode, Operation<Boolean> original) {
-        if (ForeignEntityEffects.isForeign((ServerPlayer) (Object) this)) {
+        if (ForeignEntityEffects.isOutOfReach((ServerPlayer) (Object) this)) {
             return IslandMainCall.call("a game mode change", () -> original.call(mode), () -> false);
         }
         return original.call(mode);
@@ -738,7 +738,7 @@ public abstract class ServerPlayerMixin extends Player implements
                 com.axalotl.fabrolia.common.regions.RegionalPlayerEntityTicksV2
                         .beginLifecycleMutation(kind, participants);
         if (scope.belongsToMain()) {
-            return IslandMainCall.call("a change of another island's player",
+            return IslandMainCall.call("a change of a player",
                     () -> fabrolia$withPlayerLifecycleLease(kind, participants, body), () -> null);
         }
         // Vanilla's callers (packets, commands, the player's own tick) outlive another mod's exception.
@@ -779,7 +779,7 @@ public abstract class ServerPlayerMixin extends Player implements
     /**
      * A teleport to another dimension changes the player lists and chunk views of both levels, which are
      * Main's. Vanilla's own portals reach this on Main; a teleport that another mod starts in the
-     * player's tick or packet is handed to Main here.
+     * player's tick or packet, or on a thread of its own, is handed to Main here.
      */
     @WrapMethod(method = "teleport(Lnet/minecraft/world/level/portal/TeleportTransition;)"
             + "Lnet/minecraft/server/level/ServerPlayer;")
@@ -787,8 +787,8 @@ public abstract class ServerPlayerMixin extends Player implements
             net.minecraft.world.level.portal.TeleportTransition transition,
             Operation<ServerPlayer> original) {
         ServerPlayer self = (ServerPlayer) (Object) this;
-        if (IslandMainCall.inIslandTick()
-                && (transition.newLevel() != self.level() || ForeignEntityEffects.isForeign(self))) {
+        if (IslandMainCall.inIslandTick() && transition.newLevel() != self.level()
+                || ForeignEntityEffects.isOutOfReach(self)) {
             return IslandMainCall.call("a player's teleport",
                     () -> fabrolia$markPlayerDimensionTransition(transition, original), () -> self);
         }

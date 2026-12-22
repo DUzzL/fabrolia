@@ -63,6 +63,14 @@ public final class ForeignEntityEffects {
         return island.domainLevel() != level || owner != island && !CopperIslandClaims.ownsExtra(owner, island);
     }
 
+    /**
+     * {@link #isForeign}, or a thread of another mod beside the running islands. Such a thread may change a
+     * mob as in vanilla, but a player has a turn of their own that only their owner or Main may interrupt.
+     */
+    public static boolean isOutOfReach(ServerPlayer player) {
+        return isForeign(player) || ForeignThreadHandoff.isForeign(player.level().getServer());
+    }
+
     /** {@link #isForeign} for a ride: it changes both entities. */
     public static boolean eitherForeign(Entity rider, Entity vehicle) {
         return isForeign(rider) || vehicle != null && isForeign(vehicle);

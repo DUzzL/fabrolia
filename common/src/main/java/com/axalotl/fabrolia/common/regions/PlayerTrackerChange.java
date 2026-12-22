@@ -19,7 +19,7 @@ public final class PlayerTrackerChange {
     private PlayerTrackerChange() {}
 
     public static void run(ServerPlayer player, Runnable vanillaCall) {
-        if (IslandMainCall.inIslandTick()) {
+        if (IslandMainCall.besideMain()) {
             IslandMainCall.run("the tracking of a player", () -> run(player, vanillaCall));
         } else if (NetherPortalTransfers.currentTransfer() != null
                 || AsyncIslandPlayerTicks.hardLifecycleBodyRunning(player) && IslandCommands.fenceWindowHeld()) {

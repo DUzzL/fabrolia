@@ -61,7 +61,7 @@ public abstract class PlayerListMixin {
                                 .LifecycleMutationKind.HARD_EXIT,
                         participants);
         if (scope.belongsToMain()) {
-            return IslandMainCall.call("a change of another island's player",
+            return IslandMainCall.call("a change of a player",
                     () -> fabrolia$withPlayerLifecycleLease(participants, body), () -> null);
         }
         // Vanilla's callers (login, packets) disconnect one player for another mod's exception.
@@ -99,7 +99,7 @@ public abstract class PlayerListMixin {
             net.minecraft.network.Connection connection, ServerPlayer player,
             net.minecraft.server.network.CommonListenerCookie cookie,
             Operation<Void> original) {
-        if (IslandMainCall.inIslandTick()) {
+        if (IslandMainCall.besideMain()) {
             // A mod's fake player.
             IslandMainCall.run("a player's join", () -> fabrolia$placeUnderLease(connection, player, cookie, original));
             return;
@@ -214,7 +214,7 @@ public abstract class PlayerListMixin {
     @WrapMethod(method = "remove(Lnet/minecraft/server/level/ServerPlayer;)V")
     private void fabrolia$onePlayerRemoval(
             ServerPlayer player, Operation<Void> original) {
-        if (IslandMainCall.inIslandTick()) {
+        if (IslandMainCall.besideMain()) {
             IslandMainCall.run("a player's removal", () -> fabrolia$removeOnMain(player, original));
             return;
         }
@@ -224,6 +224,11 @@ public abstract class PlayerListMixin {
     @org.spongepowered.asm.mixin.Unique
     private void fabrolia$removeOnMain(ServerPlayer player, Operation<Void> original) {
         if (!this.server.isSameThread()) {
+            if (!(Thread.currentThread() instanceof com.axalotl.fabrolia.common.regions.RegionWorkerThread)) {
+                // A mod's thread while no island runs: vanilla's call.
+                original.call(player);
+                return;
+            }
             // PlayerList.remove is a Main-only exact lifecycle body. Returning
             // now and replaying it from a later TickTask would acknowledge the
             // current caller before save/UWP teardown happened.
@@ -342,7 +347,7 @@ public abstract class PlayerListMixin {
             ServerPlayer oldPlayer, boolean keepEverything,
             net.minecraft.world.entity.Entity.RemovalReason reason,
             Operation<ServerPlayer> original) {
-        if (IslandMainCall.inIslandTick()) {
+        if (IslandMainCall.besideMain()) {
             // A mod's answer to a death. The respawn changes the player lists and chunk views of Main.
             return IslandMainCall.call("a player's respawn", () -> {
                 ServerPlayer fresh = fabrolia$respawnUnderLease(oldPlayer, keepEverything, reason, original);

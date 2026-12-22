@@ -2,9 +2,11 @@ package com.axalotl.fabrolia.common.parallelised.advancement;
 
 import com.axalotl.fabrolia.common.ParallelProcessor;
 import com.axalotl.fabrolia.common.regions.AsyncIslandPlayerTicks;
+import com.axalotl.fabrolia.common.regions.ForeignThreadHandoff;
 import com.axalotl.fabrolia.common.regions.IslandCommands;
 import com.axalotl.fabrolia.common.regions.IslandMainCall;
 import com.axalotl.fabrolia.common.regions.PlayerTurnOwnership;
+import com.axalotl.fabrolia.common.regions.RegionWorkerThread;
 import com.axalotl.fabrolia.common.regions.RegionalPlayerEntityTicksV2;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerPlayer;
@@ -25,6 +27,8 @@ import java.util.function.BooleanSupplier;
  * there exactly as vanilla, including reward functions and announcements.
  */
 public final class AdvancementOwnership {
+
+    private static final String LABEL = "an advancement change";
 
     private AdvancementOwnership() {}
 
@@ -59,12 +63,17 @@ public final class AdvancementOwnership {
      * C1 award/revoke/flush body: runs {@code vanilla} synchronously on the player's owner and
      * returns its exact result. For the code of another mod physical Main becomes the owner for
      * the length of the body: its tick handler or task takes the all-island fence, and a call in
-     * the tick of another island goes to Main at this point ({@link IslandMainCall}). Any other
-     * thread is rejected before vanilla is entered.
+     * the tick of another island or on a thread of the mod itself goes to Main at this point
+     * ({@link IslandMainCall}). A region worker outside an island's tick is rejected before vanilla
+     * is entered.
      */
     public static boolean mutateOnOwner(String operation, ServerPlayer player, Object subject,
                                         BooleanSupplier vanilla) {
         if (ownsPlayer(player)) return vanilla.getAsBoolean();
+        if (ForeignThreadHandoff.isForeign(ParallelProcessor.getServer())) {
+            return IslandMainCall.call(LABEL, () -> mutateOnOwner(operation, player, subject, vanilla), () -> false);
+        }
+        if (besideNoIsland()) return vanilla.getAsBoolean();
         if (!IslandMainCall.inIslandTick() && !onPublishedMain()) throw offOwnerMutation(operation, player, subject);
         boolean[] result = new boolean[1];
         runQuiescent(operation, () -> result[0] = vanilla.getAsBoolean());
@@ -75,13 +84,22 @@ public final class AdvancementOwnership {
     public static void runQuiescent(String operation, Runnable vanilla) {
         if (quiescentContext()) {
             vanilla.run();
+        } else if (ForeignThreadHandoff.isForeign(ParallelProcessor.getServer())) {
+            IslandMainCall.run(LABEL, () -> runQuiescent(operation, vanilla));
+        } else if (besideNoIsland()) {
+            vanilla.run();
         } else if (IslandMainCall.inIslandTick()) {
-            IslandMainCall.run("an advancement change", vanilla);
+            IslandMainCall.run(LABEL, vanilla);
         } else if (onPublishedMain()) {
-            AsyncIslandPlayerTicks.runFencedMainMutation("an advancement change", vanilla);
+            AsyncIslandPlayerTicks.runFencedMainMutation(LABEL, vanilla);
         } else {
             throw new IllegalStateException("PlayerAdvancements." + operation + " outside quiescent Main ownership");
         }
+    }
+
+    /** A mod's or the client's thread while no island runs. Vanilla has no rule for it. */
+    private static boolean besideNoIsland() {
+        return !(Thread.currentThread() instanceof RegionWorkerThread) && !onPublishedMain();
     }
 
     private static boolean onPublishedMain() {
