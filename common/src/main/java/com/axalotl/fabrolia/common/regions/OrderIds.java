@@ -408,6 +408,9 @@ public final class OrderIds {
             // The published tick is an upper bound, not permission to accelerate
             // a slower island (including a slower cross-dimension pair).
             if (tickNanos > TemporalControl.globalIslandTargetNanos) return next;
+            // After a local sprint the due time on Main's grid lies as many ticks ahead as the island ran:
+            // the pacer looks at it after one period instead and restarts its clock (MainClock.restarts).
+            if (MainClock.ranAhead(completed)) return next;
             long kept = MainClock.deadlineAfter(completed, Long.MIN_VALUE);
             if (kept != Long.MIN_VALUE) return kept;
         }

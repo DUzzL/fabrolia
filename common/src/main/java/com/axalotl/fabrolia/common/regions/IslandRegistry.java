@@ -82,6 +82,12 @@ public final class IslandRegistry {
          *  Written in the attempt's HOLD commit, count first. */
         public volatile long frontierHeldTick = Long.MIN_VALUE;
         public volatile long frontierHeldRebuild;
+        /** This island's clock left Main's tick for good ({@link MainClock#restarts}): the next topology
+         *  rebuild gives its cells a new identity on Main's clock. Set by the pacer and by the switch
+         *  to async mode, never cleared (the identity retires). */
+        public volatile boolean clockRestartWanted;
+        /** nanoTime of the last clock restart that skipped a backlog here (0 = never). */
+        volatile long backlogSkippedNanos;
         /** Main-only sort scratch: {@link #costNanos} frozen at the head of
          *  the deadline drive. Sorting directly on the volatile crashed the
          *  server (TimSort "Comparison method violates its general contract",
@@ -842,9 +848,19 @@ public final class IslandRegistry {
                 if (prior >= 0) votes.addTo(prior, 1);
             }
             long best = -1, bestCount = -1;
+            // Prior islands whose clock restarts: they can be absorbed, but none keeps its identity.
+            long restarted = -1, restartedCount = -1;
             LongArrayList contributors = new LongArrayList(2);
             for (var e : votes.long2LongEntrySet()) {
                 contributors.add(e.getLongKey());
+                PIsland prior = islands.get(e.getLongKey());
+                if (prior != null && prior.clockRestartWanted) {
+                    if (e.getLongValue() > restartedCount
+                            || (e.getLongValue() == restartedCount && e.getLongKey() < restarted)) {
+                        restarted = e.getLongKey(); restartedCount = e.getLongValue();
+                    }
+                    continue;
+                }
                 if (e.getLongValue() > bestCount
                         || (e.getLongValue() == bestCount && e.getLongKey() < best)) {
                     best = e.getLongKey(); bestCount = e.getLongValue();
@@ -857,7 +873,19 @@ public final class IslandRegistry {
                 islands.put(best, born);
                 BirthClock.noteBirth(birthLead);
                 if (ClockTrace.ENABLED) ClockTrace.birth(String.valueOf(dim), best, gameTime, birthLead);
-                logEvent(gameTime, "BORN", best, new long[0], cells.size(), "new populated area");
+                if (restarted < 0) {
+                    logEvent(gameTime, "BORN", best, new long[0], cells.size(), "new populated area");
+                } else {
+                    // The same area on a new clock. The new identity makes every timer of the area
+                    // move to the new clock the way an absorbed island's do, delays preserved.
+                    PIsland from = islands.get(restarted);
+                    born.level = from.level;
+                    born.alias = from.alias;
+                    born.backlogSkippedNanos = from.backlogSkippedNanos;
+                    born.domain.adoptTickIdentityFrom(from.domain);
+                    logEvent(gameTime, "RESTART", best, contributors.toLongArray(), cells.size(),
+                            "clock back on the server's tick");
+                }
             } else if (contributors.size() > 1) {
                 contributors.rem(best);
                 long[] merged = contributors.toLongArray();

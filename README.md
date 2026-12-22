@@ -72,7 +72,7 @@ Operators:
 | `/fabrolia regions islandentities [vanilla\|parallel]` | 4 | Use serial or adaptive parallel calculations from the next island tick. Neither mode changes tick order. |
 | `/fabrolia regions on\|off\|toggle` | 4 | Region threading on or off. |
 | `/fabrolia regions rate here <tps>` | 4 | Change an autonomous island's rate. Islands never run ahead of the server's tick, so a rate above the server's tick rate runs at the server's rate. |
-| `/fabrolia regions sprint here <ticks>` | 4 | Advance an autonomous island by a tick count. |
+| `/fabrolia regions sprint here <ticks>` | 4 | Advance an autonomous island by a tick count. It then goes on at the server's rate. |
 | `/fabrolia regions top verbose [count]` | 4 | Raw island figures for diagnosis. |
 | `/fabrolia regions debug orderids` | 4 | Item order-ID counters: records, dropped and late records, pending movement-gate skips, forced slot closes, write landings, waits and their timeouts (absent with `-Dfabrolia.orderIds=false`). |
 | `/fabrolia regions crossdim [on\|off]` | 4 | Overworld/Nether island coupling. |
@@ -253,7 +253,9 @@ their ID gap from 1 to 2. Measured rates are in the release notes.
    an island never runs a tick the server has not reached, and an island that
    falls behind (pause, stall, a long fence) runs its late ticks back to back
    until it is back at the server's tick. An island whose ticks take longer
-   than the server's stays behind until it is lighter again. A
+   than the server's stays behind until it is lighter again; if it is then more
+   than 1 second and 20 ticks behind, it skips them, as a vanilla server does
+   ("Can't keep up!" in the log). A
    load or clock started by commands starts at the tick each command lands
    in. Each command waits for its landing, so a burst of separate commands
    that vanilla runs within one tick can straddle a tick boundary here, and

@@ -39,6 +39,14 @@ import java.util.concurrent.atomic.LongAdder;
  * at which its back-to-back units outrun Main's ticks (for a unit of u ms and Main at 20 TPS, about
  * (50 - u) / u ticks gained per Main tick).
  *
+ * <p>Two gaps are never closed that way ({@link #restarts}); the island's cells get a new identity on
+ * Main's clock at the next topology rebuild instead, and every timer of the area moves over with its
+ * remaining delay, as an absorbed island's do. An island that ran ahead (a finished
+ * {@code /fabrolia regions sprint}) would otherwise stand still until Main reached its tick. An island
+ * that is light again after an overload skips a backlog beyond vanilla's own bound (one second and 20
+ * ticks); it ran every tick it missed in one go before, minutes of hunger, effects and mob movement
+ * within a second.
+ *
  * <p>Block events: Main stashes an island's events from the level's shared set to the island in its
  * {@code runBlockEvents} slot, after the publish. So the publish first hands the island events queued
  * so far (by Main's writes between the ticks and by the head of the tick) to their islands
@@ -96,6 +104,14 @@ public final class MainClock {
      * for the islands ({@code MinecraftServerMixin}): it is booked apart from the wait.
      */
     private static final long LEAD_NESTED_GAP_NANOS = 2_000_000L;
+    /** An island this many ticks past Main's was driven apart from Main's clock (a local sprint). */
+    private static final long AHEAD_TICKS = 2L;
+    // Vanilla's rule for a server that is late (MinecraftServer.runServer, OVERLOADED_*): the backlog it
+    // skips instead of running it, and the least time between two skips.
+    private static final long SKIP_NANOS = 1_000_000_000L;
+    private static final long SKIP_TICKS = 20L;
+    private static final long SKIP_INTERVAL_NANOS = 10_000_000_000L;
+    private static final long SKIP_INTERVAL_TICKS = 100L;
 
     /** Main's tick {@code tick}, the due time of tick+1 and the tick period at the publish. */
     record Published(long tick, long dueNext, long period) {}
@@ -111,6 +127,9 @@ public final class MainClock {
     static final LongAdder WAKES = new LongAdder();
     static final LongAdder CATCH_UP_UNITS = new LongAdder();
     static final AtomicLong BEHIND_MAX = new AtomicLong();
+    /** Islands whose clock restarted ({@link #restarts}), and the ticks those behind Main skipped. */
+    static final LongAdder RESTARTS = new LongAdder();
+    static final LongAdder SKIPPED_TICKS = new LongAdder();
     /** Ticks Main started late for the islands, the time it waited, and waits ended by the period. */
     static final LongAdder LEAD_WAITS = new LongAdder();
     static final LongAdder LEAD_WAIT_NANOS = new LongAdder();
@@ -236,11 +255,53 @@ public final class MainClock {
      * (an open halo frontier, {@code IslandTickUnit.runHead}) and no rebuild of its level ran since.
      * Only Main lifts that hold (its rebuilds run at a level head, at the entity-phase arm and in a
      * held tick), so Main's lead wait and its landing sync do not wait for such an island while no
-     * unit of it is in flight: it cannot finish before Main moves.
+     * unit of it is in flight: it cannot finish before Main moves. The same holds for an island whose
+     * clock restarts at that rebuild ({@link #restarts}).
      */
     static boolean heldForRebuild(RegionizedServer rs, IslandRegistry.PIsland island) {
-        return island.frontierHeldTick == island.logicalTick
+        return island.clockRestartWanted || island.frontierHeldTick == island.logicalTick
                 && island.frontierHeldRebuild == rs.topologyRebuilds;
+    }
+
+    /** An island that completed {@code completed} is past Main's tick: only a restart ends that at once. */
+    static boolean ranAhead(long completed) {
+        Published p = published;
+        return p != null && completed - p.tick >= AHEAD_TICKS;
+    }
+
+    /**
+     * Pure: whether an island {@code behind} ticks behind Main skips them instead of running them back
+     * to back, by vanilla's rule for a late server: more than one second and 20 ticks behind, and 10
+     * seconds and 100 ticks after the last skip. Only an island whose units are shorter than Main's
+     * ticks again: one still overloaded lags anyway, and a skip would change nothing for its players.
+     */
+    static boolean skipsBacklog(long behind, long paceCost, long period, long sinceSkip) {
+        return behind * period > SKIP_NANOS + SKIP_TICKS * period && paceCost < period
+                && sinceSkip >= SKIP_INTERVAL_NANOS + SKIP_INTERVAL_TICKS * period;
+    }
+
+    /**
+     * Pacer, before the gate, for an island it drives at its own deadlines: true when the island runs no
+     * further unit because its clock left Main's tick for good, ahead ({@link #ranAhead}) or behind
+     * ({@link #skipsBacklog}). Main's next topology rebuild then replaces its identity by one on Main's
+     * clock ({@code IslandRegistry.applyRebuildCells}). An island paced slower than Main (a rate session,
+     * a slower coupling partner) is behind on purpose.
+     */
+    static boolean restarts(RegionizedServer rs, IslandRegistry.PIsland island, long now) {
+        if (island.clockRestartWanted) return true;
+        Published p = published;
+        if (p == null) return false;
+        if (!ranAhead(island.logicalTick)) {
+            long behind = p.tick - island.logicalTick;
+            long last = island.backlogSkippedNanos;
+            if (!skipsBacklog(behind, island.paceCostNanos, p.period, last == 0L ? Long.MAX_VALUE : now - last)
+                    || IslandMetrics.targetNanos(rs, island) > p.period) return false;
+            island.backlogSkippedNanos = now == 0L ? 1L : now;
+            SKIPPED_TICKS.add(behind);
+        }
+        RESTARTS.increment();
+        rs.requestClockRestart(island);
+        return true;
     }
 
     /**
@@ -481,6 +542,8 @@ public final class MainClock {
                 + " mainClockWakes=" + WAKES.sum()
                 + " mainClockCatchUpUnits=" + CATCH_UP_UNITS.sum()
                 + " mainClockBehindMax=" + BEHIND_MAX.get()
+                + " mainClockRestarts=" + RESTARTS.sum()
+                + " mainClockSkippedTicks=" + SKIPPED_TICKS.sum()
                 + " mainClockLeadWaits=" + LEAD_WAITS.sum()
                 + " mainClockLeadWaitUs=" + LEAD_WAIT_NANOS.sum() / 1_000
                 + " mainClockLeadWaitMaxUs=" + LEAD_WAIT_MAX_NANOS.get() / 1_000

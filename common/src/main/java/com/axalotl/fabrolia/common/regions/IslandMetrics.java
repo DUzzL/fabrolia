@@ -208,9 +208,8 @@ public final class IslandMetrics {
 
     /**
      * Judged on the current rate only. The island clock's distance to the
-     * level's game time ({@link #ticksBehind}) is NOT a lag signal: an island
-     * never makes up ticks it lost (AGENTS.md, known open items), so one slow
-     * second at startup leaves a permanent offset on a healthy 20 TPS island.
+     * level's game time ({@link #ticksBehind}) is NOT a lag signal: a healthy
+     * 20 TPS island can still be running ticks an earlier stall left it.
      */
     static State classify(RegionizedServer rs, IslandRegistry.PIsland p, double tps) {
         long now = System.nanoTime();
@@ -255,8 +254,8 @@ public final class IslandMetrics {
                 others, others == 1 ? "" : "s", overworld, nether, tps);
     }
 
-    /** Ticks the island's clock is behind the level's game time: ticks it lost
-     *  to slow units since it formed, which it never makes up. Not current lag. */
+    /** Ticks the island's clock is behind the level's game time. An island that keeps up again
+     *  runs or skips them ({@code MainClock.restarts}); one paced slower keeps them. Not current lag. */
     public static long ticksBehind(RegionizedServer rs, IslandRegistry.PIsland p) {
         return rs.level.getGameTime() - p.logicalTick;
     }

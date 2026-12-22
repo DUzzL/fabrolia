@@ -230,6 +230,9 @@ public final class RegionizedServer {
                 }
                 asyncActive = true;
                 RegionScheduler.updateAsyncLive();
+                // An overloaded area's shadow clock fell behind the game time in sync mode; its
+                // island would now run that backlog back to back.
+                for (IslandRegistry.PIsland island : islandRegistry.islands()) island.clockRestartWanted = true;
                 islandsDirty = true;   // force a rebuild → domain (re)assignment pass
             } else {
                 // ASYNC→SYNC: the latch flip and the tag collapse happen only
@@ -349,6 +352,12 @@ public final class RegionizedServer {
 
     /** Design 11: a coupling group changed shape; any thread. The next level-tick head rebuilds. */
     void requestCouplingRebuild() {
+        islandsDirty = true;
+    }
+
+    /** {@code island} runs no further unit; the next rebuild replaces it by one on Main's clock. Any thread. */
+    void requestClockRestart(IslandRegistry.PIsland island) {
+        island.clockRestartWanted = true;
         islandsDirty = true;
     }
 
@@ -1655,6 +1664,16 @@ public final class RegionizedServer {
         }
     }
 
+    /** Vanilla's line for a backlog it skips, per island that skips one in this rebuild. */
+    private void reportSkippedBacklogs() {
+        for (IslandRegistry.PIsland island : islandRegistry.islands()) {
+            if (!island.clockRestartWanted || MainClock.ranAhead(island.logicalTick)) continue;
+            LOGGER.warn("[async-islands] Can't keep up! Is the server overloaded? Skipping {} ticks of island '{}' in {}",
+                    IslandMetrics.ticksBehind(this, island), IslandMetrics.label(this, island),
+                    level.dimension().identifier());
+        }
+    }
+
     private void rebuildIslandsBody() {
         List<Region> regions = regionizer.snapshot();
         ArrayList<Region> populated = new ArrayList<>(regions.size());
@@ -1850,6 +1869,7 @@ public final class RegionizedServer {
         // A1: keep persistent island identities + shadow clocks in step with the
         // fresh BFS result only after every affected Region transaction retired.
         islands = result;
+        if (domainsIslandized) reportSkippedBacklogs();
         long birthLead = BirthClock.leadTicks(level);
         islandRegistry.applyRebuild(result, level.getGameTime(), birthLead,
                 BirthClock.firstDeadline(level, birthLead));

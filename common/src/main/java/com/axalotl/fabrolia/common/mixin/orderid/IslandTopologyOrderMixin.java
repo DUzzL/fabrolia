@@ -17,7 +17,8 @@ abstract class IslandTopologyOrderMixin {
     @Inject(method = "logEvent", at = @At("HEAD"), require = 1, allow = 1)
     private void fabrolia$orderTopology(long gameTime, String type, long survivor, long[] others,
                                          int cells, String reason, CallbackInfo ci) {
-        boolean merge = type.equals("MERGE");
+        // A restarted clock's identity takes over from the ones it replaces like the survivor of a merge.
+        boolean merge = type.equals("MERGE") || type.equals("RESTART");
         if (!merge && !type.equals("SPLIT")) return;
         var predecessors = new IslandRegistry.PIsland[others.length];
         for (int i = 0; i < others.length; i++) predecessors[i] = islands.get(others[i]);

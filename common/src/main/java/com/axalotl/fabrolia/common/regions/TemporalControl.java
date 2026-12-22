@@ -1196,6 +1196,10 @@ public final class TemporalControl {
             // race with a publish in between.
             boolean ordinary = pacedNormally(e.rs, e.island);
             if (MainClock.ENABLED && ordinary) {
+                if (MainClock.restarts(e.rs, e.island, now)) {
+                    finishAndReseed(e, MainClock.RETRY_NANOS);
+                    return null;
+                }
                 long wait = MainClock.gate(e.island, now);
                 if (wait > 0) {
                     TicketState.Ticket retry = finishAndReseed(e, wait);
