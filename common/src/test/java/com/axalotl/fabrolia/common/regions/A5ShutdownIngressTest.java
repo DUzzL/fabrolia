@@ -48,8 +48,8 @@ final class A5ShutdownIngressTest {
     @Test
     void everyListenerLaneContinuationIsAnInProcessEntry() throws Exception {
         String continuations = TestSources.fabroliaSourceOrThrow("common/regions/AsyncIslandPacketContinuations.java");
-        assertEquals(3, TestSources.occurrences(continuations, "implements Packet<ServerGamePacketListenerImpl>, InProcessListenerPacket"));
-        assertEquals(3, TestSources.occurrences(continuations, "implements Packet<ServerGamePacketListenerImpl>"));
+        assertEquals(4, TestSources.occurrences(continuations, "implements Packet<ServerGamePacketListenerImpl>, InProcessListenerPacket"));
+        assertEquals(4, TestSources.occurrences(continuations, "implements Packet<ServerGamePacketListenerImpl>"));
         String ticks = TestSources.fabroliaSourceOrThrow("common/regions/AsyncIslandPlayerTicks.java");
         assertEquals(1, TestSources.occurrences(ticks, "implements Packet<ServerGamePacketListenerImpl>, InProcessListenerPacket"));
         assertEquals(1, TestSources.occurrences(ticks, "implements Packet<ServerGamePacketListenerImpl>"));

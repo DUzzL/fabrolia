@@ -153,19 +153,49 @@ class AsyncIslandContinuationRegistrationTest {
         }
     }
 
+    /** A teleport, a mount or a respawn starts a new life of the player; vanilla's message still appears. */
     @Test
-    void staleOwnedCompletionCannotMutateTheSuccessorAfterVenueDisable() throws Exception {
+    void ownedCompletionOutlivesTheLifeOfThePlayerThatSentIt() throws Exception {
         try (Fixture f = new Fixture()) {
             CompletableFuture<Integer> prepared = new CompletableFuture<>();
             AsyncIslandPacketContinuations.mainTaskChainer(
-                    f.owner(), f.vanilla, "stale-chat").append(prepared, f.effects::add);
+                    f.owner(), f.vanilla, "chat").append(prepared, f.effects::add);
             f.player.fabrolia$bumpPlayerLifecycleEpoch();
             f.runtime.asyncActive = false;
             f.pool.beginDraining(Thread.currentThread());
             assertNull(foreign(() -> prepared.complete(1)));
             f.drain();
+            assertEquals(List.of(1), f.effects);
+            assertNull(f.pool.fatalFailureOrNull());
+        }
+    }
+
+    @Test
+    void ownedCompletionEndsWithItsConnection() throws Exception {
+        try (Fixture f = new Fixture()) {
+            TaskChainer chain = AsyncIslandPacketContinuations.mainTaskChainer(f.owner(), f.vanilla, "chat");
+            chain.append(CompletableFuture.completedFuture(1), f.effects::add);
+            f.listener.left = true;
+            f.drain();
+            f.listener.left = false;
+            chain.append(CompletableFuture.completedFuture(2), f.effects::add);
+            f.state.mainDisconnectPending = true;
+            f.drain();
             assertEquals(List.of(), f.effects);
             assertNull(f.pool.fatalFailureOrNull());
+        }
+    }
+
+    /** A portal, the End credits and a held map belong to one life: {@code enqueueMain} drops the rest. */
+    @Test
+    void workOfOneLifeCannotReachTheSuccessor() throws Exception {
+        try (Fixture f = new Fixture()) {
+            var owner = f.owner();
+            f.player.fabrolia$bumpPlayerLifecycleEpoch();
+            assertTrue(AsyncIslandPacketContinuations.enqueueMain(owner, "portal", () -> f.effects.add(1)),
+                    "owned and dropped, never handed back to the caller");
+            f.drain();
+            assertEquals(List.of(), f.effects);
         }
     }
 
@@ -278,7 +308,9 @@ class AsyncIslandContinuationRegistrationTest {
     private static final class TestListener extends ServerGamePacketListenerImpl
             implements AsyncIslandListenerAccess {
         AsyncIslandPlayerTicks.PlayerState state;
+        boolean left;
         private TestListener() { super(null, null, null, null); }
+        @Override public boolean isAcceptingMessages() { return !left; }
         @Override public AsyncIslandPlayerTicks.PlayerState fabrolia$asyncIslandPlayerState() { return state; }
         @Override public boolean fabrolia$bindAsyncIslandPlayerState(AsyncIslandPlayerTicks.PlayerState expected) {
             if (state != null) return false;

@@ -25,8 +25,11 @@ import java.util.function.Supplier;
  *
  * <p>A {@link ContinuationOwner} authenticates the exact listener, player object,
  * listener-lifetime A5 sequencer and cooperative lifecycle generation which
- * started the work.  A respawn, disconnect or listener replacement therefore
- * turns an old completion into a no-op instead of letting it mutate the successor.
+ * started the work.  Work of one player life ({@link #enqueueMain}: a portal, the End
+ * credits, a held map) becomes a no-op once that life ended. Work of the client's packets (chat, a
+ * signed command argument, a sign's text, a book) belongs to the connection: vanilla runs it for
+ * whoever is {@code listener.player} by then, also after a teleport, a mount or a respawn, and drops
+ * it only once the connection left ({@link #enqueueListener}, {@link #enqueuePlayer}).
  *
  * <p>Player-bound completions use internal packets in the same sticky physical-Main
  * listener FIFO as decoded Main packets. Unlike owed routed mutations, these
@@ -46,6 +49,10 @@ public final class AsyncIslandPacketContinuations {
             new PacketType<>(PacketFlow.SERVERBOUND,
                     Identifier.fromNamespaceAndPath(
                             "fabrolia", "a5_main_packet_continuation"));
+    private static final PacketType<ListenerContinuationPacket> LISTENER_CONTINUATION_TYPE =
+            new PacketType<>(PacketFlow.SERVERBOUND,
+                    Identifier.fromNamespaceAndPath(
+                            "fabrolia", "a5_listener_packet_continuation"));
     private static final PacketType<MainCommandContinuationPacket>
             MAIN_COMMAND_CONTINUATION_TYPE =
             new PacketType<>(PacketFlow.SERVERBOUND,
@@ -160,23 +167,30 @@ public final class AsyncIslandPacketContinuations {
 
     private static boolean isCurrent(ChatSessionOwner owner,
                                      ServerGamePacketListenerImpl listener) {
-        if (listener != owner.listener || listener.player == null
+        return connectionStays(owner.listener, owner.state, listener);
+    }
+
+    /** Whether {@code listener} is still the play listener that started the work and has not left. */
+    private static boolean connectionStays(ServerGamePacketListenerImpl expected,
+                                           AsyncIslandPlayerTicks.PlayerState state,
+                                           ServerGamePacketListenerImpl listener) {
+        if (listener != expected || listener.player == null
                 || listener.player.connection != listener
                 || !listener.isAcceptingMessages()
                 || !(listener instanceof AsyncIslandListenerAccess access)
-                || access.fabrolia$asyncIslandPlayerState() != owner.state) {
+                || access.fabrolia$asyncIslandPlayerState() != state) {
             return false;
         }
-        synchronized (owner.state) {
-            return !owner.state.mainDisconnectPending
-                    && owner.state.session.view().phase()
+        synchronized (state) {
+            return !state.mainDisconnectPending
+                    && state.session.view().phase()
                     != IslandPlayerTurnSession.Phase.DISCONNECTED;
         }
     }
 
     /**
-     * Routes a player-owned completion through the exact routed-mutation lane of
-     * the captured player.
+     * Routes a completion that changes the player's inventory (the text of a book) through the exact
+     * routed-mutation lane of the listener's current player.
      *
      * @return {@code true} when A5 owns the completion, including a stale token;
      *         {@code false} returns the body to the original vanilla execution path.
@@ -185,19 +199,36 @@ public final class AsyncIslandPacketContinuations {
                                         Runnable continuation) {
         Objects.requireNonNull(continuation, "continuation");
         if (owner == null) return false;
-        if (!isCurrent(owner, owner.listener)) return true;
-        if (disconnected(owner)) return true;
-        if (!venueActive(owner)) return false;
+        if (!connectionStays(owner)) return true;
+        if (!connectionVenueActive(owner)) return false;
         // The player's client decides how many of these exist: the offer never
         // fail-stops for a disconnecting listener or a flood, it drops them.
         AsyncIslandPlayerTicks.ClientRoutedOffer offer = AsyncIslandPlayerTicks.offerClientRoutedMutation(
-                owner.player, operation, (runtime, region, island) -> {
-                    if (isCurrent(owner, owner.listener) && !disconnected(owner)) {
-                        continuation.run();
-                    }
+                owner.listener.player, operation, (runtime, region, island) -> {
+                    if (connectionStays(owner)) continuation.run();
                 });
         if (offer != AsyncIslandPlayerTicks.ClientRoutedOffer.NOT_OWNED) return true;
-        return rejectedPublication(owner, "player");
+        return rejectedConnectionPublication(owner, "player");
+    }
+
+    /**
+     * Appends work of a client packet that belongs to the connection (a chat message, a signed command
+     * argument, a sign's text) to the listener's sticky Main FIFO. It runs for the player the listener has
+     * by then, as vanilla's callback on the server's queue does.
+     *
+     * @return {@code true} when A5 owns the completion, including one whose connection left;
+     *         {@code false} returns the body to the original vanilla execution path.
+     */
+    public static boolean enqueueListener(ContinuationOwner owner, String operation,
+                                          Runnable continuation) {
+        Objects.requireNonNull(continuation, "continuation");
+        if (owner == null) return false;
+        if (!connectionStays(owner)) return true;
+        if (!connectionVenueActive(owner)) return false;
+        boolean accepted = AsyncIslandPlayerTicks.enqueuePacket(
+                new ListenerContinuationPacket(owner, normalized(operation), continuation),
+                owner.listener);
+        return accepted || rejectedConnectionPublication(owner, "listener");
     }
 
     /**
@@ -224,7 +255,7 @@ public final class AsyncIslandPacketContinuations {
     }
 
     /**
-     * {@link #enqueueMain} for the second stage of a chat message ({@code tryHandleChat}): placed
+     * {@link #enqueueListener} for the second stage of a chat message ({@code tryHandleChat}): placed
      * like vanilla's {@code server.execute} at the packet's arrival, ahead of the packets that
      * arrived after it ({@link AsyncIslandPlayerTicks#enqueueChatStageTwo}).
      */
@@ -232,14 +263,12 @@ public final class AsyncIslandPacketContinuations {
                                                   Runnable continuation) {
         Objects.requireNonNull(continuation, "continuation");
         if (owner == null) return false;
-        if (!isCurrent(owner, owner.listener)) return true;
-        if (disconnected(owner)) return true;
-        if (!venueActive(owner)) return false;
+        if (!connectionStays(owner)) return true;
+        if (!connectionVenueActive(owner)) return false;
         boolean accepted = AsyncIslandPlayerTicks.enqueueChatStageTwo(
-                new MainContinuationPacket(owner, normalized(operation), continuation),
+                new ListenerContinuationPacket(owner, normalized(operation), continuation),
                 owner.listener);
-        if (accepted) return true;
-        return rejectedPublication(owner, "Main");
+        return accepted || rejectedConnectionPublication(owner, "chat");
     }
 
     /**
@@ -332,7 +361,7 @@ public final class AsyncIslandPacketContinuations {
                 Consumer<T> routed = value ->
                         VanillaOutcome.runIfHealthy(() -> {
                             Runnable body = () -> consumer.accept(value);
-                            if (!enqueueMain(owner, label, body)) {
+                            if (!enqueueListener(owner, label, body)) {
                                 consumer.accept(value);
                             }
                         });
@@ -362,6 +391,25 @@ public final class AsyncIslandPacketContinuations {
         return owner.player.level() == owner.level
                 && RegionScheduler.forLevel(owner.level) == owner.runtime
                 && AsyncIslandPlayerTicks.enabledForAsync(owner.runtime);
+    }
+
+    private static boolean connectionStays(ContinuationOwner owner) {
+        return connectionStays(owner.listener, owner.state, owner.listener);
+    }
+
+    private static boolean connectionVenueActive(ContinuationOwner owner) {
+        ServerPlayer player = owner.listener.player;
+        return AsyncIslandPlayerTicks.classifyPlayer(player) != null
+                && player.level() instanceof ServerLevel level
+                && AsyncIslandPlayerTicks.enabledForAsync(RegionScheduler.forLevel(level));
+    }
+
+    /** {@link #rejectedPublication} for work of the connection. */
+    private static boolean rejectedConnectionPublication(ContinuationOwner owner, String lane) {
+        if (!connectionStays(owner)) return true;
+        if (!connectionVenueActive(owner)) return false;
+        throw new IllegalStateException(
+                "A5 rejected a current active " + lane + " packet continuation");
     }
 
     /** Revalidates a false lower-seam result without converting stale work to inline. */
@@ -491,6 +539,22 @@ public final class AsyncIslandPacketContinuations {
             if (isCurrent(owner, listener) && !disconnected(owner)) {
                 continuation.run();
             }
+        }
+    }
+
+    /** {@link MainContinuationPacket} for work of the connection: any life of its player runs it. */
+    private record ListenerContinuationPacket(ContinuationOwner owner, String operation,
+                                              Runnable continuation)
+            implements Packet<ServerGamePacketListenerImpl>, InProcessListenerPacket {
+
+        @Override
+        public PacketType<? extends Packet<ServerGamePacketListenerImpl>> type() {
+            return LISTENER_CONTINUATION_TYPE;
+        }
+
+        @Override
+        public void handle(ServerGamePacketListenerImpl listener) {
+            if (connectionStays(owner.listener, owner.state, listener)) continuation.run();
         }
     }
 

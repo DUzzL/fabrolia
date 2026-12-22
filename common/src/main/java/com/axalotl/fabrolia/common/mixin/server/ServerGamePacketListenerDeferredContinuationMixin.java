@@ -85,7 +85,7 @@ public abstract class ServerGamePacketListenerDeferredContinuationMixin {
                 AsyncIslandPacketContinuations.capture(self());
         Consumer routed = value -> VanillaOutcome.runIfHealthy(() -> {
             Runnable body = () -> consumer.accept(value);
-            if (!AsyncIslandPacketContinuations.enqueueMain(
+            if (!AsyncIslandPacketContinuations.enqueueListener(
                     owner, "sign-filter", body)) {
                 consumer.accept(value);
             }
@@ -214,7 +214,7 @@ public abstract class ServerGamePacketListenerDeferredContinuationMixin {
                 AsyncIslandPacketContinuations.capture(self());
         Consumer routed = value -> VanillaOutcome.runIfHealthy(() -> {
             Runnable body = () -> consumer.accept(value);
-            if (!AsyncIslandPacketContinuations.enqueueMain(
+            if (!AsyncIslandPacketContinuations.enqueueListener(
                     owner, "chat-filter-broadcast", body)) {
                 consumer.accept(value);
             }
