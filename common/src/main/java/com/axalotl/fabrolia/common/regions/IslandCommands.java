@@ -1,5 +1,6 @@
 package com.axalotl.fabrolia.common.regions;
 
+import com.axalotl.fabrolia.api.utils.SyncItemPickup;
 import net.minecraft.commands.CommandSource;
 import net.minecraft.commands.Commands;
 import net.minecraft.core.BlockPos;
@@ -52,6 +53,10 @@ public final class IslandCommands {
 
     private static final Logger LOGGER = LoggerFactory.getLogger("Fabrolia-A8");
 
+    static {
+        SyncItemPickup.borrowGuardsWhen(FabroliaLocks::mainRunsForIsland);
+    }
+
     private IslandCommands() {}
 
     // ------------------------------------------------------------------
@@ -98,11 +103,32 @@ public final class IslandCommands {
          * OPEN to CLOSED, or, when Main won, waits until RETURNED ({@link #closeLend}).
          */
         final java.util.concurrent.atomic.AtomicInteger lend = new java.util.concurrent.atomic.AtomicInteger();
+        /**
+         * A call of another mod ({@link #routeModCall}): its parked coordinator takes the call back
+         * when a thread that Main needs waits for a lock of the coordinator ({@link LockCircle}).
+         * Written before the body is queued, never changed after.
+         */
+        boolean returnable;
+        /** The coordinator went on without this body; Main only completes the receipt. */
+        private boolean takenBack;
 
         Invocation(String sourceKind, long islandId, String command) {
             this.sourceKind = sourceKind;
             this.sourceIslandId = islandId;
             this.command = command;
+        }
+
+        /** Main, as it enters the body: false when the coordinator took the call back. */
+        private synchronized boolean enter() {
+            state = 1;
+            return !takenBack;
+        }
+
+        /** The parked coordinator: false once Main entered the body. */
+        private synchronized boolean takeBack() {
+            if (state != 0) return false;
+            takenBack = true;
+            return true;
         }
     }
 
@@ -119,6 +145,8 @@ public final class IslandCommands {
     static final LongAdder BATCH_EXECUTED = new LongAdder();
     public static final LongAdder LOCAL_FN_INLINE = new LongAdder();
     public static final LongAdder TICK_FN_ISLAND_DISPATCH = new LongAdder();
+    /** Calls of other mods that a parked coordinator took back ({@link #routeModCall}). */
+    static final LongAdder MOD_CALLS_TAKEN_BACK = new LongAdder();
     /** Exactly-once proof counter: a second execution attempt for the same
      *  invocation must stay zero. */
     static final LongAdder DUPLICATE_EXEC_ATTEMPTS = new LongAdder();
@@ -137,6 +165,9 @@ public final class IslandCommands {
                 + " schedWindows=" + SCHEDULED_WINDOWS.sum()
                 + " waitMs=" + ROUTE_WAIT_NANOS.sum() / 1_000_000
                 + " quiesceMs=" + QUIESCE_NANOS.sum() / 1_000_000
+                + " modCalls=" + IslandMainCall.PARKED.sum()
+                + " modCallsLater=" + IslandMainCall.LATER.sum()
+                + " modCallsTakenBack=" + MOD_CALLS_TAKEN_BACK.sum()
                 + " dupExec=" + DUPLICATE_EXEC_ATTEMPTS.sum();
     }
 
@@ -335,23 +366,24 @@ public final class IslandCommands {
             return RegionScheduler.callSuccessBooleanIfHealthy(original);
         }
         EpochDomain d = owner.domain;
+        BooleanSupplier proven = () -> runProven(command, original);
         if (isIslandLocal(command, sourcePos, rs, d)) {
             return RegionScheduler.callSuccessBooleanIfHealthy(() -> {
                 LOCAL_INLINE.increment();
-                return original.getAsBoolean();
+                return proven.getAsBoolean();
             });
         }
         // Design 12: a command whose whole footprint is command state (fake-player scores,
         // command storage, named random sequences) plus blocks of this island runs inline under
         // the command-state write lock instead of the routed park and all-island fence.
         if (CommandState.ENABLED) {
-            Boolean stateResult = CommandState.tryIslandInline(command, sourcePos, rs, d, original);
+            Boolean stateResult = CommandState.tryIslandInline(command, sourcePos, rs, d, proven);
             if (stateResult != null) return stateResult;
         }
         // A bounded kill or teleport of non-living entities in this island's core cells (also under
         // execute positioned / if|unless block) runs inline: the proof and the run-time selection
         // check are in EntityCommandProof.
-        Boolean entityResult = EntityCommandProof.tryInline(command, sourceStack, level, rs, owner, original);
+        Boolean entityResult = EntityCommandProof.tryInline(command, sourceStack, level, rs, owner, proven);
         if (entityResult != null) return entityResult;
         // Phase 3 (metadata-gated): a /function whose registered scope PROVES
         // island-locality (and needs no runtime validation) executes inline on
@@ -376,7 +408,7 @@ public final class IslandCommands {
                             }
                             return RegionScheduler.callSuccessBooleanIfHealthy(() -> {
                                 LOCAL_FN_INLINE.increment();
-                                return original.getAsBoolean();
+                                return proven.getAsBoolean();
                             });
                         });
                 if (inlineResult != null) return inlineResult;
@@ -410,6 +442,18 @@ public final class IslandCommands {
         return routeAndPark(rs, owner, inv, original, "routed command");
     }
 
+    /** Runs a command block's envelope whose {@code command} may run on this island ({@link IslandModCommands}). */
+    private static boolean runProven(String command, BooleanSupplier envelope) {
+        RegionWorkerThread worker = (RegionWorkerThread) Thread.currentThread();
+        String outer = worker.provenCommand;
+        worker.provenCommand = Commands.trimOptionalPrefix(command);
+        try {
+            return envelope.getAsBoolean();
+        } finally {
+            worker.provenCommand = outer;
+        }
+    }
+
     /** Only this coordinator can stop all work under the source unit claim by parking.
      * In particular a dependency pump may have no current region while groups still run. */
     static IslandRegistry.PIsland exclusiveCoordinatorIsland(ServerLevel level) {
@@ -438,6 +482,29 @@ public final class IslandCommands {
         }
         Invocation inv = new Invocation("function", owner.id, label);
         return routeAndPark(rs, owner, inv, body, "routed function line");
+    }
+
+    /**
+     * As {@link #routeFencedIslandBody}, for a call of another mod ({@link IslandMainCall}). Such a
+     * call is no command of the tick's command phase, so it stands outside the player order, like a
+     * ridden tree. The coordinator may hold locks of the mod or of vanilla around the call. A thread
+     * that waits for one of them can keep Main from running the body for good; the coordinator then
+     * takes the call back and goes on.
+     *
+     * @return false when the call was taken back: {@code body} did not run and never will
+     */
+    static boolean routeModCall(RegionizedServer rs, IslandRegistry.PIsland owner, String label, Runnable body) {
+        if (owner == null || exclusiveCoordinatorIsland(rs.level) != owner) {
+            throw new IllegalStateException(label + " requires its exclusive island coordinator");
+        }
+        Invocation inv = new Invocation("mod_call", owner.id, label);
+        inv.observesPlayers = 2;
+        inv.movesPlayers = 2;
+        inv.returnable = true;
+        return routeAndPark(rs, owner, inv, () -> {
+            body.run();
+            return true;
+        }, "routed mod call");
     }
 
     /**
@@ -541,7 +608,8 @@ public final class IslandCommands {
         // (also outside a command-block run); it takes no lease while players are behind.
         PlayerTickOrder.noteRouted(owner, inv);
         Lease lease = LEASE;
-        if (lease != null && lease.owner == owner
+        // A returnable call watches its locks in the queued path.
+        if (lease != null && lease.owner == owner && !inv.returnable
                 && !PlayerTickOrder.mustWaitForPlayers(inv, IslandClock.contextTime())) {
             Boolean leased = submitToLease(lease, owner, inv, body, lane);
             if (leased != null) return leased;
@@ -555,13 +623,14 @@ public final class IslandCommands {
         // every second execution whenever Main drained two island ticks of
         // the same block within one W tick (sprint, rate, Main jitter).
         long ownerTime = IslandClock.contextTime();
+        RoutedCmd command = new RoutedCmd(inv, body, fut, null, ownerTime, owner, Thread.currentThread());
+        LockCircle.Watch locks = inv.returnable ? new LockCircle.Watch() : null;
         long w0;
         try {
             // Main can take the receipt as soon as it is queued, even if scheduling
             // its drain or publishing the counter fails on this thread.
             RegionScheduler.runSuccessBodyIfHealthy(() -> {
-                ROUTED.add(new RoutedCmd(inv, body, fut, null, ownerTime,
-                        owner, Thread.currentThread()));
+                ROUTED.add(command);
                 if (ClockTrace.ENABLED) ClockTrace.routedQueued(ownerTime, inv.sourceIslandId, inv.command);
                 var sv = RegionScheduler.getServer();
                 if (sv != null) {
@@ -575,7 +644,14 @@ public final class IslandCommands {
             w0 = System.nanoTime();
             while (!fut.isDone() && RegionScheduler.poolRunning()) {
                 RegionScheduler.throwWorkerFailureIfAny();
-                if (!parkCommandWaiterForGlobalFence(rs, owner, fut)) {
+                if (locks != null && locks.closed() && inv.takeBack()) {
+                    // Main may hold the receipt already; it then completes it without the body.
+                    ROUTED.remove(command);
+                    MOD_CALLS_TAKEN_BACK.increment();
+                    LOGGER.warn("[async-islands] {} runs after this tick: {}", inv.command, locks.circle());
+                    return false;
+                }
+                if (!parkCommandWaiterForGlobalFence(rs, owner, fut, locks)) {
                     if (!fut.isDone()) {
                         LockSupport.parkNanos(50_000L);
                     }
@@ -607,10 +683,10 @@ public final class IslandCommands {
      * coordinator's already-held unit claim.
      */
     private static boolean parkCommandWaiterForGlobalFence(
-            RegionizedServer rs, IslandRegistry.PIsland owner, RoutedResult fut) {
+            RegionizedServer rs, IslandRegistry.PIsland owner, RoutedResult fut, LockCircle.Watch locks) {
         if (!(rs.globalFenceIntentReceipt() instanceof GlobalFenceFrame frame)
                 || !frame.routedBatch) return false;
-        awaitRoutedFence(rs, frame, owner, fut);
+        awaitRoutedFence(rs, frame, owner, fut, locks);
         return true;
     }
 
@@ -619,13 +695,26 @@ public final class IslandCommands {
      * park. It does not unwind even on fatal failure until Main stops using
      * them. A successful receipt allows an early exit only into this exact
      * frame's lease, when Main is already done with the body.
+     *
+     * <p>With {@code locks} (a call of another mod): when another thread waits for a lock of this
+     * coordinator, Main cannot finish the acquisition and is asked to give the frame back. When Main
+     * itself waits for such a lock inside its frame, nobody can go on; only that case unwinds here,
+     * with a failure that names the lock, instead of a server that hangs.
      */
     private static void awaitRoutedFence(RegionizedServer rs, GlobalFenceFrame frame,
-                                         IslandRegistry.PIsland owner, RoutedResult fut) {
+                                         IslandRegistry.PIsland owner, RoutedResult fut,
+                                         LockCircle.Watch locks) {
         var worker = (RegionWorkerThread) Thread.currentThread();
         worker.parkedCommandFence = frame;
         try {
             while (rs.globalFenceIntentMatches(frame) && !completedInLease(frame, owner, fut)) {
+                if (locks != null && locks.closed()) {
+                    frame.returnRequested = true;
+                    if (locks.mainWaits()) {
+                        publishAndPropagate(new IllegalStateException("a call of another mod that Main runs"
+                                + " waits for a lock which the mod holds around that call: " + locks.circle()));
+                    }
+                }
                 LockSupport.parkNanos(50_000L);
             }
         } finally {
@@ -1673,7 +1762,7 @@ public final class IslandCommands {
                     "routed command invocation " + rc.inv.id
                             + " entered twice (state=" + rc.inv.state + ")");
         }
-        rc.inv.state = 1;
+        if (!rc.inv.enter()) return;
         if (ClockTrace.ENABLED) ClockTrace.routed(rc.ownerTime, rc.inv.sourceIslandId, rc.inv.command);
         if (rc.owner != null) PlayerTickOrder.observedAt(rc.inv, rc.ownerTime);
         // FIX11 d12: the body's block events for its island's own positions join that island's
@@ -2094,6 +2183,9 @@ public final class IslandCommands {
         /** Only the routed batch's own fence may borrow the claim of a coordinator parked for its
          *  routed body; a unit parked for the player order lends to every fence. */
         final boolean routedBatch;
+        /** A coordinator parked for this frame holds a lock that another thread waits for
+         *  ({@link #awaitRoutedFence}): Main gives an incomplete frame back and tries again. */
+        volatile boolean returnRequested;
 
         GlobalFenceFrame(Thread owner, IslandRegistry.PIsland except) {
             this(owner, except, false);
@@ -2597,6 +2689,7 @@ public final class IslandCommands {
                         }
                         boolean claimed;
                         boolean drainRoutedFirst = false;
+                        boolean returnFrame = false;
                         island.announceClaimInterest();
                         try {
                             long spinStarted = System.nanoTime();
@@ -2622,6 +2715,10 @@ public final class IslandCommands {
                                     // parked for the player order (at a phase boundary) lends
                                     // its claim to every frame instead: the predicate above.
                                     drainRoutedFirst = true;
+                                    break;
+                                }
+                                if (frame.returnRequested) {
+                                    returnFrame = true;
                                     break;
                                 }
                                 if (fenceBudgetExpired(deadline)) {
@@ -2652,6 +2749,16 @@ public final class IslandCommands {
                             }
                         } finally {
                             island.withdrawClaimInterest();
+                        }
+                        if (returnFrame) {
+                            // The coordinator takes its call back now and runs on.
+                            GlobalFenceFrame returned = frame;
+                            frame = null;
+                            Throwable cleanup = releaseGlobalFenceFrame(returned, null);
+                            if (cleanup != null) FailStops.<RuntimeException>rethrow(cleanup);
+                            RegionScheduler.commitSuccessIfHealthy(() -> {});
+                            LockSupport.parkNanos(200_000L);
+                            continue retry;
                         }
                         if (drainRoutedFirst) {
                             // Run the routed batch so the parked unit can finish, then

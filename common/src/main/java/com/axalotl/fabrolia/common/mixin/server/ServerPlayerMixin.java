@@ -2,7 +2,10 @@ package com.axalotl.fabrolia.common.mixin.server;
 
 import com.axalotl.fabrolia.common.parallelised.advancement.AdvancementCacheContext;
 import com.axalotl.fabrolia.common.parallelised.utils.ConcurrentIdentitySet;
+import com.axalotl.fabrolia.common.regions.FabroliaLocks;
 import com.axalotl.fabrolia.common.regions.FailStops;
+import com.axalotl.fabrolia.common.regions.ForeignEntityEffects;
+import com.axalotl.fabrolia.common.regions.IslandMainCall;
 import com.axalotl.fabrolia.common.regions.IslandPendingPairing;
 import com.axalotl.fabrolia.common.regions.NetherPortalTransfers;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
@@ -13,6 +16,7 @@ import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.damagesource.DamageSource;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.player.Player;
+import net.minecraft.world.level.GameType;
 import net.minecraft.world.level.Level;
 import org.spongepowered.asm.mixin.Mixin;
 
@@ -174,8 +178,14 @@ public abstract class ServerPlayerMixin extends Player implements
 
     @WrapMethod(method = "setCamera(Lnet/minecraft/world/entity/Entity;)V")
     private void fabrolia$publishNetherCameraLink(Entity camera, Operation<Void> original) {
+        ServerPlayer self = (ServerPlayer) (Object) this;
+        if (ForeignEntityEffects.isForeign(self)) {
+            IslandMainCall.run("a camera change", () -> com.axalotl.fabrolia.common.regions.NetherPortalPlayerAccess
+                    .changeCamera(self, camera, () -> original.call(camera)));
+            return;
+        }
         com.axalotl.fabrolia.common.regions.NetherPortalPlayerAccess.changeCamera(
-                (ServerPlayer) (Object) this, camera, () -> original.call(camera));
+                self, camera, () -> original.call(camera));
     }
 
     @org.spongepowered.asm.mixin.injection.Inject(method = "setServerLevel",
@@ -206,14 +216,16 @@ public abstract class ServerPlayerMixin extends Player implements
     }
 
     @Override
-    public synchronized void fabrolia$publishPearlSessionSuccessor(
+    public void fabrolia$publishPearlSessionSuccessor(
             ServerPlayer successor, boolean liveHandoff) {
-        // A later belt publication for the same successor must not erase the
-        // live state captured before ServerLevel force-removes the old player.
-        this.fabrolia$pearlSessionReplacementWasLive = liveHandoff
-                || (this.fabrolia$pearlSessionSuccessor == successor
-                    && this.fabrolia$pearlSessionReplacementWasLive);
-        this.fabrolia$pearlSessionSuccessor = successor;
+        synchronized (FabroliaLocks.entityLock(this)) {
+            // A later belt publication for the same successor must not erase the
+            // live state captured before ServerLevel force-removes the old player.
+            this.fabrolia$pearlSessionReplacementWasLive = liveHandoff
+                    || (this.fabrolia$pearlSessionSuccessor == successor
+                        && this.fabrolia$pearlSessionReplacementWasLive);
+            this.fabrolia$pearlSessionSuccessor = successor;
+        }
     }
 
     @Override
@@ -222,31 +234,39 @@ public abstract class ServerPlayerMixin extends Player implements
     }
 
     @Override
-    public synchronized boolean fabrolia$beginPlayerListRemoval() {
-        if (this.fabrolia$playerListRemovalState != 0) {
-            return false;
+    public boolean fabrolia$beginPlayerListRemoval() {
+        synchronized (FabroliaLocks.entityLock(this)) {
+            if (this.fabrolia$playerListRemovalState != 0) {
+                return false;
+            }
+            this.fabrolia$playerListRemovalState = 1;
+            return true;
         }
-        this.fabrolia$playerListRemovalState = 1;
-        return true;
     }
 
     @Override
-    public synchronized void fabrolia$finishPlayerListRemoval(boolean completed) {
-        this.fabrolia$playerListRemovalState = completed ? 2 : 0;
-    }
-
-    @Override
-    public synchronized boolean fabrolia$pearlHandoffSaveConsumed() {
-        return this.fabrolia$pearlHandoffSaveConsumed;
-    }
-
-    @Override
-    public synchronized boolean fabrolia$tryConsumePearlHandoffSave() {
-        if (this.fabrolia$pearlHandoffSaveConsumed) {
-            return false;
+    public void fabrolia$finishPlayerListRemoval(boolean completed) {
+        synchronized (FabroliaLocks.entityLock(this)) {
+            this.fabrolia$playerListRemovalState = completed ? 2 : 0;
         }
-        this.fabrolia$pearlHandoffSaveConsumed = true;
-        return true;
+    }
+
+    @Override
+    public boolean fabrolia$pearlHandoffSaveConsumed() {
+        synchronized (FabroliaLocks.entityLock(this)) {
+            return this.fabrolia$pearlHandoffSaveConsumed;
+        }
+    }
+
+    @Override
+    public boolean fabrolia$tryConsumePearlHandoffSave() {
+        synchronized (FabroliaLocks.entityLock(this)) {
+            if (this.fabrolia$pearlHandoffSaveConsumed) {
+                return false;
+            }
+            this.fabrolia$pearlHandoffSaveConsumed = true;
+            return true;
+        }
     }
 
     @Override
@@ -615,7 +635,7 @@ public abstract class ServerPlayerMixin extends Player implements
                 new Entity[]{self}, () -> {
             // Acquire the entity lease before the historical player monitor.  The
             // inverse order (monitor -> lease) permits a worker/main ABBA at death.
-            synchronized (self) {
+            synchronized (FabroliaLocks.entityLock(self)) {
                 original.call(source);
             }
             return null;
@@ -662,19 +682,38 @@ public abstract class ServerPlayerMixin extends Player implements
         if (!(Thread.currentThread() instanceof com.axalotl.fabrolia.common.regions.RegionWorkerThread)) {
             return original.call(level, source, damage);
         }
-        return com.axalotl.fabrolia.common.regions.ForeignEntityEffects.apply(level,
-                (ServerPlayer) (Object) this, "damage to a distant player",
+        return ForeignEntityEffects.apply((ServerPlayer) (Object) this, "damage to a distant player",
                 () -> original.call(level, source, damage));
+    }
+
+    /** A game mode change that another island's tick makes: it moves the camera and ends the ride. */
+    @WrapMethod(method = "setGameMode")
+    private boolean fabrolia$gameModeFromAnotherIsland(GameType mode, Operation<Boolean> original) {
+        if (ForeignEntityEffects.isForeign((ServerPlayer) (Object) this)) {
+            return IslandMainCall.call("a game mode change", () -> original.call(mode), () -> false);
+        }
+        return original.call(mode);
     }
 
     @WrapMethod(method = "startRiding(Lnet/minecraft/world/entity/Entity;ZZ)Z")
     private boolean fabrolia$publishMountedCamera(Entity vehicle, boolean force,
                                                  boolean sendEventAndTriggers, Operation<Boolean> original) {
-        return fabrolia$withPlayerLifecycleLease(
+        if (ForeignEntityEffects.eitherForeign((ServerPlayer) (Object) this, vehicle)) {
+            return IslandMainCall.call("a ride",
+                    () -> fabrolia$rideUnderLease(vehicle, force, sendEventAndTriggers, original), () -> false);
+        }
+        return fabrolia$rideUnderLease(vehicle, force, sendEventAndTriggers, original);
+    }
+
+    @org.spongepowered.asm.mixin.Unique
+    private boolean fabrolia$rideUnderLease(Entity vehicle, boolean force,
+                                            boolean sendEventAndTriggers, Operation<Boolean> original) {
+        // No answer yet when Main makes the change after this island's tick.
+        return Boolean.TRUE.equals(fabrolia$withPlayerLifecycleLease(
                 com.axalotl.fabrolia.common.regions.RegionalPlayerEntityTicksV2
                         .LifecycleMutationKind.SOFT_HANDOFF,
                 new Entity[]{(Entity) (Object) this, vehicle},
-                () -> original.call(vehicle, force, sendEventAndTriggers));
+                () -> original.call(vehicle, force, sendEventAndTriggers)));
     }
 
     @WrapMethod(method = "removeVehicle()V")
@@ -696,6 +735,10 @@ public abstract class ServerPlayerMixin extends Player implements
         com.axalotl.fabrolia.common.regions.RegionalPlayerEntityTicksV2.LifecycleLeaseScope scope =
                 com.axalotl.fabrolia.common.regions.RegionalPlayerEntityTicksV2
                         .beginLifecycleMutation(kind, participants);
+        if (scope.belongsToMain()) {
+            return IslandMainCall.call("a change of another island's player",
+                    () -> fabrolia$withPlayerLifecycleLease(kind, participants, body), () -> null);
+        }
         // Vanilla's callers (packets, commands, the player's own tick) outlive another mod's exception.
         var outcome = new com.axalotl.fabrolia.common.regions.VanillaOutcome<T>();
         Throwable failure = null;
@@ -731,11 +774,29 @@ public abstract class ServerPlayerMixin extends Player implements
         return outcome.get();
     }
 
+    /**
+     * A teleport to another dimension changes the player lists and chunk views of both levels, which are
+     * Main's. Vanilla's own portals reach this on Main; a teleport that another mod starts in the
+     * player's tick or packet is handed to Main here.
+     */
+    @WrapMethod(method = "teleport(Lnet/minecraft/world/level/portal/TeleportTransition;)"
+            + "Lnet/minecraft/server/level/ServerPlayer;")
+    private ServerPlayer fabrolia$teleportPlayer(
+            net.minecraft.world.level.portal.TeleportTransition transition,
+            Operation<ServerPlayer> original) {
+        ServerPlayer self = (ServerPlayer) (Object) this;
+        if (IslandMainCall.inIslandTick()
+                && (transition.newLevel() != self.level() || ForeignEntityEffects.isForeign(self))) {
+            return IslandMainCall.call("a player's teleport",
+                    () -> fabrolia$markPlayerDimensionTransition(transition, original), () -> self);
+        }
+        return fabrolia$markPlayerDimensionTransition(transition, original);
+    }
+
     /** Publish the exact cross-dimension lifecycle window to region entities.
      * Identity-keyed synchronized membership supplies the happens-before edge
      * that the player's plain removal/death fields do not provide. */
-    @WrapMethod(method = "teleport(Lnet/minecraft/world/level/portal/TeleportTransition;)"
-            + "Lnet/minecraft/server/level/ServerPlayer;")
+    @org.spongepowered.asm.mixin.Unique
     private ServerPlayer fabrolia$markPlayerDimensionTransition(
             net.minecraft.world.level.portal.TeleportTransition transition,
             Operation<ServerPlayer> original) {

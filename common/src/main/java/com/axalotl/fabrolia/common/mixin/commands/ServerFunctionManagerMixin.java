@@ -7,6 +7,7 @@ import com.axalotl.fabrolia.common.regions.FunctionPartition;
 import com.axalotl.fabrolia.common.regions.FunctionTickTagAccess;
 import com.axalotl.fabrolia.common.regions.IslandFunctionHead;
 import com.axalotl.fabrolia.common.regions.IslandFunctionScope;
+import com.axalotl.fabrolia.common.regions.IslandMainCall;
 import com.axalotl.fabrolia.common.regions.RegionScheduler;
 import com.axalotl.fabrolia.common.regions.RegionWorkerThread;
 import com.axalotl.fabrolia.common.regions.FailStops;
@@ -47,7 +48,8 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
  * Main runs only their remainder partition, without a fence, and only
  * Main-resident roots ask the tick-head window for the global fence. On a
  * region worker (C3) only plan-proven owner-local bodies run, inside their
- * partition's ownership guards; anything else is a fail-stop.
+ * partition's ownership guards. Main runs any other function that a mod calls
+ * there ({@link IslandMainCall}); inside an owner-local pass it is a fail-stop.
  */
 @Mixin(ServerFunctionManager.class)
 public abstract class ServerFunctionManagerMixin implements FunctionTickTagAccess {
@@ -327,7 +329,7 @@ public abstract class ServerFunctionManagerMixin implements FunctionTickTagAcces
             // C3 (also for C2 owner-local rewards): a worker runs only a body the
             // exact active plan proves owner-local, under the live-generation
             // lease and inside its partition's ownership guards. Anything else
-            // would run unfenced next to live islands: fail-stop.
+            // would run unfenced next to live islands.
             boolean ran = FunctionAnalyzer.withExactOwnerLocalProof(
                     server.getFunctions(), function, proven -> {
                         if (!proven) return false;
@@ -337,7 +339,9 @@ public abstract class ServerFunctionManagerMixin implements FunctionTickTagAcces
                                 .runSuccessBodyIfHealthy(() -> original.call(function, source)));
                         return true;
                     });
-            if (!ran) {
+            if (!ran && IslandFunctionScope.current() == null && IslandMainCall.inIslandTick()) {
+                IslandMainCall.run("a function", () -> original.call(function, source));
+            } else if (!ran) {
                 IslandCommands.publishAndPropagate(new IllegalStateException(
                         "function " + function.id() + " executed on region worker "
                                 + Thread.currentThread().getName()

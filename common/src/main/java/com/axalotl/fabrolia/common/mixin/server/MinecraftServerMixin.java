@@ -1,6 +1,7 @@
 package com.axalotl.fabrolia.common.mixin.server;
 
 import com.axalotl.fabrolia.common.regions.IslandCommands;
+import com.axalotl.fabrolia.common.regions.IslandMainCall;
 import com.axalotl.fabrolia.common.regions.MainClock;
 import com.axalotl.fabrolia.common.regions.NetherPortalTransfers;
 import com.axalotl.fabrolia.common.regions.RconCommandFenceScope;
@@ -381,6 +382,16 @@ public class MinecraftServerMixin {
         RegionScheduler.runSuccessBodyIfHealthy(() -> original.call(instance));
     }
 
+    /** A save that another mod starts in an island's tick (a backup item, a border command). */
+    @WrapMethod(method = "saveEverything(ZZZ)Z")
+    private boolean fabrolia$saveFromIslandTick(boolean silent, boolean flush, boolean force,
+                                                Operation<Boolean> original) {
+        if (IslandMainCall.inIslandTick()) {
+            return IslandMainCall.call("a save", () -> original.call(silent, flush, force), () -> true);
+        }
+        return original.call(silent, flush, force);
+    }
+
     /**
      * Keep the all-island receipt through server-global SavedDataStorage
      * encoding and dirty-bit retirement, after the nested level saves return.
@@ -394,6 +405,10 @@ public class MinecraftServerMixin {
     private boolean fabrolia$quiesceIslandsForServerSave(
             boolean silent, boolean flush, boolean force,
             Operation<Boolean> original) {
+        if (IslandMainCall.inIslandTick()) {
+            return IslandMainCall.call("a save",
+                    () -> fabrolia$quiesceIslandsForServerSave(silent, flush, force, original), () -> true);
+        }
         net.minecraft.server.MinecraftServer self = (net.minecraft.server.MinecraftServer) (Object) this;
         if (com.axalotl.fabrolia.common.regions.ForeignThreadHandoff.isForeign(self)) {
             // A mod's own thread (backup, chat bridge, saveEverything): the fence is the server

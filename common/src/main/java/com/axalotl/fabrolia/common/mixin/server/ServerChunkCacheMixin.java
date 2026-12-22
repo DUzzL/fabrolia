@@ -61,6 +61,7 @@ import com.axalotl.fabrolia.common.regions.RegionGrid;
 import com.axalotl.fabrolia.common.regions.Region;
 import com.axalotl.fabrolia.common.regions.RegionWorkerThread;
 import com.axalotl.fabrolia.common.regions.IslandChunkPassAccess;
+import com.axalotl.fabrolia.common.regions.IslandMainCall;
 import com.axalotl.fabrolia.common.regions.NaturalSpawnChunks;
 import com.axalotl.fabrolia.common.regions.RegionalHolderLookup;
 import com.axalotl.fabrolia.common.regions.SpawnCapLanes;
@@ -96,6 +97,25 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
         // — see TicketStorageSyncMixin for the race this closes.
         ((com.axalotl.fabrolia.common.regions.TicketLockBind) this.ticketStorage)
                 .fabrolia$setTicketLock(this.chunkMap);
+    }
+
+    /** A mod that shows a player anew takes them out of the tracker and puts them back; Main keeps those views. */
+    @WrapMethod(method = "addEntity(Lnet/minecraft/world/entity/Entity;)V")
+    private void fabrolia$trackPlayerOnMain(Entity entity, Operation<Void> original) {
+        if (entity instanceof ServerPlayer && IslandMainCall.inIslandTick()) {
+            IslandMainCall.run("the tracking of a player", () -> original.call(entity));
+            return;
+        }
+        original.call(entity);
+    }
+
+    @WrapMethod(method = "removeEntity(Lnet/minecraft/world/entity/Entity;)V")
+    private void fabrolia$untrackPlayerOnMain(Entity entity, Operation<Void> original) {
+        if (entity instanceof ServerPlayer && IslandMainCall.inIslandTick()) {
+            IslandMainCall.run("the tracking of a player", () -> original.call(entity));
+            return;
+        }
+        original.call(entity);
     }
 
     /**
@@ -1395,6 +1415,10 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
      *  is off (claims always free). */
     @WrapMethod(method = "save")
     private void fabrolia$quiesceIslandsForSave(boolean flush, Operation<Void> original) {
+        if (IslandMainCall.inIslandTick()) {
+            IslandMainCall.run("a save", () -> this.fabrolia$quiesceIslandsForSave(flush, original));
+            return;
+        }
         if (com.axalotl.fabrolia.common.regions.ForeignThreadHandoff.isForeign(this.level.getServer())) {
             // A mod's own thread: the level quiesce and its routed-batch pump are the server thread's.
             ServerChunkCache self = (ServerChunkCache) (Object) this;

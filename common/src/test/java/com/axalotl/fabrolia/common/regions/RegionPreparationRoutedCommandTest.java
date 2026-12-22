@@ -1385,7 +1385,7 @@ class RegionPreparationRoutedCommandTest {
     }
 
     /** One unit of {@code island} on the current worker (claim, unit time, domain), then {@code body}. */
-    private static void islandUnit(Fixture f, IslandRegistry.PIsland island, long unitGameTime,
+    static void islandUnit(Fixture f, IslandRegistry.PIsland island, long unitGameTime,
                                    AtomicReference<Throwable> failure, CountDownLatch done, Runnable body) {
         RegionWorkerThread worker = (RegionWorkerThread) Thread.currentThread();
         boolean claimed = false;
@@ -1931,7 +1931,7 @@ class RegionPreparationRoutedCommandTest {
         }
     }
 
-    private static final class Fixture implements AutoCloseable {
+    static final class Fixture implements AutoCloseable {
         final Thread main = Thread.currentThread();
         final RegionWorkerPool pool;
         final CountDownLatch published = new CountDownLatch(1);
@@ -2040,7 +2040,7 @@ class RegionPreparationRoutedCommandTest {
         return RegionWorkerPoolTestAccess.reserveExternalTask(pool, body);
     }
 
-    private static void await(CountDownLatch latch, String message) {
+    static void await(CountDownLatch latch, String message) {
         try {
             assertTrue(latch.await(2, TimeUnit.SECONDS), message);
         } catch (InterruptedException interrupted) {

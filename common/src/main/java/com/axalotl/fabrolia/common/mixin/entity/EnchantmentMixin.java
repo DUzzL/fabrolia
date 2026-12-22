@@ -30,7 +30,7 @@ public abstract class EnchantmentMixin {
                                                          int enchantmentLevel, EnchantedItemInUse item,
                                                          Entity target, Vec3 position,
                                                          Operation<Void> original) {
-        ForeignEntityEffects.apply(level, target, "enchantment effect on a distant entity", () -> {
+        ForeignEntityEffects.apply(target, "enchantment effect on a distant entity", () -> {
             original.call(effect, level, enchantmentLevel, item, target, position);
             return true;
         });

@@ -134,7 +134,7 @@ class CommandStateGrammarTest {
                 "src/main/java/com/axalotl/fabrolia/common/regions/IslandCommands.java"));
         int start = src.indexOf("public static boolean routeCommandBlock(");
         int local = src.indexOf("isIslandLocal(command, sourcePos, rs, d)", start);
-        int state = src.indexOf("CommandState.tryIslandInline(command, sourcePos, rs, d, original)", start);
+        int state = src.indexOf("CommandState.tryIslandInline(command, sourcePos, rs, d, proven)", start);
         int routed = src.indexOf("return routeAndPark(rs, owner, inv, original, \"routed command\")", start);
         assertTrue(start > 0 && local > start && state > local && routed > state);
     }

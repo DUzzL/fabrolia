@@ -635,6 +635,10 @@ public final class CommandState {
 
     // ------------------------------------------------------------------ readers
 
+    static boolean readByCurrentThread() {
+        return LOCK.getReadHoldCount() > 0;
+    }
+
     /** Runs {@code body} holding the read side (no-op when the feature is off). */
     public static void read(Runnable body) {
         if (!ENABLED) {

@@ -38,8 +38,8 @@ import java.util.Map;
  * </ul>
  * Without that route the worker branch of the function fence fail-stopped on the
  * first island tick (no save). A worker that is not its island's exclusive
- * coordinator (for example, a global-lane region) cannot
- * park for Main and keeps the fail-stop, with its venue named.
+ * coordinator (a parallel entity helper, a global-lane region) cannot park for
+ * Main, which then runs the function after this tick ({@link IslandMainCall}).
  */
 public final class EnchantmentFunctionRouting {
 
@@ -75,11 +75,7 @@ public final class EnchantmentFunctionRouting {
         }
         IslandRegistry.PIsland owner = IslandCommands.exclusiveCoordinatorIsland(level);
         if (owner == null) {
-            IslandCommands.publishAndPropagate(new IllegalStateException(
-                    "enchantment function " + function.id() + " is not proven owner-local and "
-                            + Thread.currentThread().getName()
-                            + " is not its island's exclusive coordinator (parallel entity helper"
-                            + " or global lane), so it cannot run on fenced Main at this point"));
+            IslandMainCall.run("an enchantment function", execute);
             return;
         }
         IslandCommands.routeFencedIslandBody(runtime, owner, "enchantment function " + function.id(), () -> {

@@ -68,7 +68,7 @@ final class FunctionReloadTransactionWiringTest {
         String commands = source("regions/IslandCommands.java");
         int lease = commands.indexOf("FunctionAnalyzer.withExactCurrentAnalysis(");
         int exact = commands.indexOf("FunctionAnalyzer.Exactness.EXACT", lease);
-        int vanilla = commands.indexOf("return original.getAsBoolean();", exact);
+        int vanilla = commands.indexOf("return proven.getAsBoolean();", exact);
         assertTrue(lease >= 0 && exact > lease && vanilla > exact,
                 "the exact local /function body must execute inside the read-lease callback");
         assertFalse(commands.contains("tickFunctionIslandOwner(")

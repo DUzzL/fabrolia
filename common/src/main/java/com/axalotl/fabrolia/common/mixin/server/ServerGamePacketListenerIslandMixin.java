@@ -2,12 +2,19 @@ package com.axalotl.fabrolia.common.mixin.server;
 
 import com.axalotl.fabrolia.common.regions.AsyncIslandPlayerTicks;
 import com.axalotl.fabrolia.common.regions.AsyncIslandListenerAccess;
+import com.axalotl.fabrolia.common.regions.ForeignEntityEffects;
+import com.axalotl.fabrolia.common.regions.IslandMainCall;
 import com.axalotl.fabrolia.common.regions.ReconfigurationDeparture;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import net.minecraft.network.DisconnectionDetails;
+import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.network.ServerGamePacketListenerImpl;
+import net.minecraft.world.entity.PositionMoveRotation;
+import net.minecraft.world.entity.Relative;
 import org.spongepowered.asm.mixin.Mixin;
+
+import java.util.Set;
 
 /**
  * Publishes the exact per-listener A5 session binding and owns physical disconnect
@@ -25,6 +32,9 @@ public abstract class ServerGamePacketListenerIslandMixin implements AsyncIsland
 
     @org.spongepowered.asm.mixin.Shadow
     private int tickCount;
+
+    @org.spongepowered.asm.mixin.Shadow
+    public ServerPlayer player;
 
     @org.spongepowered.asm.mixin.Unique
     private final java.util.concurrent.atomic.AtomicReference<AsyncIslandPlayerTicks.PlayerState>
@@ -70,6 +80,17 @@ public abstract class ServerGamePacketListenerIslandMixin implements AsyncIsland
                         .fabrolia$getServer(),
                 listener,
                 () -> original.call());
+    }
+
+    /** A mod's teleport from the tick of another island: it moves the player and this listener's anchor. */
+    @WrapMethod(method = "teleport(Lnet/minecraft/world/entity/PositionMoveRotation;Ljava/util/Set;)V")
+    private void fabrolia$teleportFromAnotherIsland(
+            PositionMoveRotation destination, Set<Relative> relatives, Operation<Void> original) {
+        if (ForeignEntityEffects.isForeign(this.player)) {
+            IslandMainCall.run("a player's teleport", () -> original.call(destination, relatives));
+            return;
+        }
+        original.call(destination, relatives);
     }
 
     /** {@link #tickCount} after each completed {@code tickPlayer}, readable from any thread. */

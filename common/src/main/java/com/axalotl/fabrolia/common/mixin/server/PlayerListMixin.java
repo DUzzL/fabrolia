@@ -1,5 +1,6 @@
 package com.axalotl.fabrolia.common.mixin.server;
 
+import com.axalotl.fabrolia.common.regions.IslandMainCall;
 import com.axalotl.fabrolia.common.regions.IslandRegistry;
 import com.axalotl.fabrolia.common.regions.RegionScheduler;
 import com.axalotl.fabrolia.common.regions.RegionizedServer;
@@ -59,6 +60,10 @@ public abstract class PlayerListMixin {
                         com.axalotl.fabrolia.common.regions.RegionalPlayerEntityTicksV2
                                 .LifecycleMutationKind.HARD_EXIT,
                         participants);
+        if (scope.belongsToMain()) {
+            return IslandMainCall.call("a change of another island's player",
+                    () -> fabrolia$withPlayerLifecycleLease(participants, body), () -> null);
+        }
         // Vanilla's callers (login, packets) disconnect one player for another mod's exception.
         var outcome = new com.axalotl.fabrolia.common.regions.VanillaOutcome<T>();
         Throwable failure = null;
@@ -91,6 +96,19 @@ public abstract class PlayerListMixin {
             + "Lnet/minecraft/server/level/ServerPlayer;"
             + "Lnet/minecraft/server/network/CommonListenerCookie;)V")
     private void fabrolia$leasePlayerSessionPublication(
+            net.minecraft.network.Connection connection, ServerPlayer player,
+            net.minecraft.server.network.CommonListenerCookie cookie,
+            Operation<Void> original) {
+        if (IslandMainCall.inIslandTick()) {
+            // A mod's fake player.
+            IslandMainCall.run("a player's join", () -> fabrolia$placeUnderLease(connection, player, cookie, original));
+            return;
+        }
+        fabrolia$placeUnderLease(connection, player, cookie, original);
+    }
+
+    @org.spongepowered.asm.mixin.Unique
+    private void fabrolia$placeUnderLease(
             net.minecraft.network.Connection connection, ServerPlayer player,
             net.minecraft.server.network.CommonListenerCookie cookie,
             Operation<Void> original) {
@@ -196,6 +214,15 @@ public abstract class PlayerListMixin {
     @WrapMethod(method = "remove(Lnet/minecraft/server/level/ServerPlayer;)V")
     private void fabrolia$onePlayerRemoval(
             ServerPlayer player, Operation<Void> original) {
+        if (IslandMainCall.inIslandTick()) {
+            IslandMainCall.run("a player's removal", () -> fabrolia$removeOnMain(player, original));
+            return;
+        }
+        fabrolia$removeOnMain(player, original);
+    }
+
+    @org.spongepowered.asm.mixin.Unique
+    private void fabrolia$removeOnMain(ServerPlayer player, Operation<Void> original) {
         if (!this.server.isSameThread()) {
             // PlayerList.remove is a Main-only exact lifecycle body. Returning
             // now and replaying it from a later TickTask would acknowledge the
@@ -315,6 +342,23 @@ public abstract class PlayerListMixin {
             ServerPlayer oldPlayer, boolean keepEverything,
             net.minecraft.world.entity.Entity.RemovalReason reason,
             Operation<ServerPlayer> original) {
+        if (IslandMainCall.inIslandTick()) {
+            // A mod's answer to a death. The respawn changes the player lists and chunk views of Main.
+            return IslandMainCall.call("a player's respawn", () -> {
+                ServerPlayer fresh = fabrolia$respawnUnderLease(oldPlayer, keepEverything, reason, original);
+                // Vanilla leaves this to the caller, who does it only after Main has gone on.
+                if (fresh.connection != null && fresh.connection.player == oldPlayer) fresh.connection.player = fresh;
+                return fresh;
+            }, () -> oldPlayer);
+        }
+        return fabrolia$respawnUnderLease(oldPlayer, keepEverything, reason, original);
+    }
+
+    @org.spongepowered.asm.mixin.Unique
+    private ServerPlayer fabrolia$respawnUnderLease(
+            ServerPlayer oldPlayer, boolean keepEverything,
+            net.minecraft.world.entity.Entity.RemovalReason reason,
+            Operation<ServerPlayer> original) {
         return fabrolia$withPlayerLifecycleLease(
                 new net.minecraft.world.entity.Entity[]{oldPlayer},
                 () -> original.call(oldPlayer, keepEverything, reason));
@@ -403,6 +447,10 @@ public abstract class PlayerListMixin {
      */
     @WrapMethod(method = "saveAll()V", require = 1, allow = 1)
     private void fabrolia$deferPlayerFileWrites(Operation<Void> original) {
+        if (IslandMainCall.inIslandTick()) {
+            IslandMainCall.run("a save", () -> fabrolia$deferPlayerFileWrites(original));
+            return;
+        }
         if (fabrolia$runOnMainForForeignThread("saveAll",
                 () -> ((PlayerList) (Object) this).saveAll())) {
             return;
@@ -493,6 +541,10 @@ public abstract class PlayerListMixin {
 
     @WrapMethod(method = "save(Lnet/minecraft/server/level/ServerPlayer;)V")
     private void fabrolia$ownerSafePlayerSave(ServerPlayer player, Operation<Void> original) {
+        if (IslandMainCall.inIslandTick()) {
+            IslandMainCall.run("a save", () -> fabrolia$ownerSafePlayerSave(player, original));
+            return;
+        }
         if (fabrolia$runOnMainForForeignThread("save",
                 () -> fabrolia$ownerSafePlayerSave(player, original))) {
             return;

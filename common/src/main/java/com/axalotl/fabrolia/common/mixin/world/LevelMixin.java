@@ -2,6 +2,8 @@ package com.axalotl.fabrolia.common.mixin.world;
 
 import com.axalotl.fabrolia.common.parallelised.utils.FabroliaRandomStriping;
 import com.axalotl.fabrolia.common.regions.FabroliaLocks;
+import com.axalotl.fabrolia.common.regions.IslandMainCall;
+import com.axalotl.fabrolia.common.regions.RegionAccessDetector;
 import com.axalotl.fabrolia.common.regions.RegionWorkerThread;
 import com.axalotl.fabrolia.common.regions.RemoteLinks;
 import com.axalotl.fabrolia.common.utils.ContainerQueryOwners;
@@ -77,7 +79,18 @@ public abstract class LevelMixin implements LevelAccessor, AutoCloseable,
                                          net.minecraft.world.level.block.state.BlockState state,
                                          int flags, int recursionLeft,
                                          org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable<Boolean> cir) {
-        com.axalotl.fabrolia.common.regions.RegionAccessDetector.onBlockWrite((Level) (Object) this, pos);
+        if (RegionAccessDetector.onBlockWrite((Level) (Object) this, pos)) {
+            BlockPos target = pos.immutable();
+            boolean[] later = new boolean[1];
+            boolean placed = IslandMainCall.call("a block write outside its island",
+                    () -> ((Level) (Object) this).setBlock(target, state, flags, recursionLeft), () -> {
+                        later[0] = true;
+                        return true;
+                    });
+            com.axalotl.fabrolia.common.regions.CrossRegionGuard.LAST_SETBLOCK_DEFERRED.set(later[0]);
+            cir.setReturnValue(placed);
+            return;
+        }
         // Cross-region containment: a worker writing a block state OUTSIDE its claimed
         // region (fire spread, plant growth, a contraption straddling the boundary) would
         // race a concurrent same-colour region two cells away — and even a distance-1

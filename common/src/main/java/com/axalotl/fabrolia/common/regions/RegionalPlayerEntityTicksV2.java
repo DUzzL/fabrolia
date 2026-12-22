@@ -320,6 +320,11 @@ public final class RegionalPlayerEntityTicksV2 {
             return new LifecycleLeaseScope(scope);
         }
 
+        /** True when nothing is leased: Main has to make the mutation ({@link IslandMainCall}). */
+        public boolean belongsToMain() {
+            return asyncScope == AsyncIslandPlayerLifecycle.Scope.FOR_MAIN;
+        }
+
         /** Return the shared first-wins body failure with cleanup only as context. */
         public Throwable finish(Throwable primary) {
             if (asyncScope == null) return primary;

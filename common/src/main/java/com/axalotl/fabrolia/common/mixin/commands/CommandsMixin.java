@@ -2,6 +2,8 @@ package com.axalotl.fabrolia.common.mixin.commands;
 
 import com.axalotl.fabrolia.common.regions.ConsoleCommandFenceScope;
 import com.axalotl.fabrolia.common.regions.IslandCommands;
+import com.axalotl.fabrolia.common.regions.IslandMainCall;
+import com.axalotl.fabrolia.common.regions.IslandModCommands;
 import com.axalotl.fabrolia.common.regions.PlayerCommandFenceScope;
 import com.axalotl.fabrolia.common.regions.RconCommandFenceScope;
 import com.axalotl.fabrolia.common.regions.RegionMainBlockingWaitGuard;
@@ -30,7 +32,8 @@ import java.util.concurrent.locks.LockSupport;
  * write into an in-flight island; quiesce every island for the duration of
  * the ONE dispatch (localized in time — never an ongoing barrier). Island
  * coordinator dispatches (the proven-local inline path) skip — they already
- * own their state. Nested dispatches (execute, functions) skip via the
+ * own their state; a command that another mod runs there goes to Main when it
+ * can reach beyond the island ({@link IslandModCommands}). Nested dispatches (execute, functions) skip via the
  * fenceWindowHeld reentrancy check.
  *
  * <p><b>Bounded fence (2026-07-17 deadlock redesign):</b> same discipline as
@@ -170,6 +173,10 @@ public abstract class CommandsMixin {
         }
         boolean cleanPlayerRoot = PlayerCommandFenceScope.claimParsedCommand(
                 source, parsed, command);
+        if (!IslandModCommands.runHere(source, parsed, command)) {
+            IslandMainCall.run("a command", () -> original.call(source, parsed, command));
+            return;
+        }
         if (Thread.currentThread() instanceof RegionWorkerThread
                 || IslandCommands.inRoutedBatch()
                 || !IslandCommands.requiresMainFence()) {

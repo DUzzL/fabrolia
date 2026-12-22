@@ -70,6 +70,8 @@ final class AsyncIslandPlayerLifecycle {
                 }
             }
             if (!ownerReentrant && !physicalMain) {
+                // Another mod reaches a player of another island: the caller hands the mutation to Main.
+                if (IslandMainCall.inIslandTick()) return Scope.FOR_MAIN;
                 throw new IllegalStateException(
                         "A5 player lifecycle mutation entered from neither physical Main nor the exact island owner");
             }
@@ -219,6 +221,8 @@ final class AsyncIslandPlayerLifecycle {
 
     static final class Scope {
         private static final Scope NOOP = new Scope(false, new ArrayList<>(), 0);
+        /** Holds nothing: the running region worker may not make this mutation ({@link IslandMainCall}). */
+        static final Scope FOR_MAIN = new Scope(false, new ArrayList<>(), 0);
 
         private final boolean releaseFence;
         private final ArrayList<AsyncIslandPlayerTicks.LifecycleBodyToken> bodyTokens;
@@ -234,7 +238,7 @@ final class AsyncIslandPlayerLifecycle {
         }
 
         Throwable finish(Throwable primary) {
-            if (this == NOOP) return primary;
+            if (this == NOOP || this == FOR_MAIN) return primary;
             if (closed) {
                 Throwable repeated = FailStops.mergeFailure(primary, new IllegalStateException(
                         "A5 player lifecycle scope closed twice"));

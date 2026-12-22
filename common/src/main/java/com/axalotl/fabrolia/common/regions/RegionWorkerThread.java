@@ -122,6 +122,9 @@ public final class RegionWorkerThread extends Thread {
     /** Ownership partition of the owner-local function body this thread is
      *  executing ({@link IslandFunctionScope}); thread-confined, null outside. */
     FunctionPartition functionScope;
+    /** Thread-confined: the command of the command block that this worker runs, until its dispatch. It is proven
+     *  for this island ({@link IslandCommands#routeCommandBlock}), unlike a command that a mod runs meanwhile. */
+    String provenCommand;
     /** Design 12: a command-state command runs inline on this worker (CommandState). */
     public boolean commandStateInline;
     /** FIX11 c2 (B1): depth of the island command-block run on this worker ({@link CommandState#islandRun}). */

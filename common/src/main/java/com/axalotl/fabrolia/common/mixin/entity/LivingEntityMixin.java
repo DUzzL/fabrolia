@@ -1,6 +1,9 @@
 package com.axalotl.fabrolia.common.mixin.entity;
 
 import com.axalotl.fabrolia.common.utils.EffectMap;
+import com.axalotl.fabrolia.common.regions.FabroliaLocks;
+import com.axalotl.fabrolia.common.regions.ForeignEntityEffects;
+import com.axalotl.fabrolia.common.regions.IslandMainCall;
 import com.axalotl.fabrolia.common.regions.RaidOwnership;
 import net.minecraft.server.level.ServerPlayer;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
@@ -75,19 +78,34 @@ public abstract class LivingEntityMixin extends Entity {
         super(type, world);
     }
 
+    /** Damage that the tick of another island deals, such as a mod that links the health of two mobs. */
+    @WrapMethod(method = "hurtServer")
+    private boolean fabrolia$damageFromAnotherIsland(ServerLevel level, DamageSource source, float damage,
+                                                    Operation<Boolean> original) {
+        if (ForeignEntityEffects.isForeign(this)) {
+            return IslandMainCall.call("damage to another island's entity",
+                    () -> original.call(level, source, damage), () -> false);
+        }
+        return original.call(level, source, damage);
+    }
+
     @WrapMethod(method = "die")
-    private synchronized void die(DamageSource source, Operation<Void> original) {
-        original.call(source);
+    private void die(DamageSource source, Operation<Void> original) {
+        synchronized (FabroliaLocks.entityLock(this)) {
+            original.call(source);
+        }
     }
 
     @WrapMethod(method = "dropFromLootTable(Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/world/damagesource/DamageSource;Z)V")
-    private synchronized void dropFromLootTable(ServerLevel level, DamageSource source, boolean playerKilled, Operation<Void> original) {
-        original.call(level, source, playerKilled);
+    private void dropFromLootTable(ServerLevel level, DamageSource source, boolean playerKilled, Operation<Void> original) {
+        synchronized (FabroliaLocks.entityLock(this)) {
+            original.call(level, source, playerKilled);
+        }
     }
 
     @WrapMethod(method = "knockback(DDDLnet/minecraft/world/damagesource/DamageSource;FZ)V")
     private void knockback(double power, double xd, double zd, DamageSource source, float verticalLimit, boolean strong, Operation<Void> original) {
-        synchronized (this.fabrolia$lock) {
+        synchronized (FabroliaLocks.entityLock(this.fabrolia$lock)) {
             original.call(power, xd, zd, source, verticalLimit, strong);
         }
     }
@@ -104,7 +122,7 @@ public abstract class LivingEntityMixin extends Entity {
 
     @Unique
     private void fabrolia$tickEffectsLocked(Operation<Void> original) {
-        synchronized (this.fabrolia$lock) {
+        synchronized (FabroliaLocks.entityLock(this.fabrolia$lock)) {
             original.call();
         }
     }
@@ -112,14 +130,14 @@ public abstract class LivingEntityMixin extends Entity {
 
     @WrapMethod(method = "addEffect(Lnet/minecraft/world/effect/MobEffectInstance;Lnet/minecraft/world/entity/Entity;)Z")
     private boolean addEffect(MobEffectInstance newEffect, Entity source, Operation<Boolean> original) {
-        synchronized (this.fabrolia$lock) {
+        synchronized (FabroliaLocks.entityLock(this.fabrolia$lock)) {
             return newEffect != null ? original.call(newEffect, source) : false;
         }
     }
 
     @WrapMethod(method = "removeEffect")
     private boolean removeEffect(Holder<MobEffect> effect, Operation<Boolean> original) {
-        synchronized (this.fabrolia$lock) {
+        synchronized (FabroliaLocks.entityLock(this.fabrolia$lock)) {
             return effect != null ? original.call(effect) : false;
         }
     }
@@ -131,7 +149,7 @@ public abstract class LivingEntityMixin extends Entity {
 
     @WrapMethod(method = "removeAllEffects")
     private boolean removeAllEffects(Operation<Boolean> original) {
-        synchronized (this.fabrolia$lock) {
+        synchronized (FabroliaLocks.entityLock(this.fabrolia$lock)) {
             return original.call();
         }
     }
@@ -139,7 +157,7 @@ public abstract class LivingEntityMixin extends Entity {
     @Redirect(method = "refreshDirtyAttributes", at = @At(value = "INVOKE", target = "Ljava/util/Set;iterator()Ljava/util/Iterator;"))
     private Iterator<AttributeInstance> snapshotIterator(Set<AttributeInstance> set) {
         Set<AttributeInstance> snapshot;
-        synchronized (this.fabrolia$lock) {
+        synchronized (FabroliaLocks.entityLock(this.fabrolia$lock)) {
             snapshot = new HashSet<>(set);
             set.clear();
         }

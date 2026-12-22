@@ -320,8 +320,11 @@ region tick on a worker thread, and several regions tick at the same time.
 
 - State kept once per server (a static map, a "currently inside this call" field) is used
   by several threads. Use a concurrent collection or a `ThreadLocal`.
-- A tick may change the blocks and entities around it. Work that belongs to a distant
-  chunk, or to the whole server, goes to the server thread with `MinecraftServer.execute`.
+- A tick may change the blocks and entities around it. A vanilla call that reaches farther (a
+  command, a teleport to another dimension, a respawn, damage to a distant mob, a block in
+  another region) runs on the server thread while the tick waits for it. The result is the
+  same as in vanilla, but every other region has to stop for it. If the work need not happen
+  at once, hand it over with `MinecraftServer.execute`.
 - Code in a server or level tick event runs on the server thread. To change a block or an
   entity of a region from there, hand the work to its owner with
   `FabroliaIslandApi.executeOnOwner`.

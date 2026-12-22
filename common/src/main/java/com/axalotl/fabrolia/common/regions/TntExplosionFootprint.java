@@ -4,6 +4,7 @@ import com.axalotl.fabrolia.common.mixin.entity.CreeperExplosionAccessor;
 import com.axalotl.fabrolia.common.mixin.entity.LargeFireballExplosionAccessor;
 import com.axalotl.fabrolia.common.mixin.entity.MinecartTntExplosionAccessor;
 import com.axalotl.fabrolia.common.mixin.entity.PrimedTntExplosionAccessor;
+import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.item.PrimedTnt;
 import net.minecraft.world.entity.monster.Creeper;
@@ -11,7 +12,7 @@ import net.minecraft.world.entity.projectile.hurtingprojectile.LargeFireball;
 import net.minecraft.world.entity.vehicle.minecart.MinecartTNT;
 import net.minecraft.world.phys.Vec3;
 
-/** Whole-tick admission for TNT whose blast can leave its exclusive island. */
+/** Whole-tick admission for TNT whose blast can leave its exclusive island, and for a mod's explosion. */
 public final class TntExplosionFootprint {
     private TntExplosionFootprint() {}
 
@@ -70,6 +71,14 @@ public final class TntExplosionFootprint {
         }
         Vec3 motion = entity.getDeltaMovement();
         return !ownsFootprint(runtime, owner, entity.getX(), entity.getZ(), motion.x, motion.z, power);
+    }
+
+    /** Whether the explosion that the running region worker is about to start reaches beyond its island. */
+    public static boolean leavesRunningIsland(ServerLevel level, double x, double z, float radius) {
+        if (!IslandMainCall.inIslandTick()) return false;
+        IslandRegistry.PIsland island = IslandMainCall.runningIsland();
+        return island != null && (island.domainLevel() != level
+                || !ownsFootprint(RegionScheduler.forLevel(level), island, x, z, 0, 0, radius));
     }
 
     /**

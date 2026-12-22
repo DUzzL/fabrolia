@@ -3,6 +3,9 @@ package com.axalotl.fabrolia.common.mixin.entity;
 import com.axalotl.fabrolia.common.ParallelProcessor;
 import com.axalotl.fabrolia.common.parallelised.utils.FabroliaTrackingDirtyFlag;
 import com.axalotl.fabrolia.common.regions.EntityTickLease;
+import com.axalotl.fabrolia.common.regions.FabroliaLocks;
+import com.axalotl.fabrolia.common.regions.ForeignEntityEffects;
+import com.axalotl.fabrolia.common.regions.IslandMainCall;
 import com.axalotl.fabrolia.common.regions.RegionScheduler;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
@@ -201,6 +204,10 @@ public abstract class EntityMixin implements ParallelProcessor.TickGuard, Region
         com.axalotl.fabrolia.common.regions.RegionalPlayerEntityTicksV2.LifecycleLeaseScope scope =
                 com.axalotl.fabrolia.common.regions.RegionalPlayerEntityTicksV2
                         .beginLifecycleMutation(kind, participants);
+        if (scope.belongsToMain()) {
+            return IslandMainCall.call("a change of another island's player",
+                    () -> fabrolia$withPlayerLifecycleLease(kind, participants, body), () -> null);
+        }
         // Vanilla's callers (packets, commands) outlive another mod's exception.
         var outcome = new com.axalotl.fabrolia.common.regions.VanillaOutcome<T>();
         Throwable failure = null;
@@ -328,11 +335,22 @@ public abstract class EntityMixin implements ParallelProcessor.TickGuard, Region
                                 + self + " reason=" + reason);
             }
         }
+        if ((reason == Entity.RemovalReason.KILLED || reason == Entity.RemovalReason.DISCARDED)
+                && !(self instanceof ServerPlayer) && ForeignEntityEffects.isForeign(self)) {
+            IslandMainCall.runNow("the removal of another island's entity",
+                    () -> fabrolia$removeUnderLease(self, reason, original));
+            return;
+        }
+        fabrolia$removeUnderLease(self, reason, original);
+    }
+
+    @Unique
+    private void fabrolia$removeUnderLease(Entity self, Entity.RemovalReason reason, Operation<Void> original) {
         fabrolia$withPlayerLifecycleLease(
                 com.axalotl.fabrolia.common.regions.RegionalPlayerEntityTicksV2
                         .LifecycleMutationKind.HARD_EXIT,
                 new Entity[]{self}, () -> {
-            synchronized (fabrolia$lock) {
+            synchronized (FabroliaLocks.entityLock(fabrolia$lock)) {
                 original.call(reason);
             }
             return null;
@@ -366,7 +384,7 @@ public abstract class EntityMixin implements ParallelProcessor.TickGuard, Region
                 com.axalotl.fabrolia.common.regions.RegionalPlayerEntityTicksV2
                         .LifecycleMutationKind.SOFT_HANDOFF,
                 participants, () -> {
-            synchronized (fabrolia$lock) {
+            synchronized (FabroliaLocks.entityLock(fabrolia$lock)) {
                 original.call(passenger);
             }
             return null;
@@ -381,7 +399,7 @@ public abstract class EntityMixin implements ParallelProcessor.TickGuard, Region
                 com.axalotl.fabrolia.common.regions.RegionalPlayerEntityTicksV2
                         .LifecycleMutationKind.SOFT_HANDOFF,
                 participants, () -> {
-            synchronized (fabrolia$lock) {
+            synchronized (FabroliaLocks.entityLock(fabrolia$lock)) {
                 original.call(passenger);
             }
             return null;
@@ -395,7 +413,7 @@ public abstract class EntityMixin implements ParallelProcessor.TickGuard, Region
                 com.axalotl.fabrolia.common.regions.RegionalPlayerEntityTicksV2
                         .LifecycleMutationKind.SOFT_HANDOFF,
                 new Entity[]{self}, () -> {
-            synchronized (fabrolia$lock) {
+            synchronized (FabroliaLocks.entityLock(fabrolia$lock)) {
                 original.call();
             }
             return null;
@@ -404,16 +422,52 @@ public abstract class EntityMixin implements ParallelProcessor.TickGuard, Region
 
     @WrapMethod(method = "startRiding(Lnet/minecraft/world/entity/Entity;ZZ)Z")
     private boolean startRiding(Entity entityToRide, boolean force, boolean sendEventAndTriggers, Operation<Boolean> original) {
+        if (ForeignEntityEffects.eitherForeign((Entity) (Object) this, entityToRide)) {
+            return IslandMainCall.call("a ride",
+                    () -> fabrolia$rideUnderLease(entityToRide, force, sendEventAndTriggers, original), () -> false);
+        }
+        return fabrolia$rideUnderLease(entityToRide, force, sendEventAndTriggers, original);
+    }
+
+    @Unique
+    private boolean fabrolia$rideUnderLease(Entity entityToRide, boolean force, boolean sendEventAndTriggers,
+                                            Operation<Boolean> original) {
         Entity self = (Entity) (Object) this;
         Entity[] participants = new Entity[]{self, entityToRide};
-        return fabrolia$withPlayerLifecycleLease(
+        // No answer yet when Main makes the change after this island's tick.
+        return Boolean.TRUE.equals(fabrolia$withPlayerLifecycleLease(
                 com.axalotl.fabrolia.common.regions.RegionalPlayerEntityTicksV2
                         .LifecycleMutationKind.SOFT_HANDOFF,
                 participants, () -> {
-            synchronized (fabrolia$lock) {
+            synchronized (FabroliaLocks.entityLock(fabrolia$lock)) {
                 return original.call(entityToRide, force, sendEventAndTriggers);
             }
-        });
+        }));
+    }
+
+    /**
+     * An entity of another island is moved by Main. So is a vehicle that leaves the dimension with a
+     * player aboard: its passengers go first, each in a teleport of its own, and mount the copy there.
+     */
+    @WrapMethod(method = "teleport(Lnet/minecraft/world/level/portal/TeleportTransition;)"
+            + "Lnet/minecraft/world/entity/Entity;")
+    private Entity fabrolia$teleportOnMain(net.minecraft.world.level.portal.TeleportTransition transition,
+                                           Operation<Entity> original) {
+        Entity self = (Entity) (Object) this;
+        if (IslandMainCall.inIslandTick() && (ForeignEntityEffects.isForeign(self)
+                || transition.newLevel() != self.level() && ForeignEntityEffects.carriesPlayer(self))) {
+            return IslandMainCall.call("an entity's teleport", () -> original.call(transition), () -> null);
+        }
+        return original.call(transition);
+    }
+
+    @WrapMethod(method = "teleportTo(DDD)V")
+    private void fabrolia$moveOnMain(double x, double y, double z, Operation<Void> original) {
+        if (ForeignEntityEffects.isForeign((Entity) (Object) this)) {
+            IslandMainCall.run("an entity's teleport", () -> original.call(x, y, z));
+            return;
+        }
+        original.call(x, y, z);
     }
 
     /**
@@ -452,7 +506,7 @@ public abstract class EntityMixin implements ParallelProcessor.TickGuard, Region
                 com.axalotl.fabrolia.common.regions.RegionalPlayerEntityTicksV2
                         .LifecycleMutationKind.SOFT_HANDOFF,
                 participants, () -> {
-            synchronized (fabrolia$lock) {
+            synchronized (FabroliaLocks.entityLock(fabrolia$lock)) {
                 original.call();
             }
             return null;

@@ -263,6 +263,10 @@ public final class FunctionAnalyzer {
         T run(boolean proven);
     }
 
+    static boolean leasedByCurrentThread() {
+        return LIVE_GENERATION.getReadHoldCount() > 0;
+    }
+
     /**
      * C3: {@code function} is the manager's current object for its id and the
      * active plan proves its whole closure owner-local. The callback (which

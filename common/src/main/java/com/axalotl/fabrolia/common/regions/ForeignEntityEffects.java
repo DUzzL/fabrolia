@@ -1,10 +1,12 @@
 package com.axalotl.fabrolia.common.regions;
 
 import com.axalotl.fabrolia.common.ParallelProcessor;
+import com.axalotl.fabrolia.common.mixin.entity.EntityLevelCallbackAccessor;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.entity.Entity;
+import net.minecraft.world.level.entity.EntityInLevelCallback;
 
 import java.util.function.BooleanSupplier;
 
@@ -15,61 +17,77 @@ import java.util.function.BooleanSupplier;
  * arrow was in the air. Run here, it would write a player whom another worker ticks, and a lethal
  * hit stopped the server (a death is a lifecycle change of its owner).
  *
- * <p>The island's coordinator parks at this point of its tick and Main runs the effect under the
- * all-island fence, so that the order and the result are vanilla's ({@link EnchantmentFunctionRouting}
- * does the same for functions). A parallel entity helper cannot park. There the effect runs on
- * Main after this island tick and reports no result.
+ * <p>Main has the effect at this point of the island's tick ({@link IslandMainCall}), so that the order
+ * and the result are vanilla's.
  */
 public final class ForeignEntityEffects {
 
     private ForeignEntityEffects() {
     }
 
+    /** @return the effect's result; {@code false} where it had to wait until the island tick is over */
+    public static boolean apply(Entity target, String label, BooleanSupplier effect) {
+        if (Thread.currentThread() instanceof RegionWorkerThread) {
+            return isForeign(target)
+                    ? IslandMainCall.call(label, effect::getAsBoolean, () -> false) : effect.getAsBoolean();
+        }
+        if (mainMayChange(target)) return effect.getAsBoolean();
+        boolean[] result = new boolean[1];
+        AsyncIslandPlayerTicks.runFencedMainMutation(label, () -> result[0] = effect.getAsBoolean());
+        return result[0];
+    }
+
     /**
-     * @param level the level whose tick has the effect
-     * @return the effect's result; {@code false} where it had to be left to Main
+     * Whether the running region worker must not change {@code target} itself: another island ticks it, or
+     * Main does while this island cannot hold it. False on every other thread, in the lockstep mode and
+     * for an entity that no level has published.
      */
-    public static boolean apply(ServerLevel level, Entity target, String label, BooleanSupplier effect) {
-        if (mayChange(target)) return effect.getAsBoolean();
-        if (!(Thread.currentThread() instanceof RegionWorkerThread)) {
-            boolean[] result = new boolean[1];
-            AsyncIslandPlayerTicks.runFencedMainMutation(label, () -> result[0] = effect.getAsBoolean());
-            return result[0];
+    public static boolean isForeign(Entity target) {
+        if (!(Thread.currentThread() instanceof RegionWorkerThread worker) || !IslandMainCall.inIslandTick()
+                || !(target.level() instanceof ServerLevel level)) return false;
+        // Its own tick goes on here, also after it moved to another island or dimension.
+        if (target instanceof ParallelProcessor.TickGuard guard
+                && guard.fabrolia$tickLease().get() == worker) return false;
+        if (target instanceof ServerPlayer player) {
+            if (AsyncIslandPlayerLifecycle.participatesInLifecycle(player)) {
+                return !AsyncIslandPlayerTicks.ownsLifecycleMutation(player);
+            }
+        } else if (target instanceof EntityLevelCallbackAccessor published
+                && published.fabrolia$getLevelCallback() == EntityInLevelCallback.NULL) {
+            return false;
         }
-        RegionizedServer runtime = RegionScheduler.forLevel(level);
-        IslandRegistry.PIsland coordinator = runtime == null
-                ? null : IslandCommands.exclusiveCoordinatorIsland(level);
-        if (coordinator != null) {
-            return IslandCommands.routeFencedIslandBody(runtime, coordinator, label, () -> {
-                boolean[] result = new boolean[1];
-                IslandFunctionScope.runUnscoped(() -> result[0] = effect.getAsBoolean());
-                return result[0];
-            });
+        IslandRegistry.PIsland island = IslandMainCall.runningIsland();
+        IslandRegistry.PIsland owner = ownerOf(RegionScheduler.forLevel(level), target);
+        // Main waits for a worker of the global domain, so only the islands' entities are out of its reach.
+        if (island == null) return owner != null;
+        return island.domainLevel() != level || owner != island && !CopperIslandClaims.ownsExtra(owner, island);
+    }
+
+    /** {@link #isForeign} for a ride: it changes both entities. */
+    public static boolean eitherForeign(Entity rider, Entity vehicle) {
+        return isForeign(rider) || vehicle != null && isForeign(vehicle);
+    }
+
+    public static boolean carriesPlayer(Entity vehicle) {
+        for (Entity passenger : vehicle.getPassengers()) {
+            if (passenger instanceof ServerPlayer || carriesPlayer(passenger)) return true;
         }
-        RegionScheduler.enqueueMainOnlyLater(
-                () -> AsyncIslandPlayerTicks.runFencedMainMutation(label, effect::getAsBoolean));
         return false;
     }
 
-    /** Whether the running thread may change {@code target} now. Other threads than Main and the
-     * region workers (a client's, a chunk worker's) keep vanilla's call. */
-    static boolean mayChange(Entity target) {
+    /** The island whose tick list holds the entity: its index, which follows its position at the next tick. */
+    private static IslandRegistry.PIsland ownerOf(RegionizedServer runtime, Entity target) {
+        if (runtime == null) return null;
+        long key = target instanceof RegionKeyed keyed ? keyed.fabrolia$getRegionKey() : RegionKeyed.NO_REGION;
+        return key == RegionKeyed.NO_REGION
+                ? runtime.islandOwnerOfChunk(target.chunkPosition().pack()) : runtime.islandOwnerOfCell(key);
+    }
+
+    /** Other threads than Main (a client's, a chunk worker's) keep vanilla's call. */
+    private static boolean mainMayChange(Entity target) {
         if (!RegionScheduler.asyncLive() || !(target.level() instanceof ServerLevel level)) return true;
-        RegionizedServer runtime = RegionScheduler.forLevel(level);
-        if (Thread.currentThread() instanceof RegionWorkerThread worker) {
-            EpochDomain domain = worker.currentDomain;
-            if (domain == null && worker.currentRegion != null) domain = worker.currentRegion.domain;
-            IslandRegistry.PIsland island = domain == null ? null : domain.owner;
-            // The lockstep pass has no islands; nothing else ticks beside it.
-            if (island == null) return true;
-            if (target instanceof ServerPlayer player
-                    && AsyncIslandPlayerLifecycle.participatesInLifecycle(player)
-                    && !AsyncIslandPlayerTicks.ownsLifecycleMutation(player)) return false;
-            if (runtime == null || island.domainLevel() != level) return false;
-            IslandRegistry.PIsland owner = runtime.islandOwnerOfChunk(target.chunkPosition().pack());
-            return owner == island || owner != null && CopperIslandClaims.ownsExtra(owner, island);
-        }
         MinecraftServer server = ParallelProcessor.getServer();
+        RegionizedServer runtime = RegionScheduler.forLevel(level);
         if (server == null || !RegionalPlayerEntityTicksV2.isPhysicalServerThread(server)
                 || runtime == null || IslandCommands.fenceWindowHeld()) return true;
         IslandRegistry.PIsland owner = runtime.islandOwnerOfChunk(target.chunkPosition().pack());

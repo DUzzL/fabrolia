@@ -602,6 +602,9 @@ public final class IslandRegistry {
          */
         public final Object itemTickLane = new Object();
 
+        /** The coordinator's {@link FabroliaLocks#tickLockOr} monitor while it holds no region. */
+        final Object tickLock = new Object();
+
         /** A8: this island's coordinator is PARKED waiting for a routed
          *  command result (IslandCommands). While true the island is exactly
          *  as quiescent as a fence-claimed one — command fences treat it as

@@ -34,9 +34,7 @@ public class ProjectileEntityMixin {
         // enchantment effects) runs after this monitor is released, still before
         // the spawn returns: a run_function body that is not owner-local parks the
         // island coordinator until fenced Main ran it (EnchantmentFunctionRouting),
-        // and outside a region this monitor is the fallback every coordinator and
-        // Main share, so parking inside it would keep another island from reaching
-        // the fence.
+        // and a parked coordinator should hold no monitor it can do without.
         Runnable[] deferred = new Runnable[1];
         T spawned = ScopedValue.where(fabrolia$deferredOnSpawned, deferred).call(() -> {
             synchronized (FabroliaLocks.tickLockOr(lock)) {

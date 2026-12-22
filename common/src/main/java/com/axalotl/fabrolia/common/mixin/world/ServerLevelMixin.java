@@ -65,7 +65,9 @@ import com.axalotl.fabrolia.common.utils.SpawnFutureTaker;
 import com.axalotl.fabrolia.common.regions.FabroliaLocks;
 import com.axalotl.fabrolia.common.regions.FailStops;
 import com.axalotl.fabrolia.common.regions.FlatEntityTickListAccess;
+import com.axalotl.fabrolia.common.regions.IslandMainCall;
 import com.axalotl.fabrolia.common.regions.RegionizedServer;
+import com.axalotl.fabrolia.common.regions.TntExplosionFootprint;
 
 @SuppressWarnings("all")
 @Mixin(value = ServerLevel.class, priority = 1500)
@@ -1017,6 +1019,11 @@ public abstract class ServerLevelMixin extends Level implements WorldGenLevel,
     private void fabrolia$quiesceIslandsForLevelSave(net.minecraft.util.ProgressListener listener,
                                                      boolean flush, boolean skipSave,
                                                      Operation<Void> original) {
+        if (IslandMainCall.inIslandTick()) {
+            IslandMainCall.run("a save",
+                    () -> this.fabrolia$quiesceIslandsForLevelSave(listener, flush, skipSave, original));
+            return;
+        }
         net.minecraft.server.level.ServerLevel selfLevel = (net.minecraft.server.level.ServerLevel) (Object) this;
         if (com.axalotl.fabrolia.common.regions.ForeignThreadHandoff.isForeign(selfLevel.getServer())) {
             // A mod's own thread: the level quiesce and its routed-batch pump are the server thread's.
@@ -1175,6 +1182,13 @@ public abstract class ServerLevelMixin extends Level implements WorldGenLevel,
             Holder<SoundEvent> explosionSound,
             Operation<Void> original
     ) {
+        if (TntExplosionFootprint.leavesRunningIsland(this.getLevel(), x, z, radius)) {
+            // A mod's explosion at a linked block or player, or a very large one.
+            IslandMainCall.run("an explosion", () -> this.createExplosion(source, damageSource, damageCalculator,
+                    x, y, z, radius, fire, explosionInteraction, smallExplosionParticles, largeExplosionParticles,
+                    particleInfo, explosionSound, original));
+            return;
+        }
         synchronized (FabroliaLocks.tickLockOr(this.fabrolia$explosionLock)) {
             FabroliaNavigationBatch navigationState = (Object) this instanceof FabroliaNavigationBatch batch
                     ? batch : null;

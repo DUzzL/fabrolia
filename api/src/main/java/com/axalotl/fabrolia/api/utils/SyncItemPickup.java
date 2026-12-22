@@ -5,7 +5,9 @@ import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.ExperienceOrb;
 import net.minecraft.world.entity.item.ItemEntity;
 
+import java.util.Objects;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.BooleanSupplier;
 
 /**
  * Exact-identity ownership for item intake and consumable simulation. No region
@@ -22,28 +24,55 @@ public class SyncItemPickup {
         Guard fabrolia$consumptionGuard();
     }
 
+    private static volatile BooleanSupplier borrower = () -> false;
+
+    /**
+     * @param runsForHolder true while the current thread runs a body for a thread that waits for it. The
+     *     waiting thread may stand inside a guard; its helper then enters the guard as that thread would.
+     */
+    public static void borrowGuardsWhen(BooleanSupplier runsForHolder) {
+        borrower = Objects.requireNonNull(runsForHolder);
+    }
+
     /** Stable per-entity ownership; consumption is distinct from a reentrant tick. */
     public static final class Guard extends ReentrantLock {
         private int consumptionDepth;
+        /** Entries of the helper ({@link #borrowGuardsWhen}) while another thread holds the lock. */
+        private int borrowed;
 
         public void enterActivity() {
-            lock();
+            enter();
         }
 
         public void exitActivity() {
-            unlock();
+            exit();
         }
 
         public void enterConsumption() {
-            lock();
+            enter();
             consumptionDepth++;
         }
 
         public void exitConsumption() {
-            if (!isHeldByCurrentThread() || consumptionDepth == 0)
+            if (!enteredHere() || consumptionDepth == 0)
                 throw new IllegalMonitorStateException("Consumable guard is not consuming");
             consumptionDepth--;
-            unlock();
+            exit();
+        }
+
+        private void enter() {
+            if (tryLock()) return;
+            if (borrower.getAsBoolean()) borrowed++;
+            else lock();
+        }
+
+        private void exit() {
+            if (isHeldByCurrentThread() || borrowed == 0) unlock();
+            else borrowed--;
+        }
+
+        private boolean enteredHere() {
+            return isHeldByCurrentThread() || borrowed != 0 && borrower.getAsBoolean();
         }
 
         /** An own tick may reserve; even an own native consumer may not. */
@@ -61,7 +90,7 @@ public class SyncItemPickup {
         }
 
         public boolean consumingOnCurrentThread() {
-            return isHeldByCurrentThread() && consumptionDepth != 0;
+            return enteredHere() && consumptionDepth != 0;
         }
     }
 
@@ -89,7 +118,7 @@ public class SyncItemPickup {
     /** Preparatory custody cannot revoke an already admitted tick or consumer. */
     public static boolean holdsUnreservedConsumption(Entity entity) {
         Guard guard = guard(entity);
-        return guard != null && guard.isHeldByCurrentThread()
+        return guard != null && guard.enteredHere()
                 && (!(entity instanceof PortalReservation reservation)
                     || !reservation.fabrolia$isPortalPending());
     }

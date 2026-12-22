@@ -8,6 +8,7 @@ import net.minecraft.world.entity.animal.pig.Pig;
 import net.minecraft.world.level.ChunkPos;
 import org.junit.jupiter.api.Test;
 
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -20,24 +21,26 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-/** {@link ForeignEntityEffects}: Thorns and post_attack effects on a shooter who has left the island. */
+/** {@link ForeignEntityEffects}: effects on an entity that another island ticks, such as a shooter who left. */
 final class ForeignEntityEffectsTest {
 
     @Test
     void anIslandChangesOnlyItsOwnEntities() throws Exception {
         onWorkerOfHome(true, (home, other) -> {
-            assertTrue(ForeignEntityEffects.mayChange(pig(home, 3)), "its own cell");
-            assertFalse(ForeignEntityEffects.mayChange(pig(home, 8 * 20 + 3)), "another island of the level");
-            assertFalse(ForeignEntityEffects.mayChange(pig(home, 8 * 40)), "no island: Main may tick it");
-            assertFalse(ForeignEntityEffects.mayChange(pig(other, 3)), "the same cell in another dimension");
+            assertFalse(ForeignEntityEffects.isForeign(pig(home, 3)), "its own cell");
+            assertTrue(ForeignEntityEffects.isForeign(pig(home, 8 * 20 + 3)), "another island of the level");
+            assertTrue(ForeignEntityEffects.isForeign(pig(home, 8 * 40)), "no island: Main may tick it");
+            assertTrue(ForeignEntityEffects.isForeign(pig(other, 3)), "the same cell in another dimension");
+            assertTrue(ForeignEntityEffects.eitherForeign(pig(home, 3), pig(other, 3)), "a ride changes both");
+            assertFalse(ForeignEntityEffects.eitherForeign(pig(home, 3), null));
 
             boolean[] ran = new boolean[1];
-            assertTrue(ForeignEntityEffects.apply(home, pig(home, 3), "test", () -> ran[0] = true));
+            assertTrue(ForeignEntityEffects.apply(pig(home, 3), "test", () -> ran[0] = true));
             assertTrue(ran[0], "vanilla's place in the tick and its result");
             ran[0] = false;
             Throwable refused = null;
             try {
-                ForeignEntityEffects.apply(home, pig(home, 8 * 20 + 3), "test", () -> ran[0] = true);
+                ForeignEntityEffects.apply(pig(home, 8 * 20 + 3), "test", () -> ran[0] = true);
             } catch (IllegalStateException noPool) {
                 refused = noPool;
             }
@@ -50,37 +53,50 @@ final class ForeignEntityEffectsTest {
     @Test
     void theLockstepPassKeepsVanillasCall() throws Exception {
         onWorkerOfHome(false, (home, other) -> {
-            assertTrue(ForeignEntityEffects.mayChange(pig(home, 8 * 20 + 3)));
-            assertTrue(ForeignEntityEffects.mayChange(pig(other, 3)));
+            assertFalse(ForeignEntityEffects.isForeign(pig(home, 8 * 20 + 3)));
+            assertFalse(ForeignEntityEffects.isForeign(pig(other, 3)));
         });
     }
 
+    /** {@link IslandMainCallTest} runs the park itself. */
     @Test
-    void theCoordinatorParksAndMainRunsTheEffect() throws Exception {
+    void everyWayToChangeAnotherIslandsEntityAsksForMain() throws Exception {
         String apply = section(TestSources.fabroliaSource("common/regions/ForeignEntityEffects.java"),
-                "public static boolean apply(", "static boolean mayChange(");
-        int own = apply.indexOf("if (mayChange(target)) return effect.getAsBoolean();");
-        int route = apply.indexOf("return IslandCommands.routeFencedIslandBody(runtime, coordinator, label,");
-        int later = apply.indexOf("RegionScheduler.enqueueMainOnlyLater(");
-        assertTrue(own > 0 && route > own && later > route);
-        assertTrue(apply.contains("IslandCommands.exclusiveCoordinatorIsland(level)"));
+                "public static boolean apply(", "public static boolean isForeign(");
+        assertTrue(apply.contains("IslandMainCall.call(label, effect::getAsBoolean, () -> false)"));
 
         String mixins = TestSources.resourceOrThrow("fabrolia.common.mixins.json");
         assertTrue(mixins.contains("\"entity.EnchantmentMixin\""));
-        String enchantment = TestSources.fabroliaSource("common/mixin/entity/EnchantmentMixin.java");
-        assertTrue(enchantment.contains("ForeignEntityEffects.apply(level, target,"));
-        String damage = section(TestSources.fabroliaSource("common/mixin/server/ServerPlayerMixin.java"),
-                "private boolean fabrolia$damageFromAnotherIsland(", "\n    }\n");
-        assertTrue(damage.contains("ForeignEntityEffects.apply(level,"),
+        assertTrue(TestSources.fabroliaSource("common/mixin/entity/EnchantmentMixin.java")
+                .contains("ForeignEntityEffects.apply(target,"));
+        String player = TestSources.fabroliaSource("common/mixin/server/ServerPlayerMixin.java");
+        String living = TestSources.fabroliaSource("common/mixin/entity/LivingEntityMixin.java");
+        assertTrue(section(player, "private boolean fabrolia$damageFromAnotherIsland(", "\n    }\n")
+                        .contains("ForeignEntityEffects.apply("),
                 "a mod's answer to a hit reaches the same shooter without an enchantment");
+        assertForeignRoute(living, "boolean fabrolia$damageFromAnotherIsland(");
+        for (String wrap : List.of("boolean fabrolia$gameModeFromAnotherIsland(", "ServerPlayer fabrolia$teleportPlayer(",
+                "void fabrolia$publishNetherCameraLink(", "boolean fabrolia$publishMountedCamera(")) {
+            assertForeignRoute(player, wrap);
+        }
+        String entity = TestSources.fabroliaSource("common/mixin/entity/EntityMixin.java");
+        for (String wrap : List.of("Entity fabrolia$teleportOnMain(", "void fabrolia$moveOnMain(",
+                "void setRemoved(", "boolean startRiding(")) {
+            assertForeignRoute(entity, wrap);
+        }
     }
 
-    private interface Body {
+    private static void assertForeignRoute(String source, String wrap) {
+        String body = section(source, wrap, "\n    }\n");
+        assertTrue(body.contains("oreign(") && body.contains("IslandMainCall."), wrap);
+    }
+
+    interface Body {
         void run(ServerLevel home, ServerLevel other) throws Exception;
     }
 
     @SuppressWarnings("unchecked")
-    private static void onWorkerOfHome(boolean asyncLive, Body body) throws Exception {
+    static void onWorkerOfHome(boolean asyncLive, Body body) throws Exception {
         TickDomainsProductionPathTest.bootstrapMinecraft();
         ServerLevel home = TickDomainsProductionPathTest.TestLevel.alloc();
         ServerLevel other = TickDomainsProductionPathTest.TestLevel.alloc();

@@ -50,9 +50,9 @@ class EnchantmentFunctionRoutingTest {
         assertTrue(execute.contains("IslandFunctionScope.runUnscoped(execute)"),
                 "Main runs the vanilla call outside any owner-local scope");
         assertTrue(execute.contains("exclusiveCoordinatorIsland(level)"));
-        int failStop = execute.indexOf("IslandCommands.publishAndPropagate(");
-        assertTrue(failStop > proofEnd && failStop < route,
-                "a worker that cannot park for Main fail-stops instead of running the body unfenced");
+        int later = execute.indexOf("IslandMainCall.run(\"an enchantment function\", execute);");
+        assertTrue(later > proofEnd && later < route,
+                "a worker that cannot park leaves the body to Main instead of running it unfenced");
 
         String coordinator = section(TestSources.fabroliaSourceOrThrow("common/regions/IslandCommands.java"),
                 "static IslandRegistry.PIsland exclusiveCoordinatorIsland", "static boolean routeFencedIslandBody");

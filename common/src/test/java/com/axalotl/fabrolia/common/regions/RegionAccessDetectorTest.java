@@ -1,5 +1,7 @@
 package com.axalotl.fabrolia.common.regions;
 
+import com.axalotl.fabrolia.common.config.FabroliaConfig;
+import example.foreignmod.ForeignMod;
 import net.minecraft.core.BlockPos;
 import net.minecraft.server.level.ServerLevel;
 import org.junit.jupiter.api.Test;
@@ -11,6 +13,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.field;
 
 class RegionAccessDetectorTest {
@@ -80,6 +83,42 @@ class RegionAccessDetectorTest {
                     RegionAccessDetector.classify(trace, null, null, culprit), method);
             assertEquals("mixin 'othermod' at net.minecraft.server.level.ServerLevel." + method, culprit.toString());
         }
+    }
+
+    /** In vanilla a mod may write anywhere from any event of a tick; Main makes what the island may not. */
+    @Test
+    void mainMakesAModsWriteBeyondTheIsland() throws Exception {
+        boolean tripped = FabroliaConfig.asyncFailClosedTripped;
+        ForeignEntityEffectsTest.onWorkerOfHome(true, (home, other) -> {
+            RegionWorkerThread worker = (RegionWorkerThread) Thread.currentThread();
+            RegionizedServer runtime = RegionScheduler.forLevel(home);
+            runtime.asyncActive = true; // the other level may tick in lockstep
+            RegionGrid grid = runtime.regionizer().grid;
+            IslandRegistry.PIsland neighbour = runtime.islandOwnerOfCell(grid.keyFor(8 * 20, 0));
+            Region own = runtime.regionizer().regionForGridKey(grid.keyFor(0, 0));
+            own.domain = worker.currentDomain;
+            BlockPos inside = new BlockPos(3, 64, 3);
+            BlockPos island = new BlockPos(8 * 20 * 16, 64, 0);
+            BlockPos nowhere = new BlockPos(8 * 40 * 16, 64, 0);
+            for (Region claimed : new Region[]{null, own}) {
+                worker.currentRegion = claimed;
+                assertFalse(modWrites(home, inside));
+                assertTrue(modWrites(home, nowhere), "no chunk is loaded there");
+                assertTrue(modWrites(other, inside), "the same cell in another dimension");
+                runtime.regionizer().regionForGridKey(grid.keyFor(8 * 20, 0)).domain = neighbour.domain;
+                assertTrue(modWrites(home, island));
+                assertFalse(RegionAccessDetector.onBlockWrite(home, nowhere), "vanilla alone reads an empty chunk there");
+            }
+            worker.currentRegion = null;
+            worker.currentDomain.owner.haloCells.add(grid.keyFor(8, 0));
+            runtime.arrivalOwnerSnapshot().put(grid.keyFor(8, 0), worker.currentDomain);
+            assertFalse(modWrites(home, new BlockPos(8 * 16, 64, 0)), "the island's own halo without a region");
+        });
+        assertEquals(tripped, FabroliaConfig.asyncFailClosedTripped);
+    }
+
+    private static boolean modWrites(ServerLevel level, BlockPos pos) {
+        return ForeignMod.call(() -> RegionAccessDetector.onBlockWrite(level, pos));
     }
 
     /**

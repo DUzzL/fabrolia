@@ -1,5 +1,7 @@
 package com.axalotl.fabrolia.common.utils;
 
+import com.axalotl.fabrolia.common.regions.FabroliaLocks;
+
 import java.util.AbstractCollection;
 import java.util.AbstractMap;
 import java.util.AbstractSet;
@@ -37,6 +39,18 @@ public final class EffectMap<K, V> extends AbstractMap<K, V> implements Concurre
     private volatile Collection<V> values;
     private volatile Set<Entry<K, V>> entries;
 
+    /**
+     * The map itself, which is also the monitor of an entity's effect tick. Main does without it
+     * while it runs a body for an island that may be parked inside that tick.
+     */
+    private Object mutex() {
+        return FabroliaLocks.entityLock(this);
+    }
+
+    private boolean ownsMutex() {
+        return Thread.holdsLock(this) || FabroliaLocks.mainRunsForIsland();
+    }
+
     @Override public V get(Object key) { return backing.get(key); }
     @Override public V getOrDefault(Object key, V fallback) { return backing.getOrDefault(key, fallback); }
     @Override public boolean containsKey(Object key) { return backing.containsKey(key); }
@@ -46,90 +60,114 @@ public final class EffectMap<K, V> extends AbstractMap<K, V> implements Concurre
     @Override public void forEach(BiConsumer<? super K, ? super V> action) { backing.forEach(action); }
 
     @Override
-    public synchronized V put(K key, V value) {
-        V previous = backing.put(key, value);
-        if (previous == null) structuralRevision++;
-        return previous;
-    }
-
-    @Override
-    public synchronized V putIfAbsent(K key, V value) {
-        V previous = backing.putIfAbsent(key, value);
-        if (previous == null) structuralRevision++;
-        return previous;
-    }
-
-    @Override
-    public synchronized V remove(Object key) {
-        V previous = backing.remove(key);
-        if (previous != null) structuralRevision++;
-        return previous;
-    }
-
-    @Override
-    public synchronized boolean remove(Object key, Object value) {
-        boolean removed = backing.remove(key, value);
-        if (removed) structuralRevision++;
-        return removed;
-    }
-
-    @Override
-    public synchronized void clear() {
-        if (!backing.isEmpty()) {
-            backing.clear();
-            structuralRevision++;
+    public V put(K key, V value) {
+        synchronized (mutex()) {
+            V previous = backing.put(key, value);
+            if (previous == null) structuralRevision++;
+            return previous;
         }
     }
 
     @Override
-    public synchronized void putAll(Map<? extends K, ? extends V> source) {
-        for (Entry<? extends K, ? extends V> entry : source.entrySet()) {
-            put(entry.getKey(), entry.getValue());
-        }
-    }
-
-    @Override public synchronized V replace(K key, V value) { return backing.replace(key, value); }
-    @Override public synchronized boolean replace(K key, V oldValue, V newValue) {
-        return backing.replace(key, oldValue, newValue);
-    }
-
-    @Override
-    public synchronized V computeIfAbsent(K key, Function<? super K, ? extends V> function) {
-        boolean present = backing.containsKey(key);
-        try {
-            return backing.computeIfAbsent(key, function);
-        } finally {
-            recordPresenceChange(present, backing.containsKey(key));
+    public V putIfAbsent(K key, V value) {
+        synchronized (mutex()) {
+            V previous = backing.putIfAbsent(key, value);
+            if (previous == null) structuralRevision++;
+            return previous;
         }
     }
 
     @Override
-    public synchronized V computeIfPresent(K key, BiFunction<? super K, ? super V, ? extends V> function) {
-        boolean present = backing.containsKey(key);
-        try {
-            return backing.computeIfPresent(key, function);
-        } finally {
-            recordPresenceChange(present, backing.containsKey(key));
+    public V remove(Object key) {
+        synchronized (mutex()) {
+            V previous = backing.remove(key);
+            if (previous != null) structuralRevision++;
+            return previous;
         }
     }
 
     @Override
-    public synchronized V compute(K key, BiFunction<? super K, ? super V, ? extends V> function) {
-        boolean present = backing.containsKey(key);
-        try {
-            return backing.compute(key, function);
-        } finally {
-            recordPresenceChange(present, backing.containsKey(key));
+    public boolean remove(Object key, Object value) {
+        synchronized (mutex()) {
+            boolean removed = backing.remove(key, value);
+            if (removed) structuralRevision++;
+            return removed;
         }
     }
 
     @Override
-    public synchronized V merge(K key, V value, BiFunction<? super V, ? super V, ? extends V> function) {
-        boolean present = backing.containsKey(key);
-        try {
-            return backing.merge(key, value, function);
-        } finally {
-            recordPresenceChange(present, backing.containsKey(key));
+    public void clear() {
+        synchronized (mutex()) {
+            if (!backing.isEmpty()) {
+                backing.clear();
+                structuralRevision++;
+            }
+        }
+    }
+
+    @Override
+    public void putAll(Map<? extends K, ? extends V> source) {
+        synchronized (mutex()) {
+            for (Entry<? extends K, ? extends V> entry : source.entrySet()) {
+                put(entry.getKey(), entry.getValue());
+            }
+        }
+    }
+
+    @Override public V replace(K key, V value) {
+        synchronized (mutex()) { return backing.replace(key, value); }
+    }
+    @Override public boolean replace(K key, V oldValue, V newValue) {
+        synchronized (mutex()) {
+            return backing.replace(key, oldValue, newValue);
+        }
+    }
+
+    @Override
+    public V computeIfAbsent(K key, Function<? super K, ? extends V> function) {
+        synchronized (mutex()) {
+            boolean present = backing.containsKey(key);
+            try {
+                return backing.computeIfAbsent(key, function);
+            } finally {
+                recordPresenceChange(present, backing.containsKey(key));
+            }
+        }
+    }
+
+    @Override
+    public V computeIfPresent(K key, BiFunction<? super K, ? super V, ? extends V> function) {
+        synchronized (mutex()) {
+            boolean present = backing.containsKey(key);
+            try {
+                return backing.computeIfPresent(key, function);
+            } finally {
+                recordPresenceChange(present, backing.containsKey(key));
+            }
+        }
+    }
+
+    @Override
+    public V compute(K key, BiFunction<? super K, ? super V, ? extends V> function) {
+        synchronized (mutex()) {
+            boolean present = backing.containsKey(key);
+            try {
+                return backing.compute(key, function);
+            } finally {
+                recordPresenceChange(present, backing.containsKey(key));
+            }
+        }
+    }
+
+    @Override
+    public V merge(K key, V value, BiFunction<? super V, ? super V, ? extends V> function) {
+        synchronized (mutex()) {
+            boolean present = backing.containsKey(key);
+            try {
+                return backing.merge(key, value, function);
+            } finally {
+                recordPresenceChange(present, backing.containsKey(key));
+            }
         }
     }
 
@@ -138,8 +176,10 @@ public final class EffectMap<K, V> extends AbstractMap<K, V> implements Concurre
     }
 
     @Override
-    public synchronized void replaceAll(BiFunction<? super K, ? super V, ? extends V> function) {
-        backing.replaceAll(function);
+    public void replaceAll(BiFunction<? super K, ? super V, ? extends V> function) {
+        synchronized (mutex()) {
+            backing.replaceAll(function);
+        }
     }
 
     @Override public Set<K> keySet() {
@@ -159,7 +199,7 @@ public final class EffectMap<K, V> extends AbstractMap<K, V> implements Concurre
     }
 
     private abstract class GuardedIterator<T> implements Iterator<T> {
-        final boolean owned = Thread.holdsLock(EffectMap.this);
+        final boolean owned = ownsMutex();
         long expectedRevision = owned ? structuralRevision : 0;
         K lastKey;
         boolean removable;
@@ -169,7 +209,7 @@ public final class EffectMap<K, V> extends AbstractMap<K, V> implements Concurre
         }
 
         @Override public final void remove() {
-            synchronized (EffectMap.this) {
+            synchronized (mutex()) {
                 if (!removable) throw new IllegalStateException();
                 // HashMap.HashIterator.remove: a structural change since this
                 // cursor last synchronised throws and keeps the current key.
@@ -246,7 +286,7 @@ public final class EffectMap<K, V> extends AbstractMap<K, V> implements Concurre
         @Override public K getKey() { return key; }
         @Override public V getValue() { return value; }
         @Override public V setValue(V replacement) {
-            synchronized (EffectMap.this) {
+            synchronized (mutex()) {
                 EffectMap.this.put(key, replacement);
                 V previous = value;
                 value = replacement;
@@ -271,16 +311,16 @@ public final class EffectMap<K, V> extends AbstractMap<K, V> implements Concurre
         @Override public boolean add(K key) { throw new UnsupportedOperationException(); }
         @Override public boolean addAll(Collection<? extends K> source) { throw new UnsupportedOperationException(); }
         @Override public boolean removeAll(Collection<?> source) {
-            synchronized (EffectMap.this) { return super.removeAll(source); }
+            synchronized (mutex()) { return super.removeAll(source); }
         }
         @Override public boolean retainAll(Collection<?> source) {
-            synchronized (EffectMap.this) { return super.retainAll(source); }
+            synchronized (mutex()) { return super.retainAll(source); }
         }
         @Override public boolean removeIf(Predicate<? super K> filter) {
-            synchronized (EffectMap.this) { return super.removeIf(filter); }
+            synchronized (mutex()) { return super.removeIf(filter); }
         }
         @Override public Spliterator<K> spliterator() {
-            return Thread.holdsLock(EffectMap.this)
+            return ownsMutex()
                     ? Spliterators.spliteratorUnknownSize(iterator(), Spliterator.DISTINCT | Spliterator.NONNULL)
                     : backing.keySet().spliterator();
         }
@@ -296,17 +336,17 @@ public final class EffectMap<K, V> extends AbstractMap<K, V> implements Concurre
         @Override public boolean addAll(Collection<? extends V> source) { throw new UnsupportedOperationException(); }
         @Override public boolean remove(Object value) {
             if (value == null) return false;
-            synchronized (EffectMap.this) { return super.remove(value); }
+            synchronized (mutex()) { return super.remove(value); }
         }
         @Override public boolean removeAll(Collection<?> source) {
-            synchronized (EffectMap.this) { return super.removeAll(source); }
+            synchronized (mutex()) { return super.removeAll(source); }
         }
         @Override public boolean retainAll(Collection<?> source) {
-            synchronized (EffectMap.this) { return super.retainAll(source); }
+            synchronized (mutex()) { return super.retainAll(source); }
         }
         @Override public boolean removeIf(Predicate<? super V> filter) {
             Objects.requireNonNull(filter);
-            synchronized (EffectMap.this) {
+            synchronized (mutex()) {
                 boolean changed = false;
                 for (K key : backing.keySet()) {
                     V value = backing.get(key);
@@ -316,7 +356,7 @@ public final class EffectMap<K, V> extends AbstractMap<K, V> implements Concurre
             }
         }
         @Override public Spliterator<V> spliterator() {
-            return Thread.holdsLock(EffectMap.this)
+            return ownsMutex()
                     ? Spliterators.spliteratorUnknownSize(iterator(), Spliterator.NONNULL)
                     : backing.values().spliterator();
         }
@@ -340,21 +380,21 @@ public final class EffectMap<K, V> extends AbstractMap<K, V> implements Concurre
             return EffectMap.this.put(entry.getKey(), entry.getValue()) == null;
         }
         @Override public boolean addAll(Collection<? extends Entry<K, V>> source) {
-            synchronized (EffectMap.this) {
+            synchronized (mutex()) {
                 boolean changed = false;
                 for (Entry<K, V> entry : source) changed |= add(entry);
                 return changed;
             }
         }
         @Override public boolean removeAll(Collection<?> source) {
-            synchronized (EffectMap.this) { return super.removeAll(source); }
+            synchronized (mutex()) { return super.removeAll(source); }
         }
         @Override public boolean retainAll(Collection<?> source) {
-            synchronized (EffectMap.this) { return super.retainAll(source); }
+            synchronized (mutex()) { return super.retainAll(source); }
         }
         @Override public boolean removeIf(Predicate<? super Entry<K, V>> filter) {
             Objects.requireNonNull(filter);
-            synchronized (EffectMap.this) {
+            synchronized (mutex()) {
                 boolean changed = false;
                 for (K key : backing.keySet()) {
                     V value = backing.get(key);
@@ -366,7 +406,7 @@ public final class EffectMap<K, V> extends AbstractMap<K, V> implements Concurre
         }
         @Override public Spliterator<Entry<K, V>> spliterator() {
             int flags = Spliterator.DISTINCT | Spliterator.NONNULL;
-            if (!Thread.holdsLock(EffectMap.this)) flags |= Spliterator.CONCURRENT;
+            if (!ownsMutex()) flags |= Spliterator.CONCURRENT;
             return Spliterators.spliteratorUnknownSize(iterator(), flags);
         }
     }

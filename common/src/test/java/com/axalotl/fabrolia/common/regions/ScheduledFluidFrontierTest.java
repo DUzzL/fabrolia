@@ -80,8 +80,15 @@ class ScheduledFluidFrontierTest {
     @Test
     void directUnownedWriteStillFailsClosed() throws Exception {
         try (Fixture fixture = new Fixture(false)) {
-            fixture.run(() -> assertThrows(IllegalStateException.class,
-                    () -> RegionAccessDetector.onBlockWrite(fixture.level, fixture.tick.pos().east())));
+            fixture.run(() -> {
+                IllegalStateException refused = null;
+                try { // JUnit's assertThrows on the stack would be taken for a mod.
+                    RegionAccessDetector.onBlockWrite(fixture.level, fixture.tick.pos().east());
+                } catch (IllegalStateException defect) {
+                    refused = defect;
+                }
+                assertNotNull(refused);
+            });
             assertTrue(FabroliaConfig.asyncFailClosedTripped);
         }
     }

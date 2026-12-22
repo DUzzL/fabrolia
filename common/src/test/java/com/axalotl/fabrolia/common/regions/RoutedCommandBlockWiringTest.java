@@ -63,8 +63,9 @@ class RoutedCommandBlockWiringTest {
         String park = section(commands, "private static boolean routeAndPark",
                 "private static boolean parkCommandWaiterForGlobalFence");
         int capture = park.indexOf("long ownerTime = IslandClock.contextTime();");
-        int publish = park.indexOf("ROUTED.add(new RoutedCmd(inv, body, fut, null, ownerTime,");
-        assertTrue(capture >= 0 && publish > capture,
+        int command = park.indexOf("RoutedCmd command = new RoutedCmd(inv, body, fut, null, ownerTime,");
+        int publish = park.indexOf("ROUTED.add(command);");
+        assertTrue(capture >= 0 && command > capture && publish > command,
                 "the coordinator captures the clock its inline bodies read before publishing");
         String execute = section(commands, "private static void execute(RoutedCmd rc)",
                 "private static Throwable failAcceptedRouted");
