@@ -224,7 +224,6 @@
     "utils.EntityHandlePortalMixin",
     "utils.FallingBlockTransferMixin",
     "utils.ClassInstanceMultiMapMixin",
-    "utils.FastUtilSynchronizeMixin",
     "utils.HolderReferenceTagsMixin",
     "utils.PortalTicketMixin",
     "utils.SyncAllMixin",

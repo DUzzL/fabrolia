@@ -17,6 +17,9 @@ description = '''${description}'''
 config = "fabrolia.common.mixins.json"
 
 [[mixins]]
+config = "fabrolia.fastutil.mixins.json"
+
+[[mixins]]
 config = "fabrolia.neoforge.mixins.json"
 
 [[dependencies.fabrolia]]

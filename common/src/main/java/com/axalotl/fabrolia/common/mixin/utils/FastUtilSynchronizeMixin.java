@@ -8,6 +8,16 @@ import it.unimi.dsi.fastutil.longs.LongLinkedOpenHashSet;
 import it.unimi.dsi.fastutil.objects.*;
 import org.spongepowered.asm.mixin.Mixin;
 
+/**
+ * Puts a monitor on every method of these collections ({@link SynchronisePlugin}); on Fabric
+ * only, NeoForge does not transform fastutil.
+ *
+ * <p>In a mixin config of its own ({@code fabrolia.fastutil.mixins.json}) that is not
+ * {@code required}: a mod whose mixin plugin uses one of these classes loads it before any
+ * mixin can change it (LibJF, needed by Respackopts, does so with
+ * {@code Object2LongOpenHashMap}), and Mixin refuses to start a server whose required config
+ * names such a class. The class then stays as fastutil ships it, as on NeoForge.
+ */
 @Mixin(value = {
         Int2ObjectLinkedOpenHashMap.class,
         LongLinkedOpenHashSet.class,

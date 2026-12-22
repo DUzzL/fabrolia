@@ -26,6 +26,7 @@
   },
   "mixins": [
     "fabrolia.common.mixins.json",
+    "fabrolia.fastutil.mixins.json",
     "fabrolia.fabric.mixins.json"
   ],
   "accessWidener": "fabrolia.accesswidener",

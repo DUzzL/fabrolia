@@ -15,6 +15,8 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.spongepowered.asm.mixin.extensibility.IMixinConfigPlugin;
 import org.spongepowered.asm.mixin.extensibility.IMixinInfo;
+import org.spongepowered.asm.service.IClassTracker;
+import org.spongepowered.asm.service.MixinService;
 
 import java.util.ArrayDeque;
 import java.util.Collection;
@@ -51,6 +53,7 @@ public class SynchronisePlugin implements IMixinConfigPlugin {
      */
     private static final int SKIP_SYNTHETIC_ABSTRACT_NATIVE_BRIDGE_STATIC = 0x1548;
     private static final int SYNCHRONIZED = 0x20; // synchronized
+    private static final String FASTUTIL_MIXIN = "com.axalotl.fabrolia.common.mixin.utils.FastUtilSynchronizeMixin";
     private final Multimap<String, String> mixin2MethodsExcludeMap = ArrayListMultimap.create();
     private final TreeSet<String> syncAllSet = new TreeSet<>();
 
@@ -132,7 +135,7 @@ public class SynchronisePlugin implements IMixinConfigPlugin {
         // monitor or the exemption is void.
         mixin2MethodsExcludeMap.put("com.axalotl.fabrolia.common.mixin.utils.SyncAllMixin", "stop");
         mixin2MethodsExcludeMap.put("com.axalotl.fabrolia.common.mixin.utils.SyncAllMixin", "fabrolia$routedStop");
-        syncAllSet.add("com.axalotl.fabrolia.common.mixin.utils.FastUtilSynchronizeMixin");
+        syncAllSet.add(FASTUTIL_MIXIN);
         syncAllSet.add("com.axalotl.fabrolia.common.mixin.utils.SyncAllMixin");
     }
 
@@ -183,6 +186,11 @@ public class SynchronisePlugin implements IMixinConfigPlugin {
                 return false;
             }
         }
+        if (mixinClassName.equals(FASTUTIL_MIXIN) && isLoaded(targetClassName)) {
+            LOGGER.warn("Another mod used {} before mixins were applied; Fabrolia leaves that class unchanged",
+                    targetClassName);
+            return false;
+        }
         if (mixinClassName.endsWith(".c2me.FabroliaC2meRegionalHolderProbeMixin")
                 || mixinClassName.endsWith(".c2me.FabroliaC2meRegionalHolderProviderMixin")) {
             return MixinCanceller.modLoaded("c2me-rewrites-chunk-system")
@@ -190,6 +198,11 @@ public class SynchronisePlugin implements IMixinConfigPlugin {
         }
         return !mixinClassName.startsWith("com.axalotl.fabrolia.common.mixin.orderid.")
                 || Boolean.parseBoolean(System.getProperty("fabrolia.orderIds", "true"));
+    }
+
+    private static boolean isLoaded(String className) {
+        IClassTracker tracker = MixinService.getService().getClassTracker();
+        return tracker != null && tracker.isClassLoaded(className);
     }
 
     @Override
@@ -315,7 +328,7 @@ public class SynchronisePlugin implements IMixinConfigPlugin {
     }
 
     private void logSynchronize(String methodName, String targetClassName, String mixinClassName) {
-        if (!mixinClassName.equals("com.axalotl.fabrolia.common.mixin.utils.FastUtilSynchronizeMixin")) {
+        if (!mixinClassName.equals(FASTUTIL_MIXIN)) {
             String message = "Setting synchronize bit for " + methodName + " in " + targetClassName + ".";
             LOGGER.debug(message);
         }
