@@ -5,7 +5,6 @@ import com.axalotl.fabrolia.common.ParallelProcessor;
 import com.axalotl.fabrolia.common.commands.FabroliaCommand;
 import com.axalotl.fabrolia.common.regions.FreshBlockEntities;
 import com.axalotl.fabrolia.common.regions.RegionScheduler;
-import com.axalotl.fabrolia.neoforge.platform.NeoForgePermissions;
 import com.axalotl.fabrolia.neoforge.world.NeoForgeFreshBlockEntities;
 import com.mojang.brigadier.CommandDispatcher;
 import com.mojang.logging.LogUtils;
@@ -18,7 +17,6 @@ import net.neoforged.neoforge.common.NeoForge;
 import net.neoforged.neoforge.event.RegisterCommandsEvent;
 import net.neoforged.neoforge.event.server.ServerAboutToStartEvent;
 import net.neoforged.neoforge.event.level.LevelEvent;
-import net.neoforged.neoforge.server.permission.events.PermissionGatherEvent;
 import org.slf4j.Logger;
 
 import static com.axalotl.fabrolia.common.config.FabroliaConfig.getParallelism;
@@ -105,10 +103,5 @@ public class FabroliaNeoForge extends FabroliaCommon {
         if (event.getLevel() instanceof net.minecraft.server.level.ServerLevel sl) {
             com.axalotl.fabrolia.common.parallelised.utils.ParallelSpawnHelper.onLevelUnload(sl);
         }
-    }
-
-    @SubscribeEvent
-    public void handlePermissionNodesGather(PermissionGatherEvent.Nodes event) {
-        NeoForgePermissions.addNodes(event);
     }
 }

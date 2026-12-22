@@ -7,6 +7,7 @@ import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.dimension.DimensionType;
+import net.minecraft.world.level.storage.LevelData;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
@@ -87,6 +88,7 @@ class CrossDimLinksTest {
         @Override public DimensionType dimensionType() { return fabricatedType; }
         @Override public long getGameTime() { return fabricatedGameTime; }
         @Override public MinecraftServer getServer() { return null; }
+        @Override public LevelData.RespawnData getRespawnData() { return LevelData.RespawnData.DEFAULT; }
     }
 
     /** Real vanilla {@link DimensionType} through its canonical record ctor —

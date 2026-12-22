@@ -1,7 +1,5 @@
 package com.axalotl.fabrolia.common.platform;
 
-import net.minecraft.commands.CommandSourceStack;
-
 import java.lang.reflect.Field;
 
 /**
@@ -11,11 +9,6 @@ import java.lang.reflect.Field;
  */
 public final class TestMinecraftPlatform implements MinecraftPlatform {
     private TestMinecraftPlatform() {
-    }
-
-    @Override
-    public boolean hasPermission(CommandSourceStack source, String node, int level) {
-        throw new AssertionError("permission checks go through the node requirement");
     }
 
     /** Installs this platform unless a platform is already installed. */

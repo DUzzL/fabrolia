@@ -59,6 +59,10 @@ Everyone:
 | `/fabrolia stats` | Mod status and enabled features. |
 | `/fabrolia stats entity [count] [ticks]` | Entities per dimension and type; `ticks` also records their tick times. |
 
+These commands name players only on your own island, and only players you can see. Another
+island is shown by its name or a handle such as `ow-7g42`, without coordinates. Level 2
+(`fabrolia:command.regions.player`) shows who is on every island.
+
 Operators:
 
 | Command | Level | What it does |
@@ -79,8 +83,8 @@ Operators:
 Diagnostics live under `/fabrolia regions debug`. On Fabric, a permissions mod
 that answers Fabric API's permission checks can grant the permissions
 `fabrolia:command.regions`, `fabrolia:command.regions.player`,
-`fabrolia:command.regions.toggle`, `fabrolia:command.statistics` and
-`fabrolia:command.config` instead of the levels. On NeoForge only the levels apply.
+`fabrolia:command.regions.toggle`, `fabrolia:command.functions`,
+`fabrolia:command.statistics` and `fabrolia:command.config` instead of the levels. On NeoForge only the levels apply.
 With Carpet, `/log tps` shows the main thread and the island you are on.
 
 ## Configuration

@@ -132,10 +132,23 @@ public final class TpsHud {
         return net.minecraft.ChatFormatting.WHITE;
     }
 
+    /**
+     * The island's players as this subscriber may read them ({@link IslandMetrics#canSee}):
+     * a spectator or a hidden player is not given away by the action bar.
+     */
+    private static java.util.List<ServerPlayer> visibleRoster(
+            java.util.IdentityHashMap<IslandRegistry.PIsland, java.util.List<ServerPlayer>> roster,
+            IslandRegistry.PIsland island, ServerPlayer viewer) {
+        java.util.List<ServerPlayer> players =
+                new java.util.ArrayList<>(roster.getOrDefault(island, java.util.List.of()));
+        players.removeIf(player -> !IslandMetrics.canSee(viewer, player));
+        return players;
+    }
+
     /** " [Alice Bob +2]" with each name coloured by its player's dimension. */
     private static void appendRoster(net.minecraft.network.chat.MutableComponent out,
                                      java.util.List<ServerPlayer> players) {
-        if (players == null || players.isEmpty()) {
+        if (players.isEmpty()) {
             return;
         }
         out.append(Component.literal(" ["));
@@ -180,7 +193,7 @@ public final class TpsHud {
         if (isl.alias != null) {
             out.append(Component.literal(" " + isl.alias).withStyle(net.minecraft.ChatFormatting.WHITE));
         }
-        appendRoster(out, roster.get(isl));
+        appendRoster(out, visibleRoster(roster, isl, p));
         double target = IslandMetrics.targetTps(rs, isl);
         out.append(grey(" "))
                 .append(tpsValue(IslandMetrics.actualTps(isl), target))
@@ -212,8 +225,11 @@ public final class TpsHud {
         int more = 0;
         for (int i = 0; i < c.members.size(); i++) {
             IslandRegistry.PIsland m = c.members.get(i);
-            java.util.List<ServerPlayer> players = roster.get(m);
-            if (m == isl || players == null || players.isEmpty()) {
+            if (m == isl) {
+                continue;
+            }
+            java.util.List<ServerPlayer> players = visibleRoster(roster, m, p);
+            if (players.isEmpty()) {
                 continue;
             }
             if (shown < 2) {

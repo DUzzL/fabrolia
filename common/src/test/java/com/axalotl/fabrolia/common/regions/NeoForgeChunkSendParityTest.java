@@ -13,7 +13,7 @@ final class NeoForgeChunkSendParityTest {
 
     @Test
     void vanillaPlatformFiresNothing() {
-        MinecraftPlatform fabric = (source, node, level) -> false;
+        MinecraftPlatform fabric = new MinecraftPlatform() {};
         assertFalse(fabric.firesChunkSent());
     }
 

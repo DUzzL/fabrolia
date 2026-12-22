@@ -19,7 +19,7 @@ final class PearlLandingHookTest {
 
     @Test
     void vanillaLandingNeverCancels() {
-        MinecraftPlatform fabric = (source, node, level) -> false;
+        MinecraftPlatform fabric = new MinecraftPlatform() {};
         Vec3 previous = new Vec3(1, 2, 3);
         PearlLanding landing = fabric.onEnderPearlLand(null, null, new Vec3(9, 9, 9), null, previous);
         assertFalse(landing.canceled());

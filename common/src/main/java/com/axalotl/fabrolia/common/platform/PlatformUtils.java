@@ -27,10 +27,6 @@ public class PlatformUtils {
         return ModHolder.MOD_PLATFORM.isModLoaded(modId);
     }
 
-    public static boolean hasPermission(CommandSourceStack source, String node, int level) {
-        return minecraftPlatform.hasPermission(source, node, level);
-    }
-
     /**
      * The loader's node requirement ({@link MinecraftPlatform#commandRequirement}). Commands are built
      * with it at registration, so {@link #initialize} must have run before.

@@ -61,36 +61,32 @@ public final class IslandMetrics {
         return pl.getClass().getName().contains("Fake");
     }
 
+    /**
+     * Whether a readout may name {@code player} to {@code viewer}. The first half is vanilla's
+     * own rule for showing a player to another one: spectators are left out, and so is who a
+     * vanish mod hides there. An invisible player is not told apart from an absent one either.
+     */
+    public static boolean canSee(ServerPlayer viewer, ServerPlayer player) {
+        return player == viewer || viewer != null
+                && player.broadcastToPlayer(viewer) && !player.isInvisibleTo(viewer);
+    }
+
+    /**
+     * The label for a reader who may not learn who is where: the given players if there are
+     * any, else no hint about the island's players or place.
+     */
+    public static String reducedLabel(RegionizedServer rs, IslandRegistry.PIsland p, java.util.List<ServerPlayer> named) {
+        String auto = !named.isEmpty() ? names(named) : holdsSpawn(rs, p) ? "Spawn" : "Island " + handle(rs, p);
+        return p.alias != null ? p.alias + " [" + auto + "]" : auto;
+    }
+
     private static String autoLabel(RegionizedServer rs, IslandRegistry.PIsland p) {
-        java.util.ArrayList<String> real = new java.util.ArrayList<>(4);
-        java.util.ArrayList<String> bots = new java.util.ArrayList<>(4);
-        for (ServerPlayer pl : playersOn(rs, p)) {
-            (isBot(pl) ? bots : real).add(pl.getName().getString());
+        java.util.List<ServerPlayer> players = playersOn(rs, p);
+        if (!players.isEmpty()) {
+            return names(players);
         }
-        java.util.ArrayList<String> parts = new java.util.ArrayList<>(4);
-        parts.addAll(real);
-        parts.addAll(bots);
-        if (!parts.isEmpty()) {
-            StringBuilder sb = new StringBuilder();
-            int shown = Math.min(parts.size(), real.isEmpty() ? 2 : Math.max(2, real.size()));
-            shown = Math.min(shown, 3);
-            for (int i = 0; i < shown; i++) {
-                if (i > 0) sb.append('+');
-                sb.append(parts.get(i));
-            }
-            if (parts.size() > shown) {
-                sb.append('+').append(parts.size() - shown).append(" more");
-            }
-            return sb.toString();
-        }
-        // Spawn detection: the level's spawn chunk inside this island.
-        try {
-            var spawn = rs.level.getRespawnData().pos();
-            var owner = rs.islandOwnerOfChunk(net.minecraft.world.level.ChunkPos.pack(spawn));
-            if (owner == p) {
-                return "Spawn";
-            }
-        } catch (Throwable ignored) {
+        if (holdsSpawn(rs, p)) {
+            return "Spawn";
         }
         var it = p.cells.iterator();
         if (it.hasNext()) {
@@ -102,6 +98,29 @@ public final class IslandMetrics {
             return "No players @" + bx + "," + bz;
         }
         return "Empty#" + p.id;
+    }
+
+    /** "Alice+Bob+1 more"; the list has real players first ({@link #playersOn}). */
+    private static String names(java.util.List<ServerPlayer> players) {
+        int real = 0;
+        while (real < players.size() && !isBot(players.get(real))) real++;
+        int shown = Math.min(Math.min(players.size(), 3), Math.max(2, real));
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < shown; i++) {
+            if (i > 0) sb.append('+');
+            sb.append(players.get(i).getName().getString());
+        }
+        if (players.size() > shown) {
+            sb.append('+').append(players.size() - shown).append(" more");
+        }
+        return sb.toString();
+    }
+
+    /** The level's spawn chunk lies on this island. */
+    private static boolean holdsSpawn(RegionizedServer rs, IslandRegistry.PIsland p) {
+        var spawn = rs.level.getRespawnData();
+        return spawn.dimension().equals(rs.level.dimension())
+                && rs.islandOwnerOfChunk(net.minecraft.world.level.ChunkPos.pack(spawn.pos())) == p;
     }
 
     /** Stable session handle, e.g. "ow-7g42". */

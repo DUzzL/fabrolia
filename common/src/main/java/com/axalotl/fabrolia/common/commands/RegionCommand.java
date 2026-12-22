@@ -74,7 +74,7 @@ public final class RegionCommand {
                                 net.minecraft.commands.arguments.EntityArgument.getPlayer(ctx, "target")))));
         LiteralArgumentBuilder<CommandSourceStack> topCmd = literal("top")
                 .executes(ctx -> islandTop(ctx.getSource(), 10, "mspt", false))
-                .then(literal("verbose")
+                .then(literal("verbose").requires(PlatformPermission.require("command.regions.toggle", 4))
                         .executes(ctx -> islandTop(ctx.getSource(), 10, "mspt", true))
                         .then(net.minecraft.commands.Commands.argument("count", net.minecraft.commands.arguments.IntegerArgument.integer(1, 100))
                                 .executes(ctx -> islandTop(ctx.getSource(),
@@ -803,7 +803,7 @@ public final class RegionCommand {
                     InfoText.text(lagging + " lagging", lagging > 0 ? ChatFormatting.YELLOW : ChatFormatting.GREEN),
                     InfoText.text(stalled + " stalled", stalled > 0 ? ChatFormatting.RED : ChatFormatting.GREEN)));
             if (slowest != null) {
-                out.line("Slowest", islandName(slowestLevel, slowest));
+                out.line("Slowest", islandName(IslandNames.forSender(src), slowestLevel, slowest));
                 out.detail(islandFigures(slowestLevel, slowest));
             }
         }
@@ -821,9 +821,9 @@ public final class RegionCommand {
     }
 
     /** Island label plus its dimension; hover shows the handle for rate/sprint. */
-    private static MutableComponent islandName(RegionizedServer rs, com.axalotl.fabrolia.common.regions.IslandRegistry.PIsland p) {
+    private static MutableComponent islandName(IslandNames names, RegionizedServer rs, com.axalotl.fabrolia.common.regions.IslandRegistry.PIsland p) {
         MutableComponent name = InfoText.hover(
-                InfoText.text(com.axalotl.fabrolia.common.regions.IslandMetrics.label(rs, p), ChatFormatting.WHITE),
+                InfoText.text(names.label(rs, p), ChatFormatting.WHITE),
                 "handle " + com.axalotl.fabrolia.common.regions.IslandMetrics.handle(rs, p) + " · island #" + p.id + " gen " + p.gen
                         + clockNote(rs, p));
         return name.append(InfoText.text(" (" + InfoText.dimension(rs.level.dimension()) + ")",
@@ -876,16 +876,17 @@ public final class RegionCommand {
                     ? "No island owns this spot, so the main thread ticks it at Main TPS."
                     : "Async islands are off: the whole dimension ticks at Main TPS.");
         } else {
-            out.line("Island", islandName(rs, isl));
+            IslandNames names = IslandNames.forSender(src);
+            out.line("Island", islandName(names, rs, isl));
             out.line("TPS here", islandFigures(rs, isl));
-            java.util.List<ServerPlayer> players = com.axalotl.fabrolia.common.regions.IslandMetrics.playersOn(rs, isl);
-            StringBuilder names = new StringBuilder();
+            java.util.List<ServerPlayer> players = names.players(rs, isl);
+            StringBuilder list = new StringBuilder();
             for (int i = 0; i < players.size() && i < 8; i++) {
-                if (i > 0) names.append(", ");
-                names.append(players.get(i).getName().getString());
+                if (i > 0) list.append(", ");
+                list.append(players.get(i).getName().getString());
             }
-            if (players.size() > 8) names.append(" +").append(players.size() - 8);
-            out.line("Players on it", InfoText.text(names.isEmpty() ? "none" : names.toString(),
+            if (players.size() > 8) list.append(" +").append(players.size() - 8);
+            out.line("Players on it", InfoText.text(list.isEmpty() ? "none" : list.toString(),
                     ChatFormatting.WHITE));
             String coupling = com.axalotl.fabrolia.common.regions.IslandMetrics.couplingSummary(isl);
             if (coupling != null) {
@@ -1048,6 +1049,7 @@ public final class RegionCommand {
     /** Every async island, grouped by dimension, heaviest first. */
     private static int islandList(net.minecraft.commands.CommandSourceStack src) {
         InfoText out = InfoText.titled("Islands");
+        IslandNames names = IslandNames.forSender(src);
         int n = 0;
         for (net.minecraft.server.level.ServerLevel lvl : src.getServer().getAllLevels()) {
             var rs = com.axalotl.fabrolia.common.regions.RegionScheduler.forLevel(lvl);
@@ -1058,14 +1060,15 @@ public final class RegionCommand {
             for (var p2 : islands) {
                 // One line per island so large servers fit in the chat history;
                 // the full figures are on hover and in /fabrolia regions top.
-                out.line(islandName(rs, p2).append(InfoText.text(" · ", ChatFormatting.DARK_GRAY))
+                out.line(islandName(names, rs, p2).append(InfoText.text(" · ", ChatFormatting.DARK_GRAY))
                         .append(InfoText.hover(islandTps(rs, p2), islandFigures(rs, p2).getString()))
                         .append(InfoText.text(" · ", ChatFormatting.DARK_GRAY))
                         .append(InfoText.mspt(p2.emaUnitNanos / 1_000_000.0,
                                 1000.0 / com.axalotl.fabrolia.common.regions.IslandMetrics.targetTps(rs, p2), " avg")));
                 n++;
             }
-            String pacing = pacingSessions(rs);
+            // A session is named after its island, with the players on it.
+            String pacing = names.everything() ? pacingSessions(rs) : null;
             if (pacing != null) out.note(pacing);
         }
         if (n == 0) {
@@ -1073,10 +1076,16 @@ public final class RegionCommand {
             out.more("/fabrolia regions");
         } else {
             out.note("Hover a name for its handle, the TPS for all figures.");
-            out.more("/fabrolia regions top", "/fabrolia regions top verbose");
+            out.more(withRawRows(src, "/fabrolia regions top"));
         }
         src.sendSystemMessage(out.build());
         return n;
+    }
+
+    /** Offers the raw rows only to a sender who may read them. */
+    private static String[] withRawRows(CommandSourceStack src, String command) {
+        return PlatformPermission.check(src, "command.regions.toggle", 4)
+                ? new String[]{command, "/fabrolia regions top verbose"} : new String[]{command};
     }
 
     /** The level's islands sorted by a snapshot key (never by live fields:
@@ -1227,20 +1236,21 @@ public final class RegionCommand {
             default -> "average MSPT";
         };
         InfoText out = InfoText.titled("Top " + shown + " of " + rows.size() + " islands by " + by);
+        IslandNames names = IslandNames.forSender(src);
         boolean anyLagging = false;
         for (int rank = 1; rank <= shown; rank++) {
             Object[] row = rows.get(rank - 1);
             var rs = (RegionizedServer) row[0];
             var p2 = (com.axalotl.fabrolia.common.regions.IslandRegistry.PIsland) row[1];
             anyLagging |= com.axalotl.fabrolia.common.regions.IslandMetrics.state(rs, p2) == com.axalotl.fabrolia.common.regions.IslandMetrics.State.LAGGING;
-            out.line(InfoText.text(rank + ". ", ChatFormatting.GRAY).append(islandName(rs, p2)));
+            out.line(InfoText.text(rank + ". ", ChatFormatting.GRAY).append(islandName(names, rs, p2)));
             out.detail(islandFigures(rs, p2));
         }
         out.note("Healthy = within 10 % of its target TPS (20); Lagging = below that.");
         if (anyLagging) {
             out.note("A lagging island slows only itself: everything on it runs at its TPS.");
         }
-        out.more("/fabrolia regions top 10 tps", "/fabrolia regions top verbose");
+        out.more(withRawRows(src, "/fabrolia regions top 10 tps"));
         src.sendSystemMessage(out.build());
         return shown;
     }

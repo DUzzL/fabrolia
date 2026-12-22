@@ -13,8 +13,6 @@ import net.minecraft.world.phys.Vec3;
 import java.util.function.Predicate;
 
 public interface MinecraftPlatform {
-    boolean hasPermission(CommandSourceStack source, String node, int level);
-
     /**
      * The requirement of a command node that needs {@code node} or {@code level}. Since 26.4
      * vanilla accepts only a {@code PermissionProviderCheck} as a node requirement (checked when
