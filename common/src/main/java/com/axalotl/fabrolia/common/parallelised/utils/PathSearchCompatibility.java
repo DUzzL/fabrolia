@@ -7,11 +7,21 @@ public final class PathSearchCompatibility {
     private static volatile boolean nativeDistance = true;
     private static volatile boolean nativeWalk = true;
     private static volatile boolean nativePoiOrder = true;
+    private static volatile boolean nativeSectionReads = true;
+    private static volatile boolean nativeGates = true;
 
     private PathSearchCompatibility() {}
 
     public static void observeTargets(List<String> targets, String mixin) {
         if (mixin.startsWith("com.axalotl.fabrolia.common.mixin.")) return;
+        if (!mixin.equals("com.ishland.c2me.base.mixin.access.IWeightedList")) {
+            for (String target : targets) {
+                if (target.startsWith("net.minecraft.world.entity.ai.behavior.GateBehavior")
+                        || target.equals("net.minecraft.world.entity.ai.behavior.ShufflingList")) {
+                    nativeGates = false;
+                }
+            }
+        }
         // ServerCore changes only the target map construction, not the distance function.
         if (targets.contains("net.minecraft.world.level.pathfinder.Node")
                 || targets.contains("net.minecraft.world.level.pathfinder.Target")
@@ -35,6 +45,9 @@ public final class PathSearchCompatibility {
                     && !mixin.equals("snownee.passablefoliage.mixin.PathfindingContextMixin"))) {
             disableWalkShortcuts();
         }
+        if (targets.contains("net.minecraft.world.level.chunk.storage.SectionStorage")) {
+            nativeSectionReads = false;
+        }
         // Wover repairs old bed entries in checkConsistencyWithBlocks. Any other
         // transformer might replace the comparator or wrap Stream.sorted itself.
         if (targets.contains("net.minecraft.world.entity.ai.village.poi.PoiManager")
@@ -49,6 +62,14 @@ public final class PathSearchCompatibility {
 
     public static boolean nativeWalk() {
         return nativeWalk && nativeDistance;
+    }
+
+    public static boolean nativeGates() {
+        return nativeGates;
+    }
+
+    public static boolean nativePoiColumns() {
+        return nativePoiOrder && nativeSectionReads;
     }
 
     public static boolean nativePoiOrder() {

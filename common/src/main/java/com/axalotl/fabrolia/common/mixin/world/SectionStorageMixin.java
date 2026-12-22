@@ -12,6 +12,7 @@ import it.unimi.dsi.fastutil.longs.Long2ObjectMap;
 import it.unimi.dsi.fastutil.longs.LongLinkedOpenHashSet;
 import it.unimi.dsi.fastutil.longs.LongSet;
 import net.minecraft.world.level.ChunkPos;
+import net.minecraft.world.level.LevelHeightAccessor;
 import net.minecraft.world.level.chunk.storage.SectionStorage;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -122,7 +123,7 @@ import java.util.function.BooleanSupplier;
  * (StampedLock cannot upgrade, and readers block writer admission).
  */
 @Mixin(value = SectionStorage.class, priority = 2000)
-public abstract class SectionStorageMixin<R, P> implements AutoCloseable, FabroliaPoiLoadGate {
+public abstract class SectionStorageMixin<R, P> implements AutoCloseable, FabroliaPoiLoadGate, PoiChunkLoadFence.ColumnView {
 
     @Unique
     private static final Logger fabrolia$LOGGER = LoggerFactory.getLogger("Fabrolia/PoiStorage");
@@ -150,6 +151,8 @@ public abstract class SectionStorageMixin<R, P> implements AutoCloseable, Fabrol
     @Shadow
     @Final
     private Object loadLock;
+
+    @Shadow @Final protected LevelHeightAccessor levelHeightAccessor;
 
     @Shadow
     protected abstract void writeChunk(ChunkPos chunkPos);
@@ -182,6 +185,12 @@ public abstract class SectionStorageMixin<R, P> implements AutoCloseable, Fabrol
         }
     }
 
+
+    @Override
+    public PoiChunkLoadFence.Presence fabrolia$poiColumn(ChunkPos pos) {
+        return fabrolia$loadFence.column(pos, (LockedLong2ObjectMap<Optional<R>>) storage,
+                levelHeightAccessor.getMinSectionY(), levelHeightAccessor.getMaxSectionY());
+    }
 
     @Override
     public <T> T fabrolia$acquirePoiColumn(long chunkKey, java.util.function.Supplier<T> body) {

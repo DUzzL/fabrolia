@@ -5,6 +5,8 @@ import com.axalotl.fabrolia.common.utils.PoiChunkLoadFence;
 import it.unimi.dsi.fastutil.longs.Long2ObjectMap;
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
+import net.minecraft.core.SectionPos;
+import net.minecraft.world.level.ChunkPos;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
@@ -509,6 +511,54 @@ class PoiChunkLoadFenceTest {
         sections.remove(LOWER);
         sections.remove(UPPER);
         loaded.remove(KEY);
+    }
+
+    @Test
+    void skippedColumnMustStillBeFullyResidentAndHaveNoMaterializedSection() {
+        var fence = new PoiChunkLoadFence();
+        var loadLock = new Object();
+        var pos = new ChunkPos(-2, 3);
+        var map = new LockedLong2ObjectMap<Optional<String>>(new Long2ObjectOpenHashMap<>());
+        long lower = SectionPos.asLong(pos.x(), -1, pos.z());
+        long upper = SectionPos.asLong(pos.x(), 0, pos.z());
+        map.put(lower, Optional.empty());
+        assertNull(fence.column(pos, map, -1, 0));
+        fence.publishResidency(loadLock, pos.pack(), key -> true);
+        assertNull(fence.column(pos, map, -1, 0), "missing key still requires acquisition");
+        map.put(upper, Optional.empty());
+        var empty = fence.column(pos, map, -1, 0);
+        assertTrue(empty.empty());
+        map.put(upper, Optional.of("new workstation"));
+        assertFalse(empty.empty(), "first POI must be visible immediately");
+        var occupied = fence.column(pos, map, -1, 0);
+        assertFalse(occupied.test(-1));
+        assertTrue(occupied.test(0));
+        map.remove(lower);
+        assertTrue(occupied.test(-1), "a stale stream must return to ordinary acquisition");
+        assertNull(fence.column(pos, map, -1, 0), "out-of-band removal");
+        map.put(lower, Optional.empty());
+        var beforeUnload = fence.column(pos, map, -1, 0);
+        fence.unload(loadLock, pos.pack(), key -> false,
+                () -> assertTrue(beforeUnload.test(-1), "revoked before unload body"));
+    }
+
+    @Test
+    void sparseColumnResumesAtTheNextHeightAfterAPredicateCreatesASection() {
+        var fence = new PoiChunkLoadFence();
+        var pos = new ChunkPos(2, -3);
+        var map = new LockedLong2ObjectMap<Optional<String>>(new Long2ObjectOpenHashMap<>());
+        for (int y = -32; y <= 31; y++) {
+            map.put(SectionPos.asLong(2, y, -3), y == -1 ? Optional.of("bed") : Optional.empty());
+        }
+        fence.publishResidency(new Object(), pos.pack(), key -> true);
+        assertNull(fence.column(pos, map, -32, 32), "do not alias heights in a taller dimension");
+        var mask = fence.column(pos, map, -32, 31);
+        var seen = java.util.stream.IntStream.rangeClosed(-32, 31).filter(mask)
+                .mapToObj(y -> map.get(SectionPos.asLong(2, y, -3))).flatMap(Optional::stream)
+                .peek(record -> {
+                    if (record.equals("bed")) map.put(SectionPos.asLong(2, 30, -3), Optional.of("bell"));
+                }).toList();
+        assertEquals(List.of("bed", "bell"), seen);
     }
 
     @Test

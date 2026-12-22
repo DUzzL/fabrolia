@@ -1,12 +1,18 @@
 package com.axalotl.fabrolia.common.utils;
 
+import com.axalotl.fabrolia.api.fastutil.LockedLong2ObjectMap;
 import com.axalotl.fabrolia.api.fastutil.Long2ObjectConcurrentHashMap;
 import com.axalotl.fabrolia.common.regions.RegionScheduler;
 import it.unimi.dsi.fastutil.longs.Long2ObjectMap;
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 import it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap;
+import net.minecraft.core.SectionPos;
+import net.minecraft.world.level.ChunkPos;
 
+import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.locks.StampedLock;
+import java.util.function.IntPredicate;
 import java.util.function.LongPredicate;
 import java.util.function.Supplier;
 
@@ -38,8 +44,8 @@ import java.util.function.Supplier;
  * {@code loadLock} — which is what makes the in-flight check composable with
  * vanilla's {@code pendingLoads}/{@code loadedChunks} bookkeeping and with
  * C2ME's {@code c2me$unloadPoi} guard (both also under {@code loadLock}).
- * The one exception is {@link #readResident}, which only reads the residency
- * published by {@link #publishResidency}.
+ * The hot readers {@link #readResident} and {@link #column} use the
+ * residency published by {@link #publishResidency} instead.
  */
 public final class PoiChunkLoadFence {
 
@@ -53,6 +59,78 @@ public final class PoiChunkLoadFence {
     /** One uninterrupted stay of a fully unpacked column; a reload gets a new instance. */
     private static final class Residency {
         private volatile boolean revoked;
+        private volatile Presence presence;
+    }
+
+    /** Implemented by the owning section store. Queried lazily as the POI stream visits a column. */
+    public interface ColumnView {
+        Presence fabrolia$poiColumn(ChunkPos pos);
+
+        default boolean fabrolia$mayHavePoiSections(ChunkPos pos) {
+            Presence known = fabrolia$poiColumn(pos);
+            return known == null || !known.empty();
+        }
+    }
+
+    /** A lazy filter, not a snapshot of the records. A predicate can create a later section. */
+    public static final class Presence implements IntPredicate {
+        private final Residency owner;
+        private final StampedLock lock;
+        private final long stamp;
+        private final long mask;
+
+        private Presence(Residency owner, StampedLock lock, long mask) {
+            this.owner = owner;
+            this.lock = lock;
+            this.stamp = lock.tryOptimisticRead();
+            this.mask = mask;
+        }
+
+        private boolean current() {
+            return lock.validate(stamp) && !owner.revoked;
+        }
+
+        public boolean empty() {
+            return mask == 0 && current();
+        }
+
+        @Override public boolean test(int y) {
+            // Java shifts long by y mod 64. Consecutive signed heights are unique in that range.
+            return (mask & (1L << y)) != 0 || !current();
+        }
+    }
+
+    /**
+     * A column of Optional.empty() cannot invoke a type predicate or contain a ticket.
+     * Missing keys are different: getOrLoad must still run. Never infer emptiness from the
+     * number of records inside a present section, which can change without a map write.
+     *
+     * The map's write stamp covers section creation and direct removal, even outside our
+     * unload hooks. Only the verdict is read optimistically, never the mutable delegate.
+     */
+    public Presence column(ChunkPos pos, LockedLong2ObjectMap<? extends Optional<?>> sections,
+                           int minY, int maxY) {
+        if (maxY - minY >= Long.SIZE) return null;
+        Residency current = residencies.get(pos.pack());
+        if (current == null) return null;
+        Presence known = current.presence;
+        if (known != null && known.current()) return known;
+
+        var lock = sections.lock();
+        long read = lock.readLock();
+        try {
+            var table = sections.delegate();
+            long mask = 0;
+            for (int y = minY; y <= maxY; y++) {
+                Optional<?> section = table.get(SectionPos.asLong(pos.x(), y, pos.z()));
+                if (section == null) return null;
+                if (section.isPresent()) mask |= 1L << y;
+            }
+            // Never hold this lock across getOrLoad, a listener or a user predicate.
+            return current.presence = new Presence(current, lock, mask);
+        } finally {
+            lock.unlockRead(read);
+        }
     }
 
     /**
