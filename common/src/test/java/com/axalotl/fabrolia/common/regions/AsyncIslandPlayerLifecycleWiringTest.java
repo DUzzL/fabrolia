@@ -1057,6 +1057,70 @@ final class AsyncIslandPlayerLifecycleWiringTest {
     }
 
     /**
+     * Another mod shows a player anew between the halves of their turn: it takes them out of the chunk
+     * tracker and puts them back in the same level. Without a lifecycle cut the snapshot stopped the
+     * server; now Main runs the owed listener tick, as after a change of dimension.
+     */
+    @Test
+    void aModThatTracksAPlayerAnewBetweenTheHalvesHandsTheTurnToMain() throws Exception {
+        try (Fixture f = new Fixture()) {
+            var channel = new EmbeddedChannel();
+            try {
+                f.withIngressMain(() -> withTestClock(() -> withRealTestPlayer(f, () -> {
+                    long source = 100L;
+                    MainClock.publishForTest(source, 0L, 50_000_000L);
+                    f.bindWire(channel);
+                    var effects = new ArrayList<String>();
+                    ((TestListener) f.player.connection).tickBody = () -> effects.add("source L");
+                    TestPlayerTracker old = f.admittedTracker(effects);
+                    TestPlayerTracker successor = new TestPlayerTracker(f.player, null);
+                    long transfers = AsyncIslandPlayerTicks.MAIN_LATE_TRANSFERS.sum();
+                    try {
+                        f.onWorker(worker -> f.withCoordinatorClaim(worker, () -> {
+                            f.publishEarly(source);
+                            PlayerTrackerChange.run(f.player, () -> f.retireWithoutSuccessor(old));
+                            PlayerTrackerChange.run(f.player,
+                                    () -> IslandEntityTracking.registerPlayerTracker(successor));
+                        }));
+                        assertTrue(f.player.state.hardLifecycleExitPending);
+                        assertEquals(0, f.player.state.lifecycleMutationBodyDepth, "both leases ended");
+                        f.onWorker(worker -> f.withCoordinatorClaim(worker,
+                                () -> IslandEntityTracking.flush(f.runtime, f.island)));
+                        f.onWorker(worker -> f.withCoordinatorClaim(worker,
+                                () -> AsyncIslandPlayerTicks.runLate(f.island)));
+                        assertEquals(transfers + 1, AsyncIslandPlayerTicks.MAIN_LATE_TRANSFERS.sum());
+                        assertEquals(List.of(), effects, "nothing ran on the source island");
+                        f.drainPlayerWork();
+                        assertEquals(IslandPlayerTurnSession.Phase.MAIN,
+                                f.player.state.session.view().phase());
+                        assertEquals(1, effects.stream().filter("source L"::equals).count(),
+                                "the owed listener tick ran exactly once, on Main");
+                        assertEquals(0, old.publications, "the retired generation never published");
+                    } finally {
+                        IslandEntityTracking.unregisterPlayerTracker(successor);
+                        IslandEntityTracking.unregisterPlayerTracker(old);
+                    }
+                })));
+            } finally {
+                channel.finishAndReleaseAll();
+            }
+        }
+    }
+
+    /** A mod that adds a tracked player once more gets vanilla's exception, and the lease ends. */
+    @Test
+    void vanillasExceptionFromATrackerChangeReachesTheMod() throws Exception {
+        try (Fixture f = new Fixture()) {
+            f.withIngressMain(() -> withRealTestPlayer(f, () -> f.onWorker(worker -> f.withCoordinatorClaim(worker, () -> {
+                RuntimeException vanilla = example.foreignmod.ForeignMod.exception("Entity is already tracked!");
+                assertSame(vanilla, assertThrows(RuntimeException.class, () -> PlayerTrackerChange.run(f.player,
+                        () -> { throw vanilla; })));
+                assertEquals(0, f.player.state.lifecycleMutationBodyDepth);
+            }))));
+        }
+    }
+
+    /**
      * Pre-5 review finding 4: a hard exit that leaves the player without any self tracker (End
      * credits remove the player from the End without adding it to another level). The
      * snapshot used to skip such a PendingLate without counting it; now it is released like a
@@ -2620,6 +2684,17 @@ final class AsyncIslandPlayerLifecycleWiringTest {
             body.run();
         } finally {
             set(MainClock.class, null, "published", previous);
+        }
+    }
+
+    /** The fixture's player counts as a real player for the lifecycle leases. */
+    private static void withRealTestPlayer(Fixture f, CheckedBody body) throws Exception {
+        set(Entity.class, f.player, "uuid", new java.util.UUID(0L, 100L));
+        AsyncIslandPlayerTicks.classifyAsRealPlayerForTest(TestPlayer.class);
+        try {
+            body.run();
+        } finally {
+            AsyncIslandPlayerTicks.classifyAsRealPlayerForTest(null);
         }
     }
 

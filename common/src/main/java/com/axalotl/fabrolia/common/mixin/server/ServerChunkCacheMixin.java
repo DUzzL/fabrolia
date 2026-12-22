@@ -63,6 +63,7 @@ import com.axalotl.fabrolia.common.regions.RegionWorkerThread;
 import com.axalotl.fabrolia.common.regions.IslandChunkPassAccess;
 import com.axalotl.fabrolia.common.regions.IslandMainCall;
 import com.axalotl.fabrolia.common.regions.NaturalSpawnChunks;
+import com.axalotl.fabrolia.common.regions.PlayerTrackerChange;
 import com.axalotl.fabrolia.common.regions.RegionalHolderLookup;
 import com.axalotl.fabrolia.common.regions.SpawnCapLanes;
 import com.axalotl.fabrolia.common.parallelised.utils.ParallelSpawnHelper;
@@ -99,23 +100,22 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
                 .fabrolia$setTicketLock(this.chunkMap);
     }
 
-    /** A mod that shows a player anew takes them out of the tracker and puts them back; Main keeps those views. */
     @WrapMethod(method = "addEntity(Lnet/minecraft/world/entity/Entity;)V")
-    private void fabrolia$trackPlayerOnMain(Entity entity, Operation<Void> original) {
-        if (entity instanceof ServerPlayer && IslandMainCall.inIslandTick()) {
-            IslandMainCall.run("the tracking of a player", () -> original.call(entity));
-            return;
+    private void fabrolia$trackPlayer(Entity entity, Operation<Void> original) {
+        if (entity instanceof ServerPlayer player) {
+            PlayerTrackerChange.run(player, () -> original.call(entity));
+        } else {
+            original.call(entity);
         }
-        original.call(entity);
     }
 
     @WrapMethod(method = "removeEntity(Lnet/minecraft/world/entity/Entity;)V")
-    private void fabrolia$untrackPlayerOnMain(Entity entity, Operation<Void> original) {
-        if (entity instanceof ServerPlayer && IslandMainCall.inIslandTick()) {
-            IslandMainCall.run("the tracking of a player", () -> original.call(entity));
-            return;
+    private void fabrolia$untrackPlayer(Entity entity, Operation<Void> original) {
+        if (entity instanceof ServerPlayer player) {
+            PlayerTrackerChange.run(player, () -> original.call(entity));
+        } else {
+            original.call(entity);
         }
-        original.call(entity);
     }
 
     /**

@@ -4791,6 +4791,15 @@ public final class AsyncIslandPlayerTicks {
     }
 
 
+    /** True inside a lifecycle body that already ends this player's old state for their island. */
+    static boolean hardLifecycleBodyRunning(ServerPlayer player) {
+        if (!(player instanceof AsyncIslandPlayerAccess)) return false;
+        PlayerState state = state(player);
+        synchronized (state) {
+            return state.lifecycleMutationBodyDepth != 0 && state.hardLifecycleExitPending;
+        }
+    }
+
     /** Allocates an exact state token before any lifecycle depth is changed. */
     static LifecycleBodyToken prepareLifecycleMutationBody(ServerPlayer player) {
         if (!(player instanceof AsyncIslandPlayerAccess)) {
