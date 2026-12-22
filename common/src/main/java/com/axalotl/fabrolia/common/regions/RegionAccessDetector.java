@@ -7,7 +7,10 @@ import net.minecraft.world.level.Level;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * Catches block writes that land outside the writing worker's claimed region or domain.
@@ -103,6 +106,17 @@ public final class RegionAccessDetector {
         UNKNOWN
     }
 
+    /**
+     * Mixin's names for members it adds to a class: {@code handler$abc000$MODID$name} for an
+     * injector of any kind, {@code md1a2b3c$MODID$name$0} for a renamed helper. Other names with
+     * dollar signs say nothing about their mod: {@code lambda$name$0}, a member somebody named
+     * {@code prefix$name}, or {@code name$mixinextras$wrapped$385}, which is vanilla's own body
+     * below a wrapper.
+     */
+    private static final Pattern GRAFTED_MEMBER = Pattern.compile(
+            "(?:\\w+\\$[a-z]{3,}[0-9a-f]{3,}|md[0-9a-f]{6})\\$([^$]+)\\$.+");
+    private static final Set<String> OWN_GRAFTS = Set.of("fabrolia", "minecraft", "lambda");
+
     /** Classify by the actual write stack: any non-(vanilla|fabrolia|jdk)
      *  frame, or a foreign mixin handler grafted into vanilla (method names
      *  like {@code handler$abc000$MODID$name}), implicates that mod. A pure
@@ -114,20 +128,11 @@ public final class RegionAccessDetector {
         for (StackTraceElement f : stack) {
             String cls = f.getClassName();
             String m = f.getMethodName();
-            int h = m.indexOf('$');
-            if (h >= 0 && !m.startsWith("lambda$")) {
-                // Mixin-grafted frame: handler$tag$modid$name. A Java lambda's
-                // numeric suffix is not a mod ID, even for a dollar-named method.
-                String[] parts = m.split("\\$");
-                if (parts.length >= 3) {
-                    String modid = parts[2];
-                    if (!modid.isEmpty() && !"fabrolia".equals(modid)
-                            && !"minecraft".equals(modid) && !modid.startsWith("mixin")) {
-                        culprit.append("mixin '").append(modid).append("' at ")
-                               .append(cls).append('.').append(m);
-                        return CrossDomainOrigin.MOD_CROSS_DOMAIN_WRITE;
-                    }
-                }
+            Matcher grafted = GRAFTED_MEMBER.matcher(m);
+            if (grafted.matches() && !OWN_GRAFTS.contains(grafted.group(1))) {
+                culprit.append("mixin '").append(grafted.group(1)).append("' at ")
+                       .append(cls).append('.').append(m);
+                return CrossDomainOrigin.MOD_CROSS_DOMAIN_WRITE;
             }
             if (cls.startsWith("net.minecraft") || cls.startsWith("com.axalotl.fabrolia")
                     || cls.startsWith("java.") || cls.startsWith("jdk.")

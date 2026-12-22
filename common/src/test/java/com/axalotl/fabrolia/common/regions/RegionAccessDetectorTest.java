@@ -55,6 +55,33 @@ class RegionAccessDetectorTest {
                 RegionAccessDetector.classify(trace, null, null, new StringBuilder()));
     }
 
+    /** Every name of our own members and of MixinExtras' wrapped originals was taken for a mod. */
+    @Test
+    void ownMembersAndWrappedVanillaBodiesNameNoMod() {
+        for (String method : new String[]{"tickNonPassenger$mixinextras$wrapped$385",
+                "wrapMethod$bci000$fabrolia$guardTick", "md9d54b7$fabrolia$lambda$guardTick$0$1f",
+                "fabrolia$runUnit$body", "mixinextras$bridge$wrapOperation$abc000$fabrolia$x$2"}) {
+            StackTraceElement[] trace = {
+                    new StackTraceElement("net.minecraft.server.level.ServerLevel", method, "ServerLevel.java", 1)};
+            StringBuilder culprit = new StringBuilder();
+            assertEquals(RegionAccessDetector.CrossDomainOrigin.UNKNOWN,
+                    RegionAccessDetector.classify(trace, null, null, culprit), method + " -> " + culprit);
+        }
+    }
+
+    @Test
+    void everyKindOfForeignInjectorNamesItsMod() {
+        for (String method : new String[]{"redirect$zzk01a$othermod$x", "wrapOperation$bci000$othermod$x",
+                "md9d54b7$othermod$helper$0"}) {
+            StackTraceElement[] trace = {
+                    new StackTraceElement("net.minecraft.server.level.ServerLevel", method, "ServerLevel.java", 1)};
+            StringBuilder culprit = new StringBuilder();
+            assertEquals(RegionAccessDetector.CrossDomainOrigin.MOD_CROSS_DOMAIN_WRITE,
+                    RegionAccessDetector.classify(trace, null, null, culprit), method);
+            assertEquals("mixin 'othermod' at net.minecraft.server.level.ServerLevel." + method, culprit.toString());
+        }
+    }
+
     /**
      * 2026-10-18 production log: a bat on redstone ore, a wind charge and a block
      * break wrote across a region border inside their own island. The serial
