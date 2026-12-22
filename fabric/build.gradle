@@ -5,10 +5,6 @@ plugins {
     id 'idea'
 }
 
-repositories {
-    maven { url = 'https://api.modrinth.com/maven' }
-}
-
 modrinth {
     token = System.getenv("MODRINTH_TOKEN")
     projectId = "fabrolia"
