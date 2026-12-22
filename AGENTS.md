@@ -338,7 +338,7 @@ Commands are registered in `FabroliaCommand.register` (bare `/fabrolia` and `hel
 | TPS drop on one island | `/fabrolia regions tps`, `/fabrolia regions debug islandsummary`, `regions top`. Code: `IslandMetrics`, `IslandTickUnit.runCoordinated` phases, `IslandScheduledTicks.recordHold` (HOLD streaks), `TemporalControl`. |
 | Island not advancing at all (HOLD / stuck) | `ScheduledTickIslandAdmission.classify`, `IslandScheduledTicks.preflightIslandScheduled`, `PIsland.mainInterest()`, `EntityBarrierWatchdog` |
 | Main MSPT high | `/fabrolia stats`, `C/utils/TickStats.java`, `ParallelProcessor.pumpUntilDone`, MAIN_SYNC drains (`RegionScheduler.IslandBuckets`, `MainSyncService`), the global lane `dispatchEntityPhase(globalDomain…)`, `GlobalBlockUpdateDrain`, `ChunkDelivery.sendNextChunks` |
-| Main hangs / deadlock | Lock-order comments (§9). `RegionMainBlockingWaitGuard.failIfCurrentThreadParticipates`, `C/mixin/server/BlockableEventLoopMainWaitGuardMixin.java`, `IslandCommands.mainClaim` (pumps while spinning), watchdog: `fabric/src/main/java/com/axalotl/fabrolia/fabric/mixin/server/ServerWatchdogMixin.java`. Main spinning in `RegionWorkerPool.pauseExactTurnAndAwait` / `stop`: a pool obligation (`externalObligations`) whose only servicer is Main; every such venue must be drained by the progress lambdas (`RegionScheduler.pauseExactPlayerTurn`, stop `drainProgress`) and the fail-stop sweep (`RegionScheduler.cancelFailedGenerationQueues`), e.g. `PassiveConnectionLoops` |
+| Main hangs / deadlock | Lock-order comments (§9). `RegionMainBlockingWaitGuard.failIfCurrentThreadParticipates`, `IslandServerTasks` (a task that an island's tick waits for runs inside the tick), `IslandCommands.mainClaim` (pumps while spinning), watchdog: `fabric/src/main/java/com/axalotl/fabrolia/fabric/mixin/server/ServerWatchdogMixin.java`. Main spinning in `RegionWorkerPool.pauseExactTurnAndAwait` / `stop`: a pool obligation (`externalObligations`) whose only servicer is Main; every such venue must be drained by the progress lambdas (`RegionScheduler.pauseExactPlayerTurn`, stop `drainProgress`) and the fail-stop sweep (`RegionScheduler.cancelFailedGenerationQueues`), e.g. `PassiveConnectionLoops` |
 | A datapack behaves differently | `/fabrolia functions plan` (verdict per line). Code: `FunctionPlanner`, `IslandFunctionHead`, `IslandFunctionScope`, `C/mixin/commands/Island*GuardMixin.java`, `TimerQueueMixin`. Island functions run at island cadence L. |
 | A command misbehaves or fail-stops | `CommandsMixin`, `IslandCommands.quiesceAllExcept`, `*CommandFenceScope`. Command blocks: `IslandCommands.routeCommandBlock`. A command another mod runs in an island tick: `IslandModCommands`. |
 | Log line "… runs on the server thread, because it reaches beyond the island" | `IslandMainCall` made a call of the named mod on Main. Harmless, but each one costs an all-island fence; count them with `regions debug cmdstats` (`modCalls`, `modCallsLater`, `modCallsTakenBack`). |
@@ -383,7 +383,10 @@ Cleanup failures are attached to the selected primary with `FailStops.mergeFailu
 - Physical Main: `RegionalPlayerEntityTicksV2.isPhysicalServerThread(server)`. `PacketProcessor.isSameThread()` is also true during A5 packet replay (`PacketProcessorPlayerTickMixin`).
 - Worker: `Thread.currentThread() instanceof RegionWorkerThread w`, then `w.currentRegion` / `w.currentDomain`. `currentRegion == null` on a worker means a unit coordinator. Helper: `RegionScheduler.isRegionWorker`.
 - Any Fabrolia execution thread: `ParallelProcessor.isServerExecutionThread`. Player ownership: `PlayerTurnOwnership.currentThreadOwns`.
-- Never block a worker on a Main task: `RegionMainBlockingWaitGuard.failIfCurrentThreadParticipates`.
+- Never block a worker on a Main task: `RegionMainBlockingWaitGuard.failIfCurrentThreadParticipates`. A mod that waits for
+  the server's task in an island's tick (`server.submit(…).join()`, `executeBlocking`, `supplyAsync(…, server)`) gets
+  vanilla's answer: `BlockableEventLoopMixin` runs the task inside the call (`IslandServerTasks`). A plain
+  `server.execute` goes to Main and runs later.
 - Monitor checks on a per-entity path: `Thread.holdsLock` is a JNI call (on macOS/AArch64 it also toggles the JIT write
   protection twice); dropping the two checks per tracker publication cut island CPU by ~3.7 % in a mixed-load benchmark. The island's
   tracker publication proves its monitor at build time instead: `route` runs only in the ServerEntity wrapper's `synchronized (synchronizer)`,
@@ -432,7 +435,7 @@ Key files in `C/regions/`, grouped by topic. Each name is `C/regions/<Name>.java
   - Regions and grid: `Region`, `RegionState`, `RegionGrid`, `RegionKeyed`, `ChunkRegionKeyed`, `ThreadedRegionizer`, `ColorGate`, `EpochDomain`, `LevelAccess`
   - Guards and locks: `CrossRegionGuard`, `RegionAccessDetector`, `DetectorEpochHolder`, `FabroliaLocks`, `OwnerBusyException`, `RegionMainBlockingWaitGuard`, `CouplingGroups`, `CopperIslandClaims`, `CopperContainerFootprint`, `RemoteLinks` (containers a mod connects over a distance)
   - Fail-stop helpers: `FailStops` (shared failure merge and exact rethrow), `VanillaOutcome` (an exception of another mod that vanilla's caller handles)
-  - Work that leaves its island: `IslandMainCall`, `IslandModCommands`, `ForeignEntityEffects`, `EntityStepReach`
+  - Work that leaves its island: `IslandMainCall`, `IslandModCommands`, `ForeignEntityEffects`, `EntityStepReach`, `IslandServerTasks`
   - Work of other mods on Main: `ForeignMainWork`
 - **Islands, time, metrics:**
   - Islands and clocks: `IslandRegistry`, `IslandTickUnit`, `IslandUnitAdmission`, `IslandClock`, `MainClock`, `BirthClock`, `RawGameTime`, `TemporalControl`

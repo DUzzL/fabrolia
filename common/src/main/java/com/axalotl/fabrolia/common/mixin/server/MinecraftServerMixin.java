@@ -31,7 +31,9 @@ import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.Redirect;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
+import java.util.Collection;
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 
@@ -494,6 +496,22 @@ public class MinecraftServerMixin {
         if (failure != null) {
             FailStops.<RuntimeException>rethrow(failure);
         }
+    }
+
+    /** A mod's call inside an island's tick. The reload needs the server thread at its beginning and its end. */
+    @WrapMethod(method = "reloadResources")
+    private CompletableFuture<Void> fabrolia$reloadOnMain(
+            Collection<String> packs, Operation<CompletableFuture<Void>> original) {
+        if (!IslandMainCall.inIslandTick()) return original.call(packs);
+        CompletableFuture<Void> later = new CompletableFuture<>();
+        return IslandMainCall.call("a reload of the data packs", () -> {
+            CompletableFuture<Void> reload = original.call(packs);
+            reload.whenComplete((nothing, failure) -> {
+                if (failure == null) later.complete(null);
+                else later.completeExceptionally(failure);
+            });
+            return reload;
+        }, () -> later);
     }
 
     @Redirect(method = "reloadResources", at = @At(value = "INVOKE", target = "Lnet/minecraft/server/MinecraftServer;isSameThread()Z"))

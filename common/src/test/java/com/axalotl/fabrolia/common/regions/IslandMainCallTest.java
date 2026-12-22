@@ -283,7 +283,7 @@ final class IslandMainCallTest {
     }
 
     /** Runs {@code body} on a plain thread of a running server while this thread is Main; its exception or null. */
-    private static Throwable onModThread(Fixture f, Runnable body) throws Exception {
+    static Throwable onModThread(Fixture f, Runnable body) throws Exception {
         TestUnsafe.field(net.minecraft.server.MinecraftServer.class, "running").setBoolean(f.server, true);
         AtomicReference<Throwable> failure = new AtomicReference<>();
         Thread thread = new Thread(() -> {
@@ -311,7 +311,7 @@ final class IslandMainCallTest {
     }
 
     /** One unit per body, the first on the fixture's own island, while this thread is Main. */
-    private static void runUnits(Fixture f, List<Runnable> bodies) {
+    static void runUnits(Fixture f, List<Runnable> bodies) {
         CountDownLatch done = new CountDownLatch(bodies.size());
         AtomicReference<Throwable> failure = new AtomicReference<>();
         for (int i = 0; i < bodies.size(); i++) {

@@ -12,7 +12,8 @@ import org.objectweb.asm.tree.MethodNode;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
-import java.util.Map;
+import java.util.Set;
+import java.util.TreeSet;
 import com.axalotl.fabrolia.common.testsupport.TestAsm;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -28,11 +29,12 @@ import static com.axalotl.fabrolia.common.testsupport.TestAsm.requireAnnotation;
 import static com.axalotl.fabrolia.common.testsupport.TestAsm.typeCount;
 import static com.axalotl.fabrolia.common.testsupport.TestAsm.uniqueMethod;
 
-/** Pins the declaration-level exact-once guard and its complete causal proof. */
+/** Pins vanilla's task calls, what an island's tick does with them, and the guard's complete causal proof. */
 final class RegionMainBlockingWaitGuardWiringTest {
     private static final String MIXIN =
-            "com/axalotl/fabrolia/common/mixin/server/"
-                    + "BlockableEventLoopMainWaitGuardMixin";
+            "com/axalotl/fabrolia/common/mixin/server/BlockableEventLoopMixin";
+    private static final String TASKS =
+            "com/axalotl/fabrolia/common/regions/IslandServerTasks";
     private static final String GUARD =
             "com/axalotl/fabrolia/common/regions/RegionMainBlockingWaitGuard";
     private static final String SCHEDULER =
@@ -43,12 +45,12 @@ final class RegionMainBlockingWaitGuardWiringTest {
             "net/minecraft/server/MinecraftServer";
 
     @Test
-    void declarationGuardMixinIsRegistered() throws Exception {
+    void theServerTaskMixinIsRegistered() throws Exception {
         try (InputStream input = RegionMainBlockingWaitGuardWiringTest.class
                 .getClassLoader().getResourceAsStream("fabrolia.common.mixins.json")) {
             assertNotNull(input, "fabrolia.common.mixins.json");
             String json = new String(input.readAllBytes(), StandardCharsets.UTF_8);
-            assertTrue(json.contains("\"server.BlockableEventLoopMainWaitGuardMixin\""));
+            assertTrue(json.contains("\"server.BlockableEventLoopMixin\""));
         }
     }
 
@@ -79,47 +81,59 @@ final class RegionMainBlockingWaitGuardWiringTest {
                 + opcodeCount(executeBlocking, Opcodes.MONITOREXIT));
     }
 
+    /** What an island's tick repeats: on the server thread these calls run the task before they return. */
     @Test
-    void mixinFiltersMinecraftServerAndFailsBeforeItsSingleOriginalCall()
-            throws Exception {
+    void vanillaRunsATaskOfTheServerThreadInsideTheCall() throws Exception {
+        ClassNode loop = TestAsm.readClass(BlockableEventLoop.class, ClassReader.SKIP_DEBUG | ClassReader.SKIP_FRAMES);
+        MethodNode supplier = uniqueMethod(loop, "submit",
+                "(Ljava/util/function/Supplier;)Ljava/util/concurrent/CompletableFuture;");
+        MethodNode runnable = uniqueMethod(loop, "submit",
+                "(Ljava/lang/Runnable;)Ljava/util/concurrent/CompletableFuture;");
+        MethodNode execute = uniqueMethod(loop, "execute", "(Ljava/lang/Runnable;)V");
+        for (MethodNode method : List.of(supplier, runnable, execute)) {
+            assertEquals(1, callCount(method, loop.name, "scheduleExecutables", "()Z"), method.name + method.desc);
+        }
+        assertEquals(1, callCount(supplier, "java/util/function/Supplier", "get", "()Ljava/lang/Object;"));
+        assertEquals(1, callCount(runnable, "java/lang/Runnable", "run", "()V"));
+        assertEquals(1, callCount(execute, loop.name, "doRunTask", "(Ljava/lang/Runnable;)V"));
+    }
+
+    @Test
+    void anIslandRunsTheTasksItWaitsForItself() throws Exception {
         ClassNode mixin = TestAsm.readClass(MIXIN, ClassReader.SKIP_DEBUG | ClassReader.SKIP_FRAMES);
         AnnotationNode target = requireAnnotation(mixin.visibleAnnotations, mixin.invisibleAnnotations, "Lorg/spongepowered/asm/mixin/Mixin;");
         @SuppressWarnings("unchecked")
         List<Type> targets = (List<Type>) annotationValues(target).get("value");
         assertEquals(List.of(Type.getType(BlockableEventLoop.class)), targets);
 
-        MethodNode handler = uniqueMethod(mixin,
-                "fabrolia$failBeforeCausalServerMainWait",
-                "(Ljava/lang/Runnable;"
-                        + "Lorg/spongepowered/asm/mixin/injection/callback/"
-                        + "CallbackInfo;)V");
-        assertTrue((handler.access & Opcodes.ACC_PRIVATE) != 0,
-                "mixin handler must remain private");
-        assertEquals(0, handler.access & Opcodes.ACC_STATIC);
+        Set<String> wrapped = new TreeSet<>();
+        for (MethodNode handler : mixin.methods) {
+            AnnotationNode wrap = annotation(handler.visibleAnnotations, handler.invisibleAnnotations,
+                    "Lcom/llamalad7/mixinextras/injector/wrapmethod/WrapMethod;");
+            if (wrap == null) continue;
+            @SuppressWarnings("unchecked")
+            List<String> methods = (List<String>) annotationValues(wrap).get("method");
+            wrapped.addAll(methods);
+            assertTrue((handler.access & Opcodes.ACC_PRIVATE) != 0, "mixin handler must remain private");
+            assertEquals(1, callCount(handler, TASKS, "runHere", "(Ljava/lang/Object;)Z"), handler.name);
+            assertEquals(1, callCount(handler, "com/llamalad7/mixinextras/injector/wrapoperation/Operation",
+                    "call", "([Ljava/lang/Object;)Ljava/lang/Object;"), handler.name);
+            assertEquals(handler.name.equals("fabrolia$execute") ? 1 : 0,
+                    callCount(handler, TASKS, "isAwaited", "(Ljava/lang/Runnable;)Z"),
+                    "a task that nobody waits for belongs to the server thread");
+        }
+        assertEquals(new TreeSet<>(List.of(
+                "executeBlocking(Ljava/lang/Runnable;)V",
+                "submit(Ljava/util/function/Supplier;)Ljava/util/concurrent/CompletableFuture;",
+                "submit(Ljava/lang/Runnable;)Ljava/util/concurrent/CompletableFuture;",
+                "execute(Ljava/lang/Runnable;)V")), wrapped);
 
-        AnnotationNode inject = requireAnnotation(handler.visibleAnnotations, handler.invisibleAnnotations, "Lorg/spongepowered/asm/mixin/injection/Inject;");
-        Map<String, Object> values = annotationValues(inject);
-        assertEquals(List.of("executeBlocking(Ljava/lang/Runnable;)V"),
-                values.get("method"));
-        assertEquals(1, values.get("require"));
-        assertEquals(1, values.get("allow"));
-        @SuppressWarnings("unchecked")
-        List<AnnotationNode> points = (List<AnnotationNode>) values.get("at");
-        assertEquals(1, points.size());
-        assertEquals("HEAD", annotationValues(points.getFirst()).get("value"));
-
-        assertEquals(1, typeCount(handler, Opcodes.INSTANCEOF, MINECRAFT_SERVER), "only MinecraftServer receivers are guarded");
-        int sameThread = callIndex(handler, MINECRAFT_SERVER,
-                "isSameThread", "()Z");
-        int guard = callIndex(handler, GUARD,
-                "failIfCurrentThreadParticipates", "(Ljava/lang/String;)V");
-        assertTrue(sameThread >= 0 && guard > sameThread,
-                "vanilla-same-thread/causal proof must run at method HEAD");
-        assertEquals(1, callCount(handler, MINECRAFT_SERVER, "isSameThread", "()Z"),
-                "A5's authenticated logical actor must retain vanilla's inline branch");
-        assertEquals(1, callCount(handler, GUARD, "failIfCurrentThreadParticipates", "(Ljava/lang/String;)V"));
-        assertEquals(0, handler.tryCatchBlocks.size(),
-                "the wait guard must not catch, retry, or suppress failures");
+        MethodNode here = uniqueMethod(TestAsm.readClass(TASKS, ClassReader.SKIP_DEBUG | ClassReader.SKIP_FRAMES),
+                "runHere", "(Ljava/lang/Object;)Z");
+        assertEquals(1, typeCount(here, Opcodes.INSTANCEOF, MINECRAFT_SERVER), "other event loops are not affected");
+        assertEquals(1, callCount(here, GUARD, "currentThreadParticipates", "()Z"));
+        assertEquals(1, callCount(here, MINECRAFT_SERVER, "isSameThread", "()Z"),
+                "the server thread keeps vanilla's inline branch");
     }
 
     @Test

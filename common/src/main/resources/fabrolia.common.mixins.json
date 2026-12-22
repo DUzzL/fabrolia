@@ -198,7 +198,7 @@
     "network.PacketProcessorAccessor",
     "network.ConnectionIslandPlayerMixin",
     "network.ServerConnectionListenerMixin",
-    "server.BlockableEventLoopMainWaitGuardMixin",
+    "server.BlockableEventLoopMixin",
     "server.ChunkMapMixin",
     "server.ChunkMapTrackedEntityMixin",
     "server.DistanceManagerAccessor",

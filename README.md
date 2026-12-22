@@ -325,6 +325,10 @@ region tick on a worker thread, and several regions tick at the same time.
   another region) runs on the server thread while the tick waits for it. The result is the
   same as in vanilla, but every other region has to stop for it. If the work need not happen
   at once, hand it over with `MinecraftServer.execute`.
+- A task that a tick gives to the server and waits for (`MinecraftServer.submit`,
+  `executeBlocking`, `CompletableFuture.supplyAsync` with the server as executor) runs inside
+  that call, as on the server thread. A task given with `execute` runs a little later on the
+  server thread.
 - Code in a server or level tick event, a task given to the server and a packet handler run
   on the server thread, beside the ticking regions. Once such code has changed the world, the
   server thread waits for every region whose entities, items or block entities it reads or
