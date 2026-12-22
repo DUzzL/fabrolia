@@ -1,6 +1,8 @@
 package com.axalotl.fabrolia.common.utils;
 
+import com.axalotl.fabrolia.api.fastutil.Long2ObjectConcurrentHashMap;
 import com.axalotl.fabrolia.common.regions.RegionScheduler;
+import it.unimi.dsi.fastutil.longs.Long2ObjectMap;
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 import it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap;
 
@@ -36,6 +38,8 @@ import java.util.function.Supplier;
  * {@code loadLock} — which is what makes the in-flight check composable with
  * vanilla's {@code pendingLoads}/{@code loadedChunks} bookkeeping and with
  * C2ME's {@code c2me$unloadPoi} guard (both also under {@code loadLock}).
+ * The one exception is {@link #readResident}, which only reads the residency
+ * published by {@link #publishResidency}.
  */
 public final class PoiChunkLoadFence {
 
@@ -43,6 +47,48 @@ public final class PoiChunkLoadFence {
     private final Long2ObjectOpenHashMap<LoadAttempt> inFlight = new Long2ObjectOpenHashMap<>();
     private final Long2IntOpenHashMap readers = new Long2IntOpenHashMap();
     private final Long2ObjectOpenHashMap<Runnable> deferredUnloads = new Long2ObjectOpenHashMap<>();
+    /** Fully unpacked columns. Written under {@code loadLock}, read without it. */
+    private final Long2ObjectConcurrentHashMap<Residency> residencies = new Long2ObjectConcurrentHashMap<>();
+
+    /** One uninterrupted stay of a fully unpacked column; a reload gets a new instance. */
+    private static final class Residency {
+        private volatile boolean revoked;
+    }
+
+    /**
+     * Read one section of a fully unpacked column without {@code loadLock}.
+     * {@code null} proves nothing: the caller must take the {@link #acquire} path.
+     *
+     * <p>Every unload and every fan-out revokes the residency before it touches
+     * {@code sections}. A reader that sees a section of a later load therefore
+     * also sees the revocation, even if that load has published a new residency
+     * in the meantime. An accepted section was resident when it was read, which
+     * is all a caller of {@code getOrLoad} keeps after its lease ends anyway.
+     */
+    public <T> T readResident(long chunkKey, Long2ObjectMap<T> sections, long sectionKey) {
+        Residency residency = residencies.get(chunkKey);
+        if (residency == null) return null;
+        T section = sections.get(sectionKey);
+        return residency.revoked ? null : section;
+    }
+
+    /** Open {@link #readResident} for a column whose unpack has completed; otherwise do nothing. */
+    public void publishResidency(Object loadLock, long chunkKey, LongPredicate loaded) {
+        synchronized (loadLock) {
+            if (inFlight.containsKey(chunkKey) || !loaded.test(chunkKey)) return;
+            if (!residencies.containsKey(chunkKey)) residencies.put(chunkKey, new Residency());
+        }
+    }
+
+    /**
+     * Must precede any removal or fan-out of the column's sections. Unloads and
+     * unpacks through this fence do it themselves; Main's pending fan-out calls it.
+     * MUST be called while holding {@code loadLock}.
+     */
+    public void revokeResidency(long chunkKey) {
+        Residency residency = residencies.remove(chunkKey);
+        if (residency != null) residency.revoked = true;
+    }
 
     /**
      * Pin a column until its result has been acquired, not merely unpacked.
@@ -75,7 +121,7 @@ public final class PoiChunkLoadFence {
             if (blocksUnload(chunkKey, pending)) {
                 deferredUnloads.put(chunkKey, body);
             } else {
-                runUnload(body);
+                runUnload(chunkKey, body);
             }
         }
     }
@@ -100,15 +146,16 @@ public final class PoiChunkLoadFence {
             var entries = deferredUnloads.long2ObjectEntrySet().iterator();
             while (entries.hasNext()) {
                 var entry = entries.next();
+                long chunkKey = entry.getLongKey();
                 try {
-                    if (blocksUnload(entry.getLongKey(), pending)) continue;
+                    if (blocksUnload(chunkKey, pending)) continue;
                 } catch (Throwable failure) {
                     entries.remove();
                     rethrow(failure);
                 }
                 Runnable body = entry.getValue();
                 entries.remove();
-                runUnload(body);
+                runUnload(chunkKey, body);
             }
         }
     }
@@ -121,7 +168,8 @@ public final class PoiChunkLoadFence {
                 || pending.test(chunkKey);
     }
 
-    private static void runUnload(Runnable body) {
+    private void runUnload(long chunkKey, Runnable body) {
+        revokeResidency(chunkKey);
         try {
             if (RegionScheduler.isActive()) RegionScheduler.runSuccessBodyIfHealthy(body);
             else body.run();
@@ -191,6 +239,9 @@ public final class PoiChunkLoadFence {
                 if (alreadyLoaded.test(chunkKey)) {
                     return false;
                 }
+                // NeoForge's public SectionStorage.remove can drop a column
+                // without passing through unload().
+                revokeResidency(chunkKey);
                 mine = new LoadAttempt();
                 this.inFlight.put(chunkKey, mine);
             }

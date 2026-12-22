@@ -1,6 +1,9 @@
 package com.axalotl.fabrolia.common.regions;
 
+import com.axalotl.fabrolia.api.fastutil.LockedLong2ObjectMap;
 import com.axalotl.fabrolia.common.utils.PoiChunkLoadFence;
+import it.unimi.dsi.fastutil.longs.Long2ObjectMap;
+import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
@@ -15,6 +18,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CancellationException;
+import java.util.concurrent.CompletableFuture;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -482,6 +486,151 @@ class PoiChunkLoadFenceTest {
         fence.discardUnloads(loadLock);
         fence.drainUnloads(loadLock, ignored -> false);
         assertEquals(0, unloads.get(), "closed storage retained a delayed IO callback");
+    }
+
+    /** The column under test has two sections, like a fan-out caught halfway. */
+    private static final long LOWER = 100L;
+    private static final long UPPER = 101L;
+
+    /** Vanilla's unpack: claim loadedChunks, then publish section by section. */
+    private static void load(PoiChunkLoadFence fence, Object loadLock, LongOpenHashSet loaded,
+                             Long2ObjectMap<Optional<String>> sections, String generation, Runnable halfway) {
+        assertTrue(fence.runExclusively(loadLock, KEY, loaded::contains, () -> {
+            synchronized (loadLock) {
+                loaded.add(KEY);
+            }
+            sections.put(LOWER, Optional.of(generation));
+            halfway.run();
+            sections.put(UPPER, Optional.empty());
+        }));
+    }
+
+    private static void drop(LongOpenHashSet loaded, Long2ObjectMap<Optional<String>> sections) {
+        sections.remove(LOWER);
+        sections.remove(UPPER);
+        loaded.remove(KEY);
+    }
+
+    @Test
+    void residentColumnIsReadWhileAnotherThreadHoldsLoadLock() throws Exception {
+        PoiChunkLoadFence fence = new PoiChunkLoadFence();
+        Object loadLock = new Object();
+        LongOpenHashSet loaded = new LongOpenHashSet();
+        Long2ObjectMap<Optional<String>> sections = new LockedLong2ObjectMap<>(new Long2ObjectOpenHashMap<>());
+        load(fence, loadLock, loaded, sections, "bed", () -> { });
+        fence.publishResidency(loadLock, KEY, loaded::contains);
+
+        CompletableFuture<List<Optional<String>>> read = new CompletableFuture<>();
+        Thread reader = new Thread(() -> {
+            try {
+                read.complete(List.of(fence.readResident(KEY, sections, LOWER),
+                        fence.readResident(KEY, sections, UPPER)));
+            } catch (Throwable failure) {
+                read.completeExceptionally(failure);
+            }
+        }, "poi-hot-reader");
+        synchronized (loadLock) {
+            reader.start();
+            assertEquals(List.of(Optional.of("bed"), Optional.empty()), read.get(5, TimeUnit.SECONDS),
+                    "a hot read must neither wait for loadLock nor lose a known-empty section");
+        }
+        reader.join(5000);
+        assertFalse(reader.isAlive());
+    }
+
+    @Test
+    void partiallyUnpackedColumnIsNeverResident() {
+        PoiChunkLoadFence fence = new PoiChunkLoadFence();
+        Object loadLock = new Object();
+        LongOpenHashSet loaded = new LongOpenHashSet();
+        Long2ObjectMap<Optional<String>> sections = new LockedLong2ObjectMap<>(new Long2ObjectOpenHashMap<>());
+        fence.publishResidency(loadLock, KEY, loaded::contains);
+        load(fence, loadLock, loaded, sections, "bed", () -> {
+            // loadedChunks already contains the column here, as in vanilla.
+            fence.publishResidency(loadLock, KEY, loaded::contains);
+            assertNull(fence.readResident(KEY, sections, LOWER), "reader accepted a half-published column");
+        });
+        assertNull(fence.readResident(KEY, sections, LOWER));
+        fence.publishResidency(loadLock, KEY, loaded::contains);
+        assertEquals(Optional.of("bed"), fence.readResident(KEY, sections, LOWER));
+    }
+
+    /** ABA: the column is unloaded and reloaded between the residency check and the section read. */
+    @Test
+    void readSpanningUnloadAndReloadIsRejectedEvenIfTheNewLoadIsResident() {
+        PoiChunkLoadFence fence = new PoiChunkLoadFence();
+        Object loadLock = new Object();
+        LongOpenHashSet loaded = new LongOpenHashSet();
+        AtomicReference<Runnable> beforeRead = new AtomicReference<>();
+        Long2ObjectMap<Optional<String>> sections = new Long2ObjectOpenHashMap<>() {
+            @Override
+            public Optional<String> get(long key) {
+                Runnable interleaved = beforeRead.getAndSet(null);
+                if (interleaved != null) interleaved.run();
+                return super.get(key);
+            }
+        };
+        load(fence, loadLock, loaded, sections, "old", () -> { });
+        fence.publishResidency(loadLock, KEY, loaded::contains);
+
+        AtomicInteger interleavings = new AtomicInteger();
+        beforeRead.set(() -> {
+            fence.unload(loadLock, KEY, ignored -> false, () -> {
+                assertNull(fence.readResident(KEY, sections, LOWER),
+                        "residency must be revoked before the unload body runs");
+                drop(loaded, sections);
+            });
+            load(fence, loadLock, loaded, sections, "new", () -> { });
+            fence.publishResidency(loadLock, KEY, loaded::contains);
+            interleavings.incrementAndGet();
+        });
+        assertNull(fence.readResident(KEY, sections, LOWER),
+                "a section of the next load passed the previous residency's check");
+        assertEquals(1, interleavings.get());
+        assertEquals(Optional.of("new"), fence.readResident(KEY, sections, LOWER));
+    }
+
+    @Test
+    void deferredUnloadKeepsHotReadsUntilItActuallyRuns() {
+        PoiChunkLoadFence fence = new PoiChunkLoadFence();
+        Object loadLock = new Object();
+        LongOpenHashSet loaded = new LongOpenHashSet();
+        Long2ObjectMap<Optional<String>> sections = new LockedLong2ObjectMap<>(new Long2ObjectOpenHashMap<>());
+        load(fence, loadLock, loaded, sections, "bed", () -> { });
+        fence.publishResidency(loadLock, KEY, loaded::contains);
+        fence.acquire(loadLock, KEY, () -> {
+            fence.unload(loadLock, KEY, ignored -> false, () -> drop(loaded, sections));
+            assertEquals(Optional.of("bed"), fence.readResident(KEY, sections, LOWER));
+            return null;
+        });
+        assertEquals(Optional.of("bed"), fence.readResident(KEY, sections, LOWER));
+
+        AtomicInteger halfwayReads = new AtomicInteger();
+        fence.drainUnloads(loadLock, ignored -> false);
+        assertNull(fence.readResident(KEY, sections, LOWER));
+        load(fence, loadLock, loaded, sections, "reloaded", () -> {
+            assertNull(fence.readResident(KEY, sections, LOWER), "drained unload left a stale residency");
+            halfwayReads.incrementAndGet();
+        });
+        assertEquals(1, halfwayReads.get());
+    }
+
+    /** NeoForge's public SectionStorage.remove drops a column under loadLock only. */
+    @Test
+    void columnRemovedOutsideTheFenceIsNotResidentDuringItsReload() {
+        PoiChunkLoadFence fence = new PoiChunkLoadFence();
+        Object loadLock = new Object();
+        LongOpenHashSet loaded = new LongOpenHashSet();
+        Long2ObjectMap<Optional<String>> sections = new LockedLong2ObjectMap<>(new Long2ObjectOpenHashMap<>());
+        load(fence, loadLock, loaded, sections, "old", () -> { });
+        fence.publishResidency(loadLock, KEY, loaded::contains);
+        synchronized (loadLock) {
+            drop(loaded, sections);
+        }
+        assertNull(fence.readResident(KEY, sections, LOWER));
+        load(fence, loadLock, loaded, sections, "new",
+                () -> assertNull(fence.readResident(KEY, sections, LOWER),
+                        "a residency from before the removal exposed a partial reload"));
     }
 
     /** Already-loaded chunks short-circuit without touching the unpack. */

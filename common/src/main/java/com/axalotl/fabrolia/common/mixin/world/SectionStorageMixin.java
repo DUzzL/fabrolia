@@ -67,7 +67,10 @@ import java.util.function.BooleanSupplier;
  *       retry: once a storage body has started, its exact failure propagates
  *       instead of replaying a potentially partial load. A column lease spans
  *       the subsequent required getter, so completing unpack does not admit
- *       unload before the result has been captured.</li>
+ *       unload before the result has been captured. Once a column is fully
+ *       unpacked, {@code getOrLoad} reads it without {@code loadLock} until
+ *       an unload revokes that residency
+ *       ({@link PoiChunkLoadFence#readResident}).</li>
  *   <li><b>{@code flushAll}/{@code tick} dirty-set (D8):</b> drain-loop
  *       semantics via {@code removeFirstLong()}; the vanilla
  *       {@code forEach + clear} silently discarded any {@code setDirty} that
@@ -225,10 +228,13 @@ public abstract class SectionStorageMixin<R, P> implements AutoCloseable, Fabrol
         if (this.outsideStoredRange(sectionKey)) return original.call(sectionKey);
         long chunkKey = ChunkPos.pack(net.minecraft.core.SectionPos.x(sectionKey),
                 net.minecraft.core.SectionPos.z(sectionKey));
+        Optional<R> resident = this.fabrolia$loadFence.readResident(chunkKey, this.storage, sectionKey);
+        if (resident != null) return resident;
         return this.fabrolia$acquirePoiColumn(chunkKey, () -> {
             // A hot first getter can otherwise observe a concurrent unpack's
             // first published section before that unpack has completed.
             this.unpackChunk(ChunkPos.unpack(chunkKey));
+            this.fabrolia$loadFence.publishResidency(this.loadLock, chunkKey, this.loadedChunks::contains);
             return original.call(sectionKey);
         });
     }
@@ -290,6 +296,8 @@ public abstract class SectionStorageMixin<R, P> implements AutoCloseable, Fabrol
         if (this.fabrolia$loadFence.isInFlight(entry.getLongKey())) {
             return new CompletableFuture<>();
         }
+        // This fan-out does not pass through the fence's unpack.
+        this.fabrolia$loadFence.revokeResidency(entry.getLongKey());
         return original.call(entry);
     }
 
