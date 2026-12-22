@@ -56,8 +56,10 @@ public final class PlayerDimensionTransition {
         if (owner == null) return false;
         var portal = process.portal;
         var entry = process.getEntryPosition().immutable();
+        // Part of the player's tick: another mod's exception costs this player the connection, as in vanilla.
         return AsyncIslandPacketContinuations.enqueueMain(owner, "player portal",
-                () -> AsyncIslandPlayerTicks.runFencedMainMutation("player portal", () -> {
+                () -> AsyncIslandPlayerTicks.runUnderConnectionLoop(player.connection,
+                        () -> AsyncIslandPlayerTicks.runFencedMainMutation("player portal", () -> {
                     if (player.level() != source || player.isRemoved() || !player.isAlive()) return;
                     var profiler = Profiler.get();
                     profiler.push("portal");
@@ -69,7 +71,7 @@ public final class PlayerDimensionTransition {
                     } finally {
                         profiler.pop();
                     }
-                }));
+                })));
     }
 
     /**
@@ -86,7 +88,8 @@ public final class PlayerDimensionTransition {
         var owner = AsyncIslandPacketContinuations.capture(player.connection);
         if (owner == null) return false;
         return AsyncIslandPacketContinuations.enqueueMain(owner, "End credits",
-                () -> AsyncIslandPlayerTicks.runFencedMainMutation("End credits", credits));
+                () -> AsyncIslandPlayerTicks.runUnderConnectionLoop(player.connection,
+                        () -> AsyncIslandPlayerTicks.runFencedMainMutation("End credits", credits)));
     }
 
     public static synchronized void enter(ServerPlayer player) {

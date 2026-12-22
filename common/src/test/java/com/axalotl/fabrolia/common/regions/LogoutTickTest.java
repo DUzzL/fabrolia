@@ -26,7 +26,7 @@ class LogoutTickTest {
         int loop = a5.indexOf(
                 "tickListenerAsConnectionLoop(pending.state, pending.listener, turnTick, pending.unitL, () -> {",
                 record);
-        int tick = a5.indexOf("pending.listener.tick();", loop);
+        int tick = a5.indexOf("runUnderConnectionLoop(pending.listener, pending.listener::tick);", loop);
         int departure = a5.indexOf("NetherPortalTransfers.completeTickLocalDeparture(pending.player);", tick);
         assertTrue(body > 0 && record > body && loop > record && tick > loop && departure > tick,
                 "the island's late half runs its listener tick through the connection-loop checks");
@@ -84,7 +84,7 @@ class LogoutTickTest {
         int handoff = a5.indexOf("private static void handOwedListenerTickToMain(");
         int handoffAdmit = a5.indexOf("ListenerTurnAdmission admission = beginListenerOutsideLoop(", handoff);
         int replay = a5.indexOf("private static void replayTransferredLate(", handoffAdmit);
-        int replayTick = a5.indexOf("pending.listener.tick();", replay);
+        int replayTick = a5.indexOf("runUnderConnectionLoop(pending.listener, pending.listener::tick);", replay);
         int replayFinish = a5.indexOf(
                 "finishListenerOutsideLoop(state, pending.listener, pending.mainListenerServerTick,", replayTick);
         assertTrue(handoff > 0 && handoffAdmit > handoff && replay > handoffAdmit && replayTick > replay

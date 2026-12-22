@@ -3,6 +3,7 @@ package com.axalotl.fabrolia.common.mixin.server;
 import com.axalotl.fabrolia.common.regions.AsyncIslandPacketContinuations;
 import com.axalotl.fabrolia.common.regions.PlayerCommandFenceScope;
 import com.axalotl.fabrolia.common.regions.RegionScheduler;
+import com.axalotl.fabrolia.common.regions.VanillaOutcome;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
@@ -32,7 +33,9 @@ import java.util.function.Consumer;
  * executor/future callbacks otherwise outlive that FIFO's empty marker.  Each
  * wrapper captures the relevant player or chat-session lifetime and republishes
  * the eventual body through {@link AsyncIslandPacketContinuations}. Vanilla execution is
- * unchanged when A5 is inactive or cannot authenticate the exact listener.
+ * unchanged when A5 is inactive or cannot authenticate the exact listener. An exception of such a body
+ * (a chat or sign listener of another mod) reaches vanilla's executor or chat chain, which logs or drops
+ * it and goes on ({@link VanillaOutcome}).
  */
 @Mixin(ServerGamePacketListenerImpl.class)
 public abstract class ServerGamePacketListenerDeferredContinuationMixin {
@@ -53,7 +56,7 @@ public abstract class ServerGamePacketListenerDeferredContinuationMixin {
             Operation<CompletableFuture> original) {
         AsyncIslandPacketContinuations.ContinuationOwner owner =
                 AsyncIslandPacketContinuations.capture(self());
-        Consumer routed = value -> RegionScheduler.runSuccessBodyIfHealthy(() -> {
+        Consumer routed = value -> VanillaOutcome.runIfHealthy(() -> {
             Runnable body = () -> consumer.accept(value);
             if (!AsyncIslandPacketContinuations.enqueuePlayer(
                     owner, "edit-book-filter", body)) {
@@ -80,7 +83,7 @@ public abstract class ServerGamePacketListenerDeferredContinuationMixin {
             Operation<CompletableFuture> original) {
         AsyncIslandPacketContinuations.ContinuationOwner owner =
                 AsyncIslandPacketContinuations.capture(self());
-        Consumer routed = value -> RegionScheduler.runSuccessBodyIfHealthy(() -> {
+        Consumer routed = value -> VanillaOutcome.runIfHealthy(() -> {
             Runnable body = () -> consumer.accept(value);
             if (!AsyncIslandPacketContinuations.enqueueMain(
                     owner, "sign-filter", body)) {
@@ -108,8 +111,7 @@ public abstract class ServerGamePacketListenerDeferredContinuationMixin {
             String message, boolean command, Runnable requestedHandler) {
         AsyncIslandPacketContinuations.ContinuationOwner owner =
                 AsyncIslandPacketContinuations.capture(self());
-        Runnable guardedHandler = () ->
-                RegionScheduler.runSuccessBodyIfHealthy(handler);
+        Runnable guardedHandler = () -> VanillaOutcome.runIfHealthy(handler);
         AsyncIslandPacketContinuations.register(owner, () -> {
             boolean owned;
             if (command) {
@@ -210,7 +212,7 @@ public abstract class ServerGamePacketListenerDeferredContinuationMixin {
             Operation<Void> original) {
         AsyncIslandPacketContinuations.ContinuationOwner owner =
                 AsyncIslandPacketContinuations.capture(self());
-        Consumer routed = value -> RegionScheduler.runSuccessBodyIfHealthy(() -> {
+        Consumer routed = value -> VanillaOutcome.runIfHealthy(() -> {
             Runnable body = () -> consumer.accept(value);
             if (!AsyncIslandPacketContinuations.enqueueMain(
                     owner, "chat-filter-broadcast", body)) {
@@ -237,7 +239,7 @@ public abstract class ServerGamePacketListenerDeferredContinuationMixin {
                 AsyncIslandPacketContinuations.capture(self());
         AsyncIslandPacketContinuations.ChatSessionOwner owner =
                 AsyncIslandPacketContinuations.captureChatSession(registrationOwner);
-        Runnable routed = () -> RegionScheduler.runSuccessBodyIfHealthy(() -> {
+        Runnable routed = () -> VanillaOutcome.runIfHealthy(() -> {
             if (!AsyncIslandPacketContinuations.enqueueChatSession(
                     owner, continuation)) {
                 continuation.run();

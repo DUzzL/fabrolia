@@ -51,7 +51,6 @@ public abstract class PlayerListMixin {
     }
 
     @org.spongepowered.asm.mixin.Unique
-    @SuppressWarnings("unchecked")
     private <T> T fabrolia$withPlayerLifecycleLease(
             net.minecraft.world.entity.Entity[] participants,
             java.util.function.Supplier<T> body) {
@@ -60,11 +59,11 @@ public abstract class PlayerListMixin {
                         com.axalotl.fabrolia.common.regions.RegionalPlayerEntityTicksV2
                                 .LifecycleMutationKind.HARD_EXIT,
                         participants);
-        Object[] result = new Object[1];
+        // Vanilla's callers (login, packets) disconnect one player for another mod's exception.
+        var outcome = new com.axalotl.fabrolia.common.regions.VanillaOutcome<T>();
         Throwable failure = null;
         try {
-            RegionScheduler.runSuccessBodyIfHealthy(
-                    () -> result[0] = body.get());
+            RegionScheduler.runSuccessBodyIfHealthy(() -> outcome.run(body));
         } catch (Throwable thrown) {
             failure = RegionScheduler.publishFatalAndSelectWinner(thrown);
         }
@@ -85,7 +84,7 @@ public abstract class PlayerListMixin {
         if (failure != null) {
             com.axalotl.fabrolia.common.regions.IslandCommands.publishAndPropagate(failure);
         }
-        return (T) result[0];
+        return outcome.get();
     }
 
     @WrapMethod(method = "placeNewPlayer(Lnet/minecraft/network/Connection;"
@@ -530,16 +529,18 @@ public abstract class PlayerListMixin {
                 if (owner != null) {
                     boolean release =
                             com.axalotl.fabrolia.common.regions.IslandCommands.mainClaimScoped(owner);
+                    // /save-all reports a failed save as a failed command.
+                    var outcome = new com.axalotl.fabrolia.common.regions.VanillaOutcome<Void>();
                     Throwable failure = null;
                     try {
                         // The claim wait can outlive this session.  Revalidate at
                         // the actual disk-write linearization point so an old
                         // player cannot overwrite a newly logged-in instance.
-                        RegionScheduler.runSuccessBodyIfHealthy(() -> {
+                        RegionScheduler.runSuccessBodyIfHealthy(() -> outcome.run(() -> {
                             if (fabrolia$isCurrentPlayerSession(player, true)) {
                                 fabrolia$writePlayerAndCaptureLogoutPearls(player, original);
                             }
-                        });
+                        }));
                     } catch (Throwable thrown) {
                         failure = RegionScheduler.publishFatalAndSelectWinner(thrown);
                     }
@@ -561,12 +562,13 @@ public abstract class PlayerListMixin {
                         com.axalotl.fabrolia.common.regions.IslandCommands
                                 .publishAndPropagate(failure);
                     }
+                    outcome.get();
                     return;
                 }
             }
         }
         if (fabrolia$isCurrentPlayerSession(player, true)) {
-            RegionScheduler.runSuccessBodyIfHealthy(
+            com.axalotl.fabrolia.common.regions.VanillaOutcome.runIfHealthy(
                     () -> fabrolia$writePlayerAndCaptureLogoutPearls(player, original));
         }
     }
@@ -575,16 +577,17 @@ public abstract class PlayerListMixin {
     private static void fabrolia$writePlayerAndCaptureLogoutPearls(
             ServerPlayer player, Operation<Void> original) {
         if (FabroliaRemovalContext.CURRENT.get() != player) {
-            RegionScheduler.runSuccessBodyIfHealthy(() -> original.call(player));
+            com.axalotl.fabrolia.common.regions.VanillaOutcome.runIfHealthy(() -> original.call(player));
             return;
         }
         var frame = com.axalotl.fabrolia.common.parallelised.utils.PearlLogoutSaveCapture
                 .begin(player);
         boolean succeeded = false;
+        var outcome = new com.axalotl.fabrolia.common.regions.VanillaOutcome<Void>();
         Throwable failure = null;
         try {
-            RegionScheduler.runSuccessBodyIfHealthy(() -> original.call(player));
-            succeeded = true;
+            RegionScheduler.runSuccessBodyIfHealthy(() -> outcome.run(() -> original.call(player)));
+            succeeded = outcome.failure() == null;
         } catch (Throwable thrown) {
             failure = RegionScheduler.publishFatalAndSelectWinner(thrown);
         }
@@ -610,6 +613,7 @@ public abstract class PlayerListMixin {
             com.axalotl.fabrolia.common.regions.IslandCommands
                     .publishAndPropagate(failure);
         }
+        outcome.get();
     }
 
     /**

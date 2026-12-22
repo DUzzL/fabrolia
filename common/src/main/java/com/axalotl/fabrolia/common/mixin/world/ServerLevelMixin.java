@@ -1024,6 +1024,9 @@ public abstract class ServerLevelMixin extends Level implements WorldGenLevel,
                     "ServerLevel.save", () -> selfLevel.save(listener, flush, skipSave));
             return;
         }
+        // A save listener of another mod may throw: /save-all reports that as a failed command.
+        com.axalotl.fabrolia.common.regions.VanillaOutcome<Void> outcome =
+                new com.axalotl.fabrolia.common.regions.VanillaOutcome<>();
         com.axalotl.fabrolia.common.regions.RegionizedServer rsq =
                 com.axalotl.fabrolia.common.regions.RegionScheduler.forLevel(this.getLevel());
         if (rsq == null || !rsq.asyncActive
@@ -1038,9 +1041,10 @@ public abstract class ServerLevelMixin extends Level implements WorldGenLevel,
                 chunkMap.fabrolia$flushDeferredOwnerUnloads();
                 if (!skipSave) com.axalotl.fabrolia.common.regions.EndArrivalSavedData
                         .beforeLevelSave(this.getLevel());
-                original.call(listener, flush, skipSave);
+                outcome.run(() -> original.call(listener, flush, skipSave));
                 chunkMap.fabrolia$flushDeferredOwnerUnloads();
             });
+            outcome.get();
             return;
         }
         boolean took = rsq.quiesceAllIslands();
@@ -1056,7 +1060,7 @@ public abstract class ServerLevelMixin extends Level implements WorldGenLevel,
                 chunkMap.fabrolia$flushDeferredOwnerUnloads();
                 if (!skipSave) com.axalotl.fabrolia.common.regions.EndArrivalSavedData
                         .beforeLevelSave(this.getLevel());
-                original.call(listener, flush, skipSave);
+                outcome.run(() -> original.call(listener, flush, skipSave));
                 chunkMap.fabrolia$flushDeferredOwnerUnloads();
             });
         } catch (Throwable primary) {
@@ -1080,6 +1084,7 @@ public abstract class ServerLevelMixin extends Level implements WorldGenLevel,
             FailStops.<RuntimeException>rethrow(
                     RegionScheduler.publishFatalAndSelectWinner(failure));
         }
+        outcome.get();
     }
 
     // Native and island drains share one admitted-identity set. A queue
@@ -1174,6 +1179,9 @@ public abstract class ServerLevelMixin extends Level implements WorldGenLevel,
             FabroliaNavigationBatch navigationState = (Object) this instanceof FabroliaNavigationBatch batch
                     ? batch : null;
             final boolean[] restoreRequired = {false};
+            // An explosion in a packet or command: vanilla's caller outlives another mod's exception.
+            com.axalotl.fabrolia.common.regions.VanillaOutcome<Void> outcome =
+                    new com.axalotl.fabrolia.common.regions.VanillaOutcome<>();
             Throwable failure = null;
             try {
                 RegionScheduler.runSuccessBodyIfHealthy(() -> {
@@ -1182,7 +1190,7 @@ public abstract class ServerLevelMixin extends Level implements WorldGenLevel,
                         navigationState.fabrolia$beginNavigationBatch();
                         restoreRequired[0] = true;
                     }
-                    original.call(
+                    outcome.run(() -> original.call(
                             source, damageSource, damageCalculator,
                             x, y, z, radius, fire,
                             explosionInteraction,
@@ -1190,7 +1198,7 @@ public abstract class ServerLevelMixin extends Level implements WorldGenLevel,
                             largeExplosionParticles,
                             particleInfo,
                             explosionSound
-                    );
+                    ));
                 });
             } catch (Throwable bodyFailure) {
                 // Select the exact vanilla/Fabric W before making the suppression
@@ -1222,6 +1230,7 @@ public abstract class ServerLevelMixin extends Level implements WorldGenLevel,
             if (failure != null) {
                 FailStops.<RuntimeException>rethrow(failure);
             }
+            outcome.get();
         }
     }
 

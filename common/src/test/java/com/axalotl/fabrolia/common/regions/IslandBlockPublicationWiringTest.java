@@ -177,7 +177,8 @@ class IslandBlockPublicationWiringTest {
                 "com/axalotl/fabrolia/common/regions/AsyncIslandPlayerTicks",
                 "sendPredictedBlockCorrections", null);
         int listenerTick = callIndex(lateBody,
-                "net/minecraft/server/network/ServerGamePacketListenerImpl", "tick", "()V");
+                "com/axalotl/fabrolia/common/regions/AsyncIslandPlayerTicks",
+                "runUnderConnectionLoop", null);
         assertTrue(corrections >= 0 && listenerTick > corrections,
                 "the actor's corrections precede the listener tick that sends its ACK");
     }
@@ -192,7 +193,8 @@ class IslandBlockPublicationWiringTest {
                         "com/axalotl/fabrolia/common/regions/AsyncIslandPlayerTicks",
                         "sendPredictedBlockCorrections", null) >= 0)
                 .filter(method -> callIndex(method,
-                        "net/minecraft/server/network/ServerGamePacketListenerImpl", "tick", "()V") >= 0)
+                        "com/axalotl/fabrolia/common/regions/AsyncIslandPlayerTicks",
+                        "runUnderConnectionLoop", null) >= 0)
                 .findFirst().orElseThrow(() -> new AssertionError("missing island listener correction"));
     }
 

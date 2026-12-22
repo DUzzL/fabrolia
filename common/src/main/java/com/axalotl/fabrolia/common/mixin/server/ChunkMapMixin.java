@@ -348,6 +348,8 @@ public abstract class ChunkMapMixin extends SimpleRegionStorage implements Chunk
         }
 
         private void execute(boolean topLevel) {
+            com.axalotl.fabrolia.common.regions.VanillaOutcome<Void> outcome =
+                    new com.axalotl.fabrolia.common.regions.VanillaOutcome<>();
             try {
                 net.minecraft.server.MinecraftServer server = level.getServer();
                 if (server == null || !server.isSameThread()) {
@@ -358,7 +360,7 @@ public abstract class ChunkMapMixin extends SimpleRegionStorage implements Chunk
                 // Recheck before claiming as well, so a deferred stale task
                 // cannot fence or consume a replacement holder at this key.
                 if (pendingUnloads.get(chunkPos) != holder) {
-                    completeHealthy();
+                    complete(outcome);
                     return;
                 }
 
@@ -367,8 +369,8 @@ public abstract class ChunkMapMixin extends SimpleRegionStorage implements Chunk
                                 .forLevel(level);
                 if (runtime == null || !runtime.asyncActive
                         || runtime.currentThreadHoldsAllClaims()) {
-                    runBody();
-                    completeHealthy();
+                    runBody(outcome);
+                    complete(outcome);
                     return;
                 }
                 com.axalotl.fabrolia.common.regions.IslandRegistry.PIsland owner =
@@ -379,8 +381,8 @@ public abstract class ChunkMapMixin extends SimpleRegionStorage implements Chunk
                     // A null current owner is safe: topology can publish that
                     // state only from Main's all-claims rebuild window, before
                     // any successor unit is admitted.
-                    runBody();
-                    completeHealthy();
+                    runBody(outcome);
+                    complete(outcome);
                     return;
                 }
                 if (!topLevel) {
@@ -390,8 +392,8 @@ public abstract class ChunkMapMixin extends SimpleRegionStorage implements Chunk
                             .commitSuccessIfHealthy(() -> deferred.add(this));
                     return;
                 }
-                runWithOwnerClaim(owner);
-                completeHealthy();
+                runWithOwnerClaim(owner, outcome);
+                complete(outcome);
             } catch (Throwable thrown) {
                 Throwable winner =
                         com.axalotl.fabrolia.common.regions.RegionScheduler
@@ -401,19 +403,20 @@ public abstract class ChunkMapMixin extends SimpleRegionStorage implements Chunk
             }
         }
 
-        private void runBody() {
+        private void runBody(com.axalotl.fabrolia.common.regions.VanillaOutcome<Void> outcome) {
             com.axalotl.fabrolia.common.regions.RegionScheduler
-                    .runSuccessBodyIfHealthy(body);
+                    .runSuccessBodyIfHealthy(() -> outcome.run(body));
         }
 
         private void runWithOwnerClaim(
-                com.axalotl.fabrolia.common.regions.IslandRegistry.PIsland owner) {
+                com.axalotl.fabrolia.common.regions.IslandRegistry.PIsland owner,
+                com.axalotl.fabrolia.common.regions.VanillaOutcome<Void> outcome) {
             boolean release = false;
             Throwable failure = null;
             try {
                 release = com.axalotl.fabrolia.common.regions.IslandCommands
                         .mainClaimScoped(owner);
-                runBody();
+                runBody(outcome);
             } catch (Throwable bodyFailure) {
                 failure = com.axalotl.fabrolia.common.regions.RegionScheduler
                         .publishFatalAndSelectWinner(bodyFailure);
@@ -434,10 +437,16 @@ public abstract class ChunkMapMixin extends SimpleRegionStorage implements Chunk
             }
         }
 
-        private void completeHealthy() {
+        /**
+         * Ends vanilla's continuation. An exception of the unload body (a mod's chunk unload listener)
+         * fails the future, whose vanilla handler logs "Failed to save chunk" and goes on.
+         */
+        private void complete(com.axalotl.fabrolia.common.regions.VanillaOutcome<Void> outcome) {
             com.axalotl.fabrolia.common.regions.RegionScheduler
                     .commitSuccessIfHealthy(() -> {
-                if (!completion.complete(null)) {
+                Exception failure = outcome.failure();
+                if (!(failure == null ? completion.complete(null)
+                        : completion.completeExceptionally(failure))) {
                     throw new IllegalStateException(
                             "chunk unload continuation completed more than once");
                 }
@@ -709,9 +718,12 @@ public abstract class ChunkMapMixin extends SimpleRegionStorage implements Chunk
             fabrolia$syncTrackingViewUpdate(player, original);
             return;
         }
+        // A chunk watch listener of another mod may throw: login and /tp outlive it in vanilla.
+        var outcome = new com.axalotl.fabrolia.common.regions.VanillaOutcome<Void>();
         com.axalotl.fabrolia.common.regions.RegionScheduler.runSuccessBodyIfHealthy(() ->
                 com.axalotl.fabrolia.common.regions.AsyncIslandPlayerTicks.tryRunMainTrackingView(
-                        player, () -> fabrolia$syncTrackingViewUpdate(player, original)));
+                        player, () -> outcome.run(() -> fabrolia$syncTrackingViewUpdate(player, original))));
+        outcome.get();
     }
 
     /** Share move/status's transaction through both the old-view read and the
@@ -725,16 +737,14 @@ public abstract class ChunkMapMixin extends SimpleRegionStorage implements Chunk
     @Unique
     private synchronized void fabrolia$syncTrackingViewUpdate(
             ServerPlayer player, Operation<Void> original) {
-        com.axalotl.fabrolia.common.regions.RegionScheduler.runSuccessBodyIfHealthy(
-                () -> original.call(player));
+        com.axalotl.fabrolia.common.regions.VanillaOutcome.runIfHealthy(() -> original.call(player));
     }
 
     @WrapMethod(method = "applyChunkTrackingView")
     private synchronized void fabrolia$syncTrackingViewApply(
             ServerPlayer player, net.minecraft.server.level.ChunkTrackingView view,
             Operation<Void> original) {
-        com.axalotl.fabrolia.common.regions.RegionScheduler.runSuccessBodyIfHealthy(
-                () -> original.call(player, view));
+        com.axalotl.fabrolia.common.regions.VanillaOutcome.runIfHealthy(() -> original.call(player, view));
     }
 
     @ModifyExpressionValue(method = "move",

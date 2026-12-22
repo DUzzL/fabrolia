@@ -566,13 +566,17 @@ public final class IslandFunctionHead {
             IslandFunctionScope.runUnscoped(body);
             return;
         }
+        // The caller logs a line that throws and goes on, as vanilla does with the function.
+        VanillaOutcome<Void> outcome = new VanillaOutcome<>();
         Throwable failure = null;
         try {
-            RegionScheduler.runSuccessBodyIfHealthy(() -> IslandFunctionScope.runUnscoped(body));
+            RegionScheduler.runSuccessBodyIfHealthy(
+                    () -> outcome.run(() -> IslandFunctionScope.runUnscoped(body)));
         } catch (Throwable thrown) {
             failure = RegionScheduler.publishFatalAndSelectWinner(thrown);
         }
         IslandCommands.releaseAllExceptAndPropagate(failure);
+        outcome.get();
     }
 
     // ------------------------------------------------------------------

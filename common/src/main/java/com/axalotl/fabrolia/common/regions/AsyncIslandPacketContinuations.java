@@ -330,7 +330,7 @@ public final class AsyncIslandPacketContinuations {
                 Objects.requireNonNull(future, "future");
                 Objects.requireNonNull(consumer, "consumer");
                 Consumer<T> routed = value ->
-                        RegionScheduler.runSuccessBodyIfHealthy(() -> {
+                        VanillaOutcome.runIfHealthy(() -> {
                             Runnable body = () -> consumer.accept(value);
                             if (!enqueueMain(owner, label, body)) {
                                 consumer.accept(value);

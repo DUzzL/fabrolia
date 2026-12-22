@@ -193,7 +193,6 @@ public abstract class EntityMixin implements ParallelProcessor.TickGuard, Region
     }
 
     @Unique
-    @SuppressWarnings("unchecked")
     private <T> T fabrolia$withPlayerLifecycleLease(
             com.axalotl.fabrolia.common.regions.RegionalPlayerEntityTicksV2.LifecycleMutationKind
                     kind,
@@ -202,12 +201,13 @@ public abstract class EntityMixin implements ParallelProcessor.TickGuard, Region
         com.axalotl.fabrolia.common.regions.RegionalPlayerEntityTicksV2.LifecycleLeaseScope scope =
                 com.axalotl.fabrolia.common.regions.RegionalPlayerEntityTicksV2
                         .beginLifecycleMutation(kind, participants);
-        Object[] result = new Object[1];
+        // Vanilla's callers (packets, commands) outlive another mod's exception.
+        var outcome = new com.axalotl.fabrolia.common.regions.VanillaOutcome<T>();
         Throwable failure = null;
         try {
-            RegionScheduler.runSuccessBodyIfHealthy(
-                    () -> result[0] = com.axalotl.fabrolia.common.regions.NetherPortalPlayerAccess
-                            .withRidePublication(participants, body));
+            RegionScheduler.runSuccessBodyIfHealthy(() -> outcome.run(
+                    () -> com.axalotl.fabrolia.common.regions.NetherPortalPlayerAccess
+                            .withRidePublication(participants, body)));
         } catch (Throwable thrown) {
             // A vanilla/Fabric lifecycle mutation has entered. Close the
             // shared start gate before releasing any participant lease.
@@ -233,7 +233,7 @@ public abstract class EntityMixin implements ParallelProcessor.TickGuard, Region
             failure = RegionScheduler.publishFatalAndSelectWinner(failure);
         }
         if (failure != null) FailStops.<RuntimeException>rethrow(failure);
-        return (T) result[0];
+        return outcome.get();
     }
 
     /**

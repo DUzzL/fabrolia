@@ -163,12 +163,12 @@ public final class PlayerRemoteState {
                 && inAnotherIsland(player, level, block) || remoteMenuOpen(player);
         if (!remote || !RegionScheduler.asyncLive() || IslandCommands.fenceWindowHeld()) return false;
         var listener = player.connection;
-        RegionScheduler.enqueueMainOnlyLater(() -> AsyncIslandPlayerTicks.runFencedMainMutation(
-                FENCE_REMOTE_MENU, () -> {
+        RegionScheduler.enqueueMainOnlyLater(() -> AsyncIslandPlayerTicks.runUnderConnectionLoop(listener,
+                () -> AsyncIslandPlayerTicks.runFencedMainMutation(FENCE_REMOTE_MENU, () -> {
                     if (player.isRemoved() || player.hasDisconnected() || player.connection != listener
                             || block != null && block.isRemoved()) return;
                     player.openMenu(provider);
-                }));
+                })));
         return true;
     }
 

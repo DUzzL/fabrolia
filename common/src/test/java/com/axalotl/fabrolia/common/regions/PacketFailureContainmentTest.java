@@ -76,6 +76,32 @@ final class PacketFailureContainmentTest {
         assertSame(bug, recorder.reported.get(0));
     }
 
+    /**
+     * The second part of a chat message, sign or book: vanilla runs it as a task or a link of the chat
+     * chain, which logs or drops a failure. The player is not disconnected for it.
+     */
+    @Test
+    void aFailingContinuationIsNoPacketErrorOfThePlayer() {
+        Recorder recorder = new Recorder();
+        PacketListener listener = (PacketListener) Proxy.newProxyInstance(
+                PacketListener.class.getClassLoader(),
+                new Class<?>[] {PacketListener.class, PacketProcessor.Handler.class},
+                (proxy, method, args) -> {
+                    recorder.reported.add(new IllegalStateException(method.getName()));
+                    return null;
+                });
+        Packet<?> continuation = (Packet<?>) Proxy.newProxyInstance(
+                PacketFailureContainmentTest.class.getClassLoader(),
+                new Class<?>[] {Packet.class, InProcessListenerPacket.class},
+                (proxy, method, args) -> {
+                    if (method.getName().equals("handle")) throw foreignSuggestionBug();
+                    if (method.getName().equals("type")) return null;
+                    throw new UnsupportedOperationException(method.getName());
+                });
+        AsyncIslandPlayerTicks.handle(continuation, listener);
+        assertTrue(recorder.reported.isEmpty(), "the listener hears nothing");
+    }
+
     @Test
     void fabroliaInvariantFromAMergedMixinMemberStaysFailStop() {
         IllegalStateException invariant = new IllegalStateException("A5 source-local packet left its claimed island");

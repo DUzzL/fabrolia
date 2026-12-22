@@ -127,7 +127,7 @@ final class ResidualFailStopWiringTest {
         String teleport = section(player,
                 "private ServerPlayer fabrolia$markPlayerDimensionTransition",
                 "Respawn/shadow copy mutates both exact session objects");
-        int teleportBody = teleport.indexOf("result = original.call(transition)");
+        int teleportBody = teleport.indexOf("outcome.run(() -> original.call(transition))");
         int teleportCatch = teleport.indexOf("catch (Throwable thrown)", teleportBody);
         int teleportWinner = teleport.indexOf(".publishFatalAndSelectWinner(thrown)", teleportCatch);
         int markerRelease = teleport.indexOf("PlayerDimensionTransition.exit(self)", teleportWinner);
@@ -137,7 +137,7 @@ final class ResidualFailStopWiringTest {
                 ".publishFatalAndSelectWinner(candidate)", cleanupMerge);
         int teleportRethrow = teleport.indexOf(
                 "FailStops.<RuntimeException>rethrow(failure)", cleanupWinner);
-        int successReturn = teleport.indexOf("return result", teleportRethrow);
+        int successReturn = teleport.indexOf("return outcome.get()", teleportRethrow);
         assertTrue(teleportBody >= 0 && teleportCatch > teleportBody
                         && teleportWinner > teleportCatch && markerRelease > teleportWinner
                         && cleanupMerge > markerRelease && cleanupWinner > cleanupMerge

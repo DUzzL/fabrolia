@@ -246,6 +246,7 @@ public final class NetherPortalPlayerAccess {
     /** Publish prospective camera identity before cancellation, closing admission against new followers. */
     public static void changeCamera(ServerPlayer player, Entity target, Runnable body) {
         boolean tookFence = false;
+        VanillaOutcome<Void> outcome = new VanillaOutcome<>();
         Throwable failure = null;
         try {
             // Foreign spectate/admin changes are rare Main lifecycle operations.
@@ -260,13 +261,13 @@ public final class NetherPortalPlayerAccess {
             }
             Reservation owner = captured(player);
             if (owner == null) {
-                changeCameraBody(player, target, body);
+                outcome.run(() -> changeCameraBody(player, target, body));
             } else {
                 synchronized (owner) {
                     if (owner.executionReserved && NetherPortalTransfers.currentTransfer() != owner.request) {
                         throw new IllegalStateException("Camera mutation crossed reserved Nether body custody");
                     }
-                    changeCameraBody(player, target, body);
+                    outcome.run(() -> changeCameraBody(player, target, body));
                 }
             }
         } catch (Throwable problem) {
@@ -274,6 +275,7 @@ public final class NetherPortalPlayerAccess {
         }
         if (tookFence) failure = IslandCommands.releaseAllExcept(failure);
         if (failure != null) FailStops.<Void, RuntimeException>rethrowValue(failure);
+        outcome.get();
     }
 
     private static void changeCameraBody(ServerPlayer player, Entity target, Runnable body) {
@@ -281,6 +283,7 @@ public final class NetherPortalPlayerAccess {
         var tokens = List.of(token);
         Entity previousTarget = player.getCamera();
         AsyncIslandPlayerTicks.beginLifecycleMutationBody(token);
+        VanillaOutcome<Void> outcome = new VanillaOutcome<>();
         Throwable failure = null;
         try {
             withRidePublication(new Entity[]{player}, () -> {
@@ -293,7 +296,7 @@ public final class NetherPortalPlayerAccess {
                 NetherPortalTransfers.cancelForLifecycle(player);
                 if (target != null) NetherPortalTransfers.cancelForLifecycle(target);
                 if (previousTarget != player) NetherPortalTransfers.cancelForLifecycle(previousTarget);
-                RegionScheduler.runSuccessBodyIfHealthy(body);
+                RegionScheduler.runSuccessBodyIfHealthy(() -> outcome.run(body));
                 return null;
             });
         } catch (Throwable problem) {
@@ -311,6 +314,7 @@ public final class NetherPortalPlayerAccess {
         }
         if (failure != null) FailStops.<Void, RuntimeException>rethrowValue(
                 RegionScheduler.publishFatalAndSelectWinner(failure));
+        outcome.get();
     }
 
 
@@ -439,7 +443,7 @@ public final class NetherPortalPlayerAccess {
             if (entity instanceof ServerPlayer player) players.add(player);
         }
         int marked = 0;
-        T result = null;
+        VanillaOutcome<T> outcome = new VanillaOutcome<>();
         Throwable failure = null;
         try {
             synchronized (CAMERAS) {
@@ -451,7 +455,7 @@ public final class NetherPortalPlayerAccess {
                 }
             }
             for (Entity entity : component.keySet()) NetherPortalTransfers.cancelForLifecycle(entity);
-            result = body.get();
+            outcome.run(body);
         } catch (Throwable problem) {
             failure = RegionScheduler.publishFatalAndSelectWinner(problem);
         }
@@ -469,7 +473,7 @@ public final class NetherPortalPlayerAccess {
             }
         }
         if (failure != null) return FailStops.<T, RuntimeException>rethrowValue(failure);
-        return result;
+        return outcome.get();
     }
 
     /** Called by the core's clean Main drain and already-exclusive healthy-stop settlement. */

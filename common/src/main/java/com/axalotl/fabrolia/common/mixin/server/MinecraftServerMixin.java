@@ -402,7 +402,9 @@ public class MinecraftServerMixin {
                     () -> self.saveAllChunks(silent, flush, force), false);
         }
         boolean took = IslandCommands.quiesceAllExcept(null);
-        boolean result = false;
+        // A save listener of another mod may throw: /save-all reports a failed command then, and the
+        // autosave crashes the server as in vanilla.
+        var outcome = new com.axalotl.fabrolia.common.regions.VanillaOutcome<Boolean>();
         Throwable failure = null;
         try {
             // Seal every source BEFORE the first destination snapshot. The
@@ -410,9 +412,9 @@ public class MinecraftServerMixin {
             RegionScheduler.runSuccessBodyIfHealthy(() ->
                     com.axalotl.fabrolia.common.regions.CrossDimArrivals
                             .flushForServerSave());
-            result = RegionScheduler.callSuccessBooleanIfHealthy(
+            RegionScheduler.runSuccessBodyIfHealthy(() -> outcome.run(
                     () -> com.axalotl.fabrolia.common.save.SaveDurability.callDeferred(
-                            () -> original.call(silent, flush, force)));
+                            () -> original.call(silent, flush, force))));
         } catch (Throwable primary) {
             failure = RegionScheduler.publishFatalAndSelectWinner(primary);
         }
@@ -427,7 +429,7 @@ public class MinecraftServerMixin {
         if (flush) {
             com.axalotl.fabrolia.common.save.AsyncSaveWriter.INSTANCE.awaitAll();
         }
-        return result;
+        return outcome.get();
     }
 
     /**

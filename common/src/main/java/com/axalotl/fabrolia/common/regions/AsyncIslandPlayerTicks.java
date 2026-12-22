@@ -686,10 +686,13 @@ public final class AsyncIslandPlayerTicks {
                     "A5 routed player mutation '" + operation
                             + "' could not establish its Main world fence");
         }
+        // The caller decides about another mod's exception: a packet handler reports it, an entity tick
+        // on Main ends the server with it.
+        VanillaOutcome<Void> outcome = new VanillaOutcome<>();
         Throwable failure = null;
         try {
             RegionScheduler.runSuccessBodyIfHealthy(
-                    () -> mutation.run(null, null, null));
+                    () -> outcome.run(() -> mutation.run(null, null, null)));
         } catch (Throwable thrown) {
             // Select W before releasing the existing command/lifecycle fence.
             failure = publishFatalFailure(thrown);
@@ -705,6 +708,7 @@ public final class AsyncIslandPlayerTicks {
             }
         }
         if (failure != null) FailStops.rethrow(publishFatalFailure(failure));
+        outcome.get();
     }
 
     /** Linearizes a physical-Main listener/command body against island attach. */
@@ -2309,7 +2313,7 @@ public final class AsyncIslandPlayerTicks {
                     // obligation of this tick is consumed either way.
                     tickListenerAsConnectionLoop(pending.state, pending.listener, turnTick, pending.unitL, () -> {
                         sendPredictedBlockCorrections(pending);
-                        pending.listener.tick();
+                        runUnderConnectionLoop(pending.listener, pending.listener::tick);
                     });
                     // doTick is this player's entity body; unlike the regional
                     // tickEntity path it has no outer departure-visibility closer.
@@ -2458,7 +2462,7 @@ public final class AsyncIslandPlayerTicks {
             LOGGER.warn("[softcutlate] owed listener tick of {} runs on {}",
                     pending.listener.player.getScoreboardName(), Thread.currentThread().getName());
         }
-        pending.listener.tick();
+        runUnderConnectionLoop(pending.listener, pending.listener::tick);
         finishListenerOutsideLoop(state, pending.listener, pending.mainListenerServerTick,
                 pending.unitL, admission);
 
@@ -2601,6 +2605,40 @@ public final class AsyncIslandPlayerTicks {
                                                boolean disconnectPending,
                                                boolean listenerPlayerBound) {
         return listenerGateCurrent && !disconnectPending && listenerPlayerBound;
+    }
+
+    /** The name vanilla's connection loop logs under. */
+    private static final org.slf4j.Logger CONNECTION_LOOP_LOGGER = org.slf4j.LoggerFactory.getLogger(
+            net.minecraft.server.network.ServerConnectionListener.class);
+
+    /**
+     * Runs a player's listener tick, or a part of it that Main runs later, as vanilla's connection loop runs
+     * it ({@code ServerConnectionListener.tick}): an ordinary exception of vanilla or of another mod is
+     * logged and disconnects this player, and the server goes on. For a memory connection (the host of a
+     * single-player world) vanilla crashes, so the exception stays fatal. So it does for a Carpet fake
+     * player, whose tick runs in the entity tick.
+     */
+    public static void runUnderConnectionLoop(ServerGamePacketListenerImpl listener, Runnable tick) {
+        VanillaOutcome<Void> outcome = new VanillaOutcome<>();
+        outcome.run(tick);
+        Exception failure = outcome.failure();
+        if (failure == null) return;
+        Throwable cleanup = cleanupKnownListenerFailureState(listener.player, null);
+        if (cleanup != null) FailStops.<RuntimeException>rethrow(cleanup);
+        if (isCarpetFake(listener.player)) outcome.get();
+        ServerCommonPacketListenerAccessor access = listenerConnectionAccess(listener);
+        Connection connection = access.fabrolia$getConnection();
+        if (connection.isMemoryConnection()) {
+            throw new net.minecraft.ReportedException(
+                    net.minecraft.CrashReport.forThrowable(failure, "Ticking memory connection"));
+        }
+        CONNECTION_LOOP_LOGGER.warn("Failed to handle packet for {}",
+                connection.getLoggableAddress(access.fabrolia$getServer().logIPs()), failure);
+        net.minecraft.network.chat.Component reason =
+                net.minecraft.network.chat.Component.literal("Internal server error");
+        connection.send(new net.minecraft.network.protocol.common.ClientboundDisconnectPacket(reason),
+                net.minecraft.network.PacketSendListener.thenRun(() -> connection.disconnect(reason)));
+        connection.setReadOnly();
     }
 
     private enum ListenerTurnAdmission { UNCHECKED, OPEN, OPEN_AT_LOOP, SKIP }
@@ -3471,12 +3509,17 @@ public final class AsyncIslandPlayerTicks {
      * Binding and lease admission share the same monitor as {@link #ensureOwner}; a
      * negative island observation therefore cannot race into a duplicate Main body.
      */
-    public static void runMainListenerTick(ServerGamePacketListenerImpl listener, Runnable body) {
-        Objects.requireNonNull(body, "body");
+    public static void runMainListenerTick(ServerGamePacketListenerImpl listener, Runnable tick) {
+        Objects.requireNonNull(tick, "tick");
+        // Queued for later, the tick is outside vanilla's connection loop. Run here, it is inside: an
+        // exception vanilla's loop handles leaves the lease and the claim first and then reaches it.
+        Runnable body = () -> runUnderConnectionLoop(listener, tick);
+        VanillaOutcome<Void> outcome = new VanillaOutcome<>();
         MainExecutionLease lease = beginMainListenerTick(listener, body);
         if (!lease.runOriginal || listener == null || listener.player == null
                 || physicalMain(listener.player) != MinecraftThreadCheck.YES) {
-            lease.execute(body);
+            lease.execute(() -> outcome.run(tick));
+            outcome.get();
             return;
         }
         // Even OFF intent may leave a committed autonomous owner. The spatial
@@ -3490,12 +3533,13 @@ public final class AsyncIslandPlayerTicks {
             RegionScheduler.runListenerTickWithMainClaim(player, () -> {
                 if (cancelDirectMainListenerTick(
                         lease.state, listener, player, lifecycle, body)) return;
-                body.run();
+                outcome.run(tick);
                 if (listener.player == player && (player.isPassenger() || player.isVehicle())) {
                     RideConnectionWindow.afterListener(player);
                 }
             }, () -> cancelDirectMainListenerTick(lease.state, listener, player, lifecycle, body));
         });
+        outcome.get();
     }
 
     /**
@@ -5619,6 +5663,12 @@ public final class AsyncIslandPlayerTicks {
             throw wrongThread;
         } catch (Exception failure) {
             if (!vanillaContainsPacketFailure(failure)) throw failure;
+            if (packet instanceof InProcessListenerPacket) {
+                // No packet of the client: the second part of a chat message, sign or book, which vanilla
+                // runs as a task or a link of the chat chain. Those log or drop a failure and go on.
+                LOGGER.error("Failed to run {} of a player, continuing", packet.type(), failure);
+                return;
+            }
             onPacketError(listener, packet, failure);
         }
     }
@@ -5682,18 +5732,9 @@ public final class AsyncIslandPlayerTicks {
      */
     public static void runVanillaPacketBody(java.util.function.Consumer<Runnable> route,
                                             Runnable vanillaBody) {
-        Exception[] contained = new Exception[1];
-        route.accept(() -> {
-            try {
-                vanillaBody.run();
-            } catch (RunningOnDifferentThreadException wrongThread) {
-                throw wrongThread;
-            } catch (Exception failure) {
-                if (!vanillaContainsPacketFailure(failure)) throw failure;
-                contained[0] = failure;
-            }
-        });
-        if (contained[0] != null) FailStops.rethrow(contained[0]);
+        VanillaOutcome<Void> outcome = new VanillaOutcome<>();
+        route.accept(() -> outcome.run(vanillaBody));
+        outcome.get();
     }
 
     /**

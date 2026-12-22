@@ -1402,12 +1402,15 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
                     "ServerChunkCache.save", () -> self.save(flush));
             return;
         }
+        // /save-all reports another mod's exception as a failed command.
+        var outcome = new com.axalotl.fabrolia.common.regions.VanillaOutcome<Void>();
         RegionizedServer rsq = RegionScheduler.forLevel(this.level);
         if (rsq == null || !rsq.asyncActive) {
             // A different level can still own the active worker generation.
             // This bypass skips only claim acquisition, never atomic admission
             // of the real vanilla chunk-save body.
-            RegionScheduler.runSuccessBodyIfHealthy(() -> original.call(flush));
+            RegionScheduler.runSuccessBodyIfHealthy(() -> outcome.run(() -> original.call(flush)));
+            outcome.get();
             return;
         }
         boolean took = rsq.quiesceAllIslands();
@@ -1429,7 +1432,7 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
             RegionScheduler.runSuccessBodyIfHealthy(
                     () -> com.axalotl.fabrolia.common.regions.CrossDimArrivals
                             .flushLevel(rsq));
-            RegionScheduler.runSuccessBodyIfHealthy(() -> original.call(flush));
+            RegionScheduler.runSuccessBodyIfHealthy(() -> outcome.run(() -> original.call(flush)));
         } catch (Throwable primary) {
             // Select exact W before exhaustive claim release; releaseAllIslands
             // merges cleanup diagnostics without replacing that winner.
@@ -1451,6 +1454,7 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
             FailStops.<RuntimeException>rethrow(
                     RegionScheduler.publishFatalAndSelectWinner(failure));
         }
+        outcome.get();
     }
 
     public CompletableFuture<Void> fabrolia$takeSpawnFuture() {

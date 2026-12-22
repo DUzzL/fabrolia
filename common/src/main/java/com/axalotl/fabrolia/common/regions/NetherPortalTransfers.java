@@ -1044,7 +1044,13 @@ public final class NetherPortalTransfers {
                     state.set(ENTERED);
                     bodyEntered = true;
                 }
-                root.teleport(transition);
+                if (root instanceof ServerPlayer player) {
+                    // In vanilla the player's own tick teleports: another mod's exception costs this
+                    // player the connection, not the server.
+                    AsyncIslandPlayerTicks.runUnderConnectionLoop(player.connection, () -> player.teleport(transition));
+                } else {
+                    root.teleport(transition);
+                }
                 root.portalProcess = null;
                 captureMetadataLocations();
             } finally {

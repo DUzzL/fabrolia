@@ -2591,7 +2591,7 @@ final class AsyncIslandPlayerLifecycleWiringTest {
         int late = a5.indexOf("private static boolean runOneLateBody(IslandRegistry.PIsland island)");
         int route = a5.indexOf("LateSlotRoute route = lateSlotRouteLocked(pending, island);", late);
         int released = a5.indexOf("if (trackingReleased && !mainLateTransfer) {", route);
-        int listener = a5.indexOf("pending.listener.tick();", released);
+        int listener = a5.indexOf("runUnderConnectionLoop(pending.listener, pending.listener::tick);", released);
         assertTrue(late > 0 && route > late && released > route && listener > released,
                 "the late slot decides through the shared route and enforces a release first");
         int release = a5.indexOf("static boolean releaseTrackingToMainLateLocked(");

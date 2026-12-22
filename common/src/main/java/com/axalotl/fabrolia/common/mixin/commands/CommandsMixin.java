@@ -10,6 +10,7 @@ import com.axalotl.fabrolia.common.regions.RegionWorkerThread;
 import com.axalotl.fabrolia.common.regions.RegionTaskFanIn;
 import com.axalotl.fabrolia.common.regions.RegionalPlayerEntityTicksV2;
 import com.axalotl.fabrolia.common.regions.FailStops;
+import com.axalotl.fabrolia.common.regions.VanillaOutcome;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import net.minecraft.commands.CommandSourceStack;
@@ -44,6 +45,10 @@ import java.util.concurrent.locks.LockSupport;
  * managedBlock remain bounded. Unauthenticated player/direct calls remain
  * bounded too; a parsed player command gains an unbounded window only through
  * the identity-bound one-shot receipt rooted in A5's exact tagged Main task.
+ *
+ * <p>An exception that leaves the vanilla body (a command listener or argument type of another mod;
+ * the body itself reports a failing command) goes to the dispatcher's caller as in vanilla
+ * ({@link VanillaOutcome}): a player's command is logged, a command block stops the server.
  */
 @Mixin(Commands.class)
 public abstract class CommandsMixin {
@@ -88,21 +93,18 @@ public abstract class CommandsMixin {
         if (Thread.currentThread() instanceof RegionWorkerThread
                 || IslandCommands.inRoutedBatch()
                 || !IslandCommands.requiresMainFence()) {
-            RegionScheduler.runSuccessBodyIfHealthy(
-                    () -> original.call(source, command));
+            VanillaOutcome.runIfHealthy(() -> original.call(source, command));
             return;
         }
         if (IslandCommands.lentBroadcastDispatch(command)) {
             // Fence B1: the plain broadcast Main runs under its island's lent claim.
-            RegionScheduler.runSuccessBodyIfHealthy(
-                    () -> original.call(source, command));
+            VanillaOutcome.runIfHealthy(() -> original.call(source, command));
             return;
         }
         if (IslandCommands.fenceWindowHeld()) {
             // Nested dispatch inside a held window (for example a fenced
             // function running commands) is already quiescent.
-            RegionScheduler.runSuccessBodyIfHealthy(
-                    () -> original.call(source, command));
+            VanillaOutcome.runIfHealthy(() -> original.call(source, command));
             return;
         }
         if (com.axalotl.fabrolia.common.regions.CommandState.mainWindowHeld()) {
@@ -114,8 +116,7 @@ public abstract class CommandsMixin {
                         "command dispatched inside a command-state window is not command state: " + command));
                 return;
             }
-            RegionScheduler.runSuccessBodyIfHealthy(
-                    () -> original.call(source, command));
+            VanillaOutcome.runIfHealthy(() -> original.call(source, command));
             return;
         }
         boolean took = cleanMainRoot
@@ -126,18 +127,20 @@ public abstract class CommandsMixin {
                     "could not fence the exact Main command body: " + command));
             return;
         }
+        VanillaOutcome<Void> outcome = new VanillaOutcome<>();
         Throwable failure = null;
         try {
             RegionScheduler.commitSuccessIfHealthy(
                     IslandCommands.MAIN_FENCED::increment);
             RegionScheduler.runSuccessBodyIfHealthy(
-                    () -> original.call(source, command));
+                    () -> outcome.run(() -> original.call(source, command)));
         } catch (Throwable thrown) {
             // The vanilla command body has entered. Close the shared start
             // gate before releasing even the first global-fence claim.
             failure = RegionScheduler.publishFatalAndSelectWinner(thrown);
         }
         IslandCommands.releaseAllExceptAndPropagate(failure);
+        outcome.get();
     }
 
     /**
@@ -171,19 +174,16 @@ public abstract class CommandsMixin {
         if (Thread.currentThread() instanceof RegionWorkerThread
                 || IslandCommands.inRoutedBatch()
                 || !IslandCommands.requiresMainFence()) {
-            RegionScheduler.runSuccessBodyIfHealthy(
-                    () -> original.call(source, parsed, command));
+            VanillaOutcome.runIfHealthy(() -> original.call(source, parsed, command));
             return;
         }
         if (IslandCommands.lentBroadcastDispatch(command)) {
             // Fence B1: the plain broadcast Main runs under its island's lent claim.
-            RegionScheduler.runSuccessBodyIfHealthy(
-                    () -> original.call(source, parsed, command));
+            VanillaOutcome.runIfHealthy(() -> original.call(source, parsed, command));
             return;
         }
         if (IslandCommands.fenceWindowHeld()) {
-            RegionScheduler.runSuccessBodyIfHealthy(
-                    () -> original.call(source, parsed, command));
+            VanillaOutcome.runIfHealthy(() -> original.call(source, parsed, command));
             return;
         }
         if (com.axalotl.fabrolia.common.regions.CommandState.mainWindowHeld()) {
@@ -192,8 +192,7 @@ public abstract class CommandsMixin {
                         "command dispatched inside a command-state window is not command state: " + command));
                 return;
             }
-            RegionScheduler.runSuccessBodyIfHealthy(
-                    () -> original.call(source, parsed, command));
+            VanillaOutcome.runIfHealthy(() -> original.call(source, parsed, command));
             return;
         }
         boolean took = cleanPlayerRoot
@@ -204,18 +203,20 @@ public abstract class CommandsMixin {
                     "could not fence the exact parsed command body: " + command));
             return;
         }
+        VanillaOutcome<Void> outcome = new VanillaOutcome<>();
         Throwable failure = null;
         try {
             RegionScheduler.commitSuccessIfHealthy(
                     IslandCommands.MAIN_FENCED::increment);
             RegionScheduler.runSuccessBodyIfHealthy(
-                    () -> original.call(source, parsed, command));
+                    () -> outcome.run(() -> original.call(source, parsed, command)));
         } catch (Throwable thrown) {
             // The parsed vanilla command body has entered. Cleanup may only
             // add context behind the generation's authoritative first failure.
             failure = RegionScheduler.publishFatalAndSelectWinner(thrown);
         }
         IslandCommands.releaseAllExceptAndPropagate(failure);
+        outcome.get();
     }
 
     /**

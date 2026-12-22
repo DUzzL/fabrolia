@@ -689,7 +689,6 @@ public abstract class ServerPlayerMixin extends Player implements
     }
 
     @org.spongepowered.asm.mixin.Unique
-    @SuppressWarnings("unchecked")
     private <T> T fabrolia$withPlayerLifecycleLease(
             com.axalotl.fabrolia.common.regions.RegionalPlayerEntityTicksV2.LifecycleMutationKind
                     kind,
@@ -697,13 +696,13 @@ public abstract class ServerPlayerMixin extends Player implements
         com.axalotl.fabrolia.common.regions.RegionalPlayerEntityTicksV2.LifecycleLeaseScope scope =
                 com.axalotl.fabrolia.common.regions.RegionalPlayerEntityTicksV2
                         .beginLifecycleMutation(kind, participants);
-        Object[] result = new Object[1];
+        // Vanilla's callers (packets, commands, the player's own tick) outlive another mod's exception.
+        var outcome = new com.axalotl.fabrolia.common.regions.VanillaOutcome<T>();
         Throwable failure = null;
         try {
-            com.axalotl.fabrolia.common.regions.RegionScheduler
-                    .runSuccessBodyIfHealthy(() -> result[0] =
-                            com.axalotl.fabrolia.common.regions.NetherPortalPlayerAccess
-                                    .withRidePublication(participants, body));
+            com.axalotl.fabrolia.common.regions.RegionScheduler.runSuccessBodyIfHealthy(
+                    () -> outcome.run(() -> com.axalotl.fabrolia.common.regions.NetherPortalPlayerAccess
+                            .withRidePublication(participants, body)));
         } catch (Throwable thrown) {
             failure = com.axalotl.fabrolia.common.regions.RegionScheduler
                     .publishFatalAndSelectWinner(thrown);
@@ -729,7 +728,7 @@ public abstract class ServerPlayerMixin extends Player implements
         if (failure != null) {
             FailStops.<RuntimeException>rethrow(failure);
         }
-        return (T) result[0];
+        return outcome.get();
     }
 
     /** Publish the exact cross-dimension lifecycle window to region entities.
@@ -751,10 +750,10 @@ public abstract class ServerPlayerMixin extends Player implements
                 return original.call(transition);
             }
             com.axalotl.fabrolia.common.parallelised.utils.PlayerDimensionTransition.enter(self);
-            ServerPlayer result = null;
+            var outcome = new com.axalotl.fabrolia.common.regions.VanillaOutcome<ServerPlayer>();
             Throwable failure = null;
             try {
-                result = original.call(transition);
+                outcome.run(() -> original.call(transition));
             } catch (Throwable thrown) {
                 // The marker and lifecycle lease still exclude successor
                 // ownership here. Select exact W before either cleanup opens
@@ -773,7 +772,7 @@ public abstract class ServerPlayerMixin extends Player implements
             if (failure != null) {
                 FailStops.<RuntimeException>rethrow(failure);
             }
-            return result;
+            return outcome.get();
         });
     }
 
