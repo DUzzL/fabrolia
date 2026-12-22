@@ -36,6 +36,9 @@ public abstract class ServerGamePacketListenerIslandMixin implements AsyncIsland
     @org.spongepowered.asm.mixin.Shadow
     public ServerPlayer player;
 
+    @org.spongepowered.asm.mixin.Shadow
+    private net.minecraft.world.phys.Vec3 awaitingPositionFromClient;
+
     @org.spongepowered.asm.mixin.Unique
     private final java.util.concurrent.atomic.AtomicReference<AsyncIslandPlayerTicks.PlayerState>
             fabrolia$asyncIslandPlayerState = new java.util.concurrent.atomic.AtomicReference<>();
@@ -124,6 +127,11 @@ public abstract class ServerGamePacketListenerIslandMixin implements AsyncIsland
     public boolean fabrolia$listenerConnected() {
         return ((com.axalotl.fabrolia.common.mixin.network.ServerCommonPacketListenerAccessor) this)
                 .fabrolia$getConnection().isConnected();
+    }
+
+    @Override
+    public boolean fabrolia$awaitsTeleport() {
+        return this.awaitingPositionFromClient != null;
     }
 
     @Override

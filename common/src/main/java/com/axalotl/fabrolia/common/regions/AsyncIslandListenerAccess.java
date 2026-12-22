@@ -9,4 +9,9 @@ public interface AsyncIslandListenerAccess {
 
     boolean fabrolia$unbindAsyncIslandPlayerState(
             AsyncIslandPlayerTicks.PlayerState expected);
+
+    /** The client has not confirmed a teleport yet: vanilla ignores the positions it sends until then. */
+    default boolean fabrolia$awaitsTeleport() {
+        return false;
+    }
 }

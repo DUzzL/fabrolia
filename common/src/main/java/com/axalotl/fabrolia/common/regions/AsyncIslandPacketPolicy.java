@@ -1,5 +1,6 @@
 package com.axalotl.fabrolia.common.regions;
 
+import net.minecraft.core.SectionPos;
 import net.minecraft.network.protocol.Packet;
 import net.minecraft.network.protocol.common.*;
 import net.minecraft.network.protocol.cookie.ServerboundCookieResponsePacket;
@@ -8,6 +9,7 @@ import net.minecraft.network.protocol.ping.ServerboundPingRequestPacket;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.item.FishingRodItem;
+import net.minecraft.world.level.ChunkPos;
 
 import java.util.Map;
 import java.util.Set;
@@ -46,6 +48,8 @@ public final class AsyncIslandPacketPolicy {
 
     private static final Lane I = Lane.ISLAND_FIFO;
     private static final Lane M = Lane.MAIN_FIFO;
+    /** Vanilla's bound for a horizontal position of the client. */
+    private static final double MAX_POSITION = 3.0E7;
 
     /**
      * One entry for every effective public serverbound handler parameter on
@@ -211,11 +215,12 @@ public final class AsyncIslandPacketPolicy {
 
     /**
      * Owner-only refinement immediately before packet.handle, never at decoded
-     * Netty ingress. Another player's lifecycle, remote fishing hooks and the menu
-     * of a block in another island owe a whole fenced Main packet, not a
-     * continuation appended behind the already reserved island prefix.
+     * Netty ingress. Another player's lifecycle, remote fishing hooks, the menu
+     * of a block in another island and a step out of the island owe a whole fenced
+     * Main packet, not a continuation appended behind the already reserved island prefix.
      */
     static boolean requiresMainInteraction(Packet<?> packet, ServerPlayer player) {
+        if (packet instanceof ServerboundMovePlayerPacket move) return leavesIsland(move, player);
         if (MENU_PACKETS.contains(packet.getClass())) return PlayerRemoteState.remoteMenuOpen(player);
         if (packet instanceof ServerboundUseItemPacket use) {
             return player.fishing != null
@@ -230,6 +235,22 @@ public final class AsyncIslandPacketPolicy {
                     && level.getEntityOrPart(attack.entityId()) instanceof ServerPlayer;
         }
         return false;
+    }
+
+    /**
+     * A client may send any position. The islands' border strip covers every step that vanilla's movement
+     * check allows, but the check is a game rule, it spares the owner of a singleplayer world, and a refused
+     * step still reads its target. Vanilla moves the player, lands them on the block there (which may change
+     * it) and handles the tick's other packets at the new place: Main does all of that.
+     */
+    private static boolean leavesIsland(ServerboundMovePlayerPacket move, ServerPlayer player) {
+        if (!move.hasPosition()
+                || player.connection instanceof AsyncIslandListenerAccess listener && listener.fabrolia$awaitsTeleport()) {
+            return false;
+        }
+        return !AsyncIslandPlayerTicks.ownsPacketInteractionTarget(player, ChunkPos.pack(
+                SectionPos.posToSectionCoord(Math.clamp(move.getX(0.0), -MAX_POSITION, MAX_POSITION)),
+                SectionPos.posToSectionCoord(Math.clamp(move.getZ(0.0), -MAX_POSITION, MAX_POSITION))));
     }
 
     /** Package-visible immutable audit surface for the two-way 26.3 pin. */

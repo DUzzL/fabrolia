@@ -19,12 +19,14 @@ import net.minecraft.network.protocol.PacketFlow;
 import net.minecraft.network.protocol.common.ServerboundKeepAlivePacket;
 import net.minecraft.network.protocol.game.ServerboundAttackPacket;
 import net.minecraft.network.protocol.game.ServerboundChatCommandPacket;
+import net.minecraft.network.protocol.game.ServerboundMovePlayerPacket;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.TickTask;
 
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.server.network.ServerCommonPacketListenerImpl;
 import net.minecraft.server.network.ServerGamePacketListenerImpl;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.level.ChunkPos;
@@ -326,6 +328,51 @@ final class AsyncIslandPlayerLifecycleWiringTest {
                 assertFalse(AsyncIslandPlayerTicks.islandOnlyIngressLocked(
                         state, listener, f.player, state.session.view()), "the exact Main interaction stays on Main");
             }
+        }
+    }
+
+    /**
+     * With the movement check off (a game rule), a client may step any distance, and the next packet of the
+     * tick acts at the new place. Main takes the step, the rest of the tick's packets and the player's body.
+     */
+    @Test
+    void aStepOutOfTheIslandLeavesTheTickToMain() throws Exception {
+        try (Fixture f = new Fixture()) {
+            set(ServerCommonPacketListenerImpl.class, f.player.connection, "connection", f.bindWire(new EmbeddedChannel()));
+            f.withIngressMain(() -> f.onWorker(worker -> f.withCoordinatorClaim(worker, () -> {
+                var state = f.player.state;
+                var listener = (TestListener) f.player.connection;
+                state.listenerGate = listener;
+                f.position(8, 0, f.neighbor.gridKey);
+                var inside = new ServerboundMovePlayerPacket.Pos(5.0, 64.0, 5.0, true, false);
+                var outside = new InboundPacket(
+                        new ServerboundMovePlayerPacket.PosRot(1000.5, 64.0, 8.5, 0.0F, 0.0F, true, false), listener);
+                var after = new InboundPacket(new ServerboundKeepAlivePacket(2L), listener);
+                List<String> effects = new ArrayList<>();
+                listener.keepAliveBody = () -> {
+                    effects.add("keep alive");
+                    assertFalse(AsyncIslandPacketPolicy.requiresMainInteraction(inside, f.player));
+                    assertFalse(AsyncIslandPacketPolicy.requiresMainInteraction(
+                            new ServerboundMovePlayerPacket.StatusOnly(true, false), f.player));
+                    listener.awaitsTeleport = true;
+                    assertFalse(AsyncIslandPacketPolicy.requiresMainInteraction(outside.packet(), f.player),
+                            "after a teleport vanilla ignores the old position");
+                    listener.awaitsTeleport = false;
+                };
+                for (var inbound : List.of(new InboundPacket(new ServerboundKeepAlivePacket(1L), listener), outside, after)) {
+                    assertTrue(state.session.enqueuePacket(f.owner, inbound).isPresent());
+                }
+
+                var permit = state.session.tryReserveEarly(f.owner, f.island.domain.tickToken()).orElseThrow();
+                assertEquals("PACKET_HANDOFF", f.replayPackets(permit));
+                assertEquals(List.of("keep alive"), effects, "nothing behind the step runs on the island");
+                assertSame(outside, state.mainInteractionPacket);
+                assertTrue(state.fallbackEntityAfterHandoff, "Main owes the player's body at the new place");
+                var handoff = state.session.preparePacketPrefixMainHandoff(permit).orElseThrow();
+                assertTrue(state.session.acceptMainHandoff(handoff));
+                assertEquals(List.of(outside, after), state.session.completeMainHandoff(handoff).orElseThrow()
+                        .stream().map(IslandPlayerTurnSession.PacketEnvelope::packet).toList());
+            })));
         }
     }
 
@@ -3164,6 +3211,25 @@ final class AsyncIslandPlayerLifecycleWiringTest {
             return permit;
         }
 
+        /** The reserved packets of the player's turn on this worker; the name of what the turn does next. */
+        @SuppressWarnings("unchecked")
+        String replayPackets(IslandPlayerTurnSession.EarlyPermit<InboundPacket> permit) throws Exception {
+            Class<?> type = Class.forName(AsyncIslandPlayerTicks.class.getName() + "$TurnContext");
+            var constructor = type.getDeclaredConstructor(AsyncIslandPlayerTicks.PlayerState.class, ServerPlayer.class,
+                    IslandRegistry.PIsland.class, OwnerStamp.class, IslandPlayerTurnSession.EarlyPermit.class, boolean.class);
+            constructor.setAccessible(true);
+            Object context = constructor.newInstance(player.state, player, island, owner, permit, false);
+            var replay = AsyncIslandPlayerTicks.class.getDeclaredMethod("replayReservedPackets", type);
+            replay.setAccessible(true);
+            var turn = (ThreadLocal<Object>) get(AsyncIslandPlayerTicks.class, null, "TURN");
+            turn.set(context);
+            try {
+                return replay.invoke(null, context).toString();
+            } finally {
+                turn.remove();
+            }
+        }
+
         void moveOffSource() throws Exception {
             AsyncIslandPlayerTicks.invalidateForLifecycleMutation(
                     player, RegionalPlayerEntityTicksV2.LifecycleMutationKind.SOFT_HANDOFF);
@@ -3356,11 +3422,13 @@ final class AsyncIslandPlayerLifecycleWiringTest {
         Runnable disconnectBody;
         /** Records a handled keep-alive; null: vanilla's handler. */
         Runnable keepAliveBody;
+        boolean awaitsTeleport;
         private TestListener() { super(null, null, null, null); }
         @Override public void handleKeepAlive(ServerboundKeepAlivePacket packet) {
             if (keepAliveBody == null) super.handleKeepAlive(packet);
             else keepAliveBody.run();
         }
+        @Override public boolean fabrolia$awaitsTeleport() { return awaitsTeleport; }
         @Override public MinecraftServer fabrolia$getServer() { return testServer; }
         @Override public Connection fabrolia$getConnection() { return testConnection; }
         @Override public void tick() { tickBody.run(); }
