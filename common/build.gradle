@@ -44,6 +44,14 @@ tasks.named('test') {
         inputs.file(artifact).withPathSensitivity(PathSensitivity.NONE)
         systemProperty 'fabrolia.carpetArtifact', artifact.absolutePath
     }
+    // ModSharedStateTest checks its table against the mod jars in these directories.
+    def modJars = providers.gradleProperty('fabrolia.modJars')
+            .orElse(providers.systemProperty('fabrolia.modJars'))
+    if (modJars.isPresent()) {
+        def directories = modJars.get().split(File.pathSeparator).collect { rootProject.file(it) }
+        inputs.files(directories).withPathSensitivity(PathSensitivity.NONE)
+        systemProperty 'fabrolia.modJars', directories*.absolutePath.join(File.pathSeparator)
+    }
     // DocumentationReferencesTest reads this; rerun when it changes.
     inputs.file(rootProject.file('AGENTS.md'))
             .withPathSensitivity(PathSensitivity.RELATIVE)

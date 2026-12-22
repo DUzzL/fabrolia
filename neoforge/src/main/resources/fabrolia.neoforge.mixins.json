@@ -11,6 +11,7 @@
     "world.CapabilityListenerHolderMixin",
     "world.CommonHooksBlockSnapshotCaptureMixin",
     "world.CommonHooksPoiUnloadMixin",
+    "world.ForcedChunkManagerMixin",
     "world.LevelFreshBlockEntitiesMixin",
     "world.LevelBlockSnapshotCaptureMixin",
     "world.LevelChunkBlockSnapshotCaptureMixin"

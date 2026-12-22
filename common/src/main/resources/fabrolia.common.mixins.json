@@ -335,7 +335,8 @@
     "carpet.CarpetSpawnCommandTrackingMixin",
     "carpet.CarpetSpawnReporterTrackingMixin",
     "carpet.CarpetThreadValueBlockingWaitMixin",
-    "collective.CollectiveDeathDropCaptureMixin",
+    "compat.AlternateCurrentWireHandlerMixin",
+    "compat.ModSharedStateMixin",
     "servux.ServuxStructureWatchMainRouteMixin"
   ],
   "client": [],

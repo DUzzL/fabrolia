@@ -1,5 +1,6 @@
 package com.axalotl.fabrolia.common.mixin.utils;
 
+import com.axalotl.fabrolia.common.compat.ModSharedState;
 import com.axalotl.fabrolia.common.utils.C2meRegionalHolderCompatibility;
 import com.axalotl.fabrolia.common.utils.ProximityRosterTransform;
 import com.google.common.collect.ArrayListMultimap;
@@ -18,6 +19,7 @@ import org.spongepowered.asm.mixin.extensibility.IMixinInfo;
 import org.spongepowered.asm.service.IClassTracker;
 import org.spongepowered.asm.service.MixinService;
 
+import java.io.IOException;
 import java.util.ArrayDeque;
 import java.util.Collection;
 import java.util.Deque;
@@ -176,6 +178,10 @@ public class SynchronisePlugin implements IMixinConfigPlugin {
     private static final String VMP_MIXIN_PREFIX = "com.axalotl.fabrolia.common.mixin.vmp.";
     private Boolean vmpLoaded;
 
+    /** Both exist for classes of {@link ModSharedState}'s table; rejected here like the VMP ones. */
+    private static final String MOD_COMPAT_MIXIN_PREFIX = "com.axalotl.fabrolia.common.mixin.compat.";
+    private static final String MOD_SHARED_STATE_MIXIN = MOD_COMPAT_MIXIN_PREFIX + "ModSharedStateMixin";
+
     @Override
     public boolean shouldApplyMixin(String targetClassName, String mixinClassName) {
         if (mixinClassName.startsWith(VMP_MIXIN_PREFIX)) {
@@ -191,6 +197,9 @@ public class SynchronisePlugin implements IMixinConfigPlugin {
                     targetClassName);
             return false;
         }
+        if (mixinClassName.startsWith(MOD_COMPAT_MIXIN_PREFIX)) {
+            return ModSharedState.wants(targetClassName, MixinCanceller::modLoaded, SynchronisePlugin::classExists);
+        }
         if (mixinClassName.endsWith(".c2me.FabroliaC2meRegionalHolderProbeMixin")
                 || mixinClassName.endsWith(".c2me.FabroliaC2meRegionalHolderProviderMixin")) {
             return MixinCanceller.modLoaded("c2me-rewrites-chunk-system")
@@ -203,6 +212,14 @@ public class SynchronisePlugin implements IMixinConfigPlugin {
     private static boolean isLoaded(String className) {
         IClassTracker tracker = MixinService.getService().getClassTracker();
         return tracker != null && tracker.isClassLoaded(className);
+    }
+
+    private static boolean classExists(String className) {
+        try {
+            return MixinService.getService().getBytecodeProvider().getClassNode(className, false) != null;
+        } catch (ClassNotFoundException | IOException absent) {
+            return false;
+        }
     }
 
     @Override
@@ -226,6 +243,11 @@ public class SynchronisePlugin implements IMixinConfigPlugin {
     public void postApply(String targetClassName, ClassNode targetClass, String mixinClassName, IMixinInfo mixinInfo) {
         // The optional metadata mixins add no collection rewrites to their targets.
         if (mixinClassName.startsWith("com.axalotl.fabrolia.common.mixin.orderid.")) return;
+        // Classes of other mods: only what the table names is changed.
+        if (mixinClassName.equals(MOD_SHARED_STATE_MIXIN)) {
+            ModSharedState.apply(targetClassName, targetClass, MixinCanceller::modLoaded);
+        }
+        if (mixinClassName.startsWith(MOD_COMPAT_MIXIN_PREFIX)) return;
         Collection<String> excludedMethods = mixin2MethodsExcludeMap.get(mixinClassName);
 
         if (syncAllSet.contains(mixinClassName)) {

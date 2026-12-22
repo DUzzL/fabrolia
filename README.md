@@ -308,6 +308,18 @@ their ID gap from 1 to 2. Measured rates are in the release notes.
 
 ## For mod developers
 
+With regions enabled, the entities, block entities, scheduled ticks and players of a
+region tick on a worker thread, and several regions tick at the same time.
+`MinecraftServer.isSameThread()` is false there. For your mod this means:
+
+- State kept once per server (a static map, a "currently inside this call" field) is used
+  by several threads. Use a concurrent collection or a `ThreadLocal`.
+- A tick may change the blocks and entities around it. Work that belongs to a distant
+  chunk, or to the whole server, goes to the server thread with `MinecraftServer.execute`.
+- Code in a server or level tick event runs on the server thread. To change a block or an
+  entity of a region from there, hand the work to its owner with
+  `FabroliaIslandApi.executeOnOwner`.
+
 `FabroliaIslandApi.executeOnOwner` runs inline under an existing spatial claim.
 With regions enabled, other submissions go to the queue of the region that owns
 the position. Turning regions off finishes accepted work before its owner
