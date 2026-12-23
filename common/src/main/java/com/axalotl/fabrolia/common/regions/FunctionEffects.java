@@ -51,11 +51,18 @@ final class FunctionEffects {
     }
 
     void read(String key) {
-        reads.add(key);
+        reads.add(oneSpelling(key));
     }
 
     void write(String key) {
-        writes.add(key);
+        writes.add(oneSpelling(key));
+    }
+
+    private static String oneSpelling(String key) {
+        for (String family : new String[]{"storage:", "adv:"}) {
+            if (key.startsWith(family)) return family + FunctionFootprint.id(key.substring(family.length()));
+        }
+        return key;
     }
 
     void fakeRead(String holder, String objective) {

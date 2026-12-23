@@ -4,6 +4,8 @@ import com.axalotl.fabrolia.common.regions.FunctionFootprint.Key;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import net.minecraft.commands.arguments.MessageArgument;
+import net.minecraft.core.UUIDUtil;
+import net.minecraft.nbt.CompoundTag;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.chat.HoverEvent;
 import net.minecraft.network.chat.contents.NbtContents;
@@ -23,6 +25,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.UUID;
 
 import static com.axalotl.fabrolia.common.regions.FunctionFootprint.*;
 
@@ -512,7 +515,7 @@ final class FunctionFootprints {
         }
     }
 
-    /** A score of {@code holder}: a selector, every holder, or a name, which can be a fake player's or a player's. */
+    /** A score of {@code holder}: a selector, every holder, or a name, which can be a fake player's, a player's or a UUID. */
     private void score(FunctionIR.Node holder, FunctionIR.Node objective, Place at, FunctionFootprint f,
                        boolean read, boolean write) {
         String name = objective == null ? ANY : objective.text();
@@ -526,7 +529,7 @@ final class FunctionFootprints {
         Key key = objective == null ? new Key(FAKE, ANY) : fake(who, name);
         if (read) f.read(false, key.family(), key.name());
         if (write) f.write(false, key.family(), key.name());
-        if (who.matches("\\w{1,16}|\\*")) {
+        if (who.matches("\\w{1,16}|\\*") || CommandState.looksLikeUuid(who)) {
             if (read) f.read(false, SCORE, name);
             if (write) f.write(false, SCORE, name);
         }
@@ -620,7 +623,12 @@ final class FunctionFootprints {
         char kind = options.kind();
         String type = switch (kind) {
             case 's' -> at.type;
-            case 'a', 'p', 'r', '\0' -> PLAYER;
+            case 'a', 'p', 'r' -> PLAYER;
+            // A name is a player's, a UUID can be anybody's.
+            case '\0' -> {
+                String name = FunctionSelectorOptions.unquote(text.trim());
+                yield CommandState.looksLikeUuid(name) ? summonedAs(UUID.fromString(name)) : PLAYER;
+            }
             default -> ANY;
         };
         for (FunctionSelectorOptions.Option o : options.all("type")) {
@@ -659,6 +667,36 @@ final class FunctionFootprints {
             }
         }
         return entity;
+    }
+
+    private Map<UUID, String> summoned;
+
+    /**
+     * Packs give their one helper entity a fixed UUID and find it by that.
+     *
+     * @return the type a function summons with this UUID, {@code *} if none does
+     */
+    private String summonedAs(UUID id) {
+        if (summoned == null) {
+            summoned = new HashMap<>();
+            for (Identifier function : sources.functionIds()) {
+                FunctionIR.Function ir = sources.ir(function);
+                if (ir == null) continue;
+                for (FunctionIR.Line line : ir.lines()) {
+                    FunctionIR.Stage s = line.stages().getLast();
+                    if (s.head().equals("summon") && s.arg("nbt") != null && s.arg("nbt").value() instanceof CompoundTag nbt) {
+                        addSummoned(idOf(s.arg("entity")), nbt);
+                    }
+                }
+            }
+        }
+        return summoned.getOrDefault(id, ANY);
+    }
+
+    private void addSummoned(String type, CompoundTag nbt) {
+        nbt.read("UUID", UUIDUtil.CODEC).ifPresent(id -> summoned.merge(id, type, (a, b) -> a.equals(b) ? a : ANY));
+        nbt.getListOrEmpty("Passengers").compoundStream()
+                .forEach(rider -> addSummoned(FunctionFootprint.id(rider.getStringOr("id", ANY)), rider));
     }
 
     /** The selector cannot reach farther than {@link #SAME_ISLAND} from where it is used. */

@@ -1,5 +1,6 @@
 package com.axalotl.fabrolia.common.regions;
 
+import com.mojang.brigadier.StringReader;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.players.PlayerList;
 
@@ -8,6 +9,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
@@ -30,7 +32,7 @@ import java.util.concurrent.ConcurrentHashMap;
  *   <li>a command root is not one whose player effects all come from its selectors and names
  *   ({@link #PLAIN_ROOTS}): for example {@code gamerule}, {@code difficulty}, {@code weather},
  *   {@code worldborder}, {@code team}, {@code function} (its body is not scanned) observe;</li>
- *   <li>or, at run time, a bare word of it is the name of a player who is online (a name can be an
+ *   <li>or, at run time, a bare word of it is the name or the UUID of a player who is online (it can be an
  *   entity or score holder argument). The online names are a snapshot Main publishes with each
  *   tick ({@link #publishOnline}), so a worker can read them.</li>
  * </ul>
@@ -82,7 +84,7 @@ final class PlayerObservation {
 
     private static final ConcurrentHashMap<String, Scan> CACHE = new ConcurrentHashMap<>();
     private static final int CACHE_MAX = 4096;
-    /** Lower-case names of the online players, published by Main with each tick. */
+    /** Lower-case names and UUIDs of the online players, published by Main with each tick. */
     private static volatile Set<String> online = Set.of();
 
     private PlayerObservation() {}
@@ -171,7 +173,7 @@ final class PlayerObservation {
             return;
         }
         Set<String> current = online;
-        boolean same = current.size() == list.size();
+        boolean same = current.size() == 2 * list.size();
         if (same) {
             for (int i = 0; i < list.size(); i++) {
                 if (!current.contains(list.get(i).getGameProfile().name().toLowerCase(Locale.ROOT))) {
@@ -182,7 +184,10 @@ final class PlayerObservation {
         }
         if (same) return;
         HashSet<String> next = new HashSet<>();
-        for (int i = 0; i < list.size(); i++) next.add(list.get(i).getGameProfile().name().toLowerCase(Locale.ROOT));
+        for (int i = 0; i < list.size(); i++) {
+            next.add(list.get(i).getGameProfile().name().toLowerCase(Locale.ROOT));
+            next.add(list.get(i).getStringUUID());
+        }
         online = Set.copyOf(next);
     }
 
@@ -229,9 +234,11 @@ final class PlayerObservation {
             char c0 = t.charAt(0);
             if (c0 == '{' || c0 == '[' || c0 == '"' || c0 == '\'') {
                 if (message ? messageComponentObserves(t) : componentObserves(t)) return Scan.OBSERVES;
-                continue;
+                if (message) continue;
+                t = FunctionSelectorOptions.unquote(t); // a name may stand in quotes
             }
-            if (isPlayerName(t)) names.add(t);
+            if (CommandState.looksLikeUuid(t)) names.add(UUID.fromString(t).toString());
+            else if (isPlayerName(t)) names.add(t);
         }
         return new Scan(false, names.toArray(new String[0]));
     }
@@ -333,15 +340,16 @@ final class PlayerObservation {
         return false;
     }
 
-    /** A word that can be a player name (vanilla: 1 to 16 of letters, digits and underscores). */
+    /**
+     * A word that can be a player name: 1 to 16 of letters, digits and underscores, or of the other characters
+     * vanilla reads in a word without quotes (servers that let in Bedrock players put a dot before their names).
+     */
     static boolean isPlayerName(String t) {
         int n = t.length();
         if (n < 1 || n > 16) return false;
         for (int i = 0; i < n; i++) {
             char ch = t.charAt(i);
-            if (!(ch >= 'a' && ch <= 'z' || ch >= 'A' && ch <= 'Z' || ch >= '0' && ch <= '9' || ch == '_')) {
-                return false;
-            }
+            if (!StringReader.isAllowedInUnquotedString(ch)) return false;
         }
         return true;
     }

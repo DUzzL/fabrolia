@@ -43,6 +43,30 @@ class FunctionOrderRulesTest {
         islands(plan, "p:other");
     }
 
+    /** The same with a helper entity that the pack finds by its UUID (the marker of the click is on another island). */
+    @Test
+    void aHelperEntityFoundByItsUuidIsNoPlayer() {
+        for (String helper : new String[]{"b5-0-0-0-1", "@e[type=marker,tag=hub,limit=1]"}) {
+            FunctionPlan plan = pack("p:click", "p:other")
+                    .function("p:click",
+                            "execute as @a[scores={use=1..}] run data modify entity " + helper + " data.n set value 1b",
+                            "execute as @e[type=marker,nbt={data:{n:1b}}] run scoreboard players add @s hits 1",
+                            "execute as @e[type=marker] run data remove entity @s data.n")
+                    .function("p:other", "execute as @e[type=pig,nbt={Saddle:1b}] run scoreboard players add @s ridden 1")
+                    .function("p:load", "summon marker 0 0 0 {UUID:[I;181,0,0,1],Tags:[\"hub\"]}").plan();
+            main(plan, "p:click", "data of minecraft:marker");
+            islands(plan, "p:other");
+        }
+    }
+
+    @Test
+    void aStorageIsTheSameWithAndWithoutItsNamespace() {
+        FunctionPlan plan = pack("p:click", "p:see")
+                .function("p:click", "execute as @a[scores={use=1..}] run data modify storage minecraft:s n set value 1b")
+                .function("p:see", "execute if data storage s n run say hit", "data remove storage s n").plan();
+        main(plan, "p:click", "storage minecraft:s");
+    }
+
     @Test
     void aCounterOfAllPlayersIsCountedAndReadInOneGo() {
         FunctionPlan plan = pack("p:zero", "p:count", "p:report")

@@ -94,6 +94,22 @@ class PlayerObservationTest {
     }
 
     @Test
+    void aPlayerNamedInAnyWayVanillaReadsIsFound() {
+        PlayerObservation.resetForTest();
+        PlayerObservation.setOnlineForTest(Set.of("bot1", ".bedrock", "0000002a-0000-0000-0000-000000000001"));
+        try {
+            for (String name : new String[]{"Bot1", "\"bot1\"", ".Bedrock", "2a-0-0-0-1", "0000002A-0000-0000-0000-000000000001"}) {
+                assertTrue(PlayerObservation.observes("tp " + name + " 1 64 1", false), name);
+                assertTrue(PlayerObservation.observes("data get entity " + name, false), name);
+            }
+            assertFalse(PlayerObservation.observes("tp 2b-0-0-0-1 1 64 1", false), "a marker's UUID");
+            assertFalse(PlayerObservation.observes("tellraw @a \"Bot1\"", false), "a plain text");
+        } finally {
+            PlayerObservation.resetForTest();
+        }
+    }
+
+    @Test
     void messageToAllOnlinePlayersDoesNotObserve() {
         assertFalse(always("tellraw @a {\"text\":\"q1 0\"}"));
         assertFalse(always("title @a actionbar {\"text\":\"x\"}"));

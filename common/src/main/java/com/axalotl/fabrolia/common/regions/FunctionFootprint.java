@@ -1,5 +1,7 @@
 package com.axalotl.fabrolia.common.regions;
 
+import net.minecraft.resources.Identifier;
+
 import java.util.Collection;
 import java.util.LinkedHashSet;
 import java.util.Set;
@@ -26,6 +28,10 @@ final class FunctionFootprint {
     record Key(String family, String name) {
         static final Key EVERYTHING = new Key(ANY, ANY);
 
+        Key {
+            if (family.equals(STORAGE) || family.equals(ADVANCEMENT)) name = id(name);
+        }
+
         boolean touches(Key other) {
             if (family.equals(ANY) || other.family.equals(ANY)) return true;
             boolean same = family.equals(other.family)
@@ -38,6 +44,12 @@ final class FunctionFootprint {
         public String toString() {
             return family.equals(ANY) ? "anything" : name.equals(ANY) ? "any " + family : family + " " + name;
         }
+    }
+
+    /** {@code foo} and {@code minecraft:foo} are the same id; anything else than an id stays as it is. */
+    static String id(String text) {
+        Identifier id = Identifier.tryParse(text);
+        return id == null ? text : id.toString();
     }
 
     final Set<Key> reads = new LinkedHashSet<>();

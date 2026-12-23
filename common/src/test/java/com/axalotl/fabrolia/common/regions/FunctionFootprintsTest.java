@@ -23,6 +23,11 @@ class FunctionFootprintsTest {
                 .function("p:line", line)
                 .function("p:callee", "scoreboard players add @s x 1")
                 .function("p:macro", "$say $(n)")
+                .function("p:helpers",
+                        "summon marker 0 0 0 {UUID:[I;181,0,0,1]}",
+                        "execute in the_nether run summon item_display 0 0 0 {Passengers:[{id:\"text_display\",UUID:[I;181,0,0,2]}]}",
+                        "summon armor_stand 0 0 0 {UUID:[I;181,0,0,3]}")
+                .function("p:others", "summon marker 0 0 0 {UUID:[I;181,0,0,1]}", "summon marker 0 0 0 {UUID:[I;181,0,0,3]}")
                 .predicate("p:sneaks", """
                         {"type":"minecraft:entity_properties","entity":"this","predicate":{"flags":{"is_sneaking":true}}}""")
                 .advancement("p:adv").lootTable("p:loot")
@@ -80,6 +85,40 @@ class FunctionFootprintsTest {
                 cow("execute on passengers run tag @s add a"));
         assertEquals("reads [data of minecraft:cow] writes [!tag a]",
                 cow("execute on owner run tag @s add a"));
+    }
+
+    /** A name is a player's. A UUID is anybody's, or that of the one entity a function summons with it. */
+    @Test
+    void entitiesByNameAndByUuid() {
+        assertEquals("reads [!existence of minecraft:player] writes [!data of minecraft:player]",
+                cow("data merge entity Steve {Foo:1b}"));
+        assertEquals("reads [!any existence of] writes [!any data of]", cow("data merge entity 7-0-0-0-1 {Foo:1b}"));
+        assertEquals("reads [!any existence of] writes [!any data of]",
+                cow("data merge entity \"00000007-0000-0000-0000-000000000001\" {Foo:1b}"));
+        assertEquals("reads [!existence of minecraft:marker] writes [!data of minecraft:marker]",
+                cow("data merge entity b5-0-0-0-1 {Foo:1b}"));
+        assertEquals("reads [!existence of minecraft:text_display] writes [!data of minecraft:text_display]",
+                cow("data merge entity b5-0-0-0-2 {Foo:1b}"));
+        assertEquals("reads [!any existence of] writes [!any data of]", cow("data merge entity b5-0-0-0-3 {Foo:1b}"),
+                "two functions summon different ones");
+        assertEquals("reads [!fake player b5-0-0-0-1 x, !score x] writes [!fake player b5-0-0-0-1 x, !score x]",
+                cow("scoreboard players add b5-0-0-0-1 x 1"));
+    }
+
+    @Test
+    void oneIdHasOneSpelling() {
+        assertEquals("reads [] writes [!storage minecraft:s]", cow("data merge storage s {a:1}"));
+        assertEquals("reads [!storage minecraft:s] writes [score x]",
+                cow("execute if data storage :s a run scoreboard players set @s x 1"));
+        assertEquals("reads [!storage minecraft:s] writes []", cow("tellraw @s {storage:\"s\",nbt:\"a\"}"));
+        assertEquals("reads [!advancement minecraft:a, !existence of minecraft:player] writes [!tag b]",
+                cow("tag @a[advancements={a=true}] add b"));
+        FunctionEffects effects = new FunctionEffects();
+        effects.write("storage:s");
+        effects.write("adv:a");
+        effects.write("adv:*");
+        effects.write("tag:a");
+        assertEquals(Set.of("storage:minecraft:s", "adv:minecraft:a", "adv:*", "tag:a"), effects.writes);
     }
 
     @Test
