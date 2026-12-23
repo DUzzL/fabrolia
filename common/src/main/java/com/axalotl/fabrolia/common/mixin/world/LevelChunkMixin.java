@@ -1,6 +1,7 @@
 package com.axalotl.fabrolia.common.mixin.world;
 
 import com.axalotl.fabrolia.common.utils.CopyOnWriteInt2ObjectMap;
+import com.axalotl.fabrolia.common.regions.ChunkPostProcessing;
 import com.axalotl.fabrolia.common.regions.ChunkRegionKeyed;
 import com.axalotl.fabrolia.common.regions.LevelTicksIslandAccess;
 import com.axalotl.fabrolia.common.regions.TickDomains;
@@ -23,6 +24,7 @@ import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.ModifyArg;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 @Mixin(LevelChunk.class)
@@ -125,6 +127,18 @@ public abstract class LevelChunkMixin implements ChunkRegionKeyed {
         } finally {
             lane.fabrolia$tickStripes().unlock(chunkKey);
         }
+    }
+
+    @WrapMethod(method = "postProcessGeneration")
+    private void fabrolia$postProcessWithTheIsland(ServerLevel level, Operation<Void> original) {
+        ChunkPostProcessing.run(level, (LevelChunk) (Object) this, () -> original.call(level));
+    }
+
+    @ModifyArg(method = "postProcessGeneration", index = 2, at = @At(value = "INVOKE",
+            target = "Lnet/minecraft/server/level/ServerLevel;setBlock(Lnet/minecraft/core/BlockPos;"
+                    + "Lnet/minecraft/world/level/block/state/BlockState;I)Z"))
+    private int fabrolia$sendLatePostProcessing(int flags) {
+        return ChunkPostProcessing.updateFlags(flags);
     }
 
     @Override
