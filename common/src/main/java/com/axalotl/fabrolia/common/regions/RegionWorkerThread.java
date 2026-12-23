@@ -70,6 +70,9 @@ public final class RegionWorkerThread extends Thread {
     /** Exact post-queue, serial island entity phase; thread-confined and stacked. */
     IslandEntityPhaseScope exclusiveEntityPhase;
 
+    /** Thread-confined: this worker handles a packet at the head of its unit ({@link IslandClock#beforeTick}). */
+    boolean beforeLevelTick;
+
     /** The one reusable serial entity cut; detached while in use on this worker. */
     RegionizedServer.IslandVisits idleIslandVisits;
 

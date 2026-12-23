@@ -11,6 +11,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -114,6 +115,69 @@ final class IslandPlayerTurnSessionTest {
                 session.containIslandFailure(next));
         assertTrue(session.tryMoveToMainFallback(next).isEmpty());
         assertTrue(session.tryReserveEarly(owner, 11L).isEmpty());
+    }
+
+    @Test
+    void packetTurnsMayRepeatBeforeTheBodyOfTheirToken() {
+        IslandPlayerTurnSession<String> session = new IslandPlayerTurnSession<>();
+        IslandPlayerTurnSession.OwnerStamp owner = realOwner(1L);
+        assertTrue(session.attach(owner));
+        assertEquals(0L, session.lastPacketSequence());
+        assertNull(session.peekPacket());
+        long first = session.enqueuePacket(owner, "a").orElseThrow();
+        long second = session.enqueuePacket(owner, "b").orElseThrow();
+
+        for (long last : new long[] {first, second}) {
+            assertFalse(session.accountsFor(10L));
+            assertEquals(last, session.peekPacket().sequence());
+            IslandPlayerTurnSession.EarlyPermit<String> packets =
+                    session.tryReserveEarly(owner, 10L, last).orElseThrow();
+            assertTrue(session.accountsFor(10L), "an open reservation");
+            assertFalse(session.accountsFor(11L));
+            assertFalse(session.completePacketTurn(packets), "its packets are not taken yet");
+            assertEquals(1, session.takeIslandHeadPackets(packets).orElseThrow().size());
+            assertTrue(session.enterIslandPacketBody(packets));
+            assertTrue(session.completePacketTurn(packets));
+            assertFalse(session.completePacketTurn(packets));
+            assertEquals(IslandPlayerTurnSession.Phase.ISLAND_READY, session.phase());
+            assertFalse(session.view().ledger().hasTerminal());
+        }
+
+        // The cutoff never reaches past the tail, so a later packet is not taken by accident.
+        IslandPlayerTurnSession.EarlyPermit<String> body =
+                session.tryReserveEarly(owner, 10L, second + 5L).orElseThrow();
+        assertTrue(session.enqueuePacket(owner, "late").isPresent());
+        assertTrue(session.takeIslandHeadPackets(body).orElseThrow().isEmpty());
+        assertTrue(session.enterIslandBody(body));
+        assertFalse(session.completePacketTurn(body), "a body has begun");
+        assertTrue(session.completeRealEarly(body));
+        assertTrue(session.accountsFor(10L));
+        assertTrue(session.beginRealLate(body));
+        assertTrue(session.completeRealLate(body));
+        assertTrue(session.accountsFor(10L), "the ledger has it");
+        assertTrue(session.tryReserveEarly(owner, 10L, session.lastPacketSequence()).isEmpty());
+        assertEquals("late", session.peekPacket().packet());
+    }
+
+    @Test
+    void aPacketTurnThatPutPacketsBackIsNotComplete() {
+        IslandPlayerTurnSession<String> session = new IslandPlayerTurnSession<>();
+        IslandPlayerTurnSession.OwnerStamp owner = realOwner(1L);
+        assertTrue(session.attach(owner));
+        assertTrue(session.enqueuePacket(owner, "a").isPresent());
+        IslandPlayerTurnSession.EarlyPermit<String> turn = session.tryReserveEarly(owner, 10L).orElseThrow();
+        var taken = session.takeIslandHeadPackets(turn).orElseThrow();
+        assertTrue(session.enterIslandPacketBody(turn));
+        assertTrue(session.restoreIslandHeadSuffix(turn, taken));
+        assertFalse(session.completePacketTurn(turn), "Main gets them, and the body with them");
+        assertEquals(IslandPlayerTurnSession.Phase.EARLY_RESERVED, session.phase());
+
+        IslandPlayerTurnSession<String> other = new IslandPlayerTurnSession<>();
+        assertTrue(other.attach(owner));
+        IslandPlayerTurnSession.EarlyPermit<String> foreign = other.tryReserveEarly(owner, 10L).orElseThrow();
+        assertTrue(other.takeIslandHeadPackets(foreign).isPresent());
+        assertFalse(session.completePacketTurn(foreign));
+        assertTrue(other.completePacketTurn(foreign), "a turn without a packet is one, too");
     }
 
     @Test

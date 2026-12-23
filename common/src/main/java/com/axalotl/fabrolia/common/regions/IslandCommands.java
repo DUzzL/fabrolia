@@ -986,7 +986,7 @@ public final class IslandCommands {
             return tick;
         }
         long tagNow = TickDomains.resolveNow(rs.level, c);
-        long ctxNow = rs.level.getGameTime();  // redirected = caller clock
+        long ctxNow = rs.level.getGameTime() + IslandClock.beforeTick();  // redirected = caller clock
         long delta = tagNow - ctxNow;
         if (delta == 0) {
             return tick;

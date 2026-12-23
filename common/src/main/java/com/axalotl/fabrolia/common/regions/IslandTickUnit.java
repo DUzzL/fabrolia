@@ -928,6 +928,16 @@ public final class IslandTickUnit {
             RegionScheduler.throwWorkerFailureIfAny();
             CrossDimArrivals.publishIsland(island);
             RegionScheduler.throwWorkerFailureIfAny();
+            // PLAYER PACKETS — vanilla handles them all before the tick, so
+            // ahead of the functions and outside handlingTick (a piston asks).
+            // The block events they cause join this unit's capture.
+            d.handlingTickPhase = false;
+            try {
+                AsyncIslandPlayerTicks.replayHeadPackets(rs, island);
+            } finally {
+                d.handlingTickPhase = true;
+            }
+            RegionScheduler.throwWorkerFailureIfAny();
             // DATAPACK FUNCTION HEAD — armed per-tick roots
             // (#minecraft:tick, 1t self-rearming loops) for this
             // island's entities at its own cadence: after arrivals
@@ -988,8 +998,8 @@ public final class IslandTickUnit {
             // own second push (a tail broadcast in the SAME unit removed
             // the client's moving block halfway and left the player
             // inside the pushed block — 2026-11-30 leaf-farm lift).
-            // Deliberate deviation: a block changed by a player's packet
-            // (replayed in the entity phase) reaches OTHER watchers at
+            // Deliberate deviation: a block changed by a packet that had to
+            // wait for the player's entity turn reaches OTHER watchers at
             // most one island tick later than in vanilla; the actor is
             // corrected directly in runLate before its ACK.
             ((IslandBlockUpdateAccess) rs.level.getChunkSource())

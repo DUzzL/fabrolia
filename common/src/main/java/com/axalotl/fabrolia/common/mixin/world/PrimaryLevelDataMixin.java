@@ -20,7 +20,7 @@ import org.spongepowered.asm.mixin.Shadow;
  * The calendar (W) lane — 26.2 clock system, {@code getOverworldClockTime} —
  * is a different method family and is untouched.
  *
- * <p>Sync mode / async off: {@code IslandClock.contextTime()} can only answer
+ * <p>Sync mode / async off: {@code IslandClock.gameTime()} can only answer
  * -1 (island domains never publish a unit time), so this is exactly
  * {@code return this.gameTime}. Cost on non-worker threads: one type check.
  */
@@ -39,7 +39,7 @@ public abstract class PrimaryLevelDataMixin implements com.axalotl.fabrolia.comm
      */
     @Overwrite
     public long getGameTime() {
-        long island = IslandClock.contextTime();
+        long island = IslandClock.gameTime();
         return island >= 0 ? island : this.gameTime;
     }
 

@@ -31,6 +31,7 @@ import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.HashSet;
+import java.util.PriorityQueue;
 import java.util.Set;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicLong;
@@ -387,6 +388,17 @@ public final class AsyncIslandPlayerTicks {
         int loopOpenTick = Integer.MIN_VALUE;
         long loopOpenL = NO_UNIT_TICK;
         ServerPlayer loopOpenPlayer;
+        /**
+         * State lock: the packets that the unit {@link #headToken} of {@link #headOwner} takes end at
+         * {@link #headCutoff}. Its head cut them ({@link AsyncIslandPlayerTicks#replayHeadPackets}).
+         */
+        IslandPlayerTurnSession.OwnerStamp headOwner;
+        long headToken;
+        long headCutoff;
+        /** State lock: the open-channel receipt a packet turn of that head got
+         *  ({@link AsyncIslandPlayerTicks#connectedForConnectionTick}), for the permit of the player's
+         *  entity turn. */
+        boolean headOpenedAtMainLoop;
         volatile IslandRegistry.PIsland listedIsland;
         volatile boolean eligible;
         /** Exact self-tracker generation and authorized cadence, under this monitor. */
@@ -563,25 +575,28 @@ public final class AsyncIslandPlayerTicks {
     record InboundPacket(Packet<?> packet, PacketListener listener,
                          long routedSequence, boolean entityOrdinal,
                          ServerPlayer fallbackPlayer, long fallbackOrdinal,
-                         Runnable listenerTick) {
+                         Runnable listenerTick, long arrival) {
+        /** Arrival number over all connections: vanilla queues their packets in one line. */
+        private static final AtomicLong ARRIVALS = new AtomicLong();
+
         InboundPacket(Packet<?> packet, PacketListener listener) {
-            this(packet, listener, 0L, false, null, 0L, null);
+            this(packet, listener, 0L);
         }
 
         InboundPacket(Packet<?> packet, PacketListener listener,
                       long routedSequence) {
-            this(packet, listener, routedSequence, false, null, 0L, null);
+            this(packet, listener, routedSequence, false, null, 0L, null, ARRIVALS.incrementAndGet());
         }
 
         static InboundPacket entityOrdinal(ServerGamePacketListenerImpl listener,
                                             ServerPlayer player, long ordinal) {
             return new InboundPacket(null, listener, 0L, true,
-                    Objects.requireNonNull(player, "player"), ordinal, null);
+                    Objects.requireNonNull(player, "player"), ordinal, null, 0L);
         }
 
         static InboundPacket listenerTick(ServerGamePacketListenerImpl listener, Runnable body) {
             return new InboundPacket(null, listener, 0L, false, null, 0L,
-                    Objects.requireNonNull(body, "body"));
+                    Objects.requireNonNull(body, "body"), 0L);
         }
 
         InboundPacket {
@@ -945,6 +960,8 @@ public final class AsyncIslandPlayerTicks {
         final IslandPlayerTurnSession.OwnerStamp owner;
         final IslandPlayerTurnSession.EarlyPermit<InboundPacket> permit;
         final boolean late;
+        /** A turn at the unit head: packets, no entity body. */
+        boolean packetsOnly;
         boolean serverPlayerTickEntered;
         boolean packetBodyEntered;
 
@@ -1803,6 +1820,11 @@ public final class AsyncIslandPlayerTicks {
         RegionizedServer rs = RegionScheduler.forLevel(level);
         IslandRegistry.PIsland island = region.domain == null ? null : region.domain.owner;
         IslandPlayerTurnSession.PlayerKind kind = classifyPlayer(player);
+        // A packet at the unit head may have handed this tick's body to Main (a death, a mount).
+        if (kind != null && region.domain != null
+                && state(player).session.accountsFor(region.domain.tickToken())) {
+            return true;
+        }
         long currentChunk = player.chunkPosition().pack();
         if (!enabledForAsync(rs) || island == null || island.retired
                 || region.domain != island.domain || kind == null
@@ -1848,7 +1870,12 @@ public final class AsyncIslandPlayerTicks {
                             IslandEntityTracking.attachPlayerTrackerAtAdmissionLocked(
                                     playerTracker, player, state, rs, island, owner,
                                     priorOwner);
-                            reserved = state.session.tryReserveEarly(owner, token);
+                            boolean cutAtHead = headCutLocked(state, owner, token);
+                            reserved = state.session.tryReserveEarly(owner, token,
+                                    cutAtHead ? state.headCutoff : IslandPlayerTurnSession.ALL_PACKETS);
+                            if (cutAtHead && state.headOpenedAtMainLoop && reserved.isPresent()) {
+                                reserved.get().openedAtMainLoop = true;
+                            }
                         }
                     }
                 }
@@ -1888,7 +1915,20 @@ public final class AsyncIslandPlayerTicks {
             return markMainFallback(player, true, "stale reservation");
         }
 
-        TurnContext context = new TurnContext(state, player, island, owner, permit, false);
+        runReservedTurn(new TurnContext(state, player, island, owner, permit, false), rs);
+        return true;
+    }
+
+    /**
+     * One reserved turn: its packets, then the player's entity body, unless it is a turn for packets
+     * alone ({@link #replayHeadPackets}). A failure is terminal and leaves this method.
+     */
+    private static void runReservedTurn(TurnContext context, RegionizedServer rs) {
+        PlayerState state = context.state;
+        ServerPlayer player = context.player;
+        IslandPlayerTurnSession.OwnerStamp owner = context.owner;
+        IslandPlayerTurnSession.EarlyPermit<InboundPacket> permit = context.permit;
+        EpochDomain domain = (EpochDomain) owner.domainIdentity();
         Throwable failure = null;
         boolean complete = false;
         boolean bodyEntered = false;
@@ -1917,7 +1957,8 @@ public final class AsyncIslandPlayerTicks {
                         replayDisposition = ReplayDisposition.DISCONNECT;
                     } else if (explicitLifecycleMutationPending(state)) {
                         replayDisposition = ReplayDisposition.LIFECYCLE_HANDOFF;
-                    } else if (!state.session.enterIslandBody(permit)) {
+                    } else if (!(context.packetsOnly ? state.session.completePacketTurn(permit)
+                            : state.session.enterIslandBody(permit))) {
                         ServerGamePacketListenerImpl sessionListener =
                                 owner.listenerIdentity()
                                         instanceof ServerGamePacketListenerImpl game
@@ -1929,6 +1970,8 @@ public final class AsyncIslandPlayerTicks {
                             throw new IllegalStateException(
                                     "A5 early body lost its exact reserved claim");
                         }
+                    } else if (context.packetsOnly) {
+                        state.headOpenedAtMainLoop |= permit.openedAtMainLoop;
                     } else {
                         bodyEntered = true;
                     }
@@ -1940,14 +1983,14 @@ public final class AsyncIslandPlayerTicks {
                             "A5 terminal pre-body cancellation lost its turn context");
                 }
                 TURN.remove();
-                return true;
+                return;
             }
-            if (replayDisposition == ReplayDisposition.CONTINUE_ENTITY) {
-                if (!stillCurrent(owner, player, rs, island, region.domain)) {
+            if (bodyEntered) {
+                if (!stillCurrent(owner, player, rs, context.island, domain)) {
                     throw new IllegalStateException(
                             "A5 player session changed before early body");
                 }
-                ParallelProcessor.tickEntityVanillaGuarded(level, player, true);
+                ParallelProcessor.tickEntityVanillaGuarded(rs.level, player, true);
                 if (!context.serverPlayerTickEntered) {
                     throw new IllegalStateException(
                             "A5 guarded consumer did not enter ServerPlayer.tick");
@@ -1991,13 +2034,17 @@ public final class AsyncIslandPlayerTicks {
             }
         }
 
-        if (failure == null && complete) {
+        if (failure == null && (complete || context.packetsOnly
+                && replayDisposition == ReplayDisposition.CONTINUE_ENTITY)) {
             try {
-                if (kind == IslandPlayerTurnSession.PlayerKind.CARPET) {
+                if (context.packetsOnly) {
+                    // A packet for Main that arrived during the turn waits for its end.
+                    schedulePendingMainIngressHandoff(state, player);
+                } else if (owner.kind() == IslandPlayerTurnSession.PlayerKind.CARPET) {
                     completeCarpetCombinedSuccess(state, player, permit);
                 } else {
                     publishRealEarlySuccess(new PendingLate(
-                            state, player, player.connection, owner, permit), island);
+                            state, player, player.connection, owner, permit), context.island);
                 }
             } catch (Throwable completionFailure) {
                 failure = publishFatalFailure(completionFailure);
@@ -2040,6 +2087,117 @@ public final class AsyncIslandPlayerTicks {
             // later player body may be published from the failure branch.
             FailStops.rethrow(publishFatalFailure(failure));
         }
+    }
+
+    /** Caller holds state. Whether the head of the unit {@code token} cut this owner's packets. */
+    private static boolean headCutLocked(PlayerState state, IslandPlayerTurnSession.OwnerStamp owner,
+                                         long token) {
+        return state.headOwner == owner && state.headToken == token;
+    }
+
+    /** One player's packets of a unit head, compared by the arrival of the oldest that is left. */
+    private static final class HeadPackets implements Comparable<HeadPackets> {
+        final PlayerState state;
+        final IslandPlayerTurnSession.OwnerStamp owner;
+        IslandPlayerTurnSession.PacketEnvelope<InboundPacket> next;
+
+        HeadPackets(PlayerState state, IslandPlayerTurnSession.OwnerStamp owner) {
+            this.state = state;
+            this.owner = owner;
+        }
+
+        /** Moves on to the oldest queued packet; false when the cut leaves none. */
+        boolean advance() {
+            next = state.session.peekPacket();
+            return next != null && Long.compareUnsigned(next.sequence(), state.headCutoff) <= 0;
+        }
+
+        @Override
+        public int compareTo(HeadPackets other) {
+            return Long.compare(next.packet().arrival(), other.next.packet().arrival());
+        }
+    }
+
+    /**
+     * Vanilla's packet phase, at the head of {@code island}'s unit. Vanilla handles all queued packets in
+     * the order they arrived, before it ticks anything: with the game time of the tick before, and ahead of
+     * the functions, the scheduled ticks, the block events and every entity. So what a player throws,
+     * drops, digs or steps on takes part in the whole tick.
+     *
+     * <p>The packets are cut once per unit; what arrives later waits for the next one, as in vanilla. A
+     * packet stays queued for the player's entity turn ({@link #tryRunEarly}), and all behind it, when the
+     * player cannot have a turn here or when Main has to run it.
+     */
+    static void replayHeadPackets(RegionizedServer rs, IslandRegistry.PIsland island) {
+        if (island.playerStates.isEmpty() || !enabledForAsync(rs)) return;
+        long token = island.domain.nextTickToken();
+        PriorityQueue<HeadPackets> waiting = null;
+        for (PlayerState state : island.playerStates) {
+            HeadPackets packets = cutHeadPackets(state, island, token);
+            if (packets == null) continue;
+            if (waiting == null) waiting = new PriorityQueue<>();
+            waiting.add(packets);
+        }
+        if (waiting == null) return;
+        RegionWorkerThread worker = (RegionWorkerThread) Thread.currentThread();
+        while (!waiting.isEmpty()) {
+            RegionScheduler.throwWorkerFailureIfAny();
+            HeadPackets packets = waiting.poll();
+            boolean replayed;
+            worker.beforeLevelTick = true;
+            try {
+                replayed = replayHeadPacket(packets, rs, island, token);
+            } finally {
+                worker.beforeLevelTick = false;
+            }
+            if (replayed && packets.advance()) waiting.add(packets);
+        }
+    }
+
+    /** Null when the player rests elsewhere, has no packets, or its packets were cut before a held unit. */
+    private static HeadPackets cutHeadPackets(PlayerState state, IslandRegistry.PIsland island, long token) {
+        HeadPackets packets;
+        synchronized (state) {
+            IslandPlayerTurnSession.OwnerStamp owner = state.session.ownerInPhase(
+                    phase -> phase == IslandPlayerTurnSession.Phase.ISLAND_READY);
+            if (owner == null || owner.islandIdentity() != island || owner.domainIdentity() != island.domain
+                    || headCutLocked(state, owner, token)) {
+                return null;
+            }
+            state.headOwner = owner;
+            state.headToken = token;
+            state.headCutoff = state.session.lastPacketSequence();
+            state.headOpenedAtMainLoop = false;
+            packets = new HeadPackets(state, owner);
+        }
+        return packets.advance() ? packets : null;
+    }
+
+    /** One packet as a turn of its own. False when it stays queued, and with it the player's others. */
+    private static boolean replayHeadPacket(HeadPackets packets, RegionizedServer rs,
+                                            IslandRegistry.PIsland island, long token) {
+        PlayerState state = packets.state;
+        IslandPlayerTurnSession.OwnerStamp owner = packets.owner;
+        ServerPlayer player = (ServerPlayer) owner.playerIdentity();
+        if (!stillCurrent(owner, player, rs, island, island.domain)
+                || rs.islandOwnerOfChunk(player.chunkPosition().pack()) != island
+                || !eligible(player, rs.level, owner.kind())
+                || AsyncIslandPacketPolicy.requiresMainInteraction(
+                        packets.next.packet().packet(), player, island)) {
+            return false;
+        }
+        Optional<IslandPlayerTurnSession.EarlyPermit<InboundPacket>> reserved;
+        synchronized (state) {
+            if (hasOwnerAdmissionCutLocked(state) || state.mainExecutionLeases != 0
+                    || handoffOwnsCurrentEntityOrdinalLocked(state) || sourceServedCurrentOrdinalLocked(state)) {
+                return false;
+            }
+            reserved = state.session.tryReserveEarly(owner, token, packets.next.sequence());
+        }
+        if (reserved.isEmpty()) return false;
+        TurnContext context = new TurnContext(state, player, island, owner, reserved.get(), false);
+        context.packetsOnly = true;
+        runReservedTurn(context, rs);
         return true;
     }
 
@@ -5584,7 +5742,7 @@ public final class AsyncIslandPlayerTicks {
                                 "A5 packet body lost its exact reserved claim");
                     }
                     if (AsyncIslandPacketPolicy.requiresMainInteraction(
-                            inbound.packet, context.player)) {
+                            inbound.packet, context.player, context.island)) {
                         synchronized (context.state) {
                             if (context.state.mainInteractionPacket != null) {
                                 throw new IllegalStateException(

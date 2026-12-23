@@ -1,0 +1,278 @@
+package com.axalotl.fabrolia.common.regions;
+
+import com.axalotl.fabrolia.common.regions.AsyncIslandPlayerTicks.InboundPacket;
+import com.axalotl.fabrolia.common.regions.IslandPlayerTurnSession.OwnerStamp;
+import com.axalotl.fabrolia.common.regions.IslandPlayerTurnSession.Phase;
+import com.axalotl.fabrolia.common.regions.IslandPlayerTurnSession.PlayerKind;
+import com.axalotl.fabrolia.common.regions.NestedMainCommandTaskTest.Fixture;
+import com.axalotl.fabrolia.common.regions.NestedMainCommandTaskTest.InProcess;
+import com.axalotl.fabrolia.common.regions.NestedMainCommandTaskTest.TestPlayer;
+import com.axalotl.fabrolia.common.regions.RegionalPlayerEntityTicksV2.LifecycleMutationKind;
+import com.axalotl.fabrolia.common.testsupport.TestSources;
+import net.minecraft.network.protocol.game.ServerGamePacketListener;
+import net.minecraft.network.protocol.game.ServerboundMovePlayerPacket;
+import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.ServerTickRateManager;
+import net.minecraft.server.level.ServerLevel;
+import net.minecraft.world.entity.Entity;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.api.parallel.Isolated;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
+
+import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.set;
+import static org.junit.jupiter.api.Assertions.*;
+
+/**
+ * Vanilla handles all queued packets before the server tick. An island replays its players' packets at
+ * the head of its unit, so a thrown item or a pulled lever takes part in the tick the packet came for.
+ */
+@Isolated
+@Timeout(20)
+final class HeadPacketReplayTest {
+    private static final long FINISHED = 40L;
+
+    @BeforeAll
+    static void bootstrapMinecraft() {
+        net.minecraft.SharedConstants.tryDetectVersion();
+        net.minecraft.server.Bootstrap.bootStrap();
+    }
+
+    @Test
+    void packetsOfAllPlayersRunInTheirOrderOfArrivalOnTheClockOfTheTickBefore() throws Exception {
+        atHead((f, unit) -> {
+            List<String> effects = new ArrayList<>();
+            List<Long> times = new ArrayList<>();
+            for (String name : List.of("a1", "b1", "a2", "a3", "b2")) {
+                offer(f, name.startsWith("a") ? f.a : f.b, () -> {
+                    effects.add(name);
+                    times.add(IslandClock.gameTime());
+                    assertEquals(FINISHED + 1L, IslandClock.contextTime(), "the unit itself is one tick on");
+                    assertEquals(1L, IslandClock.beforeTick());
+                });
+            }
+
+            unit.head();
+
+            assertEquals(List.of("a1", "b1", "a2", "a3", "b2"), effects);
+            assertEquals(List.of(FINISHED, FINISHED, FINISHED, FINISHED, FINISHED), times);
+            assertEquals(FINISHED + 1L, IslandClock.gameTime(), "the tick itself has the new time");
+            assertEquals(0L, IslandClock.beforeTick());
+            for (TestPlayer player : List.of(f.a, f.b)) {
+                assertEquals(Phase.ISLAND_READY, player.state.session.phase());
+                assertFalse(player.state.session.accountsFor(unit.entityToken()), "the entity body is still to come");
+            }
+        });
+    }
+
+    /** Movement is the bulk of all packets, and the rule for a step out of the island must not catch it. */
+    @Test
+    void aStepInsideTheIslandRunsAndAStepOutOfItWaitsWithAllThatFollows() throws Exception {
+        atHead((f, unit) -> {
+            List<String> effects = new ArrayList<>();
+            offer(f, f.a, new Step(5.0, () -> effects.add("step")));
+            offer(f, f.a, new Step(1000.0, () -> effects.add("step out")));
+            offer(f, f.a, () -> effects.add("after"));
+            offer(f, f.b, () -> effects.add("b"));
+
+            unit.head();
+
+            assertEquals(List.of("step", "b"), effects);
+            var kept = f.a.state;
+            assertEquals(Phase.ISLAND_READY, kept.session.phase(), "the entity turn hands the step to Main");
+            assertNull(kept.mainInteractionPacket);
+            assertFalse(kept.lifecycleInvalidated);
+            var turn = kept.session.tryReserveEarly(kept.headOwner, unit.entityToken(), kept.headCutoff).orElseThrow();
+            assertEquals(2, kept.session.takeIslandHeadPackets(turn).orElseThrow().size());
+        });
+    }
+
+    @Test
+    void whatArrivesAfterTheCutWaitsForTheNextUnitEvenWhenThisOneIsHeld() throws Exception {
+        atHead((f, unit) -> {
+            List<String> effects = new ArrayList<>();
+            offer(f, f.a, () -> {
+                effects.add("first");
+                offer(f, f.a, () -> effects.add("late"));
+                offer(f, f.b, () -> effects.add("late b"));
+            });
+
+            unit.head();
+            assertEquals(List.of("first"), effects);
+            unit.head();
+            assertEquals(List.of("first"), effects, "a held unit is the same tick when it comes back");
+            assertTrue(Long.compareUnsigned(f.a.state.headCutoff, f.a.state.session.lastPacketSequence()) < 0,
+                    "the player's entity turn of this unit leaves it as well");
+
+            unit.next();
+            unit.head();
+            assertEquals(List.of("first", "late", "late b"), effects);
+        });
+    }
+
+    @Test
+    void aPacketForMainThatArrivesDuringATurnStartsItsHandoffWhenTheTurnEnds() throws Exception {
+        atHead((f, unit) -> {
+            List<String> effects = new ArrayList<>();
+            offer(f, f.a, () -> {
+                effects.add("first");
+                enqueueForMain(f, f.a);
+            });
+            offer(f, f.a, () -> effects.add("second"));
+            offer(f, f.b, () -> effects.add("b"));
+
+            unit.head();
+
+            assertEquals(List.of("first", "b"), effects, "the rest goes to Main in front of the packet for Main");
+            assertEquals(Phase.MAIN_HANDOFF, f.a.state.session.phase());
+            assertTrue(f.a.state.session.hasQueuedPackets());
+            assertFalse(f.a.state.session.accountsFor(unit.entityToken()), "the entity phase still owes Main the body");
+        });
+    }
+
+    /** A mount or a death in a packet: Main gets the body of this tick, and the entity phase must not add one. */
+    @Test
+    void aLifecycleChangeInAPacketHandsTheTickOverOnce() throws Exception {
+        atHead((f, unit) -> {
+            List<String> effects = new ArrayList<>();
+            offer(f, f.a, () -> {
+                effects.add("mount");
+                AsyncIslandPlayerTicks.invalidateForLifecycleMutation(f.a, LifecycleMutationKind.SOFT_HANDOFF);
+                f.a.fabrolia$bumpPlayerLifecycleEpoch();
+            });
+            offer(f, f.a, () -> effects.add("second"));
+
+            unit.head();
+
+            var state = f.a.state;
+            assertEquals(List.of("mount"), effects);
+            assertEquals(Phase.MAIN_HANDOFF, state.session.phase());
+            assertTrue(state.fallbackEntityAfterHandoff, "Main owes the body");
+            assertEquals(FINISHED + 1L, state.cutTurnL);
+
+            unit.entityPhase();
+            var region = f.runtime.regionizer().regionForGridKey(f.runtime.regionizer().grid.keyFor(0, 0));
+            region.domain = f.island.domain;
+            assertTrue(AsyncIslandPlayerTicks.tryRunEarly(region, f.a));
+            assertEquals(0, state.owedMainEntityOrdinals, "no second body");
+            // Main runs the owed body while the fixture closes; a removed player's is an empty one.
+            set(Entity.class, f.a, "removalReason", Entity.RemovalReason.KILLED);
+        });
+    }
+
+    @Test
+    void theUnitHeadReplaysThemBetweenArrivalsAndFunctionsOutsideHandlingTick() throws Exception {
+        String unit = TestSources.fabroliaSourceOrThrow("common/regions/IslandTickUnit.java");
+        int arrivals = unit.indexOf("CrossDimArrivals.publishIsland(island);");
+        int off = unit.indexOf("d.handlingTickPhase = false;", arrivals);
+        int packets = unit.indexOf("AsyncIslandPlayerTicks.replayHeadPackets(rs, island);", off);
+        int on = unit.indexOf("d.handlingTickPhase = true;", packets);
+        int functions = unit.indexOf("IslandFunctionHead.runIslandHead(rs, island);", on);
+        assertTrue(arrivals > 0 && off > arrivals && packets > off && on > packets && functions > on);
+        assertTrue(unit.indexOf("IslandBlockEvents.beginUnitCapture(island);") < arrivals,
+                "a piston that a packet starts belongs to this unit's block events");
+    }
+
+    private interface Body { void run(Fixture f, Unit unit) throws Exception; }
+
+    /** The two players rest on the island, whose unit of the tick after {@link #FINISHED} runs {@code body}. */
+    private static void atHead(Body body) throws Exception {
+        AsyncIslandPlayerTicks.classifyAsRealPlayerForTest(TestPlayer.class);
+        try (Fixture f = new Fixture()) {
+            MinecraftServer server = f.level.getServer();
+            set(MinecraftServer.class, server, "tickRateManager", new ServerTickRateManager(server));
+            set(ServerLevel.class, f.level, "server", server);
+            f.withIngressMain(() -> {
+                for (TestPlayer player : List.of(f.a, f.b)) {
+                    var state = player.state;
+                    assertTrue(state.session.attach(new OwnerStamp(player, player.connection, f.island, f.island.id,
+                            f.island.gen, f.island.domain, player.lifecycle, 9L, PlayerKind.REAL)));
+                    state.eligible = true;
+                    state.listedIsland = f.island;
+                    f.island.playerStates.add(state);
+                }
+                f.island.logicalTick = FINISHED;
+                f.island.domain.unitGameTime = FINISHED + 1L;
+                CompletableFuture<Void> done = new CompletableFuture<>();
+                assertTrue(f.pool.enqueueGlobal(() -> {
+                    var worker = (RegionWorkerThread) Thread.currentThread();
+                    try {
+                        assertTrue(f.island.tryClaimAutonomousWork());
+                        f.island.noteClaim("head-packets");
+                        worker.currentDomain = f.island.domain;
+                        try {
+                            body.run(f, new Unit(f));
+                        } finally {
+                            worker.currentDomain = null;
+                            f.island.clearClaim();
+                            f.island.unitClaim.set(false);
+                        }
+                        done.complete(null);
+                    } catch (Throwable failure) {
+                        done.completeExceptionally(failure);
+                    }
+                }));
+                done.get(10L, TimeUnit.SECONDS);
+            });
+        } finally {
+            AsyncIslandPlayerTicks.classifyAsRealPlayerForTest(null);
+        }
+    }
+
+    private record Unit(Fixture f) {
+        void head() {
+            AsyncIslandPlayerTicks.replayHeadPackets(f.runtime, f.island);
+        }
+
+        long entityToken() {
+            return f.island.domain.nextTickToken();
+        }
+
+        void entityPhase() {
+            f.island.domain.epoch++;
+        }
+
+        void next() {
+            entityPhase();
+            f.island.logicalTick++;
+            f.island.domain.unitGameTime++;
+        }
+    }
+
+    private static void offer(Fixture f, TestPlayer player, Runnable handler) {
+        offer(player, new InboundPacket(new InProcess(handler), player.connection));
+    }
+
+    private static void offer(Fixture f, TestPlayer player, Step step) {
+        offer(player, new InboundPacket(step, player.connection));
+    }
+
+    private static void offer(TestPlayer player, InboundPacket packet) {
+        assertTrue(player.state.session.enqueuePacket(player.state.session.view().owner(), packet).isPresent());
+    }
+
+    private static void enqueueForMain(Fixture f, TestPlayer player) {
+        try {
+            f.enqueue(player, new InboundPacket(new InProcess(() -> {}), player.connection));
+        } catch (Exception failure) {
+            throw new AssertionError(failure);
+        }
+    }
+
+    /** A movement packet whose handler only reports. */
+    private static final class Step extends ServerboundMovePlayerPacket.Pos implements InProcessListenerPacket {
+        private final Runnable handler;
+
+        Step(double x, Runnable handler) {
+            super(x, 64.0, 5.0, true, false);
+            this.handler = handler;
+        }
+
+        @Override public void handle(ServerGamePacketListener listener) { handler.run(); }
+    }
+}

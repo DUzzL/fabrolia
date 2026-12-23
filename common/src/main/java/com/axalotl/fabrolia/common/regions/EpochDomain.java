@@ -312,4 +312,9 @@ final class EpochDomain {
     long tickToken() {
         return tickTokenPrefix | (epoch & TICK_TOKEN_EPOCH_MASK);
     }
+
+    /** At the unit head, before the epoch advances: the {@link #tickToken()} of the unit's entity phase. */
+    long nextTickToken() {
+        return tickTokenPrefix | (epoch + 1L & TICK_TOKEN_EPOCH_MASK);
+    }
 }

@@ -351,11 +351,11 @@ final class AsyncIslandPlayerLifecycleWiringTest {
                 List<String> effects = new ArrayList<>();
                 listener.keepAliveBody = () -> {
                     effects.add("keep alive");
-                    assertFalse(AsyncIslandPacketPolicy.requiresMainInteraction(inside, f.player));
+                    assertFalse(AsyncIslandPacketPolicy.requiresMainInteraction(inside, f.player, f.island));
                     assertFalse(AsyncIslandPacketPolicy.requiresMainInteraction(
-                            new ServerboundMovePlayerPacket.StatusOnly(true, false), f.player));
+                            new ServerboundMovePlayerPacket.StatusOnly(true, false), f.player, f.island));
                     listener.awaitsTeleport = true;
-                    assertFalse(AsyncIslandPacketPolicy.requiresMainInteraction(outside.packet(), f.player),
+                    assertFalse(AsyncIslandPacketPolicy.requiresMainInteraction(outside.packet(), f.player, f.island),
                             "after a teleport vanilla ignores the old position");
                     listener.awaitsTeleport = false;
                 };

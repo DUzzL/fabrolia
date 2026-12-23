@@ -31,8 +31,15 @@ import java.util.concurrent.atomic.AtomicReference;
  * can then hand the still-owed entity body to Main without pretending it ran. An
  * island to Main handoff closes through {@code MAIN_DRAINING}; this keeps replacement
  * attach impossible until physical Main finishes applying the detached prefix.
+ *
+ * <p>A token may also be reserved for packets alone, any number of times before its
+ * body: such a packet turn ends in {@link #completePacketTurn}, which leaves the
+ * ledger untouched.
  */
 public final class IslandPlayerTurnSession<P> {
+
+    /** No cutoff but the tail (sequences are unsigned). */
+    static final long ALL_PACKETS = -1L;
 
     public enum PlayerKind { REAL, CARPET }
 
@@ -373,6 +380,26 @@ public final class IslandPlayerTurnSession<P> {
         synchronized (packetLock) { return !packetQueue.isEmpty(); }
     }
 
+    /** The oldest queued packet, which stays queued; null when there is none. */
+    PacketEnvelope<P> peekPacket() {
+        synchronized (packetLock) { return packetQueue.peekFirst(); }
+    }
+
+    /** The sequence of the newest packet offered so far. */
+    long lastPacketSequence() {
+        synchronized (packetLock) { return nextPacketSequence; }
+    }
+
+    /**
+     * True when no new body of {@code turnToken} may start: it ran, another venue owes it, or its
+     * reservation is still open.
+     */
+    boolean accountsFor(long turnToken) {
+        Frame<P> observed = frame.get();
+        return observed.hasTerminal && observed.lastTerminal == turnToken
+                || observed.claim instanceof EarlyPermit<?> permit && permit.turnToken == turnToken;
+    }
+
     /** Offer a packet to the current exact session. */
     public OptionalLong enqueuePacket(OwnerStamp expected, P packet) {
         Objects.requireNonNull(packet, "packet");
@@ -395,14 +422,20 @@ public final class IslandPlayerTurnSession<P> {
 
     /** Atomically reserve this exact owner/token and snapshot the FIFO cutoff. */
     public Optional<EarlyPermit<P>> tryReserveEarly(OwnerStamp expected, long turnToken) {
+        return tryReserveEarly(expected, turnToken, ALL_PACKETS);
+    }
+
+    /** {@link #tryReserveEarly(OwnerStamp, long)} for the packets up to {@code lastPacket} only. */
+    public Optional<EarlyPermit<P>> tryReserveEarly(OwnerStamp expected, long turnToken, long lastPacket) {
         synchronized (packetLock) {
             Frame<P> observed = frame.get();
             if (observed.phase != Phase.ISLAND_READY || !sameOwner(observed, expected)
                     || !newerThanTerminal(observed, turnToken)) {
                 return Optional.empty();
             }
-            EarlyPermit<P> permit = new EarlyPermit<>(this, observed.owner,
-                    turnToken, nextPacketSequence);
+            long cutoff = Long.compareUnsigned(lastPacket, nextPacketSequence) < 0
+                    ? lastPacket : nextPacketSequence;
+            EarlyPermit<P> permit = new EarlyPermit<>(this, observed.owner, turnToken, cutoff);
             Frame<P> reserved = observed.move(Phase.EARLY_RESERVED, permit);
             Optional<EarlyPermit<P>> accepted = Optional.of(permit);
             if (!frame.compareAndSet(observed, reserved)) {
@@ -544,6 +577,20 @@ public final class IslandPlayerTurnSession<P> {
                 packetQueue.addFirst(stableSuffix.get(index));
             }
             return true;
+        }
+    }
+
+    /**
+     * End a turn that replayed packets and nothing else. The body of the same token is still to come:
+     * nothing enters the ledger, and the token can be reserved again.
+     */
+    public boolean completePacketTurn(EarlyPermit<P> permit) {
+        if (!belongsHere(permit)) return false;
+        synchronized (packetLock) {
+            Frame<P> observed = frame.get();
+            return isClaim(observed, Phase.EARLY_RESERVED, permit)
+                    && permit.packetsTaken.get() && !permit.suffixRestored.get()
+                    && frame.compareAndSet(observed, observed.move(Phase.ISLAND_READY, null));
         }
     }
 

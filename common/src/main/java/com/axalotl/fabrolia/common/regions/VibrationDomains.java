@@ -102,7 +102,10 @@ public final class VibrationDomains {
             // is the wall counter.
             return IslandClock.wallTime(level);
         }
-        return domainNow(d.owner.logicalTick, d.unitGameTime);
+        long now = domainNow(d.owner.logicalTick, d.unitGameTime);
+        // A packet at the head of the listener's own unit comes before that tick, which then selects it.
+        return Thread.currentThread() instanceof RegionWorkerThread w && w.currentDomain == d
+                ? now - IslandClock.beforeTick() : now;
     }
 
     /**

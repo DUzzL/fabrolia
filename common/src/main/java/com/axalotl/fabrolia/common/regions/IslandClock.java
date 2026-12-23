@@ -137,7 +137,28 @@ public final class IslandClock {
      *  Hot path: two reference loads on worker threads, one type check on
      *  everything else; no allocation. */
     public static long contextTime() {
+        return Thread.currentThread() instanceof RegionWorkerThread w ? unitTime(w) : -1L;
+    }
+
+    /** What {@code getGameTime()} answers here: {@link #contextTime()}, or the tick before it
+     *  while {@link #beforeTick()}. */
+    public static long gameTime() {
         if (!(Thread.currentThread() instanceof RegionWorkerThread w)) return -1L;
+        long now = unitTime(w);
+        return w.beforeLevelTick && now > 0L ? now - 1L : now;
+    }
+
+    /**
+     * 1 while this worker handles a packet at the head of its unit, else 0. Vanilla handles packets
+     * before the level advances its game time, so they still read the tick before: a tick they
+     * schedule with delay 1 is due in the tick that follows at once. A conversion into the clock of
+     * another timeline has to count from the unit's own tick, so it adds this.
+     */
+    static long beforeTick() {
+        return Thread.currentThread() instanceof RegionWorkerThread w && w.beforeLevelTick ? 1L : 0L;
+    }
+
+    private static long unitTime(RegionWorkerThread w) {
         Region r = w.currentRegion;
         EpochDomain d = r != null ? r.domain : w.currentDomain;
         if (d != null) {

@@ -218,9 +218,11 @@ public final class AsyncIslandPacketPolicy {
      * Netty ingress. Another player's lifecycle, remote fishing hooks, the menu
      * of a block in another island and a step out of the island owe a whole fenced
      * Main packet, not a continuation appended behind the already reserved island prefix.
+     *
+     * @param island the player's, whose unit asks
      */
-    static boolean requiresMainInteraction(Packet<?> packet, ServerPlayer player) {
-        if (packet instanceof ServerboundMovePlayerPacket move) return leavesIsland(move, player);
+    static boolean requiresMainInteraction(Packet<?> packet, ServerPlayer player, IslandRegistry.PIsland island) {
+        if (packet instanceof ServerboundMovePlayerPacket move) return leavesIsland(move, player, island);
         if (MENU_PACKETS.contains(packet.getClass())) return PlayerRemoteState.remoteMenuOpen(player);
         if (packet instanceof ServerboundUseItemPacket use) {
             return player.fishing != null
@@ -243,14 +245,16 @@ public final class AsyncIslandPacketPolicy {
      * step still reads its target. Vanilla moves the player, lands them on the block there (which may change
      * it) and handles the tick's other packets at the new place: Main does all of that.
      */
-    private static boolean leavesIsland(ServerboundMovePlayerPacket move, ServerPlayer player) {
+    private static boolean leavesIsland(ServerboundMovePlayerPacket move, ServerPlayer player,
+                                        IslandRegistry.PIsland island) {
         if (!move.hasPosition()
                 || player.connection instanceof AsyncIslandListenerAccess listener && listener.fabrolia$awaitsTeleport()) {
             return false;
         }
-        return !AsyncIslandPlayerTicks.ownsPacketInteractionTarget(player, ChunkPos.pack(
+        RegionizedServer runtime = RegionScheduler.forLevel(player.level());
+        return runtime == null || runtime.islandOwnerOfChunk(ChunkPos.pack(
                 SectionPos.posToSectionCoord(Math.clamp(move.getX(0.0), -MAX_POSITION, MAX_POSITION)),
-                SectionPos.posToSectionCoord(Math.clamp(move.getZ(0.0), -MAX_POSITION, MAX_POSITION))));
+                SectionPos.posToSectionCoord(Math.clamp(move.getZ(0.0), -MAX_POSITION, MAX_POSITION)))) != island;
     }
 
     /** Package-visible immutable audit surface for the two-way 26.3 pin. */
