@@ -163,7 +163,7 @@ final class FunctionFootprints {
 
     private boolean startedByItself(Identifier id) {
         if (started == null) {
-            started = new HashSet<>(sources.rewardFunctions());
+            started = new HashSet<>(sources.rewards().values());
             started.addAll(sources.enchantmentFunctions().keySet());
             for (String tag : new String[]{"tick", "load"}) {
                 List<Identifier> members = sources.tag(Identifier.withDefaultNamespace(tag));
@@ -218,7 +218,8 @@ final class FunctionFootprints {
                 always &= stage.executable() || stage.head().equals("store") || stage.head().equals("run");
             }
             FunctionIR.Stage command = line.stages().getLast();
-            unconditional = always;
+            // The reward function of a granted advancement may have run before, and does not run again.
+            unconditional = always && !command.head().equals("advancement");
             mayReturn = returns;
             if (!always) return;
             List<String> lits = command.literals();
@@ -394,7 +395,12 @@ final class FunctionFootprints {
                 if (!s.hasLiteral("list")) f.write(self, TEAM, ANY);
             }
             case "trigger" -> f.write(at.self, SCORE, textOf(s.arg("objective")));
-            case "advancement" -> writeOf(ADVANCEMENT, s.hasLiteral("only") ? textOf(s.arg("advancement")) : ANY, targets, at, f);
+            case "advancement" -> {
+                Place who = select(targets, at, f);
+                String only = s.hasLiteral("only") ? textOf(s.arg("advancement")) : ANY;
+                f.write(who.self, ADVANCEMENT, only);
+                if (s.hasLiteral("grant")) rewards(only, new Place(PLAYER, who.self, who.self), own);
+            }
             case "clear", "give", "enchant" -> entity(INVENTORY, targets, at, f, true);
             case "item" -> {
                 container(lits.get(2), targets, at, f, true);
@@ -574,8 +580,12 @@ final class FunctionFootprints {
         else f.read(who.self, family, who.type);
     }
 
-    private void writeOf(String family, String name, FunctionIR.Node targets, Place at, FunctionFootprint f) {
-        f.write(select(targets, at, f).self, family, name);
+    /** The reward functions of what a line grants; {@code *}: of any advancement. */
+    private void rewards(String advancement, Place player, Own own) {
+        Identifier only = Identifier.tryParse(advancement);
+        sources.rewards().forEach((id, function) -> {
+            if (only == null || only.equals(id)) own.calls.add(new Call(function, player));
+        });
     }
 
     private void call(String name, Place at, Own own) {

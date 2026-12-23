@@ -46,8 +46,8 @@ public final class FunctionPlanner {
         List<Identifier> tag(Identifier id);
         /** Encoded loot predicate, or null. */
         JsonElement predicate(String id);
-        /** Reward function ids of every loaded advancement. */
-        List<Identifier> rewardFunctions();
+        /** The reward function of every loaded advancement that has one, by the advancement's id. */
+        Map<Identifier, Identifier> rewards();
         /**
          * Function ids of every enchantment {@code run_function} effect, each with
          * the "enchantment slot" labels that reach it, in registry order.
@@ -138,7 +138,7 @@ public final class FunctionPlanner {
                 for (Timer timer : timers(line)) mainResident.addAll(members(sources, timer.target));
             }
         }
-        for (Identifier reward : sources.rewardFunctions()) {
+        for (Identifier reward : sources.rewards().values()) {
             if (!ownerLocalIds.contains(reward)) mainResident.add(reward);
         }
         for (Draft d : drafts.values()) {
@@ -167,7 +167,7 @@ public final class FunctionPlanner {
             notes.add(callbackNote("enchantment run_function", e.getKey(), e.getValue(), ownerLocalIds,
                     "on the entity's owner", "routed: the owner parks, fenced Main runs it at that point"));
         }
-        for (Identifier reward : new LinkedHashSet<>(sources.rewardFunctions())) {
+        for (Identifier reward : new LinkedHashSet<>(sources.rewards().values())) {
             notes.add(callbackNote("advancement reward", reward, List.of(), ownerLocalIds,
                     "on the player's owner", "routed to fenced Main (advancement FIFO)"));
         }

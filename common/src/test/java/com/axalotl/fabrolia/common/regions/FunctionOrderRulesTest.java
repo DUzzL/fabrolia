@@ -122,6 +122,24 @@ class FunctionOrderRulesTest {
         main(plan, "p:far", "p:far:1: writes existence of minecraft:marker");
     }
 
+    /** A grant runs the advancement's reward function on the spot. */
+    @Test
+    void aGrantDoesWhatItsRewardFunctionDoes() {
+        FunctionPlanFixture f = pack("p:win", "p:start", "p:show")
+                .advancement("p:first").advancement("p:second").advancement("p:third")
+                .function("p:win", "execute as @a[scores={goal=1..}] run advancement grant @s only p:first")
+                .function("p:start", "execute as @a[scores={go=1..}] run advancement grant @s only p:second",
+                        "execute as @a[scores={go=0}] run advancement revoke @s only p:third")
+                .function("p:show", "execute if score #winners n matches 1.. run say somebody has won")
+                .function("p:count", "scoreboard players add #winners n 1")
+                .reward("p:first", "p:count").reward("p:third", "p:count");
+        main(f.plan(), "p:win", "p:win:1: writes fake player #winners n, which is read by p:show");
+        islands(f.plan(), "p:start");
+
+        f.function("p:start", "execute as @a[scores={go=1..}] run advancement grant @s everything");
+        main(f.plan(), "p:start", "fake player #winners n");
+    }
+
     @Test
     void nobodyLooksIntoAMacro() {
         FunctionPlan plan = pack("p:run", "p:own")

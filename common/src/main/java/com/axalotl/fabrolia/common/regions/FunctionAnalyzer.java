@@ -18,6 +18,7 @@ import net.minecraft.world.level.storage.loot.predicates.LootItemCondition;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -356,6 +357,7 @@ public final class FunctionAnalyzer {
         private final MinecraftServer server;
         private final Set<Identifier> tags = new HashSet<>();
         private final HashMap<String, JsonElement> predicates = new HashMap<>();
+        private Map<Identifier, Identifier> rewards;
         private RegistryOps<JsonElement> ops;
 
         LibrarySources(Prepared prepared, Map<Identifier, FunctionIR.Function> irs,
@@ -423,12 +425,14 @@ public final class FunctionAnalyzer {
         }
 
         @Override
-        public List<Identifier> rewardFunctions() {
-            ArrayList<Identifier> out = new ArrayList<>();
+        public Map<Identifier, Identifier> rewards() {
+            if (rewards != null) return rewards;
+            rewards = new LinkedHashMap<>();
             for (AdvancementHolder holder : server.getAdvancements().getAllAdvancements()) {
-                holder.value().rewards().function().map(CacheableFunction::getId).ifPresent(out::add);
+                holder.value().rewards().function().map(CacheableFunction::getId)
+                        .ifPresent(function -> rewards.put(holder.id(), function));
             }
-            return out;
+            return rewards;
         }
     }
 

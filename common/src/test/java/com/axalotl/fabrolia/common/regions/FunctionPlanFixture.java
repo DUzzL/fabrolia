@@ -76,7 +76,7 @@ final class FunctionPlanFixture implements FunctionPlanner.Sources {
     private final HashMap<Identifier, FunctionIR.Function> irs = new HashMap<>();
     private final HashMap<Identifier, List<Identifier>> tags = new HashMap<>();
     private final HashMap<String, JsonElement> predicates = new HashMap<>();
-    private final ArrayList<Identifier> rewards = new ArrayList<>();
+    private final LinkedHashMap<Identifier, Identifier> rewards = new LinkedHashMap<>();
     private final LinkedHashMap<Identifier, List<String>> enchantmentFunctions = new LinkedHashMap<>();
 
     /**
@@ -178,8 +178,13 @@ final class FunctionPlanFixture implements FunctionPlanner.Sources {
         return this;
     }
 
+    /** The reward function of an advancement that no function names. */
     FunctionPlanFixture reward(String functionId) {
-        rewards.add(Identifier.parse(functionId));
+        return reward(functionId, functionId);
+    }
+
+    FunctionPlanFixture reward(String advancement, String functionId) {
+        rewards.put(Identifier.parse(advancement), Identifier.parse(functionId));
         return this;
     }
 
@@ -222,7 +227,7 @@ final class FunctionPlanFixture implements FunctionPlanner.Sources {
     }
 
     @Override
-    public List<Identifier> rewardFunctions() {
+    public Map<Identifier, Identifier> rewards() {
         return rewards;
     }
 
