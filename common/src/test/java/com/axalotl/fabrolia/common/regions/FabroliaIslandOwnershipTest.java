@@ -596,6 +596,80 @@ class FabroliaIslandOwnershipTest {
         }
     }
 
+    /**
+     * Vanilla has paired a new entity when ChunkMap.addEntity returns. A trident's throw
+     * sound, a spawner mob's smoke or an instant rocket's explosion follow in the same tick.
+     */
+    @Test
+    void newEntityIsPairedAtOnceByTheOwnerOfItsIsland() throws Exception {
+        try (Fixture fixture = new Fixture(true)) {
+            NewEntity own = new NewEntity(fixture.level, OWN);
+            NewEntity other = new NewEntity(fixture.level, OTHER);
+            NewEntity ownerless = new NewEntity(fixture.level, new BlockPos(4096, 64, 0));
+            onThread(true, () -> {
+                ((RegionWorkerThread) Thread.currentThread()).currentDomain = fixture.own.domain;
+                own.add();
+                other.add();
+                ownerless.add();
+            });
+            assertTrue(own.paired && own.commits == 1, "the owner's unit pairs its new entity");
+            assertFalse(other.paired, "another island's tail pairs this one");
+            assertFalse(ownerless.paired, "a worker does not own what no island owns");
+
+            onThread(false, other::add);
+            other.add();
+            assertFalse(other.paired, "Main without the island's claim leaves the pairing staged");
+            ownerless.add();
+            assertTrue(ownerless.paired, "Main runs what no island owns");
+            IslandCommands.mainClaim(fixture.other);
+            try {
+                other.add();
+            } finally {
+                IslandCommands.mainRelease(fixture.other);
+            }
+            assertTrue(other.paired, "a command under the island's claim pairs at once");
+            other.add();
+            org.junit.jupiter.api.Assertions.assertEquals(1, other.commits, "nothing staged, nothing to commit");
+        }
+    }
+
+    /** A tracker whose first pairing addEntity has staged, up to that method's last step. */
+    private static final class NewEntity {
+        final net.minecraft.world.entity.Entity entity;
+        final IslandTrackedEntityAccess tracker;
+        boolean paired;
+        int commits;
+
+        NewEntity(ServerLevel level, BlockPos pos) throws Exception {
+            entity = (net.minecraft.world.entity.Entity) unsafe().allocateInstance(
+                    net.minecraft.world.entity.decoration.ItemFrame.class);
+            set(net.minecraft.world.entity.Entity.class, entity, "level", level);
+            set(net.minecraft.world.entity.Entity.class, entity, "passengers",
+                    com.google.common.collect.ImmutableList.of());
+            set(net.minecraft.world.entity.Entity.class, entity, "chunkPosition",
+                    net.minecraft.world.level.ChunkPos.containing(pos));
+            tracker = (IslandTrackedEntityAccess) java.lang.reflect.Proxy.newProxyInstance(
+                    IslandTrackedEntityAccess.class.getClassLoader(),
+                    new Class<?>[]{IslandTrackedEntityAccess.class},
+                    (proxy, method, args) -> switch (method.getName()) {
+                        case "fabrolia$trackedEntity" -> entity;
+                        case "fabrolia$islandTrackingState" -> IslandTrackedEntityAccess.TRACKING_ACTIVE;
+                        case "fabrolia$hasPendingIslandPairings" -> !paired;
+                        case "fabrolia$commitIslandPairings" -> {
+                            assertTrue(Thread.holdsLock(proxy));
+                            commits++;
+                            paired = true;
+                            yield null;
+                        }
+                        default -> throw new AssertionError("unexpected tracker call " + method);
+                    });
+        }
+
+        void add() {
+            IslandEntityTracking.pairAtOnce(tracker);
+        }
+    }
+
     private static void claim(Region region) {
         assertTrue(region.tryClaim(Thread.currentThread(), region.domain, region.domain.epoch));
     }

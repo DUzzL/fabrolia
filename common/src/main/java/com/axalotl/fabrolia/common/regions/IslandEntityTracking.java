@@ -378,6 +378,38 @@ public final class IslandEntityTracking {
         }
     }
 
+    /**
+     * End of {@code ChunkMap.addEntity}: pairs a new entity at once, as vanilla does,
+     * when this thread owns the entity's island. Its ServerEntity was built from the
+     * entity a moment ago, so there is no cache to refresh first, and what the same
+     * tick still sends about the entity (a throw sound, the spawn animation, the event
+     * of a rocket that explodes at once) finds a client that knows it. Without that
+     * ownership the pairing stays staged for the owner's tail.
+     */
+    public static void pairAtOnce(IslandTrackedEntityAccess tracker) {
+        TrackingScope scope = scope();
+        // A pairing callback that adds an entity: commits do not nest.
+        if (scope.commitTracker != null || scope.bulkCommit != null) return;
+        synchronized (tracker) {
+            if (tracker.fabrolia$islandTrackingState() != IslandTrackedEntityAccess.TRACKING_ACTIVE
+                    || !tracker.fabrolia$hasPendingIslandPairings()
+                    || !ownsForPairing(tracker.fabrolia$trackedEntity())) return;
+            RegionScheduler.runSuccessBodyIfHealthy(tracker::fabrolia$commitIslandPairings);
+        }
+    }
+
+    private static boolean ownsForPairing(Entity entity) {
+        RegionizedServer runtime = runtime(entity);
+        if (runtime == null || entity.isRemoved() || entity instanceof ServerPlayer
+                || arrivalPending(entity) || portalDeparturePending(entity)
+                || portalDeparturePending(entity.getRootVehicle())) return false;
+        IslandRegistry.PIsland owner = currentOwner(runtime, entity);
+        if (physicalMain(entity)) {
+            return owner == null || NavRecompute.currentThreadOwns(runtime, owner);
+        }
+        return islandCompatibleNonPlayer(entity, owner) && NavRecompute.currentThreadOwns(runtime, owner);
+    }
+
     public static boolean isBulkPairingCommit(IslandTrackedEntityAccess tracker) {
         return tracker != null && scope().bulkCommit == tracker;
     }

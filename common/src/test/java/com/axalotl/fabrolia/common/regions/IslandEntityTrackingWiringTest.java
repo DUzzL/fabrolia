@@ -614,6 +614,12 @@ class IslandEntityTrackingWiringTest {
                         && bulkFallbackOriginal > bulkStage,
                 "bulk re-entry runs the exact original list once; ordinary VMP bursts stage one "
                         + "bit, while non-island fallback preserves vanilla immediately");
+        MethodNode added = method(readClass("com/axalotl/fabrolia/common/mixin/server/ChunkMapMixin"),
+                "fabrolia$pairNewEntity",
+                "(Lnet/minecraft/world/entity/Entity;"
+                        + "Lorg/spongepowered/asm/mixin/injection/callback/CallbackInfo;)V");
+        assertEquals(1, callCount(added, TRACKING, "pairAtOnce"),
+                "the owner pairs a new entity before addEntity returns");
         assertEquals(2, callCount(updatePlayers,
                 "com/llamalad7/mixinextras/injector/wrapoperation/Operation", "call"));
 

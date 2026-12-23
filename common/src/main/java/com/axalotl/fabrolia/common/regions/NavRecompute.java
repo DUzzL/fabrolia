@@ -194,7 +194,7 @@ public final class NavRecompute {
      *  while it holds this island quiescent (interaction claim or global
      *  fence — both imply no unit is mid-flight, so the nav monitor cannot be
      *  held by a parked worker). */
-    private static boolean currentThreadOwns(RegionizedServer rs, IslandRegistry.PIsland owner) {
+    static boolean currentThreadOwns(RegionizedServer rs, IslandRegistry.PIsland owner) {
         if (Thread.currentThread() instanceof RegionWorkerThread w) {
             Region r = w.currentRegion;
             EpochDomain d = r != null ? r.domain : w.currentDomain;

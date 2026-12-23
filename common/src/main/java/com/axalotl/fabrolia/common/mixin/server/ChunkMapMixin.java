@@ -652,6 +652,15 @@ public abstract class ChunkMapMixin extends SimpleRegionStorage implements Chunk
     // Spawn-worker throughput was throttled by N (workers) sharing the ChunkMap
     // monitor on every addFreshEntity, especially under multi-player load.
 
+    /** Vanilla has paired a new entity when {@code addEntity} returns. */
+    @Inject(method = "addEntity", at = @At("TAIL"))
+    private void fabrolia$pairNewEntity(net.minecraft.world.entity.Entity entity, CallbackInfo ci) {
+        if (this.entityMap.get(entity.getId())
+                instanceof com.axalotl.fabrolia.common.regions.IslandTrackedEntityAccess tracker) {
+            com.axalotl.fabrolia.common.regions.IslandEntityTracking.pairAtOnce(tracker);
+        }
+    }
+
     // releaseGeneration is deliberately not wrapped. Exact 26.2 delegates only to
     // GenerationChunkHolder.decreaseGenerationRefCount(): an AtomicInteger decrement
     // plus zero-transition future completion. acquireGeneration is monitor-free too.
