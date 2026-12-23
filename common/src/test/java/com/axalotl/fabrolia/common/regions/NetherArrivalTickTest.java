@@ -39,6 +39,16 @@ class NetherArrivalTickTest {
     }
 
     @Test
+    void theFuseOfThePortalContactIsForACopyWithItsFirstTickStillAhead() {
+        assertTrue(NetherPortalTransfers.keepsFuse(OVERWORLD, NETHER, 100L, 100L),
+                "vanilla's Overworld has run S before the copy comes: its fuse goes down first in S + 1, as here");
+        assertFalse(NetherPortalTransfers.keepsFuse(NETHER, OVERWORLD, 100L, 100L),
+                "vanilla's copy ticks in the Nether in S, this one comes after that tick");
+        assertTrue(NetherPortalTransfers.keepsFuse(NETHER, OVERWORLD, 99L, 100L), "the island runs S with the copy");
+        assertFalse(NetherPortalTransfers.keepsFuse(NETHER, OVERWORLD, Long.MAX_VALUE, 100L), "nobody's chunk");
+    }
+
+    @Test
     void neverPastMainsTick() {
         assertEquals(99L, NetherPortalTransfers.destinationRunsThrough(OVERWORLD, NETHER, 100L, 99L, false),
                 "an island cannot run past Main's tick, and Main holds its next tick for the queued cohort");

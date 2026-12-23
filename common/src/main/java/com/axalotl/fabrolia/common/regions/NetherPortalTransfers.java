@@ -14,7 +14,9 @@ import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.Pose;
 import net.minecraft.world.entity.PositionMoveRotation;
 import net.minecraft.world.entity.item.ItemEntity;
+import net.minecraft.world.entity.item.PrimedTnt;
 import net.minecraft.world.entity.projectile.throwableitemprojectile.ThrownEnderpearl;
+import net.minecraft.world.entity.vehicle.minecart.MinecartTNT;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.block.NetherPortalBlock;
 import net.minecraft.world.level.portal.TeleportTransition;
@@ -488,6 +490,16 @@ public final class NetherPortalTransfers {
         if (mainTick == Long.MIN_VALUE || destinationOrder < 0 || sourceOrder < 0 || sourceTick < 0L)
             return Long.MIN_VALUE;
         return Math.min(afterLevels || destinationOrder < sourceOrder ? sourceTick : sourceTick - 1L, mainTick);
+    }
+
+    /**
+     * Whether a copy starts with the fuse that the source had at the portal. Vanilla makes the copy at the beginning
+     * of the source's tick {@code S}, here it is made after that tick, when the fuse is one lower. That is what vanilla's
+     * copy has after {@code S} if its level ticks after the source's, so it is right for a copy that does not tick in
+     * {@code S} any more. It is too low if the copy still does, or if vanilla's copy does not either.
+     */
+    static boolean keepsFuse(int destinationOrder, int sourceOrder, long destinationTick, long sourceTick) {
+        return destinationOrder < sourceOrder || destinationTick < sourceTick;
     }
 
     /** Index of {@code level} in vanilla's level tick order, -1 if the server does not tick it. */
@@ -1044,6 +1056,7 @@ public final class NetherPortalTransfers {
                     state.set(ENTERED);
                     bodyEntered = true;
                 }
+                keepFuses(transition);
                 if (root instanceof ServerPlayer player) {
                     // In vanilla the player's own tick teleports: another mod's exception costs this
                     // player the connection, not the server.
@@ -1058,6 +1071,16 @@ public final class NetherPortalTransfers {
                 else CrossDimArrivals.CARRIED_SOURCE.set(previousSource);
             }
             state.set(BODY_DONE);
+        }
+
+        private void keepFuses(TeleportTransition transition) {
+            ServerLevel destination = transition.newLevel();
+            RegionizedServer runtime = RegionScheduler.forLevel(destination);
+            IslandRegistry.PIsland owner = runtime == null ? null
+                    : runtime.islandOwnerOfChunk(ChunkPos.pack(BlockPos.containing(transition.position())));
+            long destinationTick = owner == null ? Long.MAX_VALUE : owner.logicalTick;
+            if (!keepsFuse(tickOrder(destination), tickOrder(sourceLevel), destinationTick, sourceTick)) return;
+            for (Entity entity : entities) portalPoses.get(entity).restoreFuse(entity);
         }
 
         /** True only for a healthy pre-entry cancellation, not necessarily a completed release. */
@@ -1138,9 +1161,15 @@ public final class NetherPortalTransfers {
                                  net.minecraft.world.level.entity.EntityInLevelCallback callback,
                                  long residentSection) {}
 
-    private record Position(Vec3 position, Vec3 motion, float yaw, float pitch, Pose pose) {
+    private record Position(Vec3 position, Vec3 motion, float yaw, float pitch, Pose pose, int fuse) {
         static Position capture(Entity entity) {
-            return new Position(entity.position(), entity.getDeltaMovement(), entity.getYRot(), entity.getXRot(), entity.getPose());
+            return new Position(entity.position(), entity.getDeltaMovement(), entity.getYRot(), entity.getXRot(), entity.getPose(),
+                    entity instanceof PrimedTnt tnt ? tnt.getFuse() : entity instanceof MinecartTNT cart ? cart.getFuse() : 0);
+        }
+        /** Only what the entity's own tick has counted down since; somebody can have set another fuse. */
+        void restoreFuse(Entity entity) {
+            if (entity instanceof PrimedTnt tnt && tnt.getFuse() == fuse - 1) tnt.setFuse(fuse);
+            if (entity instanceof MinecartTNT cart && fuse > 0 && cart.fuse == fuse - 1) cart.fuse = fuse;
         }
         void apply(Entity entity) {
             entity.setPose(pose);

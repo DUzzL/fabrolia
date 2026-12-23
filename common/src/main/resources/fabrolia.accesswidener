@@ -24,6 +24,7 @@ accessible class net/minecraft/server/level/ChunkMap$DistanceManager
 accessible field net/minecraft/world/level/entity/EntitySectionStorage intialSectionVisibility Lit/unimi/dsi/fastutil/longs/Long2ObjectFunction;
 mutable field net/minecraft/world/level/entity/EntitySectionStorage intialSectionVisibility Lit/unimi/dsi/fastutil/longs/Long2ObjectFunction;
 accessible field net/minecraft/world/entity/PortalProcessor portal Lnet/minecraft/world/level/block/Portal;
+accessible field net/minecraft/world/entity/vehicle/minecart/MinecartTNT fuse I
 accessible field net/minecraft/server/level/GenerationChunkHolder futures Ljava/util/concurrent/atomic/AtomicReferenceArray;
 accessible field net/minecraft/world/level/entity/PersistentEntitySectionManager sectionStorage Lnet/minecraft/world/level/entity/EntitySectionStorage;
 accessible field net/minecraft/world/level/Level blockEntityTickers Ljava/util/List;
