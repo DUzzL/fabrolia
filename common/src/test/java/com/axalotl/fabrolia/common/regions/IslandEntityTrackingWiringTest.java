@@ -936,6 +936,31 @@ class IslandEntityTrackingWiringTest {
                 "net/minecraft/server/TickTask"));
     }
 
+    /**
+     * Vanilla's setCamera moves the player, which pairs it with the entity, and only then sends
+     * the camera packet. A client ignores that packet for an entity it does not know.
+     */
+    @Test
+    void cameraTargetIsPairedBeforeTheCameraPacket() throws Exception {
+        MethodNode vanilla = method(readClass("net/minecraft/server/level/ServerPlayer"), "setCamera",
+                "(Lnet/minecraft/world/entity/Entity;)V");
+        int move = callIndex(vanilla, "net/minecraft/server/level/ServerChunkCache", "move",
+                "(Lnet/minecraft/server/level/ServerPlayer;)V");
+        int send = callIndex(vanilla, "net/minecraft/server/network/ServerGamePacketListenerImpl", "send",
+                "(Lnet/minecraft/network/protocol/Packet;)V");
+        assertTrue(move >= 0 && send > move);
+        MethodNode hook = method(readClass("com/axalotl/fabrolia/common/mixin/server/ServerPlayerMixin"),
+                "fabrolia$pairCameraBeforeItsPacket",
+                "(Lnet/minecraft/world/entity/Entity;"
+                        + "Lorg/spongepowered/asm/mixin/injection/callback/CallbackInfo;)V");
+        AnnotationNode at = firstNestedAnnotation(
+                annotation(hook, "Lorg/spongepowered/asm/mixin/injection/Inject;"), "at");
+        assertEquals("INVOKE", annotationValue(at, "value"));
+        assertEquals("Lnet/minecraft/server/network/ServerGamePacketListenerImpl;"
+                + "send(Lnet/minecraft/network/protocol/Packet;)V", annotationValue(at, "target"));
+        assertEquals(1, callCount(hook, TRACKING, "pairAtOnce"));
+    }
+
     @Test
     void stagedMembershipUsesExactCommitScopeAndTrackingMainTypeFence() throws Exception {
         ClassNode tracking = readClass(TRACKING);

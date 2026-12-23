@@ -190,6 +190,17 @@ public abstract class ServerPlayerMixin extends Player implements
                 self, camera, () -> original.call(camera));
     }
 
+    /** Vanilla's move, just before, has paired the player with the entity it now looks through. */
+    @org.spongepowered.asm.mixin.injection.Inject(method = "setCamera(Lnet/minecraft/world/entity/Entity;)V",
+            at = @org.spongepowered.asm.mixin.injection.At(value = "INVOKE",
+                    target = "Lnet/minecraft/server/network/ServerGamePacketListenerImpl;"
+                            + "send(Lnet/minecraft/network/protocol/Packet;)V"))
+    private void fabrolia$pairCameraBeforeItsPacket(Entity camera,
+            org.spongepowered.asm.mixin.injection.callback.CallbackInfo ci) {
+        com.axalotl.fabrolia.common.regions.IslandEntityTracking.pairAtOnce(
+                ((ServerPlayer) (Object) this).getCamera());
+    }
+
     @org.spongepowered.asm.mixin.injection.Inject(method = "setServerLevel",
             at = @org.spongepowered.asm.mixin.injection.At("RETURN"))
     private void fabrolia$publishCameraLevel(net.minecraft.server.level.ServerLevel level,

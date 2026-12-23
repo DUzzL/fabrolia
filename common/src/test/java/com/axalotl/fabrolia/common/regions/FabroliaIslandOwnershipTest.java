@@ -10,6 +10,7 @@ import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.MinecraftServer;
 
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.level.BaseCommandBlock;
 import net.minecraft.world.level.Level;
 import org.junit.jupiter.api.BeforeAll;
@@ -633,6 +634,28 @@ class FabroliaIslandOwnershipTest {
         }
     }
 
+    /** The client drops a camera packet for a player it does not know; /spectate runs under the fence. */
+    @Test
+    void stagedPairingOfAPlayerCommitsAtOnceOnlyUnderTheFence() throws Exception {
+        try (Fixture fixture = new Fixture(true)) {
+            NewEntity player = new NewEntity(fixture.level, OWN, ServerPlayer.class);
+            IslandCommands.mainClaim(fixture.own);
+            try {
+                player.add();
+            } finally {
+                IslandCommands.mainRelease(fixture.own);
+            }
+            assertFalse(player.paired, "the player's own turn may hold this tracker");
+            assertTrue(fixture.runtime.quiesceAllIslands());
+            try {
+                player.add();
+            } finally {
+                fixture.runtime.releaseAllIslands();
+            }
+            assertTrue(player.paired);
+        }
+    }
+
     /** A tracker whose first pairing addEntity has staged, up to that method's last step. */
     private static final class NewEntity {
         final net.minecraft.world.entity.Entity entity;
@@ -641,8 +664,11 @@ class FabroliaIslandOwnershipTest {
         int commits;
 
         NewEntity(ServerLevel level, BlockPos pos) throws Exception {
-            entity = (net.minecraft.world.entity.Entity) unsafe().allocateInstance(
-                    net.minecraft.world.entity.decoration.ItemFrame.class);
+            this(level, pos, net.minecraft.world.entity.decoration.ItemFrame.class);
+        }
+
+        NewEntity(ServerLevel level, BlockPos pos, Class<?> type) throws Exception {
+            entity = (net.minecraft.world.entity.Entity) unsafe().allocateInstance(type);
             set(net.minecraft.world.entity.Entity.class, entity, "level", level);
             set(net.minecraft.world.entity.Entity.class, entity, "passengers",
                     com.google.common.collect.ImmutableList.of());

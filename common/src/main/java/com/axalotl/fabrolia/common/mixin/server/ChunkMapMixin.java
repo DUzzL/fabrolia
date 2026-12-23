@@ -515,6 +515,11 @@ public abstract class ChunkMapMixin extends SimpleRegionStorage implements Chunk
         return this.entityMap.values();
     }
 
+    @Override
+    public ChunkMap.TrackedEntity fabrolia$trackerOf(net.minecraft.world.entity.Entity entity) {
+        return this.entityMap.get(entity.getId());
+    }
+
     @Shadow
     protected abstract boolean skipPlayer(ServerPlayer player);
 
@@ -655,9 +660,8 @@ public abstract class ChunkMapMixin extends SimpleRegionStorage implements Chunk
     /** Vanilla has paired a new entity when {@code addEntity} returns. */
     @Inject(method = "addEntity", at = @At("TAIL"))
     private void fabrolia$pairNewEntity(net.minecraft.world.entity.Entity entity, CallbackInfo ci) {
-        if (this.entityMap.get(entity.getId())
-                instanceof com.axalotl.fabrolia.common.regions.IslandTrackedEntityAccess tracker) {
-            com.axalotl.fabrolia.common.regions.IslandEntityTracking.pairAtOnce(tracker);
+        if (!(entity instanceof ServerPlayer)) {
+            com.axalotl.fabrolia.common.regions.IslandEntityTracking.pairAtOnce(entity);
         }
     }
 

@@ -379,14 +379,27 @@ public final class IslandEntityTracking {
     }
 
     /**
-     * End of {@code ChunkMap.addEntity}: pairs a new entity at once, as vanilla does,
-     * when this thread owns the entity's island. Its ServerEntity was built from the
-     * entity a moment ago, so there is no cache to refresh first, and what the same
-     * tick still sends about the entity (a throw sound, the spawn animation, the event
-     * of a rocket that explodes at once) finds a client that knows it. Without that
-     * ownership the pairing stays staged for the owner's tail.
+     * Commits the pairings staged for this entity when this thread owns its island,
+     * where vanilla has paired already and a packet about the entity follows:
+     * <ul>
+     *   <li>the end of {@code ChunkMap.addEntity}: a throw sound, the spawn animation or
+     *       the event of a rocket that explodes at once come in the same tick. The
+     *       ServerEntity was built from the entity a moment ago, so there is no cache to
+     *       refresh first;</li>
+     *   <li>{@code ServerPlayer.setCamera} after its move: a client ignores the camera
+     *       packet for an entity it does not know, and nothing sends it again.</li>
+     * </ul>
+     * Without that ownership the pairing stays staged for the owner's tail.
      */
-    public static void pairAtOnce(IslandTrackedEntityAccess tracker) {
+    public static void pairAtOnce(Entity entity) {
+        if (entity.level() instanceof ServerLevel level
+                && level.getChunkSource().chunkMap instanceof TrackedEntityMapAccess trackers
+                && trackers.fabrolia$trackerOf(entity) instanceof IslandTrackedEntityAccess tracker) {
+            pairAtOnce(tracker);
+        }
+    }
+
+    static void pairAtOnce(IslandTrackedEntityAccess tracker) {
         TrackingScope scope = scope();
         // A pairing callback that adds an entity: commits do not nest.
         if (scope.commitTracker != null || scope.bulkCommit != null) return;
@@ -400,9 +413,11 @@ public final class IslandEntityTracking {
 
     private static boolean ownsForPairing(Entity entity) {
         RegionizedServer runtime = runtime(entity);
-        if (runtime == null || entity.isRemoved() || entity instanceof ServerPlayer
+        if (runtime == null || entity.isRemoved()
                 || arrivalPending(entity) || portalDeparturePending(entity)
                 || portalDeparturePending(entity.getRootVehicle())) return false;
+        // A player's turn may own the tracker beside the island; only a fence stops both.
+        if (entity instanceof ServerPlayer) return runtime.currentThreadHoldsAllClaims();
         IslandRegistry.PIsland owner = currentOwner(runtime, entity);
         if (physicalMain(entity)) {
             return owner == null || NavRecompute.currentThreadOwns(runtime, owner);
