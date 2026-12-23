@@ -28,8 +28,10 @@ import org.junit.jupiter.api.Test;
 import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.ToLongFunction;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -55,6 +57,7 @@ class FunctionPartitionedExecutionTest {
     private static final class ListPartition extends FunctionPartition {
         final List<Entity> members;
         final Map<Entity, Long> marks;
+        ToLongFunction<Entity> order = Entity::getId;
 
         ListPartition(List<Entity> members, Map<Entity, Long> marks) {
             this.members = members;
@@ -65,6 +68,7 @@ class FunctionPartitionedExecutionTest {
         @Override public boolean owns(Entity entity) { return members.contains(entity); }
         @Override public boolean ownsChunk(ServerLevel level, int cx, int cz) { return true; }
         @Override public String describe() { return "test"; }
+        @Override protected long visibleOrder(Entity entity) { return order.applyAsLong(entity); }
 
         @Override
         protected FunctionPassMark.Claim claim(Entity entity, long passId) {
@@ -217,6 +221,23 @@ class FunctionPartitionedExecutionTest {
         assertEquals(2, passes, "one pass per tick across the lag");
         passes += pass.apply(5);      // next island head
         assertEquals(3, passes);
+    }
+
+    /** Not by id: an entity gets that when its chunk is read, and becomes visible later. */
+    @Test
+    void aPassRunsFromTheOldestVisibleEntityToTheNewestLevelByLevel() throws Exception {
+        World overworld = new World(3);
+        World nether = new World(2);
+        // Two entities of different levels are equal here: they have the same id.
+        Map<Entity, Long> numbers = new IdentityHashMap<>();
+        List<Entity> found = new ArrayList<>(overworld.markers);
+        found.addAll(nether.markers);
+        long[] number = {900L, 7L, 1L << 32, 6L, 5L};
+        for (int i = 0; i < number.length; i++) numbers.put(found.get(i), number[i]);
+        ListPartition main = new ListPartition(found, new IdentityHashMap<>());
+        main.order = numbers::get;
+        assertEquals(List.of(7L, 900L, 1L << 32, 5L, 6L),
+                main.open(-1, false).entities.stream().map(numbers::get).toList());
     }
 
     /** Summon, then initialise: vanilla's next line finds the new entity, and no other pass runs for it before it ticks. */

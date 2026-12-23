@@ -9,11 +9,12 @@ import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.entity.Entity;
+import net.minecraft.world.level.Level;
 import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
 
 import java.util.ArrayList;
-import java.util.Comparator;
+import java.util.Arrays;
 import java.util.List;
 import java.util.function.Predicate;
 
@@ -30,16 +31,14 @@ import java.util.function.Predicate;
  * once per head: it keeps exactly the candidates whose {@link FunctionPassMark}
  * it wins, so no entity is passed twice between two of its ticks whatever
  * partition it belongs to. What a line on Main summons joins the pass for the
- * lines after it. Order: entities by id (vanilla's EntityLookup insertion
- * order), players by their PlayerList position.
+ * lines after it. Order: entities as vanilla's {@code @e} without a place finds
+ * them ({@link #inVanillaOrder}), players by their PlayerList position.
  */
 public abstract class FunctionPartition {
 
     private static final org.slf4j.Logger LOGGER = org.slf4j.LoggerFactory.getLogger("Fabrolia-Functions");
 
-    private static final Comparator<Entity> BY_ID = Comparator.comparingInt(Entity::getId);
-
-    /** Candidate entities (players included), any order. */
+    /** Candidate entities (players included), level by level in the server's order, inside a level in any. */
     protected abstract List<Entity> candidates();
 
     /** Whether {@code entity} belongs to this partition (guards). */
@@ -180,13 +179,38 @@ public abstract class FunctionPartition {
                 members.add(e);
             }
         }
-        members.sort(BY_ID);
+        ArrayList<Entity> ordered = inVanillaOrder(members);
         ArrayList<ServerPlayer> players = new ArrayList<>();
-        for (Entity e : members) {
+        for (Entity e : ordered) {
             if (e instanceof ServerPlayer p) players.add(p);
         }
         FunctionPlayerSnapshot.sortByPlayerList(players);
-        return new Pass(this, passId, members, players);
+        return new Pass(this, passId, ordered, players);
+    }
+
+    /** Level by level, as they come, and in each level the entity that became visible first in front. */
+    private ArrayList<Entity> inVanillaOrder(List<Entity> members) {
+        int n = members.size();
+        // The place number above, the index below: sorts without a look at the entities.
+        long[] keys = new long[n];
+        ArrayList<Entity> out = new ArrayList<>(n);
+        for (int from = 0, to = 0; from < n; from = to) {
+            Level level = members.get(from).level();
+            do {
+                keys[to] = visibleOrder(members.get(to)) << INDEX_BITS | to;
+            } while (++to < n && members.get(to).level() == level);
+            Arrays.sort(keys, from, to);
+            for (int i = from; i < to; i++) out.add(members.get((int) keys[i] & INDEX_MASK));
+        }
+        return out;
+    }
+
+    private static final int INDEX_BITS = 24;
+    private static final int INDEX_MASK = (1 << INDEX_BITS) - 1;
+
+    /** Vanilla's order of {@code @e} inside a level (overridden by model tests without mixins). */
+    protected long visibleOrder(Entity entity) {
+        return ((FunctionPassMark) entity).fabrolia$visibleOrder();
     }
 
     // ------------------------------------------------------------------

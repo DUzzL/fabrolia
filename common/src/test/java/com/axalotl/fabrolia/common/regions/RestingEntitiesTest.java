@@ -177,6 +177,8 @@ class RestingEntitiesTest {
         @Override public void fabrolia$restingEnds() { FunctionPassMark.restingEnds(mark); }
         @Override public void fabrolia$functionPassTick() { mark.set(OWED); }
         @Override public boolean fabrolia$functionPassOwed() { return mark.get() == OWED; }
+        @Override public long fabrolia$visibleOrder() { return getId(); }
+        @Override public void fabrolia$visibleOrder(long number) {}
         @Override public long fabrolia$getRegionKey() { return NO_REGION; }
         @Override public void fabrolia$setRegionKey(long key) {}
         @Override public boolean fabrolia$tryMarkRegionTick(long token) { return true; }
@@ -194,6 +196,8 @@ class RestingEntitiesTest {
         @Override public void fabrolia$restingEnds() {}
         @Override public void fabrolia$functionPassTick() {}
         @Override public boolean fabrolia$functionPassOwed() { return true; }
+        @Override public long fabrolia$visibleOrder() { return 0L; }
+        @Override public void fabrolia$visibleOrder(long number) {}
     }
 
     private static final class TestLevel extends ServerLevel {

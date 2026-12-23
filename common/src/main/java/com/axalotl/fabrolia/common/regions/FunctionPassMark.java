@@ -41,6 +41,11 @@ public interface FunctionPassMark {
     /** Whether no pass took this entity since its last tick (plain read). */
     boolean fabrolia$functionPassOwed();
 
+    /** Its place in vanilla's order of {@code @e}: among the entities of its level, the later it became visible the higher. */
+    long fabrolia$visibleOrder();
+
+    void fabrolia$visibleOrder(long number);
+
     static Claim claim(AtomicLong mark, long passId) {
         long observed = mark.get();
         if (observed == OWED) observed = mark.compareAndExchange(OWED, passId);

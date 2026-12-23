@@ -45,6 +45,20 @@ public abstract class EntityFunctionPassMixin implements FunctionPassMark, Resti
         fabrolia$functionPass.set(FunctionPassMark.OWED);
     }
 
+    /** Written before the entity is listed anywhere. */
+    @Unique
+    private long fabrolia$visibleOrder;
+
+    @Override
+    public long fabrolia$visibleOrder() {
+        return fabrolia$visibleOrder;
+    }
+
+    @Override
+    public void fabrolia$visibleOrder(long number) {
+        fabrolia$visibleOrder = number;
+    }
+
     @Unique
     private volatile RestingEntities.Spot fabrolia$restingSpot;
 
