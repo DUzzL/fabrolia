@@ -196,6 +196,10 @@ Core concepts and the classes that own them:
     player behind the vehicle. An island leaves out a listener tick that Main's connection tick ran
     before the island admitted the player (`mainRanListenerAheadLocked`), and after a respawn the new
     player starts with the tick after the old player's last listener tick (`noteRespawn`).
+    A player or an entity that comes to an island a little behind (a teleport, a mount, a flight across
+    the border) has had some of its next ticks already; the island leaves them out
+    (`hasHadTheUnitsTickLocked`, `RegionKeyed.hasHadTick`). From `MainClock.OVERLOAD_LAG` ticks on it
+    does not: a player would stand still for as long as the island is behind.
     The disconnect tick: vanilla's connection loop drops a closed connection
     before its listener tick, and `Connection.tick` drops one that closed during it, so a leaving
     player keeps its entity tick of that tick and loses the listener tick. A listener tick that runs
@@ -572,6 +576,9 @@ Key files in `C/regions/`, grouped by topic. Each name is `C/regions/<Name>.java
 - A mob that dies in a loaded chunk without entity ticking keeps its body until a player comes
   near. Vanilla goes on counting it in the mob cap; Fabrolia does not
   (`ParallelSpawnHelper.fabrolia$deadCorpse`, lazy mob switches rely on it).
+- An island that is `MainClock.OVERLOAD_LAG` (5) or more ticks behind Main repeats the ticks a player or an
+  entity has had on the island or on Main it comes from. In the other direction, at any lag, one that comes
+  from an island behind to one ahead loses the ticks between the two.
 - Island tick functions run for a player on the death screen at Main's connection tick, later in
   the tick than in vanilla, and for an entity that rests in a freshly loaded chunk only once the
   chunk's cell has an island.
