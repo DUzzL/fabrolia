@@ -48,6 +48,12 @@ public final class SnapshotList<E> extends AbstractList<E> {
         return new Snapshot<>(snapshot);
     }
 
+    /** For a loop that asks for the size and for each element in turn: another thread can shorten the
+     * list in between. {@code list} itself when it is not shared. */
+    public static <E> java.util.List<E> pinned(java.util.List<E> list) {
+        return list instanceof SnapshotList<E> shared ? shared.pin() : list;
+    }
+
     public static final class Snapshot<E> extends AbstractList<E> implements RandomAccess {
         private final Object[] members;
 

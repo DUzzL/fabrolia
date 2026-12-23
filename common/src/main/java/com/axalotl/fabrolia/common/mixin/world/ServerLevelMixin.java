@@ -11,6 +11,8 @@ import com.llamalad7.mixinextras.injector.ModifyExpressionValue;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
+import com.llamalad7.mixinextras.sugar.Share;
+import com.llamalad7.mixinextras.sugar.ref.LocalRef;
 import it.unimi.dsi.fastutil.ints.Int2ObjectMap;
 import it.unimi.dsi.fastutil.ints.Int2ObjectMaps;
 import it.unimi.dsi.fastutil.objects.ObjectLinkedOpenHashSet;
@@ -165,6 +167,17 @@ public abstract class ServerLevelMixin extends Level implements WorldGenLevel,
         ((com.axalotl.fabrolia.common.regions.NewlyTickingChunks.EntitySink)
                 ((com.axalotl.fabrolia.common.mixin.world.ServerLevelEntityManagerAccessor) this).fabrolia$entityManager())
                 .fabrolia$setNewlyTickingChunks(com.axalotl.fabrolia.common.regions.NewlyTickingChunks.of(this.getLevel()));
+    }
+
+    /** The loop asks for the list at every step, and a player can leave the level from another island meanwhile. */
+    @ModifyExpressionValue(method = "sendParticles(Lnet/minecraft/core/particles/ParticleOptions;ZZDDDIDDDDDD"
+            + "Lnet/minecraft/network/protocol/game/ClientboundLevelParticlesPacket$RandomizationType;)I",
+            at = @At(value = "FIELD", opcode = Opcodes.GETFIELD,
+                    target = "Lnet/minecraft/server/level/ServerLevel;players:Ljava/util/List;"))
+    private List<ServerPlayer> fabrolia$sendParticlesToOneList(List<ServerPlayer> now,
+            @Share("fabrolia$players") LocalRef<List<ServerPlayer>> first) {
+        if (first.get() == null) first.set(SnapshotList.pinned(now));
+        return first.get();
     }
 
     /** The map the synchronized {@link #dragonParts} wrapper guards; read without its monitor only for emptiness. */

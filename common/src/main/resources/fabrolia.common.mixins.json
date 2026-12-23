@@ -299,6 +299,7 @@
     "world.DistanceManagerMixin",
     "world.DragonFightTickMixin",
     "world.EndPortalBlockMixin",
+    "world.EntityGetterMixin",
     "world.EnvironmentValueSamplerMixin",
     "world.HopperBlockEntityMixin",
     "world.HopperPortalReservationMixin",
