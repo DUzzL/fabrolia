@@ -153,6 +153,7 @@
     "timer.DoNothingTimerAccessor",
     "timer.GiveGiftToHeroTimerAccessor",
     "timer.HarvestFarmlandTimerAccessor",
+    "timer.HopperTickTimeAccessor",
     "timer.LongJumpToRandomPosTimerAccessor",
     "timer.MeleeAttackGoalTimerAccessor",
     "timer.MobTimerAccessor",

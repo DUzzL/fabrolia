@@ -473,7 +473,8 @@ public final class TimerClocks {
     /**
      * Region {@code r} moves to {@code d} (Main, both domains quiescent, beside
      * the scheduled-tick rebase): every stamped entity and trial spawner in its
-     * chunks moves from its own basis to {@code d}'s clock.
+     * chunks moves from its own basis to {@code d}'s clock. A hopper has not ticked
+     * yet in the first pass of the new owner, whatever its old clock said.
      */
     static int rebaseRegion(Region r, EpochDomain d) {
         ServerLevel level = r.level;
@@ -482,8 +483,7 @@ public final class TimerClocks {
             return 0;
         }
         IslandRegistry.PIsland target = d.owner;
-        boolean resetHopperVisits = LithiumBlockEntityTickTime.PRESENT
-                && (r.domain == null ? null : r.domain.owner) != target;
+        boolean newOwner = (r.domain == null ? null : r.domain.owner) != target;
         long wall = IslandClock.wallTime(level);
         var em = ema.fabrolia$entityManager();
         var storage = ((com.axalotl.fabrolia.common.parallelised.utils.TickingChunksAccess) em)
@@ -506,7 +506,9 @@ public final class TimerClocks {
                     net.minecraft.world.level.ChunkPos.getZ(chunkKey));
             if (chunk == null) continue;
             for (var be : chunk.getBlockEntities().values()) {
-                if (resetHopperVisits && be instanceof net.minecraft.world.level.block.entity.HopperBlockEntity) {
+                if (newOwner && (Object) be
+                        instanceof com.axalotl.fabrolia.common.mixin.timer.HopperTickTimeAccessor hopper) {
+                    hopper.fabrolia$setTickedGameTime(LithiumBlockEntityTickTime.NONE);
                     LithiumBlockEntityTickTime.clearHopperVisit(be);
                 }
                 if (be instanceof net.minecraft.world.level.block.entity.TrialSpawnerBlockEntity t
