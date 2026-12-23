@@ -3628,6 +3628,7 @@ public final class RegionWorkerPool {
                 }
             } finally {
                 try {
+                    me.clearReadMemos();
                     me.chunkCache.clear();
                 } catch (Throwable cleanup) {
                     stepFailure = publishAndSelectFatal(FailStops.mergeFailureCapped(stepFailure, cleanup));

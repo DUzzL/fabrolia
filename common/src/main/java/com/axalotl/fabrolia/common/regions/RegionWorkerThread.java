@@ -42,6 +42,14 @@ public final class RegionWorkerThread extends Thread {
     long levelsMemoPageKey;
     byte[] levelsMemoPage;
 
+    /** End of a worker step: an idle worker keeps no chunk map, and so no chunk and no closed level, in memory. */
+    void clearReadMemos() {
+        visibleMemoSnapshot = null;
+        visibleMemoValue = null;
+        levelsMemoSnapshot = null;
+        levelsMemoPage = null;
+    }
+
     /** Thread-confined: this worker's {@code RegionWorkerPool} causal step token (the pool's ThreadLocal on other
      *  threads). */
     Object causalStep;

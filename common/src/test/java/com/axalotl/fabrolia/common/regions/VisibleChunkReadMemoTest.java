@@ -88,4 +88,37 @@ final class VisibleChunkReadMemoTest {
         worker.join();
         if (failure.get() != null) throw new AssertionError(failure.get());
     }
+
+    /** An idle worker would keep the last chunk map it read, and with it all chunks of a level nobody is in. */
+    @Test
+    void anIdleWorkerKeepsNoSnapshot() throws Exception {
+        var holders = new Long2ObjectLinkedOpenHashMap<Object>();
+        holders.put(1L, new Object());
+        VisibleChunkReadSnapshot<Object> chunks = VisibleChunkReadSnapshot.of(holders);
+        CompletedChunkLevels.Builder builder = new CompletedChunkLevels.Builder((byte) 33);
+        builder.set(CompletedChunkLevels.pack(1, 1), (byte) 31);
+        CompletedChunkLevels levels = builder.publish();
+        RegionWorkerPool pool = new RegionWorkerPool(1);
+        pool.start();
+        try {
+            var step = new java.util.concurrent.CompletableFuture<RegionWorkerThread>();
+            pool.enqueueGlobal(() -> {
+                chunks.get(1L);
+                levels.get(CompletedChunkLevels.pack(1, 1));
+                RegionWorkerThread worker = (RegionWorkerThread) Thread.currentThread();
+                if (worker.visibleMemoSnapshot != chunks || worker.levelsMemoSnapshot != levels) {
+                    step.completeExceptionally(new AssertionError("no memo inside a step"));
+                }
+                step.complete(worker);
+            });
+            RegionWorkerThread worker = step.get(10, java.util.concurrent.TimeUnit.SECONDS);
+            // The next step of the only worker begins after the end of this one.
+            var next = new java.util.concurrent.CompletableFuture<Object[]>();
+            pool.enqueueGlobal(() -> next.complete(new Object[] {worker.visibleMemoSnapshot, worker.visibleMemoValue,
+                    worker.levelsMemoSnapshot, worker.levelsMemoPage}));
+            for (Object kept : next.get(10, java.util.concurrent.TimeUnit.SECONDS)) assertNull(kept);
+        } finally {
+            pool.stop();
+        }
+    }
 }
