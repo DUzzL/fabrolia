@@ -47,6 +47,11 @@ import java.util.concurrent.locks.LockSupport;
  * below the boundary is waited for by the fence's or window's claims, and an island that lags
  * runs on its own timeline.
  *
+ * <p>Ticks, not times, say where an island on Main's clock stands. When Main moves its schedule (a late
+ * server skips ticks, a paused game goes on), the deadlines given out after it lie far beyond a ceiling
+ * raised before it, although nothing ran in between: such an island seemed complete, so Main's writes
+ * landed ticks early in it, and it waited out W1 for writes it had long received.
+ *
  * <p>Not landed (plain fences as before): single-island Main claims, Main-lane packets, autosave,
  * topology, routed command blocks and player lifecycle fences.
  */
@@ -67,6 +72,8 @@ public final class LandingGate {
     static final boolean DETECTORS = ENABLED && OrderIds.slotDetectors();
     static final long OPEN = Long.MAX_VALUE;
     static final long NO_TICK = Long.MAX_VALUE;
+    /** For {@link #admit}: the unit of an island with a pace of its own, which only its deadline places. */
+    static final long OWN_PACE = Long.MIN_VALUE;
     /** {@link #admit}: the unit is neither due nor pulled. */
     static final long NOT_DUE = Long.MIN_VALUE;
 
@@ -83,12 +90,17 @@ public final class LandingGate {
     static final int BLOCKED = 3;
 
     /**
-     * What holds and what pulls, published as one object. Due units with a deadline at or after
-     * {@code boundary} do not start; units with a deadline before {@code pull} (0 = no pull) start
-     * now. {@code landing}: Main is landing a write at this boundary right now.
+     * What holds and what pulls, published as one object. Due units at or after {@code boundary},
+     * the start of {@code tick}, do not start; units with a deadline before {@code pull} (0 = no
+     * pull) start now. {@code landing}: Main is landing a write at this boundary right now.
      */
-    record Ceiling(long boundary, long pull, boolean landing) {
-        static final Ceiling NONE = new Ceiling(OPEN, 0L, false);
+    record Ceiling(long tick, long boundary, long pull, boolean landing) {
+        static final Ceiling NONE = new Ceiling(NO_TICK, OPEN, 0L, false);
+    }
+
+    /** Whether a unit lies at or after the start of a tick. */
+    private static boolean reaches(long unit, long deadline, long tick, long boundary) {
+        return unit == OWN_PACE ? deadline >= boundary : unit >= tick;
     }
 
     /** W4: detector islands with a deadline at or after {@code boundary} wait for {@code tick}. */
@@ -168,8 +180,11 @@ public final class LandingGate {
         /** The grid boundary at or before {@code instant}, or 0 without a wall grid. */
         long boundaryAtOrBefore(long instant);
 
-        /** Classify every paced island against {@code boundary}; {@code fenced}: under the fence. */
-        void scan(long boundary, boolean fenced, Scan out);
+        /**
+         * Classify every paced island against {@code boundary}, the start of {@code tick};
+         * {@code fenced}: under the fence.
+         */
+        void scan(long tick, long boundary, boolean fenced, Scan out);
 
         /**
          * One step of Main's landing wait: service Main, surface worker failures, park briefly. A
@@ -307,10 +322,11 @@ public final class LandingGate {
     /**
      * Pacer daemon, for the next unit of an island with {@code deadline}: a hold delay (&gt; 0),
      * {@link #NOT_DUE}, or minus the nanos by which a unit that starts now starts early.
-     * {@code levelDetectorTick} is the last tick whose detector sample the island's level published
-     * ({@link Long#MAX_VALUE} for a level without detector slots).
+     * {@code unit} is its tick on Main's clock, or {@link #OWN_PACE}. {@code levelDetectorTick} is the
+     * last tick whose detector sample the island's level published ({@link Long#MAX_VALUE} for a level
+     * without detector slots).
      */
-    long admit(Island g, long deadline, long now, long levelDetectorTick) {
+    long admit(Island g, long unit, long deadline, long now, long levelDetectorTick) {
         if (deadline == 0) {
             endHoldIfAny(g, now);
             return 0L;
@@ -322,11 +338,11 @@ public final class LandingGate {
         boolean due = deadline <= now;
         if (due && g.passDeadline != deadline) {
             int reason = -1;
-            if (deadline >= c.boundary) {
+            if (reaches(unit, deadline, c.tick, c.boundary)) {
                 reason = c.landing ? W3 : W1;
             } else {
                 DetectorHold d = detector;
-                if (deadline >= d.boundary && levelDetectorTick < d.tick
+                if (reaches(unit, deadline, d.tick, d.boundary) && levelDetectorTick < d.tick
                         && g.detectorSeen != 0 && deadline - g.detectorSeen <= DETECTOR_RECENT_NANOS) {
                     reason = W4;
                 }
@@ -465,6 +481,13 @@ public final class LandingGate {
         return blocked ? BLOCKED : INCOMPLETE;
     }
 
+    /** One island on Main's clock that ran its unit of tick {@code completed}, against the start of {@code tick}. */
+    static int classify(long completed, boolean running, boolean blocked, long tick) {
+        if (completed >= tick) return PASSED;
+        if (!running && completed == tick - 1) return COMPLETE;
+        return blocked ? BLOCKED : INCOMPLETE;
+    }
+
     // ------------------------------------------------------------------ Main side
 
     private boolean onMain() {
@@ -599,7 +622,7 @@ public final class LandingGate {
                 passedSinceArm = false;
             }
             ceilingTick = mainTick + 1;
-            ceiling = new Ceiling(next, 0L, false);
+            ceiling = new Ceiling(ceilingTick, next, 0L, false);
             headArms++;
         } else {
             clearCeiling();
@@ -661,7 +684,7 @@ public final class LandingGate {
             if (ceilingTick >= nextWorldTick) {
                 // Islands of the other levels wait for their own sample of a detector tick.
                 armDetector(ceilingTick, current.boundary);
-                if (current.landing) ceiling = new Ceiling(current.boundary, 0L, false);
+                if (current.landing) ceiling = new Ceiling(ceilingTick, current.boundary, 0L, false);
                 return;
             }
             // Consecutive Main ticks always advance the island boundary by one tick, even when
@@ -671,7 +694,7 @@ public final class LandingGate {
             armDetector(tick, chained);
             if (headDue(tick)) {
                 ceilingTick = tick;
-                ceiling = new Ceiling(chained, 0L, false);
+                ceiling = new Ceiling(tick, chained, 0L, false);
                 headArms++;
                 return;
             }
@@ -686,7 +709,7 @@ public final class LandingGate {
             timeoutsAtArm = mainTimeouts();
             passedSinceArm = false;
             ceilingTick = nextWorldTick;
-            ceiling = new Ceiling(boundary, 0L, false);
+            ceiling = new Ceiling(ceilingTick, boundary, 0L, false);
             headArms++;
             return;
         }
@@ -734,7 +757,7 @@ public final class LandingGate {
     void fenceHeld() {
         if (!onMain() || !landing || drainingRouted) return;
         scan.reset();
-        env.scan(landingBoundary, true, scan);
+        env.scan(ceilingTick, landingBoundary, true, scan);
         if (scan.incomplete == 0 && scan.passed == 0) {
             exactLandings++;
         } else {
@@ -759,7 +782,7 @@ public final class LandingGate {
             rearm();
         } else {
             Ceiling c = ceiling;
-            if (c.landing) ceiling = new Ceiling(c.boundary, 0L, false);
+            if (c.landing) ceiling = new Ceiling(c.tick, c.boundary, 0L, false);
         }
         env.wakePacer();
     }
@@ -795,7 +818,7 @@ public final class LandingGate {
     void windowHeld() {
         if (!onMain() || !landing) return;
         scan.reset();
-        env.scan(landingBoundary, false, scan);
+        env.scan(ceilingTick, landingBoundary, false, scan);
         if (scan.incomplete == 0 && scan.passed == 0) {
             exactLandings++;
         } else {
@@ -818,7 +841,7 @@ public final class LandingGate {
             rearm();
         } else {
             Ceiling c = ceiling;
-            if (c.landing) ceiling = new Ceiling(c.boundary, 0L, false);
+            if (c.landing) ceiling = new Ceiling(c.tick, c.boundary, 0L, false);
         }
         env.wakePacer();
     }
@@ -852,13 +875,13 @@ public final class LandingGate {
         boolean pulling = boundary > now;
         boolean done = false;
         try {
-            ceiling = new Ceiling(boundary, pulling ? boundary : 0L, true);
+            ceiling = new Ceiling(tick, boundary, pulling ? boundary : 0L, true);
             if (pulling) env.wakePacer();
             int behind = -1;
             long limit = now + SYNC_NANOS;
             while (true) {
                 scan.reset();
-                env.scan(boundary, false, scan);
+                env.scan(tick, boundary, false, scan);
                 if (behind < 0) behind = scan.incomplete + scan.passed;
                 if (scan.incomplete == 0) break;
                 if (functionTick) {
@@ -872,7 +895,7 @@ public final class LandingGate {
                 }
                 env.waitStep(limit);
             }
-            if (pulling) ceiling = new Ceiling(boundary, 0L, true);
+            if (pulling) ceiling = new Ceiling(tick, boundary, 0L, true);
             long waited = env.nanoTime() - now;
             if (kind == Kind.HEAD) headLandings++; else tailLandings++;
             if (functionTick) tickRootLandings++;
@@ -1133,7 +1156,7 @@ public final class LandingGate {
         }
 
         @Override
-        public void scan(long boundary, boolean fenced, Scan out) {
+        public void scan(long tick, long boundary, boolean fenced, Scan out) {
             for (RegionizedServer rs : RegionScheduler.publishedLevels()) {
                 if (!rs.asyncActive) continue;
                 for (IslandRegistry.PIsland island : rs.islandRegistry.identitySnapshot()) {
@@ -1146,12 +1169,13 @@ public final class LandingGate {
                         out.add(COMPLETE);
                         continue;
                     }
+                    boolean onMainsClock = MainClock.paces(rs, island);
                     if (fenced) {
                         // Under the fence no unit runs and every claim is Main's.
-                        Island g = OrderIds.landing(island);
-                        int cls = classify(g, next, false, false, boundary);
+                        int cls = onMainsClock ? classify(island.logicalTick, false, false, tick)
+                                : classify(OrderIds.landing(island), next, false, false, boundary);
                         if (cls != COMPLETE && ClockTrace.ENABLED) {
-                            ClockTrace.landingScan(island, cls, boundary, next, g.started);
+                            ClockTrace.landingScan(island, cls, boundary, next, OrderIds.landing(island).started);
                         }
                         out.add(cls);
                         continue;
@@ -1163,7 +1187,8 @@ public final class LandingGate {
                     // topology rebuild cannot move before Main's next level head either.
                     boolean blocked = IslandCommands.mainHolds(island)
                             || (!running && (island.mainInterest() || MainClock.heldForRebuild(rs, island)));
-                    out.add(classify(OrderIds.landing(island), next, running, blocked, boundary));
+                    out.add(onMainsClock ? classify(island.logicalTick, running, blocked, tick)
+                            : classify(OrderIds.landing(island), next, running, blocked, boundary));
                 }
             }
         }

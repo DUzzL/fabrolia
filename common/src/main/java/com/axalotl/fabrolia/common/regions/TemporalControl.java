@@ -1220,7 +1220,9 @@ public final class TemporalControl {
             }
             long deadline = e.island.nextDeadlineNanos;
             long decision = gate == null ? (deadline != 0 && deadline > now ? LandingGate.NOT_DUE : 0L)
-                    : gate.admit(OrderIds.landing(e.island), deadline, now, OrderIds.detectorTick(e.island.level));
+                    : gate.admit(OrderIds.landing(e.island), MainClock.paces(e.rs, e.island)
+                                    ? e.island.logicalTick + 1 : LandingGate.OWN_PACE,
+                            deadline, now, OrderIds.detectorTick(e.island.level));
             if (decision > 0) {
                 finishAndReseed(e, decision);
                 return null;

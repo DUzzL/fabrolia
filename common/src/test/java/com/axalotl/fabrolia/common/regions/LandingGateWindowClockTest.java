@@ -34,7 +34,7 @@ class LandingGateWindowClockTest {
         @Override public long boundaryAtOrBefore(long instant) { return Math.floorDiv(instant, TICK) * TICK; }
 
         @Override
-        public void scan(long boundary, boolean fenced, LandingGate.Scan out) {
+        public void scan(long tick, long boundary, boolean fenced, LandingGate.Scan out) {
             for (int i = 0; i < islands.size(); i++) {
                 out.add(LandingGate.classify(islands.get(i), next.get(i), false, false, boundary));
             }
@@ -92,14 +92,14 @@ class LandingGateWindowClockTest {
             for (long t = 0; t < 10 * MS; t += 250_000L) {
                 env.now += 250_000L;
                 if (!started && env.now >= boundary) {
-                    started = gate.admit(island, boundary, env.now, Long.MAX_VALUE) <= 0;
+                    started = gate.admit(island, LandingGate.OWN_PACE, boundary, env.now, Long.MAX_VALUE) <= 0;
                 }
             }
             if (window) gate.windowEnded(); else gate.afterGlobalFence();
             gate.beginTimerTick();
             gate.endTimerTick(tick);
             gate.afterWorldClock();
-            if (!started) assertTrue(gate.admit(island, boundary, env.now, Long.MAX_VALUE) <= 0);
+            if (!started) assertTrue(gate.admit(island, LandingGate.OWN_PACE, boundary, env.now, Long.MAX_VALUE) <= 0);
             env.now = boundary + 1;
         }
         LandingGate.uninstall(gate);
@@ -146,7 +146,7 @@ class LandingGateWindowClockTest {
             gate.endTimerTick(tick);
             gate.afterWorldClock();
             if (!started[0]) {
-                assertTrue(gate.admit(island, frame, env.now, Long.MAX_VALUE) <= 0, "released after the write");
+                assertTrue(gate.admit(island, LandingGate.OWN_PACE, frame, env.now, Long.MAX_VALUE) <= 0, "released after the write");
                 env.next.set(0, frame + TICK);
             }
             env.now = frame + TICK;
@@ -194,7 +194,7 @@ class LandingGateWindowClockTest {
     private static void pace(LandingGate gate, LandingGate.Island island, FakeEnv env, long deadline, long nanos,
                              boolean[] started) {
         for (long t = 0; t < nanos; t += 250_000L) {
-            if (!started[0] && env.now >= deadline && gate.admit(island, deadline, env.now, Long.MAX_VALUE) <= 0) {
+            if (!started[0] && env.now >= deadline && gate.admit(island, LandingGate.OWN_PACE, deadline, env.now, Long.MAX_VALUE) <= 0) {
                 started[0] = true;
                 env.next.set(0, deadline + TICK);
             }

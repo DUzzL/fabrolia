@@ -145,6 +145,7 @@ class MainClockTest {
         assertTrue(body.indexOf("gate.afterWorldClock();") < body.indexOf("MainClock.publish(level.getServer(), time);"),
                 "Main publishes its tick at the level's tickPending, after the head writes");
         assertTrue(gate.contains("long onMain = MainClock.boundaryOf(tick);"), "landing on Main's grid");
+        assertTrue(gate.contains("boolean onMainsClock = MainClock.paces(rs, island);"), "and by its ticks");
         assertTrue(gate.contains("IslandTickUnit.wallCatchUp(end - kept, tickNanos)"), "keepPhase: wall rule");
         String pacer = Files.readString(Path.of(
                 "src/main/java/com/axalotl/fabrolia/common/regions/TemporalControl.java"));

@@ -32,8 +32,8 @@ import java.util.concurrent.atomic.LongAdder;
  * {@code dueNext} of T+1 ({@code nextTickTime} at the publish). The deadline keeps the tick's
  * identity also for an island behind Main's tick (L below T: it was held by a fence, or it is
  * slower than Main): its deadline lies in the past, so it is due at once and runs its late units
- * back to back toward Main's tick, never toward the wall clock, while the landing gate, which
- * compares deadlines with tick boundaries, still sees which tick each unit is. When Main is
+ * back to back toward Main's tick, never toward the wall clock. The landing gate compares the
+ * ticks themselves: a schedule that Main moved (skipped ticks, a pause) moves the deadlines. When Main is
  * slow, the islands are slow with it, as in vanilla. An island slower than Main lags (the accepted
  * limit "an overloaded island lags"); an island that is not overloaded returns to L = W at the rate
  * at which its back-to-back units outrun Main's ticks (for a unit of u ms and Main at 20 TPS, about
@@ -248,6 +248,16 @@ public final class MainClock {
         return p != null && rs != null
                 && keepsPace(island.paceCostNanos, IslandMetrics.targetNanos(rs, island), p.period)
                 && TemporalControl.pacedNormally(rs, island);
+    }
+
+    /**
+     * Whether the units of {@code island} are Main's ticks, however late it is. One paced slower than Main
+     * (a rate session, a coupling partner's lower rate) is behind on purpose: only its own deadline says
+     * which units it still owes.
+     */
+    static boolean paces(RegionizedServer rs, IslandRegistry.PIsland island) {
+        Published p = published;
+        return ENABLED && p != null && IslandMetrics.targetNanos(rs, island) <= p.period;
     }
 
     /** Pure: an island whose recent unit cost is below Main's period and whose target is not longer. */

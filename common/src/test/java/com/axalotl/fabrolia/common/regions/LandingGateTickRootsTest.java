@@ -39,7 +39,7 @@ class LandingGateTickRootsTest {
         @Override public long boundaryAtOrBefore(long instant) { return Math.floorDiv(instant, TICK) * TICK; }
 
         @Override
-        public void scan(long boundary, boolean fenced, LandingGate.Scan out) {
+        public void scan(long tick, long boundary, boolean fenced, LandingGate.Scan out) {
             for (int i = 0; i < islands.size(); i++) {
                 out.add(LandingGate.classify(islands.get(i), next.get(i), false, false, boundary));
             }
@@ -104,12 +104,12 @@ class LandingGateTickRootsTest {
             long boundary = base + (2 + k) * TICK;
             env.next.set(0, boundary);
             env.now = boundary;
-            assertTrue(gate.admit(island, boundary, env.now, Long.MAX_VALUE) > 0,
+            assertTrue(gate.admit(island, LandingGate.OWN_PACE, boundary, env.now, Long.MAX_VALUE) > 0,
                     "tick " + tick + ": the unit waits for the function tick");
             long[] startedAt = {0};
             frame(gate, env, tick, boundary, true, () -> {
                 // Released at the end of the function tick, before the timer queue.
-                if (gate.admit(island, boundary, env.now, Long.MAX_VALUE) <= 0) startedAt[0] = env.now;
+                if (gate.admit(island, LandingGate.OWN_PACE, boundary, env.now, Long.MAX_VALUE) <= 0) startedAt[0] = env.now;
             });
             assertEquals(boundary + MS, startedAt[0], "tick " + tick + ": starts right after the roots");
             env.next.set(0, boundary + TICK);
@@ -134,7 +134,7 @@ class LandingGateTickRootsTest {
             long boundary = base + (1 + k) * TICK;
             env.next.set(0, boundary);
             env.now = boundary;
-            assertTrue(gate.admit(island, boundary, env.now, Long.MAX_VALUE) <= 0, "no ceiling without roots");
+            assertTrue(gate.admit(island, LandingGate.OWN_PACE, boundary, env.now, Long.MAX_VALUE) <= 0, "no ceiling without roots");
             frame(gate, env, 101 + k, boundary, false, () -> { });
         }
         assertEquals(0, stat(gate, "holdW1"));
@@ -187,7 +187,7 @@ class LandingGateTickRootsTest {
         env.now = boundary;
         boolean[] atRoots = {false};
         env.now = boundary;
-        assertTrue(gate.admit(island, boundary, env.now, Long.MAX_VALUE) > 0, "held at the boundary");
+        assertTrue(gate.admit(island, LandingGate.OWN_PACE, boundary, env.now, Long.MAX_VALUE) > 0, "held at the boundary");
         gate.beginMainFrame(true, TICK, 101, boundary + TICK);
         gate.beginFunctionTick(true);
         assertTrue(gate.windowBegins());
@@ -195,13 +195,13 @@ class LandingGateTickRootsTest {
         env.now += MS;
         gate.windowEnded();
         gate.endFunctionTick();
-        atRoots[0] = gate.admit(island, boundary, env.now, Long.MAX_VALUE) <= 0;
+        atRoots[0] = gate.admit(island, LandingGate.OWN_PACE, boundary, env.now, Long.MAX_VALUE) <= 0;
         assertEquals(false, atRoots[0], "held until the scheduled function of the tick ran");
         gate.beginTimerTick();
         env.nextTrigger = LandingGate.NO_TICK;
         gate.endTimerTick(102);
         gate.afterWorldClock();
-        assertTrue(gate.admit(island, boundary, env.now, Long.MAX_VALUE) <= 0, "released after the timer queue");
+        assertTrue(gate.admit(island, LandingGate.OWN_PACE, boundary, env.now, Long.MAX_VALUE) <= 0, "released after the timer queue");
     }
 
     @Test

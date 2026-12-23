@@ -1,5 +1,6 @@
 package com.axalotl.fabrolia.common.regions;
 
+import com.axalotl.fabrolia.common.testsupport.TestUnsafe;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 
@@ -35,6 +36,7 @@ class LandingGateTest {
         long step = MS;
         int wakes;
         int scans;
+        long scannedTick;
         boolean fenceWindow;
         boolean inCallback;
         long nextTrigger = LandingGate.NO_TICK;
@@ -57,8 +59,9 @@ class LandingGateTest {
         }
 
         @Override
-        public void scan(long boundary, boolean fenced, LandingGate.Scan out) {
+        public void scan(long tick, long boundary, boolean fenced, LandingGate.Scan out) {
             scans++;
+            scannedTick = tick;
             for (Paced p : islands) {
                 out.add(fenced ? LandingGate.classify(p.gate, p.next, false, false, boundary)
                         : LandingGate.classify(p.gate, p.next, p.running, p.blocked, boundary));
@@ -134,7 +137,7 @@ class LandingGateTest {
     private int holdUntilStart(LandingGate.Island island, long deadline, long levelTick) {
         int visits = 0;
         while (true) {
-            long decision = gate.admit(island, deadline, env.now, levelTick);
+            long decision = gate.admit(island, LandingGate.OWN_PACE, deadline, env.now, levelTick);
             visits++;
             if (decision <= 0) return visits;
             assertTrue(decision <= LandingGate.HOLD_RETRY_NANOS, "a hold retries within 250 us");
@@ -148,12 +151,12 @@ class LandingGateTest {
     @Test
     void withoutACeilingADueUnitStartsAndAFutureOneIsNotDue() {
         var island = new LandingGate.Island();
-        assertEquals(0, gate.admit(island, env.now - MS, env.now, Long.MAX_VALUE));
+        assertEquals(0, gate.admit(island, LandingGate.OWN_PACE, env.now - MS, env.now, Long.MAX_VALUE));
         assertEquals(env.now - MS, island.started);
         assertEquals(0, island.admitting);
-        assertEquals(LandingGate.NOT_DUE, gate.admit(island, env.now + MS, env.now, Long.MAX_VALUE));
+        assertEquals(LandingGate.NOT_DUE, gate.admit(island, LandingGate.OWN_PACE, env.now + MS, env.now, Long.MAX_VALUE));
         assertEquals(0, island.admitting);
-        assertEquals(0, gate.admit(island, 0, env.now, Long.MAX_VALUE), "an unpaced unit");
+        assertEquals(0, gate.admit(island, LandingGate.OWN_PACE, 0, env.now, Long.MAX_VALUE), "an unpaced unit");
         assertEquals(0, stat(gate, "holdW1") + stat(gate, "holdW3") + stat(gate, "holdW4"));
     }
 
@@ -165,8 +168,8 @@ class LandingGateTest {
         var below = new LandingGate.Island();
         var beyond = new LandingGate.Island();
         env.now = boundary + MS;
-        assertEquals(0, gate.admit(below, boundary - MS, env.now, Long.MAX_VALUE), "below the ceiling");
-        long hold = gate.admit(beyond, boundary, env.now, Long.MAX_VALUE);
+        assertEquals(0, gate.admit(below, LandingGate.OWN_PACE, boundary - MS, env.now, Long.MAX_VALUE), "below the ceiling");
+        long hold = gate.admit(beyond, LandingGate.OWN_PACE, boundary, env.now, Long.MAX_VALUE);
         assertTrue(hold > 0 && hold <= LandingGate.HOLD_RETRY_NANOS);
         assertEquals(0, beyond.admitting, "a held unit is not admitting");
         assertEquals(1, stat(gate, "holdW1"));
@@ -177,7 +180,7 @@ class LandingGateTest {
         env.nextTrigger = LandingGate.NO_TICK;
         gate.endTimerTick(101);
         gate.afterWorldClock();
-        assertEquals(0, gate.admit(beyond, boundary, env.now, Long.MAX_VALUE));
+        assertEquals(0, gate.admit(beyond, LandingGate.OWN_PACE, boundary, env.now, Long.MAX_VALUE));
         assertEquals(boundary, beyond.heldDeadline, "the held unit keeps its phase");
         assertEquals(0, stat(gate, "holdW1Timeouts"));
         assertEquals(5000, stat(gate, "holdW1WallMicros"));
@@ -197,7 +200,7 @@ class LandingGateTest {
         assertEquals(boundary, island.started);
         assertEquals(CAP / 1000, stat(gate, "holdW1ChargedMaxMicros"));
         // The passed unit is never held again, and the next landing takes a fresh boundary.
-        assertEquals(0, gate.admit(island, boundary, env.now, Long.MAX_VALUE));
+        assertEquals(0, gate.admit(island, LandingGate.OWN_PACE, boundary, env.now, Long.MAX_VALUE));
         assertEquals(1, stat(gate, "holdW1"));
         gate.mark(LandingGate.Kind.TAIL);
         gate.beforeGlobalFence();
@@ -245,7 +248,7 @@ class LandingGateTest {
         long boundary = armHead();
         var island = new LandingGate.Island();
         env.now = boundary;
-        assertTrue(gate.admit(island, boundary, env.now, Long.MAX_VALUE) > 0);
+        assertTrue(gate.admit(island, LandingGate.OWN_PACE, boundary, env.now, Long.MAX_VALUE) > 0);
         env.now += 10 * MS;
         // A plain fence (no landing) holds every island for 300 ms.
         gate.beforeGlobalFence();
@@ -266,11 +269,81 @@ class LandingGateTest {
         long boundary = armHead();
         var island = new LandingGate.Island();
         env.now = boundary;
-        assertTrue(gate.admit(island, boundary, env.now, Long.MAX_VALUE) > 0);
+        assertTrue(gate.admit(island, LandingGate.OWN_PACE, boundary, env.now, Long.MAX_VALUE) > 0);
         env.now += 400 * MS; // The pacer came back late.
-        assertEquals(0, gate.admit(island, boundary, env.now, Long.MAX_VALUE));
+        assertEquals(0, gate.admit(island, LandingGate.OWN_PACE, boundary, env.now, Long.MAX_VALUE));
         assertEquals(1, stat(gate, "holdW1Timeouts"));
         assertEquals(400_000, stat(gate, "holdW1ChargedMaxMicros"));
+    }
+
+    // ---- Main moved its schedule: a late server skipped ticks, or a paused game goes on
+
+    @Test
+    void theTickOfAUnitSaysWhetherItLiesBelowTheCeiling() {
+        long boundary = armHead();
+        env.now = boundary + 40 * TICK;
+        assertEquals(0, gate.admit(new LandingGate.Island(), 100, env.now - MS, env.now, Long.MAX_VALUE),
+                "due long after the ceiling was raised, but the unit is a tick below it");
+        assertTrue(gate.admit(new LandingGate.Island(), 101, boundary - TICK, env.now, Long.MAX_VALUE) > 0);
+        assertEquals(1, stat(gate, "holdW1"));
+    }
+
+    @Test
+    void aLandingAsksTheIslandsForItsTick() {
+        armHead();
+        gate.mark(LandingGate.Kind.TAIL);
+        gate.beforeGlobalFence();
+        assertEquals(101, env.scannedTick);
+        env.scannedTick = 0;
+        gate.fenceHeld();
+        assertEquals(101, env.scannedTick);
+        gate.afterGlobalFence();
+    }
+
+    @Test
+    void onMainsClockTheLastTickOfAnIslandSaysWhatItOwes() {
+        assertEquals(LandingGate.INCOMPLETE, LandingGate.classify(98, false, false, 100));
+        assertEquals(LandingGate.BLOCKED, LandingGate.classify(98, false, true, 100));
+        assertEquals(LandingGate.COMPLETE, LandingGate.classify(99, false, false, 100));
+        assertEquals(LandingGate.INCOMPLETE, LandingGate.classify(99, true, false, 100), "its claim is still held");
+        assertEquals(LandingGate.PASSED, LandingGate.classify(100, false, false, 100));
+    }
+
+    @Test
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    void theScanCountsTicksNotTimes() throws Exception {
+        TickDomainsProductionPathTest.bootstrapMinecraft();
+        var lifecycle = TestUnsafe.field(RegionScheduler.class, "lifecycleState");
+        var accepting = TestUnsafe.field(RegionScheduler.class, "accepting");
+        Object state = lifecycle.get(null);
+        boolean accepted = accepting.getBoolean(null);
+        try (var f = new RegionPreparationRoutedCommandTest.Fixture()) {
+            lifecycle.set(null, Enum.valueOf((Class) lifecycle.getType(), "RUNNING"));
+            accepting.setBoolean(null, true);
+            TestUnsafe.set(RegionizedServer.class, f.runtime, "temporalSessions", List.of());
+            MainClock.publishForTest(100, 1_000 * TICK, TICK);
+            var server = new LandingGate.ServerEnv(null);
+            // Main skipped 40 ticks since it raised the ceiling of tick 101; the island owes its units 98 to 100.
+            long raised = MainClock.boundaryOf(101) - 40 * TICK;
+            f.island.logicalTick = 97;
+            f.island.nextDeadlineNanos = MainClock.boundaryOf(98);
+            for (boolean fenced : new boolean[]{false, true}) {
+                var scan = new LandingGate.Scan();
+                server.scan(101, raised, fenced, scan);
+                assertEquals(1, scan.incomplete, "fenced: " + fenced);
+            }
+            f.island.logicalTick = 100;
+            f.island.nextDeadlineNanos = MainClock.boundaryOf(101);
+            for (boolean fenced : new boolean[]{false, true}) {
+                var scan = new LandingGate.Scan();
+                server.scan(101, raised, fenced, scan);
+                assertEquals(0, scan.incomplete + scan.passed + scan.blocked, "fenced: " + fenced);
+            }
+        } finally {
+            lifecycle.set(null, state);
+            accepting.setBoolean(null, accepted);
+            MainClock.resetForTest();
+        }
     }
 
     // ---- landing: W2, W3, P
@@ -287,7 +360,7 @@ class LandingGateTest {
         env.pacer = () -> {
             if (pulled.next == 0) return;
             assertEquals(boundary, gate.pullBoundary());
-            long decision = gate.admit(pulled.gate, pulled.next, env.now, Long.MAX_VALUE);
+            long decision = gate.admit(pulled.gate, LandingGate.OWN_PACE, pulled.next, env.now, Long.MAX_VALUE);
             early[0] = -decision;
             pulled.next = 0; // It ran and completed.
         };
@@ -385,7 +458,7 @@ class LandingGateTest {
         long[] decision = new long[1];
         env.pacer = () -> {
             if (env.now >= boundary && decision[0] == 0) {
-                decision[0] = gate.admit(ahead.gate, ahead.next, env.now, Long.MAX_VALUE);
+                decision[0] = gate.admit(ahead.gate, LandingGate.OWN_PACE, ahead.next, env.now, Long.MAX_VALUE);
                 owed.running = false;
                 owed.next = boundary + TICK;
             }
@@ -399,12 +472,12 @@ class LandingGateTest {
         env.now += 2 * MS;
         gate.afterGlobalFence();
         // The write belongs to tick 100: its ceiling holds until Main ran that tick's timer queue.
-        assertTrue(gate.admit(ahead.gate, ahead.next, env.now, Long.MAX_VALUE) > 0);
+        assertTrue(gate.admit(ahead.gate, LandingGate.OWN_PACE, ahead.next, env.now, Long.MAX_VALUE) > 0);
         env.now += MS;
         gate.beginTimerTick();
         gate.endTimerTick(100);
         gate.afterWorldClock();
-        assertEquals(0, gate.admit(ahead.gate, ahead.next, env.now, Long.MAX_VALUE));
+        assertEquals(0, gate.admit(ahead.gate, LandingGate.OWN_PACE, ahead.next, env.now, Long.MAX_VALUE));
         assertEquals(boundary, ahead.gate.heldDeadline);
         assertEquals(0, stat(gate, "holdW3Timeouts"));
     }
@@ -424,7 +497,7 @@ class LandingGateTest {
         env.step = 250_000L;
         env.pacer = () -> {
             if (env.now >= boundary && ahead.gate.passDeadline == 0) {
-                if (gate.admit(ahead.gate, ahead.next, env.now, Long.MAX_VALUE) <= 0) {
+                if (gate.admit(ahead.gate, LandingGate.OWN_PACE, ahead.next, env.now, Long.MAX_VALUE) <= 0) {
                     ahead.next = boundary + TICK;
                 }
             }
@@ -455,7 +528,7 @@ class LandingGateTest {
         env.pacer = () -> { };
         var late = new LandingGate.Island();
         env.now += 2 * TICK;
-        assertEquals(0, gate.admit(late, env.now - MS, env.now, Long.MAX_VALUE), "no ceiling left");
+        assertEquals(0, gate.admit(late, LandingGate.OWN_PACE, env.now - MS, env.now, Long.MAX_VALUE), "no ceiling left");
     }
 
     @Test
@@ -467,7 +540,7 @@ class LandingGateTest {
         env.now += 2 * TICK;
         frame(101);
         assertEquals(1, stat(gate, "landAbandoned"));
-        assertEquals(0, gate.admit(new LandingGate.Island(), boundary, env.now, Long.MAX_VALUE));
+        assertEquals(0, gate.admit(new LandingGate.Island(), LandingGate.OWN_PACE, boundary, env.now, Long.MAX_VALUE));
     }
 
     @Test
@@ -502,14 +575,14 @@ class LandingGateTest {
         var plain = new LandingGate.Island();
         var stale = new LandingGate.Island();
         stale.detectorSeen = boundary - LandingGate.DETECTOR_RECENT_NANOS - 1;
-        assertEquals(0, gate.admit(plain, boundary, env.now, 119), "no detector: no wait");
-        assertEquals(0, gate.admit(stale, boundary, env.now, 119), "no detector in the last two seconds");
-        assertTrue(gate.admit(detector, boundary, env.now, 119) > 0, "its level has not published tick 120");
+        assertEquals(0, gate.admit(plain, LandingGate.OWN_PACE, boundary, env.now, 119), "no detector: no wait");
+        assertEquals(0, gate.admit(stale, LandingGate.OWN_PACE, boundary, env.now, 119), "no detector in the last two seconds");
+        assertTrue(gate.admit(detector, LandingGate.OWN_PACE, boundary, env.now, 119) > 0, "its level has not published tick 120");
         assertEquals(1, stat(gate, "holdW4"));
         env.now += MS;
-        assertEquals(0, gate.admit(detector, boundary, env.now, 120), "the level published tick 120");
+        assertEquals(0, gate.admit(detector, LandingGate.OWN_PACE, boundary, env.now, 120), "the level published tick 120");
         assertEquals(boundary, detector.heldDeadline);
-        assertEquals(0, gate.admit(new LandingGate.Island(), boundary, env.now, Long.MAX_VALUE));
+        assertEquals(0, gate.admit(new LandingGate.Island(), LandingGate.OWN_PACE, boundary, env.now, Long.MAX_VALUE));
         assertEquals(0, stat(gate, "holdW4Timeouts"));
     }
 
@@ -535,7 +608,7 @@ class LandingGateTest {
         frame(122);
         var detector = new LandingGate.Island();
         detector.detectorSeen = boundary;
-        assertEquals(0, gate.admit(detector, boundary + 2 * TICK, env.now, 119));
+        assertEquals(0, gate.admit(detector, LandingGate.OWN_PACE, boundary + 2 * TICK, env.now, 119));
     }
 
     // ---- the scan's view of one island
@@ -632,8 +705,8 @@ class LandingGateTest {
         gate.afterWorldClock();
         // The chained ceiling for tick 102 must sit at boundary + TICK, not collapse or skip to now.
         var island = new LandingGate.Island();
-        assertEquals(0, gate.admit(island, boundary, env.now, Long.MAX_VALUE), "tick 101 unit runs");
-        assertTrue(gate.admit(island, boundary + TICK, env.now, Long.MAX_VALUE) > 0,
+        assertEquals(0, gate.admit(island, LandingGate.OWN_PACE, boundary, env.now, Long.MAX_VALUE), "tick 101 unit runs");
+        assertTrue(gate.admit(island, LandingGate.OWN_PACE, boundary + TICK, env.now, Long.MAX_VALUE) > 0,
                 "tick 102 unit is held at the chained ceiling");
         assertEquals(2, stat(gate, "landHeadArms"));
     }
@@ -650,13 +723,13 @@ class LandingGateTest {
         env.islands.add(ahead);
         env.now = boundary;
         // Hold in W1 for 30 ms.
-        assertTrue(gate.admit(ahead.gate, boundary, env.now, Long.MAX_VALUE) > 0);
+        assertTrue(gate.admit(ahead.gate, LandingGate.OWN_PACE, boundary, env.now, Long.MAX_VALUE) > 0);
         env.now += 30 * MS;
-        assertTrue(gate.admit(ahead.gate, boundary, env.now, Long.MAX_VALUE) > 0);
+        assertTrue(gate.admit(ahead.gate, LandingGate.OWN_PACE, boundary, env.now, Long.MAX_VALUE) > 0);
         // Main starts a landing (W3) that waits 80 ms before owed finishes.
         env.step = MS;
         env.pacer = () -> {
-            gate.admit(ahead.gate, boundary, env.now, Long.MAX_VALUE);
+            gate.admit(ahead.gate, LandingGate.OWN_PACE, boundary, env.now, Long.MAX_VALUE);
             if (env.scans == 80) {
                 owed.running = false;
                 owed.next = boundary + TICK;
@@ -695,7 +768,7 @@ class LandingGateTest {
         long boundary = armHead();
         var island = new LandingGate.Island();
         env.now = boundary;
-        assertTrue(gate.admit(island, boundary, env.now, Long.MAX_VALUE) > 0);
+        assertTrue(gate.admit(island, LandingGate.OWN_PACE, boundary, env.now, Long.MAX_VALUE) > 0);
         env.now += 10 * MS;
         gate.beginLevelQuiesce();
         env.now += 100 * MS;
@@ -720,10 +793,10 @@ class LandingGateTest {
         long b = boundary;
         for (int i = 0; i < 8; i++) {
             // Island starts unit b - TICK and finishes in 1 ms, then hits W1 on b for 30 ms.
-            assertEquals(0, gate.admit(fast, b - TICK, env.now, Long.MAX_VALUE));
+            assertEquals(0, gate.admit(fast, LandingGate.OWN_PACE, b - TICK, env.now, Long.MAX_VALUE));
             env.now += MS;
             for (int ms = 0; ms < 30; ms++) {
-                assertTrue(gate.admit(fast, b, env.now, Long.MAX_VALUE) > 0);
+                assertTrue(gate.admit(fast, LandingGate.OWN_PACE, b, env.now, Long.MAX_VALUE) > 0);
                 env.now += MS;
             }
             // Main advances tick 101 + i -> chained ceiling b + TICK.
@@ -737,7 +810,7 @@ class LandingGateTest {
         assertEquals(0, stat(gate, "holdW1Timeouts"), "fast island stays paced at >20 TPS with 0 W1 timeouts");
         assertEquals(0, stat(gate, "holdW1ChargedMicros"), "sub-tick catch-up waits do not drain W1 budget");
         // A genuine Main stall still times out once 1 tick of cadence + HOLD_CAP_NANOS elapse.
-        assertEquals(0, gate.admit(fast, b - TICK, env.now, Long.MAX_VALUE));
+        assertEquals(0, gate.admit(fast, LandingGate.OWN_PACE, b - TICK, env.now, Long.MAX_VALUE));
         long stallStart = env.now;
         env.now += MS;
         holdUntilStart(fast, b, Long.MAX_VALUE);

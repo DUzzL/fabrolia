@@ -195,7 +195,7 @@ class MainClockCatchUpTest {
         assertTrue(server.contains("islandsDirty = false;\n                topologyRebuilds++;"),
                 "a rebuild moves the count");
         String scan = section(commonRegionsSource("LandingGate.java"),
-                "public void scan(long boundary, boolean fenced, Scan out) {", "public void waitStep(long limitNanos) {");
+                "public void scan(long tick, long boundary, boolean fenced, Scan out) {", "public void waitStep(long limitNanos) {");
         assertTrue(scan.contains("(!running && (island.mainInterest() || MainClock.heldForRebuild(rs, island)))"),
                 "the landing sync takes such an island as Main's to hold, instead of waiting out its limit");
     }
