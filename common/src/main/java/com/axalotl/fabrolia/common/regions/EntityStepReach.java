@@ -18,8 +18,6 @@ import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
 import org.jspecify.annotations.Nullable;
 
-import java.util.Map;
-
 /**
  * Whole-tick admission for an entity that reaches a foreign place within its next tick. The
  * other checks before an entity's tick only know where it is now. A projectile moves, goes
@@ -75,10 +73,8 @@ final class EntityStepReach {
         for (int chunkX = minX >> 4; chunkX <= maxX >> 4; chunkX++) {
             for (int chunkZ = minZ >> 4; chunkZ <= maxZ >> 4; chunkZ++) {
                 LevelChunk chunk = level.getChunkSource().getChunkNow(chunkX, chunkZ);
-                if (chunk == null) continue;
-                Map<BlockPos, BlockEntity> blockEntities = chunk.getBlockEntities();
-                if (blockEntities.isEmpty()) continue;
-                for (BlockEntity blockEntity : blockEntities.values()) {
+                if (chunk == null || !((EndPortalChunk) chunk).fabrolia$hasHeldEndPortal()) continue;
+                for (BlockEntity blockEntity : chunk.getBlockEntities().values()) {
                     if (!(blockEntity instanceof TheEndPortalBlockEntity)) continue;
                     BlockPos pos = blockEntity.getBlockPos();
                     if (pos.getX() >= minX && pos.getX() <= maxX && pos.getY() >= minY && pos.getY() <= maxY

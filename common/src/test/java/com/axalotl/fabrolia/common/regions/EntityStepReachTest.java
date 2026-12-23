@@ -1,6 +1,7 @@
 package com.axalotl.fabrolia.common.regions;
 
 import com.axalotl.fabrolia.common.mixin.entity.FireworkRocketAttachmentAccessor;
+import com.axalotl.fabrolia.common.mixin.world.LevelChunkMixin;
 import com.axalotl.fabrolia.common.testsupport.TestSources;
 import com.google.common.collect.ImmutableList;
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
@@ -30,7 +31,9 @@ import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
+import java.lang.reflect.Method;
 import java.util.HashMap;
 import java.util.Map;
 
@@ -141,6 +144,8 @@ final class EntityStepReachTest {
         final RegionizedServer runtime;
         final Region region;
         private final Map<BlockPos, BlockEntity> blockEntities = new HashMap<>();
+        private final ChunkState state = new ChunkState();
+        private final Chunk chunk;
 
         Fixture(ResourceKey<Level> dimension) throws Exception {
             ServerLevel level = (ServerLevel) unsafe().allocateInstance(ServerLevel.class);
@@ -158,7 +163,7 @@ final class EntityStepReachTest {
             region = (Region) unsafe().allocateInstance(Region.class);
             region.domain = home.domain;
 
-            Chunk chunk = (Chunk) unsafe().allocateInstance(Chunk.class);
+            chunk = (Chunk) unsafe().allocateInstance(Chunk.class);
             chunk.all = blockEntities;
             Chunks chunks = (Chunks) unsafe().allocateInstance(Chunks.class);
             chunks.chunk = chunk;
@@ -166,8 +171,10 @@ final class EntityStepReachTest {
             set(Level.class, level, "dimension", dimension);
         }
 
-        void put(BlockEntity blockEntity) {
+        void put(BlockEntity blockEntity) throws Exception {
             blockEntities.put(blockEntity.getBlockPos(), blockEntity);
+            state.set(blockEntity);
+            chunk.heldEndPortal = state.fabrolia$hasHeldEndPortal();
         }
 
         boolean fenced(Entity entity) throws Exception {
@@ -203,8 +210,9 @@ final class EntityStepReachTest {
         }
     }
 
-    private static final class Chunk extends LevelChunk {
+    private static final class Chunk extends LevelChunk implements EndPortalChunk {
         Map<BlockPos, BlockEntity> all;
+        boolean heldEndPortal;
 
         private Chunk() {
             super(null, null);
@@ -212,7 +220,21 @@ final class EntityStepReachTest {
 
         @Override
         public Map<BlockPos, BlockEntity> getBlockEntities() {
+            assertTrue(heldEndPortal, "a sorting system's hoppers are looked at for every falling block");
             return all;
+        }
+
+        @Override
+        public boolean fabrolia$hasHeldEndPortal() {
+            return heldEndPortal;
+        }
+    }
+
+    private static final class ChunkState extends LevelChunkMixin {
+        void set(BlockEntity blockEntity) throws Exception {
+            Method note = LevelChunkMixin.class.getDeclaredMethod("fabrolia$noteEndPortal", BlockEntity.class, CallbackInfo.class);
+            note.setAccessible(true);
+            note.invoke(this, blockEntity, new CallbackInfo("setBlockEntity", false));
         }
     }
 

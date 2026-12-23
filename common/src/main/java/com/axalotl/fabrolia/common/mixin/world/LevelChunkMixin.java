@@ -3,6 +3,7 @@ package com.axalotl.fabrolia.common.mixin.world;
 import com.axalotl.fabrolia.common.utils.CopyOnWriteInt2ObjectMap;
 import com.axalotl.fabrolia.common.regions.ChunkPostProcessing;
 import com.axalotl.fabrolia.common.regions.ChunkRegionKeyed;
+import com.axalotl.fabrolia.common.regions.EndPortalChunk;
 import com.axalotl.fabrolia.common.regions.LevelTicksIslandAccess;
 import com.axalotl.fabrolia.common.regions.TickDomains;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
@@ -13,6 +14,8 @@ import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.entity.BlockEntity;
+import net.minecraft.world.level.block.entity.TheEndPortalBlockEntity;
 import net.minecraft.world.level.chunk.ChunkAccess;
 import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.gameevent.GameEventListenerRegistry;
@@ -28,7 +31,7 @@ import org.spongepowered.asm.mixin.injection.ModifyArg;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 @Mixin(LevelChunk.class)
-public abstract class LevelChunkMixin implements ChunkRegionKeyed {
+public abstract class LevelChunkMixin implements ChunkRegionKeyed, EndPortalChunk {
 
     @Mutable
     @Shadow
@@ -49,6 +52,20 @@ public abstract class LevelChunkMixin implements ChunkRegionKeyed {
      *  same pure function. */
     @Unique private long fabrolia$regionKey;
     @Unique private int fabrolia$regionShift = -1;
+
+    /** Never taken back while the chunk is loaded. No initialiser: the constructor adds block entities. */
+    @Unique private volatile boolean fabrolia$heldEndPortal;
+
+    @Override
+    public boolean fabrolia$hasHeldEndPortal() {
+        return fabrolia$heldEndPortal;
+    }
+
+    /** Every way of a block entity into the chunk: placed, generated, or read from the save. */
+    @Inject(method = "setBlockEntity", at = @At("HEAD"))
+    private void fabrolia$noteEndPortal(BlockEntity blockEntity, CallbackInfo ci) {
+        if (blockEntity instanceof TheEndPortalBlockEntity) fabrolia$heldEndPortal = true;
+    }
 
     /** Vanilla's plain map is read and filled by {@code getListenerRegistry}
      *  (computeIfAbsent) and emptied by {@code removeGameEventListenerRegistry}
