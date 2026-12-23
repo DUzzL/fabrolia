@@ -379,15 +379,19 @@ class IslandEntityTrackingWiringTest {
                 "commitPairingInAdmittedBody",
                 "(L" + TRACKER_ACCESS + ";L" + PENDING_PAIRING
                         + ";Ljava/lang/Runnable;)V");
+        int pairingScope = callIndexAfter(entryBody, TRACKING,
+                "commitPairingInAdmittedBody",
+                "(L" + TRACKER_ACCESS + ";L" + PENDING_PAIRING
+                        + ";Ljava/lang/Runnable;)V", exactSession);
         assertTrue(retiredClear >= 0 && bulkCommit > retiredClear
                         && bulkClearAfterSuccess > bulkCommit
                         && entryAdmission > bulkClearAfterSuccess
                         && removePending >= 0
-                        && removalPlayer > removePending && exactSession > removePending
-                        && commitScope > exactSession,
+                        && removalPlayer > removePending && commitScope > removalPlayer
+                        && exactSession > commitScope && pairingScope > exactSession,
                 "retired trackers clear all work; a live bulk bit clears only after successful "
-                        + "transformed updatePlayers, then one admitted helper detaches, validates "
-                        + "and enters each bounded intent");
+                        + "transformed updatePlayers, then one admitted helper detaches each bounded "
+                        + "intent, and commits its removal before its pairing, each behind its own check");
         assertEquals(2, fieldCount(commit, Opcodes.PUTFIELD, TRACKED_ENTITY_MIXIN, "fabrolia$pendingBulkPairingRefresh"),
                 "only retirement or a normally returned bulk commit may consume the bit");
         assertEquals(2, callCount(entryBody, TRACKING,

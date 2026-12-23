@@ -234,7 +234,7 @@ public abstract class ChunkMapTrackedEntityMixin
             this.fabrolia$pendingIslandPairings.putAndMoveToLast(player, present);
         } else if (staged.intent() == IslandPendingPairing.Intent.REMOVE) {
             // Same queue position: the session's obligation was already ordered.
-            this.fabrolia$pendingIslandPairings.put(player, present);
+            this.fabrolia$pendingIslandPairings.put(player, staged.withIntent(IslandPendingPairing.Intent.RENEW));
         }
         return true;
     }
@@ -293,7 +293,7 @@ public abstract class ChunkMapTrackedEntityMixin
         this.fabrolia$publishStagedMembershipWork();
         for (com.axalotl.fabrolia.common.regions.IslandPendingPairing pending : records) {
             // A staged add is dropped: the client leaves before it was ever shown the entity.
-            if (pending.intent() == com.axalotl.fabrolia.common.regions.IslandPendingPairing.Intent.REMOVE
+            if (pending.intent() != com.axalotl.fabrolia.common.regions.IslandPendingPairing.Intent.PRESENT
                     && pending.matchesRemovalPlayer(pending.player())) {
                 this.fabrolia$removeCapturedPairing(pending);
             }
@@ -343,15 +343,29 @@ public abstract class ChunkMapTrackedEntityMixin
                     // no nested W gate which could refuse this already-owned item.
                     com.axalotl.fabrolia.common.regions.IslandPendingPairing pending =
                             this.fabrolia$pendingIslandPairings.removeFirst();
-                    boolean removal = pending.intent()
-                            == com.axalotl.fabrolia.common.regions.IslandPendingPairing.Intent.REMOVE;
-                    if (removal) {
+                    if (pending.intent() != IslandPendingPairing.Intent.PRESENT) {
                         // Desired-ABSENT remains valid after disconnect, respawn or a
                         // dimension move. Those lifecycle edges are exactly when VMP
                         // invokes removePlayer and the old listener can still be in
                         // seenBy. Only the captured player/listener identity matters.
                         if (!pending.matchesRemovalPlayer(pending.player())) return true;
-                    } else if (!pending.matchesExactly(pending.player())
+                        IslandPendingPairing removal =
+                                pending.withIntent(IslandPendingPairing.Intent.REMOVE);
+                        IslandEntityTracking.commitPairingInAdmittedBody(
+                                this, removal,
+                                () -> this.fabrolia$removeCapturedPairing(removal));
+                        if (fabrolia$mustRetry(removal)
+                                && this.fabrolia$islandTrackingState
+                                != IslandTrackedEntityAccess.TRACKING_RETIRED) {
+                            // This is a post-body successor, not cleanup. A peer W
+                            // selected while the transformed body ran forbids re-arm.
+                            RegionScheduler.runSuccessBodyIfHealthy(
+                                    () -> this.fabrolia$restagePairing(pending));
+                            return true;
+                        }
+                        if (pending.intent() == IslandPendingPairing.Intent.REMOVE) return true;
+                    }
+                    if (!pending.matchesExactly(pending.player())
                             || pending.player().isRemoved()
                             || pending.player().hasDisconnected()
                             || this.entity.isRemoved()
@@ -363,22 +377,8 @@ public abstract class ChunkMapTrackedEntityMixin
                     // tracking, then preserves seenBy -> bundle -> callback -> debug
                     // order. The commit scope suppresses VMP's redundant pre-add
                     // tickAlways because the cache refresh just completed above.
-                    if (removal) {
-                        IslandEntityTracking.commitPairingInAdmittedBody(
-                                this, pending,
-                                () -> this.fabrolia$removeCapturedPairing(pending));
-                    } else {
-                        IslandEntityTracking.commitPairingInAdmittedBody(
-                                this, pending, () -> this.updatePlayer(pending.player()));
-                    }
-                    if (fabrolia$mustRetry(pending)
-                            && this.fabrolia$islandTrackingState
-                            != IslandTrackedEntityAccess.TRACKING_RETIRED) {
-                        // This is a post-body successor, not cleanup. A peer W
-                        // selected while the transformed body ran forbids re-arm.
-                        RegionScheduler.runSuccessBodyIfHealthy(
-                                () -> this.fabrolia$restagePairing(pending));
-                    }
+                    IslandEntityTracking.commitPairingInAdmittedBody(
+                            this, pending, () -> this.updatePlayer(pending.player()));
                     return true;
                 });
                 if (!consumed) break;
@@ -390,7 +390,7 @@ public abstract class ChunkMapTrackedEntityMixin
     }
 
     /**
-     * Re-arms a detached REMOVE at the tail. Every stager validates that the
+     * Re-arms a detached REMOVE or RENEW at the tail. Every stager validates that the
      * viewer's session is current, and a staged ADD never re-enters seenBy, so
      * a second record for the retried identity is a broken invariant.
      */
@@ -406,11 +406,8 @@ public abstract class ChunkMapTrackedEntityMixin
 
     @Unique
     private boolean fabrolia$mustRetry(
-            com.axalotl.fabrolia.common.regions.IslandPendingPairing pending) {
-        return switch (pending.intent()) {
-            case PRESENT -> false;
-            case REMOVE -> this.seenBy.contains(pending.listener());
-        };
+            com.axalotl.fabrolia.common.regions.IslandPendingPairing removal) {
+        return this.seenBy.contains(removal.listener());
     }
 
     /**

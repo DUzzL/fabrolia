@@ -11,7 +11,10 @@ public record IslandPendingPairing(
 
     // updatePlayer rechecks live visibility at commit, including after a bulk
     // refresh. Whether the viewer was seen at staging cannot affect this action.
-    public enum Intent { PRESENT, REMOVE }
+    // RENEW is a REMOVE followed by a PRESENT: the viewer left and came back before
+    // the commit, and its client may have dropped the entity in between (a respawn
+    // packet). updatePlayer alone would send nothing to a listener still in seenBy.
+    public enum Intent { PRESENT, REMOVE, RENEW }
 
     /** Cache on the entity, never the listener (which can outlive it across respawn). */
     public interface Source {
@@ -21,6 +24,10 @@ public record IslandPendingPairing(
     public static IslandPendingPairing present(ServerPlayer player) {
         return player instanceof Source source ? source.fabrolia$presentPairing()
                 : new IslandPendingPairing(player, player.connection, Intent.PRESENT);
+    }
+
+    public IslandPendingPairing withIntent(Intent other) {
+        return new IslandPendingPairing(player, listener, other);
     }
 
     public boolean matchesExactly(ServerPlayer candidate) {

@@ -73,8 +73,12 @@ class IslandEntityPairingStateModelTest {
         assertEquals(List.of(Intent.REMOVE), tracker.pendingIntents(viewer),
                 "desired-ABSENT replaces an outstanding REVALIDATE");
         assertTrue(tracker.stagePresent(viewer));
-        assertEquals(List.of(Intent.PRESENT), tracker.pendingIntents(viewer),
-                "a later desired-PRESENT wins without duplicating the session");
+        assertTrue(tracker.stagePresent(viewer));
+        assertEquals(List.of(Intent.RENEW), tracker.pendingIntents(viewer),
+                "a later desired-PRESENT keeps the removal: the client may have dropped the entity");
+        assertTrue(tracker.islandTail(island));
+        assertEquals(List.of(Kind.SPAWN, Kind.DELTA, Kind.REMOVE, Kind.SPAWN),
+                tracker.eventsFor(viewer.connection));
     }
 
     @Test
@@ -405,7 +409,7 @@ class IslandEntityPairingStateModelTest {
 
     private enum State { ACTIVE, RETIRED }
 
-    private enum Intent { PRESENT, REMOVE }
+    private enum Intent { PRESENT, REMOVE, RENEW }
 
     private enum Kind { REFRESH, SPAWN, DELTA, REMOVE }
 
@@ -661,14 +665,13 @@ class IslandEntityPairingStateModelTest {
                     || viewer.removed || viewer.disconnected
                     || viewer.level != ModelLevel.INSTANCE
                     || viewer.connection.player != viewer) return false;
-            Intent intent = Intent.PRESENT;
             Pending staged = pending.get(viewer);
             if (staged == null || !staged.matchesExactly(viewer)) {
                 // Rebound session (defensive-only in production): stale record dropped, live one at the tail.
                 pending.remove(viewer);
-                pending.put(viewer, new Pending(viewer, viewer.connection, intent));
-            } else if (staged.intent() != intent) {
-                pending.put(viewer, new Pending(viewer, viewer.connection, intent));
+                pending.put(viewer, new Pending(viewer, viewer.connection, Intent.PRESENT));
+            } else if (staged.intent() == Intent.REMOVE) {
+                pending.put(viewer, new Pending(viewer, viewer.connection, Intent.RENEW));
             }
             return true;
         }
@@ -794,6 +797,15 @@ class IslandEntityPairingStateModelTest {
                                     candidate.listener(), venue));
                         }
                     }
+                    case RENEW -> {
+                        if (visible.remove(candidate.listener()) != null) {
+                            timeline.add(new Event(Kind.REMOVE, candidate.player(),
+                                    candidate.listener(), venue));
+                        }
+                        visible.put(candidate.listener(), candidate.player());
+                        timeline.add(new Event(Kind.SPAWN, candidate.player(),
+                                candidate.listener(), venue));
+                    }
                     case REMOVE -> {
                         if (declineNextRemove) {
                             declineNextRemove = false;
@@ -811,7 +823,7 @@ class IslandEntityPairingStateModelTest {
 
         private boolean mustRetry(Pending candidate) {
             return switch (candidate.intent()) {
-                case PRESENT -> false;
+                case PRESENT, RENEW -> false;
                 case REMOVE -> visible.containsKey(candidate.listener());
             };
         }
