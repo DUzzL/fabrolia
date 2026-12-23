@@ -84,6 +84,7 @@
     "entity.GoalSelectorMixin",
     "entity.GossipContainerMixin",
     "entity.InteractWithDoorMixin",
+    "entity.InventoryMixin",
     "entity.ItemEntityMixin",
     "entity.LivingEntityMixin",
     "entity.LivingPortalReservationMixin",

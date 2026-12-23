@@ -1,15 +1,24 @@
 package com.axalotl.fabrolia.common.regions;
 
+import com.axalotl.fabrolia.common.ParallelProcessor;
+import com.axalotl.fabrolia.common.mixin.entity.EntityLevelCallbackAccessor;
 import com.axalotl.fabrolia.common.testsupport.TestSources;
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
+import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.dedicated.DedicatedPlayerList;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.server.players.PlayerList;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.animal.pig.Pig;
 import net.minecraft.world.level.ChunkPos;
+import net.minecraft.world.level.entity.EntityInLevelCallback;
 import org.junit.jupiter.api.Test;
 
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static com.axalotl.fabrolia.common.testsupport.TestSources.section;
@@ -58,6 +67,37 @@ final class ForeignEntityEffectsTest {
         });
     }
 
+    /** A machine of a mod acts with a fake player, which no level has published, wherever the mod has put it. */
+    @Test
+    void theFakePlayerOfAMachineIsNoForeignEntity() throws Exception {
+        MinecraftServer server = (MinecraftServer) unsafe().allocateInstance(TestDedicatedServer.class);
+        PlayerList list = (PlayerList) unsafe().allocateInstance(DedicatedPlayerList.class);
+        Map<UUID, ServerPlayer> online = new HashMap<>();
+        set(PlayerList.class, list, "playersByUUID", online);
+        set(MinecraftServer.class, server, "playerList", list);
+        Object previous = field(ParallelProcessor.class, "server").get(null);
+        set(ParallelProcessor.class, null, "server", server);
+        try {
+            onWorkerOfHome(true, (home, other) -> {
+                UUID id = UUID.randomUUID();
+                ServerPlayer player = (ServerPlayer) unsafe().allocateInstance(UnpublishedPlayer.class);
+                set(Entity.class, player, "level", home);
+                set(Entity.class, player, "chunkPosition", new ChunkPos(8 * 20 + 3, 0));
+                set(Entity.class, player, "uuid", id);
+                assertFalse(ForeignEntityEffects.isForeign(player));
+                online.put(id, player);
+                assertTrue(ForeignEntityEffects.isForeign(player), "a real player between two levels is Main's");
+            });
+        } finally {
+            set(ParallelProcessor.class, null, "server", previous);
+        }
+    }
+
+    private static final class UnpublishedPlayer extends ServerPlayer implements EntityLevelCallbackAccessor {
+        private UnpublishedPlayer() { super(null, null, null, null); }
+        @Override public EntityInLevelCallback fabrolia$getLevelCallback() { return EntityInLevelCallback.NULL; }
+    }
+
     /** {@link IslandMainCallTest} runs the park itself. */
     @Test
     void everyWayToChangeAnotherIslandsEntityAsksForMain() throws Exception {
@@ -75,8 +115,11 @@ final class ForeignEntityEffectsTest {
                         .contains("ForeignEntityEffects.apply("),
                 "a mod's answer to a hit reaches the same shooter without an enchantment");
         assertForeignRoute(living, "boolean fabrolia$damageFromAnotherIsland(");
+        assertForeignRoute(living, "void fabrolia$equipFromAnotherIsland(");
         for (String wrap : List.of("boolean fabrolia$gameModeFromAnotherIsland(", "ServerPlayer fabrolia$teleportPlayer(",
-                "void fabrolia$publishNetherCameraLink(", "boolean fabrolia$publishMountedCamera(")) {
+                "void fabrolia$publishNetherCameraLink(", "boolean fabrolia$publishMountedCamera(",
+                "OptionalInt fabrolia$openMenuWhereItsBlockIsHeld(", "void fabrolia$closeMenuFromAnotherIsland(",
+                "void fabrolia$experienceFromAnotherIsland(", "int fabrolia$recipesFromAnotherIsland(")) {
             assertForeignRoute(player, wrap);
         }
         String entity = TestSources.fabroliaSource("common/mixin/entity/EntityMixin.java");
@@ -84,6 +127,25 @@ final class ForeignEntityEffectsTest {
                 "void setRemoved(", "boolean startRiding(")) {
             assertForeignRoute(entity, wrap);
         }
+    }
+
+    /** Two threads that change the count of one stack lose an item or make one too many. */
+    @Test
+    void everyChangeOfAPlayersItemsAsksForMain() throws Exception {
+        String inventory = TestSources.fabroliaSource("common/mixin/entity/InventoryMixin.java");
+        assertTrue(TestSources.resourceOrThrow("fabrolia.common.mixins.json").contains("\"entity.InventoryMixin\""));
+        assertForeignRoute(inventory, "<T> T fabrolia$change(");
+        assertEquals(TestSources.occurrences(inventory, "@WrapMethod("),
+                TestSources.occurrences(inventory, "fabrolia$change(() -> original.call("));
+        // The changes that code of other mods makes on Main are the same ones.
+        String onMain = TestSources.fabroliaSource("common/mixin/modwork/InventoryMixin.java");
+        var methods = java.util.regex.Pattern.compile("\"([a-zA-Z]+\\([^\"]*?\\)[^\"]+)\"").matcher(onMain);
+        int found = 0;
+        while (methods.find()) {
+            found++;
+            assertTrue(inventory.replace("\"\n            + \"", "").contains(methods.group(1)), methods.group(1));
+        }
+        assertEquals(11, found);
     }
 
     private static void assertForeignRoute(String source, String wrap) {

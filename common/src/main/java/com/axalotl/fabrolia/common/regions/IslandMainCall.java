@@ -87,20 +87,22 @@ public final class IslandMainCall {
     }
 
     /**
-     * {@link #run} for a change that the caller relies on at once, such as the removal of an item that it
+     * {@link #call} for a change that the caller relies on at once, such as the removal of an item that it
      * took. A thread that cannot park makes the change itself.
      */
+    public static <T> T callNow(String label, Supplier<T> vanillaCall) {
+        if (!(Thread.currentThread() instanceof RegionWorkerThread worker)) return vanillaCall.get();
+        report(label);
+        VanillaOutcome<T> outcome = parked(worker, label, vanillaCall);
+        return outcome == null ? vanillaCall.get() : outcome.get();
+    }
+
+    /** {@link #callNow} for a method without a result. */
     public static void runNow(String label, Runnable vanillaCall) {
-        VanillaOutcome<Void> outcome = null;
-        if (Thread.currentThread() instanceof RegionWorkerThread worker) {
-            report(label);
-            outcome = parked(worker, label, () -> {
-                vanillaCall.run();
-                return null;
-            });
-        }
-        if (outcome == null) vanillaCall.run();
-        else outcome.get();
+        callNow(label, () -> {
+            vanillaCall.run();
+            return null;
+        });
     }
 
     /**

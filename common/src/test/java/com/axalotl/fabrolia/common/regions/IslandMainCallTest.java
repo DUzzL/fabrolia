@@ -59,6 +59,7 @@ final class IslandMainCallTest {
                 } catch (IllegalArgumentException thrown) {
                     caught.set(thrown);
                 }
+                assertSame(f.main, IslandMainCall.callNow("test call", Thread::currentThread));
             }));
             assertEquals(42, answer.get());
             assertTrue(fenced.get(), "Main holds every island and knows for whom it runs");
@@ -126,6 +127,8 @@ final class IslandMainCallTest {
                         return 42;
                     }, () -> -1));
                     IslandMainCall.run("test call", () -> { throw ForeignMod.exception("nobody catches it"); });
+                    assertSame(worker, IslandMainCall.callNow("test call", Thread::currentThread),
+                            "the caller cannot go on without the item that it takes");
                     order.add("island");
                 } finally {
                     worker.commandStateInline = false;

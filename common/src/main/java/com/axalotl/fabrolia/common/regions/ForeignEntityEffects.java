@@ -40,7 +40,7 @@ public final class ForeignEntityEffects {
     /**
      * Whether the running region worker must not change {@code target} itself: another island ticks it, or
      * Main does while this island cannot hold it. False on every other thread, in the lockstep mode and
-     * for an entity that no level has published.
+     * for an entity that no level has published, such as the fake player with which a machine of a mod acts.
      */
     public static boolean isForeign(Entity target) {
         if (!(Thread.currentThread() instanceof RegionWorkerThread worker) || !IslandMainCall.inIslandTick()
@@ -48,14 +48,12 @@ public final class ForeignEntityEffects {
         // Its own tick goes on here, also after it moved to another island or dimension.
         if (target instanceof ParallelProcessor.TickGuard guard
                 && guard.fabrolia$tickLease().get() == worker) return false;
-        if (target instanceof ServerPlayer player) {
-            if (AsyncIslandPlayerLifecycle.participatesInLifecycle(player)) {
-                return !AsyncIslandPlayerTicks.ownsLifecycleMutation(player);
-            }
-        } else if (target instanceof EntityLevelCallbackAccessor published
-                && published.fabrolia$getLevelCallback() == EntityInLevelCallback.NULL) {
-            return false;
+        if (target instanceof ServerPlayer player && AsyncIslandPlayerLifecycle.participatesInLifecycle(player)) {
+            return !AsyncIslandPlayerTicks.ownsLifecycleMutation(player);
         }
+        if (target instanceof EntityLevelCallbackAccessor published
+                && published.fabrolia$getLevelCallback() == EntityInLevelCallback.NULL
+                && !(target instanceof ServerPlayer player && isOnline(player))) return false;
         IslandRegistry.PIsland island = IslandMainCall.runningIsland();
         IslandRegistry.PIsland owner = ownerOf(RegionScheduler.forLevel(level), target);
         // Main waits for a worker of the global domain, so only the islands' entities are out of its reach.
@@ -69,6 +67,12 @@ public final class ForeignEntityEffects {
      */
     public static boolean isOutOfReach(ServerPlayer player) {
         return isForeign(player) || ForeignThreadHandoff.isForeign(player.level().getServer());
+    }
+
+    /** A real player is in no level during a join, a dimension change or a respawn. Main does those. */
+    private static boolean isOnline(ServerPlayer player) {
+        MinecraftServer server = ParallelProcessor.getServer();
+        return server != null && server.getPlayerList().getPlayer(player.getUUID()) == player;
     }
 
     /** {@link #isForeign} for a ride: it changes both entities. */

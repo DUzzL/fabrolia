@@ -129,9 +129,13 @@ public abstract class ServerPlayerMixin extends Player implements
     @WrapMethod(method = "openMenu(Lnet/minecraft/world/MenuProvider;)Ljava/util/OptionalInt;")
     private java.util.OptionalInt fabrolia$openMenuWhereItsBlockIsHeld(
             net.minecraft.world.MenuProvider provider, Operation<java.util.OptionalInt> original) {
-        ForeignMainWork.changes((ServerPlayer) (Object) this);
-        if (com.axalotl.fabrolia.common.regions.PlayerRemoteState.opensLater(
-                (ServerPlayer) (Object) this, provider)) {
+        ServerPlayer self = (ServerPlayer) (Object) this;
+        ForeignMainWork.changes(self);
+        if (ForeignEntityEffects.isForeign(self)) {
+            return IslandMainCall.call("a menu of a distant player", () -> self.openMenu(provider),
+                    java.util.OptionalInt::empty);
+        }
+        if (com.axalotl.fabrolia.common.regions.PlayerRemoteState.opensLater(self, provider)) {
             return java.util.OptionalInt.empty();
         }
         var outer = fabrolia$menuProvider;
@@ -699,6 +703,37 @@ public abstract class ServerPlayerMixin extends Player implements
             return IslandMainCall.call("a game mode change", () -> original.call(mode), () -> false);
         }
         return original.call(mode);
+    }
+
+    /** Closing a menu gives back the items that lie in it. */
+    @WrapMethod(method = {"closeContainer()V", "doCloseContainer()V"}, require = 2)
+    private void fabrolia$closeMenuFromAnotherIsland(Operation<Void> original) {
+        if (ForeignEntityEffects.isForeign((ServerPlayer) (Object) this)) {
+            IslandMainCall.run("a menu of a distant player", () -> original.call());
+            return;
+        }
+        original.call();
+    }
+
+    /** A reward of a mod, as for the items in {@code InventoryMixin}. */
+    @WrapMethod(method = {"giveExperiencePoints(I)V", "giveExperienceLevels(I)V",
+            "setExperiencePoints(I)V", "setExperienceLevels(I)V"}, require = 4)
+    private void fabrolia$experienceFromAnotherIsland(int amount, Operation<Void> original) {
+        if (ForeignEntityEffects.isForeign((ServerPlayer) (Object) this)) {
+            IslandMainCall.run("a distant player's experience", () -> original.call(amount));
+            return;
+        }
+        original.call(amount);
+    }
+
+    /** One call for all recipes: each of them asks the player's advancements. */
+    @WrapMethod(method = {"awardRecipes(Ljava/util/Collection;)I", "resetRecipes(Ljava/util/Collection;)I"}, require = 2)
+    private int fabrolia$recipesFromAnotherIsland(
+            java.util.Collection<net.minecraft.world.item.crafting.RecipeHolder<?>> recipes, Operation<Integer> original) {
+        if (ForeignEntityEffects.isForeign((ServerPlayer) (Object) this)) {
+            return IslandMainCall.call("a distant player's recipes", () -> original.call(recipes), () -> 0);
+        }
+        return original.call(recipes);
     }
 
     @WrapMethod(method = "startRiding(Lnet/minecraft/world/entity/Entity;ZZ)Z")

@@ -16,8 +16,10 @@ import net.minecraft.world.effect.MobEffect;
 import net.minecraft.world.effect.MobEffectInstance;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EntityType;
+import net.minecraft.world.entity.EquipmentSlot;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.ai.attributes.AttributeInstance;
+import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.Level;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
@@ -89,6 +91,16 @@ public abstract class LivingEntityMixin extends Entity {
                     () -> original.call(level, source, damage), () -> false);
         }
         return original.call(level, source, damage);
+    }
+
+    /** A mod equips a player or mob of another island, see {@link InventoryMixin}. */
+    @WrapMethod(method = "setItemSlot")
+    private void fabrolia$equipFromAnotherIsland(EquipmentSlot slot, ItemStack stack, Operation<Void> original) {
+        if (ForeignEntityEffects.isForeign(this)) {
+            IslandMainCall.runNow("the equipment of another island's entity", () -> original.call(slot, stack));
+            return;
+        }
+        original.call(slot, stack);
     }
 
     @WrapMethod(method = "die")

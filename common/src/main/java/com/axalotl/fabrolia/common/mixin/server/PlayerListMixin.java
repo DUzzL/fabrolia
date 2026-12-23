@@ -40,7 +40,7 @@ import java.util.concurrent.ConcurrentHashMap;
 @Mixin(PlayerList.class)
 public abstract class PlayerListMixin {
 
-    @Shadow @Final
+    @Mutable @Shadow @Final
     private Map<UUID, ServerPlayer> playersByUUID;
 
     @Shadow @Final
@@ -55,11 +55,24 @@ public abstract class PlayerListMixin {
     @Mutable @Shadow @Final
     private Map<UUID, PlayerAdvancements> advancements;
 
-    /** The constructor of a player looks both up, and a mod's machine makes its fake player in an island's tick. */
+    /**
+     * A mod's machine makes its fake player in an island's tick, and the constructor of a player looks up both files.
+     * An island also looks for the owner of a mob or machine while Main lets somebody join.
+     */
     @Inject(method = "<init>", at = @At("RETURN"))
-    private void fabrolia$letIslandsLookUpPlayerFiles(CallbackInfo ci) {
+    private void fabrolia$letIslandsLookUpPlayers(CallbackInfo ci) {
         this.stats = new ConcurrentHashMap<>(this.stats);
         this.advancements = new ConcurrentHashMap<>(this.advancements);
+        // Vanilla answers a null id.
+        this.playersByUUID = java.util.Collections.synchronizedMap(this.playersByUUID);
+    }
+
+    /** Vanilla looks, reads the file and stores: a player and their first fake player would save two versions. */
+    @WrapMethod(method = "getPlayerAdvancements")
+    private PlayerAdvancements fabrolia$readAdvancementsOnce(ServerPlayer player, Operation<PlayerAdvancements> original) {
+        synchronized (this.advancements) {
+            return original.call(player);
+        }
     }
 
     @org.spongepowered.asm.mixin.Unique
