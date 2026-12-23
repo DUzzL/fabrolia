@@ -17,6 +17,7 @@ import net.minecraft.network.PacketProcessor;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.protocol.PacketFlow;
 import net.minecraft.network.protocol.common.ServerboundKeepAlivePacket;
+import net.minecraft.network.protocol.game.ServerboundAcceptTeleportationPacket;
 import net.minecraft.network.protocol.game.ServerboundAttackPacket;
 import net.minecraft.network.protocol.game.ServerboundChatCommandPacket;
 import net.minecraft.network.protocol.game.ServerboundMovePlayerPacket;
@@ -357,6 +358,11 @@ final class AsyncIslandPlayerLifecycleWiringTest {
                     listener.awaitsTeleport = true;
                     assertFalse(AsyncIslandPacketPolicy.requiresMainInteraction(outside.packet(), f.player, f.island),
                             "after a teleport vanilla ignores the old position");
+                    assertFalse(AsyncIslandPacketPolicy.requiresMainInteraction(
+                            new ServerboundAcceptTeleportationPacket(7, 5.0, 64.0, 5.0, 0.0F, 0.0F), f.player, f.island));
+                    assertTrue(AsyncIslandPacketPolicy.requiresMainInteraction(
+                            new ServerboundAcceptTeleportationPacket(7, 1000.5, 64.0, 8.5, 0.0F, 0.0F), f.player, f.island),
+                            "the answer to a teleport carries a step of its own");
                     listener.awaitsTeleport = false;
                 };
                 for (var inbound : List.of(new InboundPacket(new ServerboundKeepAlivePacket(1L), listener), outside, after)) {
