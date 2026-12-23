@@ -138,6 +138,7 @@ class FunctionFootprintsTest {
         assertEquals("reads [!storage p:s] writes [any tag, data of minecraft:cow]",
                 cow("data modify entity @s Tags append from storage p:s name"));
         assertEquals("reads [] writes [!storage p:s]", cow("data merge storage p:s {a:1}"));
+        assertEquals("reads [] writes [any team, data of minecraft:cow]", cow("data merge entity @s {Team:red}"));
         assertEquals("reads [data of minecraft:cow] writes [!storage p:s]",
                 cow("execute store result storage p:s x int 1 run data get entity @s Pos[0]"));
         assertEquals("reads [] writes [inventory of minecraft:cow]", cow("item replace entity @s weapon with stone"));

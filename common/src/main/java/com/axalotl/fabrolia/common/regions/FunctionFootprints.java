@@ -596,6 +596,7 @@ final class FunctionFootprints {
         boolean tags = all || text.contains("Tags");
         if (write) {
             f.write(entity.self, DATA, entity.type);
+            if (text.contains("Team")) f.write(entity.self, TEAM, ANY);
             if (moves) f.write(entity.self, POSITION, entity.type);
             if (tags) f.write(entity.self, TAG, ANY);
         } else {
