@@ -8,6 +8,8 @@ import it.unimi.dsi.fastutil.shorts.ShortSet;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.SectionPos;
 import net.minecraft.server.level.ChunkHolder;
+import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.world.level.Level;
 import net.minecraft.world.level.LevelHeightAccessor;
 import net.minecraft.world.level.LightLayer;
 import net.minecraft.world.level.chunk.LevelChunk;
@@ -17,6 +19,8 @@ import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
+
+import java.util.List;
 
 /**
  * Guards the three mutator paths on a {@link ChunkHolder} that can race when random ticks
@@ -36,6 +40,8 @@ public class ChunkHolderMixin implements MainPacketBlockCorrections.Holder {
     @Shadow @Final private LevelHeightAccessor levelHeightAccessor;
     @Shadow @Final private ShortSet[] changedBlocksPerSection;
     @Shadow private boolean hasChangedSections;
+
+    @Shadow private void broadcastBlockEntity(List<ServerPlayer> players, Level level, BlockPos blockPos) {}
 
     @WrapMethod(method = "broadcastChanges")
     private void wrapBroadcastChanges(LevelChunk chunk, Operation<Void> original) {
@@ -75,6 +81,11 @@ public class ChunkHolderMixin implements MainPacketBlockCorrections.Holder {
             hasChangedSections = false;
         }
         return true;
+    }
+
+    @Override
+    public void fabrolia$broadcastBlockEntity(List<ServerPlayer> viewers, Level level, BlockPos pos) {
+        broadcastBlockEntity(viewers, level, pos);
     }
 
     @WrapMethod(method = "sectionLightChanged")

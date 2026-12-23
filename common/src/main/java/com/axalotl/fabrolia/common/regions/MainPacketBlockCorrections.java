@@ -10,7 +10,10 @@ import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.network.ServerGamePacketListenerImpl;
 import net.minecraft.world.level.ChunkPos;
+import net.minecraft.world.level.Level;
 import net.minecraft.world.level.chunk.LevelChunk;
+
+import java.util.List;
 
 /**
  * Main can finish a packet before the island's next broadcast slot. Publish only the dirty
@@ -33,6 +36,12 @@ public final class MainPacketBlockCorrections {
 
     public interface Holder {
         boolean fabrolia$takePacketChange(BlockPos pos, ShortSet generation);
+
+        /**
+         * Vanilla's own broadcast of the block entity at {@code pos}. NeoForge and Fabric API also send the
+         * synced data attachments a mod has changed on the block entity from there.
+         */
+        void fabrolia$broadcastBlockEntity(List<ServerPlayer> viewers, Level level, BlockPos pos);
     }
 
     record Mark(ChunkHolder holder, LevelChunk chunk, ShortSet generation) {}
@@ -137,9 +146,7 @@ public final class MainPacketBlockCorrections {
                     if (viewer == actor) correctActor = false;
                 }
                 if (!viewers.isEmpty() && state.hasBlockEntity()) {
-                    var blockEntity = level.getBlockEntity(pos);
-                    var update = blockEntity == null ? null : blockEntity.getUpdatePacket();
-                    if (update != null) for (ServerPlayer viewer : viewers) viewer.connection.send(update);
+                    ((Holder) mark.holder).fabrolia$broadcastBlockEntity(viewers, level, pos);
                 }
             }
             if (correctActor) listener.send(packet);
