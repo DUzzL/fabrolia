@@ -80,7 +80,6 @@ public final class ParallelProcessor {
     public static MinecraftServer getServer() { return server; }
 
     public static volatile ExecutorService executor;
-    public static final ThreadGroup FABROLIA_GROUP = new ThreadGroup("Fabrolia-Tick-Pool");
     private static volatile boolean isShuttingDown = false;
 
     /** Physical-Main lifecycle query for operator commands and direct region starts. */
@@ -205,7 +204,8 @@ public final class ParallelProcessor {
 
     private static final class FabroliaForkJoinWorkerThread extends ForkJoinWorkerThread {
         FabroliaForkJoinWorkerThread(ForkJoinPool pool) {
-            super(FABROLIA_GROUP, pool, false);
+            // No group of its own: it inherits the server thread's, by which NeoForge tells the logical side.
+            super(null, pool, false);
         }
 
         @Override
