@@ -29,7 +29,7 @@ class CommandStateRunWiringTest {
     @Test
     void aFunctionHeadPassHoldsTheReadSideWhole() throws Exception {
         String head = source("java/com/axalotl/fabrolia/common/regions/IslandFunctionHead.java");
-        int hold = head.indexOf("CommandState.readValue(() -> runPassLines(armed, steps, source, pass, server))");
+        int hold = head.indexOf("CommandState.readValue(() -> runPassLines(armed.plan(), steps, source, pass, server))");
         int park = head.indexOf("IslandCommands.routeFencedIslandBody(rs, island, \"function head from \"");
         assertTrue(hold > 0 && park > hold, "the escalation parks after the pass's hold ended");
     }

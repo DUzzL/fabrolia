@@ -1,5 +1,6 @@
 package com.axalotl.fabrolia.common.parallelised.advancement;
 
+import com.axalotl.fabrolia.common.regions.FunctionPartition;
 import com.axalotl.fabrolia.common.regions.IslandCommands;
 import com.axalotl.fabrolia.common.regions.IslandFunctionScope;
 import com.axalotl.fabrolia.common.regions.IslandMainCall;
@@ -61,13 +62,13 @@ import java.util.function.Predicate;
  *
  * <p>Main applies the FIFO at the point of the tick where the work arises
  * ({@link #applyHere}): the island's coordinator parks for it, and a reward function
- * finds the mob that its player has just hit with its fresh {@code HurtTime}. The
- * work of a {@link Repeating} trigger and of a thread that cannot wait for Main stays
- * until the next drain: the tick-head window before the {@code #minecraft:tick}
- * functions; each level's entity-batch end, which borrows an already-held fence or runs
- * when no island is live; {@code PlayerList.remove}, under the removal fence, before the
- * player's advancements are saved; and server stop. With nothing routed no scope takes a
- * fence.
+ * finds the mob that its player has just hit with its fresh {@code HurtTime}. The rewards
+ * of a function line follow that line. The work of a {@link Repeating} trigger and of a
+ * thread that cannot wait for Main stays until the next drain: the tick-head window before
+ * the {@code #minecraft:tick} functions; each level's entity-batch end, which borrows an
+ * already-held fence or runs when no island is live; {@code PlayerList.remove}, under the
+ * removal fence, before the player's advancements are saved; and server stop. With nothing
+ * routed no scope takes a fence.
  */
 public final class AdvancementBuffer {
 
@@ -409,17 +410,51 @@ public final class AdvancementBuffer {
     }
 
     /**
-     * Has Main apply the FIFO at this point of the tick. In a function pass, and where this thread cannot wait for
-     * Main, it stays for the next drain.
+     * Has Main apply the FIFO at this point of the tick. In a line of a function pass it waits for the end of that
+     * line: a reward can send away the entity that the line turns to next ({@link FunctionPartition#oweRewards}).
+     * Where this thread cannot wait for Main it stays for the next drain.
      */
-    static void applyHere() {
-        if (ROUTED.isEmpty() || IslandFunctionScope.current() != null) return;
-        if (IslandMainCall.inIslandTick()) {
+    public static void applyHere() {
+        if (ROUTED.isEmpty()) return;
+        FunctionPartition pass = IslandFunctionScope.current();
+        if (pass != null) {
+            pass.oweRewards();
+        } else if (IslandMainCall.inIslandTick()) {
             IslandMainCall.runHere("an advancement reward", AdvancementBuffer::applyHere);
         } else if (AdvancementOwnership.onPhysicalMain() && !IslandCommands.globalFenceTransitionInProgress()) {
             if (AdvancementBatchScope.active()) drainRouted(false);
             else runInScope(() -> drainRouted(true));
         }
+    }
+
+    /**
+     * Publishes an announcement of a function pass. It moves nobody, so Main sends it before the pass goes on: the
+     * next command can be a {@code tellraw} to the same players. Behind other work it comes after the line.
+     */
+    static void announceInPass(RoutedAnnouncement announcement, FunctionPartition pass) {
+        publish(announcement);
+        if (announcementNext()) announceHere();
+        if (ROUTED.contains(announcement)) pass.oweRewards();
+    }
+
+    private static void announceHere() {
+        if (IslandMainCall.inIslandTick()) {
+            IslandMainCall.runInPass("an announcement", AdvancementBuffer::announceHere);
+        } else if (AdvancementOwnership.onPhysicalMain()) {
+            IslandFunctionScope.runUnscoped(() -> {
+                if (AdvancementBatchScope.active()) drainAnnouncements();
+                else runInScope(AdvancementBuffer::drainAnnouncements);
+            });
+        }
+    }
+
+    private static boolean announcementNext() {
+        return ROUTED.peek() instanceof RoutedAnnouncement;
+    }
+
+    private static void drainAnnouncements() {
+        while (announcementNext()
+                && RegionScheduler.callSuccessBooleanIfHealthy(AdvancementBuffer::applyOneRouted)) { }
     }
 
     /** Main-only, inside the batch scope. Stops at a fence-requiring item it may not fence. */

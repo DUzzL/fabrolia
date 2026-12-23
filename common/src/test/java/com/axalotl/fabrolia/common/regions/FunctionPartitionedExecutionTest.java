@@ -34,6 +34,7 @@ import java.util.Map;
 import java.util.function.ToLongFunction;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.set;
 
@@ -259,6 +260,59 @@ class FunctionPartitionedExecutionTest {
         assertTrue(new ListPartition(List.of(born), marks).open(3, false).isEmpty(), "the head of its island comes later");
     }
 
+    /** In place on the island: a mob drops its loot, {@code give} drops an item for the pickup to be seen. */
+    @Test
+    void whatALineBringsIntoTheWorldInPlaceIsThereForTheNextLine() throws Exception {
+        World w = new World(2);
+        List<Entity> island = new ArrayList<>(List.of(w.markers.get(0)));
+        Entity loot = w.markers.get(1);
+        onTag(w, island, () -> {
+            island.add(loot);
+            IslandFunctionHead.entityVisible(w.level, loot);
+        });
+        HashMap<Entity, Long> marks = new HashMap<>();
+        assertNull(runLines(w, new ListPartition(island, marks).open(1, false)));
+        assertEquals(12, w.scoreboard.getOrCreatePlayerScore(loot, w.objective("a")).get());
+        assertTrue(new ListPartition(island, marks).open(2, false).isEmpty(), "neither owes another pass");
+    }
+
+    /** Vanilla gives a reward before the next line, and it can send any member away: Main runs the rest of the pass. */
+    @Test
+    void aLineThatOwesARewardHandsTheRestOfThePassOver() throws Exception {
+        World w = new World(2);
+        List<Entity> island = new ArrayList<>(w.markers);
+        onTag(w, island, () -> IslandFunctionScope.current().oweRewards());
+        IslandFunctionHead.Escalation rest = runLines(w, new ListPartition(island, new HashMap<>()).open(1, false));
+        assertEquals(1, rest.from());
+        assertNull(rest.matches());
+        assertTrue(island.getFirst().entityTags().contains("big"));
+        assertEquals(2, w.scoreboard.getOrCreatePlayerScore(w.markers.get(1), w.objective("a")).get());
+    }
+
+    /** Puts a marker first that runs {@code event} when it gets a tag. */
+    private static void onTag(World w, List<Entity> island, Runnable event) {
+        Entity marker = new net.minecraft.world.entity.Marker(EntityTypes.MARKER, w.level) {
+            @Override
+            public boolean addTag(String tag) {
+                if (tag.equals("big")) event.run();
+                return super.addTag(tag);
+            }
+        };
+        marker.addTag("t");
+        island.set(0, marker);
+    }
+
+    private static IslandFunctionHead.Escalation runLines(World w, FunctionPartition.Pass pass) throws Exception {
+        FunctionPlan plan = new FunctionPlanFixture()
+                .function("pack:tick", "execute as @e[type=marker,tag=t] run tag @s add big",
+                        "execute as @e[type=marker,tag=!t] run scoreboard players add @s a 10")
+                .tag("minecraft:tick", "pack:tick").plan();
+        FunctionAnalyzer.activateInitial(FunctionAnalyzer.emptyPrepared(), plan);
+        FunctionPlan.RootPlan root = plan.tickRoots.getFirst();
+        return IslandFunctionHead.runPassLines(plan,
+                root.lines().stream().map(line -> new IslandFunctionHead.Step(root, line)).toList(), w.root(), pass, w.server);
+    }
+
     /** One tick function teleports a mob away from Main's own; the next function of the tag still runs for it. */
     @Test
     void aMemberThatALineSendsAwayStaysInTheTag() throws Exception {
@@ -314,8 +368,8 @@ class FunctionPartitionedExecutionTest {
         assertTrue(IslandFunctionHead.armedLoops().isEmpty());
     }
 
-    private static void installFunctions(MinecraftServer server,
-                                         Map<Identifier, CommandFunction<CommandSourceStack>> functions)
+    static void installFunctions(MinecraftServer server,
+                                 Map<Identifier, CommandFunction<CommandSourceStack>> functions)
             throws Exception {
         ServerFunctionLibrary library = (ServerFunctionLibrary) UNSAFE.allocateInstance(ServerFunctionLibrary.class);
         set(ServerFunctionLibrary.class, library, "functions", functions);

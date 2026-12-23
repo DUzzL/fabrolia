@@ -1,6 +1,8 @@
 package com.axalotl.fabrolia.common.parallelised.advancement;
 
+import com.axalotl.fabrolia.common.regions.FunctionPartition;
 import com.axalotl.fabrolia.common.regions.FunctionPlans;
+import com.axalotl.fabrolia.common.regions.IslandFunctionScope;
 import net.minecraft.advancements.Advancement;
 import net.minecraft.advancements.AdvancementHolder;
 import net.minecraft.advancements.AdvancementProgress;
@@ -71,13 +73,15 @@ public final class AdvancementRewardRouting {
         }
         ServerPlayer player = source.getPlayer();
         PlayerAdvancements advancements = player == null ? null : player.getAdvancements();
-        if (player != null && !AdvancementBuffer.hasBacklog(advancements)
+        FunctionPartition ran = player != null && !AdvancementBuffer.hasBacklog(advancements)
                 && FunctionPlans.ownerLocal(function.id())
                 && AdvancementOwnership.ownsPlayer(player)
-                && com.axalotl.fabrolia.common.regions.IslandFunctionScope.runOwnerLocalReward(
-                        source.getServer(), player, function,
-                        () -> ScopedValue.where(OWNER_LOCAL_REWARD, new OwnerLocalCall(function, source))
-                                .run(execute))) {
+                ? IslandFunctionScope.runOwnerLocalReward(source.getServer(), player, function,
+                        () -> ScopedValue.where(OWNER_LOCAL_REWARD, new OwnerLocalCall(function, source)).run(execute))
+                : null;
+        if (ran != null) {
+            // What it has granted itself could not wait for Main inside the function. A running pass sees to its own.
+            if (ran != IslandFunctionScope.current() && ran.takeOwedRewards()) AdvancementBuffer.applyHere();
             return;
         }
         AdvancementBuffer.publish(new AdvancementBuffer.RoutedReward(advancements, function, source));
@@ -103,17 +107,20 @@ public final class AdvancementRewardRouting {
     /**
      * @return {@code true} when the announcement was routed to physical Main. A grant
      * made inside an owner-local function pass (island head or Main partition) is
-     * always routed: the pass's ownership guards reject the global chat broadcast.
+     * always routed: the pass's ownership guards reject the global chat broadcast. It
+     * still goes out before the pass goes on.
      */
     public static boolean routeAnnouncement(PlayerList playerList, Component message, boolean overlay,
                                             ServerPlayer player) {
         if (AdvancementOwnership.quiescentOutsidePass()) return false;
-        boolean functionPass = com.axalotl.fabrolia.common.regions.IslandFunctionScope.current() != null;
-        if (!functionPass && AdvancementOwnership.onPhysicalMain()
+        FunctionPartition functionPass = IslandFunctionScope.current();
+        if (functionPass == null && AdvancementOwnership.onPhysicalMain()
                 && !AdvancementBuffer.hasBacklog(player.getAdvancements())) {
             return false;
         }
-        AdvancementBuffer.publish(new AdvancementBuffer.RoutedAnnouncement(playerList, message, overlay));
+        var announcement = new AdvancementBuffer.RoutedAnnouncement(playerList, message, overlay);
+        if (functionPass == null) AdvancementBuffer.publish(announcement);
+        else AdvancementBuffer.announceInPass(announcement, functionPass);
         return true;
     }
 

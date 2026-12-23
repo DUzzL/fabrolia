@@ -71,21 +71,25 @@ final class RewardAtOnceTest {
         assertFalse(AdvancementBuffer.hasBacklog(advancements));
     }
 
+    /** A reward can send away whom the line turns to next. An announcement moves nobody, and a tellraw can follow it. */
     @Test
-    void aFunctionPassLeavesItToMainsNextTickHead() throws Exception {
+    void aFunctionLineAnnouncesAtOnceAndOwesTheReward() throws Exception {
         prepare();
         IslandUnits.run(level -> {
-            IslandFunctionScope.run(everything(), () -> {
+            FunctionPartition pass = everything();
+            IslandFunctionScope.run(pass, () -> {
+                AdvancementBuffer.announceInPass(announcement("first"), pass);
+                note("in the line: ");
                 AdvancementBuffer.publish(new AdvancementBuffer.RoutedAward(advancements, key("a")));
                 AdvancementBuffer.applyHere();
+                AdvancementBuffer.announceInPass(announcement("behind it"), pass);
+                note("still in the line: ");
             });
-            note("after the pass: ");
-        }, () -> {
-            AdvancementBuffer.beginTickHeadWindow(false);
-            AdvancementBuffer.endTickHeadWindow(null);
-            note("after the tick head: ");
-        });
-        assertEquals(List.of("after the pass: ", "after the tick head: a"), events);
+            AdvancementBuffer.applyHere();
+            note("after the line: ");
+        }, () -> { });
+        assertEquals(List.of("first on Main", "in the line: ", "owed", "owed", "still in the line: ",
+                "behind it on Main", "after the line: a"), events);
     }
 
     private void prepare() throws Exception {
@@ -96,7 +100,11 @@ final class RewardAtOnceTest {
     }
 
     private void announce(String text) {
-        AdvancementBuffer.publish(new AdvancementBuffer.RoutedAnnouncement(chat, Component.literal(text), false));
+        AdvancementBuffer.publish(announcement(text));
+    }
+
+    private AdvancementBuffer.RoutedAnnouncement announcement(String text) {
+        return new AdvancementBuffer.RoutedAnnouncement(chat, Component.literal(text), false);
     }
 
     private void note(String when) {
@@ -111,8 +119,9 @@ final class RewardAtOnceTest {
         return new PlayerAdvancements.TriggerInstanceKey(holder, criterion);
     }
 
-    private static FunctionPartition everything() {
+    private FunctionPartition everything() {
         return new FunctionPartition() {
+            @Override public void oweRewards() { events.add("owed"); }
             @Override protected List<Entity> candidates() { return List.of(); }
             @Override public boolean owns(Entity e) { return true; }
             @Override public boolean ownsChunk(ServerLevel l, int x, int z) { return true; }

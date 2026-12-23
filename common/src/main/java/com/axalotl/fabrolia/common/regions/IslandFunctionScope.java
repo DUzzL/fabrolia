@@ -92,23 +92,23 @@ public final class IslandFunctionScope {
      * inside the enclosing pass's scope or the venue's own partition, which
      * must own {@code player}.
      *
-     * @return false when not proven or not owned here — the caller routes it
+     * @return the partition it ran in, null when not proven or not owned here — the caller routes it
      */
-    public static boolean runOwnerLocalReward(MinecraftServer server,
-                                              net.minecraft.server.level.ServerPlayer player,
-                                              net.minecraft.commands.functions.CommandFunction<
-                                                      net.minecraft.commands.CommandSourceStack> function,
-                                              Runnable body) {
+    public static FunctionPartition runOwnerLocalReward(MinecraftServer server,
+                                                        net.minecraft.server.level.ServerPlayer player,
+                                                        net.minecraft.commands.functions.CommandFunction<
+                                                                net.minecraft.commands.CommandSourceStack> function,
+                                                        Runnable body) {
         return FunctionAnalyzer.withExactOwnerLocalProof(server.getFunctions(), function, proven -> {
-            if (!proven) return false;
+            if (!proven) return null;
             FunctionPartition partition = current();
             if (partition == null) {
                 partition = Thread.currentThread() instanceof RegionWorkerThread
                         ? partitionOfCurrentWorker(server) : mainPartitionFor(server, player);
             }
-            if (!partition.owns(player)) return false;
+            if (!partition.owns(player)) return null;
             run(partition, body);
-            return true;
+            return partition;
         });
     }
 

@@ -299,6 +299,42 @@ final class AdvancementOwnerRoutingTest {
         }
     }
 
+    /** An owner-local reward function grants something that only Main can give: not inside its scope, but right after it. */
+    @Test
+    void whatARewardFunctionGrantsItselfFollowsItAtOnce() throws Exception {
+        try (Fixture fixture = new Fixture()) {
+            fixture.publishAsyncLevel();
+            ServerPlayer player = fixture.player();
+            fixture.advancements(player);
+            TestUnsafe.setUnchecked(net.minecraft.world.entity.Entity.class, player, "level",
+                    TestUnsafe.allocate(net.minecraft.server.level.ServerLevel.class));
+            CommandFunction<CommandSourceStack> reward = com.axalotl.fabrolia.common.regions.OwnerLocalFunctions
+                    .reward(fixture.server, "test:own", "scoreboard players add @s hits 1");
+            CommandSourceStack source = new CommandSourceStack(CommandSource.NULL, Vec3.ZERO, Vec2.ZERO,
+                    null, LevelBasedPermissionSet.GAMEMASTER, fixture.server, player);
+            List<String> effects = new ArrayList<>();
+            RecordingPlayerList chat = fixture.playerList(effects, null, null);
+            Runnable function = () -> {
+                AdvancementBuffer.publish(new AdvancementBuffer.RoutedAnnouncement(chat, Component.literal("grant"), false));
+                AdvancementBuffer.applyHere();
+                effects.add("function");
+            };
+
+            AdvancementRewardRouting.dispatchRewardFunction(reward, source, function);
+            assertEquals(List.of("function", "award-missing:grant"), effects);
+
+            effects.clear();
+            com.axalotl.fabrolia.common.regions.IslandFunctionScope.run(passOver(player), () -> {
+                AdvancementRewardRouting.dispatchRewardFunction(reward, source, function);
+                assertTrue(com.axalotl.fabrolia.common.regions.IslandFunctionScope.current().takeOwedRewards(),
+                        "the pass sees to it after its line");
+            });
+            assertEquals(List.of("function"), effects);
+        } finally {
+            com.axalotl.fabrolia.common.regions.OwnerLocalFunctions.clear();
+        }
+    }
+
     /** Neither Main nor a region worker: it cannot wait for Main ({@link RewardAtOnceTest} has the one that can). */
     private static void onOtherThread(Runnable body) throws Exception {
         AtomicReference<Throwable> failure = new AtomicReference<>();

@@ -1,5 +1,6 @@
 package com.axalotl.fabrolia.common.regions;
 
+import com.axalotl.fabrolia.common.parallelised.advancement.AdvancementBuffer;
 import com.mojang.brigadier.RedirectModifier;
 import com.mojang.brigadier.context.CommandContext;
 import com.mojang.brigadier.context.ContextChain;
@@ -44,7 +45,8 @@ import java.util.function.Predicate;
  * claims; Main runs them for the global remainder at vanilla's function point.
  * Lines whose body is not owner-local escalate on match: the first match of a
  * head hands the rest of that head (with the matches already evaluated) to
- * fenced Main in ONE routed body, still restricted to the head's members.
+ * fenced Main in ONE routed body, still restricted to the head's members. So does
+ * a line that granted a reward Main has to give: vanilla gives it before the next line.
  * In a whole tick ({@link #beginTickFunctions}) Main runs every root itself.
  */
 public final class IslandFunctionHead {
@@ -196,6 +198,8 @@ public final class IslandFunctionHead {
 
     /** An entity enters its level's lookup (any thread). */
     public static void entityVisible(ServerLevel level, Entity entity) {
+        FunctionPartition running = IslandFunctionScope.current();
+        if (running != null) running.bornHere(entity);
         ArrayList<Entity> list = born;
         if (list != null && RegionalPlayerEntityTicksV2.isPhysicalServerThread(level.getServer())) list.add(entity);
     }
@@ -397,7 +401,7 @@ public final class IslandFunctionHead {
         // of its lines; vanilla runs each function whole. Each line's own read re-enters it. The
         // hold ends before the escalation parks for Main.
         long held0 = System.nanoTime();
-        Escalation esc = CommandState.readValue(() -> runPassLines(armed, steps, source, pass, server));
+        Escalation esc = CommandState.readValue(() -> runPassLines(armed.plan(), steps, source, pass, server));
         if (CommandState.ENABLED) CommandState.notePassHold(System.nanoTime() - held0);
         if (esc == null || esc == Escalation.STALE) {
             if (esc == null) RegionScheduler.throwWorkerFailureIfAny();
@@ -413,32 +417,37 @@ public final class IslandFunctionHead {
         RegionScheduler.throwWorkerFailureIfAny();
     }
 
-    /** The first line of a pass that must run fenced on Main, with the state the remainder needs. */
-    private record Escalation(int from, List<List<Entity>> matches, FunctionPlan.RootPlan aborted, String label) {
+    /**
+     * The first line of a pass that must run fenced on Main, with the state the remainder needs. {@code matches} is
+     * null when only the rewards of the line before it send the pass there.
+     */
+    record Escalation(int from, List<List<Entity>> matches, FunctionPlan.RootPlan aborted, String label) {
         /** The library was swapped during the pass: nothing more runs. */
         static final Escalation STALE = new Escalation(-1, null, null, null);
     }
 
-    /** The lines of one island pass up to the first escalation (null: the pass ran whole). */
-    private static Escalation runPassLines(Armed armed, List<Step> steps, CommandSourceStack source,
-                                           FunctionPartition.Pass pass, MinecraftServer server) {
+    /** The lines of one pass up to the first escalation (null: the pass ran whole). */
+    static Escalation runPassLines(FunctionPlan plan, List<Step> steps, CommandSourceStack source,
+                                   FunctionPartition.Pass pass, MinecraftServer server) {
         FunctionPlan.RootPlan aborted = null;
         for (int i = 0; i < steps.size(); i++) {
             // The library swap holds the global fence while islands are live:
             // a head never straddles it, but a parked one may observe it.
-            if (FunctionAnalyzer.plan() != armed.plan()) return Escalation.STALE;
+            if (FunctionAnalyzer.plan() != plan) return Escalation.STALE;
             Step step = steps.get(i);
             if (step.root() == aborted) continue;
-            List<List<Entity>> matches;
+            List<List<Entity>> matches = null;
             try {
                 matches = partitionStep(step.line(), source, pass, server);
             } catch (RuntimeException failure) {
                 functionFailure(step.root(), failure);
                 aborted = step.root();
-                continue;
             }
-            if (matches == null) continue;
-            return new Escalation(i, matches, aborted, step.root().id() + ":" + step.line().sourceLine());
+            pass.adoptBorn();
+            if (pass.partition.takeOwedRewards() || matches != null) {
+                return new Escalation(matches != null ? i : i + 1, matches, aborted,
+                        step.root().id() + ":" + step.line().sourceLine());
+            }
         }
         return null;
     }
@@ -472,10 +481,10 @@ public final class IslandFunctionHead {
     }
 
     /**
-     * Fenced Main: the escalated line with the matches its partition already
-     * evaluated (one evaluation: random predicates are not re-rolled; null: none
-     * yet), then the rest of that head's steps over the same members and those
-     * that each line adds to the world.
+     * Fenced Main: the rewards that the pass has granted, the escalated line with
+     * the matches its partition already evaluated (one evaluation: random predicates
+     * are not re-rolled; null: none yet), then the rest of that head's steps over
+     * the same members and those that each line adds to the world.
      */
     private static void runRemainderFenced(FunctionPlan plan, List<Step> steps, int from,
                                            List<List<Entity>> firstMatches,
@@ -490,6 +499,9 @@ public final class IslandFunctionHead {
         ArrayList<Entity> outer = born;
         born = new ArrayList<>();
         try {
+            AdvancementBuffer.applyHere();
+            pass.adopt(born);
+            born.clear();
             for (int j = from; j < steps.size(); j++) {
                 Step step = steps.get(j);
                 if (step.root() == abortedRoot) continue;
@@ -622,25 +634,9 @@ public final class IslandFunctionHead {
             IslandFunctionScope.runUnscoped(() -> runRemainderFenced(plan, steps, 0, null, null, pass, server));
             return;
         }
-        CommandSourceStack source = server.getFunctions().getGameLoopSender();
-        FunctionPlan.RootPlan aborted = null;
-        for (int i = 0; i < steps.size(); i++) {
-            Step step = steps.get(i);
-            if (step.root() == aborted) continue;
-            List<List<Entity>> matches;
-            try {
-                matches = partitionStep(step.line(), source, pass, server);
-            } catch (RuntimeException failure) {
-                functionFailure(step.root(), failure);
-                aborted = step.root();
-                continue;
-            }
-            if (matches == null) continue;
-            int from = i;
-            FunctionPlan.RootPlan abortedNow = aborted;
-            runFencedOnMain(() -> runRemainderFenced(plan, steps, from, matches, abortedNow, pass, server));
-            return;
-        }
+        Escalation esc = runPassLines(plan, steps, server.getFunctions().getGameLoopSender(), pass, server);
+        if (esc == null || esc == Escalation.STALE) return;
+        runFencedOnMain(() -> runRemainderFenced(plan, steps, esc.from(), esc.matches(), esc.aborted(), pass, server));
     }
 
     // ------------------------------------------------------------------

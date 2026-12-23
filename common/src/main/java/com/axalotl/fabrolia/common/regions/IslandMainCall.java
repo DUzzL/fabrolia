@@ -110,8 +110,21 @@ public final class IslandMainCall {
      * @return false when this thread cannot wait for Main; {@code body} did not run then
      */
     public static boolean runHere(String label, Runnable body) {
-        if (!(Thread.currentThread() instanceof RegionWorkerThread worker)) return false;
-        VanillaOutcome<Void> outcome = parked(worker, label, () -> {
+        return Thread.currentThread() instanceof RegionWorkerThread worker && !holdsSharedLease(worker)
+                && runParked(worker, label, body);
+    }
+
+    /**
+     * {@link #runHere} inside a line of a function pass, for work that changes no command state. The pass keeps its
+     * read side of {@link CommandState} meanwhile; a writer gives up after its bound and takes the fence.
+     */
+    public static boolean runInPass(String label, Runnable body) {
+        return Thread.currentThread() instanceof RegionWorkerThread worker && !worker.commandStateInline
+                && !FunctionAnalyzer.leasedByCurrentThread() && runParked(worker, label, body);
+    }
+
+    private static boolean runParked(RegionWorkerThread worker, String label, Runnable body) {
+        VanillaOutcome<Void> outcome = parkedNow(worker, label, () -> {
             body.run();
             return null;
         });
@@ -122,11 +135,14 @@ public final class IslandMainCall {
 
     /** The finished call, or null when this thread could not wait for Main. */
     private static <T> VanillaOutcome<T> parked(RegionWorkerThread worker, String label, Supplier<T> vanillaCall) {
+        return holdsSharedLease(worker) ? null : parkedNow(worker, label, vanillaCall);
+    }
+
+    private static <T> VanillaOutcome<T> parkedNow(RegionWorkerThread worker, String label, Supplier<T> vanillaCall) {
         EpochDomain domain = worker.currentDomain;
         IslandRegistry.PIsland island = domain == null ? null : domain.owner;
         RegionizedServer runtime = island == null ? null : RegionScheduler.forLevel(island.domainLevel());
-        if (runtime == null || holdsSharedLease(worker)
-                || IslandCommands.exclusiveCoordinatorIsland(runtime.level) != island) return null;
+        if (runtime == null || IslandCommands.exclusiveCoordinatorIsland(runtime.level) != island) return null;
         VanillaOutcome<T> outcome = new VanillaOutcome<>();
         if (!IslandCommands.routeModCall(runtime, island, label,
                 () -> IslandFunctionScope.runUnscoped(() -> outcome.run(vanillaCall)))) return null;

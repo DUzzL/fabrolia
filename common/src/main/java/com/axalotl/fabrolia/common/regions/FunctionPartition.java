@@ -30,7 +30,7 @@ import java.util.function.Predicate;
  * nobody. A {@link Pass} is opened
  * once per head: it keeps exactly the candidates whose {@link FunctionPassMark}
  * it wins, so no entity is passed twice between two of its ticks whatever
- * partition it belongs to. What a line on Main summons joins the pass for the
+ * partition it belongs to. What a line brings into the world joins the pass for the
  * lines after it. Order: entities as vanilla's {@code @e} without a place finds
  * them ({@link #inVanillaOrder}), players by their PlayerList position.
  */
@@ -54,6 +54,27 @@ public abstract class FunctionPartition {
         FunctionPassMark mark = (FunctionPassMark) entity;
         return RestingEntities.holds(entity)
                 ? mark.fabrolia$claimRestingPass(passId) : mark.fabrolia$claimFunctionPass(passId);
+    }
+
+    /** What the lines of its open pass bring into the world, null without a pass. Its running thread's own. */
+    private ArrayList<Entity> born;
+    private boolean owesRewards;
+
+    /** A line of it runs on this thread, and an entity became visible. */
+    final void bornHere(Entity entity) {
+        if (born != null) born.add(entity);
+    }
+
+    /** The running line has granted a reward that only Main can give. Main gives it before the next line. */
+    public void oweRewards() {
+        owesRewards = true;
+    }
+
+    /** Whether a line did so since the last call. */
+    public final boolean takeOwedRewards() {
+        boolean owed = owesRewards;
+        owesRewards = false;
+        return owed;
     }
 
     /** Whether it holds a player that is in no level: only {@code @a} without a place finds one. */
@@ -85,6 +106,13 @@ public abstract class FunctionPartition {
                     entities.add(e);
                 }
             }
+        }
+
+        /** {@link #adopt} for a line that ran in place. */
+        void adoptBorn() {
+            if (partition.born.isEmpty()) return;
+            adopt(partition.born);
+            partition.born.clear();
         }
 
         /** The members of the function before this one that are no longer where this partition looks for its own. */
@@ -185,6 +213,7 @@ public abstract class FunctionPartition {
             if (e instanceof ServerPlayer p) players.add(p);
         }
         FunctionPlayerSnapshot.sortByPlayerList(players);
+        born = new ArrayList<>(0);
         return new Pass(this, passId, ordered, players);
     }
 
