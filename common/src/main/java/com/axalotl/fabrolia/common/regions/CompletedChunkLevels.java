@@ -41,6 +41,16 @@ public final class CompletedChunkLevels {
         return new CompletedChunkLevels(new Long2ObjectOpenHashMap<>(), defaultLevel);
     }
 
+    /** The level of a chunk without one. */
+    public int defaultLevel() {
+        return defaultLevel;
+    }
+
+    /** Whether the chunk has a level of its own: whether vanilla's level map contains it. */
+    public boolean holds(long chunkPos) {
+        return get(chunkPos) != defaultLevel;
+    }
+
     /** On a region worker the last page lookup is memoized per thread: a published snapshot never changes. */
     public int get(long chunkPos) {
         int x = (int) chunkPos;

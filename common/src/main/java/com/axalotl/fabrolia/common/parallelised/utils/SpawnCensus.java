@@ -53,9 +53,10 @@ import java.util.function.BiFunction;
  * entity-ticking — the vanilla-exact corpse rule from the 2026-07-21 refill
  * parity fix — and that ticking test is evaluated against the LIVE map at
  * reduce time, so no chunk-transition observer is needed at all. Likewise the
- * spawnable-chunk predicate ({@code chunkGetter.query} success — c2me's
- * ticking filter or vanilla FULL) is evaluated live per occupied chunk during
- * the reduce: eligibility timing is bit-equivalent to the scan it replaces.
+ * spawnable-chunk predicate ({@code chunkGetter.query} success — vanilla FULL,
+ * with C2ME also {@link ParallelSpawnHelper#censusChunks}) is evaluated live
+ * per occupied chunk during the reduce: eligibility timing is bit-equivalent
+ * to the scan it replaces.
  *
  * <p><b>What stays evented:</b> only entity-membership facts (which chunk, which
  * bucket, which category). Chunk-status facts are read fresh each census.

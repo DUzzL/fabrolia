@@ -1,7 +1,9 @@
 package com.axalotl.fabrolia.common.parallelised.utils;
 
 import com.axalotl.fabrolia.api.fastutil.Long2IntConcurrentHashMap;
+import com.axalotl.fabrolia.common.regions.CompletedChunkLevels;
 import com.axalotl.fabrolia.common.regions.RegionScheduler;
+import com.axalotl.fabrolia.common.testsupport.TestSources;
 import it.unimi.dsi.fastutil.longs.AbstractLongList;
 import it.unimi.dsi.fastutil.longs.LongArrayList;
 import it.unimi.dsi.fastutil.longs.LongImmutableList;
@@ -90,6 +92,29 @@ class SpawnCensusQueryAcceptanceTest {
         assertEquals(1, result.mobSeed().get(1L)[0]);
         assertFalse(result.mobSeed().containsKey(2L));
         assertEquals(10, result.mobSeed().get(3L)[0]);
+    }
+
+    /** C2ME's view distance without ticking: its chunks are full, but their mobs stay out of the mob cap. */
+    @Test
+    void mobsOfChunksOnlyC2meLoadsDoNotCount() throws Exception {
+        long simulated = ChunkPos.pack(3, -4), border = ChunkPos.pack(4, -4), seenOnly = ChunkPos.pack(5, -4);
+        List<Long> queried = new ArrayList<>();
+        NaturalSpawner.ChunkGetter fullChunks = (key, output) -> queried.add(key);
+
+        var c2me = new CompletedChunkLevels.Builder((byte) 34);
+        c2me.set(simulated, (byte) 31);
+        c2me.set(border, (byte) 33);
+        NaturalSpawner.ChunkGetter counted = ParallelSpawnHelper.censusChunks(c2me.publish(), fullChunks);
+        for (long key : new long[]{simulated, border, seenOnly}) counted.query(key, chunk -> {});
+        assertEquals(List.of(simulated, border), queried);
+
+        assertSame(fullChunks, ParallelSpawnHelper.censusChunks(new CompletedChunkLevels.Builder((byte) 33).publish(),
+                fullChunks), "vanilla counts every full chunk");
+
+        String source = TestSources.repoSource("common/src/main/java/com/axalotl/fabrolia/common/parallelised/utils/"
+                + "ParallelSpawnHelper.java");
+        assertTrue(source.contains("chunkGetter = censusChunks(simulationLevels(level), fullChunks);"));
+        assertTrue(source.contains("laneGetter = censusChunks(simulationLevels(level), laneChunks);"));
     }
 
     @Test

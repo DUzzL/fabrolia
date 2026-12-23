@@ -2,6 +2,9 @@ package com.axalotl.fabrolia.common.parallelised.utils;
 
 import com.axalotl.fabrolia.common.ParallelProcessor;
 import com.axalotl.fabrolia.common.config.FabroliaConfig;
+import com.axalotl.fabrolia.common.mixin.server.DistanceManagerAccessor;
+import com.axalotl.fabrolia.common.regions.CompletedChunkLevels;
+import com.axalotl.fabrolia.common.regions.CompletedSimulationView;
 import com.axalotl.fabrolia.common.regions.RegionScheduler;
 import com.axalotl.fabrolia.common.utils.LocalCapBridge;
 import com.axalotl.fabrolia.common.regions.FailStops;
@@ -10,7 +13,9 @@ import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 import it.unimi.dsi.fastutil.longs.LongList;
 import it.unimi.dsi.fastutil.objects.Object2IntOpenHashMap;
 import net.minecraft.core.BlockPos;
+import net.minecraft.server.level.DistanceManager;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.server.level.SimulationChunkTracker;
 import net.minecraft.world.attribute.EnvironmentAttributes;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.Mob;
@@ -318,8 +323,9 @@ public final class ParallelSpawnHelper {
      *  are still seeded count-weighted so mods reading {@code lastSpawnState}
      *  observe vanilla-complete local counts. */
     public static NaturalSpawner.SpawnState buildState(int spawnableChunkCount, ServerLevel level,
-            NaturalSpawner.ChunkGetter chunkGetter, LocalMobCapCalculator localMobCap) {
+            NaturalSpawner.ChunkGetter fullChunks, LocalMobCapCalculator localMobCap) {
         RegionScheduler.throwWorkerFailureIfAny();
+        NaturalSpawner.ChunkGetter chunkGetter = censusChunks(simulationLevels(level), fullChunks);
         boolean auditTick = RegionScheduler.callSuccessBooleanIfHealthy(
                 () -> (level.getGameTime() & 255) == 0);
         if (auditTick) {
@@ -364,6 +370,26 @@ public final class ParallelSpawnHelper {
                 result[0] = new NaturalSpawner.SpawnState(
                         spawnableChunkCount, red.counts(), potential, localMobCap));
         return result[0];
+    }
+
+    private static CompletedChunkLevels simulationLevels(ServerLevel level) {
+        DistanceManager distances = level.getChunkSource().chunkMap.getDistanceManager();
+        return ((CompletedSimulationView) ((DistanceManagerAccessor) distances).fabrolia$simulationChunkTracker())
+                .fabrolia$completedLevels();
+    }
+
+    /**
+     * The chunks whose mobs count. Vanilla: every full one. C2ME loads chunks beyond the simulation distance as
+     * full ones too; mobs never despawn there and would hold the mob cap, so it leaves chunks without a simulation
+     * level out of vanilla's census. To tell them apart it makes that level's default one higher than vanilla's,
+     * and only while this part of C2ME is switched on.
+     */
+    static NaturalSpawner.ChunkGetter censusChunks(CompletedChunkLevels levels,
+                                                   NaturalSpawner.ChunkGetter fullChunks) {
+        if (levels.defaultLevel() <= SimulationChunkTracker.MAX_LEVEL) return fullChunks;
+        return (key, output) -> {
+            if (levels.holds(key)) fullChunks.query(key, output);
+        };
     }
 
     /** Potential charges: only cost-bearing types can contribute; evaluate
@@ -432,11 +458,12 @@ public final class ParallelSpawnHelper {
      * pool fan-out); its 256-gt ground-truth audit remains Main's.
      */
     public static LaneCensus censusIslandLane(ServerLevel level,
-                                              NaturalSpawner.ChunkGetter laneGetter,
+                                              NaturalSpawner.ChunkGetter laneChunks,
                                               java.util.function.LongPredicate laneKeys,
                                               LongList ownCells, int cellShift,
                                               LocalMobCapCalculator localMobCap) {
         RegionScheduler.throwWorkerFailureIfAny();
+        NaturalSpawner.ChunkGetter laneGetter = censusChunks(simulationLevels(level), laneChunks);
         SpawnCensus.Reduced[] reducedSlot = new SpawnCensus.Reduced[1];
         RegionScheduler.runSuccessBodyIfHealthy(
                 () -> reducedSlot[0] = SpawnCensus.reduceSerialCells(level, laneGetter, ownCells, cellShift));
