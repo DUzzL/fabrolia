@@ -198,6 +198,9 @@ final class ResidualFailStopWiringTest {
         String publication = section(cache, "private boolean fabrolia$publishChangedHolder",
                 "Ticket-consolidation read-side lock");
         assertTrue(publication.contains("holder.broadcastChanges(chunk)"));
+        assertTrue(publication.indexOf("if (chunk == null) chunk = holder.getChunkToSend();")
+                        > publication.indexOf("LevelChunk chunk = holder.getTickingChunk();"),
+                "a change in a chunk that C2ME shows without ticking it must reach the players");
         assertFalse(publication.contains("catch (")
                         || publication.contains("failed drain"),
                 "a partially-entered holder broadcast must not be re-enqueued for retry");

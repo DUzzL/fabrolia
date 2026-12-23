@@ -259,6 +259,9 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
                 return true;
             }
             LevelChunk chunk = holder.getTickingChunk();
+            // C2ME's no-tick view distance shows players full chunks that do not tick: there blockChanged
+            // records changes too, and getChunkToSend answers with the full chunk. In vanilla it is null.
+            if (chunk == null) chunk = holder.getChunkToSend();
             if (chunk == null) {
                 // Exact 26.2 lifecycle: ChunkHolder.blockChanged itself first
                 // requires getTickingChunk(), so this dirty generation was
