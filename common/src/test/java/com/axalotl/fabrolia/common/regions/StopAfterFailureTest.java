@@ -1,6 +1,7 @@
 package com.axalotl.fabrolia.common.regions;
 
 import com.axalotl.fabrolia.common.testsupport.TestSources;
+import net.minecraft.server.level.ServerLevel;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -12,6 +13,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
 
+import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.allocate;
 import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.get;
 import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.set;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -120,6 +122,28 @@ class StopAfterFailureTest {
         StopAfterFailure.forget();
         assertFalse(StopAfterFailure.waitsNoMore());
         assertTrue(StopAfterFailure.stillUnloads(overworld, 2, now + minutes(5)), "the next server of this JVM");
+    }
+
+    /** The failure of a Nether island surfaces on Main in the tick of any level: the report named that one, or none. */
+    @Test
+    void theCrashReportNamesTheLevelOfTheFailedIsland() throws Exception {
+        RegionizedServer unit = allocate(RegionizedServer.class);
+        ServerLevel nether = allocate(ServerLevel.class);
+        ServerLevel ticking = allocate(ServerLevel.class);
+        set(RegionizedServer.class, unit, "level", nether);
+        RegionWorkerPool pool = new RegionWorkerPool(1);
+        set(RegionScheduler.class, null, "pool", pool);
+        assertSame(ticking, StopAfterFailure.affectedLevel(ticking), "a failure of Main itself");
+
+        RegionWorkerThread worker = new RegionWorkerThread(() -> {
+            ((RegionWorkerThread) Thread.currentThread()).unitRuntime = unit;
+            RegionScheduler.publishFatalAndSelectWinner(new IllegalStateException("in the Nether"));
+        }, "failed-island");
+        worker.start();
+        worker.join();
+        RegionScheduler.publishFatalAndSelectWinner(new IllegalStateException("a later one"));
+
+        assertSame(nether, StopAfterFailure.affectedLevel(ticking));
     }
 
     /** The order in {@code stopServerRuntime}: both runtimes, the retirement, and the save only without workers. */

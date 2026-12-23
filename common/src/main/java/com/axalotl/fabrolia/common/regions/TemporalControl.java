@@ -688,6 +688,11 @@ public final class TemporalControl {
                         Thread t = new Thread(this, "Fabrolia-Rate-Pacer");
                         t.setDaemon(true);
                         t.setPriority(Thread.NORM_PRIORITY + 1);
+                        // Main throws the selected failure out of its tick, where it is logged.
+                        t.setUncaughtExceptionHandler((owner, thrown) -> {
+                            if (thrown == RegionScheduler.workerFailureOrNull()) return;
+                            LOGGER.error("Uncaught in {}", owner.getName(), thrown);
+                        });
                         thread = t;
                         try {
                             t.start();

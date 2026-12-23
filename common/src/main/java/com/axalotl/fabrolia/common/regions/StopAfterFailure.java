@@ -1,6 +1,8 @@
 package com.axalotl.fabrolia.common.regions;
 
+import net.minecraft.CrashReport;
 import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.level.ServerLevel;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -50,6 +52,26 @@ public final class StopAfterFailure {
         waitsNoMore = false;
         unloading = null;
         GIVEN_UP.clear();
+    }
+
+    /**
+     * The level for the crash report's "Affected level", which vanilla takes from the loop that ticks the levels. An
+     * island's failure surfaces on Main in the tick of any level.
+     */
+    public static ServerLevel affectedLevel(ServerLevel ticking) {
+        ServerLevel failed = RegionScheduler.failedLevelOrNull();
+        return failed != null ? failed : ticking;
+    }
+
+    /** The finished report of a failed tick: adds the level of an island's failure that surfaced outside that loop. */
+    public static void nameLevel(CrashReport report) {
+        ServerLevel failed = RegionScheduler.failedLevelOrNull();
+        if (failed == null) return;
+        try {
+            if (!report.getDetails().contains("-- Affected level --")) failed.fillReportDetails(report);
+        } catch (Throwable unreadable) {
+            LOGGER.warn("The crash report cannot name the level", unreadable);
+        }
     }
 
     /**

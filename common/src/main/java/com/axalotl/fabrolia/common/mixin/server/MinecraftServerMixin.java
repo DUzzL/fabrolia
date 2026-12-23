@@ -16,9 +16,12 @@ import com.axalotl.fabrolia.common.utils.TickStats;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
+import net.minecraft.CrashReport;
+import net.minecraft.CrashReportCategory;
 import net.minecraft.gametest.framework.GameTestTicker;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.TickTask;
+import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.network.PlayerChunkSender;
 import net.minecraft.server.network.ServerGamePacketListenerImpl;
@@ -353,6 +356,22 @@ public class MinecraftServerMixin {
             Runnable instance, Operation<Void> original) {
         RegionScheduler.runSuccessBodyIfHealthy(
                 () -> ForeignMainWork.run(instance, null, () -> original.call(instance)));
+    }
+
+    /** Vanilla reports the level it ticks. The failure that surfaces there can be that of another level's island. */
+    @WrapOperation(method = "tickChildren(Ljava/util/function/BooleanSupplier;)V",
+            at = @At(value = "INVOKE",
+                    target = "Lnet/minecraft/server/level/ServerLevel;"
+                            + "fillReportDetails(Lnet/minecraft/CrashReport;)Lnet/minecraft/CrashReportCategory;"),
+            require = 0)
+    private CrashReportCategory fabrolia$reportAffectedLevel(ServerLevel level, CrashReport report,
+                                                            Operation<CrashReportCategory> original) {
+        return original.call(StopAfterFailure.affectedLevel(level), report);
+    }
+
+    @Inject(method = "constructOrExtractCrashReport", at = @At("RETURN"), require = 0)
+    private static void fabrolia$reportFailedLevel(Throwable failure, CallbackInfoReturnable<CrashReport> cir) {
+        StopAfterFailure.nameLevel(cir.getReturnValue());
     }
 
     /** A task that another mod gave to the server. */

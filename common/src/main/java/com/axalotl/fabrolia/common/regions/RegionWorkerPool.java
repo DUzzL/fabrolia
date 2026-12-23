@@ -2,6 +2,7 @@ package com.axalotl.fabrolia.common.regions;
 
 import com.axalotl.fabrolia.common.config.FabroliaConfig;
 import com.axalotl.fabrolia.scheduler.ReadyQueue;
+import net.minecraft.server.level.ServerLevel;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -81,6 +82,7 @@ public final class RegionWorkerPool {
      * which first made the parallel tick diverge from vanilla execution.
      */
     private volatile Throwable fatalFailure;
+    private volatile ServerLevel failedLevel;
     private Thread stoppingOwner;
     /**
      * An exact turn temporarily gives physical Main exclusive use of the server turn.
@@ -153,13 +155,27 @@ public final class RegionWorkerPool {
     void publishFatalFailure(Throwable failure) {
         if (failure == null) throw new NullPointerException("failure");
         synchronized (lifecycleLock) {
-            if (fatalFailure == null) fatalFailure = failure;
+            if (fatalFailure == null) select(failure);
             accepting = false;
             retainedPollWaiter = null;
             retainedParkDeadline = 0L;
             signalLifecycleWaiters();
         }
         for (Thread worker : workers) if (worker != null) LockSupport.unpark(worker);
+    }
+
+    /** Lifecycle monitor held: the generation's first failure, and the level in whose island tick it happened. */
+    private void select(Throwable failure) {
+        fatalFailure = failure;
+        if (!(Thread.currentThread() instanceof RegionWorkerThread worker)) return;
+        RegionizedServer unit = worker.unitRuntime;
+        Region region = worker.currentRegion;
+        failedLevel = unit != null ? unit.level : region != null ? region.level : null;
+    }
+
+    /** The level whose island tick failed first; null when the failure came from elsewhere. */
+    ServerLevel failedLevelOrNull() {
+        return failedLevel;
     }
 
     /** Select this pool generation's exact W without consulting stale orphan/test state. */
@@ -200,7 +216,7 @@ public final class RegionWorkerPool {
                     // The success action and fatal selection share this monitor, so
                     // no peer can install a later candidate between the throwing
                     // commit edge and publication of this exact winner.
-                    fatalFailure = thrown;
+                    select(thrown);
                     accepting = false;
                     signalLifecycleWaiters();
                     failure = thrown;
@@ -801,7 +817,7 @@ public final class RegionWorkerPool {
             failure = fatalFailure;
             if (primary != null) {
                 if (failure == null) {
-                    fatalFailure = primary;
+                    select(primary);
                     accepting = false;
                     failure = primary;
                     selectedHere = true;
@@ -813,7 +829,7 @@ public final class RegionWorkerPool {
                 IllegalStateException underflow = new IllegalStateException(
                         "exact root admission completed without entry");
                 if (failure == null) {
-                    fatalFailure = underflow;
+                    select(underflow);
                     accepting = false;
                     failure = underflow;
                     selectedHere = true;
@@ -829,7 +845,7 @@ public final class RegionWorkerPool {
                     acceptAdmissionGate(second);
                     acceptAdmissionGate(third);
                 } catch (Throwable commitFailure) {
-                    fatalFailure = commitFailure;
+                    select(commitFailure);
                     accepting = false;
                     failure = commitFailure;
                     selectedHere = true;
@@ -962,7 +978,7 @@ public final class RegionWorkerPool {
                         // Classification, first-W selection, and the lifecycle cut
                         // are one monitor action. Resume/stop cannot reopen between
                         // refusing this wrapper and closing the generation.
-                        fatalFailure = admissionFailure;
+                        select(admissionFailure);
                         accepting = false;
                         failure = admissionFailure;
                         selectedHere = true;
@@ -1962,7 +1978,7 @@ public final class RegionWorkerPool {
                                     "success-only body lost its fresh publication receipt");
                         }
                     } catch (Throwable admissionFailure) {
-                        fatalFailure = admissionFailure;
+                        select(admissionFailure);
                         accepting = false;
                         failure = admissionFailure;
                         selectedHere = true;
@@ -2333,7 +2349,7 @@ public final class RegionWorkerPool {
                     }
                 }
                 if (result != null && fatalFailure == null) {
-                    fatalFailure = result;
+                    select(result);
                     accepting = false;
                     selectedHere = true;
                 }

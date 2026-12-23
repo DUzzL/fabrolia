@@ -3971,6 +3971,13 @@ public final class RegionScheduler {
         return failure != null ? failure : orphanFatalFailure;
     }
 
+    /** The level whose island tick failed first; null when nothing failed, or the failure came from elsewhere. */
+    static ServerLevel failedLevelOrNull() {
+        RegionWorkerPool p = pool;
+        if (p == null) p = transitionPool;
+        return p == null ? null : p.failedLevelOrNull();
+    }
+
     /**
      * Accept a prepared success publication only if no generation-wide fatal
      * winner has linearized first. Unowned pool-backed commits use the exact

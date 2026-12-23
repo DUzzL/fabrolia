@@ -648,7 +648,7 @@ public abstract class ServerPlayerMixin extends Player implements
      * Exact A5 turn accounting around ServerPlayer.tick. Advancement triggers in
      * the body evaluate and award on the player's owner at fire time
      * (AdvancementBuffer.trigger), so the body's own flushDirty sends their progress
-     * in vanilla order.
+     * in vanilla order. A failure stays with vanilla's {@code guardEntityTick}, which names the player in its report.
      */
     @WrapMethod(method = "tick()V")
     private void fabrolia$accountPlayerTick(Operation<Void> original) {
@@ -658,14 +658,7 @@ public abstract class ServerPlayerMixin extends Player implements
         }
         com.axalotl.fabrolia.common.regions.AsyncIslandPlayerTicks
                 .markServerPlayerTickEntered(self);
-        Throwable failure = null;
-        try {
-            original.call();
-        } catch (Throwable bodyFailure) {
-            failure = com.axalotl.fabrolia.common.regions.RegionScheduler
-                    .publishFatalAndSelectWinner(bodyFailure);
-        }
-        if (failure != null) FailStops.<RuntimeException>rethrow(failure);
+        original.call();
     }
 
     /** Diagnostic only ({@code -Dfabrolia.debug.clockTrace}): where and when a player's doTick runs. */

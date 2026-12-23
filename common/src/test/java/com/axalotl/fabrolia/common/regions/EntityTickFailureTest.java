@@ -2,6 +2,7 @@ package com.axalotl.fabrolia.common.regions;
 
 import com.axalotl.fabrolia.common.ParallelProcessor;
 import com.axalotl.fabrolia.common.mixin.world.ServerLevelMixin;
+import com.axalotl.fabrolia.common.testsupport.TestSources;
 import com.axalotl.fabrolia.common.testsupport.TestUnsafe;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import example.foreignmod.ForeignMod;
@@ -97,6 +98,16 @@ final class EntityTickFailureTest {
         assertSame(broken, thrown.getCause());
         assertSame(thrown, RegionScheduler.workerFailureOrNull());
         assertFalse(ParallelProcessor.IN_ENTITY_TICK.get());
+    }
+
+    /** The wrapper of the player's own tick published first: the crash report did not name the player. */
+    @Test
+    void aPlayersFailureIsLeftToTheSameGuard() throws Exception {
+        String wrapper = TestSources.section(
+                TestSources.fabroliaSourceOrThrow("common/mixin/server/ServerPlayerMixin.java"),
+                "private void fabrolia$accountPlayerTick(", "\n    }\n");
+        assertTrue(wrapper.contains("original.call();"));
+        assertFalse(wrapper.contains("catch"), wrapper);
     }
 
     /** NeoForge would discard the entity that happened to tick when another island failed. */
