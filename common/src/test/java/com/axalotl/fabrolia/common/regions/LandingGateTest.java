@@ -30,7 +30,7 @@ class LandingGateTest {
         boolean blocked;
     }
 
-    private static final class FakeEnv implements LandingGate.Env {
+    static final class FakeEnv implements LandingGate.Env {
         long now = 1_000 * TICK; // On the grid.
         long step = MS;
         int wakes;

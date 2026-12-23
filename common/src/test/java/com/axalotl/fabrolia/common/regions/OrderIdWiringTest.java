@@ -126,9 +126,10 @@ class OrderIdWiringTest {
         // only with CommandState.ENABLED, which requires OrderIds.ENABLED (pinned below), and the
         // facades are no-ops without an installed gate.
         // FIX11 c3: MainClock runs only with LandingGate.ENABLED (it reads that flag).
+        // VibrationDomains asks only for the delay base, which is the tick itself without an installed gate.
         var allowed = java.util.Set.of("regions/LandingGate.java", "regions/OrderIds.java",
                 "regions/TemporalControl.java", "regions/DetectorOrderClock.java", "regions/CommandState.java",
-                "regions/MainClock.java");
+                "regions/MainClock.java", "regions/VibrationDomains.java");
         try (var files = Files.walk(src)) {
             for (Path file : files.filter(f -> f.toString().endsWith(".java")).toList()) {
                 String rel = src.relativize(file).toString().replace('\\', '/');

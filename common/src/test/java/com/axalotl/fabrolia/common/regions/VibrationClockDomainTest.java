@@ -1,5 +1,8 @@
 package com.axalotl.fabrolia.common.regions;
 
+import net.minecraft.server.level.ServerLevel;
+import net.minecraft.world.phys.Vec3;
+import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -32,6 +35,12 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * mixin path uses.
  */
 class VibrationClockDomainTest {
+
+    @BeforeAll
+    static void bootstrap() {
+        net.minecraft.SharedConstants.tryDetectVersion();
+        net.minecraft.server.Bootstrap.bootStrap();
+    }
 
     /** Statement-for-statement mirror of vanilla {@code VibrationSelector}
      *  with {@code VibrationSelectorMixin}'s wraps applied. */
@@ -114,6 +123,81 @@ class VibrationClockDomainTest {
         assertTrue(VibrationDomains.pendingIsFutureResidue(now + 1, now),
                 "a stamp the listener clock has not reached cannot have been "
                         + "produced in the listener's own timeline");
+    }
+
+    // ------------------------------------------------------------------
+    // listenerStamp — who sends the event, and when
+    // ------------------------------------------------------------------
+
+    @Test
+    void theStampFollowsTheThreadThatSendsTheEvent() throws Exception {
+        LandingGate gate = new LandingGate(new LandingGateTest.FakeEnv());
+        LandingGate.install(gate);
+        try (var f = new RegionPreparationRoutedCommandTest.Fixture(TickDomainsProductionPathTest.TestLevel.class)) {
+            Vec3 sensor = new Vec3(8, 64, 8), nowhere = new Vec3(8_000, 64, 8);
+            EpochDomain domain = f.island.domain;
+            f.runtime.regionizer().regionForGridKey(0L).domain = domain;
+            wall(f.level, 310);
+            f.island.logicalTick = 300;
+            domain.unitGameTime = 300;
+            assertEquals(300, VibrationDomains.listenerStamp(f.level, sensor), "between two units: as at the end of tick 300");
+            assertEquals(310, VibrationDomains.listenerStamp(f.level, nowhere), "Main ticks this place itself");
+            gate.beginMainFrame(true, 50_000_000L, 309L, 50_000_000L);
+            gate.beginTimerTick();
+            assertEquals(301, VibrationDomains.listenerStamp(f.level, sensor), "a scheduled function: the head of tick 301");
+            assertEquals(301, LandingGate.delayBase(300), "the base of the scheduled ticks that the same event causes");
+            assertEquals(310, VibrationDomains.listenerStamp(f.level, nowhere));
+            assertEquals(300, onWorker(null, false, f.level, sensor), "another thread at the same time");
+            gate.endTimerTick(310);
+
+            domain.unitGameTime = 301;
+            assertEquals(301, VibrationDomains.listenerStamp(f.level, sensor), "a command block whose unit waits for Main");
+            assertEquals(301, onWorker(domain, false, f.level, sensor), "the island's own unit");
+            assertEquals(300, onWorker(domain, true, f.level, sensor), "a packet at the head of that unit");
+        } finally {
+            LandingGate.uninstall(gate);
+        }
+    }
+
+    /** Vanilla: the timers of tick 301 and the sensor's ticker share one game time, so the choice waits for tick 302. */
+    @Test
+    void aScheduledFunctionsEventCompetesWithTheEventsOfItsTick() {
+        MirrorSelector sensor = new MirrorSelector();
+        sensor.addCandidate("function, far", 8.0f, 1, 301);
+        assertNull(sensor.tickListener(301), "not in the tick of the event");
+        sensor.addCandidate("piston, near", 2.0f, 1, VibrationDomains.domainNow(300, 301));
+        assertEquals("piston, near", sensor.tickListener(302), "the nearer event of the same tick wins");
+
+        sensor.addCandidate("piston of tick 302", 8.0f, 1, VibrationDomains.domainNow(301, 302));
+        sensor.addCandidate("function, near", 2.0f, 1, 303);
+        assertEquals("piston of tick 302", sensor.tickListener(303), "an event of the tick before keeps the slot");
+    }
+
+    /** Vanilla handles packets before the timers of the tick; here they come later, at the head of the island's unit. */
+    @Test
+    void aPacketOfTheTickKeepsTheSlotAgainstAScheduledFunction() {
+        MirrorSelector sensor = new MirrorSelector();
+        sensor.addCandidate("function", 2.0f, 1, 301);
+        sensor.addCandidate("step", 8.0f, 1, VibrationDomains.domainNow(300, 301) - 1);
+        assertEquals("step", sensor.tickListener(301));
+    }
+
+    private static void wall(ServerLevel level, long tick) {
+        ((TickDomainsProductionPathTest.TestLevel) level).fabricatedLevelData =
+                new TickDomainsProductionPathTest.TestLevelData(tick);
+    }
+
+    private static long onWorker(EpochDomain current, boolean packet, ServerLevel level, Vec3 pos) throws Exception {
+        long[] stamp = {Long.MIN_VALUE};
+        RegionWorkerThread worker = new RegionWorkerThread(() -> {
+            RegionWorkerThread self = (RegionWorkerThread) Thread.currentThread();
+            self.currentDomain = current;
+            self.beforeLevelTick = packet;
+            stamp[0] = VibrationDomains.listenerStamp(level, pos);
+        }, "vibration-test");
+        worker.start();
+        worker.join(5_000L);
+        return stamp[0];
     }
 
     // ------------------------------------------------------------------

@@ -45,7 +45,10 @@ import net.minecraft.world.phys.Vec3;
  * In every same-domain case the returned value equals what vanilla would have
  * stamped — the translation is a strict no-op there, byte-identical timing.
  * Cross-domain, delivery becomes "the listener's next tick", which is exactly
- * vanilla's envelope (emit during tick T → select at T+1 → travel time).
+ * vanilla's envelope (emit during tick T → select at T+1 → travel time). A
+ * scheduled function runs at the head of the tick that the island enters next,
+ * so its events carry that tick, as the scheduled ticks they cause do
+ * ({@link LandingGate#delayBase}).
  *
  * <p>Residue healing lives in {@code VibrationSelectorMixin}: a pending stamp
  * STRICTLY AHEAD of a newly computed listener-domain stamp is unreachable in
@@ -103,9 +106,9 @@ public final class VibrationDomains {
             return IslandClock.wallTime(level);
         }
         long now = domainNow(d.owner.logicalTick, d.unitGameTime);
+        if (!(Thread.currentThread() instanceof RegionWorkerThread w)) return LandingGate.delayBase(now);
         // A packet at the head of the listener's own unit comes before that tick, which then selects it.
-        return Thread.currentThread() instanceof RegionWorkerThread w && w.currentDomain == d
-                ? now - IslandClock.beforeTick() : now;
+        return w.currentDomain == d ? now - IslandClock.beforeTick() : now;
     }
 
     /**
