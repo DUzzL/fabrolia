@@ -68,6 +68,29 @@ class ChunkWriteEnqueueFenceTest {
         fence.releaseEnqueue(1L);
     }
 
+    /** A spawner that picks its next mob only calls sendBlockUpdated: no block write, no markUnsaved. */
+    @Test
+    void announcedChangeRetiresTheSealedPacketAndIsFreeOtherwise() {
+        ChunkWriteEnqueueFence fence = new ChunkWriteEnqueueFence();
+        fence.announceChange();
+        assertEquals(0L, fence.generation(), "nothing is sealed yet");
+
+        long sealed = fence.sealGeneration();
+        fence.announceChange();
+        assertFalse(fence.tryReserveEnqueue(sealed),
+                "the packet sealed before the change must not be sent any more");
+        long afterChange = fence.generation();
+        fence.announceChange();
+        fence.announceChange();
+        assertEquals(afterChange, fence.generation(), "one bump per sealed packet is enough");
+
+        long resealed = fence.sealGeneration();
+        fence.markWriteStart();
+        fence.announceChange();
+        assertEquals(resealed + 1, fence.generation(),
+                "a write that raised the generation itself needs no second bump");
+    }
+
     @Test
     void writerNeverRetainsFenceAcrossItsArbitraryBody() throws Exception {
         ChunkWriteEnqueueFence fence = new ChunkWriteEnqueueFence();

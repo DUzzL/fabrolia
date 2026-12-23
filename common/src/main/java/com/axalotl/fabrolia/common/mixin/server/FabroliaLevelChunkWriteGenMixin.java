@@ -64,6 +64,16 @@ public abstract class FabroliaLevelChunkWriteGenMixin implements FabroliaWriteGe
     }
 
     @Override
+    public long fabrolia$sealWriteGen() {
+        return fabrolia$writeFence().sealGeneration();
+    }
+
+    @Override
+    public void fabrolia$announceChange() {
+        fabrolia$writeFence().announceChange();
+    }
+
+    @Override
     public boolean fabrolia$tryReserveFullChunkEnqueue(long expectedGeneration) {
         return fabrolia$writeFence().tryReserveEnqueue(expectedGeneration);
     }

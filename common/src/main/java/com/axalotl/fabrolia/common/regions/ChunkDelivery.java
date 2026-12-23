@@ -1276,7 +1276,7 @@ public final class ChunkDelivery {
             // Ownerless / sync: main IS the executor of the global domain —
             // building here is the vanilla path (zero fence gap by
             // construction, exactly like sendNextChunks always did).
-            Entry e = new Entry(live, ((FabroliaWriteGen) live).fabrolia$writeGen(),
+            Entry e = new Entry(live, ((FabroliaWriteGen) live).fabrolia$sealWriteGen(),
                     new ClientboundLevelChunkWithLightPacket(live,
                             level.getLightEngine(), null, null),
                     island == null ? 0 : island.logicalTick, island);
@@ -1300,7 +1300,7 @@ public final class ChunkDelivery {
             boolean took = !heldByMain;
             Throwable failure = null;
             try {
-                Entry e = new Entry(live, ((FabroliaWriteGen) live).fabrolia$writeGen(),
+                Entry e = new Entry(live, ((FabroliaWriteGen) live).fabrolia$sealWriteGen(),
                         new ClientboundLevelChunkWithLightPacket(live,
                                 level.getLightEngine(), null, null),
                         island.logicalTick, island);
@@ -1372,7 +1372,7 @@ public final class ChunkDelivery {
                     // NOT by per-tick recollection through the sender
                     return;
                 }
-                Entry e = new Entry(chunk, ((FabroliaWriteGen) chunk).fabrolia$writeGen(),
+                Entry e = new Entry(chunk, ((FabroliaWriteGen) chunk).fabrolia$sealWriteGen(),
                         new ClientboundLevelChunkWithLightPacket(chunk,
                                 level.getLightEngine(), null, null),
                         island.logicalTick + 1, island); // unit runs AT L+1 (unitGameTime)

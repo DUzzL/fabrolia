@@ -52,6 +52,7 @@ import com.axalotl.fabrolia.common.utils.SpawnFutureTaker;
 import com.axalotl.fabrolia.common.regions.BlockTickPositions;
 import com.axalotl.fabrolia.common.regions.ChunkRegionKeyed;
 import com.axalotl.fabrolia.common.regions.AsyncIslandPlayerTicks;
+import com.axalotl.fabrolia.common.regions.FabroliaWriteGen;
 import com.axalotl.fabrolia.common.regions.GlobalBlockUpdateDrain;
 import com.axalotl.fabrolia.common.regions.IslandBlockUpdateAccess;
 import com.axalotl.fabrolia.common.regions.IslandRegistry;
@@ -135,6 +136,10 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
         AsyncIslandPlayerTicks.recordPredictedBlockChange(pos);
         // The same correction for a packet body Main runs under an island's claim.
         com.axalotl.fabrolia.common.regions.MainPacketBlockCorrections.record(this.level, pos);
+        if (holder != null && holder.getChunkIfPresent(ChunkStatus.FULL)
+                instanceof FabroliaWriteGen writes) {
+            writes.fabrolia$announceChange();
+        }
 
         RegionizedServer runtime = RegionScheduler.forLevel(this.level);
         if (runtime == null || !runtime.asyncActive) {

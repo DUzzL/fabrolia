@@ -38,6 +38,9 @@ public final class ChunkWriteEnqueueFence {
     private final ReentrantLock gate = new ReentrantLock(true);
     private volatile long generation;
 
+    /** Generation of the newest sealed packet; only the chunk's owner touches it. */
+    private long sealedGeneration = -1L;
+
     /** Gate-owned invariant state; only Main retains the lock across two calls. */
     private boolean enqueueReservation;
 
@@ -71,6 +74,26 @@ public final class ChunkWriteEnqueueFence {
     /** One generation bump for callers which do not wrap a larger mutation. */
     public void bump() {
         markWriteStart();
+    }
+
+    /** The generation to stamp on the packet the owner builds next. */
+    public long sealGeneration() {
+        long sealed = generation;
+        sealedGeneration = sealed;
+        return sealed;
+    }
+
+    /**
+     * The owner announces a change to the chunk's viewers. Block entities may do
+     * that without marking the chunk unsaved (a spawner that picks its next mob),
+     * and then only this call tells that the sealed packet is out of date. Every
+     * other write has raised the generation already, so the gate is entered once
+     * per seal at most.
+     */
+    public void announceChange() {
+        if (generation == sealedGeneration) {
+            markWriteStart();
+        }
     }
 
     /**

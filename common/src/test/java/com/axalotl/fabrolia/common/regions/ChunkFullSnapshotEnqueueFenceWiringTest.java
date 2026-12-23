@@ -201,6 +201,33 @@ class ChunkFullSnapshotEnqueueFenceWiringTest {
     }
 
 
+    /**
+     * BaseSpawner.setNextSpawnData changes the block entity and only calls
+     * sendBlockUpdated. Every packet build records its generation, and blockChanged
+     * retires the packet built at the current one.
+     */
+    @Test
+    void blockUpdateWithoutAChunkWriteRetiresTheSealedPacket() throws Exception {
+        ClassNode delivery = readClass(DELIVERY);
+        assertEquals(3, delivery.methods.stream().mapToInt(candidate ->
+                typeCount(candidate, Opcodes.NEW, CHUNK_PACKET)).sum());
+        assertEquals(3, delivery.methods.stream().mapToInt(candidate ->
+                        callCount(candidate, WITNESS, "fabrolia$sealWriteGen")).sum(),
+                "every packet build must record the generation it seals");
+
+        ClassNode mixin = readClass(MIXIN);
+        assertEquals(1, callCount(method(mixin, "fabrolia$sealWriteGen"), FENCE, "sealGeneration"));
+        assertEquals(1, callCount(method(mixin, "fabrolia$announceChange"), FENCE, "announceChange"));
+
+        MethodNode hook = method(readClass(
+                "com/axalotl/fabrolia/common/mixin/server/ServerChunkCacheMixin"),
+                "fabrolia$queueIslandBlockUpdate");
+        int announce = callIndex(hook, WITNESS, "fabrolia$announceChange");
+        assertTrue(announce >= 0 && announce < callIndex(hook,
+                        "com/axalotl/fabrolia/common/regions/RegionScheduler", "forLevel"),
+                "Main's own block updates must retire the packet too");
+    }
+
     @Test
     void exactRecordRetirementAndSenderLifecycleShareOneOrderedTransport()
             throws Exception {

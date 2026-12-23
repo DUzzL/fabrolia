@@ -6,6 +6,12 @@ public interface FabroliaWriteGen {
 
     void fabrolia$bumpWriteGen();
 
+    /** {@link ChunkWriteEnqueueFence#sealGeneration}. */
+    long fabrolia$sealWriteGen();
+
+    /** {@link ChunkWriteEnqueueFence#announceChange}. */
+    void fabrolia$announceChange();
+
     /** Non-blocking generation reservation immediately before transport enqueue. */
     boolean fabrolia$tryReserveFullChunkEnqueue(long expectedGeneration);
 

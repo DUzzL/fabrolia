@@ -1123,6 +1123,8 @@ class ChunkDeliveryPublicationProgressTest {
         @Override public ChunkPos getPos() { return position; }
         @Override public long fabrolia$writeGen() { return fence.generation(); }
         @Override public void fabrolia$bumpWriteGen() { fence.bump(); }
+        @Override public long fabrolia$sealWriteGen() { return fence.sealGeneration(); }
+        @Override public void fabrolia$announceChange() { fence.announceChange(); }
         @Override public boolean fabrolia$tryReserveFullChunkEnqueue(long generation) {
             return fence.tryReserveEnqueue(generation);
         }
