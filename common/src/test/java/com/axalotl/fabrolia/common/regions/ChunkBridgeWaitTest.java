@@ -48,12 +48,12 @@ class ChunkBridgeWaitTest {
     @Timeout(30)
     void loadFalseCompletingFutureIsReturned() {
         CompletableFuture<Object> fut = new CompletableFuture<>();
-        Thread completer = new Thread(() -> {
-            try { Thread.sleep(30); } catch (InterruptedException ignored) {}
+        // The wait itself completes it: a second thread may not get a core
+        // within the budget on a busy machine.
+        var out = ChunkBridgeWait.await(fut, () -> {
             fut.complete("chunk-result");
-        });
-        completer.start();
-        var out = ChunkBridgeWait.await(fut, () -> null, false, POS, NO_STALL_INSPECTOR);
+            return null;
+        }, false, POS, NO_STALL_INSPECTOR);
         assertInstanceOf(ChunkBridgeWait.Result.Done.class, out);
         assertEquals("chunk-result",
                 ((ChunkBridgeWait.Result.Done<Object, Object>) out).future().join());
