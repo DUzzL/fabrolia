@@ -724,8 +724,17 @@ public final class OrderIds {
         if (LandingGate.DETECTORS && island != null) state(island).landing.detectorSeen = island.nextDeadlineNanos;
         if (island == null) return -1;
         var detector = ((LevelAccess) level).fabrolia$levelOrder().detector;
-        // The tick fixed at admission: Main may publish while an island it does not gate runs its unit.
-        return detector.epochAt(MainClock.ENABLED ? state(island).unitTick : state(island).unit.slot);
+        return detector.epochAt(detectorSlot(island));
+    }
+
+    /** The tick fixed at admission: Main may publish while an island it does not gate runs its unit. */
+    private static long detectorSlot(IslandRegistry.PIsland island) {
+        return MainClock.ENABLED ? state(island).unitTick : state(island).unit.slot;
+    }
+
+    /** With a {@link #detectorEpoch} only: does this unit open it? */
+    public static boolean opensDetectorEpoch(ServerLevel level) {
+        return ((LevelAccess) level).fabrolia$levelOrder().detector.opensEpoch(detectorSlot(currentIsland(level)));
     }
 
     public static DetectorOrderClock.Sample detectorSample(ServerLevel level, long epoch) {

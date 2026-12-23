@@ -114,4 +114,39 @@ class DetectorOrderClockTest {
         for (int epoch = 3; epoch <= 10; epoch++) assertSame(before, clock.sample(epoch));
         assertSame(after, clock.sample(11));
     }
+
+    /** Placed or loaded in every phase of the 20 ticks, a detector updates in vanilla's ticks and in no other. */
+    @Test
+    void aDetectorWaitsForVanillasTickAfterItWasPlacedOrLoaded() {
+        var sample = new DetectorOrderClock.Sample(0, 0f, 0);
+        for (long placed = 4_000; placed < 4_020; placed++) {
+            var clock = new DetectorOrderClock();
+            for (long tick = 3_990; tick < placed; tick++) clock.publishGameTick(tick, sample);
+            long order = Long.MIN_VALUE;
+            long wall = Long.MIN_VALUE;
+            for (long tick = placed; tick < placed + 60; tick++) {
+                clock.publishGameTick(tick, sample);
+                boolean vanilla = tick % 20 == 0;
+                long memo = DetectorOrderClock.memo(clock.epochAt(tick));
+                assertEquals(vanilla, DetectorOrderClock.due(order, memo, clock.opensEpoch(tick)), "order gate, tick " + tick);
+                order = memo;
+                assertEquals(vanilla, DetectorOrderClock.due(wall, tick / 20, vanilla), "wall gate, tick " + tick);
+                wall = tick / 20;
+            }
+        }
+    }
+
+    @Test
+    void aDetectorThatMissedATickOrChangedItsGateKeepsTheBeat() {
+        // Its island did not run the tick that opened the epoch: it updates in the next one that runs.
+        assertTrue(DetectorOrderClock.due(DetectorOrderClock.memo(7), DetectorOrderClock.memo(8), false));
+        assertTrue(DetectorOrderClock.due(7, 8, false));
+        // Main's gate served it before the island's, and the other way round.
+        assertFalse(DetectorOrderClock.due(7, DetectorOrderClock.memo(7), false));
+        assertFalse(DetectorOrderClock.due(DetectorOrderClock.memo(0), 0, false));
+        assertTrue(DetectorOrderClock.due(7, DetectorOrderClock.memo(8), true));
+        assertTrue(DetectorOrderClock.due(DetectorOrderClock.memo(7), 8, true));
+        // The tick that opens an epoch runs once per detector, also when units share it.
+        assertFalse(DetectorOrderClock.due(DetectorOrderClock.memo(8), DetectorOrderClock.memo(8), true));
+    }
 }

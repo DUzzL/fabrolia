@@ -90,7 +90,9 @@ class OrderGameTickSlotTest {
         assertTrue(finish.contains("if (slot != Long.MIN_VALUE) resolver.advance(slot);"));
         String epoch = ids.substring(ids.indexOf("public static long detectorEpoch("),
                 ids.indexOf("public static DetectorOrderClock.Sample detectorSample("));
-        assertTrue(epoch.contains("epochAt(MainClock.ENABLED ? state(island).unitTick : state(island).unit.slot)"));
+        assertTrue(epoch.contains("epochAt(detectorSlot(island))"));
+        assertTrue(epoch.contains("opensEpoch(detectorSlot(currentIsland(level)))"));
+        assertTrue(epoch.contains("return MainClock.ENABLED ? state(island).unitTick : state(island).unit.slot;"));
         // A world opened after another in the same process does not inherit Main's published tick.
         String constructor = ids.substring(ids.indexOf("public OrderIds() {"), ids.indexOf("LandingGate.install(landing);"));
         assertTrue(constructor.contains("MainClock.reset();"));

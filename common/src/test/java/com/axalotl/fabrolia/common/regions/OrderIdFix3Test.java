@@ -194,6 +194,16 @@ class OrderIdFix3Test {
         assertTrue(record.indexOf("new ItemOrderPhase(") > record.indexOf("!lane.hasRoom()"));
     }
 
+    // Both gates leave the first tick of a placed or loaded detector to DetectorOrderClock.due.
+    @Test
+    void bothDetectorGatesAskWhetherTheTickOpensAnEpoch() throws Exception {
+        String order = TestSources.commonSourceWithFallback("mixin/orderid/DaylightOrderMixin.java");
+        assertTrue(order.contains("DetectorOrderClock.due(holder.fabrolia$lastDetectorEpoch(), memo,"));
+        assertTrue(order.contains("OrderIds.opensDetectorEpoch((ServerLevel) level)"));
+        String wall = TestSources.commonSourceWithFallback("mixin/world/DaylightDetectorBlockMixin.java");
+        assertTrue(wall.contains("holder.fabrolia$lastDetectorEpoch(), epoch, Math.floorMod(wall, 20L) == 0)"));
+    }
+
     // D3: a HOLD retry must not reuse a failed unit.
     @Test
     void holdRetryReplacesAFailedUnit() throws Exception {

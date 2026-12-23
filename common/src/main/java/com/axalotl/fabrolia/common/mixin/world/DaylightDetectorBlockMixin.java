@@ -22,7 +22,8 @@ import org.spongepowered.asm.mixin.injection.At;
  * daytime/weather inputs, WITHOUT synchronizing any island. Edge-triggered
  * rather than exact-match because a slow island's BE ticks can skip over the
  * boundary tick entirely; in sync mode (context clock == wall clock, ticked
- * every tick) this is byte-equivalent to vanilla's modulo. Decorative
+ * every tick) this is byte-equivalent to vanilla's modulo, also for a detector
+ * that was just placed or loaded ({@code DetectorOrderClock.due}). Decorative
  * detectors on rated islands also stop lagging their dusk/dawn switches.
  * The machine-phase half (hopper/item cadence, L ≡ W) is the opt-in
  * {@code /fabrolia regions coherence} pin — see TemporalControl.
@@ -42,13 +43,14 @@ public abstract class DaylightDetectorBlockMixin {
         // wallTime unwraps DerivedLevelData, so NETHER/END detectors get the
         // wall-epoch reference too (the earlier RawGameTime-instanceof
         // fallback silently left them on the island clock).
-        long epoch = Math.floorDiv(com.axalotl.fabrolia.common.regions.IslandClock.wallTime(sl), 20L);
+        long wall = com.axalotl.fabrolia.common.regions.IslandClock.wallTime(sl);
+        long epoch = Math.floorDiv(wall, 20L);
         var holder = (com.axalotl.fabrolia.common.regions.DetectorEpochHolder) be;
-        if (holder.fabrolia$lastDetectorEpoch() == epoch) {
-            return 1L; // not due: 1 % 20 != 0 -> vanilla gate skips
-        }
+        boolean due = com.axalotl.fabrolia.common.regions.DetectorOrderClock.due(
+                holder.fabrolia$lastDetectorEpoch(), epoch, Math.floorMod(wall, 20L) == 0);
         holder.fabrolia$setDetectorEpoch(epoch);
-        return 0L; // due: 0 % 20 == 0 -> vanilla gate fires updateSignalStrength
+        // Due: 0 % 20 == 0 -> vanilla's gate fires updateSignalStrength; 1 % 20 != 0 -> it skips.
+        return due ? 0L : 1L;
     }
 
 }

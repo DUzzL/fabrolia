@@ -27,6 +27,12 @@ public final class DetectorOrderClock {
         return current == null ? -1 : epoch(slot + current.phase);
     }
 
+    /** Is {@code slot} the one that opens its epoch, in which vanilla updates every detector? */
+    boolean opensEpoch(long slot) {
+        Live current = live;
+        return current != null && Math.floorMod(slot + current.phase, 20L) == 0;
+    }
+
     /**
      * Main publishes after vanilla advanced the world clock for its frame, and work Main does
      * in a frame reaches island units from the next slot on. Deliberate timing deviation: the
@@ -108,5 +114,16 @@ public final class DetectorOrderClock {
 
     public static long memo(long epoch) {
         return -2 - epoch; // Disjoint from normal wall epochs and the initial sentinel.
+    }
+
+    /**
+     * Is a detector due that last updated in the epoch {@code last}, now that {@code now} runs (both a
+     * {@link #memo} or a wall epoch)? One that was just placed or loaded, or that the other gate served until
+     * now, has no epoch to compare: like vanilla's, it waits for the tick that opens one.
+     */
+    public static boolean due(long last, long now, boolean opensEpoch) {
+        if (last == now) return false;
+        boolean comparable = last != Long.MIN_VALUE && (last < -1) == (now < -1);
+        return comparable || opensEpoch;
     }
 }
