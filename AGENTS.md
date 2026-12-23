@@ -189,6 +189,13 @@ Core concepts and the classes that own them:
     player and queued its entity tick on Main, which Main's ingress drain ran before the connection
     tick), no later entity tick would carry a skip: Main runs the listener tick itself, right after it
     (`d12VenueMainBodyListeners`, `d12CutMainBodyListeners`).
+    A connection has one listener tick per tick, whoever runs it. An island that cuts a turn after
+    Main's connection tick left it the listener tick hands Main both halves (without the entity tick
+    if the player's new vehicle has ticked the player since). A rider that leaves its vehicle in the
+    entity tick Main ran gets the listener tick at the landing, unless the island's pass came to the
+    player behind the vehicle. An island leaves out a listener tick that Main's connection tick ran
+    before the island admitted the player (`mainRanListenerAheadLocked`), and after a respawn the new
+    player starts with the tick after the old player's last listener tick (`noteRespawn`).
     The disconnect tick: vanilla's connection loop drops a closed connection
     before its listener tick, and `Connection.tick` drops one that closed during it, so a leaving
     player keeps its entity tick of that tick and loses the listener tick. A listener tick that runs

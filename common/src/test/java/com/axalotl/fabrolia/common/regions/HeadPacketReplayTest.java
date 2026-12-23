@@ -165,6 +165,56 @@ final class HeadPacketReplayTest {
         });
     }
 
+    /**
+     * Main's connection tick has left the player's doTick to the island when a packet of that tick (a mount,
+     * an attack on another player, a step over the border) ends the turn. Main then owes both halves.
+     */
+    @Test
+    void theDoTickMainLeftToTheIslandFollowsTheOwedBodyOfACutTurn() throws Exception {
+        long byVehicle = AsyncIslandPlayerTicks.CUT_TURNS_TICKED_BY_VEHICLE.sum();
+        assertEquals(List.of("cut", "doTick"), cutAfterTheConnectionTick(player -> {}));
+        assertEquals(byVehicle, AsyncIslandPlayerTicks.CUT_TURNS_TICKED_BY_VEHICLE.sum(), "Main runs the body");
+    }
+
+    /** The vehicle ticks after the packet that mounts the player, in the same unit, with its passenger. */
+    @Test
+    void aVehicleThatHasTickedThePlayerLeavesOnlyTheDoTick() throws Exception {
+        long byVehicle = AsyncIslandPlayerTicks.CUT_TURNS_TICKED_BY_VEHICLE.sum();
+        assertEquals(List.of("cut", "doTick"), cutAfterTheConnectionTick(player -> player.tickCount++));
+        assertEquals(byVehicle + 1L, AsyncIslandPlayerTicks.CUT_TURNS_TICKED_BY_VEHICLE.sum());
+    }
+
+    /** What runs for a player whose turn a packet ends after Main's connection tick met it on its island. */
+    private static List<String> cutAfterTheConnectionTick(java.util.function.Consumer<TestPlayer> afterTheCut)
+            throws Exception {
+        List<String> ran = java.util.Collections.synchronizedList(new ArrayList<>());
+        long queued = AsyncIslandPlayerTicks.ISLAND_LISTENERS_QUEUED.sum();
+        MainClock.publishForTest(FINISHED + 1L, 0L, 50_000_000L);
+        try {
+            atHead(f -> {
+                AsyncIslandPlayerTicks.runMainListenerTick(f.a.connection, () -> {
+                    assertEquals(0, f.a.state.owedMainEntityOrdinals, "the body comes first");
+                    ran.add("doTick");
+                });
+                assertEquals(List.of(), ran, "Main leaves the doTick to the island");
+            }, (f, unit) -> {
+                offer(f, f.a, () -> {
+                    ran.add("cut");
+                    AsyncIslandPlayerTicks.invalidateForLifecycleMutation(f.a, LifecycleMutationKind.SOFT_HANDOFF);
+                    f.a.fabrolia$bumpPlayerLifecycleEpoch();
+                });
+                unit.head();
+                afterTheCut.accept(f.a);
+                // A removed player's body is an empty one; the fixture's cannot tick.
+                set(Entity.class, f.a, "removalReason", Entity.RemovalReason.KILLED);
+            });
+        } finally {
+            MainClock.resetForTest();
+        }
+        assertEquals(queued + 1L, AsyncIslandPlayerTicks.ISLAND_LISTENERS_QUEUED.sum());
+        return ran;
+    }
+
     @Test
     void theUnitHeadReplaysThemBetweenArrivalsAndFunctionsOutsideHandlingTick() throws Exception {
         String unit = TestSources.fabroliaSourceOrThrow("common/regions/IslandTickUnit.java");
@@ -180,8 +230,17 @@ final class HeadPacketReplayTest {
 
     private interface Body { void run(Fixture f, Unit unit) throws Exception; }
 
-    /** The two players rest on the island, whose unit of the tick after {@link #FINISHED} runs {@code body}. */
+    private interface MainStep { void run(Fixture f) throws Exception; }
+
     private static void atHead(Body body) throws Exception {
+        atHead(f -> {}, body);
+    }
+
+    /**
+     * The two players rest on the island, whose unit of the tick after {@link #FINISHED} runs {@code body}.
+     * Main runs {@code before} ahead of it, and what the unit leaves to it while the fixture closes.
+     */
+    private static void atHead(MainStep before, Body body) throws Exception {
         AsyncIslandPlayerTicks.classifyAsRealPlayerForTest(TestPlayer.class);
         try (Fixture f = new Fixture()) {
             MinecraftServer server = f.level.getServer();
@@ -198,6 +257,7 @@ final class HeadPacketReplayTest {
                 }
                 f.island.logicalTick = FINISHED;
                 f.island.domain.unitGameTime = FINISHED + 1L;
+                before.run(f);
                 CompletableFuture<Void> done = new CompletableFuture<>();
                 assertTrue(f.pool.enqueueGlobal(() -> {
                     var worker = (RegionWorkerThread) Thread.currentThread();

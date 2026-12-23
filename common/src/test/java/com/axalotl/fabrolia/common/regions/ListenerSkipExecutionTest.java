@@ -17,6 +17,7 @@ import java.util.List;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
@@ -408,6 +409,121 @@ class ListenerSkipExecutionTest {
         }
         assertEquals(1, kept.lateSkips.size(), "the entity body of T+1 does not carry the doTick of T");
         assertTrue(kept.mainIngress.isEmpty());
+    }
+
+    // ---- one listener tick per connection and tick, whoever runs it ------------------------------------
+
+    /** A rider left its vehicle in the body Main ran; no island ticks the player again in this tick. */
+    @Test
+    void theListenerTickFollowsTheBodyMainRanWithTheVehicle() throws Exception {
+        AsyncIslandPlayerTicks.PlayerState rider = keep("unitEnded", island);
+        rider.mainIngressScheduled = true;
+        rider.mainBodyL = T;
+        island.logicalTick = T;
+        long lost = AsyncIslandPlayerTicks.SKIP_LOST.sum();
+        resolveAtLanding(rider);
+        assertEquals(lost, AsyncIslandPlayerTicks.SKIP_LOST.sum());
+        assertEquals(1, rider.mainIngress.size());
+        assertSame(body, accessor(rider.mainIngress.peekFirst(), "listenerTick"));
+
+        // The island's pass came to the player behind the vehicle and ran the whole turn.
+        AsyncIslandPlayerTicks.PlayerState again = keep("unitEnded", island);
+        again.mainBodyL = T;
+        again.lastIslandTurnL = T;
+        resolveAtLanding(again);
+        assertTrue(again.mainIngress.isEmpty());
+
+        // The body of another tick does not carry this one.
+        AsyncIslandPlayerTicks.PlayerState earlier = keep("unitEnded", island);
+        earlier.mainBodyL = T - 1;
+        resolveAtLanding(earlier);
+        assertTrue(earlier.mainIngress.isEmpty());
+        assertEquals(lost + 1, AsyncIslandPlayerTicks.SKIP_LOST.sum());
+    }
+
+    @Test
+    void anIslandLeavesOutTheListenerTickMainRanBeforeItAdmittedThePlayer() {
+        assertFalse(AsyncIslandPlayerTicks.mainRanListenerAheadLocked(state, T));
+        state.mainListenerL = T;
+        assertTrue(AsyncIslandPlayerTicks.mainRanListenerAheadLocked(state, T));
+        assertFalse(AsyncIslandPlayerTicks.mainRanListenerAheadLocked(state, T - 1), "a lagging island's own tick");
+        state.lastEntityOrdinalL = T;
+        assertFalse(AsyncIslandPlayerTicks.mainRanListenerAheadLocked(state, T), "Main ran both halves of T");
+        state.lastEntityOrdinalL = T - 1;
+        MainClock.resetForTest();
+        assertFalse(AsyncIslandPlayerTicks.mainRanListenerAheadLocked(state, T), "islands on the wall clock");
+    }
+
+    @Test
+    void theIslandsListenerTicksAreHandedOverOncePerTickAndToTheirConnection() throws Exception {
+        for (long l = T; l < T + 3; l++) {
+            MainClock.publishForTest(l, 0L, 50_000_000L);
+            noteIslandListener(state);
+        }
+        state.mainIngressScheduled = true;
+        appendOf(T + 1);
+        appendOf(T + 1);
+        assertEquals(1, state.mainIngress.size(), "once");
+        appendOf(T + 3);
+        assertEquals(1, state.mainIngress.size(), "Main has not come to that tick");
+        appendOf(T);
+        appendOf(T + 2);
+        assertEquals(List.of(body, body, body), listenerTicks(), "a lagging island may cut the turns of several ticks");
+
+        var other = (ServerGamePacketListenerImpl) unsafe.allocateInstance(ServerGamePacketListenerImpl.class);
+        other.player = player;
+        MainClock.publishForTest(T + 3, 0L, 50_000_000L);
+        noteIslandListener(state);
+        synchronized (state) {
+            call("appendSkippedListenerLocked", APPEND_TYPES, state, other, 0, T + 3);
+        }
+        assertEquals(3, state.mainIngress.size());
+
+        state.lastIslandTurnL = T + 4;
+        MainClock.publishForTest(T + 4, 0L, 50_000_000L);
+        noteIslandListener(state);
+        appendOf(T + 4);
+        assertEquals(3, state.mainIngress.size(), "the island had already run that turn");
+    }
+
+    @Test
+    void mainNotesTheBodyItRanAndANewPlayerStartsWithTheNextTick() throws Exception {
+        try (var f = new NestedMainCommandTaskTest.Fixture()) {
+            f.withIngressMain(() -> {
+                AsyncIslandPlayerTicks.noteMainEntityBody(f.a);
+                assertEquals(T, f.a.state.mainBodyL);
+
+                AsyncIslandPlayerTicks.noteRespawn(f.a);
+                assertEquals(Long.MIN_VALUE, f.a.state.handoffSourceL, "the connection tick is still to come");
+                f.a.state.mainListenerL = T;
+                AsyncIslandPlayerTicks.noteRespawn(f.a);
+                assertEquals(T, f.a.state.handoffSourceL, "the old player had the listener tick of T");
+                assertEquals(T, f.a.state.handoffSourceMainL);
+
+                // Queued behind the respawn packet, it is the new player's.
+                f.b.state.mainListenerL = T;
+                f.b.state.mainIngress.add(AsyncIslandPlayerTicks.InboundPacket.listenerTick(f.b.connection, () -> {}));
+                AsyncIslandPlayerTicks.noteRespawn(f.b);
+                assertEquals(Long.MIN_VALUE, f.b.state.handoffSourceL);
+                f.b.state.mainIngress.clear();
+            });
+        }
+    }
+
+    private static final Class<?>[] APPEND_TYPES = {AsyncIslandPlayerTicks.PlayerState.class,
+            ServerGamePacketListenerImpl.class, int.class, long.class};
+
+    private void appendOf(long l) throws Exception {
+        synchronized (state) {
+            call("appendSkippedListenerLocked", APPEND_TYPES, state, listener, 0, l);
+        }
+    }
+
+    private void noteIslandListener(AsyncIslandPlayerTicks.PlayerState s) throws Exception {
+        synchronized (s) {
+            call("noteIslandListenerLocked", new Class<?>[]{AsyncIslandPlayerTicks.PlayerState.class,
+                    ServerGamePacketListenerImpl.class, Runnable.class}, s, listener, body);
+        }
     }
 
     // ---- helpers -----------------------------------------------------------------------------------

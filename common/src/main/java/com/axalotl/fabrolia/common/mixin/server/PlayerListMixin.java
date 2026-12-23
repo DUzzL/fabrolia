@@ -1,5 +1,6 @@
 package com.axalotl.fabrolia.common.mixin.server;
 
+import com.axalotl.fabrolia.common.regions.AsyncIslandPlayerTicks;
 import com.axalotl.fabrolia.common.regions.IslandMainCall;
 import com.axalotl.fabrolia.common.regions.IslandRegistry;
 import com.axalotl.fabrolia.common.regions.RegionScheduler;
@@ -366,7 +367,11 @@ public abstract class PlayerListMixin {
             Operation<ServerPlayer> original) {
         return fabrolia$withPlayerLifecycleLease(
                 new net.minecraft.world.entity.Entity[]{oldPlayer},
-                () -> original.call(oldPlayer, keepEverything, reason));
+                () -> {
+                    ServerPlayer fresh = original.call(oldPlayer, keepEverything, reason);
+                    AsyncIslandPlayerTicks.noteRespawn(oldPlayer);
+                    return fresh;
+                });
     }
 
     /**

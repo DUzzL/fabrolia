@@ -485,6 +485,30 @@ public final class AsyncIslandPlayerTicks {
          * neither ({@link #lateSkipResolveAtLanding}: counted and recorded). Null or empty: none.
          */
         java.util.ArrayDeque<LateSkip> lateSkips;
+        /**
+         * State lock: Main's ticks whose connection tick found the player with its island and left the
+         * listener tick to it, bit i for tick {@code islandListenerL - i}, and the last of those
+         * bodies. When the island hands the player to Main in its unit of such a tick, it runs no
+         * listener tick of it, and no connection tick of it will come any more: Main runs it behind
+         * the entity body it then owes ({@link #appendSkippedListenerLocked}).
+         */
+        long islandListenerL = Long.MIN_VALUE;
+        long islandListenerTicks;
+        Runnable islandListenerBody;
+        ServerGamePacketListenerImpl islandListener;
+        /** State lock: the turn an island cut, until the entity body Main owes for it is queued. */
+        CutTurn cutTurn;
+        /** State lock: that queued entity body, and the player's tick count at the cut. */
+        InboundPacket cutTurnOrdinal;
+        int cutTurnTickCount;
+        /** State lock: the last tick whose entity body Main ran without an ordinal ({@link #noteMainEntityBody}). */
+        long mainBodyL = Long.MIN_VALUE;
+        /** State lock: the last tick whose listener tick Main's connection tick ran or queued itself. */
+        long mainListenerL = Long.MIN_VALUE;
+    }
+
+    /** An island handed {@code player} to Main in its unit {@code l}, before the player's turn of that tick. */
+    private record CutTurn(long l, ServerPlayer player, int tickCount) {
     }
 
     /** FIX11 c5 (item 2): a skipped listener tick of tick {@code l} kept past its wait. */
@@ -2850,6 +2874,12 @@ public final class AsyncIslandPlayerTicks {
 
     private static ListenerTurnAdmission beginListenerOutsideLoop(PlayerState state,
             ServerGamePacketListenerImpl listener, int turnTick, long unitL) {
+        synchronized (state) {
+            if (mainRanListenerAheadLocked(state, unitL)) {
+                MAIN_LISTENERS_AHEAD.increment();
+                return ListenerTurnAdmission.SKIP;
+            }
+        }
         if (!CLOSED_LISTENER_SKIP) return ListenerTurnAdmission.UNCHECKED;
         Connection connection = listenerConnectionAccess(listener).fabrolia$getConnection();
         synchronized (state) {
@@ -2879,6 +2909,37 @@ public final class AsyncIslandPlayerTicks {
             }
             CLOSED_LISTENER_SKIPS.increment();
             return ListenerTurnAdmission.SKIP;
+        }
+    }
+
+    /** Listener ticks an island left out because Main's connection tick of that tick had run them. */
+    static final LongAdder MAIN_LISTENERS_AHEAD = new LongAdder();
+
+    /**
+     * State lock, an island's turn of {@code unitL}: Main's connection tick met this player before the
+     * island admitted it (a respawn, a rider about to leave its vehicle) and ran the listener tick of
+     * {@code unitL} itself. A connection has one listener tick per tick. After an entity ordinal of that
+     * tick Main has run both halves, and a lagging island runs both once more on its own clock.
+     */
+    static boolean mainRanListenerAheadLocked(PlayerState state, long unitL) {
+        return state.mainListenerL == unitL && state.lastEntityOrdinalL != unitL && OrderIds.islandsOnMainClock();
+    }
+
+    /**
+     * Physical Main right after a respawn. When Main's connection tick of this tick has already run, it
+     * was the old player's, and the packet belongs to the next tick: vanilla handles it before that tick.
+     * The new player, whom an island could still admit in this one, starts with the next.
+     */
+    public static void noteRespawn(ServerPlayer old) {
+        if (!enabledForAsync() || physicalMain(old) != MinecraftThreadCheck.YES
+                || !(old.connection instanceof AsyncIslandListenerAccess access)) return;
+        PlayerState state = access.fabrolia$asyncIslandPlayerState();
+        if (state == null) return;
+        synchronized (state) {
+            long t = MainClock.tick();
+            if (t == Long.MIN_VALUE || state.mainListenerL != t || listenerTickQueuedLocked(state)) return;
+            state.handoffSourceL = t;
+            state.handoffSourceMainL = t;
         }
     }
 
@@ -3406,7 +3467,10 @@ public final class AsyncIslandPlayerTicks {
     /** Called from ServerPlayer.tick's inherited wrapper to authenticate the exact body. */
     public static void markServerPlayerTickEntered(ServerPlayer player) {
         TurnContext context = TURN.get();
-        if (context == null) return;
+        if (context == null) {
+            noteMainEntityBody(player);
+            return;
+        }
         if (context.player != player || context.late) {
             throw new IllegalStateException("ServerPlayer.tick entered outside its A5 early owner");
         }
@@ -3414,6 +3478,26 @@ public final class AsyncIslandPlayerTicks {
             throw new IllegalStateException("ServerPlayer.tick entered twice in one A5 turn");
         }
         context.serverPlayerTickEntered = true;
+    }
+
+    /**
+     * Main runs this entity body without an ordinal of the player's ingress: with the vehicle that
+     * carries the player, or in its global pass. A rider can leave the vehicle in that very body, which
+     * then never reaches {@code ServerPlayer.tick}, and Main's connection tick meets a player an island
+     * could admit. The island only runs a turn of that tick when its entity pass still reaches the player
+     * behind the vehicle, as vanilla's loop then ticks it again; otherwise the listener tick left to the
+     * island is Main's ({@link #queueListenerBehindMainBodyLocked}).
+     */
+    public static void noteMainEntityBody(ServerPlayer player) {
+        if (!(player instanceof AsyncIslandPlayerAccess access) || !enabledForAsync()
+                || physicalMain(player) != MinecraftThreadCheck.YES) return;
+        PlayerState state = access.fabrolia$asyncIslandPlayerState();
+        if (state == null) return;
+        long routed = IslandClock.routedOwnerTime();
+        synchronized (state) {
+            if (state.activeMainEntityFallback != null && state.mainEntityFallbackAdmitted) return;
+            state.mainBodyL = routed != -1L ? routed : unitOrMainTick();
+        }
     }
 
     public static boolean isIslandPlayerTickOf(Entity entity) {
@@ -3711,6 +3795,11 @@ public final class AsyncIslandPlayerTicks {
             RegionScheduler.runListenerTickWithMainClaim(player, () -> {
                 if (cancelDirectMainListenerTick(
                         lease.state, listener, player, lifecycle, body)) return;
+                if (lease.state != null) {
+                    synchronized (lease.state) {
+                        lease.state.mainListenerL = MainClock.tick();
+                    }
+                }
                 outcome.run(tick);
                 if (listener.player == player && (player.isPassenger() || player.isVehicle())) {
                     RideConnectionWindow.afterListener(player);
@@ -3763,6 +3852,7 @@ public final class AsyncIslandPlayerTicks {
             NetherPortalPlayerAccess.PlayerReservation nether = state.netherReservation;
             if (nether != null && nether.player == player && nether.listener == listener) {
                 enqueueMainIngressLocked(state, listener, InboundPacket.listenerTick(listener, body));
+                state.mainListenerL = MainClock.tick();
                 DIRECT_LISTENER_NETHER_QUEUED.increment();
                 if (ClockTrace.ENABLED) ClockTrace.listener(player, "netherQueuedInClaim", "MAIN");
                 return true;
@@ -3853,8 +3943,12 @@ public final class AsyncIslandPlayerTicks {
                     } else {
                         noteConnSkipLocked(state, listener, body, phase);
                     }
-                } else if (ClockTrace.ENABLED) {
-                    ClockTrace.listener(player, "islandOwned", String.valueOf(phase));
+                } else {
+                    if (phase != IslandPlayerTurnSession.Phase.DISCONNECTED && !isMainHandoffPhase(phase)
+                            && !state.mainDisconnectPending) {
+                        noteIslandListenerLocked(state, listener, body);
+                    }
+                    if (ClockTrace.ENABLED) ClockTrace.listener(player, "islandOwned", String.valueOf(phase));
                 }
                 return new MainExecutionLease(state, false);
             }
@@ -3862,6 +3956,7 @@ public final class AsyncIslandPlayerTicks {
                 if (state.lastIslandListenerPlayer != player
                         || state.lastIslandListenerServerTick != player.level().getServer().getTickCount()) {
                     enqueueMainIngressLocked(state, listener, InboundPacket.listenerTick(listener, body));
+                    state.mainListenerL = MainClock.tick();
                     if (ClockTrace.ENABLED) ClockTrace.listener(player, "netherQueued", String.valueOf(phase));
                 }
                 return new MainExecutionLease(state, false);
@@ -3902,6 +3997,7 @@ public final class AsyncIslandPlayerTicks {
                     // same FIFO boundary as packets and entity ordinals. Dropping
                     // it stalls doTick/use-item progress for mounted Main players.
                     enqueueMainIngressLocked(state, listener, InboundPacket.listenerTick(listener, body));
+                    state.mainListenerL = MainClock.tick();
                     if (state.owedHandoffListenerL == MainClock.tick()) {
                         // FIX11 c3: the owed listener tick is this queued one.
                         state.owedHandoffListenerL = Long.MIN_VALUE;
@@ -4398,6 +4494,11 @@ public final class AsyncIslandPlayerTicks {
             SKIP_LATE_OPEN.add(-state.lateSkips.size());
             state.lateSkips.clear();
         }
+        state.islandListenerL = Long.MIN_VALUE;
+        state.islandListenerBody = null;
+        state.islandListener = null;
+        state.cutTurn = null;
+        state.cutTurnOrdinal = null;
         if (!state.terminalMainCommands.isEmpty()) {
             throw new IllegalStateException(
                     "A5 listener terminalization reused a command receipt FIFO");
@@ -5550,6 +5651,12 @@ public final class AsyncIslandPlayerTicks {
                         clearConnSkipLocked(state);
                         continue;
                     }
+                    if (!timedOut && (venue == null || venue.retired || venue.logicalTick >= t)
+                            && queueListenerBehindMainBodyLocked(state, state.connSkippedListener,
+                            state.connSkippedBody, t)) {
+                        clearConnSkipLocked(state);
+                        continue;
+                    }
                     if (timedOut || venue == null || venue.retired || venue.logicalTick >= t) {
                         // The island's unit of t ended (or the bound did) with neither: FIX11 c5
                         // (item 2) keeps the listener tick armed past the wait (c4 dropped it).
@@ -6525,8 +6632,22 @@ public final class AsyncIslandPlayerTicks {
      */
     private static void appendSkippedListenerLocked(PlayerState state, ServerGamePacketListenerImpl listener,
                                                     int path) {
+        appendSkippedListenerLocked(state, listener, path, unitOrMainTick());
+    }
+
+    /** {@code l}: the tick of the entity body just queued. */
+    private static void appendSkippedListenerLocked(PlayerState state, ServerGamePacketListenerImpl listener,
+                                                    int path, long l) {
+        if (takeIslandListenerLocked(state, listener, l)) {
+            APPENDS_BY_PATH.incrementAndGet(path);
+            enqueueMainIngressLocked(state, listener, InboundPacket.listenerTick(listener, state.islandListenerBody));
+            if (isMainHandoffPhase(state.session.view().phase())) state.handoffQueuedL = l;
+            ISLAND_LISTENERS_QUEUED.increment();
+            if (ClockTrace.ENABLED) ClockTrace.listener(listener.player, "islandQueued L=" + l, "-");
+            return;
+        }
         if (state.lateSkips != null && !state.lateSkips.isEmpty()) {
-            long s = unitOrMainTick();
+            long s = l;
             for (java.util.Iterator<LateSkip> it = state.lateSkips.iterator(); it.hasNext(); ) {
                 LateSkip m = it.next();
                 if (m.l() != s || m.listener() != listener || m.body() == null) continue;
@@ -6545,7 +6666,6 @@ public final class AsyncIslandPlayerTicks {
             }
         }
         if (state.connSkippedL == Long.MIN_VALUE) return;
-        long l = unitOrMainTick();
         if (l != state.connSkippedL || state.connSkippedListener != listener || state.connSkippedBody == null) {
             return;
         }
@@ -6560,6 +6680,34 @@ public final class AsyncIslandPlayerTicks {
         }
         SKIP_RECOVERED.increment();
         if (ClockTrace.ENABLED) ClockTrace.listener(listener.player, "skipRecovered L=" + l, "-");
+    }
+
+    /** Listener ticks Main ran because an island cut the turn after Main's connection tick of the same tick. */
+    static final LongAdder ISLAND_LISTENERS_QUEUED = new LongAdder();
+    /** Entity bodies of cut turns that the player's new vehicle had already ticked. */
+    static final LongAdder CUT_TURNS_TICKED_BY_VEHICLE = new LongAdder();
+
+    /** Physical Main at its connection tick, state lock: the player's island runs this listener tick. */
+    private static void noteIslandListenerLocked(PlayerState state, ServerGamePacketListenerImpl listener,
+                                                 Runnable body) {
+        long t = MainClock.tick();
+        if (t == Long.MIN_VALUE || !OrderIds.islandsOnMainClock() || state.lastIslandTurnL == t) return;
+        long passed = state.islandListener == listener && state.islandListenerL != Long.MIN_VALUE
+                ? t - state.islandListenerL : Long.SIZE;
+        long earlier = passed >= 0L && passed < Long.SIZE ? state.islandListenerTicks << passed : 0L;
+        state.islandListenerTicks = earlier | 1L;
+        state.islandListenerL = t;
+        state.islandListenerBody = body;
+        state.islandListener = listener;
+    }
+
+    /** State lock: whether Main's connection tick of {@code l} left the listener tick to the island; once per tick. */
+    private static boolean takeIslandListenerLocked(PlayerState state, ServerGamePacketListenerImpl listener, long l) {
+        if (state.islandListenerL == Long.MIN_VALUE || state.islandListener != listener) return false;
+        long back = state.islandListenerL - l;
+        if (back < 0L || back >= Long.SIZE || (state.islandListenerTicks & 1L << back) == 0L) return false;
+        state.islandListenerTicks &= ~(1L << back);
+        return true;
     }
 
     /**
@@ -6583,9 +6731,9 @@ public final class AsyncIslandPlayerTicks {
     /**
      * FIX11 c5 (item 2), physical Main at its post-tick landing: a kept listener tick whose island
      * ended the unit of its tick without running the turn or queuing an entity body of that tick
-     * resolved neither way (dropped: {@link #SKIP_LOST}, its state in {@link #lastSkipLoss}). Its
-     * entity body did not run on Main either; whether it ran elsewhere is not known here, so Main
-     * does not run the listener tick alone.
+     * resolved neither way. Main runs it when it ran the entity body with the player's vehicle; else it
+     * is dropped ({@link #SKIP_LOST}, its state in {@link #lastSkipLoss}): whether the entity body ran
+     * elsewhere is not known here, so Main does not run the listener tick alone.
      */
     private static void lateSkipResolveAtLanding(PlayerState state) {
         if (state.lateSkips == null || state.lateSkips.isEmpty()) return;
@@ -6607,9 +6755,30 @@ public final class AsyncIslandPlayerTicks {
                 SKIP_LATE_ISLAND_RAN.increment();
                 continue;
             }
+            if (queueListenerBehindMainBodyLocked(state, m.listener(), m.body(), m.l())) {
+                SKIP_LATE_RECOVERED.increment();
+                continue;
+            }
             SKIP_LOST.increment();
             noteSkipLossLocked(state, m, venue, main);
         }
+    }
+
+    /** Listener ticks Main ran behind an entity body it had run with the player's vehicle. */
+    static final LongAdder VEHICLE_BODY_LISTENERS = new LongAdder();
+
+    /**
+     * Physical Main at its landing, state lock: the island ended its unit of {@code l} without a turn of the
+     * player, whose entity body Main had run ({@link #noteMainEntityBody}): the listener tick follows it here.
+     */
+    private static boolean queueListenerBehindMainBodyLocked(PlayerState state,
+            ServerGamePacketListenerImpl listener, Runnable body, long l) {
+        if (state.mainBodyL != l || state.mainListenerL == l || body == null || listener == null
+                || state.listenerGate != null && state.listenerGate != listener || state.mainDisconnectPending
+                || state.session.view().phase() != IslandPlayerTurnSession.Phase.MAIN) return false;
+        enqueueMainIngressLocked(state, listener, InboundPacket.listenerTick(listener, body));
+        VEHICLE_BODY_LISTENERS.increment();
+        return true;
     }
 
     /** FIX11 c5 (item 2): the most Main ticks a kept listener tick stays armed. */
@@ -6806,6 +6975,14 @@ public final class AsyncIslandPlayerTicks {
     private static InboundPacket newMainEntityOrdinalLocked(
             PlayerState state, ServerGamePacketListenerImpl listener,
             ServerPlayer player) {
+        // FIX11 c4 (item 2): every caller queues the ordinal at once; its tick lets Main's
+        // connection tick queue the listener tick of that tick behind it.
+        return newMainEntityOrdinalLocked(state, listener, player, unitOrMainTick());
+    }
+
+    private static InboundPacket newMainEntityOrdinalLocked(
+            PlayerState state, ServerGamePacketListenerImpl listener,
+            ServerPlayer player, long l) {
         if (!Thread.holdsLock(state)) {
             throw new IllegalStateException(
                     "A5 Main entity ordinal allocation without state lock");
@@ -6820,10 +6997,26 @@ public final class AsyncIslandPlayerTicks {
             throw new IllegalStateException("A5 Main entity ordinal sequence exhausted");
         }
         state.nextMainEntityOrdinal = ordinal + 1L;
-        // FIX11 c4 (item 2): every caller queues the ordinal at once; its tick lets Main's
-        // connection tick queue the listener tick of that tick behind it.
-        state.lastEntityOrdinalL = unitOrMainTick();
+        state.lastEntityOrdinalL = l;
         return InboundPacket.entityOrdinal(listener, player, ordinal);
+    }
+
+    /**
+     * State lock: queues the entity body Main owes a player after a handoff, and its listener tick.
+     * After a cut turn both belong to the island's tick, also when Main has begun the next one.
+     */
+    private static void enqueueOwedBodyLocked(PlayerState state, ServerGamePacketListenerImpl listener,
+                                              ServerPlayer player, int path) {
+        CutTurn cut = state.cutTurn;
+        state.cutTurn = null;
+        long l = cut == null ? unitOrMainTick() : cut.l();
+        InboundPacket ordinal = newMainEntityOrdinalLocked(state, listener, player, l);
+        if (cut != null && cut.player() == player) {
+            state.cutTurnOrdinal = ordinal;
+            state.cutTurnTickCount = cut.tickCount();
+        }
+        enqueueMainIngressLocked(state, listener, ordinal);
+        appendSkippedListenerLocked(state, listener, path, l);
     }
 
     private static boolean isMainEntityOrdinal(InboundPacket inbound) {
@@ -6876,9 +7069,7 @@ public final class AsyncIslandPlayerTicks {
                     "A5 deferred entity fallback lost its listener player");
         }
         state.fallbackEntityAfterHandoff = false;
-        enqueueMainIngressLocked(state, listener,
-                newMainEntityOrdinalLocked(state, listener, current));
-        appendSkippedListenerLocked(state, listener, APPEND_DEFERRED_FALLBACK);
+        enqueueOwedBodyLocked(state, listener, current, APPEND_DEFERRED_FALLBACK);
     }
 
     private static void verifyMainEntityOrdinalAccountingLocked(PlayerState state) {
@@ -6970,6 +7161,7 @@ public final class AsyncIslandPlayerTicks {
                 state, player, prepared.get(), true);
         // FIX11 c4 (item 2): an island unit handed the player over before its turn of L.
         long l = IslandClock.contextTime();
+        if (published && l != NO_UNIT_TICK) state.cutTurn = new CutTurn(l, player, player.tickCount);
         if (published && l != NO_UNIT_TICK && state.publishedCloser != null) {
             state.cutTurnCloser = state.publishedCloser;
             state.cutTurnL = l;
@@ -8885,6 +9077,16 @@ public final class AsyncIslandPlayerTicks {
                             "A5 Main entity ordinal was admitted twice");
                 }
                 state.mainEntityFallbackAdmitted = true;
+                if (active == state.cutTurnOrdinal) {
+                    state.cutTurnOrdinal = null;
+                    if (player.tickCount != state.cutTurnTickCount) {
+                        // The packets of the cut turn mounted the player, and the vehicle ticked
+                        // after them in the same unit: its passenger loop ran this body, as in
+                        // vanilla, whose entity loop skips a passenger.
+                        CUT_TURNS_TICKED_BY_VEHICLE.increment();
+                        return false;
+                    }
+                }
             }
             return admitted;
         }
@@ -9122,12 +9324,9 @@ public final class AsyncIslandPlayerTicks {
                         // same ordered E envelope used by autonomous cadence.  From
                         // here on no boolean represents an owed vanilla body.
                         try {
-                            enqueueMainIngressLocked(state, listener,
-                                    newMainEntityOrdinalLocked(
-                                            state, listener, listener.player));
                             // FIX11 c4 (item 2): a listener tick Main's connection tick of this
                             // tick skipped runs right behind this entity body.
-                            appendSkippedListenerLocked(state, listener, APPEND_FALLBACK_MARKER);
+                            enqueueOwedBodyLocked(state, listener, listener.player, APPEND_FALLBACK_MARKER);
                         } catch (Throwable cleanup) {
                             failure = publishFatalFailure(FailStops.mergeFailure(failure, cleanup));
                         }

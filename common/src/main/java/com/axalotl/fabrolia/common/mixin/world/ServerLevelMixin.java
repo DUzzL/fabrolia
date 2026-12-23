@@ -401,6 +401,9 @@ public abstract class ServerLevelMixin extends Level implements WorldGenLevel,
         // after vanilla's removed/vehicle/tick-list gates.
         com.axalotl.fabrolia.common.regions.IslandFunctionHead.entityTicked(
                 (com.axalotl.fabrolia.common.regions.FunctionPassMark) entity);
+        if (entity instanceof ServerPlayer player) {
+            com.axalotl.fabrolia.common.regions.AsyncIslandPlayerTicks.noteMainEntityBody(player);
+        }
         original.call(entity);
     }
 
