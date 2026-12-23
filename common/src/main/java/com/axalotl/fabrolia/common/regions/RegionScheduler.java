@@ -147,6 +147,7 @@ public final class RegionScheduler {
             MinecraftServer mcServer) {
         if (mcServer == null) throw new NullPointerException("mcServer");
         servicePostTickBoundary(mcServer);
+        dropRemovedLevels(mcServer);
         drainDeferredLifecycleFifo(mcServer);
     }
 
@@ -919,8 +920,7 @@ public final class RegionScheduler {
         if (!failedGeneration && clearFailure != null) FailStops.rethrow(clearFailure);
         try {
             PER_LEVEL.clear();
-            RemoteLinks.clear();
-            ForeignMainWork.clear();
+            forgetIslands();
         } catch (Throwable cleanup) {
             clearFailure = FailStops.mergeFailureCapped(clearFailure, cleanup);
         }
@@ -993,8 +993,7 @@ public final class RegionScheduler {
         }
         failure = finishQuiescedRuntime(levels, failure, false);
         PER_LEVEL.clear();
-        RemoteLinks.clear();
-        ForeignMainWork.clear();
+        forgetIslands();
         try {
             failure = ReconfigurationDeparture.forgetOpenTurns(ParallelProcessor.getServer(), failure);
             AdvancementBuffer.drainShutdownPassIfPending();
@@ -1005,10 +1004,19 @@ public final class RegionScheduler {
         return true;
     }
 
-    /** A new server in this JVM. */
+    /** What was noted about the islands of a stopped generation. */
+    private static void forgetIslands() {
+        RemoteLinks.clear();
+        ForeignMainWork.clear();
+        PlayerTickOrder.reset();
+        CommandLevelOrder.reset();
+    }
+
+    /** A new server in this JVM: nothing of the one before refuses it anything. */
     public static void forgetFinalSave() {
         finalSave = false;
         StopAfterFailure.forget();
+        FabroliaConfig.asyncFailClosedTripped = false;
     }
 
     /** {@code healthy}: transfers through a Nether portal end now. After a failure they were cancelled. */
@@ -1298,6 +1306,66 @@ public final class RegionScheduler {
 
     static RegionizedServer publishedForLevel(ServerLevel level) {
         return PER_LEVEL.get(level);
+    }
+
+    /**
+     * Physical Main, the loader's event: a mod takes {@code level} out of the running server (a dungeon or minigame
+     * dimension), or the stopped server closes it. Vanilla does not tick the level again, so its islands end before
+     * anything of it is torn down. Inside a fence they end in {@link #dropRemovedLevels}.
+     */
+    public static void onLevelUnload(ServerLevel level) {
+        RegionizedServer runtime = active ? PER_LEVEL.get(level) : null;
+        if (runtime != null) {
+            runtime.unloadAnnounced = true;
+            if (!runtime.mainHoldsAllClaims()) endIslands(runtime);
+        }
+        forgetLevel(level);
+    }
+
+    private static void endIslands(RegionizedServer runtime) {
+        // As at the level's tick head: what Main replays in the rebuild goes into the lanes of this level.
+        ServerLevel previous = mainCurrentLevel;
+        mainCurrentLevel = runtime.level;
+        try {
+            runtime.endIslands();
+            runSuccessBodyIfHealthy(() -> CrossDimArrivals.flushLevel(runtime));
+        } finally {
+            mainCurrentLevel = previous;
+        }
+    }
+
+    /**
+     * Physical Main, after the whole server tick: a level that a mod took out of the running server does not tick
+     * and leaves the memory, as in vanilla. Its runtime goes in the second tick after the removal at the earliest.
+     * The loader's event is not needed for this: not every mod fires it.
+     */
+    static void dropRemovedLevels(MinecraftServer mcServer) {
+        if (!active) return;
+        for (RegionizedServer runtime : PER_LEVEL.values()) {
+            int ticks = runtime.ticksRemoved(mcServer);
+            if (ticks == 0) continue;
+            if (ticks == 1) endIslands(runtime);
+            if (ticks == 1 || !runtime.disposable() || holdsMainWork(runtime.level)) continue;
+            runtime.regionizer().clear();
+            PER_LEVEL.remove(runtime.level, runtime);
+            if (mainCurrentLevel == runtime.level) mainCurrentLevel = null;
+            forgetLevel(runtime.level);
+        }
+    }
+
+    private static boolean holdsMainWork(ServerLevel level) {
+        for (MainSyncTask task : MAIN_SYNC) {
+            if (task.entity().level() == level) return true;
+        }
+        return false;
+    }
+
+    /** Physical Main: nothing static keeps {@code level}, which can be repeated. */
+    private static void forgetLevel(ServerLevel level) {
+        CouplingGroups.forget(level);
+        CommandLevelOrder.forget(level);
+        PlayerTickOrder.forget(level);
+        com.axalotl.fabrolia.common.parallelised.utils.ParallelSpawnHelper.onLevelUnload(level);
     }
 
     /** Queue-only pre-entity barrier of the level entity phase. */

@@ -322,6 +322,19 @@ final class CommandLevelOrder {
         }
     }
 
+    /** Main: a level is gone. The others get their order anew: a later level may take a place in the map. */
+    static void forget(ServerLevel level) {
+        PARTICIPANTS.removeIf(island -> island.domainLevel() == level);
+        ORDER.clear();
+        LEVELS.remove(levelKey(level));
+    }
+
+    /** Main, scheduler stop: every island is gone. */
+    static void reset() {
+        PARTICIPANTS.clear();
+        ORDER.clear();
+    }
+
     private static String levelKey(ServerLevel level) {
         var key = level.dimension();
         return key != null ? key.identifier().toString() : "level@" + System.identityHashCode(level);

@@ -49,12 +49,9 @@ public class FabroliaFabric extends FabroliaCommon implements ModInitializer {
         net.fabricmc.fabric.api.event.lifecycle.v1.ServerLevelEvents.LOAD.register(
                 (server, world) -> RegionScheduler.forLevel(world));
 
-        // Free the level's Rust local-cap arena handle on unload — without this the handle
-        // map retains the ServerLevel (and its native arena) forever, which matters with
-        // dynamic-dimension mods. No-op when no provider is registered.
+        // Dynamic-dimension mods: a removed level stops ticking and leaves the memory.
         net.fabricmc.fabric.api.event.lifecycle.v1.ServerLevelEvents.UNLOAD.register(
-                (server, world) -> com.axalotl.fabrolia.common.parallelised.utils
-                        .ParallelSpawnHelper.onLevelUnload(world));
+                (server, world) -> RegionScheduler.onLevelUnload(world));
 
         CommandRegistrationCallback.EVENT.register((dispatcher, _, _) -> FabroliaCommand.register(dispatcher));
 

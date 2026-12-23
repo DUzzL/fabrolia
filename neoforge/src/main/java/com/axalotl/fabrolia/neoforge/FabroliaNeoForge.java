@@ -102,7 +102,7 @@ public class FabroliaNeoForge extends FabroliaCommon {
     @SubscribeEvent
     public void onLevelUnload(LevelEvent.Unload event) {
         if (event.getLevel() instanceof net.minecraft.server.level.ServerLevel sl) {
-            com.axalotl.fabrolia.common.parallelised.utils.ParallelSpawnHelper.onLevelUnload(sl);
+            RegionScheduler.onLevelUnload(sl);
         }
     }
 }

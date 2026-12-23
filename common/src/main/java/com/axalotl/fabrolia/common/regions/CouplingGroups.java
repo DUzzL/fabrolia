@@ -64,7 +64,8 @@ public final class CouplingGroups {
     }
 
     private static void update(ServerLevel level, long pos, boolean add) {
-        LevelCommands state = COMMANDS.computeIfAbsent(level, ignored -> new LevelCommands());
+        LevelCommands state = add ? COMMANDS.computeIfAbsent(level, ignored -> new LevelCommands()) : COMMANDS.get(level);
+        if (state == null) return;
         long cell = cellOf(pos);
         boolean cellChanged;
         synchronized (state) {
@@ -81,6 +82,11 @@ public final class CouplingGroups {
             RegionizedServer rs = RegionScheduler.publishedForLevel(level);
             if (rs != null) rs.requestCouplingRebuild();
         }
+    }
+
+    /** Main: the level is gone, with its command blocks. */
+    static void forget(ServerLevel level) {
+        COMMANDS.remove(level);
     }
 
     /**

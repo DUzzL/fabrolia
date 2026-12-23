@@ -183,6 +183,8 @@ public final class RegionizedServer {
 
     public void onLevelTickStart() {
         RegionScheduler.mainCurrentLevel = level;
+        tickedSinceCheck = true;
+        unloadAnnounced = false;
         if (ClockTrace.ENABLED) ClockTrace.levelHead(level);
         if (!failClosedMarkerChecked) {
             failClosedMarkerChecked = true;
@@ -1245,14 +1247,60 @@ public final class RegionizedServer {
      */
     void prepareForSchedulerStop() {
         if (!asyncActive && !domainsIslandized) return;
-        // A unit admitted before the stop may still schedule ticks on its island's clock.
-        if (asyncActive) switchToWallUnderQuiesce();
-        islandsDirty = true;
-        rebuildIslandsIfDirty();
+        endIslands();
         if (asyncActive || domainsIslandized || mainHoldsAllClaims()) {
             throw new IllegalStateException("async level did not reach the shutdown wall-domain boundary: "
                     + level.dimension().identifier());
         }
+    }
+
+    /** Physical Main: no island of this level ticks after this, unless a level head turns them on again. */
+    void endIslands() {
+        if (!asyncActive && !domainsIslandized) return;
+        // A unit admitted before the stop may still schedule ticks on its island's clock.
+        if (asyncActive) switchToWallUnderQuiesce();
+        islandsDirty = true;
+        rebuildIslandsIfDirty();
+    }
+
+    /** Physical Main: this level had a tick head since the last {@link #ticksRemoved}. */
+    private boolean tickedSinceCheck;
+    /** Physical Main: the server had this level at a check. */
+    private boolean registered;
+    private int ticksRemoved;
+    /** Physical Main: the loader said that this level goes, and it had no tick since. */
+    boolean unloadAnnounced;
+
+    /**
+     * Physical Main, once after each server tick: for how many ticks in a row nobody ticked this level, which the
+     * server had and does not have any more. A level that a mod goes on ticking itself is not removed, and one that
+     * a mod still prepares is not either.
+     */
+    int ticksRemoved(net.minecraft.server.MinecraftServer server) {
+        boolean present = server.getLevel(level.dimension()) == level;
+        registered |= present;
+        boolean removed = registered && !present && !tickedSinceCheck;
+        tickedSinceCheck = false;
+        return ticksRemoved = removed ? ticksRemoved + 1 : 0;
+    }
+
+    /**
+     * Physical Main, for a removed level whose islands have ended: nobody needs this runtime any more. No worker
+     * runs or owes accepted work of it, and the loader said that the level goes, or it has no loaded chunk: a mod
+     * could give a paused level back to the server, and a new runtime would not know the chunks.
+     */
+    boolean disposable() {
+        for (IslandRegistry.PIsland island : islandRegistry.identitySnapshot()) {
+            if (island.unitClaim.get()) return false;
+        }
+        for (Region region : regionizer.snapshot()) {
+            if (!unloadAnnounced && region.fullChunkCount.get() != 0) return false;
+            synchronized (region.admissionLock) {
+                if (!region.queue().isEmpty() || !region.helpQueue.isEmpty() || region.hasClaimOrDoneSeal()
+                        || region.activeClaimTransactions() != 0 || region.claimRebaseClosed()) return false;
+            }
+        }
+        return true;
     }
 
     /** A2 deadline drive — DOMAIN-SCOPED liveness backstop, run by an idle

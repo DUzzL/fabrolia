@@ -157,7 +157,9 @@ public final class CommandState {
     static final LongAdder PASS_HOLDS = new LongAdder();
     static final java.util.concurrent.atomic.AtomicLong PASS_HOLD_MAX_NANOS = new java.util.concurrent.atomic.AtomicLong();
     /** Commands that keep the routed/fenced path, by reason (root or rule), for the frequency table. */
-    private static final ConcurrentHashMap<String, LongAdder> ROUTED_REASONS = new ConcurrentHashMap<>();
+    static final ConcurrentHashMap<String, LongAdder> ROUTED_REASONS = new ConcurrentHashMap<>();
+    /** A reason can contain a word of the command, so their number has no other bound. */
+    static final int MAX_ROUTED_REASONS = 256;
 
     /**
      * A parsed command: whether its shape is command state only, and what to check per run.
@@ -628,9 +630,14 @@ public final class CommandState {
         return w;
     }
 
-    private static void reject(String reason) {
+    static void reject(String reason) {
         NOT_STATE.increment();
-        ROUTED_REASONS.computeIfAbsent(reason, k -> new LongAdder()).increment();
+        LongAdder count = ROUTED_REASONS.get(reason);
+        if (count == null) {
+            String counted = ROUTED_REASONS.size() < MAX_ROUTED_REASONS ? reason : "other";
+            count = ROUTED_REASONS.computeIfAbsent(counted, k -> new LongAdder());
+        }
+        count.increment();
     }
 
     // ------------------------------------------------------------------ readers

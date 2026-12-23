@@ -843,7 +843,13 @@ public final class PlayerTickOrder {
         MAIN_PARK_YIELD_MAX_NANOS.accumulateAndGet(waited, Math::max);
     }
 
-    static void resetForTest() {
+    /** Main: a level is gone, with its islands. */
+    static void forget(ServerLevel level) {
+        OBSERVERS.removeIf(island -> island.level == level);
+    }
+
+    /** Main, scheduler stop: every island is gone, and the next world in this JVM may have an earlier game time. */
+    static void reset() {
         OBSERVERS.clear();
         PARKED.set(0);
         markedTick = Long.MIN_VALUE;

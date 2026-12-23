@@ -1751,10 +1751,8 @@ public final class NetherPortalTransfers {
 
     public static void onLevelUnload(ServerLevel level) {
         for (Transfer transfer : Set.copyOf(SOURCES.values())) {
-            if (transfer.sourceLevel == level) {
-                transfer.cancel(transfer.root instanceof ServerPlayer ? null
-                        : new IllegalStateException("accepted Nether source level unloaded"));
-            } else if (transfer.preparation.footprint().stream().anyMatch(ref -> ref.level() == level)) {
+            if (transfer.sourceLevel == level
+                    || transfer.preparation.footprint().stream().anyMatch(ref -> ref.level() == level)) {
                 transfer.cancel(null);
             }
         }

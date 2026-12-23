@@ -25,12 +25,12 @@ class PlayerTickOrderTest {
     @BeforeEach
     void enabled() {
         assumeTrue(PlayerTickOrder.ENABLED, "player order on (default)");
-        PlayerTickOrder.resetForTest();
+        PlayerTickOrder.reset();
     }
 
     @AfterEach
     void reset() {
-        PlayerTickOrder.resetForTest();
+        PlayerTickOrder.reset();
     }
 
     private static IslandRegistry.PIsland island(long id, long completed) {
