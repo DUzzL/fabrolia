@@ -79,28 +79,37 @@ public abstract class ItemEntityMixin implements SyncItemPickup.Guarded {
     /**
      * Player pickup shares the exact identity guard used by mob/hopper intake
      * and the item's tick, including a liveness recheck after waiting.
+     *
+     * <p>The item can also move out of the player's reach during that wait. An item that was not in reach before is
+     * picked up by a mod (a magnet, a tool that hands over its drops): vanilla does not ask for the distance here.
      */
     @WrapMethod(method = "playerTouch")
     private void fabrolia$syncPlayerPickup(Player player, Operation<Void> original) {
         ItemEntity self = (ItemEntity) (Object) this;
         ForeignMainWork.changes(self);
         if (self.level() instanceof ServerLevel serverLevel) {
+            boolean fromAfar = !fabrolia$inPickupReach(self, player);
             SyncItemPickup.wrap(serverLevel, self, () -> {
-                if (self.level() != player.level()) return;
-                Entity vehicle = player.getVehicle();
-                boolean mounted = player.isPassenger()
-                        && vehicle != null && !vehicle.isRemoved();
-                AABB pickupBox = mounted
-                        ? player.getBoundingBox().minmax(vehicle.getBoundingBox())
-                                .inflate(1.0D, 0.0D, 1.0D)
-                        : player.getBoundingBox().inflate(1.0D, 0.5D, 1.0D);
-                if (self.getBoundingBox().intersects(pickupBox)) {
+                if (self.level() == player.level() && (fromAfar || fabrolia$inPickupReach(self, player))) {
                     original.call(player);
                 }
             });
         } else {
             original.call(player);
         }
+    }
+
+    /** Vanilla's box in {@code Player.aiStep}. */
+    @Unique
+    private static boolean fabrolia$inPickupReach(ItemEntity item, Player player) {
+        Entity vehicle = player.getVehicle();
+        boolean mounted = player.isPassenger()
+                && vehicle != null && !vehicle.isRemoved();
+        AABB pickupBox = mounted
+                ? player.getBoundingBox().minmax(vehicle.getBoundingBox())
+                        .inflate(1.0D, 0.0D, 1.0D)
+                : player.getBoundingBox().inflate(1.0D, 0.5D, 1.0D);
+        return item.getBoundingBox().intersects(pickupBox);
     }
 
     /**
