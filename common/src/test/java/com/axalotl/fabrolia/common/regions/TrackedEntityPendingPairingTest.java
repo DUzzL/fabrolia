@@ -426,6 +426,29 @@ class TrackedEntityPendingPairingTest {
         }
     }
 
+    /** A mod takes a viewer out of a tracker and then refreshes the tracker for the whole level. */
+    @Test
+    void bulkRefreshPairsAnewWhomAnEarlierRemovalTookOut() throws Exception {
+        try (Fixture f = new Fixture()) {
+            GuardedPlayer refreshed = f.player(), removedLater = f.player();
+            field(ServerLevel.class, "players").set(f.level, List.of(refreshed, removedLater));
+            f.tracker.pairsOnlyTheUnseen = true;
+            f.tracker.viewers().add(refreshed.connection);
+            f.tracker.viewers().add(removedLater.connection);
+
+            assertTrue(f.tracker.fabrolia$queueIslandBulkPairingRefresh());
+            assertTrue(f.tracker.fabrolia$queueIslandRemoval(refreshed));
+            assertTrue(f.tracker.fabrolia$queueIslandBulkPairingRefresh(), "the refresh is staged already");
+            assertTrue(f.tracker.fabrolia$queueIslandRemoval(removedLater));
+            f.tracker.fabrolia$commitIslandPairings();
+
+            assertViewerOrder(f.tracker.removed, refreshed, removedLater);
+            assertViewerOrder(f.tracker.paired, refreshed);
+            assertEquals(Set.of(refreshed.connection), f.tracker.viewers());
+            assertFalse(f.tracker.fabrolia$hasPendingIslandPairings());
+        }
+    }
+
     private static void assertViewerOrder(List<ServerPlayer> actual, ServerPlayer... expected) {
         assertEquals(expected.length, actual.size());
         for (int i = 0; i < expected.length; i++) {
@@ -539,6 +562,8 @@ class TrackedEntityPendingPairingTest {
         final List<ServerPlayer> removed = new ArrayList<>();
         Runnable beforePairing;
         Runnable afterPairing;
+        /** As vanilla: updatePlayer pairs nobody who is in seenBy. */
+        boolean pairsOnlyTheUnseen;
         boolean retired;
 
         Tracker(Entity entity) throws Exception {
@@ -550,6 +575,7 @@ class TrackedEntityPendingPairingTest {
         }
 
         @Override public void updatePlayer(ServerPlayer player) {
+            if (pairsOnlyTheUnseen && viewers().contains(player.connection)) return;
             if (beforePairing != null) beforePairing.run();
             paired.add(player);
             viewers().add(player.connection);

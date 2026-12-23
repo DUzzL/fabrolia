@@ -207,6 +207,13 @@ public abstract class ChunkMapTrackedEntityMixin
     public synchronized boolean fabrolia$queueIslandBulkPairingRefresh() {
         if (this.fabrolia$islandTrackingState
                 == IslandTrackedEntityAccess.TRACKING_RETIRED) return false;
+        // The refresh commits before the records and passes over a viewer still in seenBy. A removal
+        // staged so far is older than this refresh, which looks at its viewer again.
+        for (var entry : this.fabrolia$pendingIslandPairings.entrySet()) {
+            if (entry.getValue().intent() == IslandPendingPairing.Intent.REMOVE) {
+                entry.setValue(entry.getValue().withIntent(IslandPendingPairing.Intent.RENEW));
+            }
+        }
         if (!this.fabrolia$pendingBulkPairingRefresh) {
             this.fabrolia$pendingBulkPairingRefresh = true;
             this.fabrolia$publishStagedMembershipWork();

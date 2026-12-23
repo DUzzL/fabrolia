@@ -689,6 +689,8 @@ class IslandEntityPairingStateModelTest {
 
         synchronized boolean stageBulkRefresh() {
             if (state == State.RETIRED) return false;
+            pending.replaceAll((viewer, staged) -> staged.intent() != Intent.REMOVE ? staged
+                    : new Pending(staged.player(), staged.listener(), Intent.RENEW));
             pendingBulkRefresh = true;
             return true;
         }
