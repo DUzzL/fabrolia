@@ -443,7 +443,7 @@ public final class AsyncIslandPlayerTicks {
          */
         MainHandoffContinuation cutTurnCloser;
         long cutTurnL = Long.MIN_VALUE;
-        /** FIX11 c4, state lock: the continuation the last direct Main handoff publication offered. */
+        /** FIX11 c4, state lock: the continuation the last direct Main handoff publication offered, until it has run. */
         MainHandoffContinuation publishedCloser;
         /**
          * FIX11 c3: Main's tick whose bodies a lifecycle handoff owes this player (see
@@ -7958,6 +7958,10 @@ public final class AsyncIslandPlayerTicks {
                     }
                     executionState = TERMINAL;
                 }
+            }
+            synchronized (state) {
+                // Nobody asks for a finished one, and its source island keeps the level in memory.
+                if (state.publishedCloser == this) state.publishedCloser = null;
             }
             if (failure == null) {
                 try {

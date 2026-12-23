@@ -876,9 +876,12 @@ final class AsyncIslandPlayerLifecycleWiringTest {
                     assertEquals(IslandPlayerTurnSession.Phase.MAIN_HANDOFF,
                             f.player.state.session.view().phase(),
                             "the close entered its handoff before Main polled anything");
+                    assertNotNull(f.player.state.publishedCloser);
                     f.drainPlayerWork();
                     assertEquals(IslandPlayerTurnSession.Phase.MAIN,
                             f.player.state.session.view().phase());
+                    assertNull(f.player.state.publishedCloser,
+                            "a finished handoff names its source island, which would keep a removed level in memory");
                     assertEquals(List.of("source E", "source L"), effects);
                 }));
             } finally {
