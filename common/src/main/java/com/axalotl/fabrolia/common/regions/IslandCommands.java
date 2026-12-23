@@ -1129,11 +1129,11 @@ public final class IslandCommands {
      * as that island's lease (Design 12 p3). Claim spins and save/topology quiesces pass false.
      */
     public static void drainRoutedBatch(boolean mayLease) {
+        requireMain("drainRoutedBatch");
         // The typed Main control task leaves fence ownership to this batch.
         // Admit its drain against W without wrapping the receipt completion
         // in a second, externally owned gameplay fence.
         RegionScheduler.runSuccessBodyIfHealthy(() -> {
-            offMainBelt("drainRoutedBatch");
             if (!ROUTED.isEmpty()) {
                 fabrolia$drainRoutedBatchEntered(mayLease);
             }
@@ -1151,8 +1151,8 @@ public final class IslandCommands {
      */
     public static void drainRoutedBatchUntil(long deadlineNanos) {
         if (ROUTED.isEmpty()) return;
+        requireMain("drainRoutedBatchUntil");
         RegionScheduler.runSuccessBodyIfHealthy(() -> {
-            offMainBelt("drainRoutedBatchUntil");
             if (!ROUTED.isEmpty()) {
                 fabrolia$drainRoutedBatchBounded(deadlineNanos);
             }
@@ -2370,22 +2370,15 @@ public final class IslandCommands {
         return ran;
     }
 
-    /** Rate limiter for the off-main misuse belts (task #25): loud, but a
-     *  regression that re-enters per-packet must not flood the log. */
-    private static volatile long lastOffMainBeltNanos;
-
-    private static void offMainBelt(String api) {
-        var srv = RegionScheduler.getServer();
-        if (srv == null || srv.isSameThread()) {
-            return;
-        }
-        long now = System.nanoTime();
-        if (now - lastOffMainBeltNanos > 1_000_000_000L) {
-            lastOffMainBeltNanos = now;
-            LOGGER.error("[async-islands] {} entered OFF-MAIN by '{}' — main-confined API "
-                    + "(MAIN_HELD/global-fence/routed-batch are main-thread structures); fix the caller",
-                    api, Thread.currentThread().getName(),
-                    new Throwable("off-main " + api + " call site"));
+    /**
+     * Main's claims, its fence and the routed batch are plain structures of the server thread. A call
+     * from any other thread fails here, before it changes one of them.
+     */
+    private static void requireMain(String api) {
+        var server = RegionScheduler.getServer();
+        if (server != null && !RegionalPlayerEntityTicksV2.isPhysicalServerThread(server)) {
+            throw new IllegalStateException(api + " entered off physical Main by '"
+                    + Thread.currentThread().getName() + "'");
         }
     }
 
@@ -2443,7 +2436,7 @@ public final class IslandCommands {
      *  spin are main-thread structures. The historical off-main caller — the
      *  interaction wraps entered on the Netty event loop BEFORE vanilla's
      *  ensureRunningOnSameThread requeue — now passes through in the mixin;
-     *  any new off-main entry is a bug and trips the belt log. */
+     *  any other off-main entry fails ({@link #requireMain}). */
     public static void mainClaim(IslandRegistry.PIsland owner) {
         mainClaim(owner, "mainClaim", null);
     }
@@ -2455,7 +2448,7 @@ public final class IslandCommands {
      * @param site names the claim in its ledger and, with {@code locks}, in the statistics of Main's waits
      */
     static boolean mainClaim(IslandRegistry.PIsland owner, String site, LockCircle.Watch locks) {
-        offMainBelt("mainClaim");
+        requireMain("mainClaim");
         CommandState.forbidInMainWindow("blocking mainClaim");
         if (mainHolds(owner) || mainFenceOwns(owner)) {
             // The claim is not reentrant: this CAS can never succeed, so the
@@ -2550,10 +2543,7 @@ public final class IslandCommands {
 
     /** {@link #tryMainClaim(IslandRegistry.PIsland)} recording {@code site} in the claim ledger. */
     public static boolean tryMainClaim(IslandRegistry.PIsland owner, String site) {
-        var server = RegionScheduler.getServer();
-        if (server != null && !RegionalPlayerEntityTicksV2.isPhysicalServerThread(server)) {
-            throw new IllegalStateException("tryMainClaim entered off physical Main");
-        }
+        requireMain("tryMainClaim");
         if (owner.retired || mainHolds(owner) || !claimWithLinked(owner, false)) {
             return false;
         }
@@ -2663,7 +2653,7 @@ public final class IslandCommands {
      *  fail-stop on that receipt; they never acknowledge, defer, replay, or skip the vanilla
      *  invocation. The routed batch gives up at its deadline and tries again later. */
     public static boolean quiesceAllExcept(IslandRegistry.PIsland except, long spinBudgetNanos) {
-        offMainBelt("quiesceAllExcept");
+        requireMain("quiesceAllExcept");
         CommandState.forbidInMainWindow("all-island fence");
         // Consume before the landing mixin can pump a separate routed drain.
         // A routed acquisition receives that drain's absolute deadline, not

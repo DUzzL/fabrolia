@@ -289,7 +289,7 @@ public final class IslandRegistry {
          *  so rate/sprint chaining yields (2026-07-14 fence-starvation fix).
          *  A COUNT, not a saved/restored flag: every waiter announces once on
          *  entry and withdraws exactly once on exit, so an interleaved scope
-         *  (nested, failed, or a belt-logged off-main one) can neither drop a
+         *  (nested or failed) can neither drop a
          *  live waiter's interest nor restore a stale one that would stop the
          *  island forever. Yield decisions read {@link #mainInterest()}. */
         private final java.util.concurrent.atomic.AtomicInteger claimWaiters =

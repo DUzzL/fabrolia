@@ -640,6 +640,35 @@ class RegionPreparationRoutedCommandTest {
         return worker;
     }
 
+    /** A mod's own thread, or an island that skipped its way to Main: neither may hold what only Main keeps. */
+    @Test
+    void mainsClaimsAndItsFenceRefuseEveryOtherThread() throws Exception {
+        try (Fixture f = new Fixture()) {
+            java.util.concurrent.ExecutorService other = java.util.concurrent.Executors.newSingleThreadExecutor();
+            try {
+                List<Runnable> entries = List.of(
+                        () -> IslandCommands.mainClaim(f.island),
+                        () -> IslandCommands.mainClaimScoped(f.island),
+                        () -> IslandCommands.tryMainClaim(f.island),
+                        () -> IslandCommands.quiesceAllExcept(null),
+                        IslandCommands::drainRoutedBatch);
+                for (Runnable entry : entries) {
+                    var failure = assertThrows(java.util.concurrent.ExecutionException.class,
+                            () -> other.submit(entry).get(2, TimeUnit.SECONDS));
+                    assertTrue(failure.getCause().getMessage().contains("entered off physical Main"),
+                            String.valueOf(failure.getCause()));
+                }
+            } finally {
+                other.shutdownNow();
+            }
+            assertNull(RegionScheduler.workerFailureOrNull(), "the caller fails, not the server");
+            assertFalse(f.island.unitClaim.get());
+            assertFalse(f.island.mainInterest(), "nothing stays announced");
+            assertTrue(IslandCommands.tryMainClaim(f.island), "the server thread claims as before");
+            IslandCommands.mainRelease(f.island);
+        }
+    }
+
     @Test
     void scopedMainClaimInheritsTheWriterWithoutWaitingOrReleasingItsIsland() throws Throwable {
         try (Fixture f = new Fixture()) {
