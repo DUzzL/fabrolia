@@ -418,7 +418,7 @@ class ListenerSkipExecutionTest {
     void theListenerTickFollowsTheBodyMainRanWithTheVehicle() throws Exception {
         AsyncIslandPlayerTicks.PlayerState rider = keep("unitEnded", island);
         rider.mainIngressScheduled = true;
-        rider.mainBodyL = T;
+        rider.mainBodies.add(T);
         island.logicalTick = T;
         long lost = AsyncIslandPlayerTicks.SKIP_LOST.sum();
         resolveAtLanding(rider);
@@ -428,23 +428,31 @@ class ListenerSkipExecutionTest {
 
         // The island's pass came to the player behind the vehicle and ran the whole turn.
         AsyncIslandPlayerTicks.PlayerState again = keep("unitEnded", island);
-        again.mainBodyL = T;
+        again.mainBodies.add(T);
         again.lastIslandTurnL = T;
         resolveAtLanding(again);
         assertTrue(again.mainIngress.isEmpty());
 
         // The body of another tick does not carry this one.
         AsyncIslandPlayerTicks.PlayerState earlier = keep("unitEnded", island);
-        earlier.mainBodyL = T - 1;
+        earlier.mainBodies.add(T - 1);
         resolveAtLanding(earlier);
         assertTrue(earlier.mainIngress.isEmpty());
         assertEquals(lost + 1, AsyncIslandPlayerTicks.SKIP_LOST.sum());
+
+        // An island that catches up brings the bodies of several ticks before Main comes to its landing.
+        AsyncIslandPlayerTicks.PlayerState behind = keep("unitEnded", island);
+        behind.mainIngressScheduled = true;
+        behind.mainBodies.add(T);
+        behind.mainBodies.add(T + 1);
+        resolveAtLanding(behind);
+        assertEquals(1, behind.mainIngress.size());
     }
 
     @Test
     void anIslandLeavesOutTheListenerTickMainRanBeforeItAdmittedThePlayer() {
         assertFalse(AsyncIslandPlayerTicks.mainRanListenerAheadLocked(state, T));
-        state.mainListenerL = T;
+        state.mainListeners.add(T);
         assertTrue(AsyncIslandPlayerTicks.mainRanListenerAheadLocked(state, T));
         assertFalse(AsyncIslandPlayerTicks.mainRanListenerAheadLocked(state, T - 1), "a lagging island's own tick");
         state.lastEntityOrdinalL = T;
@@ -452,6 +460,13 @@ class ListenerSkipExecutionTest {
         state.lastEntityOrdinalL = T - 1;
         MainClock.resetForTest();
         assertFalse(AsyncIslandPlayerTicks.mainRanListenerAheadLocked(state, T), "islands on the wall clock");
+    }
+
+    @Test
+    void anIslandThatLagsLeavesOutOneListenerTickForEachTickMainWasAhead() {
+        for (long l = T; l < T + 4; l++) state.mainListeners.add(l);
+        for (long l = T; l < T + 4; l++) assertTrue(AsyncIslandPlayerTicks.mainRanListenerAheadLocked(state, l));
+        assertFalse(AsyncIslandPlayerTicks.mainRanListenerAheadLocked(state, T + 4), "from here on it is in step");
     }
 
     @Test
@@ -491,17 +506,17 @@ class ListenerSkipExecutionTest {
         try (var f = new NestedMainCommandTaskTest.Fixture()) {
             f.withIngressMain(() -> {
                 AsyncIslandPlayerTicks.noteMainEntityBody(f.a);
-                assertEquals(T, f.a.state.mainBodyL);
+                assertTrue(f.a.state.mainBodies.contains(T));
 
                 AsyncIslandPlayerTicks.noteRespawn(f.a);
                 assertEquals(Long.MIN_VALUE, f.a.state.handoffSourceL, "the connection tick is still to come");
-                f.a.state.mainListenerL = T;
+                f.a.state.mainListeners.add(T);
                 AsyncIslandPlayerTicks.noteRespawn(f.a);
                 assertEquals(T, f.a.state.handoffSourceL, "the old player had the listener tick of T");
                 assertEquals(T, f.a.state.handoffSourceMainL);
 
                 // Queued behind the respawn packet, it is the new player's.
-                f.b.state.mainListenerL = T;
+                f.b.state.mainListeners.add(T);
                 f.b.state.mainIngress.add(AsyncIslandPlayerTicks.InboundPacket.listenerTick(f.b.connection, () -> {}));
                 AsyncIslandPlayerTicks.noteRespawn(f.b);
                 assertEquals(Long.MIN_VALUE, f.b.state.handoffSourceL);

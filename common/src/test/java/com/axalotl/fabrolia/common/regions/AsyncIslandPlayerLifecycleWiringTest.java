@@ -640,6 +640,45 @@ final class AsyncIslandPlayerLifecycleWiringTest {
         }
     }
 
+    /**
+     * The player mounts between the halves of its turn, whose listener tick then goes to Main. The vehicle ticks it
+     * once more in the same tick, as in vanilla, and brings no second listener tick.
+     */
+    @Test
+    void aVehiclesBodyBringsNoListenerTickTheTurnStillOwes() throws Exception {
+        try (Fixture f = new Fixture()) {
+            var channel = new EmbeddedChannel();
+            try {
+                f.withIngressMain(() -> withTestClock(() -> {
+                    long t = 100L;
+                    MainClock.publishForTest(t, 0L, 50_000_000L);
+                    f.bindWire(channel);
+                    TestListener listener = (TestListener) f.player.connection;
+                    var effects = new ArrayList<String>();
+                    listener.tickBody = () -> effects.add("L");
+                    AsyncIslandPlayerTicks.runMainListenerTick(listener, () -> effects.add("Main L"));
+                    f.onWorker(worker -> f.withCoordinatorClaim(worker, () -> {
+                        f.publishEarly(t);
+                        f.moveOffSource();
+                        AsyncIslandPlayerTicks.runLate(f.island);
+                    }));
+                    java.util.function.BooleanSupplier vehicle = () -> {
+                        AsyncIslandPlayerTicks.noteMainEntityBody(f.player);
+                        return true;
+                    };
+                    IslandClock.callWithRoutedOwnerTime(t, vehicle);
+                    f.drainPlayerWork();
+                    IslandClock.callWithRoutedOwnerTime(t, vehicle);
+                    IslandClock.callWithRoutedOwnerTime(t + 1, vehicle);
+                    f.drainPlayerWork();
+                    assertEquals(List.of("L"), effects);
+                }));
+            } finally {
+                channel.finishAndReleaseAll();
+            }
+        }
+    }
+
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void transferredSlotPrecedesDistinctDestinationOrdinalsAndNeverReplays(boolean advanceMain) throws Exception {

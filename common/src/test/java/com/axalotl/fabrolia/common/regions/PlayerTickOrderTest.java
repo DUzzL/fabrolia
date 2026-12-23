@@ -244,7 +244,8 @@ class PlayerTickOrderTest {
         String late = Files.readString(Path.of(
                 "src/main/java/com/axalotl/fabrolia/common/regions/AsyncIslandPlayerTicks.java"));
         int body = late.indexOf("private static boolean runOneLateBody(IslandRegistry.PIsland island)");
-        assertTrue(late.indexOf("pending.state.lastIslandTurnL = IslandClock.contextTime();", body) > body,
+        int tick = late.indexOf("long turnL = IslandClock.contextTime();", body);
+        assertTrue(tick > body && late.indexOf("pending.state.lastIslandTurnL = turnL;", tick) > tick,
                 "the late turn stamps its tick");
         int mutation = late.indexOf("static void invalidateForLifecycleMutation(");
         int owes = late.indexOf("owesCurrentTickLocked(state, turn != null && turn.player == player)", mutation);

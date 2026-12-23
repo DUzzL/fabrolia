@@ -235,6 +235,56 @@ final class HeadPacketReplayTest {
         assertEquals(byVehicle, AsyncIslandPlayerTicks.CUT_TURNS_TICKED_BY_VEHICLE.sum());
     }
 
+    /**
+     * A player mounts on an island that lags two ticks. Main's connection ticks of these ticks are over, and they
+     * had left the doTicks to the island; the bodies now come with the vehicle.
+     */
+    @Test
+    void theDoTicksLeftToALaggingIslandFollowTheBodiesOfTheVehicle() throws Exception {
+        List<String> ran = java.util.Collections.synchronizedList(new ArrayList<>());
+        try {
+            atHead(f -> {
+                for (long t = FINISHED + 1L; t <= FINISHED + 3L; t++) connectionTick(f, t, ran);
+                assertEquals(List.of(), ran, "Main leaves the doTicks to the island");
+            }, (f, unit) -> {
+                offer(f, f.a, () -> {
+                    ran.add("mount");
+                    AsyncIslandPlayerTicks.invalidateForLifecycleMutation(f.a, LifecycleMutationKind.SOFT_HANDOFF);
+                    f.a.fabrolia$bumpPlayerLifecycleEpoch();
+                });
+                unit.head();
+            }, f -> {
+                for (long l = FINISHED + 1L; l <= FINISHED + 5L; l++) {
+                    if (l > FINISHED + 3L) connectionTick(f, l, ran);
+                    IslandClock.callWithRoutedOwnerTime(l, () -> {
+                        AsyncIslandPlayerTicks.noteMainEntityBody(f.a);
+                        f.a.tickCount++;
+                        return ran.add("body");
+                    });
+                    if (l == FINISHED + 1L) {
+                        assertTrue(f.a.state.mainIngress.isEmpty(), "the owed body of the cut turn goes first");
+                    } else {
+                        assertTrue(AsyncIslandPlayerTicks.mainRanListenerAheadLocked(f.a.state, l),
+                                "the island leaves it out when its own pass still comes to the player");
+                    }
+                    do {
+                        f.runAll(List.of());
+                    } while (RegionScheduler.drainReadyMainSyncTicks());
+                }
+            });
+        } finally {
+            MainClock.resetForTest();
+        }
+        assertEquals(List.of("mount", "body", "doTick", "body", "doTick", "body", "doTick",
+                "doTick", "body", "doTick", "body"), ran, "from then on Main's connection tick brings it");
+    }
+
+    /** Main's connection tick of {@code t} comes to the player. */
+    private static void connectionTick(Fixture f, long t, List<String> ran) {
+        MainClock.publishForTest(t, 0L, 50_000_000L);
+        AsyncIslandPlayerTicks.runMainListenerTick(f.a.connection, () -> ran.add("doTick"));
+    }
+
     /** What runs for a player whose turn a packet ends after Main's connection tick met it on its island. */
     private static List<String> cutAfterTheConnectionTick(java.util.function.Consumer<TestPlayer> afterTheCut)
             throws Exception {
@@ -300,11 +350,16 @@ final class HeadPacketReplayTest {
         atHead(f -> {}, body);
     }
 
+    private static void atHead(MainStep before, Body body) throws Exception {
+        atHead(before, body, f -> {});
+    }
+
     /**
      * The two players rest on the island, whose unit of the tick after {@link #FINISHED} runs {@code body}.
-     * Main runs {@code before} ahead of it, and what the unit leaves to it while the fixture closes.
+     * Main runs {@code before} ahead of it, {@code after} behind it, and what the unit leaves to it while the
+     * fixture closes.
      */
-    private static void atHead(MainStep before, Body body) throws Exception {
+    private static void atHead(MainStep before, Body body, MainStep after) throws Exception {
         AsyncIslandPlayerTicks.classifyAsRealPlayerForTest(TestPlayer.class);
         try (Fixture f = new Fixture()) {
             MinecraftServer server = f.level.getServer();
@@ -342,6 +397,7 @@ final class HeadPacketReplayTest {
                     }
                 }));
                 done.get(10L, TimeUnit.SECONDS);
+                after.run(f);
             });
         } finally {
             AsyncIslandPlayerTicks.classifyAsRealPlayerForTest(null);
