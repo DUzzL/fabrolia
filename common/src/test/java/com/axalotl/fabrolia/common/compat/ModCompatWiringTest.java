@@ -44,6 +44,20 @@ class ModCompatWiringTest {
     }
 
     @Test
+    void theNeoForgeMetadataNamesVersionsOfEveryIncompatibleMod() throws IOException {
+        String[] entries = repoSource("neoforge/src/main/resources/META-INF/neoforge.mods.toml")
+                .split("\\[\\[dependencies\\.fabrolia]]");
+        int incompatible = 0;
+        for (String entry : entries) {
+            if (!entry.contains("type = \"incompatible\"")) continue;
+            incompatible++;
+            assertFalse(entry.contains("versionRange = \"\""),
+                    "an empty range contains no version, so the loader would accept the mod:" + entry);
+        }
+        assertEquals(3, incompatible);
+    }
+
+    @Test
     void balmsListIsReplacedOnlyWithBalmAndAfterItsOwnMixin() throws IOException {
         String gate = section(repoSource("fabric/src/main/java/com/axalotl/fabrolia/fabric/spawn/PerPlayerPlugin.java"),
                 "boolean shouldApplyMixin(", "\n    }");

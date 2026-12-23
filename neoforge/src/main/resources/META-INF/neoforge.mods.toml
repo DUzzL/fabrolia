@@ -32,14 +32,14 @@ side = "BOTH"
 [[dependencies.fabrolia]]
 modId = "moonrise"
 type = "incompatible"
-versionRange = ""
+versionRange = "(,)"
 ordering = "NONE"
 side = "BOTH"
 
 [[dependencies.fabrolia]]
 modId = "openpartiesandclaims"
 type = "incompatible"
-versionRange = ""
+versionRange = "(,)"
 ordering = "NONE"
 side = "BOTH"
 
