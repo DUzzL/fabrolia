@@ -1,39 +1,49 @@
 package com.axalotl.fabrolia.common.regions;
 
 import net.minecraft.server.level.ServerLevel;
-import net.minecraft.world.entity.boss.enderdragon.EndCrystal;
 import net.minecraft.world.level.ChunkPos;
+import net.minecraft.world.level.dimension.end.EnderDragonFight;
 
 /**
- * {@code EnderDragonFight#onCrystalDestroyed} counts the spike crystals and
- * re-phases the dragon, all on the End's central island (the island of chunk
- * 0,0, whose claim the fight tick takes). A crystal destroyed on an outer End
- * island ran it on that island's worker without the central claim, while Main
- * ticked the dragon (audit D-13). Such a call now runs later on Main under the
- * global fence; on the central island's own worker, or with the claim held, it
- * stays inline.
+ * End crystals far from the fight. {@code EnderDragonFight} counts the spike crystals, re-phases the
+ * dragon and rebuilds the exit portal, all on the End's central island (the island of chunk 0,0, whose
+ * claim the fight tick takes). A crystal that is destroyed or placed on an outer End island calls it
+ * from there, beside the central island's own tick (audit D-13). Such a call runs later on Main under
+ * the global fence; on the central island's own worker, or with the claim held, it stays inline.
  */
 public final class DragonCrystalRouting {
     private DragonCrystalRouting() {}
 
-    public static void onCrystalDestroyed(ServerLevel level, EndCrystal crystal, Runnable body) {
+    public static void onCrystalDestroyed(ServerLevel level, Runnable body) {
+        if (ownsCentral(level)) body.run();
+        else runLater("end crystal destroyed outside the central island", body);
+    }
+
+    /**
+     * True if the respawn starts over later on Main: this thread may not rebuild the exit portal. The
+     * fight then checks its crystals again. False: the caller goes on itself.
+     */
+    public static boolean deferRespawn(ServerLevel level, EnderDragonFight fight) {
+        if (ownsCentral(level)) return false;
+        runLater("dragon respawn from outside the central island", fight::tryRespawn);
+        return true;
+    }
+
+    private static boolean ownsCentral(ServerLevel level) {
         RegionizedServer rs = RegionScheduler.forLevel(level);
         if (rs == null || !rs.asyncActive || rs.currentThreadHoldsAllClaims()
                 || IslandCommands.fenceWindowHeld()) {
-            body.run();
-            return;
+            return true;
         }
         IslandRegistry.PIsland central = rs.islandOwnerOfChunk(ChunkPos.pack(0, 0));
         if (Thread.currentThread() instanceof RegionWorkerThread) {
-            if (central != null && rs.islandOwnerOfChunk(crystal.chunkPosition().pack()) == central) {
-                body.run();
-                return;
-            }
-        } else if (central == null || IslandCommands.mainHolds(central)) {
-            body.run();
-            return;
+            return central != null && IslandMainCall.runningIsland() == central;
         }
-        RegionScheduler.enqueueMainOnlyLater(() -> AsyncIslandPlayerTicks.runFencedMainMutation(
-                "end crystal destroyed outside the central island", body));
+        return central == null || IslandCommands.mainHolds(central);
+    }
+
+    private static void runLater(String operation, Runnable body) {
+        RegionScheduler.enqueueMainOnlyLater(
+                () -> AsyncIslandPlayerTicks.runFencedMainMutation(operation, body));
     }
 }

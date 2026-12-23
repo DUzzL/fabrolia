@@ -1,5 +1,6 @@
 package com.axalotl.fabrolia.common.mixin.world;
 
+import com.axalotl.fabrolia.common.regions.DragonCrystalRouting;
 import com.axalotl.fabrolia.common.regions.IslandCommands;
 import com.axalotl.fabrolia.common.regions.IslandRegistry;
 import com.axalotl.fabrolia.common.regions.RegionScheduler;
@@ -7,12 +8,18 @@ import com.axalotl.fabrolia.common.regions.RegionizedServer;
 import com.axalotl.fabrolia.common.regions.FailStops;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
+import net.minecraft.core.BlockPos;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.world.entity.boss.enderdragon.EndCrystal;
 import net.minecraft.world.level.ChunkPos;
+import net.minecraft.world.level.dimension.end.DragonRespawnStage;
 import net.minecraft.world.level.dimension.end.EnderDragonFight;
+import org.jspecify.annotations.Nullable;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
+
+import java.util.List;
 
 /** Production audit — same class as RaidTickMixin: the dragon fight ticks on
  *  MAIN and mutates the dragon/crystals/portal owned by the End's central
@@ -22,6 +29,9 @@ import org.spongepowered.asm.mixin.Shadow;
 public abstract class DragonFightTickMixin {
 
     @Shadow @Final private ServerLevel level;
+    @Shadow private boolean dragonKilled;
+    @Shadow private @Nullable BlockPos exitPortalLocation;
+    @Shadow private @Nullable DragonRespawnStage respawnStage;
 
     @WrapMethod(method = "tick")
     private void fabrolia$ownerSafeFightTick(Operation<Void> original) {
@@ -64,10 +74,30 @@ public abstract class DragonFightTickMixin {
 
     /** A crystal destroyed outside the central island: see DragonCrystalRouting (audit D-13). */
     @WrapMethod(method = "onCrystalDestroyed")
-    private void fabrolia$crystalOnCentralOwner(net.minecraft.world.entity.boss.enderdragon.EndCrystal crystal,
+    private void fabrolia$crystalOnCentralOwner(EndCrystal crystal,
                                                 net.minecraft.world.damagesource.DamageSource source,
                                                 Operation<Void> original) {
-        com.axalotl.fabrolia.common.regions.DragonCrystalRouting.onCrystalDestroyed(
-                this.level, crystal, () -> original.call(crystal, source));
+        DragonCrystalRouting.onCrystalDestroyed(this.level, () -> original.call(crystal, source));
+    }
+
+    /**
+     * Vanilla looks for the crystals of the exit portal after each crystal that is placed anywhere in
+     * The End. Only the respawn itself changes the central island, so only that waits for its claim.
+     */
+    @WrapMethod(method = "respawnDragon")
+    private void fabrolia$respawnOnCentralOwner(List<EndCrystal> crystals, Operation<Void> original) {
+        if (!DragonCrystalRouting.deferRespawn(this.level, (EnderDragonFight) (Object) this)) {
+            original.call(crystals);
+        }
+    }
+
+    /** A fight without a known exit portal (an old world) searches it first, and may build one. */
+    @WrapMethod(method = "tryRespawn")
+    private void fabrolia$findPortalOnCentralOwner(Operation<Void> original) {
+        if (this.exitPortalLocation == null && this.dragonKilled && this.respawnStage == null
+                && DragonCrystalRouting.deferRespawn(this.level, (EnderDragonFight) (Object) this)) {
+            return;
+        }
+        original.call();
     }
 }
