@@ -46,7 +46,18 @@ public abstract class PlayerListFunctionSnapshotMixin {
 
     @Shadow @Final private List<ServerPlayer> players;
 
-    @Inject(method = {"placeNewPlayer", "remove"}, at = @At("RETURN"))
+    /**
+     * At vanilla's last step of a login. What follows (NeoForge's and Fabric API's first attachments of the
+     * server, the join events) reads values that islands change: either it reads the new one, or the island
+     * already finds the player here.
+     */
+    @Inject(method = "placeNewPlayer", at = @At(value = "INVOKE",
+            target = "Lnet/minecraft/server/network/ServerGamePacketListenerImpl;resumeFlushing()V"))
+    private void fabrolia$publishJoinedPlayer(CallbackInfo ci) {
+        FunctionPlayerSnapshot.publish(this.players);
+    }
+
+    @Inject(method = "remove", at = @At("RETURN"))
     private void fabrolia$publishPlayers(CallbackInfo ci) {
         FunctionPlayerSnapshot.publish(this.players);
     }

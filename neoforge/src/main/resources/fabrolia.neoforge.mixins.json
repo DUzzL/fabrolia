@@ -4,6 +4,8 @@
   "package": "com.axalotl.fabrolia.neoforge.mixin",
   "compatibilityLevel": "JAVA_25",
   "mixins": [
+    "attachment.AttachmentHolderMixin",
+    "attachment.AttachmentSyncMixin",
     "event.MinecraftServerMixin",
     "server.ServerLevelSleepClockMixin",
     "server.ServerStopRuntimeMixin",

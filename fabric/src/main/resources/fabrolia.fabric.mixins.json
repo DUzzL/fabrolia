@@ -5,6 +5,8 @@
   "plugin": "com.axalotl.fabrolia.fabric.spawn.PerPlayerPlugin",
   "compatibilityLevel": "JAVA_25",
   "mixins": [
+    "attachment.GlobalAttachmentsImplMixin",
+    "attachment.SharedAttachmentTargetsMixin",
     "balm.BalmLevelMixin",
     "event.ArrayBackedEventMixin",
     "server.ServerLevelSleepClockMixin",

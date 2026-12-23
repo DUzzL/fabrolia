@@ -167,6 +167,30 @@ final class WorkerBroadcastSnapshotTest {
         assertTrue(node.methods.stream().anyMatch(m -> m.name.equals("broadcastSystemToTeam")));
     }
 
+    /**
+     * Both loaders send a joining player the attachments of the server after vanilla's last login step. Islands
+     * must find the player before that, or a change in between reaches it neither way.
+     */
+    @Test
+    void aJoinedPlayerIsPublishedAtVanillasLastLoginStep() throws Exception {
+        ClassNode node = new ClassNode();
+        try (var input = PlayerList.class.getResourceAsStream("PlayerList.class")) {
+            new ClassReader(input.readAllBytes()).accept(node, 0);
+        }
+        var login = node.methods.stream().filter(m -> m.name.equals("placeNewPlayer")).findFirst().orElseThrow();
+        org.objectweb.asm.tree.MethodInsnNode last = null;
+        for (var instruction : login.instructions) {
+            if (instruction instanceof org.objectweb.asm.tree.MethodInsnNode call) last = call;
+        }
+        String step = "L" + last.owner + ";" + last.name + last.desc;
+        assertEquals("Lnet/minecraft/server/network/ServerGamePacketListenerImpl;resumeFlushing()V", step);
+        assertTrue(com.axalotl.fabrolia.common.testsupport.TestSources.repoSource("common/src/main/java/com/axalotl/"
+                + "fabrolia/common/mixin/commands/PlayerListFunctionSnapshotMixin.java").contains(
+                "@Inject(method = \"placeNewPlayer\", at = @At(value = \"INVOKE\",\n            target = \"" + step + "\"))\n"
+                        + "    private void fabrolia$publishJoinedPlayer(CallbackInfo ci) {\n"
+                        + "        FunctionPlayerSnapshot.publish(this.players);"));
+    }
+
     @SuppressWarnings("unchecked")
     private static Object pinned(Supplier<Object> body) {
         try {
