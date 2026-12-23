@@ -4991,19 +4991,53 @@ public final class AsyncIslandPlayerTicks {
                 + ", failures=" + FAILURES.sum();
     }
 
-    /** An island session still owns a player between turns (the frozen-server handoff's trigger). */
-    static boolean anyIslandOwnsPlayer() {
-        for (RegionizedServer rs : RegionScheduler.allAsync()) {
-            for (IslandRegistry.PIsland island : rs.islandRegistry.islands()) {
-                for (PlayerState state : island.playerStates) {
-                    synchronized (state) {
-                        if (state.session.view().phase() == IslandPlayerTurnSession.Phase.ISLAND_READY
-                                && !state.mainDisconnectPending) return true;
-                    }
-                }
+    /**
+     * An island session still owns a player between turns (the frozen-server handoff's trigger). The
+     * players are asked, not the live islands: a merge can have retired the island that owns one.
+     */
+    static boolean anyIslandOwnsPlayer(MinecraftServer server) {
+        for (ServerPlayer player : server.getPlayerList().getPlayers()) {
+            PlayerState state = player instanceof AsyncIslandPlayerAccess ? state(player) : null;
+            if (state == null) continue;
+            synchronized (state) {
+                if (state.session.view().phase() == IslandPlayerTurnSession.Phase.ISLAND_READY
+                        && !state.mainDisconnectPending) return true;
             }
         }
         return false;
+    }
+
+    /**
+     * Hands every player that an island of {@code rs} owns to Main, which holds the claims. A merge retires
+     * an island and leaves its players to the next unit of the surviving one: until that ran, only the
+     * players themselves still lead to their owner.
+     */
+    static void clearIslands(RegionizedServer rs) {
+        for (IslandRegistry.PIsland island : rs.islandRegistry.islands()) clearIsland(island);
+        for (ServerPlayer player : rs.level.getServer().getPlayerList().getPlayers()) {
+            PlayerState state = player instanceof AsyncIslandPlayerAccess ? state(player) : null;
+            IslandRegistry.PIsland owner = state == null ? null : state.listedIsland;
+            if (owner != null && owner.retired && owner.level == rs.level) clearIsland(owner);
+        }
+    }
+
+    /**
+     * Physical Main at the head of a frozen tick, after {@link #clearIslands}: ends the handoffs now, with the
+     * packets they held, so that Main has each player before the tick's bodies as in vanilla. From the task
+     * queue they would end after the tick, and its listener tick would be lost.
+     */
+    static void landFrozenHandoffs(MinecraftServer server) {
+        java.util.ArrayList<PlayerState> landed = new java.util.ArrayList<>();
+        for (ServerPlayer player : server.getPlayerList().getPlayers().toArray(new ServerPlayer[0])) {
+            PlayerState state = player instanceof AsyncIslandPlayerAccess ? state(player) : null;
+            if (state == null) continue;
+            MainHandoffContinuation closer;
+            synchronized (state) {
+                closer = isMainHandoffPhase(state.session.view().phase()) ? state.publishedCloser : null;
+            }
+            if (closer != null && closer.landEarly(PlayerTickOrder.WAIT_NANOS)) landed.add(state);
+        }
+        runQueuedIngress(landed);
     }
 
     /** Invalidate cached ownership after an async collapse or explicit gate-off fence. */
@@ -6573,13 +6607,37 @@ public final class AsyncIslandPlayerTicks {
             if (!state.mainDisconnectPending && (sourceServedCurrentOrdinalLocked(state)
                     || handoffOwnsCurrentEntityOrdinalLocked(state)
                     || mainHasEntityBodyOfTickLocked(state, MainClock.tick()))) return true;
-            IslandPlayerTurnSession.View view = state.session.view();
-            if (view.owner() == null && !isMainHandoffPhase(view.phase())
-                    && !state.mainDisconnectPending && !state.mainIngressHandlerActive
-                    && state.owedMainEntityOrdinals == 0
-                    && (state.mainIngress.isEmpty() || !listenerTickQueuedLocked(state))) return false;
+            if (nothingPrecedesMainBodyLocked(state)) return false;
         }
         return markMainFallback(player, true, "global pass before handoff");
+    }
+
+    /**
+     * {@link #deferGlobalPassPlayerTick} for Main's pass over a frozen level. Game time stands still there, so
+     * what a player's state records of "this tick" belongs to the last running one, whose bodies are over: it
+     * must not swallow the body of a frozen tick, which is another one.
+     */
+    static boolean deferFrozenPassPlayerTick(ServerPlayer player) {
+        if (!(player instanceof AsyncIslandPlayerAccess) || !enabledForAsync()) return false;
+        ServerGamePacketListenerImpl listener = player.connection;
+        if (listener == null || listener.player != player) return false;
+        PlayerState state = state(player);
+        synchronized (state) {
+            state.owedHandoffEntityL = Long.MIN_VALUE;
+            state.handoffSourceL = Long.MIN_VALUE;
+            state.handoffSourceMainL = Long.MIN_VALUE;
+            if (nothingPrecedesMainBodyLocked(state)) return false;
+        }
+        return markMainFallback(player, true, "frozen pass before handoff");
+    }
+
+    /** State lock: Main owns the player, and no earlier body or listener tick of the player is still queued. */
+    private static boolean nothingPrecedesMainBodyLocked(PlayerState state) {
+        IslandPlayerTurnSession.View view = state.session.view();
+        return view.owner() == null && !isMainHandoffPhase(view.phase())
+                && !state.mainDisconnectPending && !state.mainIngressHandlerActive
+                && state.owedMainEntityOrdinals == 0
+                && (state.mainIngress.isEmpty() || !listenerTickQueuedLocked(state));
     }
 
     /**

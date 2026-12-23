@@ -26,10 +26,22 @@ class FrozenServerWiringTest {
         String handOff = section(v2, "public static void handOffPlayersWhileFrozen(",
                 "private static void quiesceIslandsAndClear(");
         int frozen = handOff.indexOf("server.tickRateManager().isFrozen()");
-        int owned = handOff.indexOf("AsyncIslandPlayerTicks.anyIslandOwnsPlayer()", frozen);
+        int owned = handOff.indexOf("AsyncIslandPlayerTicks.anyIslandOwnsPlayer(server)", frozen);
         int clear = handOff.indexOf("quiesceIslandsAndClear(server, true, () -> {});", owned);
-        assertTrue(frozen > 0 && owned > frozen && clear > owned,
-                "a frozen server hands the island-owned players to Main through the gate's quiesced clear");
+        int land = handOff.indexOf("AsyncIslandPlayerTicks.landFrozenHandoffs(server);", clear);
+        assertTrue(frozen > 0 && owned > frozen && clear > owned && land > clear,
+                "a frozen server hands the island-owned players to Main through the gate's quiesced clear"
+                        + " and has them before the tick's bodies");
+
+        String rs = commonRegionsSource("RegionizedServer.java");
+        String pass = section(rs, "public void tickGlobalEntitiesInVanillaOrder(", "void tickWhileFrozen(");
+        int gate = pass.indexOf("boolean frozen = asyncActive && !level.tickRateManager().runsNormally();");
+        int empty = pass.indexOf("if (!frozen && !hasGlobalDomainEntities()) return;", gate);
+        int list = pass.indexOf("for (Entity entity : snapshot) {", empty);
+        int tick = pass.indexOf("tickWhileFrozen(entity, consumer);", list);
+        int region = pass.indexOf("fabrolia$getRegionKey()", tick);
+        assertTrue(gate > 0 && empty > gate && list > empty && tick > list && region > tick,
+                "without units Main walks vanilla's whole list, islands included");
         String setEnabled = section(v2, "public static boolean setEnabled(", "public static void handOffPlayersWhileFrozen(");
         assertTrue(setEnabled.contains("quiesceIslandsAndClear(server, !value, () -> enabled = value);"),
                 "the operator gate and the freeze share one transition");

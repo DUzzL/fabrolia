@@ -417,6 +417,87 @@ final class AsyncIslandPlayerLifecycleWiringTest {
         }
     }
 
+    /** /tick freeze right after a merge: the island that owns the player is retired and in no list of live ones. */
+    @Test
+    void frozenServerTakesAPlayerWhoseIslandAMergeRetired() throws Exception {
+        try (Fixture f = new Fixture()) {
+            f.withIngressMain(() -> {
+                exposeAtStop(f.level.getServer(), List.of(f.player), List.of());
+                var state = f.player.state;
+                state.listenerGate = f.player.connection;
+                state.listedIsland = f.island;
+                f.island.playerStates.add(state);
+                f.runtime.islandRegistry.applyRebuildCells(List.of(), 0L);
+                f.island.retired = true;
+                assertFalse(f.runtime.islandRegistry.islands().contains(f.island));
+
+                assertTrue(AsyncIslandPlayerTicks.anyIslandOwnsPlayer(f.level.getServer()));
+                AsyncIslandPlayerTicks.clearIslands(f.runtime);
+                assertEquals(IslandPlayerTurnSession.Phase.MAIN_HANDOFF, state.session.view().phase());
+
+                AsyncIslandPlayerTicks.landFrozenHandoffs(f.level.getServer());
+                assertEquals(IslandPlayerTurnSession.Phase.MAIN, state.session.view().phase(),
+                        "Main has the player before the bodies of the frozen tick");
+                assertFalse(AsyncIslandPlayerTicks.anyIslandOwnsPlayer(f.level.getServer()));
+                f.drainPlayerWork();
+            });
+        }
+    }
+
+    /** Game time stands still while frozen: every such tick is one of its own, not the last running one again. */
+    @Test
+    void everyFrozenTickHasItsOwnEntityBody() throws Exception {
+        try (Fixture f = new Fixture()) {
+            f.withIngressMain(() -> withTestClock(() -> {
+                f.finishSessionOnMain(f.owner);
+                MainClock.publishForTest(42L, 0L, 50_000_000L);
+                var state = f.player.state;
+                for (int tick = 0; tick < 3; tick++) {
+                    state.handoffSourceL = state.handoffSourceMainL = state.lastEntityOrdinalL = 42L;
+                    state.owedHandoffEntityL = 42L;
+                    assertTrue(AsyncIslandPlayerTicks.deferGlobalPassPlayerTick(f.player),
+                            "in a running tick 42 this body has been served");
+                    assertFalse(AsyncIslandPlayerTicks.deferFrozenPassPlayerTick(f.player));
+                }
+
+                f.enqueueIngress(InboundPacket.listenerTick(f.player.connection, () -> {}));
+                state.owedHandoffEntityL = 42L;
+                assertTrue(AsyncIslandPlayerTicks.deferFrozenPassPlayerTick(f.player));
+                assertEquals(List.of(false, true),
+                        state.mainIngress.stream().map(InboundPacket::entityOrdinal).toList(),
+                        "the body follows the listener tick that is still queued");
+                state.mainIngress.clear();
+                state.owedMainEntityOrdinals = 0;
+            }));
+        }
+    }
+
+    @Test
+    void frozenPassRunsWhatKeepsTickingUnderItsIslandsClaim() throws Exception {
+        try (Fixture f = new Fixture()) {
+            f.withIngressMain(() -> {
+                f.finishSessionOnMain(f.owner);
+                var rate = new net.minecraft.world.TickRateManager();
+                rate.setFrozen(true);
+                rate.tick();
+                f.level.rate = rate;
+                var item = (net.minecraft.world.entity.item.ItemEntity) unsafe()
+                        .allocateInstance(net.minecraft.world.entity.item.ItemEntity.class);
+                set(Entity.class, item, "passengers", com.google.common.collect.ImmutableList.of());
+                var ticked = new ArrayList<Entity>();
+                java.util.function.Consumer<Entity> vanilla = entity -> {
+                    assertTrue(IslandCommands.mainHolds(f.island), "a unit that began before the freeze may still run");
+                    ticked.add(entity);
+                };
+                for (Entity entity : List.of(item, f.player)) {
+                    f.runtime.tickWhileFrozen(entity, vanilla);
+                }
+                assertEquals(List.of(f.player), ticked);
+                assertFalse(IslandCommands.mainHolds(f.island));
+            });
+        }
+    }
+
     @Test
     void handoffEntityDebtCoversOnlyItsOwnMainTickAcrossRepeatedHandoffs() throws Exception {
         try (Fixture f = new Fixture()) {
@@ -3369,7 +3450,9 @@ final class AsyncIslandPlayerLifecycleWiringTest {
         MinecraftServer server;
         java.util.function.Consumer<Entity> tickProbe;
         ResourceKey<Level> dimensionKey = Level.OVERWORLD;
+        net.minecraft.world.TickRateManager rate;
         private TestLevel() { super(null, null, null, null, null, null, null, false); }
+        @Override public net.minecraft.world.TickRateManager tickRateManager() { return rate; }
         @Override public MinecraftServer getServer() { return server; }
         @Override public ResourceKey<Level> dimension() { return dimensionKey == null ? Level.OVERWORLD : dimensionKey; }
         @Override public void tickNonPassenger(Entity entity) { tickProbe.accept(entity); }

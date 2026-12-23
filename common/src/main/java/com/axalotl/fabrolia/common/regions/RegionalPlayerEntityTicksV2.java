@@ -61,15 +61,17 @@ public final class RegionalPlayerEntityTicksV2 {
      * /tick freeze, steps included: island units run no body while the server is frozen, but
      * vanilla keeps ticking players, so no player is eligible for its island then
      * ({@code AsyncIslandPlayerTicks.eligible}). The sessions islands still own are handed to Main
-     * here, at the head of each frozen server tick, through the gate's quiesced island clear. A
+     * here, at the head of each frozen server tick, through the gate's quiesced island clear. Main
+     * then runs both bodies: the entity body in its pass over the frozen level
+     * ({@link RegionizedServer#tickGlobalEntitiesInVanillaOrder}), the listener tick in its connection tick. A
      * freeze from the connection tick (a player's or the console's command) comes after that
      * tick's level ticks, so the players already tick on Main in the first frozen tick; one from a
      * function or command block within the level ticks leaves that tick's island turns unrun.
      */
     public static void handOffPlayersWhileFrozen(MinecraftServer server) {
-        if (!server.tickRateManager().isFrozen() || !AsyncIslandPlayerTicks.enabledForAsync()
-                || !AsyncIslandPlayerTicks.anyIslandOwnsPlayer()) return;
-        quiesceIslandsAndClear(server, true, () -> {});
+        if (!server.tickRateManager().isFrozen() || !AsyncIslandPlayerTicks.enabledForAsync()) return;
+        if (AsyncIslandPlayerTicks.anyIslandOwnsPlayer(server)) quiesceIslandsAndClear(server, true, () -> {});
+        AsyncIslandPlayerTicks.landFrozenHandoffs(server);
     }
 
     private static void quiesceIslandsAndClear(MinecraftServer server, boolean clear, Runnable publish) {
@@ -89,11 +91,7 @@ public final class RegionalPlayerEntityTicksV2 {
             // actual A5 lifecycle mutation must atomically win body entry too.
             RegionScheduler.runSuccessBodyIfHealthy(() -> {
                 if (clear) {
-                    for (RegionizedServer rs : RegionScheduler.allAsync()) {
-                        for (IslandRegistry.PIsland island : rs.islandRegistry.islands()) {
-                            AsyncIslandPlayerTicks.clearIsland(island);
-                        }
-                    }
+                    for (RegionizedServer rs : RegionScheduler.allAsync()) AsyncIslandPlayerTicks.clearIslands(rs);
                 }
                 publish.run();
             });

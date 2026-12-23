@@ -1659,9 +1659,7 @@ public final class RegionizedServer {
                     // keeps appending to an island FIFO which no unit will ever drain,
                     // and the player silently freezes.  clearIsland opens the ordered
                     // MAIN_HANDOFF before the old registry entries disappear.
-                    for (IslandRegistry.PIsland island : islandRegistry.islands()) {
-                        AsyncIslandPlayerTicks.clearIsland(island);
-                    }
+                    AsyncIslandPlayerTicks.clearIslands(this);
                 }
                 if (asyncActive && currentThreadHoldsAllClaims()) {
                     // The one async point where no island unit runs: reclaim idle
@@ -2945,7 +2943,9 @@ public final class RegionizedServer {
         // islands every populated cell joined an island at this tick's head
         // rebuild, so the global remainder is normally empty: skip copying the
         // whole level list then (it cost Main a full-list walk every tick).
-        if (!hasGlobalDomainEntities()) return;
+        // A frozen level is vanilla's whole list again: no unit ticks what keeps ticking.
+        boolean frozen = asyncActive && !level.tickRateManager().runsNormally();
+        if (!frozen && !hasGlobalDomainEntities()) return;
         List<Entity> snapshot = ((EntityTickListSnapshotAccess) level.entityTickList)
                 .fabrolia$snapshotEntities();
         // One region lookup per grid key instead of one per entity. Global
@@ -2953,6 +2953,10 @@ public final class RegionizedServer {
         var regionsByKey = new it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<Region>();
         var foreignKeys = new it.unimi.dsi.fastutil.longs.LongOpenHashSet();
         for (Entity entity : snapshot) {
+            if (frozen) {
+                tickWhileFrozen(entity, consumer);
+                continue;
+            }
             long key = ((RegionKeyed) entity).fabrolia$getRegionKey();
             Region region = regionsByKey.get(key);
             if (region == null) {
@@ -2979,6 +2983,26 @@ public final class RegionizedServer {
                     }
                 }
             });
+        }
+    }
+
+    /**
+     * /tick freeze: vanilla goes on ticking players and what carries one
+     * ({@code TickRateManager.isEntityFrozen}). Main does it at their place in the list, wherever they are,
+     * with the claim of their island.
+     */
+    void tickWhileFrozen(Entity entity, java.util.function.Consumer<Entity> consumer) {
+        if (entity.isRemoved() || level.tickRateManager().isEntityFrozen(entity)
+                || entity instanceof ServerPlayer player
+                && AsyncIslandPlayerTicks.deferFrozenPassPlayerTick(player)) return;
+        Runnable tick = () -> RegionScheduler.runPlayerTickWithMainClaim(entity, () -> {
+            reindexGlobalEntityIfMoved(entity, ((RegionKeyed) entity).fabrolia$getRegionKey());
+            consumer.accept(entity);
+        }, () -> entity.isRemoved() || entity.level() != level, PlayerRemoteState.FENCE_ENTITY_TICK);
+        if (ParallelProcessor.containsCopperGolemTree(entity)) {
+            AsyncIslandPlayerTicks.runFencedMainMutation("frozen copper entity tick", tick);
+        } else {
+            tick.run();
         }
     }
 
