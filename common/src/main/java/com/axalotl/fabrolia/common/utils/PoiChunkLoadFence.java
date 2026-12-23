@@ -1,6 +1,5 @@
 package com.axalotl.fabrolia.common.utils;
 
-import com.axalotl.fabrolia.common.regions.RegionScheduler;
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 import it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap;
 
@@ -75,7 +74,7 @@ public final class PoiChunkLoadFence {
             if (blocksUnload(chunkKey, pending)) {
                 deferredUnloads.put(chunkKey, body);
             } else {
-                runUnload(body);
+                body.run();
             }
         }
     }
@@ -108,7 +107,7 @@ public final class PoiChunkLoadFence {
                 }
                 Runnable body = entry.getValue();
                 entries.remove();
-                runUnload(body);
+                body.run();
             }
         }
     }
@@ -121,29 +120,17 @@ public final class PoiChunkLoadFence {
                 || pending.test(chunkKey);
     }
 
-    private static void runUnload(Runnable body) {
-        try {
-            if (RegionScheduler.isActive()) RegionScheduler.runSuccessBodyIfHealthy(body);
-            else body.run();
-        } catch (Throwable failure) {
-            rethrow(selectFailure(failure));
-        }
-    }
-
     private static void awaitCompletion(LoadAttempt attempt) {
         try {
             attempt.completion.join();
         } catch (Throwable completionSignal) {
-            Throwable failure = attempt.failure;
-            rethrow(failure != null ? failure : selectFailure(completionSignal));
+            rethrow(attempt.failure);
         }
     }
 
     private static final class LoadAttempt {
         private final CompletableFuture<Void> completion = new CompletableFuture<>();
         private volatile Throwable failure;
-        /** Set only in the scheduler's success-vs-W linearization cut. */
-        private volatile boolean successCommitted;
     }
 
     /**
@@ -164,24 +151,20 @@ public final class PoiChunkLoadFence {
      *   <li>else become the winner: register the completion future, run
      *       {@code original} (the vanilla unpack: loadLock-gated bookkeeping,
      *       disk join OUTSIDE any lock we hold, fan-out), then — even on
-     *       exception — publish one authoritative failure and complete the
-     *       future exceptionally so losers never hang.</li>
+     *       exception — complete the future so losers never hang.</li>
      * </ol>
      *
+     * <p>This is storage, not simulation: it runs whatever state the worker pool
+     * is in. Refused after a failure in some tick, the chunk the column belongs to
+     * would count as unreadable, vanilla would go on with an empty one, and the
+     * save at the end of the server could put that over the good one on disk.
+     *
      * <p>A failed attempt remains as a poisoned terminal entry. Every waiter and
-     * later caller rethrows the exact same first-wins failure; nobody retries a
-     * vanilla body which has already been entered and failed.
+     * later caller rethrows its failure; nobody retries a vanilla body which has
+     * already been entered and failed.
      *
      * @return {@code true} if this thread was the winner and ran {@code original}.
      */
-    /** Neither physical Main nor a Fabrolia simulation thread (region worker, pool, actor). */
-    static boolean foreignLoaderThread() {
-        if (com.axalotl.fabrolia.common.ParallelProcessor.isServerExecutionThread()) return false;
-        net.minecraft.server.MinecraftServer server = RegionScheduler.getServer();
-        return server == null
-                || !com.axalotl.fabrolia.common.regions.RegionalPlayerEntityTicksV2.isPhysicalServerThread(server);
-    }
-
     public boolean runExclusively(Object loadLock, long chunkKey, LongPredicate alreadyLoaded, Runnable original) {
         LoadAttempt waitFor;
         LoadAttempt mine = null;
@@ -197,105 +180,24 @@ public final class PoiChunkLoadFence {
         }
         if (waitFor != null) {
             // Loser: park until the winner's fan-out has fully populated
-            // storage. Deliberately join() and not a timed wait — the winner's
-            // finally-block completion makes an unbounded hang structurally
-            // impossible, and a timeout would just re-open the ISE window.
+            // storage. Deliberately join() and not a timed wait — the winner
+            // completes in any case, and a timeout would just re-open the ISE
+            // window.
             awaitCompletion(waitFor);
             return false;
         }
-        Throwable failure = null;
         try {
-            if (RegionScheduler.isActive() && foreignLoaderThread()) {
-                // A chunk loader outside the pool (C2ME disk read) unpacks storage,
-                // not simulation. The success-body permit refuses such a thread in
-                // closed pool windows (exact-turn pause, stop drain) and turned the
-                // refusal into a fatal (audit D-11, the class of the worldgen fix).
-                // It only must not start after a selected W.
-                RegionScheduler.throwWorkerFailureIfAny();
-                original.run();
-            } else if (RegionScheduler.isActive()) {
-                // The check and the first bytecode of the vanilla unpack must be
-                // one generation cut.  A plain throwIfFailed() here leaves a
-                // W-vs-original.run() window and can enter a fresh POI load after
-                // another island has already failed.
-                RegionScheduler.runSuccessBodyIfHealthy(original);
-            } else {
-                original.run();
-            }
+            original.run();
         } catch (Throwable thrown) {
-            failure = selectFailure(thrown);
+            mine.failure = thrown;
+            mine.completion.completeExceptionally(thrown);
+            throw thrown;
         }
-
-        if (failure == null) {
-            try {
-                LoadAttempt owner = mine;
-                // Keep the established local-gate -> generation-cut order.  In
-                // particular, never hold the scheduler lifecycle monitor while
-                // waiting for loadLock: unpackPendingLoads/C2ME legitimately keep
-                // loadLock across their local POI bookkeeping.
-                synchronized (loadLock) {
-                    RegionScheduler.commitSuccessIfHealthy(() -> {
-                        if (owner.successCommitted || owner.completion.isDone()) {
-                            throw new IllegalStateException(
-                                    "POI load attempt was completed before its owner");
-                        }
-                        if (this.inFlight.remove(chunkKey) != owner) {
-                            throw new IllegalStateException(
-                                    "POI load attempt was replaced before successful completion");
-                        }
-                        owner.successCommitted = true;
-                        if (!owner.completion.complete(null)) {
-                            throw new IllegalStateException(
-                                    "POI load attempt was completed before its owner");
-                        }
-                    });
-                }
-                // Removing the poison token and notifying its waiters are one
-                // success receipt: either they linearize before global W, or W
-                // leaves the token installed and every waiter fails with W.
-            } catch (Throwable cleanup) {
-                // The monitor has been released before exact-W selection and
-                // failure terminalization.
-                failure = selectFailure(cleanup);
-            }
+        synchronized (loadLock) {
+            this.inFlight.remove(chunkKey);
         }
-
-        if (failure == null && !mine.successCommitted) {
-            failure = selectFailure(new IllegalStateException(
-                    "POI load success was not committed before notification"));
-        }
-        if (failure != null) {
-            // Do not remove the failed token. A removal window would permit a
-            // second vanilla unpack to start before physical Main observes the
-            // generation fatal. The server is fail-stop; retaining the poison is
-            // the terminal state, not a retry cache.
-            mine.failure = failure;
-            try {
-                if (!mine.completion.completeExceptionally(failure)) {
-                    mergeFailure(failure, new IllegalStateException(
-                            "POI load failure reached an already-terminal attempt"));
-                }
-            } catch (Throwable notificationFailure) {
-                mergeFailure(failure, notificationFailure);
-            }
-        }
-        rethrow(failure);
+        mine.completion.complete(null);
         return true;
-    }
-
-    private static Throwable selectFailure(Throwable candidate) {
-        return RegionScheduler.isActive()
-                ? RegionScheduler.publishFatalAndSelectWinner(candidate)
-                : candidate;
-    }
-
-    private static void mergeFailure(Throwable primary, Throwable cleanup) {
-        if (cleanup == null || cleanup == primary) return;
-        try {
-            primary.addSuppressed(cleanup);
-        } catch (Throwable ignored) {
-            // Cleanup diagnostics cannot replace the exact vanilla/global W.
-        }
     }
 
     @SuppressWarnings("unchecked")

@@ -193,116 +193,35 @@ class PoiChunkLoadFenceTest {
         assertEquals(1, bodyEntries.get(), "a failed vanilla unpack must never be retried");
     }
 
+    /** A chunk that is just loading when some tick fails must not lose its column: the server saves what it has. */
     @Test
-    void peerWinnerBetweenVanillaBodyAndReceiptPoisonsTheExactAttempt()
-            throws Exception {
+    void aFailureElsewhereStopsNoLoad() throws Exception {
         Field pool = RegionScheduler.class.getDeclaredField("pool");
         Field orphanFatal = RegionScheduler.class.getDeclaredField("orphanFatalFailure");
         pool.setAccessible(true);
         orphanFatal.setAccessible(true);
         Object previousPool = pool.get(null);
         Object previousFatal = orphanFatal.get(null);
-        AssertionError winner = new AssertionError("peer generation W");
         AtomicInteger bodies = new AtomicInteger();
+        LongOpenHashSet loaded = new LongOpenHashSet();
         PoiChunkLoadFence fence = new PoiChunkLoadFence();
         Object loadLock = new Object();
         try {
             pool.set(null, null);
             orphanFatal.set(null, null);
-            Throwable escaped = assertThrows(Throwable.class,
-                    () -> fence.runExclusively(loadLock, KEY, key -> false, () -> {
-                        bodies.incrementAndGet();
-                        assertSame(winner,
-                                RegionScheduler.publishFatalAndSelectWinner(winner));
-                    }));
-            assertSame(winner, escaped,
-                    "peer W must beat POI token removal and normal waiter notification");
+            assertTrue(fence.runExclusively(loadLock, KEY, loaded::contains, () -> {
+                bodies.incrementAndGet();
+                loaded.add(KEY);
+                RegionScheduler.publishFatalAndSelectWinner(new AssertionError("a tick elsewhere"));
+            }));
+            assertFalse(fence.runExclusively(loadLock, KEY, loaded::contains, bodies::incrementAndGet));
+            assertTrue(fence.runExclusively(loadLock, KEY + 1, loaded::contains, bodies::incrementAndGet));
+            assertEquals(2, bodies.get());
 
-            Throwable late = assertThrows(Throwable.class,
-                    () -> fence.runExclusively(loadLock, KEY, key -> false,
-                            bodies::incrementAndGet));
-            assertSame(winner, late);
-            assertEquals(1, bodies.get(), "the poisoned vanilla load must not be retried");
+            AtomicInteger unloads = new AtomicInteger();
+            fence.unload(loadLock, KEY, ignored -> false, unloads::incrementAndGet);
+            assertEquals(1, unloads.get());
         } finally {
-            pool.set(null, previousPool);
-            orphanFatal.set(null, previousFatal);
-        }
-    }
-
-    @Test
-    void successReceiptTakesLoadLockBeforeLifecycleCut() throws Exception {
-        Field pool = RegionScheduler.class.getDeclaredField("pool");
-        Field orphanFatal = RegionScheduler.class.getDeclaredField("orphanFatalFailure");
-        Field lifecycle = RegionScheduler.class.getDeclaredField("LIFECYCLE_LOCK");
-        pool.setAccessible(true);
-        orphanFatal.setAccessible(true);
-        lifecycle.setAccessible(true);
-        Object previousPool = pool.get(null);
-        Object previousFatal = orphanFatal.get(null);
-        Object lifecycleLock = lifecycle.get(null);
-
-        PoiChunkLoadFence fence = new PoiChunkLoadFence();
-        Object loadLock = new Object();
-        CountDownLatch bodyReturned = new CountDownLatch(1);
-        CountDownLatch probeStarted = new CountDownLatch(1);
-        CountDownLatch probeAcquiredLoadLock = new CountDownLatch(1);
-        AtomicReference<Throwable> winnerFailure = new AtomicReference<>();
-        Thread winner = null;
-        Thread probe = null;
-        try {
-            pool.set(null, null);
-            orphanFatal.set(null, null);
-            synchronized (lifecycleLock) {
-                winner = new Thread(() -> {
-                    try {
-                        fence.runExclusively(loadLock, KEY, key -> false,
-                                bodyReturned::countDown);
-                    } catch (Throwable thrown) {
-                        winnerFailure.set(thrown);
-                    }
-                }, "poi-lock-order-winner");
-                winner.start();
-                assertTrue(bodyReturned.await(5, TimeUnit.SECONDS));
-
-                // Both the correct and the old implementation now block on the
-                // lifecycle monitor held by this test.  Only the correct order
-                // has already acquired loadLock before reaching that cut.
-                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
-                while (winner.isAlive() && winner.getState() != Thread.State.BLOCKED
-                        && System.nanoTime() < deadline) {
-                    Thread.onSpinWait();
-                }
-                assertEquals(Thread.State.BLOCKED, winner.getState(),
-                        "POI winner did not reach the held lifecycle cut");
-
-                probe = new Thread(() -> {
-                    probeStarted.countDown();
-                    synchronized (loadLock) {
-                        probeAcquiredLoadLock.countDown();
-                    }
-                }, "poi-lock-order-probe");
-                probe.start();
-                assertTrue(probeStarted.await(5, TimeUnit.SECONDS));
-                deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
-                while (probeAcquiredLoadLock.getCount() != 0
-                        && probe.getState() != Thread.State.BLOCKED
-                        && System.nanoTime() < deadline) {
-                    Thread.onSpinWait();
-                }
-                assertEquals(Thread.State.BLOCKED, probe.getState(),
-                        "lifecycle cut was entered before acquiring loadLock");
-                assertEquals(1L, probeAcquiredLoadLock.getCount());
-            }
-
-            winner.join(5_000);
-            probe.join(5_000);
-            assertFalse(winner.isAlive(), "POI winner remained blocked after lifecycle release");
-            assertFalse(probe.isAlive(), "loadLock probe remained blocked after success commit");
-            assertTrue(probeAcquiredLoadLock.await(1, TimeUnit.SECONDS));
-            assertNull(winnerFailure.get());
-        } finally {
-            if (winner != null) winner.join(5_000);
-            if (probe != null) probe.join(5_000);
             pool.set(null, previousPool);
             orphanFatal.set(null, previousFatal);
         }
