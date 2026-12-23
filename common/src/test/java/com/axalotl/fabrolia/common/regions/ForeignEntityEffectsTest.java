@@ -148,6 +148,16 @@ final class ForeignEntityEffectsTest {
         assertEquals(11, found);
     }
 
+    /** {@code setPos} has no hook of its own, because it runs for every move of every entity. */
+    @Test
+    void twoIslandsCannotChangeTheSectionOfOneEntityAtOnce() throws Exception {
+        String move = section(TestSources.fabroliaSource("common/mixin/server/PersistentEntitySectionManagerCallbackMixin.java"),
+                "private void fabrolia$onMove(", "long sectionKey = this.currentSectionKey;");
+        assertTrue(move.contains("} else if (SectionPos.asLong(this.entity.blockPosition()) == this.currentSectionKey) {\n"
+                + "            original.call();\n        } else {"), "a move inside the section takes no lock");
+        assertTrue(move.contains("synchronized (FabroliaLocks.entityLock(this)) {\n                original.call();"));
+    }
+
     private static void assertForeignRoute(String source, String wrap) {
         String body = section(source, wrap, "\n    }\n");
         assertTrue((body.contains("oreign(") || body.contains("isOutOfReach(")) && body.contains("IslandMainCall."), wrap);

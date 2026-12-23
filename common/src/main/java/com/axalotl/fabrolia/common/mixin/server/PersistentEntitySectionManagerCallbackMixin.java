@@ -1,6 +1,7 @@
 package com.axalotl.fabrolia.common.mixin.server;
 
 import com.axalotl.fabrolia.common.parallelised.utils.FabroliaTrackingDirtyFlag;
+import com.axalotl.fabrolia.common.regions.FabroliaLocks;
 import com.axalotl.fabrolia.common.regions.RestingEntities;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
@@ -201,8 +202,14 @@ public abstract class PersistentEntitySectionManagerCallbackMixin implements
             } finally {
                 lock.unlock();
             }
-        } else {
+        } else if (SectionPos.asLong(this.entity.blockPosition()) == this.currentSectionKey) {
             original.call();
+        } else {
+            // A mod's setPos in another island's tick moves the same entity. Two changes of the section at once
+            // would leave it in two of them, and both chunks would save it.
+            synchronized (FabroliaLocks.entityLock(this)) {
+                original.call();
+            }
         }
         long sectionKey = this.currentSectionKey;
         if (this.fabrolia$residentSectionKey != sectionKey) {
