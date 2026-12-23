@@ -116,10 +116,12 @@ final class ChunkUnloadOwnershipWiringTest {
         MethodNode hasWork = method(mixin,
                 "fabrolia$includeDeferredOwnerUnloads");
         assertTrue(annotationStrings(hasWork).contains("hasWork"));
-        assertEquals(1, callCount(hasWork,
+        assertEquals(2, callCount(hasWork,
                 "org/spongepowered/asm/mixin/injection/callback/CallbackInfoReturnable",
                 "setReturnValue"),
-                "the accepted custom queue must keep vanilla shutdown/idle draining alive");
+                "the accepted custom queue must keep vanilla shutdown/idle draining alive,"
+                        + " and only a stop after a failure may give a chunk up");
+        assertEquals(1, callCount(hasWork, "com/axalotl/fabrolia/common/regions/StopAfterFailure", "stillUnloads"));
     }
 
     @Test

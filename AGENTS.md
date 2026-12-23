@@ -370,7 +370,7 @@ Commands are registered in `FabroliaCommand.register` (bare `/fabrolia` and `hel
 | Island merge/split surprises | `IslandRegistry.applyRebuildCells` (survivor rules), `RegionizedServer.rebuildIslandsBody`, `regions debug islandsummary` |
 | A config key | `C/config/FabroliaConfig.java` (static field, read directly). The file is `config/fabrolia.toml`, written by the loader's `FabroliaConfig` (Fabric: flat `ENTRIES`; NeoForge: `ModConfigSpec`). Runtime: `/fabrolia config`. Only the 11 keys of the README table are persisted; internal levers (`regionEventScheduler`, `fabroliaRedstoneCrossRegionGuard`) are static fields without a file key that only tests change. |
 | A `/fabrolia ...` command | `C/commands/FabroliaCommand.java` → `RegionCommand`, `StatsCommand`, `ConfigCommand`, `FunctionsCommand`. Permissions: `C/platform/PlatformPermission.java`. |
-| Startup / shutdown order | `FabroliaFabric.onInitialize` / `FabroliaNeoForge`: `ParallelProcessor.setupThreadPool`, `RegionScheduler.start`, `ParallelProcessor.stopServerRuntime` |
+| Startup / shutdown order | `FabroliaFabric.onInitialize` / `FabroliaNeoForge`: `ParallelProcessor.setupThreadPool`, `RegionScheduler.start`, `ParallelProcessor.stopServerRuntime`; after a failure `RegionScheduler.retireForFinalSave` and `StopAfterFailure` (§9) |
 | Something must run "on the owner" from outside | `C/api/FabroliaIslandApi.java` (`executeOnOwner`, `causalHandoff`), `CommandShards.enqueueIslandTask` |
 
 ## 9. Conventions for editing
@@ -388,6 +388,7 @@ All are in `C/regions/RegionScheduler.java`; the pool-side twins are in `RegionW
 Canonical shape: `try { runSuccessBodyIfHealthy(body) } catch (t) { w = publishFatalAndSelectWinner(t); cleanup; commitSuccessIfHealthy(() -> {}); throw w; }`. Examples: `MinecraftServerMixin.fabrolia$regionalPlayerServerPhase`, `RegionizedServer.rebuildIslandsIfDirty`.
 An entity's tick failure becomes fatal behind vanilla's `guardEntityTick`, not in the tick guards of `ServerLevelMixin`: NeoForge's `removeErroringEntities` and ticking-entity fixers contain it there (`ParallelProcessor.tickVanillaGuarded`).
 Cleanup failures are attached to the selected primary with `FailStops.mergeFailure` (or `mergeFailureCapped` in loops), and the winner is rethrown unchanged with `FailStops.rethrow`; do not add private copies of these helpers.
+The stop after a failure is vanilla's stop after a crash: `ParallelProcessor.stopServerRuntime` ends both runtimes, `RegionScheduler.retireForFinalSave` retires the failed generation and opens its gates, `StopAfterFailure.save` saves the players and chunks as they are, and `stopServer` goes on to its end. Work queued for the failed tick is cancelled, never run. From then on a failure belongs to its caller only. While a worker may still run, nothing is saved.
 
 ### Thread checks
 - Physical Main: `RegionalPlayerEntityTicksV2.isPhysicalServerThread(server)`. `PacketProcessor.isSameThread()` is also true during A5 packet replay (`PacketProcessorPlayerTickMixin`).
@@ -554,18 +555,6 @@ Key files in `C/regions/`, grouped by topic. Each name is `C/regions/<Name>.java
   island rate or sprint), `append` keeps one event and a `replace` that vanilla keeps
   postponing can fire. Exact parity needs a timer queue in island time; per-tick datapack
   roots avoid it by staying Main-resident.
-- No world or player save after a Fabrolia fatal: `ParallelProcessor.stopServerRuntime()`
-  rethrows the failed generation's winner from SERVER_STOPPING, which aborts vanilla's
-  `stopServer` before it saves players and worlds. Vanilla saves after a tick crash. This
-  fail-stop shape is deliberate and wiring-tested; a change must audit every save path
-  under a failed generation.
-- A Fabrolia fail-stop ends the process only when the failure reaches the server tick loop:
-  vanilla then writes its crash report ("Exception in server tick loop") and stops. A failure
-  that surfaces on other threads first (for example the
-  rate pacer in teleport storms) writes no crash report, and the server keeps failing tasks
-  until it is stopped. After a fail-stop, a stop can hang when an
-  RCON command is in flight (vanilla's `GenericThread.stop` waits for the RCON thread,
-  which waits for the halted Main).
 - The vanilla watchdog measures the tick schedule's backlog, not one tick: with Main below
   about 4 TPS for over a minute it kills the server.
 - Cross-dimension coupling (`CrossDimLinks`, on by default) links an Overworld and a

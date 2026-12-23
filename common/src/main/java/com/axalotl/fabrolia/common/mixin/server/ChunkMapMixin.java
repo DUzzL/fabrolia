@@ -35,6 +35,7 @@ import java.util.function.BooleanSupplier;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.server.level.ServerPlayer;
 import com.axalotl.fabrolia.common.regions.FailStops;
+import com.axalotl.fabrolia.common.regions.StopAfterFailure;
 
 @Mixin(value = ChunkMap.class, priority = 1500)
 public abstract class ChunkMapMixin extends SimpleRegionStorage implements ChunkHolder.PlayerProvider,
@@ -266,6 +267,10 @@ public abstract class ChunkMapMixin extends SimpleRegionStorage implements Chunk
                 this.fabrolia$deferredOwnerUnloads;
         if (!cir.getReturnValue() && deferred != null && !deferred.isEmpty()) {
             cir.setReturnValue(true);
+        }
+        if (cir.getReturnValue() && StopAfterFailure.active() && !StopAfterFailure.stillUnloads(
+                this, this.visibleChunkMap.size() + this.pendingUnloads.size(), System.nanoTime())) {
+            cir.setReturnValue(false);
         }
     }
 

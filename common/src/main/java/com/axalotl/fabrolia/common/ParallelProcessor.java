@@ -40,6 +40,7 @@ import static com.axalotl.fabrolia.common.utils.TickStats.*;
 import com.axalotl.fabrolia.common.parallelised.advancement.AdvancementBuffer;
 import com.axalotl.fabrolia.common.regions.RegionScheduler;
 import com.axalotl.fabrolia.common.regions.FailStops;
+import com.axalotl.fabrolia.common.regions.StopAfterFailure;
 
 public final class ParallelProcessor {
 
@@ -155,6 +156,7 @@ public final class ParallelProcessor {
     }
 
     public static void setServer(MinecraftServer server) {
+        RegionScheduler.forgetFinalSave();
         ParallelProcessor.server = server;
         NetherPortalTransfers.init(server);
         FlatOwnerTasks.start(server);
@@ -867,10 +869,12 @@ public final class ParallelProcessor {
     }
 
     /**
-     * Loader lifecycle boundary.  Both runtimes own accepted vanilla work, so a
-     * failure while stopping the region runtime may not skip the flat/player
-     * runtime cleanup.  The first failure remains the exact object rethrown to
-     * the loader; later cleanup failures are diagnostics on that object only.
+     * Loader lifecycle boundary at the head of vanilla's {@code stopServer}, after a clean end and after a
+     * crash.  Both runtimes own accepted vanilla work, so a failure while stopping the region runtime may not
+     * skip the flat/player runtime cleanup.
+     *
+     * <p>After a failure vanilla goes on and saves players and worlds ({@link StopAfterFailure}).  Only while a
+     * worker may still run is the failure rethrown to the loader, which ends {@code stopServer} before any save.
      */
     public static void stopServerRuntime() {
         Throwable failure = null;
@@ -894,9 +898,10 @@ public final class ParallelProcessor {
         } catch (Throwable cleanup) {
             failure = FailStops.mergeFailure(failure, cleanup);
         }
-        if (failure != null) {
-            FailStops.<RuntimeException>rethrow(failure);
-        }
+        boolean alone = RegionScheduler.retireForFinalSave(failure != null);
+        if (failure == null) return;
+        if (!alone) FailStops.<RuntimeException>rethrow(failure);
+        StopAfterFailure.save(server, failure);
     }
 
     public static void stop() {

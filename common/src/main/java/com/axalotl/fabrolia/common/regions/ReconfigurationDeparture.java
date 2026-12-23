@@ -555,6 +555,32 @@ public final class ReconfigurationDeparture {
      * (one a mod removed from the player list without its disconnect) and every parked one.
      */
     public static void settleAtServerStop(MinecraftServer server) {
+        settleAtServerStop(server, listenersOf(server));
+    }
+
+    /**
+     * Physical Main, after a failure, when no worker is left: the turns the workers left open will never be closed.
+     * Every player is on Main now, as if no island had ever ticked it, so that vanilla can disconnect and save it.
+     */
+    static Throwable forgetOpenTurns(MinecraftServer server, Throwable failure) {
+        if (server == null) return failure;
+        java.util.LinkedHashSet<ServerGamePacketListenerImpl> listeners =
+                new java.util.LinkedHashSet<>(listenersOf(server));
+        synchronized (PARKED) {
+            listeners.addAll(PARKED.keySet());
+        }
+        for (ServerGamePacketListenerImpl listener : listeners) {
+            try {
+                AsyncIslandPlayerTicks.forgetOpenTurn(listener);
+            } catch (Throwable thrown) {
+                failure = FailStops.mergeFailure(failure, thrown);
+            }
+        }
+        return failure;
+    }
+
+    /** The players of {@code server} and every game listener of an open connection. */
+    private static List<ServerGamePacketListenerImpl> listenersOf(MinecraftServer server) {
         ArrayList<ServerGamePacketListenerImpl> online = new ArrayList<>();
         PlayerList players = server.getPlayerList();
         if (players != null) {
@@ -573,7 +599,7 @@ public final class ReconfigurationDeparture {
                 }
             }
         }
-        settleAtServerStop(server, online);
+        return online;
     }
 
     /** {@link #settleAtServerStop(MinecraftServer)} with its online listeners (tests). */

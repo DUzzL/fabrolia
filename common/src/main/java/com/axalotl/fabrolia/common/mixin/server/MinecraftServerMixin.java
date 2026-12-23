@@ -11,6 +11,7 @@ import com.axalotl.fabrolia.common.regions.PlayerTickOrder;
 import com.axalotl.fabrolia.common.regions.RegionScheduler;
 import com.axalotl.fabrolia.common.regions.RegionalPlayerEntityTicksV2;
 import com.axalotl.fabrolia.common.regions.FailStops;
+import com.axalotl.fabrolia.common.regions.StopAfterFailure;
 import com.axalotl.fabrolia.common.utils.TickStats;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
@@ -363,7 +364,8 @@ public class MinecraftServerMixin {
         try {
             original.call(task);
         } catch (Throwable thrown) {
-            throw ForeignMainWork.exitAfter(thrown, window);
+            if (!StopAfterFailure.active()) throw ForeignMainWork.exitAfter(thrown, window);
+            StopAfterFailure.taskFailed(thrown);
         }
         ForeignMainWork.exit(window);
     }

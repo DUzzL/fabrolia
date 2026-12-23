@@ -1744,6 +1744,27 @@ public final class AsyncIslandPlayerTicks {
     }
 
     /**
+     * Physical Main, after a failure, when no worker is left ({@link ReconfigurationDeparture#forgetOpenTurns}).
+     * A disconnect that waited for the end of the player's turn runs now.
+     */
+    static void forgetOpenTurn(ServerGamePacketListenerImpl listener) {
+        OWED_BATCHES.clear();
+        if (!(listener instanceof AsyncIslandListenerAccess access)) return;
+        PlayerState left = access.fabrolia$asyncIslandPlayerState();
+        if (left == null) return;
+        DeferredPhysicalDisconnect waiting;
+        synchronized (left) {
+            if (left.session.phase() == IslandPlayerTurnSession.Phase.DISCONNECTED) return;
+            waiting = left.deferredPhysicalDisconnect;
+        }
+        access.fabrolia$unbindAsyncIslandPlayerState(left);
+        access.fabrolia$bindAsyncIslandPlayerState(new PlayerState());
+        if (waiting != null && waiting.claimed.compareAndSet(false, true)) {
+            runPhysicalMainDisconnect(listener, waiting.server, waiting.body);
+        }
+    }
+
+    /**
      * Stop settling, state lock: moves the listener's command markers that wait ahead of the
      * transferred late half {@code pending} to just behind its marker, in their order. Every other
      * entry keeps its place. Only while the turn is back on Main, no handler of the listener runs

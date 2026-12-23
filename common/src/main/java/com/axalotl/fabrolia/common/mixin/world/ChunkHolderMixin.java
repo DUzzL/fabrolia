@@ -1,6 +1,7 @@
 package com.axalotl.fabrolia.common.mixin.world;
 
 import com.axalotl.fabrolia.common.regions.MainPacketBlockCorrections;
+import com.axalotl.fabrolia.common.regions.StopAfterFailure;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import it.unimi.dsi.fastutil.shorts.ShortSet;
@@ -13,6 +14,9 @@ import net.minecraft.world.level.chunk.LevelChunk;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
+import org.spongepowered.asm.mixin.injection.At;
+import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 /**
  * Guards the three mutator paths on a {@link ChunkHolder} that can race when random ticks
@@ -78,5 +82,11 @@ public class ChunkHolderMixin implements MainPacketBlockCorrections.Holder {
         synchronized (this) {
             return original.call(layer, chunkY);
         }
+    }
+
+    /** The last save of vanilla's stop waits for every chunk without a limit. */
+    @Inject(method = "isReadyForSaving", at = @At("RETURN"), cancellable = true)
+    private void fabrolia$saveAsItIs(CallbackInfoReturnable<Boolean> cir) {
+        if (!cir.getReturnValue() && StopAfterFailure.waitsNoMore()) cir.setReturnValue(true);
     }
 }

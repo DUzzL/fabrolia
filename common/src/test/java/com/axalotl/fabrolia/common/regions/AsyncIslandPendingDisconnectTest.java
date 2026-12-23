@@ -165,6 +165,56 @@ class AsyncIslandPendingDisconnectTest {
         }
     }
 
+    /**
+     * A failure ends a worker in the middle of a player's turn. The stop then disconnects and saves that player, and
+     * the open turn refused it: no player and no world was saved, and the process never ended.
+     */
+    @Test
+    void aTurnThatAFailureLeftOpenDoesNotKeepThePlayerFromLeaving() throws Exception {
+        try (Fixture fixture = new Fixture()) {
+            var permit = fixture.state.session.tryReserveEarly(fixture.owner, 1L).orElseThrow();
+            assertTrue(fixture.state.session.enterIslandBody(permit));
+            fixture.afterTheFailure();
+            Runnable leaves = () -> fixture.bodies.add("physical-disconnect");
+
+            AsyncIslandPlayerTicks.forgetOpenTurn(fixture.listener);
+
+            assertNotSame(fixture.state, fixture.listener.binding.get());
+            assertEquals(IslandPlayerTurnSession.Phase.MAIN, fixture.listener.binding.get().session.phase());
+            assertTrue(fixture.bodies.isEmpty(), "the player leaves with the others");
+            AsyncIslandPlayerTicks.runPhysicalMainDisconnect(fixture.listener, fixture.server, leaves);
+            assertEquals(List.of("physical-disconnect"), fixture.bodies);
+            assertEquals(IslandPlayerTurnSession.Phase.DISCONNECTED, fixture.listener.binding.get().session.phase());
+        }
+    }
+
+    /** Vanilla calls {@code onDisconnect} once: the one that waited for the end of the open turn is all there is. */
+    @Test
+    void aDisconnectThatWaitedForTheOpenTurnRunsOnce() throws Exception {
+        try (Fixture fixture = new Fixture()) {
+            var permit = fixture.state.session.tryReserveEarly(fixture.owner, 1L).orElseThrow();
+            assertTrue(fixture.state.session.enterIslandBody(permit));
+            Runnable leaves = () -> fixture.bodies.add("physical-disconnect");
+            var retained = Class.forName(AsyncIslandPlayerTicks.class.getName() + "$DeferredPhysicalDisconnect")
+                    .getDeclaredConstructor(AsyncIslandPlayerTicks.PlayerState.class,
+                            ServerGamePacketListenerImpl.class, MinecraftServer.class, Runnable.class);
+            retained.setAccessible(true);
+            Object waiting = retained.newInstance(fixture.state, fixture.listener, fixture.server, leaves);
+            set(AsyncIslandPlayerTicks.PlayerState.class, fixture.state, "deferredPhysicalDisconnect", waiting);
+            fixture.state.mainDisconnectPending = true;
+            fixture.afterTheFailure();
+
+            AsyncIslandPlayerTicks.forgetOpenTurn(fixture.listener);
+            AsyncIslandPlayerTicks.forgetOpenTurn(fixture.listener);
+
+            assertEquals(List.of("physical-disconnect"), fixture.bodies);
+            Method published = waiting.getClass().getDeclaredMethod("runOnce");
+            published.setAccessible(true);
+            published.invoke(waiting);
+            assertEquals(List.of("physical-disconnect"), fixture.bodies, "its task still waits in the server's queue");
+        }
+    }
+
     private static final class Fixture implements AutoCloseable {
         final sun.misc.Unsafe unsafe;
         final AsyncIslandPlayerTicks.PlayerState state = new AsyncIslandPlayerTicks.PlayerState();
@@ -223,6 +273,13 @@ class AsyncIslandPendingDisconnectTest {
 
         <T> T allocate(Class<T> type) throws InstantiationException {
             return type.cast(unsafe.allocateInstance(type));
+        }
+
+        /** As {@code RegionScheduler.retireForFinalSave} leaves the runtime. */
+        void afterTheFailure() throws Exception {
+            levels.remove(level, runtime);
+            set(RegionScheduler.class, null, "active", false);
+            set(RegionalPlayerEntityTicksV2.class, null, "enabled", false);
         }
 
         Connection bindWire(EmbeddedChannel channel) throws Exception {

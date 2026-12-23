@@ -79,6 +79,10 @@ public final class RegionScheduler {
 
     /** Failure published while no pool reference is available (startup/teardown edge). */
     private static volatile Throwable orphanFatalFailure;
+    /** The levels of a failed generation, until {@link #retireForFinalSave} wrote back what they still held. */
+    private static java.util.List<RegionizedServer> failedLevels = java.util.List.of();
+    /** Vanilla's final save runs, or ran, and no generation is left: a failure belongs to its caller only. */
+    private static volatile boolean finalSave;
     /**
      * Lifecycle commands entered from an accepted pool body cannot stop that
      * pool inline: their enclosing ExternalPermit is itself part of stop's fixed
@@ -899,10 +903,11 @@ public final class RegionScheduler {
             }
         }
         if (!failedGeneration) {
-            stopFailure = finishQuiescedRuntime(stopLevels, stopFailure);
+            stopFailure = finishQuiescedRuntime(stopLevels, stopFailure, true);
             if (stopFailure != null) FailStops.rethrow(stopFailure);
         }
 
+        if (failedGeneration && !stopLevels.isEmpty()) failedLevels = stopLevels;
         Throwable clearFailure = failedGeneration ? stopFailure : null;
         for (RegionizedServer rs : stopLevels) {
             try {
@@ -948,8 +953,67 @@ public final class RegionScheduler {
         if (clearFailure != null) FailStops.rethrow(clearFailure);
     }
 
+    /**
+     * Physical Main in {@code stopServer}, after both runtimes stopped: vanilla saves players and worlds now, also
+     * after a crash. A failed generation closed every gate; once none of its workers is left, Main is alone with the
+     * world as vanilla is, so this retires the generation, opens the gates, and writes back what a healthy stop has
+     * written back by now. Until the next server starts a failure belongs to its caller, as in vanilla: one chunk
+     * that cannot be saved does not keep the others from being saved.
+     *
+     * @param failed whether one of the runtimes ended with a failure
+     * @return false while a worker of the failed generation may still run: nobody may save the world then
+     */
+    public static boolean retireForFinalSave(boolean failed) {
+        java.util.List<RegionizedServer> levels;
+        synchronized (LIFECYCLE_LOCK) {
+            if (!workerPoolsTerminated() || lifecycleState == LifecycleState.STARTING
+                    || lifecycleState == LifecycleState.STOPPING) return false;
+            finalSave = true;
+            if (!failed) return true;
+            levels = failedLevels.isEmpty() ? new java.util.ArrayList<>(PER_LEVEL.values()) : failedLevels;
+            failedLevels = java.util.List.of();
+            active = false;
+            accepting = false;
+            asyncLive = false;
+            pool = null;
+            transitionPool = null;
+            orphanFatalFailure = null;
+            grid = null;
+            server = null;
+            mainCurrentLevel = null;
+            lifecycleState = LifecycleState.STOPPED;
+        }
+        StopAfterFailure.begin();
+        IslandCommands.forgetClaimsAfterStop();
+        Throwable failure = null;
+        try {
+            RegionalPlayerEntityTicksV2.setEnabled(null, false);
+        } catch (Throwable cleanup) {
+            failure = cleanup;
+        }
+        failure = finishQuiescedRuntime(levels, failure, false);
+        PER_LEVEL.clear();
+        RemoteLinks.clear();
+        ForeignMainWork.clear();
+        try {
+            failure = ReconfigurationDeparture.forgetOpenTurns(ParallelProcessor.getServer(), failure);
+            AdvancementBuffer.drainShutdownPassIfPending();
+        } catch (Throwable cleanup) {
+            failure = FailStops.mergeFailureCapped(failure, cleanup);
+        }
+        if (failure != null) LOGGER.error("Some of the last tick could not be written back before the save", failure);
+        return true;
+    }
+
+    /** A new server in this JVM. */
+    public static void forgetFinalSave() {
+        finalSave = false;
+        StopAfterFailure.forget();
+    }
+
+    /** {@code healthy}: transfers through a Nether portal end now. After a failure they were cancelled. */
     private static Throwable finishQuiescedRuntime(
-            java.util.List<RegionizedServer> levels, Throwable failure) {
+            java.util.List<RegionizedServer> levels, Throwable failure, boolean healthy) {
         try {
             TickDomains.retainFinalClocks(levels);
         } catch (Throwable cleanup) {
@@ -962,7 +1026,7 @@ public final class RegionScheduler {
             failure = FailStops.mergeFailureCapped(failure, cleanup);
         }
         try {
-            NetherPortalTransfers.flushQuiescent();
+            if (healthy) NetherPortalTransfers.flushQuiescent();
         } catch (Throwable cleanup) {
             failure = FailStops.mergeFailureCapped(failure, cleanup);
         }
@@ -3939,8 +4003,8 @@ public final class RegionScheduler {
                 commit.run();
                 return;
             } catch (Throwable thrown) {
-                if (orphanFatalFailure == null) orphanFatalFailure = thrown;
-                FailStops.<RuntimeException>rethrow(orphanFatalFailure);
+                if (orphanFatalFailure == null && !finalSave) orphanFatalFailure = thrown;
+                FailStops.<RuntimeException>rethrow(orphanFatalFailure != null ? orphanFatalFailure : thrown);
             }
         }
     }
@@ -4065,7 +4129,7 @@ public final class RegionScheduler {
             RegionWorkerPool p = failureGateLocked();
             if (p != null) {
                 p.publishFatalFailure(failure);
-            } else if (orphanFatalFailure == null) {
+            } else if (orphanFatalFailure == null && !finalSave) {
                 orphanFatalFailure = failure;
             }
         }

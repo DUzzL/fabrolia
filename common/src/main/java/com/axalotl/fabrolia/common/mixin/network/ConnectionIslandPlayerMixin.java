@@ -248,8 +248,13 @@ public abstract class ConnectionIslandPlayerMixin
     private void fabrolia$enqueueIslandPlayerPacket(Packet<?> packet,
                                                      PacketListener listener,
                                                      Operation<Void> original) {
-        if (!AsyncIslandPlayerTicks.enqueuePacket(packet, listener)) {
-            original.call(packet, listener);
+        try {
+            if (!AsyncIslandPlayerTicks.enqueuePacket(packet, listener)) original.call(packet, listener);
+        } catch (Throwable failure) {
+            // Nobody handles a packet after a failure in a tick, and vanilla's queue keeps it for good. The failure is
+            // the server thread's: here it would close the connection with "Internal Exception", while the player of a
+            // vanilla server reads "Server closed".
+            if (failure != RegionScheduler.workerFailureOrNull()) throw failure;
         }
     }
 

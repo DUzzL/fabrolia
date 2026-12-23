@@ -1092,6 +1092,14 @@ public final class IslandCommands {
         return ROUTED.isEmpty();
     }
 
+    /** No worker and no island is left: what Main still held when it failed belongs to nobody. */
+    static void forgetClaimsAfterStop() {
+        ACTIVE_FENCE = null;
+        LEASE = null;
+        MAIN_HELD.clear();
+        inBatch = false;
+    }
+
     private static Throwable cancelQueued(RoutedCmd queued, Throwable primary) {
         Throwable failure = publishFatalPreserving(primary);
         try {
