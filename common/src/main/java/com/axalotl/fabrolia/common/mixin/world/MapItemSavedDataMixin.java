@@ -1,5 +1,6 @@
 package com.axalotl.fabrolia.common.mixin.world;
 
+import com.axalotl.fabrolia.common.regions.DistantItems;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import net.minecraft.world.entity.decoration.ItemFrame;
@@ -25,7 +26,12 @@ public abstract class MapItemSavedDataMixin {
 
     @WrapMethod(method = "tickCarriedBy")
     private synchronized void fabrolia$lockTickCarriedBy(Player player, ItemStack stack, @Nullable ItemFrame frame, Operation<Void> original) {
-        original.call(player, stack, frame);
+        boolean outer = DistantItems.onlyGlance(true);
+        try {
+            original.call(player, stack, frame);
+        } finally {
+            DistantItems.onlyGlance(outer);
+        }
     }
 
     /** Shares one MapItemSavedData monitor with player updates and frame removal. */

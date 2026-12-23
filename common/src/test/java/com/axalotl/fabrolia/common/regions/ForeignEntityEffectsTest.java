@@ -134,9 +134,15 @@ final class ForeignEntityEffectsTest {
     void everyChangeOfAPlayersItemsAsksForMain() throws Exception {
         String inventory = TestSources.fabroliaSource("common/mixin/entity/InventoryMixin.java");
         assertTrue(TestSources.resourceOrThrow("fabrolia.common.mixins.json").contains("\"entity.InventoryMixin\""));
-        assertForeignRoute(inventory, "<T> T fabrolia$change(");
-        assertEquals(TestSources.occurrences(inventory, "@WrapMethod("),
-                TestSources.occurrences(inventory, "fabrolia$change(() -> original.call("));
+        // DistantItemsTest runs the two ways themselves.
+        for (String wrap : inventory.split("@WrapMethod\\(", -1)) {
+            if (wrap.startsWith("method")) {
+                assertTrue(wrap.contains("DistantItems.change") && wrap.contains("(this.player,"), wrap);
+            }
+        }
+        for (String slot : List.of("setItem(I", "setSelectedItem(", "removeItem(II", "removeItemNoUpdate(")) {
+            assertTrue(section(inventory, "@WrapMethod(method = \"" + slot, "\n    }\n").contains("DistantItems.changeSlot("), slot);
+        }
         // The changes that code of other mods makes on Main are the same ones.
         String onMain = TestSources.fabroliaSource("common/mixin/modwork/InventoryMixin.java");
         var methods = java.util.regex.Pattern.compile("\"([a-zA-Z]+\\([^\"]*?\\)[^\"]+)\"").matcher(onMain);

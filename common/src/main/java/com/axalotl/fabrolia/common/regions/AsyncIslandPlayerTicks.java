@@ -1007,6 +1007,16 @@ public final class AsyncIslandPlayerTicks {
         }
     }
 
+    private static void enterTurn(TurnContext context) {
+        TURN.set(context);
+        if (Thread.currentThread() instanceof RegionWorkerThread worker) worker.turnPlayer = context.player;
+    }
+
+    private static void leaveTurn() {
+        if (Thread.currentThread() instanceof RegionWorkerThread worker) worker.turnPlayer = null;
+        TURN.remove();
+    }
+
     private record PredictedBlockChange(
             long position, IslandPlayerTurnSession.OwnerStamp owner) {}
 
@@ -1995,7 +2005,7 @@ public final class AsyncIslandPlayerTicks {
             // before the irreversible entity-body edge. Its first entered packet
             // body is separately terminal: it may be contained or hand the still-
             // owed entity body to Main, but the consumed prefix is never retried.
-            TURN.set(context);
+            enterTurn(context);
             turnInstalled = true;
             replayDisposition = replayReservedPackets(context);
             boolean terminalPreBodyCancellation = false;
@@ -2034,7 +2044,7 @@ public final class AsyncIslandPlayerTicks {
                     throw new IllegalStateException(
                             "A5 terminal pre-body cancellation lost its turn context");
                 }
-                TURN.remove();
+                leaveTurn();
                 return;
             }
             if (bodyEntered) {
@@ -2057,7 +2067,7 @@ public final class AsyncIslandPlayerTicks {
                     throw new IllegalStateException(
                             "A5 early turn context was replaced before cleanup");
                 }
-                TURN.remove();
+                leaveTurn();
             }
         } catch (Throwable cleanup) {
             failure = publishFatalFailure(FailStops.mergeFailure(failure, cleanup));
@@ -2531,7 +2541,7 @@ public final class AsyncIslandPlayerTicks {
                     // No island body: the turn closes through the ordinary handoff.
                     handOwedListenerTickToMain(pending);
                 } else {
-                    TURN.set(context);
+                    enterTurn(context);
                     // Keep the complete listener state machine on one owner. Splitting
                     // only tickPlayer left its ack/keepalive/throttler/idle tail running
                     // concurrently on physical Main and also lost tickPlayer's early-
@@ -2590,8 +2600,7 @@ public final class AsyncIslandPlayerTicks {
                 }
             }
             try {
-                if (TURN.get() == context) TURN.remove();
-                else if (TURN.get() != null) TURN.remove();
+                if (TURN.get() != null) leaveTurn();
             } catch (Throwable cleanup) {
                 failure = publishFatalFailure(FailStops.mergeFailure(failure, cleanup));
             }

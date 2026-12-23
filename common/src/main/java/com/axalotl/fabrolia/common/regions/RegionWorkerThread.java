@@ -1,6 +1,7 @@
 package com.axalotl.fabrolia.common.regions;
 
 import com.axalotl.fabrolia.common.config.FabroliaConfig;
+import net.minecraft.world.entity.player.Player;
 
 import java.util.function.IntConsumer;
 
@@ -42,8 +43,19 @@ public final class RegionWorkerThread extends Thread {
     long levelsMemoPageKey;
     byte[] levelsMemoPage;
 
+    /** Thread-confined: the player whose turn this worker runs ({@link AsyncIslandPlayerTicks}); null outside. */
+    Player turnPlayer;
+
+    /** Thread-confined: the distant player at whose items this step looked last ({@link DistantItems}). */
+    Player seenPlayer;
+
+    /** Thread-confined: the running code looks at players and changes nothing ({@link DistantItems#onlyGlance}). */
+    boolean onlyGlances;
+
     /** End of a worker step: an idle worker keeps no chunk map, and so no chunk and no closed level, in memory. */
     void clearReadMemos() {
+        seenPlayer = null;
+        onlyGlances = false;
         visibleMemoSnapshot = null;
         visibleMemoValue = null;
         levelsMemoSnapshot = null;

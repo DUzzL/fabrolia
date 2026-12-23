@@ -715,11 +715,13 @@ public abstract class ServerPlayerMixin extends Player implements
         original.call();
     }
 
-    /** A reward of a mod, as for the items in {@code InventoryMixin}. */
-    @WrapMethod(method = {"giveExperiencePoints(I)V", "giveExperienceLevels(I)V",
-            "setExperiencePoints(I)V", "setExperienceLevels(I)V"}, require = 4)
+    /**
+     * A reward of a mod, as for the items in {@code InventoryMixin}. A mod that takes experience or sets it has read
+     * the fields of the player before, which nobody can see. A wait would only make that look older.
+     */
+    @WrapMethod(method = {"giveExperiencePoints(I)V", "giveExperienceLevels(I)V"}, require = 2)
     private void fabrolia$experienceFromAnotherIsland(int amount, Operation<Void> original) {
-        if (ForeignEntityEffects.isForeign((ServerPlayer) (Object) this)) {
+        if (amount > 0 && ForeignEntityEffects.isForeign((ServerPlayer) (Object) this)) {
             IslandMainCall.run("a distant player's experience", () -> original.call(amount));
             return;
         }

@@ -37,6 +37,8 @@ public final class IslandMainCall {
     // Read by /fabrolia regions debug cmdstats.
     static final LongAdder PARKED = new LongAdder();
     static final LongAdder LATER = new LongAdder();
+    static final LongAdder LOOKS = new LongAdder();
+    static final LongAdder LOOKS_ALONE = new LongAdder();
 
     private IslandMainCall() {}
 
@@ -105,6 +107,43 @@ public final class IslandMainCall {
         });
     }
 
+    /** Whether Main still holds all islands since the last {@link #look}. Then this look is under the same hold. */
+    static boolean lookGoesOn() {
+        return IslandCommands.looksOn(runningIsland());
+    }
+
+    /**
+     * The tick is about to look at something that another island ticks, such as the items of a distant player, and
+     * may change it by what it sees. In vanilla nothing happens between the two. From here Main holds all islands,
+     * until the tick has made its change ({@link #changeSeen}) or goes on with something else.
+     */
+    static void look(String label) {
+        if (!IslandCommands.LEASE_ENABLED || !(Thread.currentThread() instanceof RegionWorkerThread worker)
+                || holdsSharedLease(worker) || lookGoesOn()) return;
+        IslandRegistry.PIsland island = runningIsland();
+        report(label);
+        // Main cannot hold in the middle of a claim or a bounded wait of its own; the next try is outside of it.
+        for (int tries = 0; tries < 2; tries++) {
+            if (parkedNow(worker, label, () -> null, IslandCommands.ModCall.LOOK) == null) break;
+            if (IslandCommands.looksOn(island)) {
+                LOOKS.increment();
+                return;
+            }
+        }
+        LOOKS_ALONE.increment();
+    }
+
+    /**
+     * {@link #callNow} for a change that relies on what the tick saw after {@link #look}. Where Main no longer holds,
+     * this thread makes the change at once: a wait for Main would only give the other island time to go on.
+     */
+    static <T> T changeSeen(String label, Supplier<T> vanillaCall) {
+        if (!(Thread.currentThread() instanceof RegionWorkerThread worker)) return vanillaCall.get();
+        VanillaOutcome<T> outcome = holdsSharedLease(worker) ? null
+                : parkedNow(worker, label, vanillaCall, IslandCommands.ModCall.SEEN);
+        return outcome == null ? vanillaCall.get() : outcome.get();
+    }
+
     /**
      * Lets Main run {@code body} at this point of the island's tick. A caller that has another place for the work
      * uses this instead of {@link #run}.
@@ -141,13 +180,18 @@ public final class IslandMainCall {
     }
 
     private static <T> VanillaOutcome<T> parkedNow(RegionWorkerThread worker, String label, Supplier<T> vanillaCall) {
+        return parkedNow(worker, label, vanillaCall, IslandCommands.ModCall.ALONE);
+    }
+
+    private static <T> VanillaOutcome<T> parkedNow(RegionWorkerThread worker, String label, Supplier<T> vanillaCall,
+                                                   IslandCommands.ModCall kind) {
         EpochDomain domain = worker.currentDomain;
         IslandRegistry.PIsland island = domain == null ? null : domain.owner;
         RegionizedServer runtime = island == null ? null : RegionScheduler.forLevel(island.domainLevel());
         if (runtime == null || IslandCommands.exclusiveCoordinatorIsland(runtime.level) != island) return null;
         VanillaOutcome<T> outcome = new VanillaOutcome<>();
         if (!IslandCommands.routeModCall(runtime, island, label,
-                () -> IslandFunctionScope.runUnscoped(() -> outcome.run(vanillaCall)))) return null;
+                () -> IslandFunctionScope.runUnscoped(() -> outcome.run(vanillaCall)), kind)) return null;
         PARKED.increment();
         return outcome;
     }

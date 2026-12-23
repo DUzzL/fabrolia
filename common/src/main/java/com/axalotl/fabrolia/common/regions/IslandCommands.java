@@ -66,6 +66,19 @@ public final class IslandCommands {
 
     private static final AtomicLong NEXT_INVOCATION_ID = new AtomicLong(1);
 
+    /** What a call of another mod needs around it, see {@link #routeModCall}. */
+    enum ModCall {
+        /** Nothing: the call is complete in itself. */
+        ALONE,
+        /**
+         * The island is about to look at something that another island ticks. Main holds all islands until the
+         * change that the look may lead to.
+         */
+        LOOK,
+        /** That change. It runs only while Main still holds, because a new wait would make the look older. */
+        SEEN
+    }
+
     /** One logical command invocation. Identity is final; state is volatile.
      *  Exactly one execution is admitted per invocation. */
     public static final class Invocation {
@@ -110,9 +123,11 @@ public final class IslandCommands {
          * Written before the body is queued, never changed after.
          */
         boolean returnable;
+        /** Null for everything but a call of another mod. Written before the body is queued, never changed after. */
+        ModCall modCall;
         /**
-         * A {@link #returnable} call close behind the island's last one: Main keeps its fence for the next ones
-         * ({@link #leaseCandidate}). Written before the body is queued, never changed after.
+         * A {@link ModCall#LOOK}, or a call close behind the island's last one: Main keeps its fence for the next
+         * ones ({@link #leaseCandidate}). Written before the body is queued, never changed after.
          */
         boolean wantsLease;
         /** The coordinator went on without this body; Main only completes the receipt. */
@@ -174,6 +189,8 @@ public final class IslandCommands {
                 + " modCalls=" + IslandMainCall.PARKED.sum()
                 + " modCallsLater=" + IslandMainCall.LATER.sum()
                 + " modCallsTakenBack=" + MOD_CALLS_TAKEN_BACK.sum()
+                + " modLooks=" + IslandMainCall.LOOKS.sum()
+                + " modLooksAlone=" + IslandMainCall.LOOKS_ALONE.sum()
                 + " dupExec=" + DUPLICATE_EXEC_ATTEMPTS.sum();
     }
 
@@ -497,9 +514,11 @@ public final class IslandCommands {
      * that waits for one of them can keep Main from running the body for good; the coordinator then
      * takes the call back and goes on.
      *
-     * @return false when the call was taken back: {@code body} did not run and never will
+     * @return false when the call was taken back, or for a {@link ModCall#SEEN} that Main no longer holds for:
+     *         {@code body} did not run and never will
      */
-    static boolean routeModCall(RegionizedServer rs, IslandRegistry.PIsland owner, String label, Runnable body) {
+    static boolean routeModCall(RegionizedServer rs, IslandRegistry.PIsland owner, String label, Runnable body,
+                                ModCall kind) {
         if (owner == null || exclusiveCoordinatorIsland(rs.level) != owner) {
             throw new IllegalStateException(label + " requires its exclusive island coordinator");
         }
@@ -507,7 +526,8 @@ public final class IslandCommands {
         inv.observesPlayers = 2;
         inv.movesPlayers = 2;
         inv.returnable = true;
-        inv.wantsLease = System.nanoTime() - owner.modCallEnd < LEASE_IDLE_NANOS;
+        inv.modCall = kind;
+        inv.wantsLease = kind == ModCall.LOOK || System.nanoTime() - owner.modCallEnd < LEASE_IDLE_NANOS;
         try {
             return routeAndPark(rs, owner, inv, () -> {
                 body.run();
@@ -636,6 +656,7 @@ public final class IslandCommands {
             Boolean leased = submitToLease(lease, owner, inv, body, lane, locks);
             if (leased != null) return leased;
         }
+        if (inv.modCall == ModCall.SEEN) return false;
         RoutedResult fut = new RoutedResult();
         // The island tick this body belongs to: exactly what an inline body of
         // this coordinator reads from getGameTime (unitGameTime = L+1). Main
@@ -1651,6 +1672,8 @@ public final class IslandCommands {
         try {
             long deferNow = System.nanoTime();
             boolean lendNow = mayLendNow();
+            boolean look = false;
+            RoutedCmd nextLook = null;
             java.util.Iterator<RoutedCmd> queued = ROUTED.iterator();
             while (queued.hasNext()) {
                 RoutedCmd next = queued.next();
@@ -1664,6 +1687,14 @@ public final class IslandCommands {
                 // A lendable body queued after the lends above stays queued for a lend instead of
                 // this batch's fence (see runLentRiddenBodies).
                 if (lendNow && lendsNow(next)) continue;
+                // Main can hold for one island only, so the other one's look gets a batch of its own.
+                if (next.inv().modCall == ModCall.LOOK) {
+                    if (look) {
+                        if (nextLook == null) nextLook = next;
+                        continue;
+                    }
+                    look = true;
+                }
                 queued.remove();
                 detached = next;
                 // Publish ledger ownership before entering any body. If
@@ -1730,6 +1761,9 @@ public final class IslandCommands {
                     FailStops.<RuntimeException>rethrow(fencedFailure);
                 }
             }
+            // The drain that its island scheduled may be the one that ran this batch.
+            var server = nextLook == null ? null : RegionScheduler.getServer();
+            if (server != null) scheduleRoutedDrain(server, nextLook.fut(), true);
         } catch (Throwable failure) {
             batchFailure = publishFatalPreserving(failure);
         } finally {
@@ -1863,6 +1897,10 @@ public final class IslandCommands {
      * area of another island, gets the lease as well. It needs one round trip per call instead of a
      * fence, and Main, which cannot end a rebuild, save or claim before that unit ends, stands
      * still for the loop as in vanilla and not for minutes.
+     *
+     * <p>A mod that looks at something of another island before it changes it gets the lease for the look
+     * ({@link ModCall#LOOK}). It then lasts until the change, whatever else waits, but ends
+     * {@link #lookIdleNanos} after the last look or change and after twice the usual maximum.
      */
     static final boolean LEASE_ENABLED = CouplingGroups.ENABLED
             && Boolean.parseBoolean(System.getProperty("fabrolia.d12.lease", "true"));
@@ -1870,6 +1908,11 @@ public final class IslandCommands {
             Long.getLong("fabrolia.d12.leaseIdleMicros", 1_000L) * 1_000L;
     static final long LEASE_MAX_NANOS =
             Long.getLong("fabrolia.d12.leaseMaxMicros", 10_000L) * 1_000L;
+    /**
+     * A machine writes a slot within microseconds after it looked at it. A look without a change costs this much.
+     * Not final for the tests.
+     */
+    static long lookIdleNanos = 500_000L;
     static final long LEASE_END_WAIT_NANOS = 500_000L;
     /** The lessee spins this long for its body before it parks (Main unparks it). */
     private static final long LEASE_SPIN_NANOS = 10_000L;
@@ -1908,6 +1951,10 @@ public final class IslandCommands {
         final long spinNanos;
         volatile long lastResumeNanos;
         volatile boolean bodyRunning;
+        /** The island looked at something ({@link ModCall#LOOK}): what it does next relies on that. */
+        volatile boolean looked;
+        /** The lessee alone: it made a change since its last look. */
+        boolean changed = true;
 
         Lease(IslandRegistry.PIsland owner, GlobalFenceFrame frame, Thread main, long spinNanos) {
             this.owner = owner;
@@ -1925,23 +1972,25 @@ public final class IslandCommands {
      * that island may lease this frame; null otherwise (the batch releases as in p2).
      *
      * <p>Calls of other mods in quick succession ({@link Invocation#wantsLease}) may lease in every
-     * drain. The wait around a claim spin or quiesce ends only with the unit that makes them.
+     * drain. The wait around a claim spin or quiesce ends only with the unit that makes them. A look
+     * leases also when others wait or are in the same batch: it is worth nothing without the lease.
      */
     private static IslandRegistry.PIsland leaseCandidate(java.util.ArrayList<RoutedCmd> fenced,
                                                          boolean mayLease) {
-        if (!LEASE_ENABLED || fenced.isEmpty() || !MAIN_HELD.isEmpty() || !ROUTED.isEmpty()) {
-            return null;
-        }
+        if (!LEASE_ENABLED || fenced.isEmpty() || !MAIN_HELD.isEmpty()) return null;
         GlobalFenceFrame frame = ACTIVE_FENCE;
         if (frame == null || frame.owner != Thread.currentThread()
                 || frame.phase != GlobalFencePhase.HELD || LEASE != null) {
             return null;
         }
         if (CommandState.mainWindowHeld() || inMainScheduledFunctionCallback()) return null;
-        IslandRegistry.PIsland owner = fenced.get(0).owner();
+        RoutedCmd look = lookOf(fenced);
+        IslandRegistry.PIsland owner = (look == null ? fenced.get(0) : look).owner();
         if (owner == null || owner.retired || !parkedForFrame(owner, frame)) {
             return null;
         }
+        if (look != null) return look.waiter() == owner.claimHolder ? owner : null;
+        if (!ROUTED.isEmpty()) return null;
         boolean modCalls = true;
         for (int i = 0, n = fenced.size(); i < n; i++) {
             RoutedCmd command = fenced.get(i);
@@ -1954,6 +2003,13 @@ public final class IslandCommands {
         return modCalls || mayLease && CouplingGroups.holdsAllCommandCells(owner) ? owner : null;
     }
 
+    private static RoutedCmd lookOf(java.util.ArrayList<RoutedCmd> batch) {
+        for (int i = 0, n = batch.size(); i < n; i++) {
+            if (batch.get(i).inv().modCall == ModCall.LOOK) return batch.get(i);
+        }
+        return null;
+    }
+
     /**
      * Main, inside the held frame after the batch bodies ran: complete the batch, then serve the
      * lessee's routed commands until the lease ends. The caller releases the frame afterwards
@@ -1963,6 +2019,10 @@ public final class IslandCommands {
         boolean modCalls = true;
         for (int i = 0, n = done.size(); i < n; i++) modCalls &= done.get(i).inv().wantsLease;
         Lease lease = new Lease(owner, ACTIVE_FENCE, Thread.currentThread(), modCalls ? MOD_CALL_SPIN_NANOS : 0L);
+        if (lookOf(done) != null) {
+            lease.looked = true;
+            lease.changed = false;
+        }
         LEASE = lease;
         LEASES.increment();
         Throwable failure = null;
@@ -2025,7 +2085,7 @@ public final class IslandCommands {
                     LEASE_CMDS.increment();
                     long now = System.nanoTime();
                     reason = leaseEndReason(RegionScheduler.poolRunning(), !ROUTED.isEmpty(),
-                            now, now, lease.openedNanos);
+                            now, now, lease.openedNanos, lease.looked);
                     if (reason != 0) lease.slot.close();
                     lease.lastResumeNanos = now;
                     completeExecuted(posted);
@@ -2043,7 +2103,7 @@ public final class IslandCommands {
             if (lease.slot.closed()) return END_UNIT;
             long now = System.nanoTime();
             int reason = leaseEndReason(RegionScheduler.poolRunning(), !ROUTED.isEmpty(), now,
-                    lease.lastResumeNanos, lease.openedNanos);
+                    lease.lastResumeNanos, lease.openedNanos, lease.looked);
             if (reason != 0) {
                 if (lease.slot.close()) return reason;
                 continue; // a submit or the lessee's own close won the race: serve or observe it
@@ -2057,15 +2117,36 @@ public final class IslandCommands {
     /**
      * FIX11: the end decision of the lease loop once the slot is empty and open, 0 to keep
      * serving. A stopped pool ends it first (fail end), then a queued routed entry (queue end),
-     * then the idle and the maximum bound. Pure, so the fail end is unit-tested.
+     * then the idle and the maximum bound. A lease with a look waits for the change instead: the next
+     * look gives way to a queued entry ({@link #looksOn}). Pure, so the fail end is unit-tested.
      */
     static int leaseEndReason(boolean poolRunning, boolean queued, long now, long lastResumeNanos,
-                              long openedNanos) {
+                              long openedNanos, boolean looked) {
         return !poolRunning ? END_FAIL
+                : looked ? now - lastResumeNanos >= lookIdleNanos ? END_IDLE
+                        : now - openedNanos >= 2 * LEASE_MAX_NANOS ? END_MAX : 0
                 : queued ? END_QUEUE
                 : now - lastResumeNanos >= LEASE_IDLE_NANOS ? END_IDLE
                 : now - openedNanos >= LEASE_MAX_NANOS ? END_MAX
                 : 0;
+    }
+
+    /**
+     * The unit's coordinator, before it looks at something of another island: true while Main holds all islands
+     * for it, which then lasts until the change. After a change the others come first when they wait.
+     */
+    static boolean looksOn(IslandRegistry.PIsland owner) {
+        Lease lease = LEASE;
+        if (lease == null || lease.owner != owner || lease.slot.closed()) return false;
+        long now = System.nanoTime();
+        if (lease.changed && (!ROUTED.isEmpty() || now - lease.openedNanos >= LEASE_MAX_NANOS)) {
+            if (lease.slot.close()) LockSupport.unpark(lease.main);
+            return false;
+        }
+        lease.changed = false;
+        lease.looked = true;
+        lease.lastResumeNanos = now;
+        return !lease.slot.closed();
     }
 
     /** The healthy completion of an executed routed command (same cut as the batch's). */
@@ -2084,12 +2165,14 @@ public final class IslandCommands {
     /**
      * The lessee: post one routed command into its open lease and wait for its result. Null when
      * the lease is closed or a queued entry must not be overtaken; the caller then takes the
-     * queued path. {@code locks}: as in {@link #awaitRoutedFence}; Main waits for no other island
+     * queued path. What follows a look relies on it, so nothing is let in between.
+     * {@code locks}: as in {@link #awaitRoutedFence}; Main waits for no other island
      * here, so only its own wait for a lock of this thread can last.
      */
     private static Boolean submitToLease(Lease lease, IslandRegistry.PIsland owner, Invocation inv,
                                          BooleanSupplier body, String lane, LockCircle.Watch locks) {
-        if (!ROUTED.isEmpty()) {
+        boolean looked = lease.looked;
+        if (!looked && !ROUTED.isEmpty()) {
             // A Main task receipt of this island or another island's command is queued. It runs
             // first; Main ends the lease when it sees the queue.
             LEASE_REFUSED.increment();
@@ -2105,7 +2188,7 @@ public final class IslandCommands {
         owner.waitingOnRoutedCommand = true;
         long w0 = System.nanoTime();
         try {
-            if (w0 - lease.openedNanos >= LEASE_MAX_NANOS
+            if (!looked && w0 - lease.openedNanos >= LEASE_MAX_NANOS
                     || !RegionScheduler.callSuccessBooleanIfHealthy(() -> lease.slot.submit(command))) {
                 LEASE_REFUSED.increment();
                 return null;
@@ -2134,6 +2217,7 @@ public final class IslandCommands {
             worker.parkedCommandFence = null;
             owner.waitingOnRoutedCommand = false;
         }
+        lease.changed = true;
         long waited = System.nanoTime() - w0;
         RegionScheduler.runSuccessBodyIfHealthy(() -> {
             ROUTE_WAIT_NANOS.add(waited);

@@ -1,6 +1,7 @@
 package com.axalotl.fabrolia.common.mixin.entity;
 
 import com.axalotl.fabrolia.common.utils.EffectMap;
+import com.axalotl.fabrolia.common.regions.DistantItems;
 import com.axalotl.fabrolia.common.regions.FabroliaLocks;
 import com.axalotl.fabrolia.common.regions.ForeignEntityEffects;
 import com.axalotl.fabrolia.common.regions.ForeignMainWork;
@@ -19,6 +20,7 @@ import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.entity.EquipmentSlot;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.ai.attributes.AttributeInstance;
+import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.Level;
 import org.spongepowered.asm.mixin.Mixin;
@@ -96,11 +98,13 @@ public abstract class LivingEntityMixin extends Entity {
     /** A mod equips a player or mob of another island, see {@link InventoryMixin}. */
     @WrapMethod(method = "setItemSlot")
     private void fabrolia$equipFromAnotherIsland(EquipmentSlot slot, ItemStack stack, Operation<Void> original) {
-        if (ForeignEntityEffects.isForeign(this)) {
+        if (!ForeignEntityEffects.isForeign(this)) {
+            original.call(slot, stack);
+        } else if ((Object) this instanceof Player player) {
+            DistantItems.changeSlot(player, () -> original.call(slot, stack));
+        } else {
             IslandMainCall.runNow("the equipment of another island's entity", () -> original.call(slot, stack));
-            return;
         }
-        original.call(slot, stack);
     }
 
     @WrapMethod(method = "die")

@@ -1015,6 +1015,7 @@ public final class RegionScheduler {
         ForeignMainWork.clear();
         PlayerTickOrder.reset();
         CommandLevelOrder.reset();
+        DistantItems.reset();
     }
 
     /** A new server in this JVM: nothing of the one before refuses it anything. */

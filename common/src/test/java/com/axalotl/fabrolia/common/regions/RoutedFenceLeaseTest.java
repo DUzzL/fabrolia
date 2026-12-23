@@ -141,7 +141,7 @@ class RoutedFenceLeaseTest {
         // FIX11: the end decision moved into the pure leaseEndReason (tested below); the loop
         // feeds it the live pool state, the queue and the lease's clocks.
         assertTrue(loop.contains("leaseEndReason(RegionScheduler.poolRunning(), !ROUTED.isEmpty(), now,\n"
-                        + "                    lease.lastResumeNanos, lease.openedNanos)"),
+                        + "                    lease.lastResumeNanos, lease.openedNanos, lease.looked)"),
                 "every lease end bound is checked in the loop");
         String decision = section(commands, "static int leaseEndReason(",
                 "private static void completeExecuted");
@@ -191,16 +191,29 @@ class RoutedFenceLeaseTest {
     @Test
     void aStoppedPoolEndsTheLeaseWithTheFailEnd() {
         long t = 1_000_000_000L;
-        assertEquals(IslandCommands.END_FAIL, IslandCommands.leaseEndReason(false, false, t, t, t));
-        assertEquals(IslandCommands.END_FAIL, IslandCommands.leaseEndReason(false, true, t, t, t));
+        assertEquals(IslandCommands.END_FAIL, IslandCommands.leaseEndReason(false, false, t, t, t, false));
+        assertEquals(IslandCommands.END_FAIL, IslandCommands.leaseEndReason(false, true, t, t, t, false));
         assertEquals(IslandCommands.END_FAIL, IslandCommands.leaseEndReason(false, true,
-                t + IslandCommands.LEASE_MAX_NANOS + IslandCommands.LEASE_IDLE_NANOS, t, t));
-        assertEquals(IslandCommands.END_QUEUE, IslandCommands.leaseEndReason(true, true, t, t, t));
+                t + IslandCommands.LEASE_MAX_NANOS + IslandCommands.LEASE_IDLE_NANOS, t, t, true));
+        assertEquals(IslandCommands.END_QUEUE, IslandCommands.leaseEndReason(true, true, t, t, t, false));
         assertEquals(IslandCommands.END_IDLE, IslandCommands.leaseEndReason(true, false,
-                t + IslandCommands.LEASE_IDLE_NANOS, t, t));
+                t + IslandCommands.LEASE_IDLE_NANOS, t, t, false));
         assertEquals(IslandCommands.END_MAX, IslandCommands.leaseEndReason(true, false,
-                t + IslandCommands.LEASE_MAX_NANOS, t + IslandCommands.LEASE_MAX_NANOS, t));
-        assertEquals(0, IslandCommands.leaseEndReason(true, false, t, t, t));
+                t + IslandCommands.LEASE_MAX_NANOS, t + IslandCommands.LEASE_MAX_NANOS, t, false));
+        assertEquals(0, IslandCommands.leaseEndReason(true, false, t, t, t, false));
+    }
+
+    /** A change that relies on a look waits for nobody else, but the hold for it is short. */
+    @Test
+    void aLookKeepsTheLeaseForItsChange() {
+        long t = 1_000_000_000L;
+        long max = IslandCommands.LEASE_MAX_NANOS;
+        assertEquals(0, IslandCommands.leaseEndReason(true, true, t, t, t, true), "a queued entry waits");
+        assertEquals(IslandCommands.END_IDLE, IslandCommands.leaseEndReason(true, true,
+                t + IslandCommands.lookIdleNanos, t, t, true));
+        assertEquals(0, IslandCommands.leaseEndReason(true, true, t + max, t + max, t, true));
+        assertEquals(IslandCommands.END_MAX, IslandCommands.leaseEndReason(true, true,
+                t + 2 * max, t + 2 * max, t, true));
     }
 
     /**
