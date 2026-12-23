@@ -11,6 +11,7 @@ import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicIntegerArray;
+import java.util.function.BooleanSupplier;
 
 import static com.axalotl.fabrolia.common.testsupport.TestSources.fabroliaSource;
 import static com.axalotl.fabrolia.common.testsupport.TestSources.section;
@@ -210,13 +211,19 @@ class RemoteLinksTest {
         AtomicInteger running = new AtomicInteger();
         AtomicInteger overlaps = new AtomicInteger();
         AtomicIntegerArray units = new AtomicIntegerArray(islands.length);
-        long end = System.nanoTime() + 300_000_000L;
+        long start = System.nanoTime();
+        // A busy machine may not run one of the threads at all for so long.
+        BooleanSupplier goesOn = () -> {
+            long nanos = System.nanoTime() - start;
+            return nanos < 300_000_000L
+                    || nanos < 20_000_000_000L && (units.get(0) <= 10 || units.get(1) <= 10 || units.get(2) <= 10);
+        };
         List<FutureTask<Void>> tasks = new ArrayList<>();
         for (int i = 0; i < islands.length; i++) {
             int index = i;
             Place user = index == 0 ? inA : index == 2 ? inC : null;
             FutureTask<Void> task = new FutureTask<>(() -> {
-                while (System.nanoTime() < end) {
+                while (goesOn.getAsBoolean()) {
                     if (!startUnit(islands[index])) {
                         Thread.onSpinWait();
                         continue;

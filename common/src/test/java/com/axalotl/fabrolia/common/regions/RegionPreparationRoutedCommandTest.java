@@ -1428,6 +1428,7 @@ class RegionPreparationRoutedCommandTest {
         } catch (Throwable problem) {
             failure.compareAndSet(null, problem);
         } finally {
+            IslandCommands.endLeaseAtUnitEnd(f.runtime, island);
             island.domain.unitGameTime = 0L;
             worker.currentDomain = null;
             if (claimed) {

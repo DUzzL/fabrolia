@@ -1900,7 +1900,8 @@ public final class IslandCommands {
      *
      * <p>A mod that looks at something of another island before it changes it gets the lease for the look
      * ({@link ModCall#LOOK}). It then lasts until the change, whatever else waits, but ends
-     * {@link #lookIdleNanos} after the last look or change and after twice the usual maximum.
+     * {@link #lookIdleNanos} after the last look or change and after {@link #lookMaxNanos}. From half of that on
+     * the next look gives way to a queued entry.
      */
     static final boolean LEASE_ENABLED = CouplingGroups.ENABLED
             && Boolean.parseBoolean(System.getProperty("fabrolia.d12.lease", "true"));
@@ -1910,9 +1911,10 @@ public final class IslandCommands {
             Long.getLong("fabrolia.d12.leaseMaxMicros", 10_000L) * 1_000L;
     /**
      * A machine writes a slot within microseconds after it looked at it. A look without a change costs this much.
-     * Not final for the tests.
+     * Not final, as the next one, for the tests: they must not meet it on a busy machine.
      */
     static long lookIdleNanos = 500_000L;
+    static long lookMaxNanos = 2 * LEASE_MAX_NANOS;
     static final long LEASE_END_WAIT_NANOS = 500_000L;
     /** The lessee spins this long for its body before it parks (Main unparks it). */
     private static final long LEASE_SPIN_NANOS = 10_000L;
@@ -2124,7 +2126,7 @@ public final class IslandCommands {
                               long openedNanos, boolean looked) {
         return !poolRunning ? END_FAIL
                 : looked ? now - lastResumeNanos >= lookIdleNanos ? END_IDLE
-                        : now - openedNanos >= 2 * LEASE_MAX_NANOS ? END_MAX : 0
+                        : now - openedNanos >= lookMaxNanos ? END_MAX : 0
                 : queued ? END_QUEUE
                 : now - lastResumeNanos >= LEASE_IDLE_NANOS ? END_IDLE
                 : now - openedNanos >= LEASE_MAX_NANOS ? END_MAX
@@ -2139,7 +2141,7 @@ public final class IslandCommands {
         Lease lease = LEASE;
         if (lease == null || lease.owner != owner || lease.slot.closed()) return false;
         long now = System.nanoTime();
-        if (lease.changed && (!ROUTED.isEmpty() || now - lease.openedNanos >= LEASE_MAX_NANOS)) {
+        if (lease.changed && (!ROUTED.isEmpty() || now - lease.openedNanos >= lookMaxNanos / 2)) {
             if (lease.slot.close()) LockSupport.unpark(lease.main);
             return false;
         }

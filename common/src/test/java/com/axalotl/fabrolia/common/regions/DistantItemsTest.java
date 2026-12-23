@@ -38,17 +38,19 @@ final class DistantItemsTest {
         net.minecraft.server.Bootstrap.bootStrap();
     }
 
-    private static final long LOOK_IDLE = IslandCommands.lookIdleNanos;
+    private static final long LOOK_IDLE = IslandCommands.lookIdleNanos, LOOK_MAX = IslandCommands.lookMaxNanos;
 
     /** Only the time limit's own test may meet it, on a busy machine too. */
     @BeforeEach
     void holdLonger() {
-        IslandCommands.lookIdleNanos = TimeUnit.MILLISECONDS.toNanos(500);
+        IslandCommands.lookIdleNanos = TimeUnit.SECONDS.toNanos(4);
+        IslandCommands.lookMaxNanos = TimeUnit.SECONDS.toNanos(60);
     }
 
     @AfterEach
     void forget() {
         IslandCommands.lookIdleNanos = LOOK_IDLE;
+        IslandCommands.lookMaxNanos = LOOK_MAX;
         DistantItems.reset();
     }
 
