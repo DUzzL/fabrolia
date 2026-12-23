@@ -3900,7 +3900,7 @@ public final class RegionScheduler {
     }
 
     /** Non-throwing read used to suppress success-only tails after a peer selected W. */
-    static Throwable workerFailureOrNull() {
+    public static Throwable workerFailureOrNull() {
         RegionWorkerPool p = pool;
         if (p == null) p = transitionPool;
         Throwable failure = p == null ? null : p.fatalFailureOrNull();

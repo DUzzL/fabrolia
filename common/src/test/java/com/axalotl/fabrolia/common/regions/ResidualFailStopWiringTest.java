@@ -106,20 +106,19 @@ final class ResidualFailStopWiringTest {
     
 
     @Test
-    void passengerAndDimensionTransitionSelectWBeforeOwnershipCleanup() throws Exception {
+    void dimensionTransitionSelectsWBeforeOwnershipCleanupAndAPassengerPassesItOn() throws Exception {
         String level = TestSources.fabroliaSourceOrThrow("common/mixin/world/ServerLevelMixin.java");
         String passenger = section(level, "private void fabrolia$guardTickPassenger",
                 "tickPassenger has removal/vehicle gates");
         int passengerBody = passenger.indexOf("original.call(vehicle, entity)");
         int passengerCatch = passenger.indexOf("catch (Throwable thrown)", passengerBody);
-        int passengerWinner = passenger.indexOf(
-                "failure = RegionScheduler.publishFatalAndSelectWinner(thrown)", passengerCatch);
-        int guardRelease = passenger.indexOf("guard.fabrolia$endTick()", passengerWinner);
+        int guardRelease = passenger.indexOf("guard.fabrolia$endTick()", passengerCatch);
         int exactRethrow = passenger.indexOf("FailStops.<RuntimeException>rethrow(failure)", guardRelease);
         assertTrue(passengerBody >= 0 && passengerCatch > passengerBody
-                        && passengerWinner > passengerCatch && guardRelease > passengerWinner
-                        && exactRethrow > guardRelease,
-                "tickPassenger must select exact W before releasing guard ownership");
+                        && guardRelease > passengerCatch && exactRethrow > guardRelease,
+                "tickPassenger releases its guard and passes the failure on (EntityTickFailureTest)");
+        assertFalse(passenger.contains("publishFatalAndSelectWinner(thrown)"),
+                "guardEntityTick around the root may contain the failure");
         assertTrue(TestSources.occurrences(passenger, "failure = RegionScheduler.publishFatalAndSelectWinner(candidate)") == 1,
                 "the passenger cleanup failure must merge behind and reselect exact W");
 

@@ -216,6 +216,11 @@ public abstract class ServerLevelMixin extends Level implements WorldGenLevel,
         });
     }
 
+    /**
+     * A failure is not published here: vanilla's {@code guardEntityTick} around this call may still contain it
+     * (NeoForge's {@code removeErroringEntities}, a mod that takes broken entities out of the world). What gets past
+     * it is fatal in {@code ParallelProcessor.tickVanillaGuarded}.
+     */
     @WrapMethod(method = "tickNonPassenger(Lnet/minecraft/world/entity/Entity;)V")
     private void fabrolia$guardTickNonPassenger(Entity entity, Operation<Void> original) {
         ParallelProcessor.TickGuard guard = (ParallelProcessor.TickGuard) entity;
@@ -225,7 +230,7 @@ public abstract class ServerLevelMixin extends Level implements WorldGenLevel,
         try {
             original.call(entity);
         } catch (Throwable thrown) {
-            failure = RegionScheduler.publishFatalAndSelectWinner(thrown);
+            failure = thrown;
         } finally {
             try {
                 guard.fabrolia$endTick();
@@ -367,10 +372,8 @@ public abstract class ServerLevelMixin extends Level implements WorldGenLevel,
         try {
             original.call(vehicle, entity);
         } catch (Throwable thrown) {
-            // Close the generation before the ownership witness becomes visible
-            // again. An outer entity/tick boundary is too late: the cleanup call
-            // below releases admission for another consumer.
-            failure = RegionScheduler.publishFatalAndSelectWinner(thrown);
+            // The root's guardEntityTick decides, as in fabrolia$guardTickNonPassenger.
+            failure = thrown;
         } finally {
             try {
                 guard.fabrolia$endTick();

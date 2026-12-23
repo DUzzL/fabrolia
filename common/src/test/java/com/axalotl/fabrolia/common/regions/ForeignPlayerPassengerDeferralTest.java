@@ -73,7 +73,7 @@ final class ForeignPlayerPassengerDeferralTest {
         String guarded = section(processor, "public static void tickPassengerVanillaGuarded(",
                 "private static void tickVanillaGuarded(");
         assertTrue(guarded.contains("ServerLevelTickPassengerInvoker"));
-        assertTrue(guarded.contains(".fabrolia$tickPassenger(vehicle, p)"));
+        assertTrue(guarded.contains(".fabrolia$tickPassenger(vehicle, ticked)"));
     }
 
     @Test

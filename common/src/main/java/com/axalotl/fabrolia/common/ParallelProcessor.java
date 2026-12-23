@@ -737,13 +737,28 @@ public final class ParallelProcessor {
     /**
      * Exact vanilla crash boundary for every regional entity/root tick.
      * {@link net.minecraft.world.level.Level#guardEntityTick}
-     * catches every Throwable, creates the vanilla "Ticking entity" report and throws it.
+     * catches every Throwable, creates the vanilla "Ticking entity" report and throws it, unless the
+     * loader or a mod contains the failure there.
      * Mandatory tick-frame restoration remains in a finally block. Portal publication
      * and success metrics occur only if the complete guarded body succeeded.
      */
     public static void tickEntityVanillaGuarded(ServerLevel world, Entity entity, boolean fabrolia) {
-        tickVanillaGuarded(world, entity, fabrolia,
-                () -> world.guardEntityTick(world::tickNonPassenger, entity));
+        tickVanillaGuarded(world, entity, fabrolia, () -> world.guardEntityTick(ticked -> {
+            try {
+                world.tickNonPassenger(ticked);
+            } catch (Throwable thrown) {
+                throwOwnFailure(thrown);
+            }
+        }, entity));
+    }
+
+    /**
+     * Whoever contains an exception in {@code guardEntityTick} takes it for a failure of the entity: NeoForge's
+     * {@code removeErroringEntities} discards it, a mod may stop ticking it. A failure that already stops the server
+     * comes from elsewhere and must not cost this entity. {@link #tickVanillaGuarded} throws it behind the guard.
+     */
+    private static void throwOwnFailure(Throwable thrown) {
+        if (RegionScheduler.workerFailureOrNull() == null) FailStops.<RuntimeException>rethrow(thrown);
     }
 
     /**
@@ -753,10 +768,14 @@ public final class ParallelProcessor {
      */
     public static void tickPassengerVanillaGuarded(ServerLevel world, Entity vehicle,
                                                    Entity passenger, boolean fabrolia) {
-        tickVanillaGuarded(world, passenger, fabrolia, () -> world.guardEntityTick(
-                p -> ((com.axalotl.fabrolia.common.mixin.world.ServerLevelTickPassengerInvoker) world)
-                        .fabrolia$tickPassenger(vehicle, p),
-                passenger));
+        tickVanillaGuarded(world, passenger, fabrolia, () -> world.guardEntityTick(ticked -> {
+            try {
+                ((com.axalotl.fabrolia.common.mixin.world.ServerLevelTickPassengerInvoker) world)
+                        .fabrolia$tickPassenger(vehicle, ticked);
+            } catch (Throwable thrown) {
+                throwOwnFailure(thrown);
+            }
+        }, passenger));
     }
 
     private static void tickVanillaGuarded(ServerLevel world, Entity entity, boolean fabrolia,

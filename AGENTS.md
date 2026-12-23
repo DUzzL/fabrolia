@@ -378,6 +378,7 @@ All are in `C/regions/RegionScheduler.java`; the pool-side twins are in `RegionW
 | `throwWorkerFailureIfAny()` | At poll points (Main task poll, connection tick, pump loops) to surface a worker failure unchanged. Not an admission gate: check-then-run is not atomic (`CommandEntityCatchEdgeWiringTest`). |
 
 Canonical shape: `try { runSuccessBodyIfHealthy(body) } catch (t) { w = publishFatalAndSelectWinner(t); cleanup; commitSuccessIfHealthy(() -> {}); throw w; }`. Examples: `MinecraftServerMixin.fabrolia$regionalPlayerServerPhase`, `RegionizedServer.rebuildIslandsIfDirty`.
+An entity's tick failure becomes fatal behind vanilla's `guardEntityTick`, not in the tick guards of `ServerLevelMixin`: NeoForge's `removeErroringEntities` and ticking-entity fixers contain it there (`ParallelProcessor.tickVanillaGuarded`).
 Cleanup failures are attached to the selected primary with `FailStops.mergeFailure` (or `mergeFailureCapped` in loops), and the winner is rethrown unchanged with `FailStops.rethrow`; do not add private copies of these helpers.
 
 ### Thread checks
