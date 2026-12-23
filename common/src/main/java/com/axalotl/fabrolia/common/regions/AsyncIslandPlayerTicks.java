@@ -498,9 +498,14 @@ public final class AsyncIslandPlayerTicks {
         ServerGamePacketListenerImpl islandListener;
         /** State lock: the turn an island cut, until the entity body Main owes for it is queued. */
         CutTurn cutTurn;
-        /** State lock: that queued entity body, and the player's tick count at the cut. */
+        /**
+         * State lock: that queued entity body, and the player's tick count at the cut, raised by the bodies of
+         * later ticks that stand in front of it ({@link #finishMainEntityFallback}).
+         */
         InboundPacket cutTurnOrdinal;
         int cutTurnTickCount;
+        /** State lock: the player's tick count when Main began the entity body it is running. */
+        int ordinalTickCount;
         /** State lock: the last tick whose entity body Main ran without an ordinal ({@link #noteMainEntityBody}). */
         long mainBodyL = Long.MIN_VALUE;
         /** State lock: the last tick whose listener tick Main's connection tick ran or queued itself. */
@@ -9168,6 +9173,7 @@ public final class AsyncIslandPlayerTicks {
                             "A5 Main entity ordinal was admitted twice");
                 }
                 state.mainEntityFallbackAdmitted = true;
+                state.ordinalTickCount = player.tickCount;
                 if (active == state.cutTurnOrdinal) {
                     state.cutTurnOrdinal = null;
                     if (player.tickCount != state.cutTurnTickCount) {
@@ -9223,6 +9229,11 @@ public final class AsyncIslandPlayerTicks {
                     }
                 }
                 InboundPacket completed = state.activeMainEntityFallback;
+                if (state.cutTurnOrdinal != null && state.mainEntityFallbackAdmitted) {
+                    // The island had begun its next unit before Main took over the cut turn: the body of that
+                    // tick was queued first. It does not stand for the one of the cut turn.
+                    state.cutTurnTickCount += fallbackPlayer(completed).tickCount - state.ordinalTickCount;
+                }
                 completeMainEntityOrdinalLocked(state, completed);
                 if (state.fallbackEntityAfterHandoff) {
                     convertDeferredFallbackToMarkerLocked(state, listener);

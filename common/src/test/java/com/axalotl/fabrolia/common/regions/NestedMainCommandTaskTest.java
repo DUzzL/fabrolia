@@ -835,12 +835,13 @@ final class NestedMainCommandTaskTest {
 
     static final class TestLevel extends ServerLevel {
         MinecraftServer server;
-        /** A mod that keeps every entity from ticking. */
-        boolean entitiesHeld;
+        /** Instead of an entity's tick; one that does nothing is a mod that keeps every entity from ticking. */
+        java.util.function.Consumer<Entity> entityBody;
         private TestLevel() { super(null, null, null, null, null, null, null, false); }
         @Override public MinecraftServer getServer() { return server; }
         @Override public <T extends Entity> void guardEntityTick(java.util.function.Consumer<T> tick, T entity) {
-            if (!entitiesHeld) super.guardEntityTick(tick, entity);
+            if (entityBody == null) super.guardEntityTick(tick, entity);
+            else entityBody.accept(entity);
         }
         @Override public ResourceKey<Level> dimension() { return Level.OVERWORLD; }
     }

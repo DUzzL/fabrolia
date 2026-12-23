@@ -169,7 +169,7 @@ final class HeadPacketReplayTest {
     @Test
     void aPlayerWhoseEntityTickAModCancelsKeepsItsListenerTick() throws Exception {
         atHead((f, unit) -> {
-            f.level.entitiesHeld = true;
+            f.level.entityBody = e -> {};
             runEntityTurn(f, f.a, unit.entityToken());
             assertEquals(Phase.EARLY_DONE, f.a.state.session.phase());
             assertNotNull(f.a.state.pendingRealLate, "the doTick still comes at the end of the unit");
@@ -196,6 +196,43 @@ final class HeadPacketReplayTest {
         long byVehicle = AsyncIslandPlayerTicks.CUT_TURNS_TICKED_BY_VEHICLE.sum();
         assertEquals(List.of("cut", "doTick"), cutAfterTheConnectionTick(player -> player.tickCount++));
         assertEquals(byVehicle + 1L, AsyncIslandPlayerTicks.CUT_TURNS_TICKED_BY_VEHICLE.sum());
+    }
+
+    /**
+     * The island lags one tick behind Main, and its next unit comes to the player before Main has taken over the
+     * turn that a packet cut: both ticks are due, and the body of the later one is no vehicle's.
+     */
+    @Test
+    void aCutTurnKeepsItsBodyWhenTheNextUnitComesBeforeMainDoes() throws Exception {
+        long byVehicle = AsyncIslandPlayerTicks.CUT_TURNS_TICKED_BY_VEHICLE.sum();
+        List<String> ran = java.util.Collections.synchronizedList(new ArrayList<>());
+        MainClock.publishForTest(FINISHED + 2L, 0L, 50_000_000L);
+        try {
+            atHead((f, unit) -> {
+                f.level.entityBody = e -> ran.add("body " + ++e.tickCount);
+                offer(f, f.a, () -> {
+                    ran.add("cut");
+                    AsyncIslandPlayerTicks.invalidateForLifecycleMutation(f.a, LifecycleMutationKind.SOFT_HANDOFF);
+                    f.a.fabrolia$bumpPlayerLifecycleEpoch();
+                });
+                var region = f.runtime.regionizer().regionForGridKey(f.runtime.regionizer().grid.keyFor(0, 0));
+                region.domain = f.island.domain;
+                unit.head();
+                unit.entityPhase();
+                assertTrue(AsyncIslandPlayerTicks.tryRunEarly(region, f.a));
+                assertEquals(0, f.a.state.owedMainEntityOrdinals, "Main brings the body of this tick");
+                f.island.logicalTick++;
+                f.island.domain.unitGameTime++;
+                unit.head();
+                unit.entityPhase();
+                assertTrue(AsyncIslandPlayerTicks.tryRunEarly(region, f.a));
+                assertEquals(1, f.a.state.owedMainEntityOrdinals, "that of the next tick waits already");
+            });
+        } finally {
+            MainClock.resetForTest();
+        }
+        assertEquals(List.of("cut", "body 1", "body 2"), ran);
+        assertEquals(byVehicle, AsyncIslandPlayerTicks.CUT_TURNS_TICKED_BY_VEHICLE.sum());
     }
 
     /** What runs for a player whose turn a packet ends after Main's connection tick met it on its island. */
