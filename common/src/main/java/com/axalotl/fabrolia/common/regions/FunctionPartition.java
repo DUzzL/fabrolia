@@ -27,8 +27,9 @@ import java.util.function.Predicate;
  * (arrival-pending, portal-pending) belong to nobody. A {@link Pass} is opened
  * once per head: it keeps exactly the candidates whose {@link FunctionPassMark}
  * it wins, so no entity is passed twice between two of its ticks whatever
- * partition it belongs to. Order: entities by id (vanilla's EntityLookup
- * insertion order), players by their PlayerList position.
+ * partition it belongs to. What a line on Main summons joins the pass for the
+ * lines after it. Order: entities by id (vanilla's EntityLookup insertion
+ * order), players by their PlayerList position.
  */
 public abstract class FunctionPartition {
 
@@ -55,13 +56,39 @@ public abstract class FunctionPartition {
     /** The claimed members of one head pass, in vanilla relative order. */
     public static final class Pass {
         final FunctionPartition partition;
+        final long id;
         final List<Entity> entities;
         final List<ServerPlayer> players;
+        /** Lines of it ran under the fence: they may have moved members away and brought new ones. */
+        boolean fenced;
 
-        Pass(FunctionPartition partition, List<Entity> entities, List<ServerPlayer> players) {
+        Pass(FunctionPartition partition, long id, List<Entity> entities, List<ServerPlayer> players) {
             this.partition = partition;
+            this.id = id;
             this.entities = entities;
             this.players = players;
+        }
+
+        /** What a line of this pass has brought into the world: vanilla's next line finds it, after all others. */
+        void adopt(List<Entity> born) {
+            for (Entity e : born) {
+                if (!e.isRemoved() && !(e instanceof ServerPlayer)
+                        && partition.claim(e, id) == FunctionPassMark.Claim.NEW) {
+                    entities.add(e);
+                }
+            }
+        }
+
+        /** The members of the function before this one that are no longer where this partition looks for its own. */
+        void rejoin(Pass before) {
+            if (before.id != id || !before.fenced) return;
+            fenced = true;
+            for (Entity e : before.entities) {
+                if (e.isRemoved() || partition.owns(e)) continue;
+                entities.add(e);
+                if (e instanceof ServerPlayer p) players.add(p);
+            }
+            FunctionPlayerSnapshot.sortByPlayerList(players);
         }
 
         public boolean isEmpty() {
@@ -74,9 +101,11 @@ public abstract class FunctionPartition {
          * opening and the line can hand the entity to another owner; the owner-local guard would
          * then stop the server for it ("score access ... on non-owned entity", 2026-12-12, a player
          * who had thrown an ender pearl through a nether portal). Such a member misses this one
-         * pass (counted, reported); its owner passes it from its next tick on.
+         * pass (counted, reported); its owner passes it from its next tick on. Under the fence
+         * nobody else can touch it, and a member that a line has just teleported stays one.
          */
         private boolean stillOwned(Entity e) {
+            if (IslandCommands.fenceWindowHeld()) return true;
             // The entity's own chunk too: its region key moves only with its own tick, so after a
             // push, a knockback or a teleport its position can already lie in another owner's chunk,
             // and a line reading blocks around it (a location predicate, positioned ~ ~ ~) would
@@ -147,7 +176,7 @@ public abstract class FunctionPartition {
             if (e instanceof ServerPlayer p) players.add(p);
         }
         FunctionPlayerSnapshot.sortByPlayerList(players);
-        return new Pass(this, members, players);
+        return new Pass(this, passId, members, players);
     }
 
     // ------------------------------------------------------------------

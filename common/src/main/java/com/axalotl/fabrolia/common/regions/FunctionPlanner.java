@@ -28,6 +28,12 @@ import java.util.Set;
  * command of its call-graph closure is known to touch nothing but the bound
  * entity ({@code @s}), state written only by fenced Main code (constants,
  * storage, teams — read only), or packets to players near the entity.
+ *
+ * <p>The order between functions is vanilla's: a root whose lines look at what
+ * another function does beyond their entity's island is Main-resident, and a
+ * scheduled function that touches what the tick functions of the islands look
+ * at makes its tick a whole one ({@link IslandFunctionHead#beginTickFunctions}).
+ * {@link FunctionFootprints} finds out who touches what.
  */
 public final class FunctionPlanner {
 
@@ -114,6 +120,9 @@ public final class FunctionPlanner {
         for (Identifier id : tickSet) drafts.put(id, draftRoot(id, FunctionPlan.Role.TICK));
         for (Identifier id : loopIds) drafts.putIfAbsent(id, draftRoot(id, FunctionPlan.Role.LOOP));
 
+        ArrayList<String> notes = new ArrayList<>();
+        Set<String> looseTimers = keepVanillaOrder(drafts.values(), notes);
+
         // Main-resident code: #load, non-partitioned roots, every other
         // schedule target, rewards that are not owner-local.
         LinkedHashMap<String, String> mainWrites = new LinkedHashMap<>();
@@ -125,7 +134,9 @@ public final class FunctionPlanner {
         for (Identifier id : sources.functionIds()) {
             FunctionIR.Function ir = sources.ir(id);
             if (ir == null) continue;
-            for (FunctionIR.Line line : ir.lines()) collectScheduleTargets(line, mainResident);
+            for (FunctionIR.Line line : ir.lines()) {
+                for (Timer timer : timers(line)) mainResident.addAll(members(sources, timer.target));
+            }
         }
         for (Identifier reward : sources.rewardFunctions()) {
             if (!ownerLocalIds.contains(reward)) mainResident.add(reward);
@@ -142,7 +153,6 @@ public final class FunctionPlanner {
         // Second pass: the conflict rule on island lines.
         ArrayList<FunctionPlan.RootPlan> tickRoots = new ArrayList<>();
         LinkedHashMap<Identifier, FunctionPlan.RootPlan> loops = new LinkedHashMap<>();
-        ArrayList<String> notes = new ArrayList<>();
         for (Draft d : drafts.values()) {
             FunctionPlan.RootPlan root = finish(d, mainWrites, mainReads);
             if (d.role == FunctionPlan.Role.TICK) tickRoots.add(root);
@@ -173,7 +183,96 @@ public final class FunctionPlanner {
         }
         return new FunctionPlan(List.copyOf(tickRoots), Collections.unmodifiableMap(loops),
                 ownerLocal, Set.copyOf(ownerLocalIds), List.copyOf(notes),
-                stateFunctions, Collections.unmodifiableMap(stateIds));
+                stateFunctions, Collections.unmodifiableMap(stateIds), looseTimers);
+    }
+
+    /**
+     * Vanilla runs one line for every entity, then the next line, one function after the other. Islands run their
+     * lines beside each other and after Main's functions of the tick. That is the same as long as no line looks at
+     * what another one does elsewhere; a root whose lines do so stays with Main, or a detection gets lost and a
+     * payment happens twice.
+     *
+     * @return the {@code schedule} targets that may run before the tick functions of the islands
+     */
+    private Set<String> keepVanillaOrder(Iterable<Draft> drafts, List<String> notes) {
+        List<Draft> islands = new ArrayList<>();
+        for (Draft d : drafts) if (d.partitioned) islands.add(d);
+        if (islands.isEmpty()) return Set.of();
+
+        FunctionFootprints footprints = new FunctionFootprints(sources);
+        Set<FunctionFootprint.Key> scratch = footprints.scratch();
+        for (Draft d : islands) {
+            for (DraftLine dl : d.lines) if (dl.fanOut != null) dl.touched = footprints.of(dl.line, dl.fanOutStage);
+        }
+
+        Set<String> timers = new LinkedHashSet<>();
+        Map<Identifier, FunctionFootprint> everyTick = new LinkedHashMap<>();
+        for (Draft d : drafts) if (!d.partitioned && d.role == FunctionPlan.Role.TICK) everyTick.put(d.id, null);
+        for (Identifier id : sources.functionIds()) {
+            FunctionIR.Function ir = sources.ir(id);
+            if (ir == null) continue;
+            for (FunctionIR.Line line : ir.lines()) {
+                for (Timer timer : timers(line)) {
+                    timers.add(timer.target);
+                    if (timer.ticks <= 1) for (Identifier next : members(sources, timer.target)) everyTick.put(next, null);
+                }
+            }
+        }
+        for (Draft d : islands) everyTick.remove(d.id);
+        everyTick.replaceAll((id, unknown) -> footprints.of(id));
+
+        for (boolean changed = true; changed; ) {
+            changed = false;
+            for (Draft d : islands) {
+                if (!d.partitioned) continue;
+                d.blocking = outOfOrder(d, islands, everyTick, scratch);
+                if (d.blocking == null) continue;
+                d.partitioned = false;
+                everyTick.put(d.id, footprints.of(d.id));
+                changed = true;
+            }
+        }
+
+        // Vanilla runs the timers of a tick after its tick functions (IslandFunctionHead.beginTickFunctions).
+        Set<String> loose = new HashSet<>();
+        List<String> bound = new ArrayList<>();
+        for (Draft d : islands) if (d.partitioned && d.role == FunctionPlan.Role.LOOP) timers.remove(d.id.toString());
+        for (String timer : timers) {
+            FunctionFootprint touched = new FunctionFootprint();
+            for (Identifier id : members(sources, timer)) touched.addAll(footprints.of(id));
+            boolean apart = true;
+            for (Draft d : islands) {
+                if (!d.partitioned || d.role != FunctionPlan.Role.TICK) continue;
+                for (DraftLine dl : d.lines) apart &= dl.touched.dependsOn(touched, scratch) == null;
+            }
+            (apart ? loose : bound).add(timer);
+        }
+        if (!bound.isEmpty()) {
+            notes.add("Scheduled functions that must follow the tick functions (all of these run on Main in their ticks): "
+                    + String.join(", ", bound));
+        }
+        return Set.copyOf(loose);
+    }
+
+    /** The first line of {@code d} whose order matters elsewhere, and why; null: none. */
+    private static String outOfOrder(Draft d, List<Draft> islands, Map<Identifier, FunctionFootprint> everyTick,
+                                     Set<FunctionFootprint.Key> scratch) {
+        for (DraftLine dl : d.lines) {
+            if (dl.touched == null) continue;
+            String where = d.id + ":" + dl.line.sourceLine() + ": ";
+            for (Map.Entry<Identifier, FunctionFootprint> other : everyTick.entrySet()) {
+                String why = dl.touched.dependsOn(other.getValue(), scratch);
+                if (why != null) return where + why + " " + other.getKey();
+            }
+            for (Draft other : islands) {
+                for (DraftLine line : other.lines) {
+                    if (line == dl || line.touched == null || !other.partitioned) continue;
+                    String why = dl.touched.farDependsOn(line.touched, scratch);
+                    if (why != null) return where + why + " " + other.id + ":" + line.line.sourceLine();
+                }
+            }
+        }
+        return null;
     }
 
     private String callbackNote(String kind, Identifier id, List<String> sites, Set<Identifier> ownerLocalIds,
@@ -205,6 +304,7 @@ public final class FunctionPlanner {
         int fanOutStage = -1;
         EntitySelector fanOut;
         FunctionEffects fx;
+        FunctionFootprint touched;
         ContextChain<CommandSourceStack> chain;
         UnboundEntryAction<CommandSourceStack> entry;
     }
@@ -1005,24 +1105,33 @@ public final class FunctionPlanner {
                 || text.contains("entity");
     }
 
-    private void collectScheduleTargets(FunctionIR.Line line, Set<Identifier> out) {
+    /** A {@code schedule function} command: the function or {@code #tag}, and how many ticks later ({@code -1}: unknown). */
+    record Timer(String target, int ticks) {}
+
+    static List<Timer> timers(FunctionIR.Line line) {
+        List<Timer> out = List.of();
         for (FunctionIR.Stage s : line.stages()) {
             List<String> lits = s.literals();
             if (lits.size() >= 2 && "schedule".equals(lits.get(0)) && "function".equals(lits.get(1))
-                    && !s.hasLiteral("clear")) {
-                FunctionIR.Node fn = s.arg("function");
-                if (fn == null) continue;
-                String text = fn.text();
-                boolean tag = text.startsWith("#");
-                Identifier id = Identifier.tryParse(tag ? text.substring(1) : text);
+                    && !s.hasLiteral("clear") && s.arg("function") != null) {
+                FunctionIR.Node time = s.arg("time");
+                String name = s.arg("function").text();
+                boolean tag = name.startsWith("#");
+                Identifier id = Identifier.tryParse(tag ? name.substring(1) : name);
                 if (id == null) continue;
-                if (!tag) {
-                    out.add(id);
-                } else {
-                    List<Identifier> members = sources.tag(id);
-                    if (members != null) out.addAll(members);
-                }
+                if (out.isEmpty()) out = new ArrayList<>(1);
+                out.add(new Timer(tag ? "#" + id : id.toString(),
+                        time != null && time.value() instanceof Integer ticks ? ticks : -1));
             }
         }
+        return out;
+    }
+
+    /** The functions a name stands for: one, or those of a {@code #tag}. */
+    static List<Identifier> members(Sources sources, String name) {
+        boolean tag = name.startsWith("#");
+        Identifier id = Identifier.tryParse(tag ? name.substring(1) : name);
+        List<Identifier> members = id == null ? List.of() : tag ? sources.tag(id) : List.of(id);
+        return members == null ? List.of() : members;
     }
 }

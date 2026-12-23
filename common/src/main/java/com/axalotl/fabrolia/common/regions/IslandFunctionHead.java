@@ -42,6 +42,7 @@ import java.util.concurrent.atomic.AtomicLong;
  * Lines whose body is not owner-local escalate on match: the first match of a
  * head hands the rest of that head (with the matches already evaluated) to
  * fenced Main in ONE routed body, still restricted to the head's members.
+ * In a whole tick ({@link #beginTickFunctions}) Main runs every root itself.
  */
 public final class IslandFunctionHead {
 
@@ -104,6 +105,60 @@ public final class IslandFunctionHead {
     // Arming (physical Main)
     // ------------------------------------------------------------------
 
+    /** Main-confined: the server tick whose functions all run on Main ({@link #beginTickFunctions}). */
+    private static long wholeTick = Long.MIN_VALUE;
+
+    /** What the server's timer queue has to answer. */
+    public interface Timers {
+        /** Whether a function that must not overtake the tick functions of the islands is due at {@code time}. */
+        boolean fabrolia$orderedFunctionDue(FunctionPlan plan, long time);
+    }
+
+    /**
+     * Head of the tick tag. Main runs the timers of a tick before any island starts it, and so before the islands'
+     * tick functions. When one of those timers changes what a tick function looks at (it resets the score that the
+     * function has to find first), all functions of this tick run on Main in vanilla's order: the tag, then the
+     * timers. The heads of this tick find nobody left to run them for.
+     *
+     * @return whether they do
+     */
+    public static boolean beginTickFunctions(FunctionPlan plan, MinecraftServer server) {
+        born = null;
+        boolean whole = plan.anyPartitionedTickRoot()
+                && ((Timers) server.getScheduledEvents())
+                        .fabrolia$orderedFunctionDue(plan, server.overworld().getGameTime() + 1L);
+        wholeTick = whole ? server.getTickCount() : Long.MIN_VALUE;
+        return whole;
+    }
+
+    public static boolean wholeTick(MinecraftServer server) {
+        return wholeTick == server.getTickCount();
+    }
+
+    /** The tag ran: in a whole tick nobody owes its functions any more. */
+    public static void endTickFunctions(MinecraftServer server) {
+        if (!wholeTick(server)) return;
+        long pass = mainPassId(server);
+        runFencedOnMain(() -> {
+            for (ServerLevel level : server.getAllLevels()) {
+                level.entityTickList.forEach(e -> ((FunctionPassMark) e).fabrolia$claimFunctionPass(pass));
+            }
+        });
+        born = new ArrayList<>();
+    }
+
+    /**
+     * Main-confined: what selectors can find since the last look, null while nobody asks. A summon is only the usual
+     * case; a mob that changed the dimension and a chunk that has just become visible count as well.
+     */
+    private static ArrayList<Entity> born;
+
+    /** An entity enters its level's lookup (any thread). */
+    public static void entityVisible(ServerLevel level, Entity entity) {
+        ArrayList<Entity> list = born;
+        if (list != null && RegionalPlayerEntityTicksV2.isPhysicalServerThread(level.getServer())) list.add(entity);
+    }
+
     /**
      * End of the tick tag: arm the partitioned #tick roots (or nothing). Runs
      * after the tag so a reload's {@code #load} precedes every island's first
@@ -162,6 +217,12 @@ public final class IslandFunctionHead {
         FIRED.clear();
         firedPlan = null;
         timerTickDone = server.getTickCount();
+        mainPass = null;
+        if (born != null && wholeTick(server)) {
+            // Vanilla's tick functions meet what a timer summons in the next tick.
+            for (Entity e : born) ((FunctionPassMark) e).fabrolia$claimFunctionPass(mainPassId(server));
+            born = null;
+        }
     }
 
     /** Main-confined: the loop a {@code remove} just disarmed (a replace-schedule re-adds it). */
@@ -206,7 +267,8 @@ public final class IslandFunctionHead {
      * inside TimerQueue.tick). Instead of executing the function under a
      * fence: the exact re-arm line runs through vanilla (TimerQueue is Main
      * state; {@code schedule … replace} semantics), the loop is armed for the
-     * island heads, and Main runs its remainder partition.
+     * island heads, and Main runs its remainder partition. In a whole tick Main
+     * runs the loop itself, for all entities.
      *
      * @return false when the callback must take vanilla's path
      */
@@ -217,15 +279,16 @@ public final class IslandFunctionHead {
         if (root == null) return false;
         CommandFunction<CommandSourceStack> current = server.getFunctions().get(id).orElse(null);
         if (current != root.function()) return false;
-        CommandSourceStack source = server.getFunctions().getGameLoopSender();
-        for (FunctionPlan.LinePlan line : root.lines()) {
-            if (line.kind() == FunctionPlan.LineKind.REARM) runRearm(line, source);
-        }
         if (firedPlan != plan) {
             FIRED.clear();
             firedPlan = plan;
         }
         if (!FIRED.contains(root)) FIRED.add(root);
+        if (wholeTick(server)) return false;
+        CommandSourceStack source = server.getFunctions().getGameLoopSender();
+        for (FunctionPlan.LinePlan line : root.lines()) {
+            if (line.kind() == FunctionPlan.LineKind.REARM) runRearm(line, source);
+        }
         runMainPartition(root, server);
         return true;
     }
@@ -351,8 +414,9 @@ public final class IslandFunctionHead {
 
     /**
      * Fenced Main: the escalated line with the matches its partition already
-     * evaluated (one evaluation: random predicates are not re-rolled), then
-     * the rest of that head's steps over the same members.
+     * evaluated (one evaluation: random predicates are not re-rolled; null: none
+     * yet), then the rest of that head's steps over the same members and those
+     * that each line adds to the world.
      */
     private static void runRemainderFenced(FunctionPlan plan, List<Step> steps, int from,
                                            List<List<Entity>> firstMatches,
@@ -363,19 +427,28 @@ public final class IslandFunctionHead {
         }
         CommandSourceStack source = server.getFunctions().getGameLoopSender();
         FunctionPlan.RootPlan abortedRoot = aborted;
-        for (int j = from; j < steps.size(); j++) {
-            Step step = steps.get(j);
-            if (step.root() == abortedRoot) continue;
-            try {
-                if (j == from) {
-                    runLine(step.line(), source, fixedFanOut(firstMatches));
-                } else {
-                    runLine(step.line(), source, fanOutOf(pass));
+        pass.fenced = true;
+        ArrayList<Entity> outer = born;
+        born = new ArrayList<>();
+        try {
+            for (int j = from; j < steps.size(); j++) {
+                Step step = steps.get(j);
+                if (step.root() == abortedRoot) continue;
+                try {
+                    if (j == from && firstMatches != null) {
+                        runLine(step.line(), source, fixedFanOut(firstMatches));
+                    } else {
+                        runLine(step.line(), source, fanOutOf(pass));
+                    }
+                } catch (RuntimeException failure) {
+                    functionFailure(step.root(), failure);
+                    abortedRoot = step.root();
                 }
-            } catch (RuntimeException failure) {
-                functionFailure(step.root(), failure);
-                abortedRoot = step.root();
+                pass.adopt(born);
+                born.clear();
             }
+        } finally {
+            born = outer;
         }
     }
 
@@ -407,6 +480,9 @@ public final class IslandFunctionHead {
         runMainPass(roots, FunctionPartition.mainLevel(server, level), mainPassId(server), false, server);
     }
 
+    /** Main-confined: the last pass of the functions that Main runs one by one in a tick. */
+    private static FunctionPartition.Pass mainPass;
+
     private static void runMainPass(List<FunctionPlan.RootPlan> roots, FunctionPartition.MainPartition partition,
                                     long passId, boolean acceptSame, MinecraftServer server) {
         // Claim first: an entity claimed here cannot be passed by an island
@@ -415,6 +491,10 @@ public final class IslandFunctionHead {
         // the OFF catch-up runs before the rebuild retires the old topology) run
         // under the global fence, so no body overlaps an island tick.
         FunctionPartition.Pass pass = partition.open(passId, acceptSame);
+        if (acceptSame) {
+            if (mainPass != null) pass.rejoin(mainPass);
+            mainPass = pass;
+        }
         if (pass.isEmpty()) return;
         boolean fence = IslandCommands.requiresMainFence() && !IslandCommands.fenceWindowHeld()
                 && partition.hasAsyncLevelMember(pass);
@@ -469,48 +549,19 @@ public final class IslandFunctionHead {
 
     private static void runMainPassMembers(List<FunctionPlan.RootPlan> roots,
                                            FunctionPartition.Pass pass, MinecraftServer server) {
-        CommandSourceStack source = server.getFunctions().getGameLoopSender();
-        for (FunctionPlan.RootPlan root : roots) {
-            try {
-                for (FunctionPlan.LinePlan line : root.lines()) {
-                    if (line.kind() != FunctionPlan.LineKind.PARTITION
-                            && line.kind() != FunctionPlan.LineKind.ESCALATE) continue;
-                    List<List<Entity>> matches = partitionStep(line, source, pass, server);
-                    if (matches == null) continue;
-                    runFencedOnMain(() -> runLine(line, source, fixedFanOut(matches)));
-                }
-            } catch (RuntimeException failure) {
-                functionFailure(root, failure);
-            }
-        }
+        runPassOnMain(FunctionAnalyzer.plan(), steps(roots, List.of()), pass, server);
     }
 
-    // ------------------------------------------------------------------
-    // Main-sync entities (physical Main, inside the MAIN_SYNC body)
-    // ------------------------------------------------------------------
-
     /**
-     * An entity tree whose tick physical Main runs (MAIN_SYNC lane, under its
-     * island's claim or in the global lane) and of which some member no pass
-     * took since its last tick: run the armed roots for those members now,
-     * before the tick body. Covers Main-owned players (an island head never
-     * runs them: strict C1), players riding a Main-ticked vehicle, and entities
-     * whose queued Main tick lagged behind their island's next head.
-     * Owner-local lines run here; an escalate match runs the rest of this pass
-     * inline under the global fence (islands Main holds count as quiescent),
-     * so neither this tick nor the members' next pass overtakes it.
+     * A pass on Main: line by line with its own members, and all that follows an escalate match under the fence, so
+     * that neither a tick nor the members' next pass overtakes it. With the fence held already, all of it.
      */
-    public static void runMainSyncEntityPass(Entity root, IslandRegistry.PIsland heldIsland,
-                                             MinecraftServer server) {
-        Armed armed = ARMED;
-        if (armed.isEmpty() || FunctionAnalyzer.plan() != armed.plan()) return;
-        // Cheap common case first: the island head already took every member.
-        if (!treeOwed(root)) return;
-        FunctionPartition partition = FunctionPartition.mainSyncTree(root, heldIsland);
-        FunctionPartition.Pass pass = partition.open(NEXT_ISLAND_PASS.getAndIncrement(), false);
-        if (pass.isEmpty()) return;
-        List<Step> steps = armed.steps();
-        if (steps.isEmpty()) return;
+    private static void runPassOnMain(FunctionPlan plan, List<Step> steps, FunctionPartition.Pass pass,
+                                      MinecraftServer server) {
+        if (IslandCommands.fenceWindowHeld()) {
+            IslandFunctionScope.runUnscoped(() -> runRemainderFenced(plan, steps, 0, null, null, pass, server));
+            return;
+        }
         CommandSourceStack source = server.getFunctions().getGameLoopSender();
         FunctionPlan.RootPlan aborted = null;
         for (int i = 0; i < steps.size(); i++) {
@@ -527,10 +578,35 @@ public final class IslandFunctionHead {
             if (matches == null) continue;
             int from = i;
             FunctionPlan.RootPlan abortedNow = aborted;
-            runFencedOnMain(() -> runRemainderFenced(
-                    armed.plan(), steps, from, matches, abortedNow, pass, server));
+            runFencedOnMain(() -> runRemainderFenced(plan, steps, from, matches, abortedNow, pass, server));
             return;
         }
+    }
+
+    // ------------------------------------------------------------------
+    // Main-sync entities (physical Main, inside the MAIN_SYNC body)
+    // ------------------------------------------------------------------
+
+    /**
+     * An entity tree whose tick physical Main runs (MAIN_SYNC lane, under its
+     * island's claim or in the global lane) and of which some member no pass
+     * took since its last tick: run the armed roots for those members now,
+     * before the tick body. Covers Main-owned players (an island head never
+     * runs them: strict C1), players riding a Main-ticked vehicle, and entities
+     * whose queued Main tick lagged behind their island's next head.
+     * Owner-local lines run here; an escalate match runs the rest of this pass
+     * inline under the global fence (islands Main holds count as quiescent).
+     */
+    public static void runMainSyncEntityPass(Entity root, IslandRegistry.PIsland heldIsland,
+                                             MinecraftServer server) {
+        Armed armed = ARMED;
+        if (armed.isEmpty() || FunctionAnalyzer.plan() != armed.plan()) return;
+        // Cheap common case first: the island head already took every member.
+        if (!treeOwed(root)) return;
+        FunctionPartition partition = FunctionPartition.mainSyncTree(root, heldIsland);
+        FunctionPartition.Pass pass = partition.open(NEXT_ISLAND_PASS.getAndIncrement(), false);
+        if (pass.isEmpty()) return;
+        runPassOnMain(armed.plan(), armed.steps(), pass, server);
     }
 
     /**

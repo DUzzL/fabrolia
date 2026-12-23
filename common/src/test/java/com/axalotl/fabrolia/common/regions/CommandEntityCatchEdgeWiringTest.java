@@ -18,13 +18,13 @@ final class CommandEntityCatchEdgeWiringTest {
                 "original.call()", "fabrolia$inTickTag = false");
         int tick = source.indexOf("fabrolia$markTickTag(");
         int drain = source.indexOf("AdvancementBuffer.beginTickHeadWindow(", tick);
-        int admission = source.indexOf(
-                "RegionScheduler.runSuccessBodyIfHealthy(() -> original.call())", drain);
+        int admission = source.indexOf("RegionScheduler.runSuccessBodyIfHealthy(() -> {", drain);
         int tickBody = source.indexOf("original.call()", admission);
+        int endOfTag = source.indexOf("IslandFunctionHead.endTickFunctions(this.server)", tickBody);
         int tickCatch = source.indexOf("catch (Throwable thrown)", tickBody);
         int markerCleanup = source.indexOf("fabrolia$inTickTag = false", tickCatch);
         assertTrue(tick >= 0 && drain > tick && admission > drain
-                        && tickBody > admission && tickCatch > tickBody
+                        && tickBody > admission && endOfTag > tickBody && tickCatch > endOfTag
                         && markerCleanup > tickCatch,
                 "the empty advancement-drain path must still atomically admit the tick-tag "
                         + "vanilla body against peer W before marker cleanup");

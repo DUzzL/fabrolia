@@ -1,6 +1,7 @@
 package com.axalotl.fabrolia.common.mixin.commands;
 
 import com.axalotl.fabrolia.common.regions.FailStops;
+import com.axalotl.fabrolia.common.regions.FunctionPlan;
 import com.axalotl.fabrolia.common.regions.IslandCommands;
 import com.axalotl.fabrolia.common.regions.IslandFunctionHead;
 import com.axalotl.fabrolia.common.regions.IslandFunctionScope;
@@ -41,10 +42,11 @@ import java.util.Queue;
  * async level) takes it once and keeps it until the end of this queue tick, so
  * later loops and callbacks of the tick run inline under it instead of each
  * quiescing every island again. Island function bodies never touch the queue
- * (guarded).
+ * (guarded). In a whole tick ({@link IslandFunctionHead#beginTickFunctions}) a
+ * loop is a callback like any other.
  */
 @Mixin(TimerQueue.class)
-public abstract class TimerQueueMixin<T> {
+public abstract class TimerQueueMixin<T> implements IslandFunctionHead.Timers {
 
     @Shadow @Final private Queue<TimerQueue.Event<T>> queue;
 
@@ -123,10 +125,25 @@ public abstract class TimerQueueMixin<T> {
             TimerCallback<T> callback = event.callback();
             boolean mainResident = callback instanceof FunctionTagCallback
                     || (callback instanceof FunctionCallback fc
-                            && !IslandFunctionHead.islandLoop(server, fc.functionId()));
+                            && (IslandFunctionHead.wholeTick(server)
+                                || !IslandFunctionHead.islandLoop(server, fc.functionId())));
             if (mainResident && ++due >= 2) return due;
         }
         return due;
+    }
+
+    @Override
+    public boolean fabrolia$orderedFunctionDue(FunctionPlan plan, long time) {
+        TimerQueue.Event<T> head = this.queue.peek();
+        if (head == null || head.triggerTime() > time) return false;
+        for (TimerQueue.Event<T> event : this.queue) {
+            if (event.triggerTime() > time) continue;
+            if (event.callback() instanceof FunctionCallback fc && !plan.looseTimer(fc.functionId(), false)
+                    || event.callback() instanceof FunctionTagCallback tag && !plan.looseTimer(tag.tagId(), true)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /** Island function bodies never touch the server timer queue. */

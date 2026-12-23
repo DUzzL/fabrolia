@@ -219,6 +219,47 @@ class FunctionPartitionedExecutionTest {
         assertEquals(3, passes);
     }
 
+    /** Summon, then initialise: vanilla's next line finds the new entity, and no other pass runs for it before it ticks. */
+    @Test
+    void whatALineSummonsIsThereForTheNextLine() throws Exception {
+        World w = new World(5);
+        HashMap<Entity, Long> marks = new HashMap<>();
+        Entity old = w.markers.get(0), born = w.markers.get(1), gone = w.markers.get(2), other = w.markers.get(3);
+        List<Entity> island = new ArrayList<>(List.of(old));
+        FunctionPartition.Pass pass = new ListPartition(island, marks).open(1, false);
+        new ListPartition(List.of(other), marks).open(2, false);
+        gone.discard();
+        island.add(born);
+        pass.adopt(List.of(born, gone, other, old));
+        assertEquals(List.of(old, born), pass.entities);
+
+        run(w, plan(), List.of(pass));
+        assertEquals("0:1,1,[t] 1:6,10,[] 2:3,20,[t] 3:4,30,[] 4:5,40,[t] ", w.state(), "the third line ran for the second marker");
+        assertTrue(new ListPartition(List.of(born), marks).open(3, false).isEmpty(), "the head of its island comes later");
+    }
+
+    /** One tick function teleports a mob away from Main's own; the next function of the tag still runs for it. */
+    @Test
+    void aMemberThatALineSendsAwayStaysInTheTag() throws Exception {
+        World w = new World(3);
+        HashMap<Entity, Long> marks = new HashMap<>();
+        FunctionPartition.Pass first = new ListPartition(w.markers, marks).open(-7, true);
+        List<Entity> here = List.of(w.markers.get(0), w.markers.get(2));
+
+        FunctionPartition.Pass second = new ListPartition(here, marks).open(-7, true);
+        second.rejoin(first);
+        assertEquals(here, second.entities, "no line has run that could move anybody");
+
+        first.fenced = true;
+        second.rejoin(first);
+        assertEquals(List.of(w.markers.get(0), w.markers.get(2), w.markers.get(1)), second.entities);
+
+        marks.clear();
+        FunctionPartition.Pass nextTick = new ListPartition(here, marks).open(-8, true);
+        nextTick.rejoin(second);
+        assertEquals(here, nextTick.entities);
+    }
+
     @Test
     void loopRearmKeepsVanillaScheduleReplaceSemantics() throws Exception {
         FunctionPlanFixture f = new FunctionPlanFixture()

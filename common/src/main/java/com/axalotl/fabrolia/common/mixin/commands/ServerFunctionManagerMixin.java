@@ -175,9 +175,10 @@ public abstract class ServerFunctionManagerMixin implements FunctionTickTagAcces
             boolean runs = this.server.tickRateManager().runsNormally();
             boolean islands = IslandCommands.requiresMainFence();
             com.axalotl.fabrolia.common.regions.FunctionPlan plan = FunctionAnalyzer.plan();
+            boolean whole = runs && islands && IslandFunctionHead.beginTickFunctions(plan, this.server);
             boolean functionsQueued = runs
-                    && (this.postReload || fabrolia$mainResidentTicking(plan, islands));
-            boolean mainRoots = runs && islands && fabrolia$anyMainResidentRoot(plan);
+                    && (this.postReload || whole || fabrolia$mainResidentTicking(plan, islands));
+            boolean mainRoots = runs && islands && (whole || fabrolia$anyMainResidentRoot(plan));
             // FIX11 c4 (C): vanilla runs the #tick roots after every player's doTick of the last
             // tick. When a Main-resident root can observe a player, wait (bounded) for the player
             // islands. Not inside a success body: its causal token would make the wait's drains
@@ -197,7 +198,10 @@ public abstract class ServerFunctionManagerMixin implements FunctionTickTagAcces
             // own vanilla body: either this admission wins first and the entered
             // call finishes its cleanup chain, or W wins and original is never
             // entered.
-            RegionScheduler.runSuccessBodyIfHealthy(() -> original.call());
+            RegionScheduler.runSuccessBodyIfHealthy(() -> {
+                original.call();
+                IslandFunctionHead.endTickFunctions(this.server);
+            });
             IslandFunctionHead.publishTickRoots(plan, runs && islands);
         } catch (Throwable thrown) {
             // tick() is an entered vanilla function body. Publish before
@@ -239,7 +243,7 @@ public abstract class ServerFunctionManagerMixin implements FunctionTickTagAcces
     @org.spongepowered.asm.mixin.Unique
     private boolean fabrolia$mainRootObservesPlayers(com.axalotl.fabrolia.common.regions.FunctionPlan plan) {
         for (CommandFunction<CommandSourceStack> f : this.ticking) {
-            if (plan.partitionedTickRoot(f) == null
+            if ((plan.partitionedTickRoot(f) == null || IslandFunctionHead.wholeTick(this.server))
                     && com.axalotl.fabrolia.common.regions.PlayerTickOrder.rootObservesPlayers(plan, f)) {
                 return true;
             }
@@ -286,7 +290,8 @@ public abstract class ServerFunctionManagerMixin implements FunctionTickTagAcces
     /**
      * The tick tag's own dispatch of each root. A partitioned root is island
      * head work: Main runs only its remainder partition, unfenced, at this
-     * exact vanilla position between the Main-resident roots.
+     * exact vanilla position between the Main-resident roots. In a whole tick
+     * ({@link IslandFunctionHead#beginTickFunctions}) it runs all of it.
      * 26.4: {@code execute} is static, so the invoke carries no receiver.
      */
     @com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation(
@@ -302,7 +307,7 @@ public abstract class ServerFunctionManagerMixin implements FunctionTickTagAcces
         if (fabrolia$inTickFunctionsTag && IslandCommands.requiresMainFence()) {
             com.axalotl.fabrolia.common.regions.FunctionPlan.RootPlan root =
                     FunctionAnalyzer.plan().partitionedTickRoot(function);
-            if (root != null) {
+            if (root != null && !IslandFunctionHead.wholeTick(this.server)) {
                 IslandFunctionHead.runMainPartition(root, this.server);
                 return;
             }

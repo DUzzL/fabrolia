@@ -305,6 +305,7 @@ public abstract class PersistentEntitySectionManagerMixin<T extends EntityAccess
         ServerLevel level = this.fabrolia$spawnIndexLevel;
         if (level != null && entityAccess instanceof Entity entity) {
             SpawnIndex.onTrackingStart(level, entity);
+            com.axalotl.fabrolia.common.regions.IslandFunctionHead.entityVisible(level, entity);
         }
     }
 

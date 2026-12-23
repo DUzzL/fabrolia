@@ -31,6 +31,8 @@ import java.util.Set;
  *   <li>{@link LineKind#GLOBAL}: anything else — the whole root stays a
  *       Main-resident fenced function.</li>
  * </ul>
+ * A root also stays with Main when the order between its lines and those of other
+ * functions matters beyond one island ({@link FunctionPlanner}).
  */
 public final class FunctionPlan {
 
@@ -64,18 +66,19 @@ public final class FunctionPlan {
     /** FIX11: command-state verdicts, per exact function object and per id. */
     private final Map<CommandFunction<?>, CommandStateFunctions.Verdict> commandStateFunctions;
     private final Map<Identifier, CommandStateFunctions.Verdict> commandStateIds;
+    private final Set<String> looseTimers;
 
     FunctionPlan(List<RootPlan> tickRoots, Map<Identifier, RootPlan> loops,
                  Set<CommandFunction<?>> ownerLocalFunctions, Set<Identifier> ownerLocalIds,
                  List<String> notes) {
-        this(tickRoots, loops, ownerLocalFunctions, ownerLocalIds, notes, new IdentityHashMap<>(), Map.of());
+        this(tickRoots, loops, ownerLocalFunctions, ownerLocalIds, notes, new IdentityHashMap<>(), Map.of(), Set.of());
     }
 
     FunctionPlan(List<RootPlan> tickRoots, Map<Identifier, RootPlan> loops,
                  Set<CommandFunction<?>> ownerLocalFunctions, Set<Identifier> ownerLocalIds,
                  List<String> notes,
                  Map<CommandFunction<?>, CommandStateFunctions.Verdict> commandStateFunctions,
-                 Map<Identifier, CommandStateFunctions.Verdict> commandStateIds) {
+                 Map<Identifier, CommandStateFunctions.Verdict> commandStateIds, Set<String> looseTimers) {
         this.tickRoots = tickRoots;
         this.loops = loops;
         this.ownerLocalFunctions = ownerLocalFunctions;
@@ -83,6 +86,7 @@ public final class FunctionPlan {
         this.notes = notes;
         this.commandStateFunctions = commandStateFunctions;
         this.commandStateIds = commandStateIds;
+        this.looseTimers = looseTimers;
     }
 
     /** Exact-object command-state verdict of this generation, or null (no verdict). */
@@ -110,6 +114,19 @@ public final class FunctionPlan {
             if (r.function() == function) return r.partitioned() ? r : null;
         }
         return null;
+    }
+
+    public boolean anyPartitionedTickRoot() {
+        for (RootPlan r : tickRoots) if (r.partitioned()) return true;
+        return false;
+    }
+
+    /**
+     * Whether a scheduled function or tag may run before the islands' tick functions of the same tick. Nothing is
+     * known about one that no function schedules. A loop of the islands comes after their tick functions anyway.
+     */
+    public boolean looseTimer(Identifier id, boolean tag) {
+        return looseTimers.contains(tag ? "#" + id : id.toString()) || !tag && partitionedLoop(id) != null;
     }
 
     public RootPlan partitionedLoop(Identifier id) {

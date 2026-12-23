@@ -1,0 +1,169 @@
+package com.axalotl.fabrolia.common.regions;
+
+import net.minecraft.resources.Identifier;
+import org.junit.jupiter.api.Test;
+
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+/**
+ * Tick functions of which one looks at what another one does elsewhere run on Main in vanilla's order; all others stay
+ * on their islands.
+ */
+class FunctionOrderRulesTest {
+
+    private static FunctionPlanFixture pack(String... tick) {
+        return new FunctionPlanFixture().tag("minecraft:tick", tick);
+    }
+
+    private static void main(FunctionPlan plan, String id, String why) {
+        FunctionPlan.RootPlan root = root(plan, id);
+        assertFalse(root.partitioned(), id + " is partitioned\n" + String.join("\n", plan.describe()));
+        assertTrue(root.blocking().contains(why), root.blocking());
+    }
+
+    private static void islands(FunctionPlan plan, String... ids) {
+        for (String id : ids) assertTrue(root(plan, id).partitioned(), root(plan, id).blocking());
+    }
+
+    private static FunctionPlan.RootPlan root(FunctionPlan plan, String id) {
+        Identifier key = Identifier.parse(id);
+        for (FunctionPlan.RootPlan root : plan.tickRoots) if (root.id().equals(key)) return root;
+        return plan.loops.get(key);
+    }
+
+    /** The usual right-click detection. Main's reset came before the islands' detection: every other click got lost. */
+    @Test
+    void aDetectionAndItsResetStayTogether() {
+        FunctionPlan plan = pack("p:detect", "p:other", "p:reset")
+                .function("p:detect", "execute as @a[scores={used=1..}] run scoreboard players add @s hits 1")
+                .function("p:other", "execute as @a[scores={jump=1..}] run scoreboard players add @s jumps 1")
+                .function("p:reset", "scoreboard players set @a used 0").plan();
+        main(plan, "p:detect", "p:detect:1: reads score used, which is written by p:reset");
+        islands(plan, "p:other");
+    }
+
+    @Test
+    void aCounterOfAllPlayersIsCountedAndReadInOneGo() {
+        FunctionPlan plan = pack("p:zero", "p:count", "p:report")
+                .function("p:zero", "scoreboard players set #online n 0")
+                .function("p:count", "execute as @a run scoreboard players add #online n 1")
+                .function("p:report", "execute if score #online n matches 0 run say nobody is here").plan();
+        main(plan, "p:count", "fake player #online n");
+    }
+
+    @Test
+    void whatOnePlayerDoesToAllOthersReachesTheNextLine() {
+        FunctionPlan plan = pack("p:alarm", "p:near")
+                .function("p:alarm",
+                        "execute as @a[scores={bell=1..}] run scoreboard players set @a alarm 1",
+                        "execute as @a[scores={alarm=1}] run scoreboard players add @s seen 1")
+                .function("p:near",
+                        "execute as @a[scores={bell=1..}] at @s run tag @e[distance=..64] add heard",
+                        "execute as @e[tag=heard] run tag @s remove heard").plan();
+        main(plan, "p:alarm", "p:alarm:1: writes score alarm, which is read by p:alarm:2");
+        islands(plan, "p:near");
+    }
+
+    @Test
+    void aFlagSharedByTheLinesOfAllIslandsKeepsThemInOrder() {
+        FunctionPlan plan = pack("p:flag")
+                .function("p:flag",
+                        "execute as @e[type=marker,tag=boss] run scoreboard players set #boss alive 1",
+                        "execute if score #boss alive matches 1 as @a run scoreboard players add @s fight 1").plan();
+        main(plan, "p:flag", "fake player #boss alive");
+    }
+
+    @Test
+    void aClockOnMainAndWhoeverReadsIt() {
+        FunctionPlan plan = pack("p:clock", "p:pay")
+                .function("p:clock", "scoreboard players add #t timer 1",
+                        "execute if score #t timer matches 20.. run scoreboard players set #t timer 0")
+                .function("p:pay", "execute if score #t timer matches 0 as @a run scoreboard players add @s coins 1").plan();
+        main(plan, "p:pay", "p:pay:1: reads fake player #t timer, which is written by p:clock");
+    }
+
+    /** What a function sets itself before it reads it hangs on no order. */
+    @Test
+    void scratchScoresTieNothingTogether() {
+        FunctionPlanFixture f = pack("p:a", "p:b", "p:c")
+                .function("p:a", "execute as @a[scores={x=1..}] run function p:a1")
+                .function("p:a1", "execute store result score #tmp calc run data get entity @s XpLevel",
+                        "execute if score #tmp calc matches 5.. run scoreboard players set @s a 1")
+                .function("p:b", "execute as @e[type=cow] run function p:b1")
+                .function("p:b1", "scoreboard players set #tmp calc 4", "function p:b2")
+                .function("p:b2", "scoreboard players operation @s b += #tmp calc")
+                .function("p:c", "scoreboard players operation #tmp calc = #base calc",
+                        "scoreboard players add #tmp calc 1");
+        islands(f.plan(), "p:a", "p:b");
+
+        f.function("p:b2", "scoreboard players operation @s b += #tmp calc").tag("minecraft:load", "p:b2");
+        main(f.plan(), "p:a", "fake player #tmp calc");
+    }
+
+    @Test
+    void whatStaysOnTheIslandStaysThere() {
+        FunctionPlan plan = pack("p:spawn", "p:push", "p:time")
+                .function("p:spawn",
+                        "execute as @e[type=item,tag=src,tag=!done] at @s run summon item ~ ~1 ~ {Tags:[\"new\"]}",
+                        "execute as @e[type=item,tag=src,tag=!done] run tag @s add done",
+                        "execute as @e[type=item,tag=new,tag=!init] run tag @s add init")
+                .function("p:push", "execute as @a at @s as @e[type=armor_stand,distance=..8] at @s run tp @s ~ ~ ~1")
+                .function("p:time", "execute if entity @a run time set noon").plan();
+        islands(plan, "p:spawn", "p:push");
+    }
+
+    @Test
+    void aFarSummonIsSeenByTheLinesThatLookForIt() {
+        FunctionPlan plan = pack("p:far")
+                .function("p:far",
+                        "execute as @a[scores={go=1..}] run summon marker 0 100 0 {Tags:[\"new\"]}",
+                        "execute as @e[type=marker,tag=new] run tag @s add init").plan();
+        main(plan, "p:far", "p:far:1: writes existence of minecraft:marker");
+    }
+
+    @Test
+    void nobodyLooksIntoAMacro() {
+        FunctionPlan plan = pack("p:run", "p:own")
+                .function("p:run", "function p:macro {n:\"x\"}")
+                .function("p:macro", "$say $(n)")
+                .function("p:own", "execute as @a run scoreboard players add @s x 1").plan();
+        main(plan, "p:own", "p:run");
+    }
+
+    /** Two functions that schedule each other for the next tick run every tick, too. */
+    @Test
+    void functionsOfEveryTickAreFoundThroughSchedule() {
+        FunctionPlan plan = pack("p:detect", "p:slow")
+                .function("p:detect", "execute as @a[scores={used=1..}] run scoreboard players add @s hits 1")
+                .function("p:slow", "execute as @a[scores={died=1..}] run scoreboard players add @s deaths 1")
+                .function("p:ping", "scoreboard players set @a used 0", "schedule function p:pong 1t")
+                .function("p:pong", "schedule function p:ping 1t")
+                .function("p:second", "scoreboard players set @a died 0", "schedule function p:second 1s")
+                .function("p:minute", "say a minute", "schedule function p:minute 60s")
+                .function("p:start", "schedule function #p:group 5s", "schedule function start 5s")
+                .function("start", "say hello").tag("p:group", "p:minute", "p:second").plan();
+        main(plan, "p:detect", "reads score used, which is written by p:ping");
+        islands(plan, "p:slow");
+        assertTrue(plan.looseTimer(Identifier.parse("p:minute"), false));
+        assertTrue(plan.looseTimer(Identifier.parse("minecraft:start"), false));
+        assertFalse(plan.looseTimer(Identifier.parse("p:second"), false), "it resets what the tick function has to find first");
+        assertFalse(plan.looseTimer(Identifier.parse("p:group"), true));
+        assertFalse(plan.looseTimer(Identifier.parse("p:unknown"), false));
+        assertTrue(plan.notes.contains("Scheduled functions that must follow the tick functions (all of these run on Main"
+                + " in their ticks): p:second, #p:group"), String.join("\n", plan.notes));
+    }
+
+    @Test
+    void loopsOfEveryTickFollowTheSameRules() {
+        FunctionPlan plan = pack("p:reset")
+                .function("p:reset", "scoreboard players set @a used 0")
+                .function("p:loop", "execute as @a[scores={used=1..}] run scoreboard players add @s hits 1",
+                        "schedule function p:loop 1t")
+                .function("p:free", "execute as @a[scores={jump=1..}] run scoreboard players add @s jumps 1",
+                        "schedule function p:free 1t").plan();
+        main(plan, "p:loop", "p:reset");
+        islands(plan, "p:free");
+        assertTrue(plan.looseTimer(Identifier.parse("p:free"), false), "a loop of the islands is no timer of Main");
+    }
+}
