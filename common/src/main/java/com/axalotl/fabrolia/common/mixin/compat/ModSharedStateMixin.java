@@ -48,6 +48,7 @@ import org.spongepowered.asm.mixin.Pseudo;
         "net.minecraft.world.level.entity.PersistentEntitySectionManager",
         "net.neoforged.neoforge.common.util.FakePlayerFactory",
         "net.neoforged.neoforge.common.world.chunk.ForcedChunkManager$TicketTracker",
+        "net.neoforged.neoforge.server.timings.TimeTracker",
         "noobanidus.mods.lootr.common.block.entity.BlockEntityTicker",
         "noobanidus.mods.lootr.common.data.DataStorage",
         "noobanidus.mods.lootr.common.data.Section",

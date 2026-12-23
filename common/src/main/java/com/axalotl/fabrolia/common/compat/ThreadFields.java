@@ -48,6 +48,16 @@ public final class ThreadFields {
         }
     }
 
+    /** Reads the number {@code field} of {@code owner} for this thread; 0 if it was not set. */
+    public static long getLong(Object owner, String field) {
+        return get(owner, field) instanceof Long value ? value : 0L;
+    }
+
+    /** Sets the number {@code field} of {@code owner} for this thread. */
+    public static void setLong(Object owner, long value, String field) {
+        set(owner, value, field);
+    }
+
     /** Reads the static flag {@code flag} for this thread; {@code false} if it was not set. */
     public static boolean getFlag(String flag) {
         return FLAGS.get().contains(flag);

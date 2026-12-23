@@ -91,6 +91,9 @@ public final class ModSharedState {
                     perIslandMap("FAKE_PLAYER_MAP")),
             entry("neoforge", "net.neoforged.neoforge.common.util.FakePlayerFactory",
                     shared("fakePlayers"), perIslandMap("fakePlayers")),
+            // Command /neoforge track: the entity or block entity whose tick is being measured, and since when.
+            entry("neoforge", "net.neoforged.neoforge.server.timings.TimeTracker",
+                    perThread("currentlyTracking", "timing")),
             // Block API caches register themselves on the level while an island looks up a
             // neighbour's storage; Main drops them on chunk load and unload.
             entry("fabric-api-lookup-api-v1", "net.minecraft.server.level.ServerLevel",
@@ -428,7 +431,7 @@ public final class ModSharedState {
         return stores;
     }
 
-    /** Every thread has its own value of each of the named object fields. */
+    /** Every thread has its own value of each of the named object fields, which hold an object or a {@code long}. */
     static Change perThread(String... fields) {
         return (owner, missing) -> {
             for (String name : fields) {
@@ -436,7 +439,9 @@ public final class ModSharedState {
                 if (field == null) {
                     missing.add(name);
                 } else if (!field.desc.equals("Ljava/lang/ThreadLocal;")
-                        && ((field.access & Opcodes.ACC_STATIC) != 0 || redirectToThread(owner, field) == 0)) {
+                        && ((field.access & Opcodes.ACC_STATIC) != 0
+                                || field.desc.length() == 1 && !field.desc.equals("J")
+                                || redirectToThread(owner, field) == 0)) {
                     missing.add(name + " as an object field");
                 }
             }
@@ -444,7 +449,8 @@ public final class ModSharedState {
     }
 
     private static int redirectToThread(ClassNode owner, FieldNode field) {
-        String type = field.desc.startsWith("[") ? field.desc : field.desc.substring(1, field.desc.length() - 1);
+        boolean number = field.desc.equals("J");
+        String value = number ? "J" : "Ljava/lang/Object;";
         int accesses = 0;
         for (MethodNode method : owner.methods) {
             for (AbstractInsnNode node : method.instructions.toArray()) {
@@ -454,12 +460,15 @@ public final class ModSharedState {
                 InsnList replacement = new InsnList();
                 replacement.add(new LdcInsnNode(field.name));
                 if (access.getOpcode() == Opcodes.GETFIELD) {
-                    replacement.add(new MethodInsnNode(Opcodes.INVOKESTATIC, THREAD_FIELDS, "get",
-                            "(Ljava/lang/Object;Ljava/lang/String;)Ljava/lang/Object;", false));
-                    replacement.add(new TypeInsnNode(Opcodes.CHECKCAST, type));
+                    replacement.add(new MethodInsnNode(Opcodes.INVOKESTATIC, THREAD_FIELDS, number ? "getLong" : "get",
+                            "(Ljava/lang/Object;Ljava/lang/String;)" + value, false));
+                    if (!number) {
+                        replacement.add(new TypeInsnNode(Opcodes.CHECKCAST, field.desc.startsWith("[") ? field.desc
+                                : field.desc.substring(1, field.desc.length() - 1)));
+                    }
                 } else {
-                    replacement.add(new MethodInsnNode(Opcodes.INVOKESTATIC, THREAD_FIELDS, "set",
-                            "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/String;)V", false));
+                    replacement.add(new MethodInsnNode(Opcodes.INVOKESTATIC, THREAD_FIELDS, number ? "setLong" : "set",
+                            "(Ljava/lang/Object;" + value + "Ljava/lang/String;)V", false));
                 }
                 replace(method, access, replacement);
                 accesses++;

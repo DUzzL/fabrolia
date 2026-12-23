@@ -306,6 +306,8 @@ class ModSharedStateTest {
 
     static class Calls {
         private int[] captured;
+        private long begun;
+        private int amounts;
         static ArrayDeque<String> stack = new ArrayDeque<>();
         static WeakHashMap<Object, String> loot = new WeakHashMap<>();
 
@@ -315,12 +317,14 @@ class ModSharedStateTest {
             }
             Flags.busy = true;
             captured = new int[1];
+            begun = Integer.MAX_VALUE + (long) name.length();
             stack.push(name);
             loot.put(this, name);
             return true;
         }
 
         void add(int amount) {
+            amounts++;
             if (captured != null) {
                 captured[0] += amount;
             }
@@ -330,7 +334,7 @@ class ModSharedStateTest {
             int[] result = captured;
             captured = null;
             Flags.busy = false;
-            return stack.pop() + loot.remove(this) + result[0];
+            return stack.pop() + loot.remove(this) + result[0] + " " + (begun - Integer.MAX_VALUE);
         }
     }
 
@@ -339,7 +343,7 @@ class ModSharedStateTest {
         String flags = Flags.class.getName().replace('.', '/');
         List<String> missing = new ArrayList<>();
         Class<?> changed = change(Calls.class, missing,
-                ModSharedState.perThread("captured"),
+                ModSharedState.perThread("captured", "begun"),
                 ModSharedState.perThreadFlag(flags, "busy"),
                 ModSharedState.perThreadCollection("stack", "loot"));
         assertEquals(List.of(), missing);
@@ -359,9 +363,9 @@ class ModSharedStateTest {
         });
         Thread worker = new Thread(other);
         worker.start();
-        assertEquals("workerworker5", other.get());
+        assertEquals("workerworker5 6", other.get());
         invoke(changed, "add", calls, 4);
-        assertEquals("mainmain7", invoke(changed, "end", calls));
+        assertEquals("mainmain7 4", invoke(changed, "end", calls));
         invoke(changed, "add", calls, 1);
         assertFalse(Flags.busy, "the mod's own field is not used any more");
     }
@@ -676,12 +680,12 @@ class ModSharedStateTest {
         List<String> missing = new ArrayList<>();
         ModSharedState.monitor("gone").apply(node, missing);
         ModSharedState.shared("gone", "captured").apply(node, missing);
-        ModSharedState.perThread("gone", "stack").apply(node, missing);
+        ModSharedState.perThread("gone", "stack", "amounts").apply(node, missing);
         ModSharedState.perThreadFlag("gone/Flags", "busy").apply(node, missing);
         ModSharedState.perThreadCollection("gone", "captured").apply(node, missing);
         ModSharedState.perIslandMap("gone", "loot").apply(node, missing);
         assertEquals(List.of("gone()", "gone", "captured as a plain collection", "gone",
-                "stack as an object field", "use of busy",
+                "stack as an object field", "amounts as an object field", "use of busy",
                 "gone as a plain static collection", "captured as a plain static collection",
                 "gone as a static map", "loot as a static map"), missing);
     }
