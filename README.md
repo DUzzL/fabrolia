@@ -328,7 +328,9 @@ region tick on a worker thread, and several regions tick at the same time.
 `MinecraftServer.isSameThread()` is false there. For your mod this means:
 
 - State kept once per server (a static map, a "currently inside this call" field) is used
-  by several threads. Use a concurrent collection or a `ThreadLocal`.
+  by several threads. Use a concurrent collection or a `ThreadLocal`. Data attachments of a level
+  or of the server can be read and set from every tick, but reading a value and setting a new one
+  are two steps: another region can come in between.
 - A tick may change the blocks and entities around it. A vanilla call that reaches farther (a
   command, a teleport to another dimension, a respawn, damage to a distant mob, a block in
   another region) runs on the server thread while the tick waits for it. The result is the
