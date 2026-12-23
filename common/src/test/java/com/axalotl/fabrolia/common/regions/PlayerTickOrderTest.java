@@ -356,7 +356,7 @@ class PlayerTickOrderTest {
         int park = routed.indexOf("private static boolean routeAndPark(");
         int note = routed.indexOf("PlayerTickOrder.noteRouted(owner, inv);", park);
         int lease = routed.indexOf("PlayerTickOrder.mustWaitForPlayers(inv, IslandClock.contextTime())", park);
-        int submit = routed.indexOf("submitToLease(lease, owner, inv, body, lane);", park);
+        int submit = routed.indexOf("submitToLease(lease, owner, inv, body, lane, locks);", park);
         assertTrue(note > park && lease > note && submit > lease,
                 "a routed body that can observe a player makes an observer and takes no lease while players are behind");
         int drain = routed.indexOf("private static void fabrolia$drainRoutedBatchEntered(boolean mayLease)");

@@ -201,6 +201,88 @@ final class IslandMainCallTest {
         }
     }
 
+    /** A mod builds in the area of another island, one call per block. */
+    @Test
+    void callsInARowShareOneFence() throws Exception {
+        try (Fixture f = new Fixture()) {
+            f.pool.start();
+            long leased = IslandCommands.LEASE_CMDS.sum();
+            runUnits(f, List.of(() -> callOften(f, () -> {})));
+            assertTrue(IslandCommands.LEASE_CMDS.sum() - leased > CALLS / 2);
+            leased = IslandCommands.LEASE_CMDS.sum();
+            runUnits(f, List.of(() -> assertEquals(1, IslandMainCall.<Integer>call("test call", () -> 1, () -> 0))));
+            assertEquals(leased, IslandCommands.LEASE_CMDS.sum(), "a single call holds nobody longer than its fence");
+        }
+    }
+
+    /** Main cannot end its claim, rebuild or save before that unit ends. */
+    @Test
+    void callsInARowShareOneFenceWhileMainWaitsForTheirIsland() throws Exception {
+        try (Fixture f = new Fixture()) {
+            f.pool.start();
+            long leased = IslandCommands.LEASE_CMDS.sum();
+            CountDownLatch entered = new CountDownLatch(1);
+            CountDownLatch done = new CountDownLatch(1);
+            AtomicReference<Throwable> failure = new AtomicReference<>();
+            assertTrue(f.pool.enqueueUnit(() -> RegionPreparationRoutedCommandTest.islandUnit(
+                    f, f.island, 9_000L, failure, done, () -> {
+                        entered.countDown();
+                        callOften(f, () -> {});
+                    })));
+            RegionPreparationRoutedCommandTest.await(entered, "the unit did not start");
+            IslandCommands.mainClaim(f.island);
+            try {
+                assertNull(failure.get());
+                assertTrue(IslandCommands.LEASE_CMDS.sum() - leased > CALLS / 2);
+            } finally {
+                IslandCommands.mainRelease(f.island);
+            }
+        }
+    }
+
+    /** As {@link #aLockAroundTheCallThatMainItselfNeedsStopsWithItsName}, for a later call of the row. */
+    @Test
+    void aLockThatMainNeedsBetweenCallsInARowStopsWithItsNameToo() throws Exception {
+        boolean tripped = FabroliaConfig.asyncFailClosedTripped;
+        try (Fixture f = new Fixture()) {
+            f.pool.start();
+            Object modLock = new Object();
+            Throwable failure = null;
+            try {
+                runUnits(f, List.of(() -> {
+                    synchronized (modLock) {
+                        callOften(f, () -> {
+                            if (TestUnsafe.getUnchecked(IslandCommands.class, null, "LEASE") == null) return;
+                            synchronized (modLock) { Thread.onSpinWait(); }
+                        });
+                    }
+                }));
+            } catch (Throwable thrown) {
+                failure = thrown;
+            }
+            assertNotNull(failure);
+            assertNotNull(f.pool.fatalFailureOrNull());
+            String message = String.valueOf(f.pool.fatalFailureOrNull().getMessage());
+            assertTrue(message.contains("waits for java.lang.Object@") && message.contains(f.main.getName()), message);
+        } finally {
+            FabroliaConfig.asyncFailClosedTripped = tripped;
+        }
+    }
+
+    private static final int CALLS = 2_000;
+
+    private static void callOften(Fixture f, Runnable body) {
+        for (int i = 0; i < CALLS; i++) {
+            int number = i;
+            assertEquals(number, IslandMainCall.<Integer>call("test call", () -> {
+                assertSame(f.main, Thread.currentThread());
+                assertTrue(f.runtime.currentThreadHoldsAllClaims());
+                body.run();
+                return number;
+            }, () -> -1));
+        }
+    }
+
     /**
      * A mod awards an advancement in its end-of-tick handler, in the tick of another player's island or on a
      * thread of its own.

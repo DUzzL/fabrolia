@@ -110,6 +110,11 @@ public final class IslandCommands {
          * Written before the body is queued, never changed after.
          */
         boolean returnable;
+        /**
+         * A {@link #returnable} call close behind the island's last one: Main keeps its fence for the next ones
+         * ({@link #leaseCandidate}). Written before the body is queued, never changed after.
+         */
+        boolean wantsLease;
         /** The coordinator went on without this body; Main only completes the receipt. */
         private boolean takenBack;
 
@@ -502,10 +507,15 @@ public final class IslandCommands {
         inv.observesPlayers = 2;
         inv.movesPlayers = 2;
         inv.returnable = true;
-        return routeAndPark(rs, owner, inv, () -> {
-            body.run();
-            return true;
-        }, "routed mod call");
+        inv.wantsLease = System.nanoTime() - owner.modCallEnd < LEASE_IDLE_NANOS;
+        try {
+            return routeAndPark(rs, owner, inv, () -> {
+                body.run();
+                return true;
+            }, "routed mod call");
+        } finally {
+            owner.modCallEnd = System.nanoTime();
+        }
     }
 
     /**
@@ -619,11 +629,11 @@ public final class IslandCommands {
         // FIX11 c4 (C): a routed body that can observe a player makes this island an observer
         // (also outside a command-block run); it takes no lease while players are behind.
         PlayerTickOrder.noteRouted(owner, inv);
+        LockCircle.Watch locks = inv.returnable ? new LockCircle.Watch() : null;
         Lease lease = LEASE;
-        // A returnable call watches its locks in the queued path.
-        if (lease != null && lease.owner == owner && !inv.returnable
+        if (lease != null && lease.owner == owner
                 && !PlayerTickOrder.mustWaitForPlayers(inv, IslandClock.contextTime())) {
-            Boolean leased = submitToLease(lease, owner, inv, body, lane);
+            Boolean leased = submitToLease(lease, owner, inv, body, lane, locks);
             if (leased != null) return leased;
         }
         RoutedResult fut = new RoutedResult();
@@ -636,7 +646,6 @@ public final class IslandCommands {
         // the same block within one W tick (sprint, rate, Main jitter).
         long ownerTime = IslandClock.contextTime();
         RoutedCmd command = new RoutedCmd(inv, body, fut, null, ownerTime, owner, Thread.currentThread());
-        LockCircle.Watch locks = inv.returnable ? new LockCircle.Watch() : null;
         long w0;
         try {
             // Main can take the receipt as soon as it is queued, even if scheduling
@@ -722,10 +731,7 @@ public final class IslandCommands {
             while (rs.globalFenceIntentMatches(frame) && !completedInLease(frame, owner, fut)) {
                 if (locks != null && locks.closed()) {
                     frame.returnRequested = true;
-                    if (locks.mainWaits()) {
-                        publishAndPropagate(new IllegalStateException("a call of another mod that Main runs"
-                                + " waits for a lock which the mod holds around that call: " + locks.circle()));
-                    }
+                    if (locks.mainWaits()) publishAndPropagate(lockedCall(locks));
                 }
                 LockSupport.parkNanos(50_000L);
             }
@@ -733,6 +739,11 @@ public final class IslandCommands {
             worker.parkedCommandFence = null;
         }
         RegionScheduler.throwWorkerFailureIfAny();
+    }
+
+    private static IllegalStateException lockedCall(LockCircle.Watch locks) {
+        return new IllegalStateException("a call of another mod that Main runs waits for a lock which the mod"
+                + " holds around that call: " + locks.circle());
     }
 
     private static boolean completedInLease(GlobalFenceFrame frame, IslandRegistry.PIsland owner,
@@ -1117,7 +1128,7 @@ public final class IslandCommands {
     /**
      * Execute the ready routed bodies under one fence acknowledged by the
      * waiters, then complete their results after release. A claim spin can
-     * inherit its own already-held claims but cannot grant a lease.
+     * inherit its own already-held claims but cannot grant a lease to a command.
      */
     public static void drainRoutedBatch() {
         drainRoutedBatch(false);
@@ -1126,7 +1137,8 @@ public final class IslandCommands {
     /**
      * {@code mayLease}: the caller is a plain Main boundary (the routed self-nudge task or the
      * post-tick drain) and holds nothing, so a batch of one island's commands may keep the fence
-     * as that island's lease (Design 12 p3). Claim spins and save/topology quiesces pass false.
+     * as that island's lease (Design 12 p3). Claim spins and save/topology quiesces pass false:
+     * they lease only to calls of other mods ({@link #leaseCandidate}).
      */
     public static void drainRoutedBatch(boolean mayLease) {
         requireMain("drainRoutedBatch");
@@ -1697,7 +1709,7 @@ public final class IslandCommands {
                     // Design 12 p3: keep this frame as the routing island's lease. Its
                     // futures complete inside the frame and Main serves its later routed
                     // commands without a new fence; the frame is released below as always.
-                    IslandRegistry.PIsland lessee = mayLease && took ? leaseCandidate(fenced) : null;
+                    IslandRegistry.PIsland lessee = took ? leaseCandidate(fenced, mayLease) : null;
                     if (lessee != null) {
                         leased = true;
                         runLease(lessee, done);
@@ -1846,6 +1858,11 @@ public final class IslandCommands {
      * <p>Bounds: the lease ends at the lessee's unit end, after {@link #LEASE_IDLE_NANOS} without
      * a routed command, after {@link #LEASE_MAX_NANOS}, as soon as {@code ROUTED} holds an entry,
      * or on failure. Afterwards routed commands take the queued path again (fallback = p2).
+     *
+     * <p>A mod that calls beyond its island in a loop, such as one that builds a structure in the
+     * area of another island, gets the lease as well. It needs one round trip per call instead of a
+     * fence, and Main, which cannot end a rebuild, save or claim before that unit ends, stands
+     * still for the loop as in vanilla and not for minutes.
      */
     static final boolean LEASE_ENABLED = CouplingGroups.ENABLED
             && Boolean.parseBoolean(System.getProperty("fabrolia.d12.lease", "true"));
@@ -1901,8 +1918,12 @@ public final class IslandCommands {
     /**
      * Main, inside the fenced batch: the island every command of {@code fenced} came from, when
      * that island may lease this frame; null otherwise (the batch releases as in p2).
+     *
+     * <p>Calls of other mods in quick succession ({@link Invocation#wantsLease}) may lease in every
+     * drain. The wait around a claim spin or quiesce ends only with the unit that makes them.
      */
-    private static IslandRegistry.PIsland leaseCandidate(java.util.ArrayList<RoutedCmd> fenced) {
+    private static IslandRegistry.PIsland leaseCandidate(java.util.ArrayList<RoutedCmd> fenced,
+                                                         boolean mayLease) {
         if (!LEASE_ENABLED || fenced.isEmpty() || !MAIN_HELD.isEmpty() || !ROUTED.isEmpty()) {
             return null;
         }
@@ -1916,14 +1937,16 @@ public final class IslandCommands {
         if (owner == null || owner.retired || !parkedForFrame(owner, frame)) {
             return null;
         }
+        boolean modCalls = true;
         for (int i = 0, n = fenced.size(); i < n; i++) {
             RoutedCmd command = fenced.get(i);
             if (command.owner() != owner || command.waiter() != owner.claimHolder
                     || command.trackedBody() != null) {
                 return null;
             }
+            modCalls &= command.inv().wantsLease;
         }
-        return CouplingGroups.holdsAllCommandCells(owner) ? owner : null;
+        return modCalls || mayLease && CouplingGroups.holdsAllCommandCells(owner) ? owner : null;
     }
 
     /**
@@ -2053,10 +2076,11 @@ public final class IslandCommands {
     /**
      * The lessee: post one routed command into its open lease and wait for its result. Null when
      * the lease is closed or a queued entry must not be overtaken; the caller then takes the
-     * queued path.
+     * queued path. {@code locks}: as in {@link #awaitRoutedFence}; Main waits for no other island
+     * here, so only its own wait for a lock of this thread can last.
      */
-    private static Boolean submitToLease(Lease lease, IslandRegistry.PIsland owner,
-                                         Invocation inv, BooleanSupplier body, String lane) {
+    private static Boolean submitToLease(Lease lease, IslandRegistry.PIsland owner, Invocation inv,
+                                         BooleanSupplier body, String lane, LockCircle.Watch locks) {
         if (!ROUTED.isEmpty()) {
             // A Main task receipt of this island or another island's command is queued. It runs
             // first; Main ends the lease when it sees the queue.
@@ -2081,6 +2105,7 @@ public final class IslandCommands {
             ROUTED_GLOBAL.increment();
             LockSupport.unpark(lease.main);
             while (ACTIVE_FENCE == lease.frame && !fut.succeeded()) {
+                if (locks != null && locks.closed() && locks.mainWaits()) throw lockedCall(locks);
                 if (System.nanoTime() - w0 < LEASE_SPIN_NANOS) {
                     Thread.onSpinWait();
                 } else {
@@ -2089,9 +2114,13 @@ public final class IslandCommands {
             }
         } catch (Throwable thrown) {
             // The slot CAS can win before a fatal observed by its caller.
-            // Even in this case a started Main body must finish before unwind.
+            // Even in this case a started Main body must finish before unwind,
+            // unless it waits for a lock that only the unwind gives back.
             Throwable failure = publishFatalPreserving(thrown);
-            while (ACTIVE_FENCE == lease.frame) LockSupport.parkNanos(50_000L);
+            while (ACTIVE_FENCE == lease.frame
+                    && !(locks != null && locks.closed() && locks.mainWaits())) {
+                LockSupport.parkNanos(50_000L);
+            }
             FailStops.<RuntimeException>rethrow(failure);
         } finally {
             worker.parkedCommandFence = null;

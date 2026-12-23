@@ -646,6 +646,9 @@ public final class IslandRegistry {
          *  safe without taking the claim; topology/save spins instead drain
          *  the routed batch so the waiter can resume and finish its unit. */
         public volatile boolean waitingOnRoutedCommand;
+        /** {@code nanoTime} at the end of the last call of another mod that Main ran for this island
+         *  ({@link IslandCommands#routeModCall}). Only the unit's coordinator uses it. */
+        long modCallEnd;
         /** FIX11 d12: this island's unit capture is open ({@link IslandBlockEvents#beginUnitCapture}
          *  to {@link IslandBlockEvents#endUnitCapture}), the window in which its own block events
          *  join the unit's drain. Written by the coordinator, read by Main for a routed body of

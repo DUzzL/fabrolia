@@ -82,7 +82,7 @@ class RoutedFenceLeaseTest {
                 "private static void execute");
         int fence = drain.indexOf("boolean took = acquireRoutedFence(Long.MAX_VALUE);");
         int bodies = drain.indexOf("() -> execute(command));");
-        int grant = drain.indexOf("IslandRegistry.PIsland lessee = mayLease && took ? leaseCandidate(fenced) : null;");
+        int grant = drain.indexOf("IslandRegistry.PIsland lessee = took ? leaseCandidate(fenced, mayLease) : null;");
         int run = drain.indexOf("runLease(lessee, done);");
         int release = drain.indexOf("releaseAllExcept();");
         int clear = drain.indexOf("if (leased) LEASE = null;");
@@ -92,8 +92,8 @@ class RoutedFenceLeaseTest {
                         + "cleared only after the frame's release");
         assertEquals(1, TestSources.occurrences(commands, "runLease(lessee, done);"));
 
-        // Plain boundaries only: the self-nudge task, the level drive head, the block-entity slot
-        // and the post-tick drain. Main holds no island claim at any of them.
+        // Commands only at plain boundaries: the self-nudge task, the level drive head, the
+        // block-entity slot and the post-tick drain. Main holds no island claim at any of them.
         assertEquals(1, TestSources.occurrences(commands, "scheduleRoutedDrain(sv, fut, true)"),
                 "the routed self-nudge is the only lease-capable drain in IslandCommands");
         assertEquals(0, TestSources.occurrences(commands, "drainRoutedBatch(true)"), "no other drain of IslandCommands may lease");
@@ -107,7 +107,7 @@ class RoutedFenceLeaseTest {
         String claim = section(commands, "public static void mainClaim(IslandRegistry.PIsland owner)",
                 "public static boolean tryMainClaim(IslandRegistry.PIsland owner)");
         assertTrue(claim.contains("drainRoutedBatch();") && !claim.contains("drainRoutedBatch(true)"),
-                "a claim spin never grants a lease");
+                "a claim spin never grants a lease to a command");
 
         String candidate = section(commands, "private static IslandRegistry.PIsland leaseCandidate",
                 "private static void runLease");
@@ -116,7 +116,8 @@ class RoutedFenceLeaseTest {
                         && candidate.contains("frame.phase != GlobalFencePhase.HELD")
                         && candidate.contains("command.owner() != owner")
                         && candidate.contains("command.trackedBody() != null")
-                        && candidate.contains("CouplingGroups.holdsAllCommandCells(owner)"),
+                        && candidate.contains("modCalls &= command.inv().wantsLease;")
+                        && candidate.contains("modCalls || mayLease && CouplingGroups.holdsAllCommandCells(owner)"),
                 "one coupled island, no queued entry, no Main-held claim, a frame this call holds");
         assertTrue(commands.contains("static final boolean LEASE_ENABLED = CouplingGroups.ENABLED\n"
                         + "            && Boolean.parseBoolean(System.getProperty(\"fabrolia.d12.lease\", \"true\"));"),
