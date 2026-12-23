@@ -526,6 +526,23 @@ class ScheduledTickSliceRegistryTest {
                     1_007L, TickPriority.HIGH, 15L), wallTarget.poll());
             assertEquals(new ScheduledTick<>("slice", new BlockPos(51, 64, 1),
                     1_007L, TickPriority.NORMAL, 17L), wallTarget.poll());
+
+            // A scheduled function copies at the head of the island's next unit (101 and 601), which is Main's tick 1000.
+            LandingGate gate = new LandingGate(new LandingGateTest.FakeEnv());
+            LandingGate.install(gate);
+            try {
+                gate.beginMainFrame(true, 50_000_000L, 999L, 50_000_000L);
+                gate.beginTimerTick();
+                IslandScheduledTicks.copyCollectedAreaFrom(target, source,
+                        new BoundingBox(0, 0, 0, 15, 255, 15), new Vec3i(48, 0, 0));
+                IslandScheduledTicks.copyCollectedAreaFrom(target, source,
+                        new BoundingBox(16, 0, 0, 31, 255, 15), new Vec3i(32, 0, 0));
+                assertEquals(List.of("first 1006", "second 1006", "slice 1006", "wall 1007"), wallTarget.getAll()
+                        .sorted(ScheduledTick.DRAIN_ORDER).map(t -> t.type() + " " + t.triggerTick()).toList());
+            } finally {
+                gate.endTimerTick(1_000L);
+                LandingGate.uninstall(gate);
+            }
         } finally {
             perLevel.remove(level);
             active.set(null, oldActive);
