@@ -1017,7 +1017,7 @@ public final class IslandTickUnit {
             RegionScheduler.throwWorkerFailureIfAny();
 
             d.handlingTickPhase = false; // vanilla flips before entities
-            d.epoch++;
+            d.beginEntityPhase();
 
             // Linearize this finite core+halo membership generation
             // against cold Region creation/replacement for THIS

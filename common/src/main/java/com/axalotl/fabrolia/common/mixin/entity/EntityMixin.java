@@ -150,7 +150,7 @@ public abstract class EntityMixin implements ParallelProcessor.TickGuard, Region
         long observed;
         do {
             observed = fabrolia$lastRegionTickToken.get();
-            if (observed == token) {
+            if (RegionKeyed.hasHadTick(observed, token)) {
                 return false;
             }
         } while (!fabrolia$lastRegionTickToken.compareAndSet(observed, token));

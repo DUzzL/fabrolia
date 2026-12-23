@@ -799,6 +799,132 @@ class IslandEntityPhaseScopeTest {
         }
     }
 
+    /** Islands keep their own time: a rocket, an item in a gateway or a teleported mob can come to one that is behind. */
+    @ParameterizedTest(name = "the other island is parked in front of its entity phase: {0}")
+    @ValueSource(booleans = {false, true})
+    void anIslandBehindLeavesOutTheTickAMovedEntityHasHad(boolean parked) throws Exception {
+        try (Fixture f = new Fixture()) {
+            PassCut cut = installCut(f, TickingChunkMap.create());
+            TransferProbe moved = TransferProbe.indexed(f, 1, SOURCE);
+            TransferProbe pulled = TransferProbe.indexed(f, 2, TARGET);
+            cut.set(f, List.of(moved, pulled));
+            enterEntityPhase(f.own, 743);
+            enterEntityPhase(f.other, 743);
+            if (parked) f.other.domain.unitGameTime = 744;
+
+            enterEntityPhase(f.own, 744);
+            moveOnTick(f, moved, List.of(moved, pulled));
+            tickEntities(f, f.own);
+            assertEquals(1, moved.ticks);
+            assertEquals(0, pulled.ticks, "it left before its turn");
+
+            moved.afterTick = null;
+            enterEntityPhase(f.other, 744);
+            tickEntities(f, f.other);
+            assertEquals(1, moved.ticks, "its tick 744 was the one on the island it left");
+            assertEquals(1, pulled.ticks, "this one has not had it");
+            enterEntityPhase(f.other, 745);
+            tickEntities(f, f.other);
+            assertEquals(2, moved.ticks, "and from there on it ticks as before");
+            assertEquals(2, pulled.ticks);
+        }
+    }
+
+    @Test
+    void anEntityLeavesOutEachTickItHasHad() throws Exception {
+        try (Fixture f = new Fixture()) {
+            PassCut cut = installCut(f, TickingChunkMap.create());
+            TransferProbe moved = TransferProbe.indexed(f, 1, SOURCE);
+            cut.set(f, List.of(moved));
+            enterEntityPhase(f.other, 740);
+            f.other.logicalTick = 740;
+            enterEntityPhase(f.own, 744);
+            moveOnTick(f, moved, List.of(moved));
+            tickEntities(f, f.own);
+            moved.afterTick = null;
+            for (long l = 741; l <= 744; l++) {
+                enterEntityPhase(f.other, l);
+                tickEntities(f, f.other);
+                assertEquals(1, moved.ticks, "tick " + l);
+            }
+            enterEntityPhase(f.other, 745);
+            tickEntities(f, f.other);
+            assertEquals(2, moved.ticks);
+        }
+    }
+
+    @Test
+    void anOverloadedIslandTicksAMovedEntityAtOnce() throws Exception {
+        try (Fixture f = new Fixture()) {
+            PassCut cut = installCut(f, TickingChunkMap.create());
+            TransferProbe moved = TransferProbe.indexed(f, 1, SOURCE);
+            cut.set(f, List.of(moved));
+            enterEntityPhase(f.other, 739);
+            f.other.logicalTick = 739;
+            enterEntityPhase(f.own, 744);
+            moveOnTick(f, moved, List.of(moved));
+            tickEntities(f, f.own);
+            moved.afterTick = null;
+            enterEntityPhase(f.other, 740);
+            tickEntities(f, f.other);
+            assertEquals(2, moved.ticks, "a mob must not stand still until the island has made up its lag");
+        }
+    }
+
+    @Test
+    void anIslandInStepTicksAMovedEntityInItsNextUnit() throws Exception {
+        try (Fixture f = new Fixture()) {
+            PassCut cut = installCut(f, TickingChunkMap.create());
+            TransferProbe moved = TransferProbe.indexed(f, 1, SOURCE);
+            cut.set(f, List.of(moved));
+            enterEntityPhase(f.other, 744);
+            enterEntityPhase(f.own, 744);
+            moveOnTick(f, moved, List.of(moved));
+            tickEntities(f, f.own);
+
+            moved.afterTick = null;
+            tickEntities(f, f.other);
+            assertEquals(1, moved.ticks, "the rest of a pass that has had this tick does not add one");
+            enterEntityPhase(f.other, 745);
+            tickEntities(f, f.other);
+            assertEquals(2, moved.ticks);
+        }
+    }
+
+    /** {@code body} brings {@code all} to the other island in its tick, as Main's tick under the fence can. */
+    private static void moveOnTick(Fixture f, TransferProbe body, List<TransferProbe> all) {
+        body.bodyOwner = f.source;
+        body.afterTick = () -> {
+            for (TransferProbe probe : all) {
+                probe.bodyOwner = null;
+                probe.chunk = ChunkPos.containing(FOREIGN);
+                f.runtime.reindexMovedTree(probe);
+                probe.bodyOwner = f.foreign;
+            }
+        };
+    }
+
+    /** What a unit of tick {@code l} does up to its entity phase. */
+    private static void enterEntityPhase(IslandRegistry.PIsland island, long l) {
+        island.logicalTick = l - 1;
+        island.domain.unitGameTime = l;
+        island.domain.beginEntityPhase();
+        markQueueJoined(island.domain, island.domain.epoch);
+    }
+
+    private static void tickEntities(Fixture f, IslandRegistry.PIsland island) throws Exception {
+        onWorker(() -> {
+            var worker = (RegionWorkerThread) Thread.currentThread();
+            f.claimUnit(worker, island);
+            try {
+                f.runtime.tickIslandEntitiesInVanillaOrder(island, false);
+            } finally {
+                f.releaseUnit(worker, island);
+            }
+        });
+        island.logicalTick = island.domain.unitGameTime;
+    }
+
     @ParameterizedTest(name = "parallel entity calculations: {0}")
     @ValueSource(booleans = {false, true})
     void initialEntityClaimWaitsForAnUngroupedHaloDoneSeal(boolean parallel) throws Exception {
@@ -1014,7 +1140,7 @@ class IslandEntityPhaseScopeTest {
         @Override public long fabrolia$getRegionKey() { return key; }
         @Override public void fabrolia$setRegionKey(long key) { this.key = key; }
         @Override public boolean fabrolia$tryMarkRegionTick(long token) {
-            if (marked == token) return false;
+            if (RegionKeyed.hasHadTick(marked, token)) return false;
             marked = token;
             return true;
         }

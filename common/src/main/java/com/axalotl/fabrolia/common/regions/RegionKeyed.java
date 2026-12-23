@@ -14,6 +14,17 @@ package com.axalotl.fabrolia.common.regions;
 public interface RegionKeyed {
     long NO_REGION = Long.MIN_VALUE;
 
+    /** In a mark: the entity has had the ticks up to this token ({@link EpochDomain#tokenAfter}). No epoch reaches the bit. */
+    long UP_TO = 1L << 47;
+
+    /** Whether an entity with this mark has had the tick of {@code token}. */
+    static boolean hasHadTick(long mark, long token) {
+        if (mark == token) return true;
+        if ((mark & UP_TO) == 0L) return false;
+        long ahead = (mark ^ UP_TO) - token;
+        return ahead >= 0L && ahead < MainClock.OVERLOAD_LAG;
+    }
+
     long fabrolia$getRegionKey();
 
     void fabrolia$setRegionKey(long key);
@@ -44,7 +55,7 @@ public interface RegionKeyed {
      *
      * @param expectedFrom the predecessor domain's current token; the mark is moved
      *                     ONLY if it is exactly this
-     * @param newToken     the successor domain's current token
+     * @param newToken     the successor domain's current token, or one it has yet to come to
      * @return true iff the mark was carried
      */
     boolean fabrolia$carryRegionTickMark(long expectedFrom, long newToken);

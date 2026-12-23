@@ -270,6 +270,9 @@ final class EpochDomain {
      *  real game time. */
     volatile long unitGameTime;
 
+    /** The {@link #unitGameTime} of the entity phase that {@link #tickToken()} stands for. */
+    volatile long entityPhaseTime;
+
     /** The island this timeline belongs to (null = the global domain). Lets
      *  registration-time seams route by execution context (e.g. mid-unit BE
      *  registrations into the island's same-tick pending list).
@@ -305,6 +308,7 @@ final class EpochDomain {
         if (pred == null || pred == this) return;
         this.tickTokenPrefix = pred.tickTokenPrefix;
         this.epoch = pred.epoch;
+        this.entityPhaseTime = pred.entityPhaseTime;
     }
 
     /** Per-entity dedup token for the current epoch (an entity migrating
@@ -316,5 +320,25 @@ final class EpochDomain {
     /** At the unit head, before the epoch advances: the {@link #tickToken()} of the unit's entity phase. */
     long nextTickToken() {
         return tickTokenPrefix | (epoch + 1L & TICK_TOKEN_EPOCH_MASK);
+    }
+
+    /** The unit reaches its entity phase. */
+    void beginEntityPhase() {
+        entityPhaseTime = unitGameTime;
+        epoch++;
+    }
+
+    /**
+     * While no island runs: the mark for an entity that comes from {@code from} and has had the tick of its last
+     * entity phase. An island that has yet to come to that tick leaves the entity out up to there.
+     */
+    long tokenAfter(EpochDomain from) {
+        IslandRegistry.PIsland island = owner;
+        if (island == null || from.owner == null) return tickToken();
+        // A unit parked in front of its entity phase, else the next unit.
+        long next = unitGameTime > entityPhaseTime ? unitGameTime : Math.max(unitGameTime, island.logicalTick) + 1L;
+        long behind = from.entityPhaseTime - next + 1L;
+        return behind > 0L && behind < MainClock.OVERLOAD_LAG
+                ? tickTokenPrefix | RegionKeyed.UP_TO | (epoch + behind & TICK_TOKEN_EPOCH_MASK) : tickToken();
     }
 }

@@ -109,7 +109,7 @@ final class PetOwnerTeleportFenceTest {
 
         String server = TestSources.fabroliaSource("common/regions/RegionizedServer.java");
         int method = server.indexOf("void reindexMovedTree(Entity e)");
-        int move = server.indexOf("indexMove(e, from, current)", method);
+        int move = server.indexOf("indexMove(e, from, current, true)", method);
         int passengers = server.indexOf("reindexMovedTree(passenger)", method);
         int end = server.indexOf("private void indexMove(", method);
         assertTrue(method >= 0 && move > method && passengers > move && end > passengers,
@@ -138,7 +138,7 @@ final class PetOwnerTeleportFenceTest {
         String server = TestSources.fabroliaSource("common/regions/RegionizedServer.java");
         int method = server.indexOf("void reindexTeleportedTree(Entity e)");
         int indexed = server.indexOf("from.entities.contains(e)", method);
-        int move = server.indexOf("indexMove(e, from, current)", indexed);
+        int move = server.indexOf("indexMove(e, from, current, true)", indexed);
         int passengers = server.indexOf("reindexTeleportedTree(passenger)", move);
         assertTrue(method >= 0 && indexed > method && move > indexed && passengers > move,
                 "only an entity indexed in this level moves, with the tick-mark carry, tree-wide");

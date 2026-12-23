@@ -2757,7 +2757,7 @@ public final class RegionizedServer {
             long current = regionizer.grid.keyFor(e.chunkPosition().pack());
             if (stored != RegionKeyed.NO_REGION && stored != current) {
                 Region from = regionizer.peekByGridKey(stored);
-                if (from != null) indexMove(e, from, current);
+                if (from != null) indexMove(e, from, current, true);
             }
         }
         for (Entity passenger : e.getPassengers()) reindexMovedTree(passenger);
@@ -2775,13 +2775,18 @@ public final class RegionizedServer {
             long current = regionizer.grid.keyFor(e.chunkPosition().pack());
             if (stored != RegionKeyed.NO_REGION && stored != current) {
                 Region from = regionizer.peekByGridKey(stored);
-                if (from != null && from.entities.contains(e)) indexMove(e, from, current);
+                if (from != null && from.entities.contains(e)) indexMove(e, from, current, true);
             }
         }
         for (Entity passenger : e.getPassengers()) reindexTeleportedTree(passenger);
     }
 
     private void indexMove(Entity e, Region from, long newKey) {
+        indexMove(e, from, newKey, false);
+    }
+
+    /** {@code fenced}: no island of the level runs, and the entity may come to one with a clock of its own. */
+    private void indexMove(Entity e, Region from, long newKey, boolean fenced) {
         removeFromIndex(from, e);
         Region to = regionizer.admitEntity(newKey, e);
         ((RegionKeyed) e).fabrolia$setRegionKey(newKey);
@@ -2792,8 +2797,9 @@ public final class RegionizedServer {
         // the predecessor's current token (a CAS, so an entity that has not ticked
         // this epoch is never marked and never loses a tick it is owed).
         if (from.domain != null && to.domain != null && from.domain != to.domain) {
-            ((RegionKeyed) e).fabrolia$carryRegionTickMark(
-                    from.domain.tickToken(), to.domain.tickToken());
+            // Of a player A5 counts the ticks.
+            ((RegionKeyed) e).fabrolia$carryRegionTickMark(from.domain.tickToken(),
+                    fenced && !(e instanceof ServerPlayer) ? to.domain.tokenAfter(from.domain) : to.domain.tickToken());
         }
     }
 
