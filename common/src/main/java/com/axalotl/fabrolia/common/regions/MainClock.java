@@ -112,6 +112,11 @@ public final class MainClock {
     private static final long SKIP_TICKS = 20L;
     private static final long SKIP_INTERVAL_NANOS = 10_000_000_000L;
     private static final long SKIP_INTERVAL_TICKS = 100L;
+    /**
+     * From this many ticks behind on an island is overloaded. A player or an entity that comes to it from a clock
+     * that is ahead then no longer leaves out the ticks it has had: it would stand still for that long.
+     */
+    static final int OVERLOAD_LAG = 5;
 
     /** Main's tick {@code tick}, the due time of tick+1 and the tick period at the publish. */
     record Published(long tick, long dueNext, long period) {}

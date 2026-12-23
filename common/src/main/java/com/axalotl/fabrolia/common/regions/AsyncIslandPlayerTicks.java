@@ -2952,6 +2952,15 @@ public final class AsyncIslandPlayerTicks {
     static final LongAdder MAIN_LISTENERS_AHEAD = new LongAdder();
 
     /**
+     * Whether the listener ticks of a player that changes between an island and Main are counted: pickup and the
+     * use of an item would stand still after a ride on an overloaded island. What a mount leaves out there and
+     * what a dismount repeats make up for each other.
+     */
+    private static boolean keepsUpWithMain(long l) {
+        return MainClock.tick() - l < MainClock.OVERLOAD_LAG;
+    }
+
+    /**
      * State lock, an island's turn of {@code unitL}: Main's connection tick met this player before the
      * island admitted it (a respawn, a rider about to leave its vehicle) and ran the listener tick of
      * {@code unitL} itself. A connection has one listener tick per tick; an island that lags behind Main
@@ -2960,7 +2969,7 @@ public final class AsyncIslandPlayerTicks {
      */
     static boolean mainRanListenerAheadLocked(PlayerState state, long unitL) {
         return state.mainListeners.contains(unitL) && state.lastEntityOrdinalL != unitL
-                && OrderIds.islandsOnMainClock();
+                && OrderIds.islandsOnMainClock() && keepsUpWithMain(unitL);
     }
 
     /**
@@ -3546,7 +3555,7 @@ public final class AsyncIslandPlayerTicks {
             ServerGamePacketListenerImpl listener = player.connection;
             if (state.mainDisconnectPending || state.listenerGate != null && state.listenerGate != listener
                     || phase != IslandPlayerTurnSession.Phase.MAIN && !isMainHandoffPhase(phase)
-                    || !takeIslandListenerLocked(state, listener, l)) return;
+                    || !keepsUpWithMain(l) || !takeIslandListenerLocked(state, listener, l)) return;
             enqueueMainIngressLocked(state, listener, InboundPacket.listenerTick(listener, state.islandListenerBody));
             // The entity pass of this unit can still reach a player that leaves the vehicle.
             state.mainListeners.add(l);

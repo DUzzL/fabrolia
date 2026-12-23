@@ -465,8 +465,37 @@ class ListenerSkipExecutionTest {
     @Test
     void anIslandThatLagsLeavesOutOneListenerTickForEachTickMainWasAhead() {
         for (long l = T; l < T + 4; l++) state.mainListeners.add(l);
+        MainClock.publishForTest(T + 4, 0L, 50_000_000L);
         for (long l = T; l < T + 4; l++) assertTrue(AsyncIslandPlayerTicks.mainRanListenerAheadLocked(state, l));
         assertFalse(AsyncIslandPlayerTicks.mainRanListenerAheadLocked(state, T + 4), "from here on it is in step");
+
+        MainClock.publishForTest(T + 5, 0L, 50_000_000L);
+        assertFalse(AsyncIslandPlayerTicks.mainRanListenerAheadLocked(state, T), "no standstill on an overloaded island");
+        assertTrue(AsyncIslandPlayerTicks.mainRanListenerAheadLocked(state, T + 1));
+    }
+
+    @Test
+    void aVehicleOnAnOverloadedIslandBringsNoListenerTicks() throws Exception {
+        try (var f = new NestedMainCommandTaskTest.Fixture()) {
+            f.withIngressMain(() -> {
+                var rider = f.a.state;
+                rider.islandListener = f.a.connection;
+                rider.islandListenerBody = body;
+                rider.islandListeners.add(T);
+                rider.islandListeners.add(T + 1);
+                MainClock.publishForTest(T + 5, 0L, 50_000_000L);
+                java.util.function.BooleanSupplier vehicle = () -> {
+                    AsyncIslandPlayerTicks.noteMainEntityBody(f.a);
+                    return true;
+                };
+                IslandClock.callWithRoutedOwnerTime(T, vehicle);
+                assertTrue(rider.mainIngress.isEmpty(), "they would come on top of those of Main's connection tick");
+                IslandClock.callWithRoutedOwnerTime(T + 1, vehicle);
+                assertEquals(1, rider.mainIngress.size());
+                rider.mainIngress.clear();
+                f.mainTasks.clear();
+            });
+        }
     }
 
     @Test
