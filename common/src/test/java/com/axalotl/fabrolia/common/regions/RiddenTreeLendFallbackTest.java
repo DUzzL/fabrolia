@@ -158,8 +158,8 @@ class RiddenTreeLendFallbackTest {
         // Production publishes a lease only inside its held frame, so the fence branch answers first
         // there (see the next test); the lease branch alone is reached with the frame already gone.
         field("LEASE").set(null, newNested("Lease",
-                new Class<?>[]{IslandRegistry.PIsland.class, nested("GlobalFenceFrame"), Thread.class},
-                lessee, frame(), Thread.currentThread()));
+                new Class<?>[]{IslandRegistry.PIsland.class, nested("GlobalFenceFrame"), Thread.class, long.class},
+                lessee, frame(), Thread.currentThread(), 0L));
         long fenced = IslandCommands.RIDDEN_LEND_FENCED.sum();
         long leased = IslandCommands.RIDDEN_LEND_LEASED.sum();
         runLentRiddenBodies();
@@ -176,8 +176,8 @@ class RiddenTreeLendFallbackTest {
         Object frame = frame();
         field("ACTIVE_FENCE").set(null, frame);
         field("LEASE").set(null, newNested("Lease",
-                new Class<?>[]{IslandRegistry.PIsland.class, nested("GlobalFenceFrame"), Thread.class},
-                owner, frame, Thread.currentThread()));
+                new Class<?>[]{IslandRegistry.PIsland.class, nested("GlobalFenceFrame"), Thread.class, long.class},
+                owner, frame, Thread.currentThread(), 0L));
         long fenced = IslandCommands.RIDDEN_LEND_FENCED.sum();
         long leased = IslandCommands.RIDDEN_LEND_LEASED.sum();
         runLentRiddenBodies();

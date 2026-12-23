@@ -1873,6 +1873,8 @@ public final class IslandCommands {
     static final long LEASE_END_WAIT_NANOS = 500_000L;
     /** The lessee spins this long for its body before it parks (Main unparks it). */
     private static final long LEASE_SPIN_NANOS = 10_000L;
+    /** A mod's loop makes its next call within microseconds; waking Main up takes far longer than the call. */
+    private static final long MOD_CALL_SPIN_NANOS = 20_000L;
 
     static final LongAdder LEASES = new LongAdder();
     static final LongAdder LEASE_CMDS = new LongAdder();
@@ -1902,13 +1904,16 @@ public final class IslandCommands {
         final Thread main;
         final long openedNanos = System.nanoTime();
         final LeaseSlot<RoutedCmd> slot = new LeaseSlot<>();
+        /** Main spins this long for the lessee's next command before it parks. */
+        final long spinNanos;
         volatile long lastResumeNanos;
         volatile boolean bodyRunning;
 
-        Lease(IslandRegistry.PIsland owner, GlobalFenceFrame frame, Thread main) {
+        Lease(IslandRegistry.PIsland owner, GlobalFenceFrame frame, Thread main, long spinNanos) {
             this.owner = owner;
             this.frame = frame;
             this.main = main;
+            this.spinNanos = spinNanos;
         }
     }
 
@@ -1955,7 +1960,9 @@ public final class IslandCommands {
      * and clears {@link #LEASE} after that release.
      */
     private static void runLease(IslandRegistry.PIsland owner, java.util.ArrayList<RoutedCmd> done) {
-        Lease lease = new Lease(owner, ACTIVE_FENCE, Thread.currentThread());
+        boolean modCalls = true;
+        for (int i = 0, n = done.size(); i < n; i++) modCalls &= done.get(i).inv().wantsLease;
+        Lease lease = new Lease(owner, ACTIVE_FENCE, Thread.currentThread(), modCalls ? MOD_CALL_SPIN_NANOS : 0L);
         LEASE = lease;
         LEASES.increment();
         Throwable failure = null;
@@ -2042,7 +2049,8 @@ public final class IslandCommands {
                 continue; // a submit or the lessee's own close won the race: serve or observe it
             }
             // Unparked by a submit or the lessee's unit end.
-            LockSupport.parkNanos(20_000L);
+            if (now - lease.lastResumeNanos < lease.spinNanos) Thread.onSpinWait();
+            else LockSupport.parkNanos(20_000L);
         }
     }
 
