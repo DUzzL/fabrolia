@@ -137,7 +137,9 @@ public final class IslandBlockEvents {
         // seam events to the wrong island's queue (train stall).
         IslandRegistry.PIsland target = rs == null ? null : ownerIsland(rs, ev);
         if (target == ctx) {
-            if (CAPTURING.get()) {
+            // Open on another thread: Main writes into a unit that is parked before its block events,
+            // for a command of another island. Vanilla runs the event in the same tick.
+            if (CAPTURING.get() || ctx.unitCaptureOpen) {
                 ctx.captureUnitBlockEvent(ev);
             } else {
                 ctx.stashNextUnitEvent(ev);

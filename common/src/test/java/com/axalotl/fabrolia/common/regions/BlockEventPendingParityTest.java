@@ -292,6 +292,45 @@ class BlockEventPendingParityTest {
         }
     }
 
+    /** Main holds every island and runs the command of one of them; it writes into another one,
+     *  whose unit is parked before its block events (vanilla: the same tick's runBlockEvents). */
+    @Test
+    void aMainPostIntoAParkedUnitJoinsItsOpenCapture() throws Exception {
+        try (Fixture f = new Fixture(true)) {
+            IslandBlockEvents.beginUnitCapture(f.island);
+            try {
+                asFenceOwner(f, () -> f.post(1));
+                assertEquals(0, f.island.eventStashDepths()[1], "not the next unit");
+                IslandBlockEvents.runIslandEvents(f.runtime, f.island, f.island.domain);
+                assertEquals(List.of(1), f.level.ran);
+            } finally {
+                IslandBlockEvents.endUnitCapture(f.level);
+            }
+            asFenceOwner(f, () -> f.post(2));
+            assertEquals(1, f.island.eventStashDepths()[1], "after its block events: the next unit");
+            f.drain();
+            assertEquals(List.of(1, 2), f.level.ran);
+        }
+    }
+
+    /** Runs {@code post} on a thread that holds every claim of the level. */
+    private static void asFenceOwner(Fixture f, Runnable post) throws Exception {
+        java.util.concurrent.atomic.AtomicReference<Throwable> failure =
+                new java.util.concurrent.atomic.AtomicReference<>();
+        Thread main = new Thread(() -> {
+            try { post.run(); } catch (Throwable thrown) { failure.set(thrown); }
+        }, "fence-owner");
+        setAllClaimsOwner(f.runtime, main);
+        try {
+            main.start();
+            main.join(3_000);
+        } finally {
+            field(RegionizedServer.class, "mainAllClaimsOwnership").set(f.runtime, null);
+        }
+        assertFalse(main.isAlive());
+        assertNull(failure.get());
+    }
+
     /** Runs {@code post} on a thread outside any unit (as Main runs a routed body), bound as
      *  a routed body of {@code owner}. */
     private static void routed(IslandRegistry.PIsland owner, Runnable post) throws Exception {
