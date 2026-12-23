@@ -165,6 +165,20 @@ final class HeadPacketReplayTest {
         });
     }
 
+    /** NeoForge's EntityTickEvent.Pre, or a hook in tickNonPassenger: vanilla leaves out this one entity tick. */
+    @Test
+    void aPlayerWhoseEntityTickAModCancelsKeepsItsListenerTick() throws Exception {
+        atHead((f, unit) -> {
+            f.level.entitiesHeld = true;
+            runEntityTurn(f, f.a, unit.entityToken());
+            assertEquals(Phase.EARLY_DONE, f.a.state.session.phase());
+            assertNotNull(f.a.state.pendingRealLate, "the doTick still comes at the end of the unit");
+            assertNull(RegionScheduler.workerFailureOrNull());
+            f.a.state.pendingRealLate = null;
+            f.island.pendingPlayerLate.clear();
+        });
+    }
+
     /**
      * Main's connection tick has left the player's doTick to the island when a packet of that tick (a mount,
      * an attack on another player, a step over the border) ends the turn. Main then owes both halves.
@@ -226,6 +240,19 @@ final class HeadPacketReplayTest {
         assertTrue(arrivals > 0 && off > arrivals && packets > off && on > packets && functions > on);
         assertTrue(unit.indexOf("IslandBlockEvents.beginUnitCapture(island);") < arrivals,
                 "a piston that a packet starts belongs to this unit's block events");
+    }
+
+    /** The player's turn in the entity phase of the unit, after its admission. */
+    private static void runEntityTurn(Fixture f, TestPlayer player, long token) throws Exception {
+        var session = player.state.session;
+        OwnerStamp owner = session.view().owner();
+        var permit = session.tryReserveEarly(owner, token, IslandPlayerTurnSession.ALL_PACKETS).orElseThrow();
+        Class<?> turn = Class.forName(AsyncIslandPlayerTicks.class.getName() + "$TurnContext");
+        var create = turn.getDeclaredConstructors()[0];
+        create.setAccessible(true);
+        var run = AsyncIslandPlayerTicks.class.getDeclaredMethod("runReservedTurn", turn, RegionizedServer.class);
+        run.setAccessible(true);
+        run.invoke(null, create.newInstance(player.state, player, f.island, owner, permit, false), f.runtime);
     }
 
     private interface Body { void run(Fixture f, Unit unit) throws Exception; }

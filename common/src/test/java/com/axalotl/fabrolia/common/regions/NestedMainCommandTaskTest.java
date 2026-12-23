@@ -835,14 +835,20 @@ final class NestedMainCommandTaskTest {
 
     static final class TestLevel extends ServerLevel {
         MinecraftServer server;
+        /** A mod that keeps every entity from ticking. */
+        boolean entitiesHeld;
         private TestLevel() { super(null, null, null, null, null, null, null, false); }
         @Override public MinecraftServer getServer() { return server; }
+        @Override public <T extends Entity> void guardEntityTick(java.util.function.Consumer<T> tick, T entity) {
+            if (!entitiesHeld) super.guardEntityTick(tick, entity);
+        }
         @Override public ResourceKey<Level> dimension() { return Level.OVERWORLD; }
     }
 
     static final class TestPlayer extends ServerPlayer
-            implements AsyncIslandPlayerAccess, PlayerTickPhaseStamp {
+            implements AsyncIslandPlayerAccess, PlayerTickPhaseStamp, ParallelProcessor.TickGuard {
         AsyncIslandPlayerTicks.PlayerState state;
+        private EntityTickLease lease;
         ServerLevel localLevel;
         String name;
         long lifecycle;
@@ -852,6 +858,11 @@ final class NestedMainCommandTaskTest {
         @Override public AsyncIslandPlayerTicks.PlayerState fabrolia$asyncIslandPlayerState() { return state; }
         @Override public long fabrolia$playerLifecycleEpoch() { return lifecycle; }
         @Override public void fabrolia$bumpPlayerLifecycleEpoch() { lifecycle++; }
+        @Override public EntityTickLease fabrolia$tickLease() {
+            return lease == null ? lease = new EntityTickLease() : lease;
+        }
+        @Override public byte fabrolia$getSyncCache() { return 0; }
+        @Override public void fabrolia$setSyncCache(byte v) { }
     }
 
     private static final class OpenPacketProcessor extends PacketProcessor implements PacketProcessorAccessor {

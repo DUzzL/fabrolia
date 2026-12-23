@@ -2036,10 +2036,7 @@ public final class AsyncIslandPlayerTicks {
                             "A5 player session changed before early body");
                 }
                 ParallelProcessor.tickEntityVanillaGuarded(rs.level, player, true);
-                if (!context.serverPlayerTickEntered) {
-                    throw new IllegalStateException(
-                            "A5 guarded consumer did not enter ServerPlayer.tick");
-                }
+                if (!context.serverPlayerTickEntered) requireSkippedByMod(player);
                 complete = true;
             }
         } catch (Throwable thrown) {
@@ -2131,6 +2128,19 @@ public final class AsyncIslandPlayerTicks {
             // The exact selected W escapes this invocation. No recovery handoff or
             // later player body may be published from the failure branch.
             FailStops.rethrow(publishFatalFailure(failure));
+        }
+    }
+
+    /**
+     * The entity body of an admitted turn returned without {@code ServerPlayer.tick}. Another mod can keep an
+     * entity from ticking (NeoForge's {@code EntityTickEvent.Pre}, a hook in {@code tickNonPassenger}): vanilla then
+     * leaves out this one body and goes on to the listener tick, and so does the island. Fabrolia's own reasons to
+     * pass over an entity never hold for the player of an admitted turn.
+     */
+    private static void requireSkippedByMod(ServerPlayer player) {
+        EntityTickLease lease = ((ParallelProcessor.TickGuard) player).fabrolia$tickLease();
+        if (lease.isArrivalPending() || lease.get() != null) {
+            throw new IllegalStateException("A5 turn of a player that is not free to tick");
         }
     }
 
