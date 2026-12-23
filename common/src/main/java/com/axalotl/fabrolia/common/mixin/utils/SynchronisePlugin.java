@@ -4,6 +4,7 @@ import com.axalotl.fabrolia.common.compat.ForeignTickHandlers;
 import com.axalotl.fabrolia.common.compat.ModSharedState;
 import com.axalotl.fabrolia.common.utils.C2meRegionalHolderCompatibility;
 import com.axalotl.fabrolia.common.utils.ProximityRosterTransform;
+import com.axalotl.fabrolia.common.utils.RandomTickSequence;
 import com.google.common.collect.ArrayListMultimap;
 import com.google.common.collect.Multimap;
 
@@ -280,6 +281,10 @@ public class SynchronisePlugin implements IMixinConfigPlugin {
                 || mixinClassName.endsWith(".common.mixin.world.ServerLevelMixin")) {
             List<String> handlers = ForeignTickHandlers.apply(targetClassName, targetClass);
             if (!handlers.isEmpty()) LOGGER.info("Tick handlers of other mods in {}: {}", targetClassName, handlers);
+        }
+        if (mixinClassName.endsWith(".common.mixin.world.LevelMixin")
+                || mixinClassName.endsWith(".common.mixin.world.ServerLevelMixin")) {
+            RandomTickSequence.Transform.apply(targetClass);
         }
         if (mixinClassName.endsWith(".server.ServerWaypointManagerMixin")) {
             for (MethodNode method : targetClass.methods) {

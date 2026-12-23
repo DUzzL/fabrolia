@@ -27,6 +27,7 @@ accessible field net/minecraft/world/level/entity/PersistentEntitySectionManager
 accessible field net/minecraft/world/level/Level blockEntityTickers Ljava/util/List;
 accessible field net/minecraft/world/level/Level pendingBlockEntityTickers Ljava/util/List;
 accessible field net/minecraft/world/level/Level tickingBlockEntities Z
+accessible field net/minecraft/world/level/Level randValue I
 accessible method net/minecraft/world/entity/ai/village/poi/PoiRecord acquireTicket ()Z
 accessible class net/minecraft/server/PlayerAdvancements$Data
 accessible method net/minecraft/server/PlayerAdvancements$Data <init> (Ljava/util/Map;)V

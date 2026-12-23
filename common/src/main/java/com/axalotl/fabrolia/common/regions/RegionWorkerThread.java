@@ -154,6 +154,9 @@ public final class RegionWorkerThread extends Thread {
     /** Exclusive entropy stripes of the currently attached worker step or island unit. */
     public Object randomStripes;
 
+    /** Thread-confined: this worker's {@code Level.randValue}, see {@link com.axalotl.fabrolia.common.utils.RandomTickSequence}. */
+    public int randomTickValue = java.util.concurrent.ThreadLocalRandom.current().nextInt();
+
     /** Swapped only by the carrier: held sends belong to the unit even while it is suspended. */
     ConnectionOutbox.WorkerScope outbound = new ConnectionOutbox.WorkerScope();
 
