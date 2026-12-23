@@ -148,6 +148,25 @@ final class TimerClocksGoalWiringTest {
                 TimerClocks.STROLL_TO_POI_LIST_MAX_LEAD));
     }
 
+    /** Vanilla: {@code timeEntitySatOnShoulder + 20 < getGameTime()} lets the parrot leave. */
+    @Test
+    void aParrotLeavesTheShoulderOnAnIslandWhoseClockIsBehind() throws IOException {
+        assertEquals(500L, TimerClocks.shoulderStart(500L, 510L), "it sat there for 10 ticks: it stays");
+        assertEquals(510L, TimerClocks.shoulderStart(510L, 510L));
+        assertTrue(TimerClocks.shoulderStart(1_800L, 510L) + 20L < 510L, "it sat down under another clock");
+
+        var node = com.axalotl.fabrolia.common.testsupport.TestAsm.readClass("net/minecraft/server/level/ServerPlayer");
+        long reads = node.methods.stream().filter(m -> m.name.equals("removeEntitiesOnShoulder"))
+                .flatMap(m -> java.util.stream.StreamSupport.stream(m.instructions.spliterator(), false))
+                .filter(i -> i instanceof org.objectweb.asm.tree.FieldInsnNode f
+                        && f.getOpcode() == org.objectweb.asm.Opcodes.GETFIELD
+                        && f.name.equals("timeEntitySatOnShoulder") && f.desc.equals("J"))
+                .count();
+        assertEquals(1L, reads);
+        assertTrue(read("src/main/resources/fabrolia.common.mixins.json")
+                .contains("\"timer.ShoulderParrotTimerClockMixin\""));
+    }
+
     /** /data writes of live entities and spawners convert back at the read's clock readings. */
     @Test
     void liveReloadsGoBackToTheirClockAtOnce() throws IOException {

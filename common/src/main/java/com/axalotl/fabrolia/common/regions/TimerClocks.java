@@ -113,7 +113,8 @@ import net.minecraft.world.level.storage.ValueOutput;
  * cooldown late). Potent sulfur's
  * eruption time is read only on clients. Vault, brushable blocks, Lithium
  * hopper sleep, vibrations, warden warnings and torch history keep their own
- * fixes and are not touched here; players are not stamped.
+ * fixes and are not touched here; players are not stamped, a parrot on their
+ * shoulder that sat down "in the future" may leave at once ({@link #shoulderStart}).
  */
 public final class TimerClocks {
 
@@ -297,6 +298,11 @@ public final class TimerClocks {
         long due = now - 1L;
         start.setValue(due);
         return due;
+    }
+
+    /** When a parrot sat down: vanilla knows no time after {@code now}, and lets it leave after 20 ticks. */
+    public static long shoulderStart(long satDown, long now) {
+        return isFutureResidue(satDown, now, 0L) ? now - 21L : satDown;
     }
 
     // ------------------------------------------------------------ stores
