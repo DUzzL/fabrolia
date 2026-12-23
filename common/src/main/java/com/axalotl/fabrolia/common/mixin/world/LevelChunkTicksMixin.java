@@ -130,16 +130,16 @@ public abstract class LevelChunkTicksMixin implements FabroliaTickDomain,
     }
 
     @Unique
-    private long fabrolia$holdState;
+    private boolean fabrolia$holdUsedUp;
 
     @Override
-    public long fabrolia$holdState() {
-        return fabrolia$holdState;
+    public boolean fabrolia$holdUsedUp() {
+        return fabrolia$holdUsedUp;
     }
 
     @Override
-    public void fabrolia$setHoldState(long state) {
-        fabrolia$holdState = state;
+    public void fabrolia$setHoldUsedUp(boolean usedUp) {
+        fabrolia$holdUsedUp = usedUp;
     }
 
     // ------------------------------------------------------------------

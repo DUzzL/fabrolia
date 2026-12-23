@@ -650,7 +650,7 @@ public final class IslandScheduledTicks {
                 continue;
             }
             boolean entityDmAfter = inEntityTickingRange(rs.level, chunkPos);
-            if ((entityDmBefore || entityDmAfter) && holdsFor(rs.level, chunkPos, container)) {
+            if ((entityDmBefore || entityDmAfter) && holdsFor(rs.level, d.owner, unitTime, chunkPos, container)) {
                 return new CausalPreflightHold(chunkPos, head,
                         "pulse-sensitive-head-preflight/exact-refusal/dm-true");
             }
@@ -678,35 +678,31 @@ public final class IslandScheduledTicks {
      * the island at this L. Only a refusal that can heal is worth the wait: the chunk's loading level
      * must ask for a ticking chunk. With a simulation distance above the view distance the outermost
      * loaded chunks are simulated but never tick, and vanilla leaves just their containers alone. And
-     * it holds for at most {@link ScheduledTickIslandAdmission#HOLD_LIMIT_NANOS}: entities that load
+     * the island waits only for a time ({@link ScheduledTickIslandAdmission.HoldBudget}): entities that load
      * slowly, or never (an unreadable entity file), then cost this container its ticks, as in vanilla.
      */
-    private static boolean holdsFor(ServerLevel level, long chunkPos, LevelChunkTicks<?> container) {
+    private static boolean holdsFor(ServerLevel level, IslandRegistry.PIsland island, long unitTime,
+                                    long chunkPos, LevelChunkTicks<?> container) {
         CausalScheduledTickIndex index = (CausalScheduledTickIndex) (Object) container;
         var holder = level.getChunkSource().getVisibleChunkIfPresent(chunkPos);
         if (holder == null || !ScheduledTickIslandAdmission.loadsToTicking(holder.getTicketLevel())) {
             endHold(container);
             return false;
         }
-        long before = index.fabrolia$holdState();
-        long after = ScheduledTickIslandAdmission.nextHoldState(before, System.nanoTime());
-        if (after != before) index.fabrolia$setHoldState(after);
-        if (after != ScheduledTickIslandAdmission.HOLD_USED_UP) return true;
-        if (before != after) {
-            LOGGER.warn("[scheduled-ticks] SCHEDULED-HOLD-LIMIT dim={} chunk=[{},{}]{} -> the island goes on; "
-                            + "this chunk's scheduled ticks wait until it is ready, as in vanilla",
-                    level.dimension().identifier(), ChunkPos.getX(chunkPos), ChunkPos.getZ(chunkPos),
-                    describeChunkReadiness(level, chunkPos));
-        }
+        if (index.fabrolia$holdUsedUp()) return false;
+        if (island.readinessHolds.allows(unitTime, System.nanoTime())) return true;
+        index.fabrolia$setHoldUsedUp(true);
+        LOGGER.warn("[scheduled-ticks] SCHEDULED-HOLD-LIMIT dim={} chunk=[{},{}]{} -> the island goes on; "
+                        + "this chunk's scheduled ticks wait until it is ready, as in vanilla",
+                level.dimension().identifier(), ChunkPos.getX(chunkPos), ChunkPos.getZ(chunkPos),
+                describeChunkReadiness(level, chunkPos));
         return false;
     }
 
-    /** The container was ready, or its refusal cannot heal: its next hold starts afresh. */
+    /** The container was ready, or its refusal cannot heal: it may hold the island again. */
     private static void endHold(LevelChunkTicks<?> container) {
         CausalScheduledTickIndex index = (CausalScheduledTickIndex) (Object) container;
-        if (index.fabrolia$holdState() != ScheduledTickIslandAdmission.NOT_HELD) {
-            index.fabrolia$setHoldState(ScheduledTickIslandAdmission.NOT_HELD);
-        }
+        if (index.fabrolia$holdUsedUp()) index.fabrolia$setHoldUsedUp(false);
     }
 
     /** Unit coordinator, FIRST unit segment (before block events): the
@@ -1108,7 +1104,7 @@ public final class IslandScheduledTicks {
             boolean entityDmReady = entityDmBefore || entityDmAfter;
             boolean pulseCoherenceRequired = lane.mayHold && entityDmReady
                     && hasDuePulseSensitiveTick(container, peek, gameTime)
-                    && holdsFor(level, chunkPos, container);
+                    && holdsFor(level, d.owner, gameTime, chunkPos, container);
             ScheduledTickIslandAdmission.Decision decision =
                     ScheduledTickIslandAdmission.classify(
                             false, entityDmReady, pulseCoherenceRequired);

@@ -19,9 +19,9 @@ public interface CausalScheduledTickIndex {
      * on every terrain LevelChunkTicks schedule. */
     void fabrolia$markPulseSensitiveTick();
 
-    /** Whether and since when this container's refusal holds its island
-     *  ({@link ScheduledTickIslandAdmission#nextHoldState}). Island units only. */
-    long fabrolia$holdState();
+    /** The island has waited long enough for this container's chunk ({@link ScheduledTickIslandAdmission.HoldBudget}):
+     *  it holds again only after it was ready. Island units only. */
+    boolean fabrolia$holdUsedUp();
 
-    void fabrolia$setHoldState(long state);
+    void fabrolia$setHoldUsedUp(boolean usedUp);
 }

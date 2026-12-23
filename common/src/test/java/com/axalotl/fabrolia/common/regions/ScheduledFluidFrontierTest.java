@@ -136,8 +136,8 @@ class ScheduledFluidFrontierTest {
         @Override public void fabrolia$setDomain(long id, long gen) { this.id = id; this.gen = gen; }
         @Override public boolean fabrolia$mayContainPulseSensitiveTick() { return true; }
         @Override public void fabrolia$markPulseSensitiveTick() {}
-        @Override public long fabrolia$holdState() { return 0L; }
-        @Override public void fabrolia$setHoldState(long state) {}
+        @Override public boolean fabrolia$holdUsedUp() { return false; }
+        @Override public void fabrolia$setHoldUsedUp(boolean usedUp) {}
     }
 
 

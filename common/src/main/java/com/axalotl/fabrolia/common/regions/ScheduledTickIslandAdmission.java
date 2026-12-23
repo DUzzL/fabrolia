@@ -54,24 +54,32 @@ public final class ScheduledTickIslandAdmission {
     }
 
     /**
-     * How long one refused container may hold its island: far longer than the hole a chunk needs to
+     * How long refused containers may hold their island: far longer than the hole a chunk needs to
      * become ready (its ticking future completes, its entity status drains), short enough that a slow
      * disk or an entity file that cannot be read does not stop the players and farms around it.
      */
     static final long HOLD_LIMIT_NANOS = 1_000_000_000L;
-    /** Hold state of a container: no hold runs. */
-    static final long NOT_HELD = 0L;
-    /** Hold state of a container that has used up its hold: it holds again only after it was ready.
-     *  Even, so no hold start ({@code nanoTime | 1}) equals it. */
-    static final long HOLD_USED_UP = 2L;
 
     private ScheduledTickIslandAdmission() {}
 
-    /** The hold state after a refusal at {@code now} (nanoTime) that can still heal: a hold starts,
-     *  goes on, or has reached {@link #HOLD_LIMIT_NANOS}. */
-    static long nextHoldState(long state, long now) {
-        if (state == NOT_HELD) return now | 1L;
-        return state == HOLD_USED_UP || now - state >= HOLD_LIMIT_NANOS ? HOLD_USED_UP : state;
+    /**
+     * What one island has left of {@link #HOLD_LIMIT_NANOS}. All its chunks share it, those that refuse the same tick
+     * and those that refuse a later one: with a limit for each, eight broken chunks stopped the island for eight
+     * seconds. A tenth of the time in which it does not wait is given back.
+     */
+    static final class HoldBudget {
+        private long tick = Long.MIN_VALUE;
+        private long asked;
+        long used;
+
+        /** Whether the island may wait at {@code unitTime} for a chunk that refuses at {@code now} (nanoTime). */
+        boolean allows(long unitTime, long now) {
+            if (tick == unitTime) used += now - asked;
+            else if (used > 0L) used = Math.max(0L, used - (now - asked) / 10L);
+            tick = unitTime;
+            asked = now;
+            return used < HOLD_LIMIT_NANOS;
+        }
     }
 
     /** Whether a chunk with this loading ticket level becomes a ticking chunk. The simulation level

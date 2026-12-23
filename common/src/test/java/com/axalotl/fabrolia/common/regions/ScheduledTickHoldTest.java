@@ -21,8 +21,6 @@ import java.util.List;
 import java.util.function.BiConsumer;
 
 import static com.axalotl.fabrolia.common.regions.ScheduledTickIslandAdmission.HOLD_LIMIT_NANOS;
-import static com.axalotl.fabrolia.common.regions.ScheduledTickIslandAdmission.HOLD_USED_UP;
-import static com.axalotl.fabrolia.common.regions.ScheduledTickIslandAdmission.NOT_HELD;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertSame;
@@ -48,7 +46,7 @@ class ScheduledTickHoldTest {
             assertFalse(f.run(true));
         });
         assertTrue(f.ran.isEmpty(), "no part of the unit runs");
-        assertEquals(1L, f.refused.hold & 1L, "the hold has a start");
+        assertFalse(f.refused.usedUp);
     }
 
     /** simulation-distance >= view-distance + 2: the clock's chunk is simulated but only loaded to FULL. */
@@ -61,26 +59,57 @@ class ScheduledTickHoldTest {
         });
         assertEquals(List.of(f.other.pos()), f.ran, "everything else runs");
         assertSame(f.pulse, f.refused.peek(), "its own tick waits");
-        assertEquals(NOT_HELD, f.refused.hold);
+        assertFalse(f.refused.usedUp);
     }
 
     /** An entity file that cannot be read: the chunk never becomes ready. */
     @Test
     void aHoldEndsAtItsLimitAndStartsAfreshOnceTheChunkWasReady() throws Exception {
         Fixture f = new Fixture(31);
-        f.refused.hold = System.nanoTime() - HOLD_LIMIT_NANOS | 1L;
+        f.unit(() -> assertFalse(f.preflight()));
+        f.owner.readinessHolds.used = HOLD_LIMIT_NANOS;
         f.unit(() -> {
             assertTrue(f.preflight());
             assertTrue(f.run(true));
         });
-        assertEquals(HOLD_USED_UP, f.refused.hold);
+        assertTrue(f.refused.usedUp);
         assertEquals(List.of(f.other.pos()), f.ran);
         assertSame(f.pulse, f.refused.peek());
 
         f.ticks.check = chunk -> true;
         f.unit(() -> assertTrue(f.run(true)));
         assertEquals(List.of(f.other.pos(), f.pulse.pos()), f.ran, "the waiting tick runs");
-        assertEquals(NOT_HELD, f.refused.hold);
+        assertFalse(f.refused.usedUp);
+    }
+
+    /** Eight clocks in chunks with a broken entity file stopped the island for eight seconds, one after the other. */
+    @Test
+    void allChunksOfAnIslandShareTheLimit() throws Exception {
+        Fixture f = new Fixture(31);
+        List<PulseTicks> broken = new ArrayList<>(List.of(f.refused));
+        for (int i = 0; i < 4; i++) {
+            PulseTicks container = new PulseTicks();
+            f.install(container, Fixture.tick(Blocks.OBSERVER, new ChunkPos(0, i)));
+            broken.add(container);
+        }
+        f.ticks.check = chunk -> chunk == READY.pack();
+        f.unit(() -> assertFalse(f.preflight()));
+        f.owner.readinessHolds.used = HOLD_LIMIT_NANOS;
+        f.unit(() -> {
+            assertTrue(f.preflight());
+            assertTrue(f.run(true));
+        });
+        assertEquals(List.of(f.other.pos()), f.ran);
+        for (PulseTicks container : broken) assertTrue(container.usedUp);
+
+        PulseTicks later = new PulseTicks();
+        f.install(later, Fixture.tick(Blocks.OBSERVER, new ChunkPos(0, 5)));
+        long start = System.nanoTime();
+        f.unit(() -> {
+            while (!IslandScheduledTicks.preflightIslandScheduled(f.runtime, f.owner.domain, NOW + 1)) Thread.onSpinWait();
+        });
+        assertTrue(later.usedUp);
+        assertTrue(System.nanoTime() - start < HOLD_LIMIT_NANOS / 2, "a clock that is due one tick later gets no new second");
     }
 
     @Test
@@ -89,17 +118,23 @@ class ScheduledTickHoldTest {
         f.unit(() -> assertTrue(f.run(false)));
         assertEquals(List.of(f.other.pos()), f.ran);
         assertSame(f.pulse, f.refused.peek());
-        assertEquals(NOT_HELD, f.refused.hold);
+        assertFalse(f.refused.usedUp);
     }
 
     @Test
-    void holdStates() {
-        long start = ScheduledTickIslandAdmission.nextHoldState(NOT_HELD, 10L);
-        assertEquals(11L, start);
-        assertEquals(start, ScheduledTickIslandAdmission.nextHoldState(start, start + HOLD_LIMIT_NANOS - 1));
-        assertEquals(HOLD_USED_UP, ScheduledTickIslandAdmission.nextHoldState(start, start + HOLD_LIMIT_NANOS));
-        assertEquals(HOLD_USED_UP, ScheduledTickIslandAdmission.nextHoldState(HOLD_USED_UP, 0L));
-        assertTrue(ScheduledTickIslandAdmission.nextHoldState(NOT_HELD, -4L) < 0L, "nanoTime may be negative");
+    void theWaitsOfAnIslandDrawOnOneBudget() {
+        var budget = new ScheduledTickIslandAdmission.HoldBudget();
+        long now = -5 * HOLD_LIMIT_NANOS; // nanoTime may be negative
+        assertTrue(budget.allows(7L, now));
+        assertTrue(budget.allows(7L, now += HOLD_LIMIT_NANOS - 1L));
+        assertFalse(budget.allows(7L, ++now));
+        assertTrue(budget.allows(8L, now += 100L), "a tenth of the time comes back");
+        assertTrue(budget.allows(8L, now += 9L));
+        assertFalse(budget.allows(8L, ++now));
+        assertTrue(budget.allows(9L, now += 5L * HOLD_LIMIT_NANOS));
+        assertEquals(HOLD_LIMIT_NANOS / 2L, budget.used);
+        assertTrue(budget.allows(200L, now + 20L * HOLD_LIMIT_NANOS));
+        assertEquals(0L, budget.used);
     }
 
     private static final class Fixture {
@@ -180,14 +215,14 @@ class ScheduledTickHoldTest {
             implements FabroliaTickDomain, CausalScheduledTickIndex {
         private long id;
         private long gen;
-        long hold;
+        boolean usedUp;
         @Override public long fabrolia$domainIsland() { return id; }
         @Override public long fabrolia$domainGen() { return gen; }
         @Override public void fabrolia$setDomain(long id, long gen) { this.id = id; this.gen = gen; }
         @Override public boolean fabrolia$mayContainPulseSensitiveTick() { return true; }
         @Override public void fabrolia$markPulseSensitiveTick() {}
-        @Override public long fabrolia$holdState() { return hold; }
-        @Override public void fabrolia$setHoldState(long state) { hold = state; }
+        @Override public boolean fabrolia$holdUsedUp() { return usedUp; }
+        @Override public void fabrolia$setHoldUsedUp(boolean usedUp) { this.usedUp = usedUp; }
     }
 
     private static final class TestLevel extends TickDomainsProductionPathTest.TestLevel {

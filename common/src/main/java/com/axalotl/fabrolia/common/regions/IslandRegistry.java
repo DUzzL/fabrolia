@@ -585,6 +585,8 @@ public final class IslandRegistry {
          *  fixed. Coordinator-only under unitClaim. */
         public long scheduledHoldL = Long.MIN_VALUE;
         public int scheduledHoldStreak;
+        /** What the waits for chunks that are not ready may still take. Coordinator-only under unitClaim. */
+        final ScheduledTickIslandAdmission.HoldBudget readinessHolds = new ScheduledTickIslandAdmission.HoldBudget();
         /** Coalescing keys for pendingIslandTasks (per-function dedup): a
          *  slow island runs a tick function once per ITS tick — missed
          *  server-tick dispatches drop, they never queue up into bursts
