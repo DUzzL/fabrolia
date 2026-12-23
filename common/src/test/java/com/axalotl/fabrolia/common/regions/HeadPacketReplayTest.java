@@ -221,6 +221,12 @@ final class HeadPacketReplayTest {
                 unit.entityPhase();
                 assertTrue(AsyncIslandPlayerTicks.tryRunEarly(region, f.a));
                 assertEquals(0, f.a.state.owedMainEntityOrdinals, "Main brings the body of this tick");
+                // A mod's packet handler has moved the player, and the island there comes to it in the same tick.
+                var elsewhere = AsyncIslandPlayerTicks.class.getDeclaredMethod("markMainFallback",
+                        net.minecraft.server.level.ServerPlayer.class, boolean.class, String.class);
+                elsewhere.setAccessible(true);
+                assertTrue((boolean) elsewhere.invoke(null, f.a, true, "test"));
+                assertEquals(0, f.a.state.owedMainEntityOrdinals);
                 f.island.logicalTick++;
                 f.island.domain.unitGameTime++;
                 unit.head();

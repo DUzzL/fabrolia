@@ -6991,6 +6991,9 @@ public final class AsyncIslandPlayerTicks {
             // waiting/running.  The old island prefix will be prepended before this E
             // marker; packets accepted after this monitor edge append behind it.
             if (isMainHandoffPhase(view.phase())) {
+                // Another island that meets the player in the tick of its cut turn: Main owes that body already.
+                if (state.cutTurn != null && state.cutTurn.player() == player
+                        && state.cutTurn.l() == unitOrMainTick()) return true;
                 enqueueMainIngressLocked(state, listener,
                         newMainEntityOrdinalLocked(state, listener, player));
                 appendSkippedListenerLocked(state, listener, APPEND_IN_HANDOFF);
