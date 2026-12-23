@@ -23,8 +23,10 @@ import java.util.function.Predicate;
  * <p>Membership candidates are the exact tick-ownership sets: an island
  * partition is the {@link Region#entities} tick sets of the regions carrying
  * the island's domain; the Main remainder is the global-domain regions of
- * async levels plus every entity of non-async levels. Entities in transfer
- * (arrival-pending, portal-pending) belong to nobody. A {@link Pass} is opened
+ * async levels plus every entity of non-async levels. The entities that rest in
+ * their chunks ({@link RestingEntities}) come on top, as far as a line can ask
+ * for them. Entities in transfer (arrival-pending, portal-pending) belong to
+ * nobody. A {@link Pass} is opened
  * once per head: it keeps exactly the candidates whose {@link FunctionPassMark}
  * it wins, so no entity is passed twice between two of its ticks whatever
  * partition it belongs to. What a line on Main summons joins the pass for the
@@ -50,7 +52,14 @@ public abstract class FunctionPartition {
 
     /** Claim this entity's pass (overridden by model tests without mixins). */
     protected FunctionPassMark.Claim claim(Entity entity, long passId) {
-        return ((FunctionPassMark) entity).fabrolia$claimFunctionPass(passId);
+        FunctionPassMark mark = (FunctionPassMark) entity;
+        return RestingEntities.holds(entity)
+                ? mark.fabrolia$claimRestingPass(passId) : mark.fabrolia$claimFunctionPass(passId);
+    }
+
+    /** Whether it holds a player that is in no level: only {@code @a} without a place finds one. */
+    boolean holdsRemoved() {
+        return false;
     }
 
     /** The claimed members of one head pass, in vanilla relative order. */
@@ -139,7 +148,8 @@ public abstract class FunctionPartition {
             if (!selector.includesEntities()) {
                 Predicate<Entity> predicate = selector.getPredicate(pos, box, null);
                 for (ServerPlayer player : players) {
-                    if (player.isRemoved() || (worldLimited && player.level() != level)) continue;
+                    if (player.isRemoved() && (worldLimited || !partition.holdsRemoved())
+                            || (worldLimited && player.level() != level)) continue;
                     if (!stillOwned(player)) continue;
                     if (predicate.test(player)) out.add(player);
                 }
@@ -183,17 +193,25 @@ public abstract class FunctionPartition {
     // Island partition (coordinator at the unit head, or Main while parked)
     // ------------------------------------------------------------------
 
+    /** For its guards only: it finds no entity that rests. */
     static FunctionPartition island(RegionizedServer rs, IslandRegistry.PIsland island) {
-        return new IslandPartition(rs, island);
+        return new IslandPartition(rs, island, null);
+    }
+
+    /** {@code resting}: which of the entities that rest its lines can ask for, null for none. */
+    static FunctionPartition island(RegionizedServer rs, IslandRegistry.PIsland island, Predicate<Entity> resting) {
+        return new IslandPartition(rs, island, resting);
     }
 
     static final class IslandPartition extends FunctionPartition {
         final RegionizedServer rs;
         final IslandRegistry.PIsland island;
+        private final Predicate<Entity> resting;
 
-        IslandPartition(RegionizedServer rs, IslandRegistry.PIsland island) {
+        IslandPartition(RegionizedServer rs, IslandRegistry.PIsland island, Predicate<Entity> resting) {
             this.rs = rs;
             this.island = island;
+            this.resting = resting;
         }
 
         @Override
@@ -202,7 +220,14 @@ public abstract class FunctionPartition {
             ArrayList<Entity> out = new ArrayList<>();
             EpochDomain d = island.domain;
             for (LongIterator it = island.cells.iterator(); it.hasNext(); ) {
-                addRegion(out, regionizer.peekByGridKey(it.nextLong()), d, rs.level);
+                long cell = it.nextLong();
+                addRegion(out, regionizer.peekByGridKey(cell), d, rs.level);
+                // A chunk whose entities can be found is a FULL chunk, so its cell is one of these.
+                if (resting != null) {
+                    RestingEntities.forEach(rs.level, cell, e -> {
+                        if (live(e) && resting.test(e) && owns(e)) out.add(e);
+                    });
+                }
             }
             for (LongIterator it = island.haloCells.iterator(); it.hasNext(); ) {
                 addRegion(out, regionizer.peekByGridKey(it.nextLong()), d, rs.level);
@@ -220,6 +245,7 @@ public abstract class FunctionPartition {
         @Override
         public boolean owns(Entity entity) {
             if (entity.level() != rs.level) return false;
+            if (RestingEntities.restsOn(entity, rs, island)) return true;
             long key = ((RegionKeyed) entity).fabrolia$getRegionKey();
             if (key == RegionKeyed.NO_REGION) return false;
             Region r = rs.regionizer().peekByGridKey(key);
@@ -243,21 +269,30 @@ public abstract class FunctionPartition {
     // ------------------------------------------------------------------
 
     static MainPartition main(MinecraftServer server) {
-        return new MainPartition(server, null);
+        return new MainPartition(server, null, null);
     }
 
-    /** Main remainder restricted to one level (async OFF catch-up). */
+    static MainPartition main(MinecraftServer server, Predicate<Entity> resting) {
+        return new MainPartition(server, null, resting);
+    }
+
+    /**
+     * Main remainder restricted to one level (async OFF catch-up). Those that rest are left out: nothing says
+     * whether their island has run this tick's pass for them.
+     */
     static MainPartition mainLevel(MinecraftServer server, ServerLevel level) {
-        return new MainPartition(server, level);
+        return new MainPartition(server, level, null);
     }
 
     static final class MainPartition extends FunctionPartition {
         final MinecraftServer server;
         final ServerLevel only;
+        private final Predicate<Entity> resting;
 
-        MainPartition(MinecraftServer server, ServerLevel only) {
+        MainPartition(MinecraftServer server, ServerLevel only, Predicate<Entity> resting) {
             this.server = server;
             this.only = only;
+            this.resting = resting;
         }
 
         static boolean partitioned(RegionizedServer rs) {
@@ -288,12 +323,14 @@ public abstract class FunctionPartition {
             for (ServerLevel level : levels()) {
                 RegionizedServer rs = RegionScheduler.forLevel(level);
                 if (only != null || !partitioned(rs)) {
-                    // Tick-list members only: the pass mark alternates with
-                    // ticks, so an entity that never ticks would be passed
-                    // once and then never again.
                     level.entityTickList.forEach(e -> {
                         if (live(e) && listedHere(e, level, null)) out.add(e);
                     });
+                    if (resting != null) {
+                        RestingEntities.forEach(level, e -> {
+                            if (live(e) && resting.test(e) && owns(e)) out.add(e);
+                        });
+                    }
                 } else {
                     // Copy-free walk; an empty region (exact entityCount) is
                     // skipped before a skip-list iterator is built. The Main
@@ -406,7 +443,7 @@ public abstract class FunctionPartition {
      * the tree is the pass. Chunks are owned under a held global fence or all
      * claims of their level, or while they belong to {@code heldIsland}.
      */
-    static final class MainSyncTreePartition extends FunctionPartition {
+    static class MainSyncTreePartition extends FunctionPartition {
         final Entity root;
         final IslandRegistry.PIsland heldIsland;
 
@@ -419,7 +456,7 @@ public abstract class FunctionPartition {
         protected List<Entity> candidates() {
             ArrayList<Entity> out = new ArrayList<>(2);
             root.getSelfAndPassengers().forEach(e -> {
-                if (live(e)) out.add(e);
+                if (live(e) && !RestingEntities.holds(e)) out.add(e);
             });
             return out;
         }
@@ -448,5 +485,24 @@ public abstract class FunctionPartition {
         public String describe() {
             return "main-sync " + root;
         }
+    }
+
+    /**
+     * A player of the player list whose entity is in no level any more: the death screen once the body is gone, the
+     * credits after the End. Vanilla's {@code @a} still finds it. Main runs its lines before its listener tick,
+     * under the claim of the island it was last in.
+     */
+    static FunctionPartition removedPlayer(ServerPlayer player, IslandRegistry.PIsland heldIsland) {
+        return new MainSyncTreePartition(player, heldIsland) {
+            @Override
+            protected List<Entity> candidates() {
+                return List.of(player);
+            }
+
+            @Override
+            boolean holdsRemoved() {
+                return true;
+            }
+        };
     }
 }

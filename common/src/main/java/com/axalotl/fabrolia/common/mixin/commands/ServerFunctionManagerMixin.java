@@ -200,7 +200,7 @@ public abstract class ServerFunctionManagerMixin implements FunctionTickTagAcces
             // entered.
             RegionScheduler.runSuccessBodyIfHealthy(() -> {
                 original.call();
-                IslandFunctionHead.endTickFunctions(this.server);
+                IslandFunctionHead.endTickFunctions(plan, this.server);
             });
             IslandFunctionHead.publishTickRoots(plan, runs && islands);
         } catch (Throwable thrown) {

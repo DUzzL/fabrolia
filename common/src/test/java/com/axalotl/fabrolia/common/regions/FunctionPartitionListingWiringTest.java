@@ -28,8 +28,10 @@ class FunctionPartitionListingWiringTest {
                 "the Main remainder of an async level: listed where the entity's key says");
         assertTrue(partition.contains("if (live(e) && listedHere(e, level, r) && tickOwnedByCurrentThread(e)) out.add(e);"),
                 "an island's regions: listed where the entity's key says");
-        // The fourth source is the Main-sync tree partition: the members of the tree whose body Main runs.
-        assertEquals(4, TestSources.overlappingOccurrences(partition, "if (live(e)"), "three region or tick-list sources and the tree");
+        assertEquals(2, TestSources.overlappingOccurrences(partition, "if (live(e) && resting.test(e) && owns(e)) out.add(e);"),
+                "what rests in the island's cells, and in a non-async level");
+        // The last source is the Main-sync tree partition: the members of the tree whose body Main runs.
+        assertEquals(6, TestSources.overlappingOccurrences(partition, "if (live(e)"), "three region or tick-list sources, two resting ones and the tree");
         assertEquals(3, TestSources.overlappingOccurrences(partition, "listedHere(e, level, "), "each region or tick-list source applies the rule");
         String rule = partition.substring(partition.indexOf("private static boolean listedHere("),
                 partition.indexOf("private static boolean live("));

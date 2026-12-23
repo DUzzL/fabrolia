@@ -4,6 +4,7 @@ import com.axalotl.fabrolia.api.fastutil.Long2IntConcurrentHashMap;
 import com.axalotl.fabrolia.common.mixin.server.PersistentEntitySectionManagerMixin;
 import com.axalotl.fabrolia.common.mixin.world.ServerLevelEntityManagerAccessor;
 import com.axalotl.fabrolia.common.regions.RegionScheduler;
+import com.axalotl.fabrolia.common.regions.RestingEntities;
 import com.google.common.collect.ImmutableList;
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 import net.minecraft.SharedConstants;
@@ -400,7 +401,9 @@ class SpawnIndexStrikeLifecycleTest {
 
     /** Invoke the real mixin callbacks while the unmixed vanilla manager remains the count oracle. */
     private static final class TrackingProbe extends PersistentEntitySectionManagerMixin<Entity> {
-        private TrackingProbe(ServerLevel level) {
+        private TrackingProbe(ServerLevel level) throws ReflectiveOperationException {
+            TestUnsafe.set(PersistentEntitySectionManagerMixin.class, this, "chunkVisibility",
+                    new Long2ObjectOpenHashMap<Visibility>());
             fabrolia$bindSpawnIndex(level);
         }
 
@@ -476,7 +479,8 @@ class SpawnIndexStrikeLifecycleTest {
 
     /** Unit tests run without mixins, so the census ledger EntityMixin adds
      *  is implemented here: an eligible monster at chunk 0. */
-    private static final class LedgerZombie extends Cow implements SpawnCensus.Ledger {
+    private static final class LedgerZombie extends Cow implements SpawnCensus.Ledger, RestingEntities.Rests {
+        RestingEntities.Spot restingSpot;
         Object lock;
         ServerLevel trackedLevel;
         long chunk;
@@ -506,6 +510,9 @@ class SpawnIndexStrikeLifecycleTest {
         @Override public EntityType<?> getType() { return EntityTypes.ZOMBIE; }
         @Override public boolean isAlwaysTicking() { return alwaysTicking; }
         @Override public BlockPos blockPosition() { return position; }
+        @Override public ChunkPos chunkPosition() { return ChunkPos.containing(position); }
+        @Override public RestingEntities.Spot fabrolia$restingSpot() { return restingSpot; }
+        @Override public void fabrolia$restingSpot(RestingEntities.Spot spot) { restingSpot = spot; }
         @Override public boolean isPersistenceRequired() { return false; }
         @Override public boolean requiresCustomPersistence() { return false; }
         @Override public boolean isDeadOrDying() { return false; }

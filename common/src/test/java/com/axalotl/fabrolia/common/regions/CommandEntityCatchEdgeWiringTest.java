@@ -20,7 +20,7 @@ final class CommandEntityCatchEdgeWiringTest {
         int drain = source.indexOf("AdvancementBuffer.beginTickHeadWindow(", tick);
         int admission = source.indexOf("RegionScheduler.runSuccessBodyIfHealthy(() -> {", drain);
         int tickBody = source.indexOf("original.call()", admission);
-        int endOfTag = source.indexOf("IslandFunctionHead.endTickFunctions(this.server)", tickBody);
+        int endOfTag = source.indexOf("IslandFunctionHead.endTickFunctions(plan, this.server)", tickBody);
         int tickCatch = source.indexOf("catch (Throwable thrown)", tickBody);
         int markerCleanup = source.indexOf("fabrolia$inTickTag = false", tickCatch);
         assertTrue(tick >= 0 && drain > tick && admission > drain

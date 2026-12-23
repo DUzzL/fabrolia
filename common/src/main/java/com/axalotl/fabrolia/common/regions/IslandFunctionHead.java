@@ -7,6 +7,7 @@ import com.mojang.brigadier.exceptions.CommandSyntaxException;
 import net.minecraft.commands.CommandResultCallback;
 import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.commands.Commands;
+import net.minecraft.commands.arguments.selector.EntitySelector;
 import net.minecraft.commands.execution.ChainModifiers;
 import net.minecraft.commands.execution.CommandQueueEntry;
 import net.minecraft.commands.execution.CustomModifierExecutor;
@@ -18,6 +19,7 @@ import net.minecraft.commands.functions.CommandFunction;
 import net.minecraft.resources.Identifier;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.scores.Objective;
 import net.minecraft.world.scores.ScoreHolder;
@@ -28,6 +30,7 @@ import org.slf4j.LoggerFactory;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Predicate;
 
 /**
  * Per-tick datapack roots executed per ownership partition instead of on Main
@@ -48,13 +51,22 @@ public final class IslandFunctionHead {
 
     private static final Logger LOGGER = LoggerFactory.getLogger("Fabrolia-Functions");
 
-    /** Armed roots of exactly one plan generation; {@code steps} = their lines, tick roots first. */
+    /**
+     * Armed roots of exactly one plan generation; {@code steps} = their lines, tick roots first; {@code resting} =
+     * {@link #resting(List)} of them.
+     */
     record Armed(FunctionPlan plan, List<FunctionPlan.RootPlan> tickRoots,
-                 List<FunctionPlan.RootPlan> loops, boolean mayEscalate, List<Step> steps) {
+                 List<FunctionPlan.RootPlan> loops, boolean mayEscalate, List<Step> steps,
+                 Predicate<Entity> resting) {
         Armed(FunctionPlan plan, List<FunctionPlan.RootPlan> tickRoots,
               List<FunctionPlan.RootPlan> loops) {
-            this(plan, tickRoots, loops, mayEscalate(tickRoots) || mayEscalate(loops),
-                    IslandFunctionHead.steps(tickRoots, loops));
+            this(plan, tickRoots, loops, IslandFunctionHead.steps(tickRoots, loops));
+        }
+
+        private Armed(FunctionPlan plan, List<FunctionPlan.RootPlan> tickRoots,
+                      List<FunctionPlan.RootPlan> loops, List<Step> steps) {
+            this(plan, tickRoots, loops, mayEscalate(tickRoots) || mayEscalate(loops), steps,
+                    IslandFunctionHead.resting(steps));
         }
 
         boolean isEmpty() {
@@ -135,16 +147,45 @@ public final class IslandFunctionHead {
         return wholeTick == server.getTickCount();
     }
 
-    /** The tag ran: in a whole tick nobody owes its functions any more. */
-    public static void endTickFunctions(MinecraftServer server) {
-        if (!wholeTick(server)) return;
+    /** The tag ran: in a whole tick nobody owes its functions any more, else Main those of the removed players. */
+    public static void endTickFunctions(FunctionPlan plan, MinecraftServer server) {
+        removedPlayers.clear();
+        if (!wholeTick(server)) {
+            for (ServerPlayer player : server.getPlayerList().getPlayers()) {
+                if (player.isRemoved()) removedPlayers.add(player);
+            }
+            return;
+        }
         long pass = mainPassId(server);
+        Predicate<Entity> resting = resting(steps(plan.tickRoots, List.copyOf(plan.loops.values())));
         runFencedOnMain(() -> {
             for (ServerLevel level : server.getAllLevels()) {
                 level.entityTickList.forEach(e -> ((FunctionPassMark) e).fabrolia$claimFunctionPass(pass));
+                if (resting == null) continue;
+                RestingEntities.forEach(level, e -> {
+                    if (resting.test(e)) ((FunctionPassMark) e).fabrolia$claimRestingPass(pass);
+                });
             }
         });
         born = new ArrayList<>();
+    }
+
+    /**
+     * Main-confined: the players that the tag of this tick found on the player list although their entity is in no
+     * level any more ({@link FunctionPartition#removedPlayer}).
+     */
+    private static final ArrayList<ServerPlayer> removedPlayers = new ArrayList<>(1);
+
+    /** Before the listener tick of {@code player}, under Main's claim of the island it stands in. */
+    static void runRemovedPlayerPass(ServerPlayer player) {
+        if (removedPlayers.isEmpty() || !removedPlayers.remove(player) || !player.isRemoved()) return;
+        Armed armed = ARMED;
+        if (armed.isEmpty() || FunctionAnalyzer.plan() != armed.plan()) return;
+        entityTicked((FunctionPassMark) player);
+        FunctionPartition partition =
+                FunctionPartition.removedPlayer(player, RegionScheduler.mainClaimOwnerOf(player));
+        runPassOnMain(armed.plan(), armed.steps(), partition.open(NEXT_ISLAND_PASS.getAndIncrement(), false),
+                player.level().getServer());
     }
 
     /**
@@ -308,6 +349,24 @@ public final class IslandFunctionHead {
         return List.copyOf(out);
     }
 
+    /**
+     * Which of the {@link RestingEntities} lines can ask for: null when every line fans out over players, which
+     * never rest. The types alone decide it here, the selectors themselves look at each line's turn.
+     */
+    private static Predicate<Entity> resting(List<Step> steps) {
+        ArrayList<EntitySelector> selectors = new ArrayList<>();
+        for (Step step : steps) {
+            if (step.line().fanOut().includesEntities()) selectors.add(step.line().fanOut());
+        }
+        if (selectors.isEmpty()) return null;
+        return e -> {
+            for (EntitySelector selector : selectors) {
+                if (selector.type.tryCast(e) != null) return true;
+            }
+            return false;
+        };
+    }
+
     private static void addSteps(ArrayList<Step> out, List<FunctionPlan.RootPlan> roots) {
         for (FunctionPlan.RootPlan root : roots) {
             for (FunctionPlan.LinePlan line : root.lines()) {
@@ -329,7 +388,7 @@ public final class IslandFunctionHead {
         List<Step> steps = armed.steps();
         if (steps.isEmpty()) return;
         MinecraftServer server = rs.level.getServer();
-        FunctionPartition partition = FunctionPartition.island(rs, island);
+        FunctionPartition partition = FunctionPartition.island(rs, island, armed.resting());
         FunctionPartition.Pass pass = partition.open(NEXT_ISLAND_PASS.getAndIncrement(), false);
         if (pass.isEmpty()) return;
         CommandSourceStack source = server.getFunctions().getGameLoopSender();
@@ -436,7 +495,7 @@ public final class IslandFunctionHead {
                 if (step.root() == abortedRoot) continue;
                 try {
                     if (j == from && firstMatches != null) {
-                        runLine(step.line(), source, fixedFanOut(firstMatches));
+                        runLine(step.line(), source, fixedFanOut(firstMatches, pass.partition.holdsRemoved()));
                     } else {
                         runLine(step.line(), source, fanOutOf(pass));
                     }
@@ -458,7 +517,8 @@ public final class IslandFunctionHead {
 
     /** Main's share of an island root, at the vanilla function point. */
     public static void runMainPartition(FunctionPlan.RootPlan root, MinecraftServer server) {
-        runMainPass(List.of(root), FunctionPartition.main(server), mainPassId(server), true, server);
+        Predicate<Entity> resting = resting(steps(List.of(root), List.of()));
+        runMainPass(List.of(root), FunctionPartition.main(server, resting), mainPassId(server), true, server);
     }
 
     /**
@@ -672,13 +732,17 @@ public final class IslandFunctionHead {
 
     /** Matches already evaluated by the partition, replayed by prefix-source index. */
     public static FanOut fixedFanOut(List<List<Entity>> matches) {
+        return fixedFanOut(matches, false);
+    }
+
+    private static FanOut fixedFanOut(List<List<Entity>> matches, boolean removedToo) {
         return (index, line, source) -> {
             if (index >= matches.size()) {
                 throw new IllegalStateException("escalated line " + line.text()
                         + " produced more prefix sources than its partition evaluated");
             }
             List<Entity> out = new ArrayList<>(matches.get(index).size());
-            for (Entity e : matches.get(index)) if (!e.isRemoved()) out.add(e);
+            for (Entity e : matches.get(index)) if (removedToo || !e.isRemoved()) out.add(e);
             return out;
         };
     }

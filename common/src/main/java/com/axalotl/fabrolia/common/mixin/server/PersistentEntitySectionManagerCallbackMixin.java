@@ -1,6 +1,7 @@
 package com.axalotl.fabrolia.common.mixin.server;
 
 import com.axalotl.fabrolia.common.parallelised.utils.FabroliaTrackingDirtyFlag;
+import com.axalotl.fabrolia.common.regions.RestingEntities;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
@@ -204,7 +205,13 @@ public abstract class PersistentEntitySectionManagerCallbackMixin implements
             original.call();
         }
         long sectionKey = this.currentSectionKey;
-        if (this.fabrolia$residentSectionKey != sectionKey) this.fabrolia$residentSectionKey = sectionKey;
+        if (this.fabrolia$residentSectionKey != sectionKey) {
+            this.fabrolia$residentSectionKey = sectionKey;
+            if (this.entity instanceof Entity moved && RestingEntities.holds(moved)
+                    && this.fabrolia$outerManager instanceof RestingEntities.Manager manager) {
+                manager.fabrolia$restingEntityMoved(moved);
+            }
+        }
         fabrolia$afterMove();
     }
 

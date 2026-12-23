@@ -1,6 +1,7 @@
 package com.axalotl.fabrolia.common.parallelised.utils;
 
 import com.axalotl.fabrolia.common.regions.RegionScheduler;
+import com.axalotl.fabrolia.common.regions.RestingEntities;
 import net.minecraft.core.SectionPos;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.entity.Entity;
@@ -131,6 +132,7 @@ public final class SpawnIndex {
             }
             set.remove(entity);
             SpawnCensus.update(level, entity, false);
+            RestingEntities.update(level, entity, false);
             return true;
         }
     }
@@ -284,5 +286,6 @@ public final class SpawnIndex {
     public static void clearLevel(ServerLevel level) {
         VISIBLE_PER_LEVEL.remove(level);
         PENDING_PURGE.remove(level);
+        RestingEntities.clearLevel(level);
     }
 }

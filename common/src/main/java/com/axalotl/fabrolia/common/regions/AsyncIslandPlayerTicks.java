@@ -3821,6 +3821,7 @@ public final class AsyncIslandPlayerTicks {
                         lease.state.mainListenerL = MainClock.tick();
                     }
                 }
+                IslandFunctionHead.runRemovedPlayerPass(player);
                 outcome.run(tick);
                 if (listener.player == player && (player.isPassenger() || player.isVehicle())) {
                     RideConnectionWindow.afterListener(player);
@@ -4197,6 +4198,7 @@ public final class AsyncIslandPlayerTicks {
                     throw new IllegalStateException("A5 deferred listener session changed during claim");
                 }
             }
+            IslandFunctionHead.runRemovedPlayerPass(player);
             body.run();
         }, null));
     }

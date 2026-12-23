@@ -2,6 +2,7 @@ package com.axalotl.fabrolia.common.mixin.server;
 
 import com.axalotl.fabrolia.api.fastutil.Long2ObjectConcurrentHashMap;
 import com.axalotl.fabrolia.common.parallelised.utils.SpawnIndex;
+import com.axalotl.fabrolia.common.regions.RestingEntities;
 import it.unimi.dsi.fastutil.longs.Long2ObjectMap;
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import it.unimi.dsi.fastutil.longs.LongSet;
@@ -32,6 +33,7 @@ import java.util.concurrent.ConcurrentHashMap;
 @Mixin(PersistentEntitySectionManager.class)
 public abstract class PersistentEntitySectionManagerMixin<T extends EntityAccess> implements AutoCloseable,
         SpawnIndex.ManagerBinding,
+        RestingEntities.Manager,
         com.axalotl.fabrolia.common.parallelised.utils.TickingChunksAccess,
         com.axalotl.fabrolia.common.parallelised.utils.LoadedPearlIndexAccess,
         com.axalotl.fabrolia.common.regions.NewlyTickingChunks.EntitySink {
@@ -305,8 +307,40 @@ public abstract class PersistentEntitySectionManagerMixin<T extends EntityAccess
         ServerLevel level = this.fabrolia$spawnIndexLevel;
         if (level != null && entityAccess instanceof Entity entity) {
             SpawnIndex.onTrackingStart(level, entity);
+            fabrolia$updateResting(level, entity);
             com.axalotl.fabrolia.common.regions.IslandFunctionHead.entityVisible(level, entity);
         }
+    }
+
+    /**
+     * Feed of {@link RestingEntities}: visible, but not ticking. The chunk's status names it; vanilla sets that
+     * before it takes the entities of the chunk along.
+     */
+    @org.spongepowered.asm.mixin.Unique
+    private void fabrolia$updateResting(ServerLevel level, Entity entity) {
+        RestingEntities.update(level, entity,
+                !entity.isRemoved() && !entity.isAlwaysTicking()
+                        && this.chunkVisibility.get(entity.chunkPosition().pack()) == Visibility.TRACKED);
+    }
+
+    @Override
+    public void fabrolia$restingEntityMoved(Entity entity) {
+        ServerLevel level = this.fabrolia$spawnIndexLevel;
+        if (level != null) fabrolia$updateResting(level, entity);
+    }
+
+    @Inject(method = "startTicking(Lnet/minecraft/world/level/entity/EntityAccess;)V", at = @At("HEAD"))
+    private void fabrolia$onStartTicking(EntityAccess entityAccess, CallbackInfo ci) {
+        ServerLevel level = this.fabrolia$spawnIndexLevel;
+        if (level != null && entityAccess instanceof Entity entity) {
+            RestingEntities.update(level, entity, false);
+        }
+    }
+
+    @Inject(method = "stopTicking(Lnet/minecraft/world/level/entity/EntityAccess;)V", at = @At("HEAD"))
+    private void fabrolia$onStopTicking(EntityAccess entityAccess, CallbackInfo ci) {
+        ServerLevel level = this.fabrolia$spawnIndexLevel;
+        if (level != null && entityAccess instanceof Entity entity) fabrolia$updateResting(level, entity);
     }
 
     /**
@@ -325,6 +359,7 @@ public abstract class PersistentEntitySectionManagerMixin<T extends EntityAccess
         ServerLevel level = this.fabrolia$spawnIndexLevel;
         if (level != null && entityAccess instanceof Entity entity) {
             SpawnIndex.onTrackingEnd(level, entity);
+            RestingEntities.update(level, entity, false);
         }
     }
 }
