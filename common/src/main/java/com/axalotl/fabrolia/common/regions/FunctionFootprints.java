@@ -37,7 +37,6 @@ final class FunctionFootprints {
 
     /** An entity or a block this close to an entity is on its island: the cells of two islands never touch. */
     private static final int SAME_ISLAND = 128;
-    private static final String PLAYER = "minecraft:player";
     /** These lead to another command: a stage of their own, and the next one has no name. */
     private static final Set<String> ALIASES = Set.of("tp", "xp", "tell", "w", "tm");
 
@@ -84,8 +83,9 @@ final class FunctionFootprints {
          */
         String dependsOnItself(Set<Key> scratch) {
             // The blocks beside an entity are not those at a fixed place, and code nobody can look into says nothing.
-            if (conditions.farReads.contains(BLOCK) && command.farWrites.contains(BLOCK)) {
-                return "its command changes blocks that its conditions read";
+            if (conditions.farReads.contains(BLOCK)
+                    && (command.farWrites.contains(BLOCK) || conditions.farWrites.contains(BLOCK))) {
+                return "it changes blocks that its conditions read";
             }
             Set<Key> ignored = new HashSet<>(scratch);
             ignored.add(BLOCK);
@@ -93,7 +93,10 @@ final class FunctionFootprints {
             String why = conditions.farDependsOn(command, ignored);
             if (why != null) return "its condition " + why + " its command";
             why = command.farDependsOn(conditions, ignored);
-            return why == null ? null : "its command " + why + " its condition";
+            if (why != null) return "its command " + why + " its condition";
+            // A called function and a summon change something too, and the next stage runs after they ran for all.
+            why = conditions.farDependsOn(conditions, ignored);
+            return why == null ? null : "its condition " + why + " its conditions";
         }
     }
 
@@ -419,6 +422,9 @@ final class FunctionFootprints {
             case "tag" -> {
                 Place who = select(targets, at, f);
                 if (s.arg("name") != null) f.write(who.self, TAG, textOf(s.arg("name")));
+                if (given != null && s.hasLiteral("add") && (who.type.equals(ANY) || who.type.equals(PLAYER))) {
+                    given.add(textOf(s.arg("name")));
+                }
             }
             case "team" -> {
                 FunctionIR.Node members = s.arg("members");
@@ -574,8 +580,9 @@ final class FunctionFootprints {
                 else f.read(false, STORAGE, id);
             }
             case "entity" -> {
-                String what = textOf(s.arg(path)) + textOf(s.arg("nbt"));
-                nbt(what, select(s.arg(target), at, f), f, write);
+                String where = textOf(s.arg(path));
+                // A path that begins with {…} means the entity itself, whatever it has to match.
+                nbt(where.startsWith("{") ? "" : where + textOf(s.arg("nbt")), select(s.arg(target), at, f), f, write);
             }
             case "block" -> container(type, s.arg(target), at, f, write);
             default -> f.everything();
@@ -596,7 +603,7 @@ final class FunctionFootprints {
         boolean tags = all || text.contains("Tags");
         if (write) {
             f.write(entity.self, DATA, entity.type);
-            if (text.contains("Team")) f.write(entity.self, TEAM, ANY);
+            if (all || text.contains("Team")) f.write(entity.self, TEAM, ANY);
             if (moves) f.write(entity.self, POSITION, entity.type);
             if (tags) f.write(entity.self, TAG, ANY);
         } else {
@@ -662,10 +669,10 @@ final class FunctionFootprints {
             default -> ANY;
         };
         for (FunctionSelectorOptions.Option o : options.all("type")) {
-            if (!o.negated() && !o.value().startsWith("#")) {
-                type = o.value().contains(":") ? o.value() : "minecraft:" + o.value();
-            }
+            if (!o.negated() && !o.value().startsWith("#")) type = FunctionFootprint.id(o.value());
+            else if (type.equals(ANY) && FunctionFootprint.id(o.value()).equals(PLAYER)) type = NO_PLAYER;
         }
+        if (type.equals(ANY) && hasMobTag(options)) type = NO_PLAYER;
         boolean near = own || (kind == 's' ? at.self : at.here && bounded(options));
         Place entity = new Place(type, near, near);
         if (kind != 's') f.read(near, EXISTENCE, type);
@@ -697,6 +704,41 @@ final class FunctionFootprints {
             }
         }
         return entity;
+    }
+
+    /** Packs mark their mobs and markers by a tag and often leave the type out of the selector. */
+    private boolean hasMobTag(FunctionSelectorOptions options) {
+        if (given != null) return false;
+        for (FunctionSelectorOptions.Option o : options.all("tag")) {
+            String tag = FunctionSelectorOptions.unquote(o.value());
+            if (!o.negated() && !tag.isEmpty() && !playerTags().contains(tag)) return true;
+        }
+        return false;
+    }
+
+    /** What a walk through all functions collects for {@link #playerTags}; null in any other use. */
+    private Set<String> given;
+    private Set<String> playerTags;
+
+    /** The tags that some function may give to a player. */
+    private Set<String> playerTags() {
+        if (playerTags != null) return playerTags;
+        FunctionFootprints calls = new FunctionFootprints(sources), walk = new FunctionFootprints(sources);
+        calls.given = new HashSet<>();
+        walk.given = new HashSet<>();
+        Set<Identifier> called = new HashSet<>();
+        for (Identifier id : sources.functionIds()) {
+            for (Call call : calls.own(new Call(id, Place.MAIN)).calls) {
+                if (!call.function.equals(id)) called.add(call.function);
+            }
+        }
+        // A called function knows from its callers for whom it runs. For all others that can be anybody.
+        Own starts = new Own();
+        for (Identifier id : sources.functionIds()) {
+            if (!called.contains(id) || startedByItself(id)) starts.calls.add(new Call(id, Place.MAIN));
+        }
+        walk.withCalls(starts);
+        return playerTags = walk.given;
     }
 
     private Map<UUID, String> summoned;

@@ -82,6 +82,45 @@ class FunctionOrderRulesTest {
                 "its condition reads fake player #n x");
     }
 
+    /** Vanilla also takes one condition for all before the next one, and `if function` can change something. */
+    @Test
+    void aConditionThatChangesWhatAnotherOneAsksIsAskedForAllFirst() {
+        main(oneLine("execute as @a[scores={use=1..}] unless score #lock n matches 1 if function p:f run say first",
+                "scoreboard players set #lock n 1", "return 1"), "p:t", "fake player #lock n, which is read by its conditions");
+        main(oneLine("execute as @a at @s unless entity @e[type=marker] summon marker run data modify entity @s data.n set value 1b"),
+                "p:t", "existence of minecraft:marker, which is written by its conditions");
+        main(oneLine("execute as @a if block 0 64 0 stone if function p:f run say first", "setblock 0 64 0 dirt", "return 1"),
+                "p:t", "blocks");
+        islands(oneLine("execute as @a if function p:f run say ready", "scoreboard players add @s asked 1", "return 1"), "p:t");
+    }
+
+    /** `tp @s` of an NPC does not move the player it looks at. */
+    @Test
+    void aTagThatNoPlayerGetsMeansNoPlayer() {
+        String look = "execute as @e[tag=npc] at @s facing entity @p feet run tp @s ~ ~ ~ ~ ~";
+        islands(oneLine(look), "p:t");
+        islands(oneLine("execute as @e[tag=bullet] unless entity @a run kill @s"), "p:t");
+        islands(oneLine("execute as @e[type=!player,tag=npc] unless entity @a run kill @s"), "p:t");
+        islands(oneLine("execute as @e[type=!minecraft:player] unless entity @a run kill @s"), "p:t");
+        islands(oneLine(look, "tag @e[type=villager,limit=1] add npc", "tag @a remove npc"), "p:t");
+        islands(pack("p:t").function("p:t", look).function("p:f", "tag @s add npc")
+                .function("p:new", "execute as @e[type=villager,tag=!npc] run function p:f").plan(), "p:t");
+        main(oneLine(look, "tag @s add npc"), "p:t", "position of minecraft:player, which is written by its command");
+        main(oneLine(look, "tag @p add npc"), "p:t", "position of minecraft:player");
+        main(oneLine("execute as @e[tag=!npc] at @s facing entity @p feet run tp @s ~ ~ ~ ~ ~"), "p:t", "position of");
+        main(oneLine("execute as @e[tag=minion] unless entity @e[tag=boss] run kill @s"), "p:t", "existence of !minecraft:player");
+    }
+
+    /** The merged data may bring tags and a team along. */
+    @Test
+    void theWholeDataOfAnEntityHoldsItsTagsAndItsTeam() {
+        for (String found : new String[]{"tag=hit", "team=red"}) {
+            main(pack("p:t").function("p:t",
+                    "execute as @a[scores={use=1..}] run data modify entity @e[type=marker,tag=hub,limit=1] {} merge from storage p:s d",
+                    "execute as @e[type=marker," + found + "] run scoreboard players add @s hits 1").plan(), "p:t", "which is read by");
+        }
+    }
+
     @Test
     void aLineThatLeavesItsOwnConditionsAloneStaysOnTheIslands() {
         for (FunctionPlan plan : new FunctionPlan[]{

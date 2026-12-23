@@ -19,6 +19,9 @@ final class FunctionFootprint {
             ATTRIBUTE = "attributes of", EXPERIENCE = "experience of", GAME_MODE = "game mode of", RECIPES = "recipes of",
             SPAWN_POINT = "spawn point of";
     static final String ANY = "*";
+    static final String PLAYER = "minecraft:player";
+    /** Any entity but a player. */
+    static final String NO_PLAYER = "!" + PLAYER;
 
     /** An entity's own data holds these too. */
     private static final Set<String> IN_ENTITY_DATA = Set.of(INVENTORY, EFFECTS, HEALTH, ATTRIBUTE, EXPERIENCE,
@@ -37,7 +40,11 @@ final class FunctionFootprint {
             boolean same = family.equals(other.family)
                     || family.equals(DATA) && IN_ENTITY_DATA.contains(other.family)
                     || other.family.equals(DATA) && IN_ENTITY_DATA.contains(family);
-            return same && (name.equals(other.name) || name.equals(ANY) || other.name.equals(ANY));
+            return same && (name.equals(other.name) || includes(name, other.name) || includes(other.name, name));
+        }
+
+        private static boolean includes(String all, String one) {
+            return all.equals(ANY) || all.equals(NO_PLAYER) && !one.equals(PLAYER);
         }
 
         @Override
