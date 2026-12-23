@@ -242,6 +242,7 @@
     "utils.ClassInstanceMultiMapMixin",
     "utils.ClassTreeIdRegistryMixin",
     "utils.HolderReferenceTagsMixin",
+    "utils.PatchedDataComponentMapMixin",
     "utils.PortalTicketMixin",
     "utils.SyncAllMixin",
     "utils.ThreadSafeLegacyRandomSourceMixin",
