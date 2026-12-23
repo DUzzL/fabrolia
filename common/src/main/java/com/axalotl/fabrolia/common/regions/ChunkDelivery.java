@@ -57,7 +57,7 @@ import java.util.concurrent.atomic.AtomicLong;
  * lease is re-issued (bounded); after {@link #ESCALATE_AFTER} failures the
  * record escalates to a fenced main build when Main gets the island claim
  * without waiting (tryMainClaim); a busy island is leased again, so the sender
- * never spins on a running unit.
+ * never spins on a running unit. Under /tick freeze every lease escalates at once.
  *
  * Batches are transactional: reserve → offer closed receipt → admit → real
  * EventLoop Start/full/Finished → Main completion intent. Every Throwable
@@ -1289,8 +1289,10 @@ public final class ChunkDelivery {
             }
             return;
         }
-        boolean heldByMain = r.fenceFails >= ESCALATE_AFTER && IslandCommands.mainHolds(island);
-        if (r.fenceFails >= ESCALATE_AFTER
+        boolean mainBuilds = r.fenceFails >= ESCALATE_AFTER || unitsSealNothing(level);
+        boolean heldByMain = mainBuilds
+                && (rs.currentThreadHoldsAllClaims() || IslandCommands.mainHolds(island));
+        if (mainBuilds
                 && (heldByMain || IslandCommands.tryMainClaim(island, "chunk-send escalation"))) {
             // Escalation: Main builds the packet itself, but only when it gets the
             // island without waiting. mainClaim spun until the running unit ended
@@ -1328,7 +1330,7 @@ public final class ChunkDelivery {
             }
             return;
         }
-        // normal path: lease to the owner's mailbox (coalesced by key). The
+        // Normal path: lease to the owner's mailbox (coalesced by key). The
         // stamp precedes the mailbox add: a coalesced pending key is removed
         // from the set before its owner builds the entry, so that seal is
         // always younger than the stamp.
@@ -1550,12 +1552,16 @@ public final class ChunkDelivery {
         // request is adopted first: a sender paused past the bound by the
         // unacked-batch cap has nothing to escalate. Escalation remains in the
         // same admitted candidate.
-        if (r.st == St.REQUESTED && !adoptSeal(level, r)
-                && System.nanoTime() - r.stateNanos > REQUESTED_TIMEOUT_NANOS
-                && r.cas(St.REQUESTED, St.TRACKED)) {
-            r.fenceFails = ESCALATE_AFTER;
-            r.owner.requestedTimeouts++;
-            lease(level, rs, r);
+        if (r.st == St.REQUESTED && !adoptSeal(level, r)) {
+            if (unitsSealNothing(level)) {
+                // Leased before the freeze, or while Main could not get the island.
+                if (r.cas(St.REQUESTED, St.TRACKED)) lease(level, rs, r);
+            } else if (System.nanoTime() - r.stateNanos > REQUESTED_TIMEOUT_NANOS
+                    && r.cas(St.REQUESTED, St.TRACKED)) {
+                r.fenceFails = ESCALATE_AFTER;
+                r.owner.requestedTimeouts++;
+                lease(level, rs, r);
+            }
         }
         if (r.st != St.READY) {
             return;
@@ -1611,6 +1617,11 @@ public final class ChunkDelivery {
         if (ps == null) return 0;
         BatchPublication publication = ps.activePublication;
         return publication == null ? 0 : publication.applySuccessOnMain();
+    }
+
+    /** Under /tick freeze no unit runs a body, so no owner answers a lease; vanilla keeps sending chunks. */
+    private static boolean unitsSealNothing(ServerLevel level) {
+        return !level.tickRateManager().runsNormally();
     }
 
     /** REQUESTED record: adopt a seal the owner published for this request.

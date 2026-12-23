@@ -792,6 +792,28 @@ class ChunkDeliveryPublicationProgressTest {
         }
     }
 
+    /** Under /tick freeze no unit seals: waiting for one cost every teleport a second. */
+    @Test
+    void frozenServerDoesNotWaitForAnOwnersSeal() throws Exception {
+        try (Fixture fixture = new Fixture()) {
+            ChunkDelivery.Entry unwritten = fixture.entry(fixture.chunk.fabrolia$writeGen());
+            fixture.publish(fixture.chunk.position.pack(), unwritten);
+            ChunkDelivery.Rec record = fixture.requested();
+            ArrayList<ChunkDelivery.Reservation> selected = new ArrayList<>();
+            fixture.select(record, selected);
+            assertEquals(ChunkDelivery.St.REQUESTED, record.st, "a running owner answers within its unit");
+
+            fixture.level.rate.setFrozen(true);
+            fixture.level.rate.tick();
+            fixture.select(record, selected);
+            assertEquals(1, selected.size(), "leased again at once, and the packet still fits");
+            assertSame(unwritten, selected.get(0).entry);
+            assertEquals(0, record.fenceFails);
+            assertEquals(0, fixture.state.requestedTimeouts);
+            selected.get(0).rollback();
+        }
+    }
+
     /**
      * The REQUESTED bound exists for owners that never seal. A sender paused
      * past it (unacked-batch cap) must adopt the seal that already answered,
@@ -864,6 +886,7 @@ class ChunkDeliveryPublicationProgressTest {
         Fixture() throws Exception {
             unsafe = (sun.misc.Unsafe) field(sun.misc.Unsafe.class, "theUnsafe").get(null);
             level = allocate(TestLevel.class);
+            level.rate = new net.minecraft.world.TickRateManager();
             chunk = allocate(TestChunk.class);
             chunk.localLevel = level;
             chunk.position = new ChunkPos(7, 11);
@@ -1100,7 +1123,9 @@ class ChunkDeliveryPublicationProgressTest {
 
     private static final class TestLevel extends ServerLevel {
         TestChunkSource source;
+        net.minecraft.world.TickRateManager rate;
         private TestLevel() { super(null, null, null, null, null, null, null, false); }
+        @Override public net.minecraft.world.TickRateManager tickRateManager() { return rate; }
         @Override public ServerChunkCache getChunkSource() { return source; }
     }
 

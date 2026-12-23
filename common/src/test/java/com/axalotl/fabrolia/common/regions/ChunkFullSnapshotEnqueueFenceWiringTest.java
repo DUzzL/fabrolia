@@ -228,6 +228,17 @@ class ChunkFullSnapshotEnqueueFenceWiringTest {
                 "Main's own block updates must retire the packet too");
     }
 
+    /** A frozen island's unit seals nothing, so Main asks for its claim on the first try. */
+    @Test
+    void frozenLeaseIsBuiltByMainUnderTheIslandsClaim() throws Exception {
+        MethodNode lease = readClass(DELIVERY).methods.stream()
+                .filter(candidate -> candidate.name.equals("lease")).findFirst().orElseThrow();
+        int frozen = callIndex(lease, DELIVERY, "unitsSealNothing");
+        int claim = callIndex(lease, ISLAND_COMMANDS, "tryMainClaim");
+        assertTrue(frozen >= 0 && claim > frozen);
+        assertEquals(0, callCount(lease, ISLAND_COMMANDS, "mainClaim"), "the sender never waits for a unit");
+    }
+
     @Test
     void exactRecordRetirementAndSenderLifecycleShareOneOrderedTransport()
             throws Exception {
