@@ -184,7 +184,8 @@ public final class CopperIslandClaims {
             synchronized (owner.unitAdmissionLock) {
                 if (owner.retired || owner.globalSprintFenced != strict
                         || !strict && (owner.mainInterest() || NetherPortalTransfers.blocksAutonomousUnit(owner)
-                            || owners.isEmpty() && FlatOwnerTasks.newContainerWindowMustYield())
+                            || owners.isEmpty() && FlatOwnerTasks.newContainerWindowMustYield()
+                            || PlayerTickOrder.goesFirst(owner, source))
                         || !owner.unitClaim.compareAndSet(false, true)) {
                     missed = true;
                     return false;

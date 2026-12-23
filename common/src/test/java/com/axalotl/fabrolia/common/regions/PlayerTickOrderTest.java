@@ -416,6 +416,60 @@ class PlayerTickOrderTest {
                 "the bucket drain withdraws its interest while an island is parked for the player order");
     }
 
+    /** A golem's chests in another island: its commands of the tick come before the players of this one. */
+    @Test
+    void aCopperWindowLeavesAnObserverItsTickFirst() throws Exception {
+        IslandRegistry.PIsland players = island(1, 99);
+        IslandRegistry.PIsland observer = island(2, 99);
+        PlayerTickOrder.noteObserver(observer);
+        assertTrue(takes(players, observer), "no player waits for its commands");
+        addPlayer(players);
+        assertFalse(takes(players, observer), "the commands of tick 100 come first");
+        observer.logicalTick = 100;
+        assertTrue(takes(players, observer), "they ran");
+        observer.logicalTick = 96;
+        assertTrue(takes(players, observer), "a lagging observer is not waited for");
+    }
+
+    @Test
+    void ofTwoObserversThatReachIntoEachOtherOneGoesFirst() throws Exception {
+        IslandRegistry.PIsland one = island(1, 99);
+        IslandRegistry.PIsland two = island(2, 99);
+        addPlayer(one);
+        addPlayer(two);
+        PlayerTickOrder.noteObserver(one);
+        PlayerTickOrder.noteObserver(two);
+        assertTrue(takes(one, two));
+        assertFalse(takes(two, one));
+    }
+
+    @Test
+    void playersDoNotWaitForAnIslandThatTheirOwnUnitHolds() throws Exception {
+        IslandRegistry.PIsland players = island(1, 99);
+        IslandRegistry.PIsland observer = island(2, 99);
+        assertTrue(players.tryClaimAutonomousWork());
+        players.noteClaim("test");
+        try (var window = new CopperIslandClaims.Window(players, false)) {
+            assertTrue(window.test(observer));
+            addPlayer(players);
+            PlayerTickOrder.noteObserver(observer);
+            long now = observer.commandRunNanos + MS;
+            assertFalse(PlayerTickOrder.pending(players, 100, now, false, false),
+                    "it cannot run its tick before this unit ends");
+            window.close();
+            assertTrue(PlayerTickOrder.pending(players, 100, now, false, false));
+        } finally {
+            players.clearClaim();
+            players.unitClaim.set(false);
+        }
+    }
+
+    private static boolean takes(IslandRegistry.PIsland source, IslandRegistry.PIsland owner) {
+        try (var window = new CopperIslandClaims.Window(source, false)) {
+            return window.test(owner);
+        }
+    }
+
     @Test
     void mainFollowsThePlayerParkBehindACopperReservationOnlyWhileItIsHeld() {
         var source = island(1, 10);

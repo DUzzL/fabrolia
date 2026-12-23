@@ -558,6 +558,8 @@ public final class PlayerTickOrder {
                 continue;
             }
             if (done(other, l)) continue;
+            // It cannot run while this unit holds its claim for a copper golem's chests.
+            if (CopperIslandClaims.ownsExtra(other, island)) continue;
             if (other.logicalTick < l - ACTIVE_TICKS) {
                 if (countLagging) LAGGING.increment();
                 continue;
@@ -570,6 +572,21 @@ public final class PlayerTickOrder {
             return true;
         }
         return false;
+    }
+
+    /**
+     * True when a unit of {@code island} must leave {@code other} its claim: the players of the unit wait
+     * for the command phases of {@code other} ({@link #pending}), which could not run meanwhile. Two
+     * observers can reach into each other's cells; the one with the lower id then goes first. Not for
+     * the units of a sprint: they wait for their claims on a worker that {@code other} may need. The
+     * caller holds the claim of {@code island}.
+     */
+    static boolean goesFirst(IslandRegistry.PIsland other, IslandRegistry.PIsland island) {
+        if (!ENABLED || OBSERVERS.isEmpty() || !hasPlayers(island)) return false;
+        long l = island.logicalTick + 1;
+        long now = System.nanoTime();
+        return observer(other, now) && !done(other, l) && other.logicalTick >= l - ACTIVE_TICKS
+                && (other.id < island.id || !observer(island, now));
     }
 
     private static int levelOrder(ServerLevel level) {
