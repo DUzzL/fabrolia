@@ -39,10 +39,6 @@ abstract class DaylightOrderMixin {
             return;
         }
         var sample = OrderIds.detectorSample((ServerLevel) level, epoch);
-        if (sample == null) {
-            original.call(level, pos, state, detector);
-            return;
-        }
         var previous = OrderIds.enterDetector(new OrderIds.DetectorScope(level.environmentAttributes(), pos, sample));
         try {
             original.call(level, pos, state, detector);

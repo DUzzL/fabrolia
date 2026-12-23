@@ -308,16 +308,18 @@ their ID gap from 1 to 2. Measured rates are in the release notes.
    more than eight boundaries behind while islands are eight boundaries apart,
    the lagging island reads that boundary's live input without a seal, so its
    detectors of that boundary can read different inputs. These guarantees hold
-   only within the eight retained boundaries. One input per boundary without
-   an unbounded wait for Main means the first reader decides.
-7. **Wall-gate detectors.** Detectors outside island units, without a retained
-   boundary sample, in dimensions with positional sun angles or with
-   `-Dfabrolia.orderIdSlotDetectors=false` refresh when their own read of world
-   time crosses a multiple of 20, with the inputs live at that read. That need
-   not be the boundary slot of grid detectors: with write landing off, grid
-   detectors refresh one slot after Main's frame, while Main's own detectors
-   refresh inside it. On the wall-time grid the relation of world time to the
-   slots also drifts with missed or slow Main frames.
+   only within the eight retained boundaries: an island further behind Main
+   than that (slowed down by an admin, or overloaded) reads the live input at
+   each of its boundaries. One input per boundary without an unbounded wait for
+   Main means the first reader decides.
+7. **Wall-gate detectors.** Detectors outside island units, in dimensions with
+   positional sun angles or with `-Dfabrolia.orderIdSlotDetectors=false` refresh
+   when their own read of world time crosses a multiple of 20, with the inputs
+   live at that read. That need not be the boundary slot of grid detectors:
+   with write landing off, grid detectors refresh one slot after Main's frame,
+   while Main's own detectors refresh inside it. On the wall-time grid the
+   relation of world time to the slots also drifts with missed or slow Main
+   frames.
 
 </details>
 

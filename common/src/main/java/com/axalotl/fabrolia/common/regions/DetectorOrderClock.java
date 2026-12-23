@@ -95,16 +95,16 @@ public final class DetectorOrderClock {
         }
     }
 
+    /** Null only before Main's first publication, as long as there is no epoch either. */
     Sample sample(long epoch) {
         Live current = live;
         if (current == null) return null;
         int index = (int) epoch & (HISTORY - 1);
         EpochSample entry = history.get(index);
         if (entry != null && entry.epoch == epoch) return entry.sample;
-        if (epoch <= current.epoch) return null;
-        // A later epoch at this index is a leading island's seal: keep it. This epoch's entry is
-        // beyond the retained history, so a lagging reader uses the live input unsealed.
-        if (entry != null && entry.epoch > epoch) return current.sample;
+        // This epoch's entry is beyond the retained history (an island that is slowed down or overloaded),
+        // or a leading island sealed a later epoch at its index: a lagging reader uses the live input unsealed.
+        if (epoch <= current.epoch || entry != null && entry.epoch > epoch) return current.sample;
         // Main has not crossed into this epoch: seal it with the live input. One attempt; whoever
         // won (Main's store or another island's seal) is read back, never waited for.
         if (history.compareAndSet(index, entry, new EpochSample(epoch, current.sample))) return current.sample;

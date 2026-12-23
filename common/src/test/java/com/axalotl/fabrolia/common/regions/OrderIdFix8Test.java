@@ -174,9 +174,9 @@ class OrderIdFix8Test {
         assertSame(later, clock.sample(1), "the lagging reader uses the live input");
         assertSame(sealed, clock.sample(9), "the leading seal stays");
         // Main crossing into epoch 1 never replaces the later epoch either. Epoch 1 is beyond the
-        // retained history, so its detectors take the wall gate (limit 7).
+        // retained history, so its detectors go on with the live input.
         clock.publish(20, 20, 20, later);
-        assertNull(clock.sample(1));
+        assertSame(later, clock.sample(1));
         assertSame(sealed, clock.sample(9));
     }
 }

@@ -110,9 +110,28 @@ class DetectorOrderClockTest {
         assertNull(clock.sample(0));
         clock.publish(0, 0, 0, before);
         clock.publish(201, 201, 201, after);
-        assertNull(clock.sample(2));
+        assertSame(after, clock.sample(2), "beyond the history a detector reads the sky of now");
         for (int epoch = 3; epoch <= 10; epoch++) assertSame(before, clock.sample(epoch));
         assertSame(after, clock.sample(11));
+    }
+
+    /** Slowed down or overloaded, an island falls behind without end; its detectors keep vanilla's beat of 20 ticks. */
+    @Test
+    void aDetectorOnAnIslandFarBehindMainStillFollowsTheSky() {
+        var clock = new DetectorOrderClock();
+        long last = Long.MIN_VALUE;
+        for (long tick = 0, main = 0; tick < 2_000; tick++) {
+            DetectorOrderClock.Sample sky = null;
+            for (int i = 0; i < 2; i++) {
+                sky = new DetectorOrderClock.Sample(main, 0f, 0);
+                clock.publishGameTick(main++, sky);
+            }
+            long epoch = clock.epochAt(tick);
+            long memo = DetectorOrderClock.memo(epoch);
+            assertEquals(tick % 20 == 0, DetectorOrderClock.due(last, memo, clock.opensEpoch(tick)), "tick " + tick);
+            last = memo;
+            if (tick % 20 == 0 && main - tick > 200) assertSame(sky, clock.sample(epoch), "tick " + tick);
+        }
     }
 
     /** Placed or loaded in every phase of the 20 ticks, a detector updates in vanilla's ticks and in no other. */
