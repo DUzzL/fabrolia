@@ -33,8 +33,10 @@ import java.util.Optional;
  *       fence needed.</li>
  * </ul>
  * In a quiescent context (held fence, no live island) every piece
- * runs exactly as vanilla. While a player has routed work outstanding, its later
- * grants and announcements follow that work through the same FIFO.
+ * runs exactly as vanilla. The fenced Main lane runs its work at vanilla's point of
+ * the tick where the owner can wait for it ({@link AdvancementBuffer#applyHere}).
+ * While a player has routed work outstanding, its later grants and announcements
+ * follow that work through the same FIFO.
  */
 public final class AdvancementRewardRouting {
 
@@ -79,6 +81,7 @@ public final class AdvancementRewardRouting {
             return;
         }
         AdvancementBuffer.publish(new AdvancementBuffer.RoutedReward(advancements, function, source));
+        AdvancementBuffer.applyHere();
     }
 
     /** The source {@code AdvancementRewards.grant} builds for {@code player}'s reward function. */
@@ -93,6 +96,7 @@ public final class AdvancementRewardRouting {
         PlayerAdvancements advancements = player.getAdvancements();
         if (rewards.loot().size() == 0 && !AdvancementBuffer.hasBacklog(advancements)) return false;
         AdvancementBuffer.publish(new AdvancementBuffer.RoutedGrant(advancements, player, rewards));
+        AdvancementBuffer.applyHere();
         return true;
     }
 

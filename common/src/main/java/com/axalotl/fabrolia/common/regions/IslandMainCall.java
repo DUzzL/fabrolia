@@ -103,6 +103,23 @@ public final class IslandMainCall {
         else outcome.get();
     }
 
+    /**
+     * Lets Main run {@code body} at this point of the island's tick. A caller that has another place for the work
+     * uses this instead of {@link #run}.
+     *
+     * @return false when this thread cannot wait for Main; {@code body} did not run then
+     */
+    public static boolean runHere(String label, Runnable body) {
+        if (!(Thread.currentThread() instanceof RegionWorkerThread worker)) return false;
+        VanillaOutcome<Void> outcome = parked(worker, label, () -> {
+            body.run();
+            return null;
+        });
+        if (outcome == null) return false;
+        outcome.get();
+        return true;
+    }
+
     /** The finished call, or null when this thread could not wait for Main. */
     private static <T> VanillaOutcome<T> parked(RegionWorkerThread worker, String label, Supplier<T> vanillaCall) {
         EpochDomain domain = worker.currentDomain;

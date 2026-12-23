@@ -179,19 +179,19 @@ final class AdvancementOwnerRoutingTest {
             PlayerAdvancements.TriggerInstanceKey pairA = new PlayerAdvancements.TriggerInstanceKey(pair, "a");
             PlayerAdvancements.TriggerInstanceKey pairB = new PlayerAdvancements.TriggerInstanceKey(pair, "b");
 
-            AdvancementBuffer.awardOnOwner(advancements, List.of(pairA));
+            AdvancementBuffer.awardOnOwner(advancements, List.of(pairA), true);
             assertTrue(advancements.getOrStartProgress(pair).getCriterion("a").isDone(),
                     "an award running no global reward applies inline on the owner");
             assertTrue(fixture.routed.isEmpty());
 
-            AdvancementBuffer.awardOnOwner(advancements, List.of(hit));
+            AdvancementBuffer.awardOnOwner(advancements, List.of(hit), true);
             assertFalse(advancements.getOrStartProgress(counter).getCriterion("hit").isDone(),
                     "the completion whose reward needs the fence is routed whole");
             assertTrue(listeners(advancements).containsKey(hit),
                     "its listener stays registered until the drain applies it");
 
             // The same tick fires the counter again, then completes the pair.
-            AdvancementBuffer.awardOnOwner(advancements, List.of(hit, pairB));
+            AdvancementBuffer.awardOnOwner(advancements, List.of(hit, pairB), true);
             List<PlayerAdvancements.TriggerInstanceKey> order = new ArrayList<>();
             for (Object item : fixture.routed) {
                 order.add(assertInstanceOf(AdvancementBuffer.RoutedAward.class, item).key());
@@ -271,27 +271,24 @@ final class AdvancementOwnerRoutingTest {
                     "physical Main owns the player list");
             assertFalse(AdvancementRewardRouting.routeGrant(xp, player), "xp is owner-safe");
 
-            AdvancementRewardRouting.dispatchRewardFunction(reward, source, () -> executed.set(true));
+            onOtherThread(() -> AdvancementRewardRouting.dispatchRewardFunction(reward, source, () -> executed.set(true)));
             assertFalse(executed.get(), "a function no plan proved owner-local never runs unfenced");
             assertInstanceOf(AdvancementBuffer.RoutedReward.class, fixture.routed.peek());
             assertTrue(AdvancementBuffer.hasBacklog(advancements));
 
-            assertTrue(AdvancementRewardRouting.routeGrant(xp, player),
-                    "behind routed work the whole grant follows the player's FIFO");
+            onOtherThread(() -> assertTrue(AdvancementRewardRouting.routeGrant(xp, player),
+                    "behind routed work the whole grant follows the player's FIFO"));
             assertTrue(AdvancementRewardRouting.routeAnnouncement(chat, Component.empty(), false, player),
                     "behind routed work the announcement follows the player's FIFO");
             assertEquals(3, fixture.routed.size());
             fixture.clearRouted();
 
-            assertTrue(AdvancementRewardRouting.routeGrant(loot, player), "loot needs the fence");
+            onOtherThread(() -> assertTrue(AdvancementRewardRouting.routeGrant(loot, player), "loot needs the fence"));
             fixture.clearRouted();
 
-            AtomicReference<Boolean> islandAnnouncement = new AtomicReference<>();
-            Thread island = new Thread(() -> islandAnnouncement.set(
-                    AdvancementRewardRouting.routeAnnouncement(chat, Component.empty(), false, player)));
-            island.start();
-            island.join();
-            assertTrue(islandAnnouncement.get(), "only Main iterates the player list");
+            onOtherThread(() -> assertTrue(
+                    AdvancementRewardRouting.routeAnnouncement(chat, Component.empty(), false, player),
+                    "only Main iterates the player list"));
             fixture.clearRouted();
 
             fixture.holdAllClaims();
@@ -300,6 +297,21 @@ final class AdvancementOwnerRoutingTest {
             assertFalse(AdvancementRewardRouting.routeGrant(loot, player));
             assertTrue(fixture.routed.isEmpty());
         }
+    }
+
+    /** Neither Main nor a region worker: it cannot wait for Main ({@link RewardAtOnceTest} has the one that can). */
+    private static void onOtherThread(Runnable body) throws Exception {
+        AtomicReference<Throwable> failure = new AtomicReference<>();
+        Thread thread = new Thread(() -> {
+            try {
+                body.run();
+            } catch (Throwable thrown) {
+                failure.set(thrown);
+            }
+        });
+        thread.start();
+        thread.join();
+        if (failure.get() != null) throw new AssertionError(failure.get());
     }
 
     /** A function-pass ownership scope over exactly {@code player} (guards only). */
@@ -397,7 +409,7 @@ final class AdvancementOwnerRoutingTest {
                 () -> advancements.revoke(holder, criterion));
     }
 
-    private static AdvancementHolder advancement(String path, AdvancementRewards rewards, String... criteria) {
+    static AdvancementHolder advancement(String path, AdvancementRewards rewards, String... criteria) {
         Map<String, Criterion<?>> map = new LinkedHashMap<>();
         for (String name : criteria) {
             map.put(name, new Criterion<>(CriteriaTriggers.IMPOSSIBLE, new ImpossibleTrigger.TriggerInstance()));
@@ -419,6 +431,26 @@ final class AdvancementOwnerRoutingTest {
         Map<PlayerAdvancements.TriggerInstanceKey, ?> map =
                 advancements.getTriggerMapForType(CriteriaTriggers.IMPOSSIBLE);
         return map == null ? Map.of() : map;
+    }
+
+    /** A player no listener or island session has reached (constructor-time shape). */
+    static ServerPlayer newPlayer() throws Exception {
+        ServerPlayer player = TestUnsafe.allocate(ServerPlayer.class);
+        TestUnsafe.setUnchecked(net.minecraft.world.entity.player.Player.class, player, "gameProfile", new com.mojang.authlib.GameProfile(java.util.UUID.randomUUID(), "Owner"));
+        return player;
+    }
+
+    static PlayerAdvancements newAdvancements(ServerPlayer player) throws Exception {
+        PlayerAdvancements advancements = TestUnsafe.allocate(PlayerAdvancements.class);
+        TestUnsafe.setUnchecked(PlayerAdvancements.class, advancements, "progress", new LinkedHashMap<>());
+        TestUnsafe.setUnchecked(PlayerAdvancements.class, advancements, "visible", new HashSet<>());
+        TestUnsafe.setUnchecked(PlayerAdvancements.class, advancements, "progressChanged", new HashSet<>());
+        TestUnsafe.setUnchecked(PlayerAdvancements.class, advancements, "rootsToUpdate", new HashSet<>());
+        TestUnsafe.setUnchecked(PlayerAdvancements.class, advancements, "activeTriggers", new IdentityHashMap<>());
+        TestUnsafe.setUnchecked(PlayerAdvancements.class, advancements, "tree", new AdvancementTree());
+        TestUnsafe.setUnchecked(PlayerAdvancements.class, advancements, "player", player);
+        TestUnsafe.setUnchecked(ServerPlayer.class, player, "advancements", advancements);
+        return advancements;
     }
 
     @SuppressWarnings("unchecked")
@@ -498,25 +530,12 @@ final class AdvancementOwnerRoutingTest {
             TestUnsafe.setUnchecked(RegionizedServer.class, runtime, "mainAllClaimsOwnership", constructor.newInstance(new Object(), Thread.currentThread(), false));
         }
 
-        /** A player no listener or island session has reached (constructor-time shape). */
         ServerPlayer player() throws Exception {
-            ServerPlayer player = (ServerPlayer) unsafe.allocateInstance(ServerPlayer.class);
-            TestUnsafe.setUnchecked(net.minecraft.world.entity.player.Player.class, player, "gameProfile", new com.mojang.authlib.GameProfile(java.util.UUID.randomUUID(), "Owner"));
-            return player;
+            return newPlayer();
         }
 
         PlayerAdvancements advancements(ServerPlayer player) throws Exception {
-            PlayerAdvancements advancements =
-                    (PlayerAdvancements) unsafe.allocateInstance(PlayerAdvancements.class);
-            TestUnsafe.setUnchecked(PlayerAdvancements.class, advancements, "progress", new LinkedHashMap<>());
-            TestUnsafe.setUnchecked(PlayerAdvancements.class, advancements, "visible", new HashSet<>());
-            TestUnsafe.setUnchecked(PlayerAdvancements.class, advancements, "progressChanged", new HashSet<>());
-            TestUnsafe.setUnchecked(PlayerAdvancements.class, advancements, "rootsToUpdate", new HashSet<>());
-            TestUnsafe.setUnchecked(PlayerAdvancements.class, advancements, "activeTriggers", new IdentityHashMap<>());
-            TestUnsafe.setUnchecked(PlayerAdvancements.class, advancements, "tree", new AdvancementTree());
-            TestUnsafe.setUnchecked(PlayerAdvancements.class, advancements, "player", player);
-            TestUnsafe.setUnchecked(ServerPlayer.class, player, "advancements", advancements);
-            return advancements;
+            return newAdvancements(player);
         }
 
         RecordingPlayerList playerList(List<String> effects, PlayerAdvancements advancements,

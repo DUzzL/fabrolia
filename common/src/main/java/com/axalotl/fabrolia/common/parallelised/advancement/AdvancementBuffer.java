@@ -1,11 +1,14 @@
 package com.axalotl.fabrolia.common.parallelised.advancement;
 
 import com.axalotl.fabrolia.common.regions.IslandCommands;
+import com.axalotl.fabrolia.common.regions.IslandFunctionScope;
+import com.axalotl.fabrolia.common.regions.IslandMainCall;
 import com.axalotl.fabrolia.common.regions.RegionScheduler;
 import com.axalotl.fabrolia.common.regions.RegionalPlayerEntityTicksV2;
 import com.axalotl.fabrolia.common.regions.FailStops;
 import net.minecraft.advancements.AdvancementRewards;
 import net.minecraft.advancements.predicates.entity.EntityPredicate;
+import net.minecraft.advancements.triggers.CriteriaTriggers;
 import net.minecraft.advancements.triggers.CriterionTrigger;
 import net.minecraft.advancements.triggers.SimpleCriterionTrigger;
 import net.minecraft.commands.CommandSourceStack;
@@ -24,6 +27,7 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -55,12 +59,15 @@ import java.util.function.Predicate;
  * resolve their matcher at fire time and leave condition and award to the drain,
  * after that work.
  *
- * <p>Drain points (physical Main): the tick-head window before the
- * {@code #minecraft:tick} functions — the only point that acquires the global fence,
- * and only when a routed item needs it; each level's entity-batch end, which borrows
- * an already-held fence or runs when no island is live; {@code PlayerList.remove},
- * under the removal fence, before the player's advancements are saved; and server
- * stop. With nothing routed no scope takes a fence.
+ * <p>Main applies the FIFO at the point of the tick where the work arises
+ * ({@link #applyHere}): the island's coordinator parks for it, and a reward function
+ * finds the mob that its player has just hit with its fresh {@code HurtTime}. The
+ * work of a {@link Repeating} trigger and of a thread that cannot wait for Main stays
+ * until the next drain: the tick-head window before the {@code #minecraft:tick}
+ * functions; each level's entity-batch end, which borrows an already-held fence or runs
+ * when no island is live; {@code PlayerList.remove}, under the removal fence, before the
+ * player's advancements are saved; and server stop. With nothing routed no scope takes a
+ * fence.
  */
 public final class AdvancementBuffer {
 
@@ -76,6 +83,17 @@ public final class AdvancementBuffer {
     private static final AtomicInteger BACKLOG_TOTAL = new AtomicInteger();
 
     // ------------------------------------------------------------------ trigger
+
+    /**
+     * Triggers that a player fires tick after tick while something lasts. Datapacks build their loops from them:
+     * Main applies their rewards once per tick, for all players under one fence.
+     */
+    private static final class Repeating {
+        static final Set<CriterionTrigger<?>> TRIGGERS = Set.of(CriteriaTriggers.TICK, CriteriaTriggers.LOCATION,
+                CriteriaTriggers.INVENTORY_CHANGED, CriteriaTriggers.ENTER_BLOCK, CriteriaTriggers.USING_ITEM,
+                CriteriaTriggers.LEVITATION, CriteriaTriggers.HONEY_BLOCK_SLIDE,
+                CriteriaTriggers.RIDE_ENTITY_IN_LAVA_TRIGGER);
+    }
 
     /** {@code SimpleCriterionTrigger.trigger} body. */
     public static void trigger(ServerPlayer player, Predicate<?> matcher, CriterionTrigger<?> trigger) {
@@ -134,24 +152,23 @@ public final class AdvancementBuffer {
         List<PlayerAdvancements.TriggerInstanceKey> matched =
                 (List<PlayerAdvancements.TriggerInstanceKey>) evaluated;
         if (matched == null) return;
-        awardOnOwner(advancements, matched);
+        awardOnOwner(advancements, matched, Repeating.TRIGGERS.contains(trigger));
     }
 
     /**
      * Awards one trigger call's fire-time match list in vanilla order on the owner.
      * A completion whose reward the owner may not run is routed whole — its listener
-     * stays registered, so a refire before the drain is seen — and every later award
-     * of the list follows it through the FIFO.
+     * stays registered, so a refire before the drain is seen — and as long as Main has
+     * not applied it every later award of the list follows it through the FIFO.
      */
     static void awardOnOwner(PlayerAdvancements advancements,
-                             List<PlayerAdvancements.TriggerInstanceKey> matched) {
+                             List<PlayerAdvancements.TriggerInstanceKey> matched, boolean repeating) {
         for (int i = 0, n = matched.size(); i < n; i++) {
             PlayerAdvancements.TriggerInstanceKey key = matched.get(i);
-            if (hasBacklog(advancements)) {
-                publish(new RoutedAward(advancements, key));
-            } else if (AdvancementRewardRouting.completionNeedsFence(
+            if (hasBacklog(advancements) || AdvancementRewardRouting.completionNeedsFence(
                     advancements, key.advancement(), key.criterion())) {
                 publish(new RoutedAward(advancements, key));
+                if (!repeating) applyHere();
             } else {
                 advancements.award(key.advancement(), key.criterion());
             }
@@ -161,7 +178,7 @@ public final class AdvancementBuffer {
     /**
      * Route one trigger call: snapshot the listeners under the advancements monitor
      * and keep those passing the per-trigger matcher (its arguments are only valid
-     * now); the {@code player:} condition and the award run at the drain against the
+     * now); the {@code player:} condition and the award run on Main against the
      * fire-time loot context. A matcher that itself needs foreign state routes the
      * whole call.
      */
@@ -169,11 +186,10 @@ public final class AdvancementBuffer {
                                      Predicate<?> matcher, CriterionTrigger<?> trigger) {
         Object evaluated = AdvancementCacheContext.evaluateAtFireTime(
                 AdvancementBuffer::buildPending, player, matcher, trigger);
-        if (evaluated == AdvancementCacheContext.ROUTE) {
-            publish(new DeferredTrigger(advancements, player, matcher, trigger));
-        } else if (evaluated != null) {
-            publish((PendingTrigger) evaluated);
-        }
+        if (evaluated == null) return;
+        publish(evaluated == AdvancementCacheContext.ROUTE
+                ? new DeferredTrigger(advancements, player, matcher, trigger) : (PendingTrigger) evaluated);
+        if (!Repeating.TRIGGERS.contains(trigger)) applyHere();
     }
 
     @SuppressWarnings({"unchecked", "rawtypes"})
@@ -390,6 +406,20 @@ public final class AdvancementBuffer {
             BACKLOG.merge(owner, 1, Integer::sum);
         }
         RegionScheduler.runSuccessBodyIfHealthy(() -> ROUTED.add(item));
+    }
+
+    /**
+     * Has Main apply the FIFO at this point of the tick. In a function pass, and where this thread cannot wait for
+     * Main, it stays for the next drain.
+     */
+    static void applyHere() {
+        if (ROUTED.isEmpty() || IslandFunctionScope.current() != null) return;
+        if (IslandMainCall.inIslandTick()) {
+            IslandMainCall.runHere("an advancement reward", AdvancementBuffer::applyHere);
+        } else if (AdvancementOwnership.onPhysicalMain() && !IslandCommands.globalFenceTransitionInProgress()) {
+            if (AdvancementBatchScope.active()) drainRouted(false);
+            else runInScope(() -> drainRouted(true));
+        }
     }
 
     /** Main-only, inside the batch scope. Stops at a fence-requiring item it may not fence. */
