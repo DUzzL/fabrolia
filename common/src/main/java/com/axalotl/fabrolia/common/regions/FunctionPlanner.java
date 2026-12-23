@@ -189,8 +189,8 @@ public final class FunctionPlanner {
     /**
      * Vanilla runs one line for every entity, then the next line, one function after the other. Islands run their
      * lines beside each other and after Main's functions of the tick. That is the same as long as no line looks at
-     * what another one does elsewhere; a root whose lines do so stays with Main, or a detection gets lost and a
-     * payment happens twice.
+     * what another one does elsewhere, and none at what it does itself; a root whose lines do so stays with Main, or a
+     * detection gets lost and a payment happens twice.
      *
      * @return the {@code schedule} targets that may run before the tick functions of the islands
      */
@@ -202,7 +202,11 @@ public final class FunctionPlanner {
         FunctionFootprints footprints = new FunctionFootprints(sources);
         Set<FunctionFootprint.Key> scratch = footprints.scratch();
         for (Draft d : islands) {
-            for (DraftLine dl : d.lines) if (dl.fanOut != null) dl.touched = footprints.of(dl.line, dl.fanOutStage);
+            for (DraftLine dl : d.lines) {
+                if (dl.fanOut == null) continue;
+                dl.parts = footprints.of(dl.line, dl.fanOutStage);
+                dl.touched = dl.parts.whole();
+            }
         }
 
         Set<String> timers = new LinkedHashSet<>();
@@ -260,6 +264,8 @@ public final class FunctionPlanner {
         for (DraftLine dl : d.lines) {
             if (dl.touched == null) continue;
             String where = d.id + ":" + dl.line.sourceLine() + ": ";
+            String itself = dl.parts.dependsOnItself(scratch);
+            if (itself != null) return where + itself;
             for (Map.Entry<Identifier, FunctionFootprint> other : everyTick.entrySet()) {
                 String why = dl.touched.dependsOn(other.getValue(), scratch);
                 if (why != null) return where + why + " " + other.getKey();
@@ -304,6 +310,7 @@ public final class FunctionPlanner {
         int fanOutStage = -1;
         EntitySelector fanOut;
         FunctionEffects fx;
+        FunctionFootprints.RootLine parts;
         FunctionFootprint touched;
         ContextChain<CommandSourceStack> chain;
         UnboundEntryAction<CommandSourceStack> entry;

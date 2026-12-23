@@ -59,6 +59,43 @@ class FunctionOrderRulesTest {
         }
     }
 
+    private static FunctionPlan oneLine(String line, String... function) {
+        return pack("p:t").function("p:t", line).function("p:f", function).plan();
+    }
+
+    /** All players start the game together: the first island's start must not answer the question for the others. */
+    @Test
+    void theConditionsOfALineAreAskedForAllBeforeItsCommandRuns() {
+        main(oneLine("execute as @a unless score #game state matches 1 run function p:f",
+                "tag @s add playing", "scoreboard players set #game state 1"), "p:t",
+                "p:t:1: its condition reads fake player #game state, which is written by its command");
+        main(oneLine("execute if score #bell n matches 1 as @a run function p:f",
+                "scoreboard players add @s rung 1", "scoreboard players set #bell n 0"), "p:t",
+                "its condition reads fake player #bell n");
+        main(oneLine("execute as @e[type=marker] unless entity @e[tag=first] run tag @s add first"), "p:t",
+                "its condition reads tag first");
+        main(oneLine("execute as @a[tag=ready] run function p:f", "xp add @s 1 points", "tag @a remove ready"), "p:t",
+                "its command writes tag ready, which is read by its condition");
+        main(oneLine("execute as @a if block 0 64 0 lever[powered=true] run function p:f",
+                "give @s stone", "setblock 0 64 0 lever[powered=false]"), "p:t", "blocks");
+        main(oneLine("execute as @a if score #n x matches 0 store result score #n x run data get entity @s Health"), "p:t",
+                "its condition reads fake player #n x");
+    }
+
+    @Test
+    void aLineThatLeavesItsOwnConditionsAloneStaysOnTheIslands() {
+        for (FunctionPlan plan : new FunctionPlan[]{
+                oneLine("execute as @a[scores={use=1..}] run scoreboard players set @s use 0"),
+                oneLine("execute as @e[type=pig] run scoreboard players add #pigs count 1"),
+                oneLine("execute as @a if score #game state matches 1 run function p:f", "scoreboard players add @s time 1"),
+                oneLine("execute as @e[type=cow] at @s if block ~ ~-1 ~ stone run setblock 0 70 0 dirt"),
+                oneLine("execute as @e[type=cow] at @s if block 0 70 0 stone run setblock ~ ~-1 ~ dirt"),
+                oneLine("execute as @e[type=cow] at @s unless entity @e[type=marker,distance=..20] run summon marker"),
+                oneLine("execute as @a[scores={use=1..}] run function p:f {n:1}", "$scoreboard players set @a use $(n)")}) {
+            islands(plan, "p:t");
+        }
+    }
+
     @Test
     void aStorageIsTheSameWithAndWithoutItsNamespace() {
         FunctionPlan plan = pack("p:click", "p:see")

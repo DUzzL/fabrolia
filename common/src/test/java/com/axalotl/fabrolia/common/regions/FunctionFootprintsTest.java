@@ -33,7 +33,7 @@ class FunctionFootprintsTest {
                 .advancement("p:adv").lootTable("p:loot")
                 .tag("p:group", "p:callee");
         FunctionIR.Line ir = f.ir(Identifier.parse("p:line")).lines().getFirst();
-        FunctionFootprint touched = new FunctionFootprints(f).of(ir, 0);
+        FunctionFootprint touched = new FunctionFootprints(f).of(ir, 0).whole();
         touched.reads.remove(new FunctionFootprint.Key(FunctionFootprint.EXISTENCE, "minecraft:cow"));
         touched.reads.remove(new FunctionFootprint.Key(FunctionFootprint.POSITION, "minecraft:cow"));
         return "reads " + list(touched.reads, touched.farReads) + " writes " + list(touched.writes, touched.farWrites);

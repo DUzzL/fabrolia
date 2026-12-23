@@ -72,16 +72,44 @@ final class FunctionFootprints {
         return withCalls(own);
     }
 
+    /** One root line in two parts, and both together. */
+    record RootLine(FunctionFootprint conditions, FunctionFootprint command, FunctionFootprint whole) {
+        private static final Key BLOCK = new Key(BLOCKS, ANY);
+
+        /**
+         * Vanilla takes the conditions for all entities before it runs the command for the first of them. An island
+         * that comes later must not find what the command has changed already.
+         *
+         * @return what stands against running the line island by island, or null
+         */
+        String dependsOnItself(Set<Key> scratch) {
+            // The blocks beside an entity are not those at a fixed place, and code nobody can look into says nothing.
+            if (conditions.farReads.contains(BLOCK) && command.farWrites.contains(BLOCK)) {
+                return "its command changes blocks that its conditions read";
+            }
+            Set<Key> ignored = new HashSet<>(scratch);
+            ignored.add(BLOCK);
+            ignored.add(Key.EVERYTHING);
+            String why = conditions.farDependsOn(command, ignored);
+            if (why != null) return "its condition " + why + " its command";
+            why = command.farDependsOn(conditions, ignored);
+            return why == null ? null : "its command " + why + " its condition";
+        }
+    }
+
     /** One root line, run for the entities its stage {@code fanOut} selects. */
-    FunctionFootprint of(FunctionIR.Line line, int fanOut) {
-        Own own = new Own();
+    RootLine of(FunctionIR.Line line, int fanOut) {
+        Own conditions = new Own(), command = new Own();
         List<FunctionIR.Stage> stages = line.stages();
         Place place = Place.MAIN;
-        for (int i = 0; i < fanOut; i++) place = modifier(stages.get(i), place, own);
+        for (int i = 0; i < fanOut; i++) place = modifier(stages.get(i), place, conditions);
         // The entity itself is what the head runs the line for.
-        Place entity = select(stages.get(fanOut).arg("targets").text(), new Place(ANY, true, true), own.touched, true);
-        stages(stages, fanOut + 1, new Place(entity.type, true, false), own);
-        return withCalls(own);
+        Place entity = select(stages.get(fanOut).arg("targets").text(), new Place(ANY, true, true), conditions.touched, true);
+        stages(stages, fanOut + 1, new Place(entity.type, true, false), conditions, command);
+        FunctionFootprint first = withCalls(conditions), second = withCalls(command), whole = new FunctionFootprint();
+        whole.addAll(first);
+        whole.addAll(second);
+        return new RootLine(first, second, whole);
     }
 
     private FunctionFootprint withCalls(Own root) {
@@ -105,7 +133,7 @@ final class FunctionFootprints {
         if (ir == null || ir.macro()) {
             own.touched.everything();
         } else {
-            for (FunctionIR.Line line : ir.lines()) stages(line.stages(), 0, call.place, own);
+            for (FunctionIR.Line line : ir.lines()) stages(line.stages(), 0, call.place, own, own);
         }
         known.put(call, own);
         return own;
@@ -211,7 +239,7 @@ final class FunctionFootprints {
 
         Step(FunctionIR.Line line, FunctionFootprints footprints) {
             Own own = new Own();
-            footprints.stages(line.stages(), 0, Place.MAIN, own);
+            footprints.stages(line.stages(), 0, Place.MAIN, own, own);
             for (Key key : own.touched.reads) if (key.family().equals(FAKE)) reads.add(key);
             for (Key key : own.touched.writes) if (key.family().equals(FAKE)) writes.add(key);
             for (Call call : own.calls) calls.add(call.function);
@@ -263,13 +291,14 @@ final class FunctionFootprints {
     // Stages
     // ------------------------------------------------------------------
 
-    private void stages(List<FunctionIR.Stage> stages, int from, Place place, Own own) {
+    private void stages(List<FunctionIR.Stage> stages, int from, Place place, Own conditions, Own command) {
         String alias = null;
         for (int i = from; i < stages.size(); i++) {
             FunctionIR.Stage stage = stages.get(i);
-            if (stage.executable()) command(alias == null ? stage.head() : alias, stage, place, own);
+            if (stage.executable()) command(alias == null ? stage.head() : alias, stage, place, command);
             else if (ALIASES.contains(stage.head())) alias = stage.head();
-            else place = modifier(stage, place, own);
+            // The result is stored when the command has run.
+            else place = modifier(stage, place, stage.head().equals("store") ? command : conditions);
         }
     }
 
