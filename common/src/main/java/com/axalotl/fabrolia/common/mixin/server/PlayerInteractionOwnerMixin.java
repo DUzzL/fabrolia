@@ -11,10 +11,12 @@ import com.axalotl.fabrolia.common.regions.FailStops;
 import com.axalotl.fabrolia.common.regions.ForeignMainWork;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
+import net.minecraft.core.BlockPos;
 import net.minecraft.network.protocol.game.*;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.network.ServerGamePacketListenerImpl;
+import net.minecraft.server.permissions.Permissions;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.item.FishingRodItem;
 import net.minecraft.world.level.ChunkPos;
@@ -264,6 +266,82 @@ public abstract class PlayerInteractionOwnerMixin {
                                       Operation<Void> original) {
         AsyncIslandPlayerTicks.runVanillaPacketBody(
                 body -> withOwner(ChunkPos.pack(packet.pos()), body), () -> original.call(packet, lines));
+    }
+
+    // The screens of operator blocks. Vanilla ignores these packets from everybody else, so nobody
+    // else makes Main wait for an island.
+
+    @WrapMethod(method = "handleSetCommandBlock")
+    private void fabrolia$ownSetCommandBlock(ServerboundSetCommandBlockPacket packet, Operation<Void> original) {
+        AsyncIslandPlayerTicks.runVanillaPacketBody(
+                body -> withOperatorBlock(packet.getPos(), body), () -> original.call(packet));
+    }
+
+    @WrapMethod(method = "handleSetTestBlock")
+    private void fabrolia$ownSetTestBlock(ServerboundSetTestBlockPacket packet, Operation<Void> original) {
+        AsyncIslandPlayerTicks.runVanillaPacketBody(
+                body -> withOperatorBlock(packet.position(), body), () -> original.call(packet));
+    }
+
+    @WrapMethod(method = "handleSetJigsawBlock")
+    private void fabrolia$ownSetJigsaw(ServerboundSetJigsawBlockPacket packet, Operation<Void> original) {
+        AsyncIslandPlayerTicks.runVanillaPacketBody(
+                body -> withOperatorBlock(packet.getPos(), body), () -> original.call(packet));
+    }
+
+    /** Debug screens and client mods ask for the contents of a block, some of them all the time. */
+    @WrapMethod(method = "handleBlockEntityTagQuery")
+    private void fabrolia$ownBlockTagQuery(ServerboundBlockEntityTagQueryPacket packet, Operation<Void> original) {
+        AsyncIslandPlayerTicks.runVanillaPacketBody(
+                body -> withOperatorBlock(packet.getPos(), body), () -> original.call(packet));
+    }
+
+    /** SAVE, LOAD and DETECT read and write up to 48 blocks around the structure block. */
+    @WrapMethod(method = "handleSetStructureBlock")
+    private void fabrolia$fenceStructureBlock(ServerboundSetStructureBlockPacket packet, Operation<Void> original) {
+        AsyncIslandPlayerTicks.runVanillaPacketBody(
+                body -> withOperatorFence("structure block screen", body), () -> original.call(packet));
+    }
+
+    @WrapMethod(method = "handleJigsawGenerate")
+    private void fabrolia$fenceJigsawGenerate(ServerboundJigsawGeneratePacket packet, Operation<Void> original) {
+        AsyncIslandPlayerTicks.runVanillaPacketBody(
+                body -> withOperatorFence("jigsaw block screen", body), () -> original.call(packet));
+    }
+
+    @WrapMethod(method = "handleTestInstanceBlockAction")
+    private void fabrolia$fenceTestInstance(ServerboundTestInstanceBlockActionPacket packet, Operation<Void> original) {
+        AsyncIslandPlayerTicks.runVanillaPacketBody(
+                body -> withOperatorFence("test instance block screen", body), () -> original.call(packet));
+    }
+
+    /** The cart may have left the island of the player since the screen opened. */
+    @WrapMethod(method = "handleSetCommandMinecart")
+    private void fabrolia$fenceCommandMinecart(ServerboundSetCommandMinecartPacket packet, Operation<Void> original) {
+        AsyncIslandPlayerTicks.runVanillaPacketBody(
+                body -> withOperatorFence("command block minecart screen", body), () -> original.call(packet));
+    }
+
+    /** As {@code /gamerule}: a rule changes between two ticks of an island. */
+    @WrapMethod(method = "handleSetGameRule")
+    private void fabrolia$fenceGameRules(ServerboundSetGameRulePacket packet, Operation<Void> original) {
+        AsyncIslandPlayerTicks.runVanillaPacketBody(
+                body -> withOperatorFence("game rule screen", body), () -> original.call(packet));
+    }
+
+    private void withOperatorBlock(BlockPos pos, Runnable body) {
+        if (fabrolia$rawEntry() || !fabrolia$operator()) body.run();
+        else withOwner(ChunkPos.pack(pos), body);
+    }
+
+    private void withOperatorFence(String operation, Runnable body) {
+        if (fabrolia$rawEntry() || !fabrolia$operator()) body.run();
+        else AsyncIslandPlayerTicks.runFencedMainMutation(operation, body);
+    }
+
+    /** Without this permission vanilla's handlers above change and answer nothing. */
+    private boolean fabrolia$operator() {
+        return this.player.permissions().hasPermission(Permissions.COMMANDS_GAMEMASTER);
     }
 
     /**

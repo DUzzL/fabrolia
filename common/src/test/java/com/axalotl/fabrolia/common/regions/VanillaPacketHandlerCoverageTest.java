@@ -166,6 +166,37 @@ class VanillaPacketHandlerCoverageTest {
         }
     }
 
+    /** A handler of the server thread that changes a block, or reads what is in it, takes the block's island. */
+    @Test
+    void everyHandlerThatTouchesABlockAsksForItsIsland() throws Exception {
+        java.util.Set<String> touching = new java.util.TreeSet<>();
+        for (MethodNode handler : publicPacketHandlers(readClass(readClassBytes(ServerGamePacketListenerImpl.class))).values()) {
+            for (AbstractInsnNode insn : handler.instructions) {
+                if (insn instanceof MethodInsnNode call && java.util.Set.of("getBlockEntity", "setBlock",
+                        "sendBlockUpdated").contains(call.name)) touching.add(handler.name);
+            }
+        }
+        assertEquals(java.util.Set.of("handleSetCommandBlock", "handleSetStructureBlock", "handleSetTestBlock",
+                "handleTestInstanceBlockAction", "handleSetJigsawBlock", "handleJigsawGenerate",
+                "handleBlockEntityTagQuery"), touching);
+
+        java.util.Set<String> wrapped = new java.util.HashSet<>();
+        ClassNode owner = com.axalotl.fabrolia.common.testsupport.TestAsm.readClass(
+                com.axalotl.fabrolia.common.mixin.server.PlayerInteractionOwnerMixin.class);
+        for (MethodNode method : owner.methods) {
+            var annotations = new java.util.ArrayList<org.objectweb.asm.tree.AnnotationNode>();
+            if (method.visibleAnnotations != null) annotations.addAll(method.visibleAnnotations);
+            if (method.invisibleAnnotations != null) annotations.addAll(method.invisibleAnnotations);
+            for (var annotation : annotations) {
+                if (annotation.desc.endsWith("/WrapMethod;")) {
+                    for (Object name : (java.util.List<?>) annotation.values.get(1)) wrapped.add((String) name);
+                }
+            }
+        }
+        touching.removeAll(wrapped);
+        assertEquals(java.util.Set.of(), touching, "these run beside the island that ticks the block");
+    }
+
     private static Map<String, Expected> parse(String table) {
         Map<String, Expected> result = new TreeMap<>();
         for (String line : table.strip().split("\\R")) {
