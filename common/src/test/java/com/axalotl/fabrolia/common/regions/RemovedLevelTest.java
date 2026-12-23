@@ -8,6 +8,7 @@ import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.Bootstrap;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.redstone.CollectingNeighborUpdater;
@@ -15,7 +16,9 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.parallel.Isolated;
 
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
@@ -99,6 +102,42 @@ class RemovedLevelTest {
         }
     }
 
+    /** Its connection tick goes on in a level that nobody ticks, and would ask for a new runtime. */
+    @Test
+    void aLevelGoesWhenItsLastPlayerHasLeft() throws Exception {
+        try (Fixture f = new Fixture()) {
+            f.tick(true);
+            f.level.inside.add(null);
+            f.server("levels").remove(Level.NETHER);
+            RegionScheduler.onLevelUnload(f.level);
+            for (int i = 0; i < 5; i++) f.tick(false);
+            assertTrue(f.known());
+            f.level.inside.clear();
+            f.tick(false);
+            assertFalse(f.known());
+        }
+    }
+
+    /** A mod or a late task still asks for the level: what it gets goes again, in the second tick as well. */
+    @Test
+    void aRuntimeMadeForAGoneLevelGoesToo() throws Exception {
+        try (Fixture f = new Fixture()) {
+            f.tick(true);
+            assertFalse(RegionScheduler.newRuntime(f.level, new RegionGrid(3)).registered);
+            f.server("levels").remove(Level.NETHER);
+            f.tick(false);
+            f.tick(false);
+            assertFalse(f.known());
+            for (int again = 0; again < 2; again++) {
+                f.levels.put(f.level, RegionScheduler.newRuntime(f.level, new RegionGrid(3)));
+                f.tick(false);
+                assertTrue(f.levels.containsKey(f.level));
+                f.tick(false);
+                assertFalse(f.levels.containsKey(f.level));
+            }
+        }
+    }
+
     @Test
     void nothingStaticKeepsTheLevel() throws Exception {
         try (Fixture f = new Fixture()) {
@@ -171,6 +210,7 @@ class RemovedLevelTest {
             TestUnsafe.set(MinecraftServer.class, server, "serverThread", Thread.currentThread());
             TestUnsafe.set(MinecraftServer.class, server, "levels", new HashMap<>(Map.of(Level.NETHER, level)));
             level.server = server;
+            level.inside = new ArrayList<>();
             runtime = new RegionizedServer(level, new RegionGrid(3));
             levels = (Map<ServerLevel, RegionizedServer>) TestUnsafe.get(RegionScheduler.class, null, "PER_LEVEL");
             levels.put(level, runtime);
@@ -202,10 +242,12 @@ class RemovedLevelTest {
 
     private static final class DungeonLevel extends ServerLevel implements FabroliaThreadNeighborUpdaters {
         MinecraftServer server;
+        List<ServerPlayer> inside;
 
         private DungeonLevel() { super(null, null, null, null, null, null, null, false); }
         @Override public MinecraftServer getServer() { return server; }
         @Override public ResourceKey<Level> dimension() { return Level.NETHER; }
+        @Override public List<ServerPlayer> players() { return inside; }
         @Override public CollectingNeighborUpdater fabrolia$threadNeighborUpdater() { throw new AssertionError(); }
         @Override public void fabrolia$releaseThreadNeighborUpdaters() {}
     }

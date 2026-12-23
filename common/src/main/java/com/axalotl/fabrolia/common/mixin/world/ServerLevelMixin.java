@@ -169,6 +169,12 @@ public abstract class ServerLevelMixin extends Level implements WorldGenLevel,
                 .fabrolia$setNewlyTickingChunks(com.axalotl.fabrolia.common.regions.NewlyTickingChunks.of(this.getLevel()));
     }
 
+    /** A mod can close a dimension it took out of the running server without the loader's event. */
+    @Inject(method = "close", at = @At("HEAD"))
+    private void fabrolia$endRuntime(CallbackInfo ci) {
+        if (this.getLevel().getServer().isSameThread()) RegionScheduler.onLevelUnload(this.getLevel());
+    }
+
     /** The loop asks for the list at every step, and a player can leave the level from another island meanwhile. */
     @ModifyExpressionValue(method = "sendParticles(Lnet/minecraft/core/particles/ParticleOptions;ZZDDDIDDDDDD"
             + "Lnet/minecraft/network/protocol/game/ClientboundLevelParticlesPacket$RandomizationType;)I",

@@ -1265,8 +1265,8 @@ public final class RegionizedServer {
 
     /** Physical Main: this level had a tick head since the last {@link #ticksRemoved}. */
     private boolean tickedSinceCheck;
-    /** Physical Main: the server had this level at a check. */
-    private boolean registered;
+    /** Physical Main: the server had this level at a check, or before this runtime was made. */
+    boolean registered;
     private int ticksRemoved;
     /** Physical Main: the loader said that this level goes, and it had no tick since. */
     boolean unloadAnnounced;

@@ -18,6 +18,8 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Map;
+import java.util.Set;
+import java.util.WeakHashMap;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.ConcurrentHashMap;
@@ -58,6 +60,9 @@ public final class RegionScheduler {
 
     private static volatile RegionGrid grid;
     private static final Map<ServerLevel, RegionizedServer> PER_LEVEL = new ConcurrentHashMap<>();
+    /** Levels that {@link #dropRemovedLevels} has let go of. Whatever still asks for one gets a runtime that goes again. */
+    private static final Set<ServerLevel> DROPPED_LEVELS =
+            Collections.synchronizedSet(Collections.newSetFromMap(new WeakHashMap<>()));
     /** Physical Main only: it repeats the post-tick boundary right now ({@link #repeatPostTickBoundary}). */
     private static boolean boundaryRepeat;
     /**
@@ -1254,8 +1259,7 @@ public final class RegionScheduler {
                 // Construction reads fallible ServerLevel state. It is therefore an
                 // admitted body of this exact generation, not cold work which may run
                 // after a peer W or escape without selecting its Throwable globally.
-                current.runSuccessBodyIfHealthy(
-                        () -> prepared[0] = new RegionizedServer(level, currentGrid));
+                current.runSuccessBodyIfHealthy(() -> prepared[0] = newRuntime(level, currentGrid));
             } catch (Throwable constructionFailure) {
                 Throwable failure = current.publishAndSelectFatal(constructionFailure);
                 FailStops.<RuntimeException>rethrow(failure);
@@ -1281,6 +1285,12 @@ public final class RegionScheduler {
                 return null;
             }
         }
+    }
+
+    static RegionizedServer newRuntime(ServerLevel level, RegionGrid grid) {
+        RegionizedServer runtime = new RegionizedServer(level, grid);
+        runtime.registered = DROPPED_LEVELS.contains(level);
+        return runtime;
     }
 
     /**
@@ -1309,9 +1319,9 @@ public final class RegionScheduler {
     }
 
     /**
-     * Physical Main, the loader's event: a mod takes {@code level} out of the running server (a dungeon or minigame
-     * dimension), or the stopped server closes it. Vanilla does not tick the level again, so its islands end before
-     * anything of it is torn down. Inside a fence they end in {@link #dropRemovedLevels}.
+     * Physical Main, the loader's event or the level's own end: a mod takes {@code level} out of the running server
+     * (a dungeon or minigame dimension), or the stopped server closes it. Vanilla does not tick the level again, so
+     * its islands end before anything of it is torn down. Inside a fence they end in {@link #dropRemovedLevels}.
      */
     public static void onLevelUnload(ServerLevel level) {
         RegionizedServer runtime = active ? PER_LEVEL.get(level) : null;
@@ -1336,7 +1346,8 @@ public final class RegionScheduler {
 
     /**
      * Physical Main, after the whole server tick: a level that a mod took out of the running server does not tick
-     * and leaves the memory, as in vanilla. Its runtime goes in the second tick after the removal at the earliest.
+     * and leaves the memory, as in vanilla. Its runtime goes in the second tick after the removal at the earliest,
+     * and not before the last player has left: a player inside still has its connection tick.
      * The loader's event is not needed for this: not every mod fires it.
      */
     static void dropRemovedLevels(MinecraftServer mcServer) {
@@ -1345,8 +1356,10 @@ public final class RegionScheduler {
             int ticks = runtime.ticksRemoved(mcServer);
             if (ticks == 0) continue;
             if (ticks == 1) endIslands(runtime);
-            if (ticks == 1 || !runtime.disposable() || holdsMainWork(runtime.level)) continue;
+            if (ticks == 1 || !runtime.level.players().isEmpty() || !runtime.disposable()
+                    || holdsMainWork(runtime.level)) continue;
             runtime.regionizer().clear();
+            DROPPED_LEVELS.add(runtime.level);
             PER_LEVEL.remove(runtime.level, runtime);
             if (mainCurrentLevel == runtime.level) mainCurrentLevel = null;
             forgetLevel(runtime.level);

@@ -194,7 +194,7 @@ final class RegionSchedulerNoPoolAdmissionTest {
         int constructionCut = coldLevel.indexOf(
                 "current.runSuccessBodyIfHealthy", runningGate);
         int constructor = coldLevel.indexOf(
-                "new RegionizedServer(level, currentGrid)", constructionCut);
+                "newRuntime(level, currentGrid)", constructionCut);
         int constructionCatch = coldLevel.indexOf(
                 "catch (Throwable constructionFailure)", constructor);
         int constructionWinner = coldLevel.indexOf(
