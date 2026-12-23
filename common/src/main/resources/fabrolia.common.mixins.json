@@ -62,6 +62,7 @@
     "entity.ContainerVehiclePortalReservationMixin",
     "entity.TntVehiclePortalReservationMixin",
     "entity.EntityRidePortalReservationMixin",
+    "entity.ContainerEntityMixin",
     "entity.ContainerVehicleInventoryReservationMixin",
     "entity.ContainerMenuPortalReservationMixin",
     "entity.EntityInBlockStateMixin",

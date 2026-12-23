@@ -3,6 +3,7 @@ package com.axalotl.fabrolia.common.mixin.entity;
 import com.axalotl.fabrolia.common.regions.NetherPortalTransfers;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
+import net.minecraft.world.Container;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.InteractionResult;
 import net.minecraft.world.entity.player.Inventory;
@@ -33,6 +34,18 @@ public abstract class ContainerVehicleInventoryReservationMixin {
     private void fabrolia$guardReservedInsertion(int slot, ItemStack stack, Operation<Void> original) {
         if (NetherPortalTransfers.isSourceMutationBlocked(this)) return;
         original.call(slot, stack);
+    }
+
+    /**
+     * Whoever moves items asks these two before it takes an item out of its place. Lithium's hoppers do not reach
+     * {@code HopperPortalReservationMixin}: the item would be gone when {@code setItem} refuses it.
+     */
+    public boolean canPlaceItem(int slot, ItemStack stack) {
+        return !NetherPortalTransfers.isSourceMutationBlocked(this);
+    }
+
+    public boolean canTakeItem(Container into, int slot, ItemStack stack) {
+        return !NetherPortalTransfers.isSourceMutationBlocked(this);
     }
 
     @WrapMethod(method = "clearContent")

@@ -2,12 +2,14 @@ package com.axalotl.fabrolia.common.parallelised.utils;
 
 import com.axalotl.fabrolia.api.utils.SyncItemPickup;
 import com.axalotl.fabrolia.api.utils.SyncItemPickup.PortalReservation;
+import com.axalotl.fabrolia.common.mixin.entity.ContainerEntityMixin;
 import com.axalotl.fabrolia.common.mixin.entity.ContainerMenuPortalReservationMixin;
 import com.axalotl.fabrolia.common.mixin.entity.ContainerVehicleInventoryReservationMixin;
 import com.axalotl.fabrolia.common.mixin.entity.EntityRidePortalReservationMixin;
 import com.axalotl.fabrolia.common.mixin.entity.LivingDamageOverridePortalReservationMixin;
 import com.axalotl.fabrolia.common.mixin.world.HopperPortalReservationMixin;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
+import net.caffeinemc.mods.lithium.common.hopper.HopperHelper;
 import net.minecraft.SharedConstants;
 import net.minecraft.core.Direction;
 import net.minecraft.core.Holder;
@@ -28,6 +30,7 @@ import net.minecraft.world.item.Items;
 import net.minecraft.world.level.block.entity.Hopper;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
@@ -204,6 +207,42 @@ class NetherReservationIngressTest {
         }
     }
 
+    /** Lithium replaces vanilla's transfer between containers. */
+    @Test
+    void lithiumsHopperKeepsTheItemThatAReservedVehicleDoesNotTake() {
+        VehicleInventory vehicle = new VehicleInventory();
+        ItemStack offered = stack(3);
+        assertFalse(HopperHelper.tryMoveSingleItem(vehicle, null, offered, offered, 0, Direction.UP));
+        assertEquals(3, offered.getCount());
+        assertFalse(vehicle.canTakeItem(new SimpleContainer(1), 0, offered));
+        resolver.set(vehicle);
+        try {
+            assertTrue(HopperHelper.tryMoveSingleItem(vehicle, null, offered, offered, 0, Direction.UP));
+            assertTrue(vehicle.canTakeItem(new SimpleContainer(1), 0, offered));
+        } finally {
+            resolver.remove();
+        }
+        assertEquals(2, offered.getCount());
+        assertEquals(1, vehicle.contents.getItem(0).getCount());
+    }
+
+    @Test
+    void aReservedVehicleKeepsItsLootTable() throws Exception {
+        ReservedVehicle vehicle = new ReservedVehicle();
+        CallbackInfo unpack = new CallbackInfo("unpackChestVehicleLootTable", true);
+        Method keep = method(ContainerEntityMixin.class, "fabrolia$keepReservedLootTable",
+                Player.class, CallbackInfo.class);
+        resolver.set(vehicle);
+        try {
+            keep.invoke(vehicle, null, unpack);
+            assertFalse(unpack.isCancelled());
+        } finally {
+            resolver.remove();
+        }
+        keep.invoke(vehicle, null, unpack);
+        assertTrue(unpack.isCancelled());
+    }
+
     private static ItemStack stack(int count) {
         DataComponentMap components = DataComponentMap.builder()
                 .set(net.minecraft.core.component.DataComponents.MAX_STACK_SIZE, 64).build();
@@ -230,7 +269,23 @@ class NetherReservationIngressTest {
         @Override public boolean fabrolia$isPortalResolutionOwner() { return resolver.get() == this; }
     }
 
-    private static final class VehicleInventory extends ContainerVehicleInventoryReservationMixin implements PortalReservation {
+    private static final class VehicleInventory extends ContainerVehicleInventoryReservationMixin
+            implements PortalReservation, Container {
+        final SimpleContainer contents = new SimpleContainer(1);
+        @Override public boolean fabrolia$isPortalPending() { return true; }
+        @Override public boolean fabrolia$isPortalResolutionOwner() { return resolver.get() == this; }
+        @Override public int getContainerSize() { return 1; }
+        @Override public boolean isEmpty() { return contents.isEmpty(); }
+        @Override public ItemStack getItem(int slot) { return contents.getItem(slot); }
+        @Override public ItemStack removeItem(int slot, int count) { return contents.removeItem(slot, count); }
+        @Override public ItemStack removeItemNoUpdate(int slot) { return contents.removeItemNoUpdate(slot); }
+        @Override public void setItem(int slot, ItemStack stack) { contents.setItem(slot, stack); }
+        @Override public void setChanged() { }
+        @Override public boolean stillValid(Player player) { return true; }
+        @Override public void clearContent() { contents.clearContent(); }
+    }
+
+    private static final class ReservedVehicle implements ContainerEntityMixin, PortalReservation {
         @Override public boolean fabrolia$isPortalPending() { return true; }
         @Override public boolean fabrolia$isPortalResolutionOwner() { return resolver.get() == this; }
     }
