@@ -110,6 +110,7 @@
     "entity.movement.FabroliaPathNavigationMixin",
     "entity.movement.LevelPushableEntitiesMixin",
     "entity.movement.PathFinderMixin",
+    "entity.movement.PathTypeCacheMixin",
     "entity.movement.PoiDistanceTrackerMixin",
     "entity.movement.PortalRelativeDimensionsMixin",
     "entity.movement.PoiManagerDistanceMixin",
