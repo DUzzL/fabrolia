@@ -1869,10 +1869,13 @@ public final class AsyncIslandPlayerTicks {
         RegionizedServer rs = RegionScheduler.forLevel(level);
         IslandRegistry.PIsland island = region.domain == null ? null : region.domain.owner;
         IslandPlayerTurnSession.PlayerKind kind = classifyPlayer(player);
-        // A packet at the unit head may have handed this tick's body to Main (a death, a mount).
-        if (kind != null && region.domain != null
-                && state(player).session.accountsFor(region.domain.tickToken())) {
-            return true;
+        if (kind != null && region.domain != null) {
+            PlayerState state = state(player);
+            // A packet at the unit head may have handed this tick's body to Main (a death, a mount).
+            if (state.session.accountsFor(region.domain.tickToken())) return true;
+            synchronized (state) {
+                if (hasHadTheUnitsTickLocked(state)) return true;
+            }
         }
         long currentChunk = player.chunkPosition().pack();
         if (!enabledForAsync(rs) || island == null || island.retired
@@ -2248,7 +2251,8 @@ public final class AsyncIslandPlayerTicks {
         Optional<IslandPlayerTurnSession.EarlyPermit<InboundPacket>> reserved;
         synchronized (state) {
             if (hasOwnerAdmissionCutLocked(state) || state.mainExecutionLeases != 0
-                    || handoffOwnsCurrentEntityOrdinalLocked(state) || sourceServedCurrentOrdinalLocked(state)) {
+                    || handoffOwnsCurrentEntityOrdinalLocked(state) || sourceServedCurrentOrdinalLocked(state)
+                    || hasHadTheUnitsTickLocked(state)) {
                 return false;
             }
             reserved = state.session.tryReserveEarly(owner, token, packets.next.sequence());
@@ -2952,24 +2956,34 @@ public final class AsyncIslandPlayerTicks {
     static final LongAdder MAIN_LISTENERS_AHEAD = new LongAdder();
 
     /**
-     * Whether the listener ticks of a player that changes between an island and Main are counted: pickup and the
-     * use of an item would stand still after a ride on an overloaded island. What a mount leaves out there and
-     * what a dismount repeats make up for each other.
+     * Whether the ticks of a player that changes between islands and Main are counted: it would stand still
+     * after a ride or a teleport on an overloaded island. What a mount leaves out there and what a dismount
+     * repeats make up for each other.
      */
     private static boolean keepsUpWithMain(long l) {
         return MainClock.tick() - l < MainClock.OVERLOAD_LAG;
     }
 
     /**
+     * State lock, an island's unit: the player has had the tick of this unit. It comes from an island that is
+     * ahead of this one, or Main ran the tick that a teleport owed it (its last entity ordinal) before this
+     * island, a little behind, came to it.
+     */
+    private static boolean hasHadTheUnitsTickLocked(PlayerState state) {
+        long l = IslandClock.contextTime();
+        long had = Math.max(state.lastIslandTurnL, state.lastEntityOrdinalL);
+        return l != NO_UNIT_TICK && l <= had && had <= MainClock.tick()
+                && OrderIds.islandsOnMainClock() && keepsUpWithMain(l);
+    }
+
+    /**
      * State lock, an island's turn of {@code unitL}: Main's connection tick met this player before the
      * island admitted it (a respawn, a rider about to leave its vehicle) and ran the listener tick of
      * {@code unitL} itself. A connection has one listener tick per tick; an island that lags behind Main
-     * leaves out one for each tick it lags. After an entity ordinal of that tick Main has run both halves,
-     * and a lagging island runs both once more on its own clock.
+     * leaves out one for each tick it lags.
      */
     static boolean mainRanListenerAheadLocked(PlayerState state, long unitL) {
-        return state.mainListeners.contains(unitL) && state.lastEntityOrdinalL != unitL
-                && OrderIds.islandsOnMainClock() && keepsUpWithMain(unitL);
+        return state.mainListeners.contains(unitL) && OrderIds.islandsOnMainClock() && keepsUpWithMain(unitL);
     }
 
     /**
@@ -6705,8 +6719,8 @@ public final class AsyncIslandPlayerTicks {
         return l != NO_UNIT_TICK ? l : MainClock.tick();
     }
 
-    /** A lifecycle debt replaces an ordinal of its own Main tick, not a later lagging
-     * island's unrelated visit to the same number. Retain it for all visits to that ordinal. */
+    /** A lifecycle debt replaces an ordinal of its own Main tick, for all visits to that ordinal. A unit
+     * that comes to the same tick later leaves it out by {@link #hasHadTheUnitsTickLocked}. */
     private static boolean handoffOwnsCurrentEntityOrdinalLocked(PlayerState state) {
         long t = state.owedHandoffEntityL;
         if (t == Long.MIN_VALUE) return false;

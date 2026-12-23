@@ -242,6 +242,54 @@ final class HeadPacketReplayTest {
     }
 
     /**
+     * The island lags. A teleport came to the player on Main, which ran the tick the player still had to get, or
+     * the player comes from an island that is ahead: this one comes to ticks the player has had.
+     */
+    @Test
+    void anIslandThatLagsLeavesOutTheTicksAPlayerHasHad() throws Exception {
+        assertEquals(2, unitsLeftOut(FINISHED + 3L, state -> state.lastEntityOrdinalL = FINISHED + 2L));
+        assertEquals(3, unitsLeftOut(FINISHED + 3L, state -> state.lastIslandTurnL = FINISHED + 3L));
+        assertEquals(0, unitsLeftOut(FINISHED + 3L, state -> state.lastIslandTurnL = FINISHED));
+        assertEquals(0, unitsLeftOut(FINISHED + 3L, state -> state.lastIslandTurnL = FINISHED + 4L),
+                "an island in a sprint was ahead of Main");
+        assertEquals(0, unitsLeftOut(FINISHED + 1L + MainClock.OVERLOAD_LAG,
+                state -> state.lastIslandTurnL = FINISHED + 2L), "no standstill on an overloaded island");
+    }
+
+    /** The units that pass until the player gets a turn, whose packet waits for it. Main is at tick {@code main}. */
+    private static int unitsLeftOut(long main, java.util.function.Consumer<AsyncIslandPlayerTicks.PlayerState> had)
+            throws Exception {
+        int[] units = {0};
+        List<String> ran = java.util.Collections.synchronizedList(new ArrayList<>());
+        MainClock.publishForTest(main, 0L, 50_000_000L);
+        try {
+            atHead((f, unit) -> {
+                f.level.entityBody = e -> ran.add("body");
+                had.accept(f.a.state);
+                offer(f, f.a, () -> ran.add("packet"));
+                var region = f.runtime.regionizer().regionForGridKey(f.runtime.regionizer().grid.keyFor(0, 0));
+                region.domain = f.island.domain;
+                while (true) {
+                    unit.head();
+                    f.island.domain.epoch++;
+                    assertTrue(AsyncIslandPlayerTicks.tryRunEarly(region, f.a));
+                    // The fixture's players have no tracker, so a turn is Main's.
+                    if (f.a.state.owedMainEntityOrdinals != 0) break;
+                    assertEquals(List.of(), ran, "the packet waits for the player's next tick");
+                    assertTrue(++units[0] < 10);
+                    f.island.logicalTick++;
+                    f.island.domain.unitGameTime++;
+                }
+                assertEquals(List.of("packet"), ran);
+            });
+        } finally {
+            MainClock.resetForTest();
+        }
+        assertEquals(List.of("packet", "body"), ran);
+        return units[0];
+    }
+
+    /**
      * A player mounts on an island that lags two ticks. Main's connection ticks of these ticks are over, and they
      * had left the doTicks to the island; the bodies now come with the vehicle.
      */

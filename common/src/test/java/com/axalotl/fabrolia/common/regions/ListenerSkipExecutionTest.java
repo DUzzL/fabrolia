@@ -455,9 +455,6 @@ class ListenerSkipExecutionTest {
         state.mainListeners.add(T);
         assertTrue(AsyncIslandPlayerTicks.mainRanListenerAheadLocked(state, T));
         assertFalse(AsyncIslandPlayerTicks.mainRanListenerAheadLocked(state, T - 1), "a lagging island's own tick");
-        state.lastEntityOrdinalL = T;
-        assertFalse(AsyncIslandPlayerTicks.mainRanListenerAheadLocked(state, T), "Main ran both halves of T");
-        state.lastEntityOrdinalL = T - 1;
         MainClock.resetForTest();
         assertFalse(AsyncIslandPlayerTicks.mainRanListenerAheadLocked(state, T), "islands on the wall clock");
     }

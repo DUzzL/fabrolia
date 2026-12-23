@@ -34,7 +34,7 @@ final class PlayerRemoteStateWiringTest {
         assertTrue(cause.contains(
                 "if (PlayerRemoteState.leavesIslandVenue(player)) return \"state in another island\";"));
         String early = section(a5, "public static boolean tryRunEarly(Region region, ServerPlayer player)",
-                "PlayerState state = state(player);");
+                "long token = region.domain.tickToken();");
         assertTrue(early.contains("|| !eligible(player, level, kind)) {"));
     }
 
