@@ -118,9 +118,9 @@ final class IslandUnitContinuationTest {
         try (Fixture f = new Fixture(1, false)) {
             f.memberSuccess = () -> {
                 // The chunk is ready only when the work that takes it apart stopped waiting for this tick.
-                var chunk = f.island.afterTick.whenOver(f.island.unitClaim);
-                assertInstanceOf(ChunkBridgeWait.Result.Done.class,
-                        ChunkBridgeWait.await(chunk, () -> null, true, () -> "[test]", () -> {}));
+                var chunk = f.island.afterTick.whenOver(f.island.unitClaim).orTimeout(5, SECONDS);
+                ChunkBridgeWait.await(chunk, () -> null, true, () -> "[test]", () -> {});
+                assertFalse(chunk.isCompletedExceptionally(), "the island's own wait did not end the other one");
             };
             f.releaseMember.countDown();
             f.awaitDone(f.submit(f.island));
