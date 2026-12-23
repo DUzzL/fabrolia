@@ -2,6 +2,7 @@ package com.axalotl.fabrolia.common.regions;
 
 import com.axalotl.fabrolia.common.ParallelProcessor;
 import com.axalotl.fabrolia.common.mixin.entity.EntityLevelCallbackAccessor;
+import com.axalotl.fabrolia.common.testsupport.TestAsm;
 import com.axalotl.fabrolia.common.testsupport.TestSources;
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 import net.minecraft.server.MinecraftServer;
@@ -14,6 +15,7 @@ import net.minecraft.world.entity.animal.pig.Pig;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.entity.EntityInLevelCallback;
 import org.junit.jupiter.api.Test;
+import org.objectweb.asm.tree.MethodInsnNode;
 
 import java.util.HashMap;
 import java.util.List;
@@ -162,6 +164,15 @@ final class ForeignEntityEffectsTest {
         assertTrue(move.contains("} else if (SectionPos.asLong(this.entity.blockPosition()) == this.currentSectionKey) {\n"
                 + "            original.call();\n        } else {"), "a move inside the section takes no lock");
         assertTrue(move.contains("synchronized (FabroliaLocks.entityLock(this)) {\n                original.call();"));
+        // The other thread can write its position between that check and vanilla's own.
+        String mixin = TestSources.fabroliaSource("common/mixin/server/PersistentEntitySectionManagerCallbackMixin.java");
+        assertTrue(mixin.contains("|| Thread.holdsLock(FabroliaLocks.entityLock(this)) ? section : this.currentSectionKey;"));
+        int reads = 0;
+        for (var insn : TestAsm.method(TestAsm.readClass("net/minecraft/world/level/entity/PersistentEntitySectionManager$Callback"),
+                "onMove", "()V").instructions) {
+            if (insn instanceof MethodInsnNode call && call.name.equals("asLong") && call.desc.equals("(Lnet/minecraft/core/BlockPos;)J")) reads++;
+        }
+        assertEquals(1, reads, "the mixin needs vanilla's one look at the position");
     }
 
     private static void assertForeignRoute(String source, String wrap) {

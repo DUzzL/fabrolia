@@ -3,6 +3,7 @@ package com.axalotl.fabrolia.common.mixin.server;
 import com.axalotl.fabrolia.common.parallelised.utils.FabroliaTrackingDirtyFlag;
 import com.axalotl.fabrolia.common.regions.FabroliaLocks;
 import com.axalotl.fabrolia.common.regions.RestingEntities;
+import com.llamalad7.mixinextras.injector.ModifyExpressionValue;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
@@ -220,6 +221,17 @@ public abstract class PersistentEntitySectionManagerCallbackMixin implements
             }
         }
         fabrolia$afterMove();
+    }
+
+    /**
+     * Vanilla looks at the position again. When a setPos in another island's tick changed it since the check above,
+     * this thread leaves the section alone: the one that wrote the position moves the entity, under the lock.
+     */
+    @ModifyExpressionValue(method = "onMove", at = @At(value = "INVOKE",
+            target = "Lnet/minecraft/core/SectionPos;asLong(Lnet/minecraft/core/BlockPos;)J"), require = 0)
+    private long fabrolia$sectionUnderLock(long section) {
+        return section == this.currentSectionKey || this.fabrolia$pearlSectionLock != null
+                || Thread.holdsLock(FabroliaLocks.entityLock(this)) ? section : this.currentSectionKey;
     }
 
     @Unique
