@@ -89,6 +89,9 @@ With Carpet, `/log tps` shows the main thread and the island you are on. The scr
 function `game_tick()` ends with a script error: it would run a whole server tick inside
 the running one.
 
+Vanilla's `/tick query` and other mods see the tick time of the main thread only. ServerCore's
+dynamic settings, for example, do not react to an island that cannot keep up.
+
 ## Configuration
 
 `config/fabrolia.toml`; the commands above write the same settings.
@@ -243,6 +246,10 @@ their ID gap from 1 to 2. Measured rates are in the release notes.
    ID; there is no single ID sequence across islands. A circuit that compares
    IDs of items from two islands can see a gap that differs from vanilla's and
    from the native one, because each island's IDs are corrected on their own.
+   Block events run per island as well: in vanilla the first block events of
+   the whole dimension run before those that they cause, so a tick scheduled
+   by a chained piston on one island can rank before one scheduled by a first
+   piston on another.
    Gaps between items of one island follow vanilla's step, within the limits
    of 5 and one exception: when another island's unit of the previous slot
    (an island one tick behind) is still allocating
@@ -341,6 +348,14 @@ region tick on a worker thread, and several regions tick at the same time.
   game mode, a ride, an advancement) or saves the world: the server thread makes the change as
   one of its tasks. Never let the server thread wait for such a thread; the call then gives up
   after 30 seconds. For blocks and other entities use `FabroliaIslandApi.executeOnOwner`.
+
+Fabrolia does this work itself, so a mixin inside one of these vanilla methods has no effect; hook
+their caller instead: `SimpleCriterionTrigger.trigger`, `NaturalSpawner.createState`,
+`NaturalSpawner.SpawnState.canSpawn` and `afterSpawn`, `Raids.tick`,
+`ServerChunkCache.broadcastChangedChunks`, `EntityTickList`, `EntityLookup.add` and `remove`,
+`Entity.handlePortal`, `Entity.getInBlockState`, `PoiManager.take`, `RedstoneTorchBlock.tick`, `doTick`
+of the nearest-entity, item and player sensors, `ServerPlayer.saveEnderPearls`,
+`PlayerAdvancements.save` and `ServerStatsCounter.save`.
 
 `FabroliaIslandApi.executeOnOwner` runs inline under an existing spatial claim.
 With regions enabled, other submissions go to the queue of the region that owns

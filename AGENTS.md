@@ -565,6 +565,9 @@ Key files in `C/regions/`, grouped by topic. Each name is `C/regions/<Name>.java
   Main and spawn into island chunks; their world-work tick (and each siege spawn) runs
   under the global fence. The siege village scan and other mods' spawners still read
   island chunks from Main without a claim.
+- A mob that dies in a loaded chunk without entity ticking keeps its body until a player comes
+  near. Vanilla goes on counting it in the mob cap; Fabrolia does not
+  (`ParallelSpawnHelper.fabrolia$deadCorpse`, lazy mob switches rely on it).
 - Island tick functions run for a player on the death screen at Main's connection tick, later in
   the tick than in vanilla, and for an entity that rests in a freshly loaded chunk only once the
   chunk's cell has an island.
