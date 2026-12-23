@@ -325,11 +325,13 @@ public abstract class EntityMixin implements ParallelProcessor.TickGuard, Region
                     || reason == Entity.RemovalReason.DISCARDED) {
                 return;
             }
-            // Logout saves the pearl before removing it. A cancelled attempt can still
-            // pin the source while its worker unwinds; only this unload may proceed.
-            boolean unloading = reason == Entity.RemovalReason.UNLOADED_WITH_PLAYER
-                    || reason == Entity.RemovalReason.UNLOADED_TO_CHUNK;
-            boolean cancelled = unloading
+            // Logout saves the pearl before removing it; a teleport by somebody else has copied
+            // the entity. A cancelled attempt can still pin the source while its worker unwinds;
+            // only these removals may proceed.
+            boolean leaving = reason == Entity.RemovalReason.UNLOADED_WITH_PLAYER
+                    || reason == Entity.RemovalReason.UNLOADED_TO_CHUNK
+                    || reason == Entity.RemovalReason.CHANGED_DIMENSION;
+            boolean cancelled = leaving
                     && com.axalotl.fabrolia.common.regions.NetherPortalTransfers.cancelForUnload(self);
             if (!cancelled && fabrolia$portalPending) {
                 throw new IllegalStateException(
@@ -458,7 +460,20 @@ public abstract class EntityMixin implements ParallelProcessor.TickGuard, Region
         Entity self = (Entity) (Object) this;
         if (IslandMainCall.inIslandTick() && (ForeignEntityEffects.isForeign(self)
                 || transition.newLevel() != self.level() && ForeignEntityEffects.carriesPlayer(self))) {
-            return IslandMainCall.call("an entity's teleport", () -> original.call(transition), () -> null);
+            return IslandMainCall.call("an entity's teleport", () -> fabrolia$teleport(transition, original), () -> null);
+        }
+        return fabrolia$teleport(transition, original);
+    }
+
+    /**
+     * A crossing that still waits for its Nether side gives way to a teleport by a command or a mod: in vanilla the
+     * entity has crossed within its tick, and the later teleport decides where it is. The crossing's own is exempt.
+     */
+    @Unique
+    private Entity fabrolia$teleport(net.minecraft.world.level.portal.TeleportTransition transition,
+                                     Operation<Entity> original) {
+        if (fabrolia$portalPending) {
+            com.axalotl.fabrolia.common.regions.NetherPortalTransfers.cancelForLifecycle((Entity) (Object) this);
         }
         return original.call(transition);
     }

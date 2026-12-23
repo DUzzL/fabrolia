@@ -1401,9 +1401,10 @@ public final class NetherPortalTransfers {
             transfer = captured;
         } else {
             transfer = SOURCES.get(entity.getUUID());
-            // The destination clone keeps the UUID, not the source incarnation's
-            // lifecycle lease. Only the root can precede identity capture.
-            if (transfer != null && transfer.root != entity) return null;
+            // The destination clone keeps the UUID, not the source incarnation's lifecycle lease.
+            // The root can precede identity capture; captured passengers carry the pending flag.
+            if (transfer != null && transfer.root != entity
+                    && !(entity instanceof ParallelProcessor.TickGuard guard && guard.fabrolia$isPortalPending())) return null;
         }
         return transfer != null && currentTransfer() != transfer ? transfer : null;
     }

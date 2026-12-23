@@ -19,6 +19,7 @@ import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.entity.EntityInLevelCallback;
 import net.minecraft.world.phys.Vec3;
+import com.axalotl.fabrolia.common.testsupport.TestSources;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.parallel.Isolated;
@@ -207,6 +208,47 @@ class NetherTransferAdmissionTest {
                 NetherPortalTransfers.forEachPendingSourceChunk(fixture.level, chunk -> fail("stale source chunk " + chunk));
             }
         }
+    }
+
+    /** A command moves the rider of a cart that waits for its Nether side: the whole crossing gives way. */
+    @Test
+    void aCapturedPassengerCancelsTheCrossingOfItsVehicle() throws Exception {
+        try (Fixture fixture = new Fixture()) {
+            TestEntity vehicle = fixture.entity;
+            TestEntity rider = fixture.newEntity(UUID.randomUUID());
+            field(Entity.class, "passengers").set(vehicle, ImmutableList.of(rider));
+            Object transfer = fixture.newTransfer();
+            assertTrue(IslandCommands.tryMainClaim(fixture.owner));
+            try (AutoCloseable releaseClaim = () -> IslandCommands.mainRelease(fixture.owner)) {
+                assertTrue((boolean) fixture.transferMethod("captureTree", Entity.class).invoke(transfer, vehicle));
+                assertTrue(rider.fabrolia$isPortalPending());
+
+                NetherPortalTransfers.cancelForLifecycle(fixture.newEntity(rider.getUUID()));
+                assertTrue(vehicle.fabrolia$isPortalPending(), "the copy on the other side is not the captured rider");
+
+                NetherPortalTransfers.cancelForLifecycle(rider);
+                assertFalse(rider.fabrolia$isPortalPending());
+                assertFalse(vehicle.fabrolia$isPortalPending());
+                NetherPortalTransfers.forEachPendingSourceChunk(fixture.level, chunk -> fail("stale source chunk " + chunk));
+            }
+        }
+    }
+
+    /** Without it the copy exists in both dimensions, or the crossing takes the entity away from the command's place. */
+    @Test
+    void aTeleportOrKillCommandCancelsTheWaitingCrossingFirst() throws Exception {
+        String entity = TestSources.commonSource("mixin/entity/EntityMixin.java");
+        String teleport = TestSources.section(entity, "private Entity fabrolia$teleport(", "@WrapMethod");
+        int cancel = teleport.indexOf("NetherPortalTransfers.cancelForLifecycle(");
+        assertTrue(cancel >= 0 && cancel < teleport.indexOf("original.call(transition)"));
+        String gate = TestSources.section(entity, "private Entity fabrolia$teleportOnMain(", "@Unique");
+        assertEquals(2, TestSources.occurrences(gate, "fabrolia$teleport(transition, original)"));
+        assertFalse(gate.contains("original.call(transition)"));
+        String removal = TestSources.section(entity, "private void setRemoved(", "@Unique");
+        assertTrue(removal.contains("|| reason == Entity.RemovalReason.CHANGED_DIMENSION;"));
+        String kill = TestSources.commonSource("mixin/commands/KillCommandMixin.java");
+        int given = kill.indexOf("NetherPortalTransfers.cancelForLifecycle(entity)");
+        assertTrue(given >= 0 && given < kill.indexOf("original.call(entity, level)"), "a waiting mob survived /kill");
     }
 
     @Test

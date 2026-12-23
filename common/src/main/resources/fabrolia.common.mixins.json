@@ -27,6 +27,7 @@
     "commands.IslandFunctionScoreboardGuardMixin",
     "commands.IslandFunctionSelectorGuardMixin",
     "commands.IslandFunctionStorageGuardMixin",
+    "commands.KillCommandMixin",
     "commands.ManagementRpcFenceMixin",
     "commands.PlayerListFunctionSnapshotMixin",
     "commands.RconClientCommandFenceMixin",
