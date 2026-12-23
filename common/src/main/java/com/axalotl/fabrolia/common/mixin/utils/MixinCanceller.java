@@ -187,6 +187,7 @@ public class MixinCanceller implements com.bawnorton.mixinsquared.api.MixinCance
                 // Task #38 (review D3): wraps the C2ME-merged c2me$unloadPoi.
                 mixinClassName.endsWith("com.axalotl.fabrolia.common.mixin.c2me.PoiUnloadGuardMixin") ||
                 mixinClassName.endsWith("com.axalotl.fabrolia.common.mixin.c2me.FabroliaC2mePoiResidencyMixin") ||
+                mixinClassName.endsWith("com.axalotl.fabrolia.common.mixin.c2me.FabroliaC2meChunkTeardownMixin") ||
                 // Replacement of C2ME's entity-id thread check. The accessor/wrapper
                 // form a pair and must both disappear when C2ME is not present.
                 mixinClassName.endsWith("com.axalotl.fabrolia.common.mixin.c2me.FabroliaC2meLevelThreadAccessor") ||

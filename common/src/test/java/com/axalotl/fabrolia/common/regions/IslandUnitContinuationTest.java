@@ -92,6 +92,53 @@ final class IslandUnitContinuationTest {
         }
     }
 
+    /** {@link AfterIslandTick}: C2ME takes a chunk apart only after the tick that may still be at work in it. */
+    @Test
+    void foreignWorkWaitsForTheTickThatRunsNow() throws Exception {
+        try (Fixture f = new Fixture(1, false)) {
+            long chunk = NEIGHBOR_CHUNK.pack();
+            assertNull(AfterIslandTick.at(f.level, chunk), "no tick runs");
+            var receipt = f.submit(f.island);
+            f.awaitSuspended(receipt);
+            assertNotNull(AfterIslandTick.at(f.level, chunk), "between two slices the tick is not over");
+            assertNull(AfterIslandTick.at(f.level, OTHER_CHUNK.pack()), "the tick of another island");
+            assertNull(AfterIslandTick.at(f.level, new ChunkPos(400, 400).pack()), "nobody's chunk");
+            var end = f.island.afterTick.whenOver(f.island.unitClaim);
+            assertFalse(end.isDone());
+
+            f.releaseMember.countDown();
+            f.awaitDone(receipt);
+            end.get(5, SECONDS);
+            assertNull(AfterIslandTick.at(f.level, chunk));
+        }
+    }
+
+    @Test
+    void anIslandThatWaitsForAChunkEndsTheWaitOfOthers() throws Exception {
+        try (Fixture f = new Fixture(1, false)) {
+            f.memberSuccess = () -> {
+                // The chunk is ready only when the work that takes it apart stopped waiting for this tick.
+                var chunk = f.island.afterTick.whenOver(f.island.unitClaim);
+                assertInstanceOf(ChunkBridgeWait.Result.Done.class,
+                        ChunkBridgeWait.await(chunk, () -> null, true, () -> "[test]", () -> {}));
+            };
+            f.releaseMember.countDown();
+            f.awaitDone(f.submit(f.island));
+        }
+    }
+
+    @Test
+    void nobodyWaitsForeverForTheEndOfATick() throws Exception {
+        try (Fixture f = new Fixture(1, false)) {
+            assertTrue(f.island.unitClaim.compareAndSet(false, true));
+            AfterIslandTick.at(f.level, FIRST_CHUNK.pack()).get(5, SECONDS);
+            f.island.noteClaim("the server thread has the island, not a tick");
+            assertNull(AfterIslandTick.at(f.level, FIRST_CHUNK.pack()));
+            f.island.clearClaim();
+            f.island.unitClaim.set(false);
+        }
+    }
+
     @Test
     void ordinarySubmissionFromAnExactTurnDoesNotEnterOrReserveTheTick() throws Exception {
         try (Fixture f = new Fixture(1, false)) {

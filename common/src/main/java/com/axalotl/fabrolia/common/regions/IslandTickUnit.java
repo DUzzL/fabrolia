@@ -1475,6 +1475,7 @@ public final class IslandTickUnit {
                     failure = FailStops.publishMergedFailure(failure, releaseFailure);
                 }
                 claimAcquired = false;
+                island.afterTick.end();
                 // A pending MAIN_SYNC service request stopped this island at
                 // this boundary (no successor, see prepareCompletion): the
                 // claim is free now, so wake an idle Main to take it.

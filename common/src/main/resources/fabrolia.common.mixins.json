@@ -12,6 +12,7 @@
     "advancement.SimpleCriterionTriggerMixin",
     "c2me.PoiUnloadGuardMixin",
     "c2me.FabroliaC2mePoiResidencyMixin",
+    "c2me.FabroliaC2meChunkTeardownMixin",
     "c2me.TheChunkSystemMixin",
     "c2me.FabroliaC2meLevelThreadAccessor",
     "c2me.FabroliaC2meServerLevelActorThreadMixin",

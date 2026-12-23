@@ -485,6 +485,7 @@ public final class IslandRegistry {
         public final java.util.concurrent.atomic.AtomicBoolean unitClaim =
                 new java.util.concurrent.atomic.AtomicBoolean();
         final IslandWorkContext executionContext = new IslandWorkContext();
+        final AfterIslandTick afterTick = new AfterIslandTick();
         /** Non-Main claim admission for one autonomous unit/body. */
         public boolean tryClaimAutonomousWork() {
             synchronized (unitAdmissionLock) {

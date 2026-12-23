@@ -134,6 +134,7 @@ public final class ChunkBridgeWait {
             if (ready != null) {
                 return new Result.Ready<>(ready);
             }
+            AfterIslandTick.whileWaitingForChunk();
             long now = System.nanoTime();
             if (!loadOrGenerate && now - start > SOFT_NULL_BUDGET_NS) {
                 // Vanilla-legal: load=false means "what is there RIGHT NOW";
