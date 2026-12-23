@@ -11,8 +11,6 @@ accessible class net/minecraft/server/level/ServerChunkCache$MainThreadExecutor
 accessible field net/minecraft/server/level/ServerLevel entityTickList Lnet/minecraft/world/level/entity/EntityTickList;
 accessible method net/minecraft/server/level/ServerLevel doBlockEvent (Lnet/minecraft/world/level/BlockEventData;)Z
 accessible class net/minecraft/server/level/ServerLevel$EntityCallbacks
-accessible method net/minecraft/world/entity/animal/turtle/Turtle setHasEgg (Z)V
-accessible class net/minecraft/world/entity/animal/turtle/Turtle$TurtleBreedGoal
 accessible class net/minecraft/world/level/PotentialCalculator$PointCharge
 accessible class net/minecraft/world/level/block/entity/BeehiveBlockEntity$BeeData
 accessible class net/minecraft/world/level/entity/PersistentEntitySectionManager$Callback

@@ -1,5 +1,6 @@
 package com.axalotl.fabrolia.common.mixin.entity.breed;
 
+import com.axalotl.fabrolia.common.parallelised.utils.FlatBreeding;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import com.llamalad7.mixinextras.sugar.Local;
@@ -51,5 +52,11 @@ public abstract class AnimalMakeLoveMixin {
     private void fabrolia$guardCapturedTickTarget(ServerLevel level, Animal body, long timestamp,
             CallbackInfo ci, @Local(ordinal = 1) Animal target) {
         if (target == null) ci.cancel();
+    }
+
+    @WrapOperation(method = "tick(Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/world/entity/animal/Animal;J)V",
+            at = @At(value = "INVOKE", target = "Lnet/minecraft/world/entity/animal/Animal;spawnChildFromBreeding(Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/world/entity/animal/Animal;)V"))
+    private void fabrolia$oneBirthPerPair(Animal body, ServerLevel level, Animal partner, Operation<Void> original) {
+        FlatBreeding.run(partner, () -> original.call(body, level, partner));
     }
 }
