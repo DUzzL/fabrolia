@@ -39,6 +39,9 @@ public abstract class ServerGamePacketListenerIslandMixin implements AsyncIsland
     @org.spongepowered.asm.mixin.Shadow
     private net.minecraft.world.phys.Vec3 awaitingPositionFromClient;
 
+    @org.spongepowered.asm.mixin.Shadow
+    public abstract void resetPosition();
+
     @org.spongepowered.asm.mixin.Unique
     private final java.util.concurrent.atomic.AtomicReference<AsyncIslandPlayerTicks.PlayerState>
             fabrolia$asyncIslandPlayerState = new java.util.concurrent.atomic.AtomicReference<>();
@@ -97,6 +100,25 @@ public abstract class ServerGamePacketListenerIslandMixin implements AsyncIsland
             return;
         }
         original.call(destination, relatives);
+    }
+
+    /**
+     * Vanilla handles packets between ticks only, so the client's answer to the join teleport nearly always
+     * finds a listener that has ticked once. Main may take it before that tick here. The movement check would
+     * then measure from the world's origin, log "moved too quickly!" and teleport the player once more.
+     * {@code handleMovePlayer} has this guard in vanilla.
+     */
+    @org.spongepowered.asm.mixin.injection.Inject(
+            method = "handleAcceptTeleportPacket(Lnet/minecraft/network/protocol/game/ServerboundAcceptTeleportationPacket;)V",
+            at = @org.spongepowered.asm.mixin.injection.At(
+                    value = "INVOKE",
+                    target = "Lnet/minecraft/server/network/ServerGamePacketListenerImpl;handlePlayerPositionChange(DDDFFZZ)V"),
+            require = 1,
+            allow = 1)
+    private void fabrolia$measureFirstMoveFromThePlayer(
+            net.minecraft.network.protocol.game.ServerboundAcceptTeleportationPacket packet,
+            org.spongepowered.asm.mixin.injection.callback.CallbackInfo ci) {
+        if (this.tickCount == 0) this.resetPosition();
     }
 
     /** {@link #tickCount} after each completed {@code tickPlayer}, readable from any thread. */
