@@ -478,7 +478,7 @@ Key files in `C/regions/`, grouped by topic. Each name is `C/regions/<Name>.java
 - **Commands / functions:**
   - Commands and fences: `IslandCommands`, `EntityCommandProof`, `CommandShards`, `CommandState`, `CommandLevelOrder`, `ConsoleCommandFenceScope`, `RconCommandFenceScope`, `PlayerCommandFenceScope`, `ManagementRpcFence`, `LockCircle`
   - Function planning: `FunctionAnalyzer`, `FunctionPlanner`, `FunctionPlan`, `FunctionPlans`, `FunctionFootprint`, `FunctionFootprints`, `FunctionIR`, `FunctionLibraryAnalysisAccess`, `FunctionEffects`, `FunctionPredicateEffects`, `FunctionSelectorOptions`
-  - Function execution: `FunctionPartition`, `FunctionPassMark`, `FunctionPlayerSnapshot`, `FunctionReadOnlyScoreAccess`, `RestingEntities`, `IslandFunctionHead`, `IslandFunctionScope`, `EnchantmentFunctionRouting`
+  - Function execution: `FunctionPartition`, `FunctionPassMark`, `FunctionPlayerSnapshot`, `JoiningScores` (score changes during a login), `FunctionReadOnlyScoreAccess`, `RestingEntities`, `IslandFunctionHead`, `IslandFunctionScope`, `EnchantmentFunctionRouting`
 - **Saves:** `IslandSaveGroup`
 
 ## 11. Compatibility

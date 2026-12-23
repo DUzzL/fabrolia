@@ -2,15 +2,19 @@ package com.axalotl.fabrolia.common.mixin.commands;
 
 import com.axalotl.fabrolia.common.regions.FunctionPlayerSnapshot;
 import com.axalotl.fabrolia.common.regions.IslandFunctionScope;
+import com.axalotl.fabrolia.common.regions.JoiningScores;
 import com.axalotl.fabrolia.common.regions.RegionWorkerThread;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import org.objectweb.asm.Opcodes;
+import net.minecraft.network.Connection;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.protocol.Packet;
 import net.minecraft.resources.ResourceKey;
+import net.minecraft.server.ServerScoreboard;
 import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.server.network.CommonListenerCookie;
 import net.minecraft.server.players.PlayerList;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.level.Level;
@@ -47,6 +51,27 @@ public abstract class PlayerListFunctionSnapshotMixin {
         FunctionPlayerSnapshot.publish(this.players);
     }
 
+    /** Scores that islands change while Main logs a player in reach it afterwards ({@link JoiningScores}). */
+    @WrapMethod(method = "placeNewPlayer")
+    private void fabrolia$deliverScoresOfTheLogin(Connection connection, ServerPlayer player,
+                                                  CommonListenerCookie cookie, Operation<Void> original) {
+        try {
+            original.call(connection, player, cookie);
+            JoiningScores.deliver(player);
+        } finally {
+            JoiningScores.end(player);
+        }
+    }
+
+    @WrapOperation(method = "placeNewPlayer", at = @At(value = "INVOKE",
+            target = "Lnet/minecraft/server/players/PlayerList;updateEntireScoreboard("
+                    + "Lnet/minecraft/server/ServerScoreboard;Lnet/minecraft/server/level/ServerPlayer;)V"))
+    private void fabrolia$holdScoresFromHere(PlayerList self, ServerScoreboard scoreboard, ServerPlayer player,
+                                             Operation<Void> original) {
+        JoiningScores.begin(player);
+        original.call(self, scoreboard, player);
+    }
+
     @Inject(method = "respawn", at = @At("RETURN"))
     private void fabrolia$publishRespawnedPlayers(CallbackInfoReturnable<ServerPlayer> cir) {
         FunctionPlayerSnapshot.publish(this.players);
@@ -64,8 +89,9 @@ public abstract class PlayerListFunctionSnapshotMixin {
             at = @At("HEAD"), cancellable = true)
     private void fabrolia$broadcastFromWorker(Packet<?> packet, CallbackInfo ci) {
         if (Thread.currentThread() instanceof RegionWorkerThread) {
+            ServerPlayer joining = JoiningScores.hold(packet);
             for (ServerPlayer player : FunctionPlayerSnapshot.players()) {
-                player.connection.send(packet);
+                if (player != joining) player.connection.send(packet);
             }
             ci.cancel();
         }
