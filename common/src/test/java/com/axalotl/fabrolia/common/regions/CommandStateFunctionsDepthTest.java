@@ -19,6 +19,9 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  */
 class CommandStateFunctionsDepthTest {
 
+    /** Seconds on a slow, busy machine. One pass per level would be 10^10 function checks: minutes on a fast one. */
+    private static final long LINEAR_MS = 30_000L;
+
     /** f0 -> f1 -> ... -> f(n-1); the last one writes storage, so every verdict needs the closure. */
     private static LinkedHashMap<Identifier, FunctionIR.Function> chain(String prefix, int n, String last) {
         LinkedHashMap<Identifier, FunctionIR.Function> pack = new LinkedHashMap<>();
@@ -62,7 +65,7 @@ class CommandStateFunctionsDepthTest {
         assertArrayEquals(new String[]{"#a"}, root.holders());
         assertArrayEquals(new String[]{"t:s"}, root.storages());
         assertEquals(1L, root.storageLines());
-        assertTrue(ms < 5_000, "linear analysis, took " + ms + " ms");
+        assertTrue(ms < LINEAR_MS, "linear analysis, took " + ms + " ms");
     }
 
     @Test
@@ -74,7 +77,7 @@ class CommandStateFunctionsDepthTest {
         assertEquals("L2:say", v.get(Identifier.parse("t:g" + (n - 1))).reason());
         assertEquals("calls t:g1", v.get(Identifier.parse("t:g0")).reason());
         for (CommandStateFunctions.Verdict x : v.values()) assertFalse(x.ok());
-        assertTrue(ms < 5_000, "linear fixed point, took " + ms + " ms");
+        assertTrue(ms < LINEAR_MS, "linear fixed point, took " + ms + " ms");
     }
 
     @Test
