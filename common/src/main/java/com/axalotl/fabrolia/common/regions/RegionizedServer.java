@@ -62,7 +62,7 @@ public final class RegionizedServer {
         this.level = level;
         this.regionizer = new ThreadedRegionizer(level, grid);
         this.regionizer.owner = this;   // epoch source for fresh-region doneEpoch stamping
-        this.platformHandoff = new EndPlatformHandoff.Tracker(h -> EndArrivalSavedData.settled(level, h));
+        this.platformHandoff = EndArrivalSavedData.tracker(level);
     }
 
     public ThreadedRegionizer regionizer() { return regionizer; }

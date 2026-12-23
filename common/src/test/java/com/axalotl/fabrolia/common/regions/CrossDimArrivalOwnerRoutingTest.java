@@ -247,7 +247,8 @@ class CrossDimArrivalOwnerRoutingTest {
                     unsafe.allocateInstance(net.minecraft.world.entity.item.FallingBlockEntity.class);
             java.util.concurrent.atomic.AtomicBoolean landed = new java.util.concurrent.atomic.AtomicBoolean();
             field(RegionizedServer.class, "platformHandoff").set(f.runtime,
-                    new EndPlatformHandoff.Tracker(handle -> handle == first && landed.get()));
+                    new EndPlatformHandoff.Tracker(handle -> handle == first && landed.get(),
+                            handle -> ((net.minecraft.world.entity.Entity) handle).tickCount));
             f.publishTopology(new Long2ObjectOpenHashMap<>());
             f.onSource(() -> {
                 f.stage(A, "first-regen", f.a);
@@ -268,7 +269,7 @@ class CrossDimArrivalOwnerRoutingTest {
             f.a.logicalTick = 200L;
             f.publish(f.a);
             assertEquals(List.of("first-regen", "first-entity"), f.delivered,
-                    "elapsed source spacing is not a completed landing");
+                    "ticks of the island are not ticks of the blocks at the platform");
             landed.set(true);
             f.publish(f.a);
             assertEquals(List.of("first-regen", "first-entity", "second-regen", "second-entity"),

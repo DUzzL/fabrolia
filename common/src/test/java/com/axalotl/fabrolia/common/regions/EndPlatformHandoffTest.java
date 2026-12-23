@@ -13,10 +13,11 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * End-portal falling-block handoff barrier ({@link EndPlatformHandoff}) —
  * the phase-drift fix.
  *
- * <p>The machine invariant under test, stated event-wise (no tick constants):
- * <blockquote>an End-platform regeneration belonging to a falling-block cohort
- * never executes while a previously published falling-block cohort for that
- * platform still has airborne members.</blockquote>
+ * <p>The machine invariant under test: an End-platform regeneration belonging to
+ * a falling-block cohort never executes before the blocks of the cohorts ahead
+ * of it have landed or have ticked as often as their source did in between. One
+ * machine whose activations are a full fall apart therefore never meets a block
+ * in the air; faster ones meet it exactly as in vanilla.
  *
  * <p>The fall duration is NOT assumed anywhere: the first test DERIVES it from
  * the vanilla FallingBlockEntity lifecycle (gravity 0.04, drag 0.98 applied
@@ -66,10 +67,14 @@ class EndPlatformHandoffTest {
      *  lands — placement and removal are the same atomic tick. */
     private static final class Fbe {
         int ticksToLand;
+        /** Like the age of an entity a mod has let live before: not zero at its arrival. */
+        int age = 3;
         boolean settled;
         Fbe(int ticksToLand) { this.ticksToLand = ticksToLand; }
         void entityTick() {
-            if (!settled && --ticksToLand <= 0) {
+            if (settled) return;
+            age++;
+            if (--ticksToLand <= 0) {
                 settled = true;
             }
         }
@@ -95,7 +100,7 @@ class EndPlatformHandoffTest {
 
         Sim() {
             tracker = new EndPlatformHandoff.Tracker(
-                    h -> ((Fbe) h).settled);
+                    h -> ((Fbe) h).settled, h -> ((Fbe) h).age);
         }
 
         EndPlatformHandoff.Ops view() {
@@ -371,21 +376,112 @@ class EndPlatformHandoffTest {
     }
 
     // ------------------------------------------------------------------
-    // No fail-open containment
+    // Several machines at one platform
+    // ------------------------------------------------------------------
+
+    /** Every cohort of the sources, by its source tick, and the head that published it. */
+    private static java.util.Map<Long, Long> publish(java.util.Map<Long, List<Op>> arrivals, long heads,
+                                                     Sim sim, java.util.function.LongPredicate endTicks) {
+        java.util.Map<Long, Long> published = new java.util.TreeMap<>();
+        for (long epoch = 0; epoch < heads; epoch++) {
+            sim.queue.addAll(arrivals.getOrDefault(epoch, List.of()));
+            if (!endTicks.test(epoch)) continue;
+            for (Op op : sim.head()) {
+                if (op.regen()) published.putIfAbsent(op.tick(), epoch);
+            }
+            sim.entityPhase();
+        }
+        return published;
+    }
+
+    @Test
+    void theLoadsOfSeveralMachinesInterleaveAsInVanilla() {
+        // Four islands, each a load every 12 ticks, three ticks apart: a fall lasts longer than that.
+        java.util.Map<Long, List<Op>> arrivals = new java.util.HashMap<>();
+        for (long t = 0; t < 120; t += 3) {
+            arrivals.put(t, machineCohort(1L + t / 3 % 4, 1000 + t, 12, derivedLandingTicks()));
+        }
+        Sim sim = new Sim();
+        var published = publish(arrivals, 130, sim, epoch -> true);
+        assertEquals(40, published.size());
+        published.forEach((tick, epoch) -> assertEquals(tick - 1000, epoch, "a load may not wait for another machine"));
+        assertTrue(sim.queue.isEmpty());
+    }
+
+    @Test
+    void aLoadEveryTickIsAsFastAsInVanilla() {
+        java.util.Map<Long, List<Op>> arrivals = new java.util.HashMap<>();
+        for (long t = 0; t < 50; t++) arrivals.put(t, machineCohort(7L, 1000 + t, 12, derivedLandingTicks()));
+        var published = publish(arrivals, 50, new Sim(), epoch -> true);
+        assertEquals(50, published.size());
+        published.forEach((tick, epoch) -> assertEquals(tick - 1000, epoch));
+    }
+
+    @Test
+    void loadsThatWaitedForTheEndKeepTheirSourceSpacing() {
+        int landing = derivedLandingTicks();
+        // Loads 4, 2, 0 (another island in the same tick) and 40 ticks apart; The End is 60 ticks late.
+        java.util.Map<Long, List<Op>> arrivals = new java.util.HashMap<>();
+        arrivals.put(0L, machineCohort(1L, 1000, 12, landing));
+        arrivals.put(4L, machineCohort(1L, 1004, 12, landing));
+        List<Op> together = new ArrayList<>(machineCohort(1L, 1006, 12, landing));
+        together.addAll(machineCohort(2L, 1006, 12, landing));
+        arrivals.put(6L, together);
+        arrivals.put(46L, machineCohort(1L, 1046, 12, landing));
+        Sim sim = new Sim();
+        var published = publish(arrivals, 100, sim, epoch -> epoch >= 60);
+        assertEquals(java.util.Map.of(1000L, 60L, 1004L, 64L, 1006L, 66L, 1046L, 66L + landing), published,
+                "a gap longer than the fall ends with the landing, so the delay gets shorter");
+        assertTrue(sim.queue.isEmpty(), "both islands' loads of one tick arrive together");
+    }
+
+    /** A lagging island hands its load over late: it keeps its place in the world's time, not in the queue. */
+    @Test
+    void aLoadOfAnEarlierTickPassesAHeldOne() {
+        Sim sim = new Sim();
+        sim.queue.addAll(machineCohort(1L, 1000, 12, 7));
+        sim.head();
+        sim.queue.addAll(machineCohort(1L, 1005, 12, 7));
+        sim.queue.addAll(machineCohort(2L, 1000, 12, 7));
+        sim.queue.addAll(machineCohort(2L, 1006, 12, 7));
+        List<Op> now = sim.head();
+        assertEquals(24, now.size());
+        assertTrue(now.stream().allMatch(op -> op.domain() == 2L && op.tick() == 1000L));
+        assertEquals(48, sim.queue.size());
+    }
+
+    // ------------------------------------------------------------------
+    // Only landings and real ticks of the blocks count
     // ------------------------------------------------------------------
 
     @Test
-    void wallTimeCannotReleaseAnUnsettledPredecessor() {
+    void headsWithoutATickOfTheBlocksReleaseNothing() {
         Sim sim = new Sim();
         sim.queue.addAll(machineCohort(7L, 100, 1, Integer.MAX_VALUE)); // never lands
         sim.head();
-        sim.queue.addAll(machineCohort(7L, 200, 1, 7));
-        assertTrue(sim.head().isEmpty(), "held while the tracker entry is live");
-        assertTrue(sim.head().isEmpty(),
-                "repeated heads may not manufacture a landing or fail open");
-        sim.airborne.getFirst().settled = true;
-        assertFalse(sim.head().isEmpty(),
-                "the successor releases only after the predecessor actually settles");
+        sim.queue.addAll(machineCohort(7L, 105, 1, 7));
+        for (int head = 0; head < 20; head++) {
+            assertTrue(sim.head().isEmpty(), "the platform does not tick: no time has passed on it");
+        }
+        for (int tick = 0; tick < 4; tick++) sim.entityPhase();
+        assertTrue(sim.head().isEmpty());
+        sim.entityPhase();
+        assertFalse(sim.head().isEmpty(), "vanilla's next load comes after five ticks, landed or not");
+    }
+
+    @Test
+    void afterARestartOnlyTheLandingCounts() {
+        Sim sim = new Sim();
+        Fbe restored = new Fbe(Integer.MAX_VALUE);
+        sim.airborne.add(restored);
+        sim.tracker.track(PLATFORM_CHUNK, restored);
+        sim.queue.addAll(machineCohort(7L, 105, 1, 7));
+        for (int head = 0; head < 20; head++) {
+            assertTrue(sim.head().isEmpty(), "the load ahead left its source at an unknown tick");
+            sim.entityPhase();
+        }
+        restored.settled = true;
+        assertFalse(sim.head().isEmpty());
     }
 
     @Test

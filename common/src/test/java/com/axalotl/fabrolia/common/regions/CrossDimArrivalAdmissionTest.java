@@ -45,7 +45,8 @@ class CrossDimArrivalAdmissionTest {
         Set<UUID> known = (Set<UUID>) field(PersistentEntitySectionManager.class, "knownUuids").get(manager);
         // An existing UUID can belong to a hidden section: visible lookup is not admission.
         known.add(arrival.getUUID());
-        EndPlatformHandoff.Tracker tracker = new EndPlatformHandoff.Tracker(h -> ((Entity) h).isRemoved());
+        EndPlatformHandoff.Tracker tracker = new EndPlatformHandoff.Tracker(h -> ((Entity) h).isRemoved(),
+                h -> ((Entity) h).tickCount);
         tracker.track(1L, arrival);
         CrossDimTeleportMixin adapter = new CrossDimTeleportMixin() {};
         Method admission = CrossDimTeleportMixin.class.getDeclaredMethod("fabrolia$observeArrivalAdmission",
@@ -61,7 +62,7 @@ class CrossDimArrivalAdmissionTest {
         }));
         assertTrue(successor.get(), "the rest of the cohort still publishes");
         assertTrue(arrival.isRemoved(), "the refused copy is dropped as vanilla drops it");
-        assertFalse(tracker.airborne(1L), "a dropped arrival cannot hold the platform handoff forever");
+        assertTrue(tracker.mayFollow(1L, 1L), "a dropped arrival cannot hold the platform handoff forever");
         assertFalse(CrossDimArrivals.PUBLISHING.get());
         // Outside staged publication the vanilla void caller retains its refusal semantics.
         assertFalse(invoke(admission, adapter, arrival, original));

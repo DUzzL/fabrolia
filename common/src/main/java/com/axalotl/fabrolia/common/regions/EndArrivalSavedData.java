@@ -87,7 +87,12 @@ public final class EndArrivalSavedData extends SavedData {
         return manager(level).getEntityGetter().get(uuid);
     }
 
-    static boolean settled(ServerLevel level, Object handle) {
+    static EndPlatformHandoff.Tracker tracker(ServerLevel level) {
+        return new EndPlatformHandoff.Tracker(handle -> settled(level, handle),
+                handle -> ((Entity) handle).tickCount);
+    }
+
+    private static boolean settled(ServerLevel level, Object handle) {
         if (handle instanceof Entity entity) return entity.isRemoved();
         RestoredLanding restored = (RestoredLanding) handle;
         Entity entity = restored.resolved;
@@ -201,7 +206,7 @@ public final class EndArrivalSavedData extends SavedData {
         if (!hasFallback(level)) return false;
         EndArrivalSavedData data = level.getDataStorage().get(TYPE);
         data.fallback.pending.add(new CrossDimArrivals.StagedOp(level, chunk, body, kind,
-                level.getServer().getTickCount(), data.fallback.domain, entity,
+                IslandClock.wallTime(level), data.fallback.domain, entity,
                 null, pos, drops));
         return true;
     }
@@ -284,7 +289,7 @@ public final class EndArrivalSavedData extends SavedData {
         if (snapshot.getIntOr("schema", -1) != 1) {
             throw new IllegalStateException("Unsupported End arrival snapshot schema");
         }
-        var tracker = new EndPlatformHandoff.Tracker(handle -> settled(level, handle));
+        var tracker = tracker(level);
         for (var tag : snapshot.getListOrEmpty("airborne")) {
             CompoundTag entry = (CompoundTag) tag;
             tracker.track(entry.getLongOr("platform", 0), new RestoredLanding(

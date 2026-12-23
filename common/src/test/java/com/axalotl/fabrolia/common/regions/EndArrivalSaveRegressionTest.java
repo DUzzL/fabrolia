@@ -39,15 +39,15 @@ class EndArrivalSaveRegressionTest {
     @Test void snapshotOfPredecessorsKeepsGateClosedUntilTheirActualLanding() {
         boolean[] settled = {false};
         Object handle = new Object();
-        var tracker = new EndPlatformHandoff.Tracker(ignored -> settled[0]);
+        var tracker = new EndPlatformHandoff.Tracker(ignored -> settled[0], ignored -> 1000);
         tracker.track(123, handle);
         var saved = tracker.snapshot();
-        var restored = new EndPlatformHandoff.Tracker(ignored -> settled[0]);
+        var restored = new EndPlatformHandoff.Tracker(ignored -> settled[0], ignored -> 1000);
         saved.forEach(landing -> restored.track(landing.chunkKey(), landing.handle()));
-        assertTrue(restored.airborne(123));
+        assertFalse(restored.mayFollow(123, 1L));
         assertSame(handle, saved.getFirst().handle());
         settled[0] = true;
-        assertFalse(restored.airborne(123));
+        assertTrue(restored.mayFollow(123, 1L));
         assertTrue(restored.snapshot().isEmpty());
     }
 
