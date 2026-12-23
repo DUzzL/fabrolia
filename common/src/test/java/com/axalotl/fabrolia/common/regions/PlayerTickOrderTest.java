@@ -296,10 +296,19 @@ class PlayerTickOrderTest {
         int stop = late.indexOf("static void settleOwnWorkAtStop(ServerGamePacketListenerImpl listener) {");
         int stopEnd = late.indexOf("\n    }\n", stop);
         int stopRefs = 0;
+        // The head of a frozen tick: no island unit runs a player's turn then, so its bound is none inside a turn either.
+        int frozen = late.indexOf("static void landFrozenHandoffs(MinecraftServer server) {");
+        int frozenEnd = late.indexOf("\n    }\n", frozen);
+        int frozenRefs = 0;
         for (int i = late.indexOf("PlayerTickOrder."); i >= 0; i = late.indexOf("PlayerTickOrder.", i + 1)) {
             if (stop > 0 && i > stop && i < stopEnd) {
                 assertTrue(late.startsWith("PlayerTickOrder.WAIT_NANOS", i), "the stop landing reads only the bound");
                 stopRefs++;
+                continue;
+            }
+            if (frozen > 0 && i > frozen && i < frozenEnd) {
+                assertTrue(late.startsWith("PlayerTickOrder.WAIT_NANOS", i), "the frozen landing reads only the bound");
+                frozenRefs++;
                 continue;
             }
             if (closed > 0 && i > closed && i < closedEnd) {
@@ -319,6 +328,7 @@ class PlayerTickOrderTest {
                         + " and the routed drains of the last two within it (FIX11 c5)");
         assertEquals(2, closedRefs, "the closed-turn wait: its lag rule and its bound");
         assertEquals(1, stopRefs, "the stop landing: its bound");
+        assertEquals(1, frozenRefs, "the frozen landing: its bound");
         int skipCall = late.indexOf("waitForSkippedTurns(skipped, skippedVenues, t);");
         assertTrue(skip > 0 && skipCall > land && skipCall < landEnd
                         && late.indexOf("waitForSkippedTurns(", skipCall + 1) == skip + "private static void ".length(),
