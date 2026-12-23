@@ -2,12 +2,14 @@ package com.axalotl.fabrolia.common.regions;
 
 import com.axalotl.fabrolia.common.ParallelProcessor;
 import com.axalotl.fabrolia.common.config.FabroliaConfig;
+import com.axalotl.fabrolia.common.mixin.network.PacketProcessorAccessor;
 import com.axalotl.fabrolia.common.mixin.network.ServerCommonPacketListenerAccessor;
 import com.axalotl.fabrolia.common.regions.AsyncIslandPlayerTicks.InboundPacket;
 import com.google.common.collect.ImmutableList;
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 import net.minecraft.core.BlockPos;
 import net.minecraft.network.Connection;
+import net.minecraft.network.PacketProcessor;
 import net.minecraft.network.protocol.Packet;
 import net.minecraft.network.protocol.PacketType;
 import net.minecraft.resources.ResourceKey;
@@ -672,6 +674,24 @@ final class NestedMainCommandTaskTest {
             }
         }
 
+        /** The entity body Main owes the player, at the end of the player's Main ingress. */
+        void oweEntityBody(TestPlayer player) throws Exception {
+            var marker = AsyncIslandPlayerTicks.class.getDeclaredMethod("newMainEntityOrdinalLocked",
+                    AsyncIslandPlayerTicks.PlayerState.class, ServerGamePacketListenerImpl.class,
+                    ServerPlayer.class);
+            marker.setAccessible(true);
+            synchronized (player.state) {
+                enqueue(player, (InboundPacket) marker.invoke(null, player.state, player.connection, player));
+            }
+        }
+
+        /** The listener names its server, as a live one does; the server's packet processor is open. */
+        void bindServer(TestPlayer player) throws Exception {
+            set(MinecraftServer.class, level.server, "packetProcessor",
+                    unsafe().allocateInstance(OpenPacketProcessor.class));
+            ((TestListener) player.connection).boundServer = level.server;
+        }
+
         /**
          * A chat command packet: its handler is the first stage, which publishes the command marker
          * and queues the command task in vanilla's {@code server.execute} slot
@@ -834,11 +854,17 @@ final class NestedMainCommandTaskTest {
         @Override public void fabrolia$bumpPlayerLifecycleEpoch() { lifecycle++; }
     }
 
+    private static final class OpenPacketProcessor extends PacketProcessor implements PacketProcessorAccessor {
+        private OpenPacketProcessor() { super(null); }
+        @Override public boolean fabrolia$isClosed() { return false; }
+    }
+
     private static final class TestListener extends ServerGamePacketListenerImpl
             implements AsyncIslandListenerAccess, ServerCommonPacketListenerAccessor {
         AsyncIslandPlayerTicks.PlayerState state;
+        MinecraftServer boundServer;
         private TestListener() { super(null, null, null, null); }
-        @Override public MinecraftServer fabrolia$getServer() { return null; }
+        @Override public MinecraftServer fabrolia$getServer() { return boundServer; }
         @Override public Connection fabrolia$getConnection() { return null; }
         @Override public AsyncIslandPlayerTicks.PlayerState fabrolia$asyncIslandPlayerState() { return state; }
         @Override public boolean fabrolia$bindAsyncIslandPlayerState(AsyncIslandPlayerTicks.PlayerState candidate) {

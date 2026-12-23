@@ -6,13 +6,20 @@ import net.minecraft.network.PacketListener;
 import net.minecraft.network.protocol.Packet;
 import net.minecraft.network.protocol.PacketFlow;
 import net.minecraft.network.protocol.PacketType;
+import net.minecraft.server.MinecraftServer;
+import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.api.parallel.Isolated;
 
+import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
 import com.axalotl.fabrolia.common.testsupport.TestSources;
+import com.axalotl.fabrolia.common.testsupport.TestUnsafe;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static com.axalotl.fabrolia.common.testsupport.TestSources.section;
 
@@ -22,7 +29,14 @@ import static com.axalotl.fabrolia.common.testsupport.TestSources.section;
  * PacketProcessor would have dropped, then tried to publish an owed entity ordinal
  * to the stopped pool. The failure escaped stopServer before the world was saved.
  */
+@Isolated
+@Timeout(60)
 final class A5ShutdownIngressTest {
+
+    @BeforeAll
+    static void bootstrapMinecraft() {
+        NestedMainCommandTaskTest.bootstrapMinecraft();
+    }
 
     @Test
     void aQueuedDecodedPacketOfANonAcceptingListenerIsNotHandled() {
@@ -95,6 +109,45 @@ final class A5ShutdownIngressTest {
                 "the shutdown retirement must precede activation and publication");
     }
 
+    /**
+     * The loaders' stopping event comes between vanilla's {@code stopped} flag and the close of its
+     * packet processor. A portal transfer Fabrolia finishes there runs the server's queued tasks: a
+     * player's drain met the entity body Main owed, asked the stopped pool for it, and the failure left
+     * {@code stopServer} before players and worlds were saved.
+     */
+    @Test
+    void theLoadersStoppingEventAlreadyRetiresTheOwedEntityBody() throws Exception {
+        try (var f = new NestedMainCommandTaskTest.Fixture()) {
+            MinecraftServer server = f.level.getServer();
+            f.withIngressMain(() -> {
+                f.bindServer(f.a);
+                AtomicInteger decoded = new AtomicInteger();
+                AtomicInteger inProcess = new AtomicInteger();
+                f.oweEntityBody(f.a);
+                f.enqueue(f.a, new AsyncIslandPlayerTicks.InboundPacket(
+                        new DecodedPacket(decoded), f.a.connection));
+                f.enqueue(f.a, new AsyncIslandPlayerTicks.InboundPacket(
+                        new InProcessPacket(inProcess), f.a.connection));
+                assertEquals(1, f.a.state.owedMainEntityOrdinals);
+                assertFalse(AsyncIslandPlayerTicks.vanillaPacketIngressClosed(f.a.connection), "the server runs");
+
+                TestUnsafe.set(MinecraftServer.class, server, "stopped", true);
+                TestUnsafe.set(RegionScheduler.class, null, "active", false);
+                try {
+                    assertTrue(AsyncIslandPlayerTicks.vanillaPacketIngressClosed(f.a.connection));
+                    f.runAll(List.of());
+                } finally {
+                    TestUnsafe.set(RegionScheduler.class, null, "active", true);
+                }
+                assertNull(RegionScheduler.workerFailureOrNull());
+                assertEquals(0, f.a.state.owedMainEntityOrdinals);
+                assertEquals(0, decoded.get(), "vanilla handles no queued packet any more");
+                assertEquals(1, inProcess.get(), "the server's own queued work still runs");
+                f.assertDrained();
+            });
+        }
+    }
+
     private record Listener(boolean accepting) implements PacketListener {
         @Override public PacketFlow flow() { return PacketFlow.SERVERBOUND; }
         @Override public ConnectionProtocol protocol() { return ConnectionProtocol.PLAY; }
@@ -102,14 +155,14 @@ final class A5ShutdownIngressTest {
         @Override public boolean isAcceptingMessages() { return accepting; }
     }
 
-    private record DecodedPacket(AtomicInteger handled) implements Packet<Listener> {
-        @Override public PacketType<? extends Packet<Listener>> type() { return null; }
-        @Override public void handle(Listener listener) { handled.incrementAndGet(); }
+    private record DecodedPacket(AtomicInteger handled) implements Packet<PacketListener> {
+        @Override public PacketType<? extends Packet<PacketListener>> type() { return null; }
+        @Override public void handle(PacketListener listener) { handled.incrementAndGet(); }
     }
 
     private record InProcessPacket(AtomicInteger handled)
-            implements Packet<Listener>, InProcessListenerPacket {
-        @Override public PacketType<? extends Packet<Listener>> type() { return null; }
-        @Override public void handle(Listener listener) { handled.incrementAndGet(); }
+            implements Packet<PacketListener>, InProcessListenerPacket {
+        @Override public PacketType<? extends Packet<PacketListener>> type() { return null; }
+        @Override public void handle(PacketListener listener) { handled.incrementAndGet(); }
     }
 }

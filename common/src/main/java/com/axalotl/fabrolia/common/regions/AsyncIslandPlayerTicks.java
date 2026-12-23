@@ -5929,16 +5929,20 @@ public final class AsyncIslandPlayerTicks {
     }
 
     /**
-     * True once {@code stopServer} has closed vanilla's packet processor (its first
-     * statement): from then on vanilla handles no queued play packet and runs no
-     * further server tick.
+     * True once vanilla has left its tick loop for {@code stopServer}: from then on it
+     * handles no queued play packet and runs no further server tick. Vanilla sets
+     * {@code stopped} directly before the call and closes its packet processor in the
+     * first statement; the loaders' stopping event, in which Fabrolia ends its runtime
+     * and finishes accepted portal transfers (that runs the server's queued tasks, a
+     * player's ingress drain among them), comes between the two.
      */
     static boolean vanillaPacketIngressClosed(PacketListener listener) {
-        return listener instanceof com.axalotl.fabrolia.common.mixin.network
-                .ServerCommonPacketListenerAccessor common
-                && common.fabrolia$getServer() != null
-                && ((com.axalotl.fabrolia.common.mixin.network.PacketProcessorAccessor)
-                        common.fabrolia$getServer().packetProcessor()).fabrolia$isClosed();
+        if (!(listener instanceof com.axalotl.fabrolia.common.mixin.network
+                .ServerCommonPacketListenerAccessor common)) return false;
+        MinecraftServer server = common.fabrolia$getServer();
+        return server != null && (server.isStopped()
+                || ((com.axalotl.fabrolia.common.mixin.network.PacketProcessorAccessor)
+                        server.packetProcessor()).fabrolia$isClosed());
     }
 
     public static boolean vanillaContainsPacketFailure(Exception failure) {
