@@ -10,15 +10,22 @@ import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import net.minecraft.world.entity.projectile.throwableitemprojectile.ThrownEnderpearl;
+import net.minecraft.server.PlayerAdvancements;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.players.PlayerList;
+import net.minecraft.stats.ServerStatsCounter;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Final;
+import org.spongepowered.asm.mixin.Mutable;
 import org.spongepowered.asm.mixin.Shadow;
+import org.spongepowered.asm.mixin.injection.At;
+import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * A2 deadline drive — owner-safe PLAYER DATA saves. playerdata NBT is
@@ -41,6 +48,19 @@ public abstract class PlayerListMixin {
 
     @Shadow @Final
     private java.util.List<ServerPlayer> players;
+
+    @Mutable @Shadow @Final
+    private Map<UUID, ServerStatsCounter> stats;
+
+    @Mutable @Shadow @Final
+    private Map<UUID, PlayerAdvancements> advancements;
+
+    /** The constructor of a player looks both up, and a mod's machine makes its fake player in an island's tick. */
+    @Inject(method = "<init>", at = @At("RETURN"))
+    private void fabrolia$letIslandsLookUpPlayerFiles(CallbackInfo ci) {
+        this.stats = new ConcurrentHashMap<>(this.stats);
+        this.advancements = new ConcurrentHashMap<>(this.advancements);
+    }
 
     @org.spongepowered.asm.mixin.Unique
     private static final com.axalotl.fabrolia.common.parallelised.utils.ConcurrentIdentitySet<ServerPlayer>

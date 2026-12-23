@@ -42,6 +42,8 @@ import java.util.function.UnaryOperator;
  * has its own value. For state that belongs to the running call; a lock would keep the value
  * of the wrong call.</li>
  * <li>{@link #perThreadCopy}: every thread has its own helper object.</li>
+ * <li>{@link #perIslandMap}: every island has its own map. For objects a call borrows and that remember the
+ * last call.</li>
  * <li>{@link #inServerTick}: code that asks whether it runs on the server thread hears "yes" in
  * an island's tick, as in vanilla.</li>
  * <li>{@link #refused}: a method that cannot work with islands ends with an error of the mod.</li>
@@ -63,6 +65,7 @@ public final class ModSharedState {
     private static final String THREAD_FIELDS = "com/axalotl/fabrolia/common/compat/ThreadFields";
     private static final String WIRE_SIGNAL = "com/axalotl/fabrolia/common/utils/WireSignal";
     private static final String SERVER_TASKS = "com/axalotl/fabrolia/common/regions/IslandServerTasks";
+    private static final String ISLAND_STATE = "com/axalotl/fabrolia/common/regions/IslandModState";
     private static final String SERVER = "net/minecraft/server/MinecraftServer";
 
     /** Collection fields: declared type, and the method that makes the stored value shareable. */
@@ -82,6 +85,12 @@ public final class ModSharedState {
             "Ljava/util/WeakHashMap;", "weakMap");
 
     private static final List<Entry> ENTRIES = List.of(
+            // The players machines act with, one for each owner. Two machines at the same moment moved each other's
+            // player away and changed the item in its hand.
+            entry("fabric-events-interaction-v0", "net.fabricmc.fabric.api.entity.FakePlayer",
+                    perIslandMap("FAKE_PLAYER_MAP")),
+            entry("neoforge", "net.neoforged.neoforge.common.util.FakePlayerFactory",
+                    shared("fakePlayers"), perIslandMap("fakePlayers")),
             // Block API caches register themselves on the level while an island looks up a
             // neighbour's storage; Main drops them on chunk load and unload.
             entry("fabric-api-lookup-api-v1", "net.minecraft.server.level.ServerLevel",
@@ -556,6 +565,32 @@ public final class ModSharedState {
                 String collection = field == null ? null : THREAD_COLLECTIONS.get(field.desc);
                 if (collection == null || replaceReads(owner, field, collection) == 0) {
                     missing.add(name + " as a plain static collection");
+                }
+            }
+        };
+    }
+
+    /** In an island's tick, the maps in the named static fields are the island's own. */
+    static Change perIslandMap(String... fields) {
+        return (owner, missing) -> {
+            for (String name : fields) {
+                int reads = 0;
+                for (MethodNode method : owner.methods) {
+                    for (AbstractInsnNode node : method.instructions.toArray()) {
+                        if (node instanceof FieldInsnNode access && access.getOpcode() == Opcodes.GETSTATIC
+                                && isAccess(access, owner.name, name, "Ljava/util/Map;")) {
+                            InsnList own = new InsnList();
+                            own.add(new LdcInsnNode(owner.name + "." + name));
+                            own.add(new MethodInsnNode(Opcodes.INVOKESTATIC, ISLAND_STATE, "map",
+                                    "(Ljava/util/Map;Ljava/lang/String;)Ljava/util/Map;", false));
+                            method.instructions.insert(access, own);
+                            method.maxStack++;
+                            reads++;
+                        }
+                    }
+                }
+                if (reads == 0) {
+                    missing.add(name + " as a static map");
                 }
             }
         };

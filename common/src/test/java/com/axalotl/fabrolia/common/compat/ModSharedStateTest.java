@@ -6,8 +6,11 @@ import org.objectweb.asm.ClassWriter;
 import org.objectweb.asm.Opcodes;
 import org.objectweb.asm.commons.ClassRemapper;
 import org.objectweb.asm.commons.SimpleRemapper;
+import org.objectweb.asm.tree.AbstractInsnNode;
 import org.objectweb.asm.tree.AnnotationNode;
 import org.objectweb.asm.tree.ClassNode;
+import org.objectweb.asm.tree.LdcInsnNode;
+import org.objectweb.asm.tree.MethodInsnNode;
 import org.objectweb.asm.tree.MethodNode;
 
 import java.io.File;
@@ -363,6 +366,46 @@ class ModSharedStateTest {
         assertFalse(Flags.busy, "the mod's own field is not used any more");
     }
 
+    static class Machines {
+        static final Map<String, StringBuilder> players = new HashMap<>();
+
+        static StringBuilder player(String owner) {
+            return players.computeIfAbsent(owner, StringBuilder::new);
+        }
+
+        static void unload(String owner) {
+            players.keySet().removeIf(owner::equals);
+        }
+    }
+
+    /** What an island gets there: {@code IslandModStateTest}. */
+    @Test
+    void aMapOfTheIslandsIsStillTheModsOwnOnMain() throws Exception {
+        ClassNode node = readClass(Machines.class);
+        List<String> missing = new ArrayList<>();
+        ModSharedState.shared("players").apply(node, missing);
+        ModSharedState.perIslandMap("players").apply(node, missing);
+        assertEquals(List.of(), missing);
+        List<String> asked = new ArrayList<>();
+        for (MethodNode method : node.methods) {
+            for (AbstractInsnNode instruction : method.instructions) {
+                if (instruction instanceof MethodInsnNode call
+                        && call.owner.equals("com/axalotl/fabrolia/common/regions/IslandModState")) {
+                    asked.add(method.name + " " + ((LdcInsnNode) call.getPrevious()).cst);
+                }
+            }
+        }
+        String name = node.name + ".players";
+        assertEquals(List.of("player " + name, "unload " + name), asked);
+
+        Class<?> changed = new ChildFirst(Map.of(Machines.class.getName(), bytes(node)))
+                .loadClass(Machines.class.getName());
+        Object player = invoke(changed, "player", null, "owner");
+        assertSame(player, invoke(changed, "player", null, "owner"));
+        invoke(changed, "unload", null, "owner");
+        assertNotSame(player, invoke(changed, "player", null, "owner"));
+    }
+
     static class App {
         final int[] running = new int[2];
         String log = "";
@@ -636,9 +679,11 @@ class ModSharedStateTest {
         ModSharedState.perThread("gone", "stack").apply(node, missing);
         ModSharedState.perThreadFlag("gone/Flags", "busy").apply(node, missing);
         ModSharedState.perThreadCollection("gone", "captured").apply(node, missing);
+        ModSharedState.perIslandMap("gone", "loot").apply(node, missing);
         assertEquals(List.of("gone()", "gone", "captured as a plain collection", "gone",
                 "stack as an object field", "use of busy",
-                "gone as a plain static collection", "captured as a plain static collection"), missing);
+                "gone as a plain static collection", "captured as a plain static collection",
+                "gone as a static map", "loot as a static map"), missing);
     }
 
     // --- Alternate Current ---

@@ -7,6 +7,7 @@ import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 
 /**
  * A1 — persistent island identity + shadow clocks (async-islands stage 1).
@@ -345,6 +346,8 @@ public final class IslandRegistry {
         public boolean mainInterest() {
             return claimInterestAnnounced() || statusClaimWanted || mainSyncWanted || mainTrackingWanted;
         }
+        /** Maps of other mods that this island has for itself ({@link IslandModState}), by field. */
+        final Map<String, Map<Object, Object>> modState = new java.util.concurrent.ConcurrentHashMap<>(4);
         /** Diagnostics: units launched by chaining/pacer since creation. */
         public volatile long chainedUnits;
 
