@@ -44,6 +44,7 @@ import java.util.function.UnaryOperator;
  * <li>{@link #perThreadCopy}: every thread has its own helper object.</li>
  * <li>{@link #inServerTick}: code that asks whether it runs on the server thread hears "yes" in
  * an island's tick, as in vanilla.</li>
+ * <li>{@link #refused}: a method that cannot work with islands ends with an error of the mod.</li>
  * </ul>
  *
  * <p>The changes are made to the finished class ({@code ModSharedStateMixin}, applied by
@@ -201,7 +202,12 @@ public final class ModSharedState {
                     monitor("add", "reset", "format", "getTotalItems")),
             // Command /profile.
             entry("carpet", "carpet.utils.CarpetProfiler",
-                    shared("SECTION_STATS", "ENTITY_TIMES", "ENTITY_COUNT")));
+                    shared("SECTION_STATS", "ENTITY_TIMES", "ENTITY_COUNT")),
+            // The app function game_tick() runs a whole server tick inside the running one. The islands cannot take
+            // part in it: the running one holds their claims.
+            entry("carpet", "net.minecraft.server.MinecraftServer",
+                    refused("forceTick", "carpet/script/exception/InternalExpressionException",
+                            "'game_tick' does not work with Fabrolia: the regions of the world have ticks of their own")));
 
     private ModSharedState() {
     }
@@ -337,6 +343,32 @@ public final class ModSharedState {
                 if (calls == 0) {
                     missing.add("isSameThread() in " + name + "()");
                 }
+            }
+        };
+    }
+
+    /** The method {@code name} only throws an {@code exception} with this message; the mod shows it to the user. */
+    static Change refused(String name, String exception, String message) {
+        return (owner, missing) -> {
+            boolean found = false;
+            for (MethodNode method : owner.methods) {
+                if (!method.name.equals(name) || (method.access & Opcodes.ACC_ABSTRACT) != 0) {
+                    continue;
+                }
+                method.instructions = new InsnList();
+                method.tryCatchBlocks.clear();
+                method.localVariables = null;
+                method.instructions.add(new TypeInsnNode(Opcodes.NEW, exception));
+                method.instructions.add(new InsnNode(Opcodes.DUP));
+                method.instructions.add(new LdcInsnNode(message));
+                method.instructions.add(new MethodInsnNode(Opcodes.INVOKESPECIAL, exception, "<init>",
+                        "(Ljava/lang/String;)V", false));
+                method.instructions.add(new InsnNode(Opcodes.ATHROW));
+                method.maxStack = 3;
+                found = true;
+            }
+            if (!found) {
+                missing.add(name + "()");
             }
         };
     }

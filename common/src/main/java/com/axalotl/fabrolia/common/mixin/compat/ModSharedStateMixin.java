@@ -39,6 +39,7 @@ import org.spongepowered.asm.mixin.Pseudo;
         "mcjty.incontrol.rules.support.RuleCache",
         "mcjty.incontrol.rules.support.RuleCache$CachePerWorld",
         "net.blay09.mods.waystones.core.WarpPortalManager",
+        "net.minecraft.server.MinecraftServer",
         "net.minecraft.server.level.ServerLevel",
         "net.minecraft.server.network.ServerGamePacketListenerImpl",
         "net.minecraft.world.level.block.Block",

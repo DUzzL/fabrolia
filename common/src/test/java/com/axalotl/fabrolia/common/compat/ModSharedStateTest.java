@@ -14,6 +14,7 @@ import java.io.File;
 import java.io.FileInputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.lang.reflect.InvocationTargetException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -41,6 +42,7 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class ModSharedStateTest {
@@ -99,7 +101,9 @@ class ModSharedStateTest {
             "carpet.mixins.ServerGamePacketListenerImpl_scarpetEventsMixin",
             List.of("net.minecraft.server.network.ServerGamePacketListenerImpl", "carpet"),
             "carpet.mixins.RedstoneWireBlock_fastMixin",
-            List.of("net.minecraft.world.level.block.RedstoneWireBlock", "carpet"));
+            List.of("net.minecraft.world.level.block.RedstoneWireBlock", "carpet"),
+            "carpet.mixins.MinecraftServer_scarpetMixin",
+            List.of("net.minecraft.server.MinecraftServer", "carpet"));
 
     /**
      * Applies every entry for a class that comes with the mod itself to that mod's jar.
@@ -597,6 +601,30 @@ class ModSharedStateTest {
             assertEquals(method.name.equals("run"), (method.access & Opcodes.ACC_SYNCHRONIZED) != 0,
                     method.name + method.desc);
         }
+    }
+
+    static class Ticks {
+        int run(int ticks) {
+            try {
+                return 100 / ticks;
+            } catch (ArithmeticException none) {
+                return 0;
+            }
+        }
+    }
+
+    @Test
+    void aRefusedMethodEndsWithTheErrorOfTheMod() throws Exception {
+        List<String> missing = new ArrayList<>();
+        Class<?> changed = change(Ticks.class, missing,
+                ModSharedState.refused("run", "java/lang/UnsupportedOperationException", "not here"));
+        assertEquals(List.of(), missing);
+        var constructor = changed.getDeclaredConstructor();
+        constructor.setAccessible(true);
+        Object ticks = constructor.newInstance();
+        var error = assertThrows(InvocationTargetException.class, () -> invoke(changed, "run", ticks, 5)).getCause();
+        assertInstanceOf(UnsupportedOperationException.class, error);
+        assertEquals("not here", error.getMessage());
     }
 
     @Test

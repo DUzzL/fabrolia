@@ -85,7 +85,9 @@ that answers Fabric API's permission checks can grant the permissions
 `fabrolia:command.regions`, `fabrolia:command.regions.player`,
 `fabrolia:command.regions.toggle`, `fabrolia:command.functions`,
 `fabrolia:command.statistics` and `fabrolia:command.config` instead of the levels. On NeoForge only the levels apply.
-With Carpet, `/log tps` shows the main thread and the island you are on.
+With Carpet, `/log tps` shows the main thread and the island you are on. The script
+function `game_tick()` ends with a script error: it would run a whole server tick inside
+the running one.
 
 ## Configuration
 
