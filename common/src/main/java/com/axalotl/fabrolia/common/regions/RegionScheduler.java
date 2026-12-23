@@ -1378,6 +1378,7 @@ public final class RegionScheduler {
         CouplingGroups.forget(level);
         CommandLevelOrder.forget(level);
         PlayerTickOrder.forget(level);
+        ForeignMainWork.forget(level);
         com.axalotl.fabrolia.common.parallelised.utils.ParallelSpawnHelper.onLevelUnload(level);
     }
 

@@ -135,6 +135,18 @@ final class ForeignMainWorkTest {
     }
 
     @Test
+    void aLevelThatIsGoneHasNoPlaces() throws Exception {
+        onMain(f -> {
+            f.window("dungeon", () -> ForeignMainWork.changesBlock(f.level, NEAR));
+            ForeignMainWork.forget(TickDomainsProductionPathTest.TestLevel.alloc());
+            f.window("dungeon", () -> assertTrue(f.held(NEAR)));
+            ForeignMainWork.forget(f.level);
+            f.window("dungeon", () -> assertFalse(f.held(NEAR)));
+        });
+        assertTrue(TestSources.fabroliaSource("common/regions/RegionScheduler.java").contains("ForeignMainWork.forget(level);"));
+    }
+
+    @Test
     void theTickOfAnotherLevelNeedsNoIslandOfThisOne() throws Exception {
         onMain(f -> {
             f.window("level listener", () -> ForeignMainWork.changesBlock(f.level, NEAR));

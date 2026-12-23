@@ -212,6 +212,11 @@ public final class ForeignMainWork {
         for (Source source : SOURCES.values()) source.places.clear();
     }
 
+    /** The level is gone. Code that does not run again would keep it in memory. */
+    static void forget(ServerLevel level) {
+        for (Source source : SOURCES.values()) source.places.keySet().removeIf(place -> place.level == level);
+    }
+
     /** The code that changed the world so far, for {@code /fabrolia regions debug fallbacks}. */
     public static List<String> known() {
         TreeSet<String> names = new TreeSet<>();
