@@ -114,6 +114,7 @@ None are needed. These change behaviour for testing or diagnosis:
 | `-Dfabrolia.landing=false` | Turns write landing off: islands keep their own clocks on the wall-time grid. |
 | `-Dfabrolia.orderIds=false` | Omits item order IDs, their hooks and their debug commands. |
 | `-Dfabrolia.orderIdSlotDetectors=false` | All daylight detectors use the wall-epoch gate. |
+| `-Dfabrolia.deferPistonTrapdoorFluid=true` | Off by default. Delays pending water ticks when a piston pushes an open, waterlogged trapdoor down onto a bubble column beside tripwire. This can prevent [string loss](tools/stability/TICKSTASIS.md) that vanilla allows. |
 | `-Dfabrolia.debugCommands=true` | Adds test commands under `/fabrolia regions debug`: `wedgemain <ms>` stalls the server thread once, `slowmain <ms> <frames>` slows its next frames (needs order IDs), `softcutlate` reproduces a player edge case. |
 
 ### Item order IDs and write landing

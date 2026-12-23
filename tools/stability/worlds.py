@@ -6,7 +6,7 @@ from contextlib import ExitStack
 from server import check
 
 
-CIRCUITS = ('redstone', 'bulbs', 'piston_edges', 'sticky_blocks', 'torch_burnout',
+CIRCUITS = ('redstone', 'bulbs', 'piston_edges', 'piston_water', 'sticky_blocks', 'torch_burnout',
             'vibrations', 'crafter', 'rail_signal', 'redstone_inputs', 'tnt_chain',
             'tnt_dispenser', 'transfers')
 LIVE = ('tnt_flight', 'boss_duel')

@@ -29,7 +29,7 @@ PARITY = {'entities', 'redstone', 'transfers', 'riders', 'portal_hol', 'portal_h
           'portal_hol_skip', 'portal_burst'}
 # A focused selection, not a partition: the new regressions also run in stability.
 MACHINES = {
-    'redstone', 'redstone_inputs', 'piston_edges', 'sticky_blocks', 'torch_burnout', 'bulbs',
+    'redstone', 'redstone_inputs', 'piston_edges', 'piston_water', 'sticky_blocks', 'torch_burnout', 'bulbs',
     'vibrations', 'rail_signal', 'crafter', 'circuit_restart', 'island_factories', 'boss_duel',
     'tnt_chain', 'tnt_dispenser', 'tnt_reload', 'tnt_flight',
 }
