@@ -693,6 +693,8 @@ public final class NetherPortalTransfers {
         final ServerLevel sourceLevel;
         final EpochDomain sourceDomain;
         final long sourceTick;
+        /** The root's portal cooldown before this crossing started one. */
+        final int sourceCooldown;
         final AtomicInteger state = new AtomicInteger(WAITING);
         final ArrayList<Entity> entities = new ArrayList<>();
         final ArrayList<Entity> custodyEntities = new ArrayList<>();
@@ -756,6 +758,12 @@ public final class NetherPortalTransfers {
             this.sourceLevel = sourceLevel;
             this.sourceDomain = sourceDomain;
             this.sourceTick = sourceTick;
+            this.sourceCooldown = root.getPortalCooldown();
+        }
+
+        /** The root's owner, after the cancellation of a crossing whose body did not run. */
+        void restoreCooldown() {
+            if (!bodyEntered) root.setPortalCooldown(sourceCooldown);
         }
 
         /**
@@ -1438,11 +1446,35 @@ public final class NetherPortalTransfers {
         return transfer != null && currentTransfer() != transfer ? transfer : null;
     }
 
+    /** What waits stays in the portal, and tries again in its next tick there. */
     public static void cancelForLifecycle(Entity entity) {
+        cancelWaiting(entity, false);
+    }
+
+    /** {@code entity} goes elsewhere or dies. In vanilla it has crossed before, so it keeps the cooldown of that. */
+    public static void cancelForTeleport(Entity entity) {
+        cancelWaiting(entity, true);
+    }
+
+    private static void cancelWaiting(Entity entity, boolean leaves) {
         Transfer transfer = lifecycleSource(entity);
         if (transfer == null || transfer.state.get() == TERMINAL || transfer.state.get() == CANCELLED) return;
         requireLifecycleOwnership(entity);
         transfer.cancel(null);
+        // A player's own crossing: the change is mostly a teleport of the player.
+        if (!(transfer.root instanceof ServerPlayer) && !(leaves && transfer.root == entity)) {
+            transfer.restoreCooldown();
+        }
+    }
+
+    /**
+     * The cooldown to save for {@code entity}, which waits in a portal. The one it has begins with the crossing, and
+     * vanilla renews it for as long as the entity touches the portal: saved here, an item, a cart or a mob at rest
+     * in the portal would never cross after a restart.
+     */
+    public static int cooldownBeforeCrossing(Entity entity, int cooldown) {
+        Transfer transfer = SOURCES.get(entity.getUUID());
+        return transfer != null && transfer.root == entity && !transfer.bodyEntered ? transfer.sourceCooldown : cooldown;
     }
 
     /**
@@ -1824,8 +1856,10 @@ public final class NetherPortalTransfers {
     public static Throwable cancelFailedGeneration(Throwable failure) {
         failure = RegionScheduler.publishFatalAndSelectWinner(failure);
         for (Transfer transfer : Set.copyOf(SOURCES.values())) {
-            try { transfer.cancel(failure); }
-            catch (Throwable cleanup) { failure = FailStops.mergeFailure(failure, cleanup); }
+            try {
+                transfer.cancel(failure);
+                transfer.restoreCooldown();
+            } catch (Throwable cleanup) { failure = FailStops.mergeFailure(failure, cleanup); }
         }
         DOMAINS.clear();
         for (Source source : QUEUED_SOURCES) forgetQueued(source);

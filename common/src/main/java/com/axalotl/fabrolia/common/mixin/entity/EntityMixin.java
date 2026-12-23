@@ -8,6 +8,7 @@ import com.axalotl.fabrolia.common.regions.ForeignEntityEffects;
 import com.axalotl.fabrolia.common.regions.ForeignMainWork;
 import com.axalotl.fabrolia.common.regions.IslandMainCall;
 import com.axalotl.fabrolia.common.regions.RegionScheduler;
+import com.llamalad7.mixinextras.injector.ModifyExpressionValue;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import net.minecraft.world.entity.Entity;
@@ -15,6 +16,7 @@ import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.entity.EntityInLevelCallback;
+import org.objectweb.asm.Opcodes;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
@@ -473,9 +475,17 @@ public abstract class EntityMixin implements ParallelProcessor.TickGuard, Region
     private Entity fabrolia$teleport(net.minecraft.world.level.portal.TeleportTransition transition,
                                      Operation<Entity> original) {
         if (fabrolia$portalPending) {
-            com.axalotl.fabrolia.common.regions.NetherPortalTransfers.cancelForLifecycle((Entity) (Object) this);
+            com.axalotl.fabrolia.common.regions.NetherPortalTransfers.cancelForTeleport((Entity) (Object) this);
         }
         return original.call(transition);
+    }
+
+    /** Saved before it has crossed: after a restart it has to be able to. */
+    @ModifyExpressionValue(method = "saveWithoutId", at = @At(value = "FIELD",
+            target = "Lnet/minecraft/world/entity/Entity;portalCooldown:I", opcode = Opcodes.GETFIELD))
+    private int fabrolia$saveCooldownOfWaitingEntity(int cooldown) {
+        return fabrolia$portalPending ? com.axalotl.fabrolia.common.regions.NetherPortalTransfers
+                .cooldownBeforeCrossing((Entity) (Object) this, cooldown) : cooldown;
     }
 
     @WrapMethod(method = "teleportTo(DDD)V")

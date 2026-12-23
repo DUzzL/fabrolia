@@ -164,7 +164,7 @@ class NetherPreludeLifecycleTest {
             Constructor<?> constructor = transferType.getDeclaredConstructor(
                     Entity.class, ServerLevel.class, EpochDomain.class, long.class);
             constructor.setAccessible(true);
-            return constructor.newInstance(null, source, domain, 0L);
+            return constructor.newInstance(unsafe.allocateInstance(GuardedItem.class), source, domain, 0L);
         }
 
         Object notice(IslandRegistry.PIsland owner) throws Exception {

@@ -234,12 +234,52 @@ class NetherTransferAdmissionTest {
         }
     }
 
+    /**
+     * The portal renews a cooldown for as long as the entity touches it. A crossing that has started one and then does
+     * not take place would keep a cart, an item or a mob at rest in the portal for ever, also after a restart.
+     */
+    @Test
+    void whatDoesNotCrossGetsBackTheCooldownFromBefore() throws Exception {
+        try (Fixture fixture = new Fixture()) {
+            TestEntity vehicle = fixture.entity;
+            TestEntity rider = fixture.newEntity(UUID.randomUUID());
+            field(Entity.class, "passengers").set(vehicle, ImmutableList.of(rider));
+            assertTrue(IslandCommands.tryMainClaim(fixture.owner));
+            try (AutoCloseable releaseClaim = () -> IslandCommands.mainRelease(fixture.owner)) {
+                fixture.waitInPortal(vehicle, 3);
+                assertEquals(3, NetherPortalTransfers.cooldownBeforeCrossing(vehicle, 300), "what a save writes");
+                assertEquals(7, NetherPortalTransfers.cooldownBeforeCrossing(rider, 7), "only the vehicle has started one");
+                assertEquals(7, NetherPortalTransfers.cooldownBeforeCrossing(fixture.newEntity(vehicle.getUUID()), 7), "nor the copy");
+                NetherPortalTransfers.cancelForTeleport(rider);
+                assertEquals(3, vehicle.getPortalCooldown(), "the cart stays");
+                assertEquals(5, NetherPortalTransfers.cooldownBeforeCrossing(vehicle, 5));
+
+                fixture.waitInPortal(vehicle, 3);
+                NetherPortalTransfers.cancelForLifecycle(rider);
+                assertEquals(3, vehicle.getPortalCooldown(), "its rider got off");
+
+                fixture.waitInPortal(vehicle, 3);
+                NetherPortalTransfers.cancelForTeleport(vehicle);
+                assertEquals(300, vehicle.getPortalCooldown(), "in vanilla the command moves it from the other side");
+
+                Object entered = fixture.waitInPortal(vehicle, 3);
+                field(fixture.transferType, "bodyEntered").setBoolean(entered, true);
+                assertEquals(300, NetherPortalTransfers.cooldownBeforeCrossing(vehicle, 300), "a player keeps its object");
+                field(fixture.transferType, "bodyEntered").setBoolean(entered, false);
+                Throwable failure = new IllegalStateException("another island failed");
+                assertSame(failure, NetherPortalTransfers.cancelFailedGeneration(failure));
+                assertEquals(3, vehicle.getPortalCooldown(), "what the save after a crash finds");
+                assertFalse(vehicle.fabrolia$isPortalPending());
+            }
+        }
+    }
+
     /** Without it the copy exists in both dimensions, or the crossing takes the entity away from the command's place. */
     @Test
     void aTeleportOrKillCommandCancelsTheWaitingCrossingFirst() throws Exception {
         String entity = TestSources.commonSource("mixin/entity/EntityMixin.java");
         String teleport = TestSources.section(entity, "private Entity fabrolia$teleport(", "@WrapMethod");
-        int cancel = teleport.indexOf("NetherPortalTransfers.cancelForLifecycle(");
+        int cancel = teleport.indexOf("NetherPortalTransfers.cancelForTeleport(");
         assertTrue(cancel >= 0 && cancel < teleport.indexOf("original.call(transition)"));
         String gate = TestSources.section(entity, "private Entity fabrolia$teleportOnMain(", "@Unique");
         assertEquals(2, TestSources.occurrences(gate, "fabrolia$teleport(transition, original)"));
@@ -247,7 +287,8 @@ class NetherTransferAdmissionTest {
         String removal = TestSources.section(entity, "private void setRemoved(", "@Unique");
         assertTrue(removal.contains("|| reason == Entity.RemovalReason.CHANGED_DIMENSION;"));
         String kill = TestSources.commonSource("mixin/commands/KillCommandMixin.java");
-        int given = kill.indexOf("NetherPortalTransfers.cancelForLifecycle(entity)");
+        // For a player who has just crossed it would fail, and with it the rest of /kill @a.
+        int given = kill.indexOf("if (!(entity instanceof ServerPlayer)) NetherPortalTransfers.cancelForTeleport(entity);");
         assertTrue(given >= 0 && given < kill.indexOf("original.call(entity, level)"), "a waiting mob survived /kill");
     }
 
@@ -414,6 +455,16 @@ class NetherTransferAdmissionTest {
                     Entity.class, ServerLevel.class, EpochDomain.class, long.class);
             transferConstructor.setAccessible(true);
             return transferConstructor.newInstance(entity, level, owner.domain, 0L);
+        }
+
+        /** As {@code submit}: {@code root} had {@code cooldown} left when its crossing started a new one. */
+        Object waitInPortal(TestEntity root, int cooldown) throws Exception {
+            root.setPortalCooldown(cooldown);
+            Object transfer = newTransfer();
+            assertTrue((boolean) transferMethod("captureTree", Entity.class).invoke(transfer, root));
+            root.setPortalCooldown();
+            assertEquals(300, root.getPortalCooldown());
+            return transfer;
         }
 
         Method transferMethod(String name, Class<?>... parameters) throws ReflectiveOperationException {
