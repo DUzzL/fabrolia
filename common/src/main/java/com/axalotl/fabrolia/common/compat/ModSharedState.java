@@ -130,8 +130,10 @@ public final class ModSharedState {
                     shared("SECTION_SAVED_DATA")),
             entry("lootr", "noobanidus.mods.lootr.common.data.Section",
                     shared("data")),
+            // isValidEntityFull() keeps hoppers, comparators and explosions from opening a chest's vanilla loot until
+            // Lootr has replaced the chest. Off the server thread it lets them.
             entry("lootr", "noobanidus.mods.lootr.common.block.entity.BlockEntityTicker",
-                    shared("TICKERS")),
+                    shared("TICKERS"), inServerTick("isValidEntityFull")),
             entry("toms_storage", "com.tom.storagemod.util.WorldStates",
                     shared("cableNetworks", "trackers")),
             entry("toms_storage", "com.tom.storagemod.inventory.InventoryCableNetwork",
