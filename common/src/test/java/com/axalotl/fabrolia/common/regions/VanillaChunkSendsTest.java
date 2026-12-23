@@ -115,6 +115,23 @@ final class VanillaChunkSendsTest {
     }
 
     @Test
+    void whatWaitedInOneLevelHasNotWaitedInTheNext() throws Exception {
+        try (World world = new World()) {
+            world.sent(OTHER);
+            world.other.unitClaim.set(true);
+            VanillaChunkSends.follow(world.player, world.level, sent -> { });
+            assertTrue(world.session.owedSinceNanos != 0L);
+            world.player.localLevel = TestUnsafe.allocate(TestLevel.class);
+            world.other.unitClaim.set(false);
+            world.runMainTasks();
+            RegionScheduler.drainReadyMainTracking();
+            assertNull(world.session.owed);
+            assertEquals(0L, world.session.owedSinceNanos, "the first busy island there would cost a fence of all islands");
+            world.player.localLevel = world.level;
+        }
+    }
+
+    @Test
     void theIslandOfThePlayerIsNeededTooAndAPlayerOfNobodyIsNotAskedForAgain() throws Exception {
         try (World world = new World()) {
             world.sent(NOBODYS);

@@ -150,6 +150,9 @@ public final class VanillaChunkSends {
             ServerPlayer player = session.player;
             if (!session.closed && player.level() == level) {
                 ((FabroliaSenderPlayer) player.connection.chunkSender).fabrolia$sendOwed(player);
+            } else {
+                // The chunks of the next level have not waited yet.
+                session.owedSinceNanos = 0L;
             }
         }
 
