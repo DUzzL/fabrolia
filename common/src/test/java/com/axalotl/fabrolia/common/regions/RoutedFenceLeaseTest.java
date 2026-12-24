@@ -83,14 +83,21 @@ class RoutedFenceLeaseTest {
         int fence = drain.indexOf("boolean took = acquireRoutedFence(Long.MAX_VALUE);");
         int bodies = drain.indexOf("() -> execute(command));");
         int grant = drain.indexOf("IslandRegistry.PIsland lessee = took ? leaseCandidate(fenced, mayLease) : null;");
-        int run = drain.indexOf("runLease(lessee, done);");
+        int run = drain.indexOf("runLease(lessee, done, lookMaxNanos / 2);");
         int release = drain.indexOf("releaseAllExcept();");
         int clear = drain.indexOf("if (leased) LEASE = null;");
         assertTrue(fence > 0 && bodies > fence && grant > bodies && run > grant
                         && release > run && clear > release,
                 "the lease opens on the batch's own held frame, after its bodies, and is "
                         + "cleared only after the frame's release");
-        assertEquals(1, TestSources.occurrences(commands, "runLease(lessee, done);"));
+        // The other one is the bounded drain: a look of another mod, nothing else.
+        assertEquals(2, TestSources.occurrences(commands, "runLease(lessee, done, "));
+        String bounded = section(commands, "private static void fabrolia$drainRoutedBatchBounded(",
+                "private static boolean inBatch;");
+        grant = bounded.indexOf("IslandRegistry.PIsland lessee = took && look ? leaseCandidate(done, false) : null;");
+        release = bounded.indexOf("releaseAllExcept();");
+        assertTrue(grant > bounded.indexOf("() -> execute(owned));") && release > grant
+                && bounded.indexOf("if (leased) LEASE = null;") > release, "the same order in the bounded drain");
 
         // Commands only at plain boundaries: the self-nudge task, the level drive head, the
         // block-entity slot and the post-tick drain. Main holds no island claim at any of them.

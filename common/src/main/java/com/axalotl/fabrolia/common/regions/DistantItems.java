@@ -39,7 +39,7 @@ public final class DistantItems {
     public static void look(Player player) {
         if (!(Thread.currentThread() instanceof RegionWorkerThread worker) || worker.onlyGlances
                 || !isDistant(worker, player)) return;
-        worker.seenPlayer = player;
+        worker.seenPlayers.add(player);
         UUID id = player.getUUID();
         if (WRITTEN.containsKey(id) && !IslandMainCall.lookGoesOn()
                 && WRITTEN.computeIfPresent(id, (key, looks) -> looks > 0 ? looks - 1 : null) != null) {
@@ -58,7 +58,7 @@ public final class DistantItems {
         if (!(Thread.currentThread() instanceof RegionWorkerThread worker) || !isDistant(worker, player)) {
             return change.get();
         }
-        if (worker.seenPlayer != player) return IslandMainCall.callNow(CHANGE, change);
+        if (!worker.seenPlayers.contains(player)) return IslandMainCall.callNow(CHANGE, change);
         WRITTEN.put(player.getUUID(), LOOKS_PER_WRITE);
         return IslandMainCall.changeSeen(CHANGE, change);
     }

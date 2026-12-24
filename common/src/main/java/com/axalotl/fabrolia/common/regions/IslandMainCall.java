@@ -122,7 +122,7 @@ public final class IslandMainCall {
                 || holdsSharedLease(worker) || lookGoesOn()) return;
         IslandRegistry.PIsland island = runningIsland();
         report(label);
-        // Main cannot hold in the middle of a claim or a bounded wait of its own; the next try is outside of it.
+        // Main cannot hold in the middle of a claim or a function of its own; the next try is outside of it.
         for (int tries = 0; tries < 2; tries++) {
             if (parkedNow(worker, label, () -> null, IslandCommands.ModCall.LOOK) == null) break;
             if (IslandCommands.looksOn(island)) {

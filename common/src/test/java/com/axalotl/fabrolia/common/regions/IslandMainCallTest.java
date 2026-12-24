@@ -397,6 +397,13 @@ final class IslandMainCallTest {
 
     /** One unit per body, the first on the fixture's own island, while this thread is Main. */
     static void runUnits(Fixture f, List<Runnable> bodies) {
+        runUnits(f, bodies, () -> {
+            for (TickTask task; (task = f.tasks.poll()) != null;) task.run();
+        });
+    }
+
+    /** With something else for Main to do than its tasks, such as a wait of its own. */
+    static void runUnits(Fixture f, List<Runnable> bodies, Runnable main) {
         CountDownLatch done = new CountDownLatch(bodies.size());
         AtomicReference<Throwable> failure = new AtomicReference<>();
         for (int i = 0; i < bodies.size(); i++) {
@@ -408,7 +415,7 @@ final class IslandMainCallTest {
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
         try {
             while (!done.await(1, TimeUnit.MILLISECONDS)) {
-                for (TickTask task; (task = f.tasks.poll()) != null;) task.run();
+                main.run();
                 assertTrue(System.nanoTime() < deadline, "the units did not complete");
             }
         } catch (InterruptedException stopped) {

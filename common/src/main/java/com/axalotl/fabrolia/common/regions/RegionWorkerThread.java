@@ -46,15 +46,16 @@ public final class RegionWorkerThread extends Thread {
     /** Thread-confined: the player whose turn this worker runs ({@link AsyncIslandPlayerTicks}); null outside. */
     Player turnPlayer;
 
-    /** Thread-confined: the distant player at whose items this step looked last ({@link DistantItems}). */
-    Player seenPlayer;
+    /** Thread-confined: the distant players at whose items this step looked ({@link DistantItems}). */
+    final it.unimi.dsi.fastutil.objects.ReferenceOpenHashSet<Player> seenPlayers =
+            new it.unimi.dsi.fastutil.objects.ReferenceOpenHashSet<>();
 
     /** Thread-confined: the running code looks at players and changes nothing ({@link DistantItems#onlyGlance}). */
     boolean onlyGlances;
 
     /** End of a worker step: an idle worker keeps no chunk map, and so no chunk and no closed level, in memory. */
     void clearReadMemos() {
-        seenPlayer = null;
+        seenPlayers.clear();
         onlyGlances = false;
         visibleMemoSnapshot = null;
         visibleMemoValue = null;
