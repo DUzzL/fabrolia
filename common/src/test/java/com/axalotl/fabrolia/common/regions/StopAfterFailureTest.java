@@ -173,9 +173,10 @@ class StopAfterFailureTest {
                 "public static void stopServerRuntime() {", "\n    }\n");
         int flat = stop.indexOf("            stop();");
         int retire = stop.indexOf("RegionScheduler.retireForFinalSave(failure != null)");
+        int ended = stop.indexOf("runtimesEnded = alone;");
         int refuse = stop.indexOf("if (!alone) FailStops.<RuntimeException>rethrow(failure);");
         int save = stop.indexOf("StopAfterFailure.save(server, failure);");
-        assertTrue(flat >= 0 && retire > flat && refuse > retire && save > refuse, stop);
+        assertTrue(flat >= 0 && retire > flat && ended > retire && refuse > ended && save > refuse, stop);
         assertEquals(1, TestSources.occurrences(
                 TestSources.fabroliaSourceOrThrow("common/ParallelProcessor.java"), "RegionScheduler.forgetFinalSave();"),
                 "a new server starts with a closed book");

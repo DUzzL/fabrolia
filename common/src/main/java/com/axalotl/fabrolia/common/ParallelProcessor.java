@@ -81,10 +81,19 @@ public final class ParallelProcessor {
 
     public static volatile ExecutorService executor;
     private static volatile boolean isShuttingDown = false;
+    private static volatile boolean runtimesEnded = false;
 
     /** Physical-Main lifecycle query for operator commands and direct region starts. */
     public static boolean serverStopping(MinecraftServer target) {
         return target.isStopped() || target == server && isShuttingDown;
+    }
+
+    /**
+     * The runtimes of the stopping server are gone. Its thread saves the world and may wait for other threads, as in
+     * vanilla; it does not look for tasks reliably any more. What another thread calls runs on that thread again.
+     */
+    public static boolean runtimesEnded(MinecraftServer target) {
+        return target == server && runtimesEnded;
     }
 
     public static final MobCategory[] CATEGORIES = MobCategory.values();
@@ -164,6 +173,7 @@ public final class ParallelProcessor {
     public static void setupThreadPool(int parallelism) {
         ExecutorService created = createPool(parallelism);
         executor = created;
+        runtimesEnded = false;
         isShuttingDown = false;
     }
 
@@ -899,6 +909,7 @@ public final class ParallelProcessor {
             failure = FailStops.mergeFailure(failure, cleanup);
         }
         boolean alone = RegionScheduler.retireForFinalSave(failure != null);
+        runtimesEnded = alone;
         if (failure == null) return;
         if (!alone) FailStops.<RuntimeException>rethrow(failure);
         StopAfterFailure.save(server, failure);

@@ -1,5 +1,6 @@
 package com.axalotl.fabrolia.common.regions;
 
+import com.axalotl.fabrolia.common.ParallelProcessor;
 import com.axalotl.fabrolia.common.mixin.commands.CommandsMixin;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.TickTask;
@@ -113,6 +114,59 @@ class CommandsDirectExecutionFenceTest {
         }
     }
 
+    /** On NeoForge the server thread may wait for exactly this caller: in another mod's stop listener. */
+    @Test
+    void aCommandThatMainNeverBeganReturnsToItsThreadOnceTheRuntimesAreGone() throws Exception {
+        try (Fixture fixture = new Fixture(false)) {
+            AtomicInteger effects = new AtomicInteger();
+            AtomicReference<Thread> venue = new AtomicReference<>();
+            fixture.start(() -> {
+                venue.set(Thread.currentThread());
+                effects.incrementAndGet();
+            }, false);
+            await(fixture.published);
+            TestUnsafe.setUnchecked(MinecraftServer.class, fixture.server, "running", false);
+            TestUnsafe.setUnchecked(MinecraftServer.class, fixture.server, "stopped", true);
+            assertFalse(fixture.finished.await(100L, TimeUnit.MILLISECONDS), "beside runtimes that still end");
+            fixture.runtimesEnded();
+            fixture.join();
+            assertNull(fixture.failure.get(), "vanilla runs it");
+            assertSame(fixture.caller, venue.get());
+            assertEquals(1, effects.get());
+            fixture.tasks.remove().run();
+            assertEquals(1, effects.get(), "Main finds the task later on");
+        }
+    }
+
+    /** Main can come upon the queued command before its caller has seen the end. It must not refuse it. */
+    @Test
+    void mainLeavesAQueuedCommandToItsThreadOnceTheRuntimesAreGone() throws Exception {
+        try (Fixture fixture = new Fixture(false)) {
+            AtomicReference<Thread> venue = new AtomicReference<>();
+            fixture.start(() -> venue.set(Thread.currentThread()), false);
+            await(fixture.published);
+            TestUnsafe.setUnchecked(MinecraftServer.class, fixture.server, "stopped", true);
+            fixture.runtimesEnded();
+            fixture.tasks.remove().run();
+            fixture.join();
+            assertNull(fixture.failure.get());
+            assertSame(fixture.caller, venue.get());
+        }
+    }
+
+    @Test
+    void aCommandAfterTheEndOfTheRuntimesStaysOnItsThread() throws Exception {
+        try (Fixture fixture = new Fixture(false)) {
+            fixture.runtimesEnded();
+            AtomicReference<Thread> venue = new AtomicReference<>();
+            fixture.start(() -> venue.set(Thread.currentThread()), false);
+            fixture.join();
+            assertNull(fixture.failure.get());
+            assertSame(fixture.caller, venue.get());
+            assertTrue(fixture.tasks.isEmpty());
+        }
+    }
+
     @Test
     void anEnteredCommandMayStopTheServerWithoutLosingItsSuccessfulResult() throws Exception {
         try (Fixture fixture = new Fixture(false)) {
@@ -208,6 +262,8 @@ class CommandsDirectExecutionFenceTest {
         final Object priorActive = TestUnsafe.getUnchecked(RegionScheduler.class, null, "active");
         final Object priorServer = TestUnsafe.getUnchecked(RegionScheduler.class, null, "server");
         final Object priorFailure = TestUnsafe.getUnchecked(RegionScheduler.class, null, "orphanFatalFailure");
+        final Object priorProcessorServer = TestUnsafe.getUnchecked(ParallelProcessor.class, null, "server");
+        final Object priorEnded = TestUnsafe.getUnchecked(ParallelProcessor.class, null, "runtimesEnded");
         Thread caller;
 
         Fixture(boolean active) throws Exception {
@@ -225,6 +281,11 @@ class CommandsDirectExecutionFenceTest {
             TestUnsafe.setUnchecked(RegionScheduler.class, null, "active", active);
             TestUnsafe.setUnchecked(RegionScheduler.class, null, "server", server);
             TestUnsafe.setUnchecked(RegionScheduler.class, null, "orphanFatalFailure", null);
+        }
+
+        void runtimesEnded() {
+            TestUnsafe.setUnchecked(ParallelProcessor.class, null, "server", server);
+            TestUnsafe.setUnchecked(ParallelProcessor.class, null, "runtimesEnded", true);
         }
 
         void start(Runnable body, boolean causal) {
@@ -276,6 +337,8 @@ class CommandsDirectExecutionFenceTest {
                 TestUnsafe.setUnchecked(RegionScheduler.class, null, "active", priorActive);
                 TestUnsafe.setUnchecked(RegionScheduler.class, null, "server", priorServer);
                 TestUnsafe.setUnchecked(RegionScheduler.class, null, "orphanFatalFailure", priorFailure);
+                TestUnsafe.setUnchecked(ParallelProcessor.class, null, "server", priorProcessorServer);
+                TestUnsafe.setUnchecked(ParallelProcessor.class, null, "runtimesEnded", priorEnded);
             }
         }
     }

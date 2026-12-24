@@ -1,5 +1,6 @@
 package com.axalotl.fabrolia.common.mixin.commands;
 
+import com.axalotl.fabrolia.common.ParallelProcessor;
 import com.axalotl.fabrolia.common.regions.ConsoleCommandFenceScope;
 import com.axalotl.fabrolia.common.regions.IslandCommands;
 import com.axalotl.fabrolia.common.regions.IslandMainCall;
@@ -228,13 +229,16 @@ public abstract class CommandsMixin {
     /**
      * Thread ownership, not the current async setting, selects the API venue.
      * inRoutedBatch is Main-confined state and cannot authenticate a foreign
-     * caller.
+     * caller. Once the runtimes of a stopping server are gone the command stays
+     * on its thread as in vanilla: Main may wait for exactly that thread (a mod's
+     * stop listener) and does not look for tasks.
      */
     @org.spongepowered.asm.mixin.Unique
     private static boolean fabrolia$isForeignCommand(MinecraftServer server) {
         return server != null
                 && !(Thread.currentThread() instanceof RegionWorkerThread)
-                && !RegionalPlayerEntityTicksV2.isPhysicalServerThread(server);
+                && !RegionalPlayerEntityTicksV2.isPhysicalServerThread(server)
+                && !ParallelProcessor.runtimesEnded(server);
     }
 
     /**
@@ -242,12 +246,14 @@ public abstract class CommandsMixin {
      * is acquired. Reenter the same public overload on Main: invoking the raw
      * original here would bypass its fence. The ordinary vanilla queue retains
      * its existing drain boundaries; no region pump gains arbitrary commands.
+     * A command that Main has not begun when the runtimes of a stopping server
+     * are gone returns to the caller's thread.
      */
     @org.spongepowered.asm.mixin.Unique
     private static void fabrolia$runForeignCommand(MinecraftServer server, Runnable reentry) {
         RegionMainBlockingWaitGuard.failIfCurrentThreadParticipates("foreign command Main handoff");
         RegionScheduler.throwWorkerFailureIfAny();
-        if (server.isStopped() || server.isShutdown()) {
+        if (server.isShutdown()) {
             throw new RejectedExecutionException("server terminated before foreign command admission");
         }
 
@@ -267,6 +273,7 @@ public abstract class CommandsMixin {
             server.schedule(new TickTask(server.getTickCount(), () -> {
                 try {
                     RegionScheduler.throwWorkerFailureIfAny();
+                    if (ParallelProcessor.runtimesEnded(server)) return; // the caller takes it back
                     if (server.isStopped() || server.isShutdown()) {
                         cancellation.cancelQueuedBeforeStartWithFailure(
                                 new RejectedExecutionException("server terminated before foreign command entry"));
@@ -288,6 +295,7 @@ public abstract class CommandsMixin {
             cancellation.cancelQueuedBeforeStartWithFailure(submissionFailure);
         }
 
+        RejectedExecutionException takenBack = null;
         boolean interrupted = false;
         boolean cancellationAttempted = submissionFailure != null;
         try {
@@ -296,7 +304,9 @@ public abstract class CommandsMixin {
                     Throwable failure = null;
                     try {
                         RegionScheduler.throwWorkerFailureIfAny();
-                        if (server.isStopped() || server.isShutdown()) {
+                        if (ParallelProcessor.runtimesEnded(server)) {
+                            failure = takenBack = new RejectedExecutionException("Main runs no commands any more");
+                        } else if (server.isShutdown()) {
                             failure = new RejectedExecutionException(
                                     "server terminated while foreign command awaited Main");
                         }
@@ -313,10 +323,12 @@ public abstract class CommandsMixin {
             }
             Throwable failure = terminal.join();
             if (submissionFailure != null) failure = submissionFailure;
-            if (failure != null) FailStops.<RuntimeException>rethrow(failure);
+            if (failure != takenBack) takenBack = null;
+            if (failure != null && takenBack == null) FailStops.<RuntimeException>rethrow(failure);
         } finally {
             if (interrupted) Thread.currentThread().interrupt();
         }
+        if (takenBack != null) reentry.run();
     }
 
 }
