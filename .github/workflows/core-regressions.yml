@@ -43,6 +43,7 @@ jobs:
             --tests '*SmallMembershipSetTest' --tests '*ClassInstanceMultiMapViewTest' \
             --tests '*SelectorAbsenceTest' --tests '*TrackerSnapshotsTest' \
             --tests '*mixin.entity.sensor.*' \
+            --tests '*LivingEntityEffectIterationTest' --tests '*EffectMapTest' \
             --tests '*StructureDataFixIsolationTest' \
             --tests '*IslandEntityPhaseScopeTest' --tests '*NavStopRoutingTest' \
             --tests '*SynchronisePluginNavExemptionTest' --tests '*RegionWorkerPoolSchedulerTest.*Crowd*' \

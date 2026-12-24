@@ -105,10 +105,9 @@ public abstract class LivingEntityMixin extends Entity {
     @WrapMethod(method = "tickEffects")
     private void tickStatusEffects(Operation<Void> original) {
         // Acquire both player and village authority before an effect callback owns the map mutex.
-        LivingEntity self = (LivingEntity) (Object) this;
-        if (self instanceof ServerPlayer player && RaidOwnership.expiresThisTurn(player)) {
+        if ((Object) this instanceof ServerPlayer player && RaidOwnership.expiresThisTurn(player)) {
             RaidOwnership.runFenced(player.level(), "raid omen effect tick", () -> fabrolia$tickEffectsLocked(original));
-        } else if (CrowdPhase.active() && !CrowdPhase.inExclusive() && !self.getActiveEffects().isEmpty()) {
+        } else if (CrowdPhase.active() && !CrowdPhase.inExclusive() && !this.activeEffects.isEmpty()) {
             // Poison/wither and effect expiry can invoke damage, removal and listeners.
             CrowdPhase.runOnCoordinator(() -> fabrolia$tickEffectsLocked(original));
         } else {
