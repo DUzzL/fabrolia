@@ -1,7 +1,9 @@
 package com.axalotl.fabrolia.api.fastutil;
 
 import it.unimi.dsi.fastutil.ints.Int2ObjectFunction;
+import it.unimi.dsi.fastutil.ints.Int2ObjectLinkedOpenHashMap;
 import it.unimi.dsi.fastutil.ints.Int2ObjectMap;
+import it.unimi.dsi.fastutil.ints.Int2ObjectMaps;
 import it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap;
 import it.unimi.dsi.fastutil.ints.IntArrays;
 import it.unimi.dsi.fastutil.ints.IntIterator;
@@ -25,6 +27,7 @@ import java.util.function.BiConsumer;
 import java.util.function.BiFunction;
 import java.util.function.IntConsumer;
 import java.util.function.IntFunction;
+import java.util.function.ToLongFunction;
 
 /**
  * 32+-stripe concurrent {@link Int2ObjectOpenHashMap}.
@@ -61,7 +64,7 @@ public final class Int2ObjectConcurrentHashMap<V> extends Int2ObjectOpenHashMap<
     private final int segmentMask;
     private final int perSegment;
     /** Written only under the {@code segments} monitor, before the stripe's lock is published. */
-    private final Int2ObjectOpenHashMap<V>[] segments;
+    private final Int2ObjectMap<V>[] segments;
     /** Published with release under the {@code segments} monitor; read with acquire. */
     private final StampedLock[] locks;
     private final LongAdder totalSize = new LongAdder();
@@ -80,7 +83,7 @@ public final class Int2ObjectConcurrentHashMap<V> extends Int2ObjectOpenHashMap<
     }
 
     public Int2ObjectConcurrentHashMap(int expectedSize, int concurrencyLevel) {
-        this(expectedSize, concurrencyLevel, null);
+        this(expectedSize, concurrencyLevel, null, null);
     }
 
     /**
@@ -97,19 +100,47 @@ public final class Int2ObjectConcurrentHashMap<V> extends Int2ObjectOpenHashMap<
     /** For read-mostly maps with many full traversals between writes. */
     public static <V> Int2ObjectConcurrentHashMap<V> withSharedSnapshots(SnapshotExecutor executor) {
         return new Int2ObjectConcurrentHashMap<>(DEFAULT_STRIPE_SIZE * DEFAULT_SEGMENTS,
-                DEFAULT_SEGMENTS, Objects.requireNonNull(executor));
+                DEFAULT_SEGMENTS, Objects.requireNonNull(executor), null);
+    }
+
+    /**
+     * Ordered, classified value snapshots for EntityLookup. One linked stripe preserves
+     * insertion order across replacements, rehashes and filtered scans (notably limit=1).
+     * The classifier runs outside the lock, once per 64-value range of a cut. It must be pure,
+     * immutable for the value's lifetime and safe to call concurrently. Return -1 for
+     * unknown membership. Null values are always treated as unknown.
+     */
+    public static <V> Int2ObjectConcurrentHashMap<V> withClassifiedSnapshots(ToLongFunction<? super V> classifier) {
+        return new Int2ObjectConcurrentHashMap<>(DEFAULT_STRIPE_SIZE * DEFAULT_SEGMENTS,
+                DEFAULT_SEGMENTS, null, Objects.requireNonNull(classifier));
+    }
+
+    /**
+     * Same cut, order and removal rules as values().iterator(), omitting only pages
+     * disjoint from wanted. Callers must still test every returned value. A zero
+     * query or a different classifier instance gives the ordinary traversal.
+     */
+    public ObjectIterator<V> candidates(ToLongFunction<? super V> classifier, long wanted) {
+        return shared == null || classifier == null || shared.classifier != classifier
+                ? values().iterator() : shared.iterator(wanted);
+    }
+
+    private Int2ObjectConcurrentHashMap(int expectedSize, int concurrencyLevel, SnapshotExecutor executor,
+                                        ToLongFunction<? super V> classifier) {
+        this(expectedSize, concurrencyLevel, executor, classifier, classifier != null);
     }
 
     @SuppressWarnings("unchecked")
-    private Int2ObjectConcurrentHashMap(int expectedSize, int concurrencyLevel, SnapshotExecutor executor) {
+    private Int2ObjectConcurrentHashMap(int expectedSize, int concurrencyLevel, SnapshotExecutor executor,
+                                        ToLongFunction<? super V> classifier, boolean ordered) {
         // The parent's own tables are never used: keep them minimal.
         super(0, DEFAULT_LOAD_FACTOR);
-        this.segmentCount = nextPowerOf2(Math.max(16, concurrencyLevel));
+        this.segmentCount = ordered ? 1 : nextPowerOf2(Math.max(16, concurrencyLevel));
         this.segmentMask = segmentCount - 1;
         this.perSegment = Math.max(DEFAULT_STRIPE_SIZE, expectedSize / segmentCount);
-        segments = new Int2ObjectOpenHashMap[segmentCount];
+        segments = new Int2ObjectMap[segmentCount];
         locks = new StampedLock[segmentCount];
-        shared = executor == null ? null : new SharedSnapshots(executor);
+        shared = executor == null && classifier == null ? null : new SharedSnapshots(executor, classifier);
     }
 
     private void endWrite(int index, StampedLock lock, long stamp) {
@@ -133,7 +164,10 @@ public final class Int2ObjectConcurrentHashMap<V> extends Int2ObjectOpenHashMap<
     private StampedLock createStripe(int seg) {
         synchronized (segments) {
             if (segments[seg] == null) {
-                Int2ObjectOpenHashMap<V> segment = new Int2ObjectOpenHashMap<>(perSegment, DEFAULT_LOAD_FACTOR);
+                // The order is part of the map; only the acceleration hints are transient.
+                Int2ObjectMap<V> segment = segmentCount == 1
+                        ? new Int2ObjectLinkedOpenHashMap<>(perSegment, DEFAULT_LOAD_FACTOR)
+                        : new Int2ObjectOpenHashMap<>(perSegment, DEFAULT_LOAD_FACTOR);
                 segment.defaultReturnValue(defRetValue);
                 segments[seg] = segment;
             }
@@ -477,7 +511,7 @@ public final class Int2ObjectConcurrentHashMap<V> extends Int2ObjectOpenHashMap<
             values = new AbstractObjectCollection<>() {
                 @Override
                 public ObjectIterator<V> iterator() {
-                    return shared == null ? new ValuesIterator() : shared.iterator();
+                    return shared == null ? new ValuesIterator() : shared.iterator(0);
                 }
 
                 @Override public int size() {
@@ -500,21 +534,53 @@ public final class Int2ObjectConcurrentHashMap<V> extends Int2ObjectOpenHashMap<
         return values;
     }
 
-    private record Page<V>(int[] keys, V[] values) {}
+    private static final class Page<V> {
+        final int[] keys;
+        final V[] values;
+        private static final int BLOCK = 64;
+        private volatile long[] masks;
+
+        Page(int[] keys, V[] values) {
+            this.keys = keys;
+            this.values = values;
+        }
+
+        long[] masks(ToLongFunction<? super V> classifier) {
+            long[] ready = masks;
+            if (ready != null) return ready;
+            long[] result = new long[Math.ceilDiv(values.length, BLOCK)];
+            for (int block = 0; block < result.length; block++) {
+                long bits = 0;
+                int start = block * BLOCK;
+                int end = start + Math.min(BLOCK, values.length - start);
+                for (int at = start; at < end; at++) {
+                    V value = values[at];
+                    bits |= value == null ? -1L : classifier.applyAsLong(value);
+                    if (bits == -1L) break;
+                }
+                result[block] = bits;
+            }
+            // Concurrent readers may classify the same immutable cut, never a partial mask.
+            masks = result;
+            return result;
+        }
+    }
 
     /** One immutable traversal page per populated stripe. Shared readers may
      * publish equivalent pages; a writer invalidates before releasing its lock. */
     private final class SharedSnapshots {
         private final AtomicReferenceArray<Page<V>> pages = new AtomicReferenceArray<>(segmentCount);
         private final SnapshotExecutor executor;
+        private final ToLongFunction<? super V> classifier;
 
-        SharedSnapshots(SnapshotExecutor executor) {
+        SharedSnapshots(SnapshotExecutor executor, ToLongFunction<? super V> classifier) {
             this.executor = executor;
+            this.classifier = classifier;
         }
 
         @SuppressWarnings("unchecked")
-        ObjectIterator<V> iterator() {
-            int entries = size();
+        ObjectIterator<V> iterator(long wanted) {
+            int entries = executor == null ? 0 : size();
             if (entries >= 4096) {
                 int[] missing = null;
                 int dirty = 0;
@@ -548,7 +614,8 @@ public final class Int2ObjectConcurrentHashMap<V> extends Int2ObjectOpenHashMap<
                 }
                 if (page.keys.length != 0) cut[count++] = page;
             }
-            return new PageIterator(cut, count);
+            // Only classified snapshots accept a mask, and they have one linked stripe.
+            return new PageIterator(cut, count, wanted);
         }
 
         private void warm(int index) {
@@ -570,10 +637,10 @@ public final class Int2ObjectConcurrentHashMap<V> extends Int2ObjectOpenHashMap<
         private Page<V> capture(int index) {
             Page<V> page = pages.get(index);
             if (page != null) return page;
-            Int2ObjectOpenHashMap<V> stripe = segments[index];
+            Int2ObjectMap<V> stripe = segments[index];
             int[] keys = new int[stripe.size()];
             V[] values = (V[]) new Object[keys.length];
-            var entries = stripe.int2ObjectEntrySet().fastIterator();
+            var entries = Int2ObjectMaps.fastIterator(stripe);
             for (int i = 0; i < keys.length; i++) {
                 var entry = entries.next();
                 keys[i] = entry.getIntKey();
@@ -592,9 +659,22 @@ public final class Int2ObjectConcurrentHashMap<V> extends Int2ObjectOpenHashMap<
         private Page<V> last;
         private int lastOffset;
 
-        PageIterator(Page<V>[] cut, int count) {
+        private final long wanted;
+        private final long[] masks;
+
+        PageIterator(Page<V>[] cut, int count, long wanted) {
             this.cut = cut;
             this.count = count;
+            this.wanted = wanted;
+            masks = wanted == 0 || count == 0 ? null : cut[0].masks(shared.classifier);
+            if (masks != null) skipEmptyBlocks();
+        }
+
+        private void skipEmptyBlocks() {
+            int block = offset / Page.BLOCK;
+            while (block < masks.length && (masks[block] & wanted) == 0) block++;
+            if (block == masks.length) index = count;
+            else offset = block * Page.BLOCK;
         }
 
         @Override public boolean hasNext() { return index < count; }
@@ -606,6 +686,8 @@ public final class Int2ObjectConcurrentHashMap<V> extends Int2ObjectOpenHashMap<
             if (offset == last.keys.length) {
                 index++;
                 offset = 0;
+            } else if (masks != null && offset % Page.BLOCK == 0) {
+                skipEmptyBlocks();
             }
             return last.values[lastOffset];
         }
@@ -641,7 +723,7 @@ public final class Int2ObjectConcurrentHashMap<V> extends Int2ObjectOpenHashMap<
                 try {
                     // The fast iterator reuses its Entry. Copy both fields under
                     // this stripe's read lock, before advancing to the next key.
-                    var entries = segments[i].int2ObjectEntrySet().fastIterator();
+                    var entries = Int2ObjectMaps.fastIterator(segments[i]);
                     while (entries.hasNext()) {
                         var entry = entries.next();
                         int requiredSize = snapshotSize + 1;
@@ -685,7 +767,7 @@ public final class Int2ObjectConcurrentHashMap<V> extends Int2ObjectOpenHashMap<
         StampedLock lock = lock(seg);
         long stamp = lock.writeLock();
         try {
-            Int2ObjectOpenHashMap<V> segment = segments[seg];
+            Int2ObjectMap<V> segment = segments[seg];
             if (!segment.containsKey(key) || segment.get(key) != expectedValue) {
                 return false;
             }
@@ -755,7 +837,8 @@ public final class Int2ObjectConcurrentHashMap<V> extends Int2ObjectOpenHashMap<
 
     @Override
     public Int2ObjectOpenHashMap<V> clone() {
-        Int2ObjectConcurrentHashMap<V> c = new Int2ObjectConcurrentHashMap<>(size(), segmentCount);
+        Int2ObjectConcurrentHashMap<V> c = new Int2ObjectConcurrentHashMap<>(size(), segmentCount,
+                null, shared == null ? null : shared.classifier, segmentCount == 1);
         c.defaultReturnValue(defaultReturnValue());
         for (int i = 0; i < segmentCount; i++) {
             StampedLock lock = existingLock(i);
@@ -780,7 +863,8 @@ public final class Int2ObjectConcurrentHashMap<V> extends Int2ObjectOpenHashMap<
             long stamp = lock.writeLock();
             try {
                 int localN = n <= 0 ? segments[i].size() : Math.max(n / segmentCount, segments[i].size());
-                all &= segments[i].trim(localN);
+                all &= segments[i] instanceof Int2ObjectLinkedOpenHashMap<V> ordered
+                        ? ordered.trim(localN) : ((Int2ObjectOpenHashMap<V>) segments[i]).trim(localN);
             } finally { endWrite(i, lock, stamp); }
         }
         return all;

@@ -462,6 +462,11 @@ public final class ConcurrentList<E> extends AbstractList<E> {
         }
     }
 
+    /** True while this pin still describes the current published iteration order. */
+    public boolean isCurrentSnapshot(SnapshotIterator<?> pin) {
+        return iterationSnapshot == pin.snapshot;
+    }
+
     private Object[] snapshotForIteration() {
         if (size == 0) return EMPTY_ARRAY;
         Object[] snapshot = iterationSnapshot;
@@ -470,13 +475,14 @@ public final class ConcurrentList<E> extends AbstractList<E> {
         try {
             int s = size;
             if (s == 0) return EMPTY_ARRAY;
-            snapshot = iterationSnapshot;
-            if (snapshot == null) {
-                snapshot = Arrays.copyOf(array, s);
-                // While readers hold this lock, no writer can invalidate the copy.
-                iterationSnapshot = snapshot;
+            // A read stamp excludes mutation but not a second publisher. Give all
+            // readers of this generation the same pin for spatial page identity.
+            // No callbacks or other locks inside this private cold-fill section.
+            synchronized (lock) {
+                snapshot = iterationSnapshot;
+                if (snapshot == null) iterationSnapshot = snapshot = Arrays.copyOf(array, s);
+                return snapshot;
             }
-            return snapshot;
         } finally {
             lock.unlockRead(stamp);
         }
@@ -513,11 +519,24 @@ public final class ConcurrentList<E> extends AbstractList<E> {
         @Override public void clear() { throw new UnsupportedOperationException(); }
     }
 
-    private static final class SnapshotIterator<E> implements Iterator<E> {
+    /** A cursor and its original encounter order. Consumers may inspect the
+     * pinned sequence without copying or exposing its backing array. */
+    public static final class SnapshotIterator<E> implements Iterator<E> {
         private final Object[] snapshot;
         private final ConcurrentList<E> mutableSource;
         private int cursor;
         private int lastRet = -1;
+
+        /** The producer must never mutate the array after publication. */
+        public SnapshotIterator(Object[] frozen) {
+            this(frozen, null);
+        }
+
+        public boolean atReadOnlyStart() { return cursor == 0 && mutableSource == null; }
+        public int snapshotSize() { return snapshot.length; }
+        public boolean sameSnapshot(SnapshotIterator<?> other) { return snapshot == other.snapshot; }
+        @SuppressWarnings("unchecked")
+        public E at(int index) { return (E) snapshot[index]; }
 
         SnapshotIterator(Object[] snapshot, ConcurrentList<E> mutableSource) {
             this.snapshot = snapshot;

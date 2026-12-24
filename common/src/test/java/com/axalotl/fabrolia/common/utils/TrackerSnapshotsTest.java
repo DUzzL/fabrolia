@@ -27,6 +27,96 @@ final class TrackerSnapshotsTest {
     private static final long TIMEOUT_SECONDS = 5;
 
     @Test
+    void classifiedLimitsRespectVanillaInsertionOrderAcrossPagesAndReinsertion() {
+        java.util.function.ToLongFunction<Integer> classify = n -> n % 127 == 0 ? 1 : 2;
+        var actual = Int2ObjectConcurrentHashMap.withClassifiedSnapshots(classify);
+        var vanilla = new it.unimi.dsi.fastutil.ints.Int2ObjectLinkedOpenHashMap<Integer>();
+        for (int i = 0; i < 513; i++) {
+            int key = (i * 113) % 521;
+            Integer value = i;
+            actual.put(key, value);
+            vanilla.put(key, value);
+        }
+        var old = actual.candidates(classify, 1);
+        actual.remove(0);
+        vanilla.remove(0);
+        actual.put(0, Integer.valueOf(0));
+        vanilla.put(0, Integer.valueOf(0));
+        actual.put(113, Integer.valueOf(1270));
+        vanilla.put(113, Integer.valueOf(1270));
+        assertEquals(0, old.next());
+        assertEquals(new java.util.ArrayList<>(vanilla.values()), new java.util.ArrayList<>(actual.values()));
+        var hits = new java.util.ArrayList<Integer>();
+        actual.candidates(classify, 1).forEachRemaining(value -> {
+            if (classify.applyAsLong(value) == 1) hits.add(value);
+        });
+        assertEquals(java.util.List.of(1270, 127, 254, 381, 508, 0), hits);
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void deserializedLookupRetainsInsertionOrderWithoutItsClassifier() throws Exception {
+        var bytes = new java.io.ByteArrayOutputStream();
+        try (var out = new java.io.ObjectOutputStream(bytes)) {
+            out.writeObject(Int2ObjectConcurrentHashMap.<String>withClassifiedSnapshots(v -> 1L));
+        }
+        try (var in = new java.io.ObjectInputStream(new java.io.ByteArrayInputStream(bytes.toByteArray()))) {
+            var restored = (Int2ObjectConcurrentHashMap<String>) in.readObject();
+            restored.put(31, "first");
+            restored.put(0, "second");
+            restored.put(2, "third");
+            var order = java.util.List.of("first", "second", "third");
+            assertEquals(order, java.util.List.copyOf(restored.values()));
+            assertEquals(order, java.util.List.copyOf(restored.clone().values()));
+        }
+    }
+
+    @Test
+    void classificationFollowsPageIdentityNotSizeOrKeys() {
+        record Type(long bits) {}
+        java.util.function.ToLongFunction<Type> classify = Type::bits;
+        var map = Int2ObjectConcurrentHashMap.withClassifiedSnapshots(classify);
+        for (int i = 0; i < DENSE_SIZE; i++) map.put(i, new Type(1));
+        assertFalse(map.candidates(classify, 2).hasNext(), "all pages exclude this type");
+        assertValueOrder(map.values().iterator(), map.candidates(v -> 2, 2));
+
+        var match = new Type(2);
+        var unknown = new Type(-1);
+        map.put(1, match);
+        map.put(2, unknown);
+        map.put(3, null);
+        var old = map.candidates(classify, 2);
+        var previous = map.values().iterator();
+        var replacement = new Type(2);
+        map.put(1, replacement);
+        var added = new Type(2);
+        map.put(4, added);
+
+        int seen = 0;
+        while (previous.hasNext()) {
+            var value = previous.next();
+            if (value != null && value.bits() == 1) continue;
+            Type candidate;
+            do {
+                candidate = old.next();
+            } while (candidate != null && candidate.bits() == 1);
+            assertSame(value, candidate);
+            if (candidate == match) old.remove();
+            seen++;
+        }
+        assertEquals(3, seen);
+        while (old.hasNext()) assertEquals(1, old.next().bits());
+        assertSame(replacement, map.get(1));
+        var fresh = map.candidates(classify, 2);
+        var found = new java.util.ArrayList<Type>();
+        fresh.forEachRemaining(v -> { if (v != null && v.bits() == 2) found.add(v); });
+        assertEquals(2, found.size());
+        assertTrue(found.stream().anyMatch(v -> v == replacement));
+        assertTrue(found.stream().anyMatch(v -> v == added));
+        assertValueOrder(map.values().iterator(), map.candidates(classify, 0));
+    }
+
+    @Test
     void ownerRechecksPagesAfterHelperPrewarm() throws Exception {
         var requested = new CompletableFuture<Preparation>();
         var releaseOwner = new CountDownLatch(1);
@@ -123,9 +213,10 @@ final class TrackerSnapshotsTest {
         var captured = liveValues.iterator();
         var expectedCaptured = expected.values().iterator();
 
+        // EntityLookup may put a different entity at the same numeric ID.
         Object replaced = new Object();
-        expected.replace(first, replaced);
-        actual.replace(first, replaced);
+        expected.put(first, replaced);
+        actual.put(first, replaced);
         assertValueOrder(expected.values().iterator(), liveValues.iterator());
 
         Object computed = new Object();
@@ -250,7 +341,7 @@ final class TrackerSnapshotsTest {
         assertFalse(actualEntries.hasNext(), "fast iterator contains extra entries");
     }
 
-    private static void assertValueOrder(Iterator<Object> expected, Iterator<Object> actual) {
+    private static void assertValueOrder(Iterator<?> expected, Iterator<?> actual) {
         while (expected.hasNext()) {
             assertTrue(actual.hasNext(), "values iterator ended early");
             assertSame(expected.next(), actual.next());
