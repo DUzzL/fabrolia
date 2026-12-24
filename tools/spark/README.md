@@ -100,8 +100,12 @@ python3 sparkwin.py FILE subtree 'Region-Worker' 'ItemEntity.tick$mixinextras$wr
 python3 sparkwin.py FILE callers '^Server thread$' 'IslandCommands.mainClaim' 0-60 4
 python3 sparkwin.py FILE perwin '^Server thread$' 'MinecraftServer.autoSave'
 python3 frames.py A.sparkprofile B.sparkprofile        # fixed list of hot Fabrolia frames, ms/s and ms/tick
+python3 frames.py --crowd FILE                        # separate server and region-worker stacks for mob crowds
 ```
 
 Window indices `k` and their times come from the `## WINDOWS` table of the summary
-(or `perwin`). Values are ms per wall second summed over the matching threads
-(1000 = one core). Use `frames.py` to compare two runs (base jar vs candidate).
+(or `perwin`). Values are sampled milliseconds per wall second summed over the matching
+threads. A parked worker can contribute a full second without using a CPU core.
+Use `frames.py` to compare two runs. For `--crowd`, capture both `Server thread` and
+`Fabrolia-Region-Worker-*` and include sleeping threads. Don't add worker waits to MSPT:
+several workers can be waiting at the same time.
