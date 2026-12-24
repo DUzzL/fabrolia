@@ -91,8 +91,8 @@ class RiddenTreeLendFallbackTest {
         Thread waiter = new Thread(() -> { }, "test-parked-coordinator-" + owner.id);
         Object cmd = newNested("RoutedCmd",
                 new Class<?>[]{IslandCommands.Invocation.class, BooleanSupplier.class, nested("RoutedResult"),
-                        Runnable.class, long.class, IslandRegistry.PIsland.class, Thread.class},
-                inv, body, fut, null, 0L, owner, waiter);
+                        Runnable.class, long.class, boolean.class, IslandRegistry.PIsland.class, Thread.class},
+                inv, body, fut, null, 0L, false, owner, waiter);
         routed().add(cmd);
         queuedByTest.add(cmd);
         return inv;

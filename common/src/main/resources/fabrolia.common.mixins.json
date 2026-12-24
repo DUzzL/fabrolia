@@ -33,6 +33,7 @@
     "commands.PlayerListFunctionSnapshotMixin",
     "commands.RconClientCommandFenceMixin",
     "commands.RunFunctionMixin",
+    "commands.ScheduleCommandMixin",
     "commands.ServerFunctionLibraryMixin",
     "commands.ServerFunctionManagerMixin",
     "commands.ServerLevelFunctionPassMixin",

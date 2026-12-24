@@ -48,7 +48,9 @@ import net.minecraft.world.phys.Vec3;
  * vanilla's envelope (emit during tick T → select at T+1 → travel time). A
  * scheduled function runs at the head of the tick that the island enters next,
  * so its events carry that tick, as the scheduled ticks they cause do
- * ({@link LandingGate#delayBase}).
+ * ({@link LandingGate#delayBase}). A packet or a {@code #minecraft:tick} function
+ * comes before the tick of the unit it runs in: its events carry the tick before
+ * ({@link IslandClock#callBeforeTick}).
  *
  * <p>Residue healing lives in {@code VibrationSelectorMixin}: a pending stamp
  * STRICTLY AHEAD of a newly computed listener-domain stamp is unreachable in
@@ -103,11 +105,13 @@ public final class VibrationDomains {
         if (d == null) {
             // global lane / main-owned / mid-rebuild: those venues' getGameTime
             // is the wall counter.
-            return IslandClock.wallTime(level);
+            return IslandClock.delayBase(IslandClock.wallTime(level));
         }
         long now = domainNow(d.owner.logicalTick, d.unitGameTime);
-        if (!(Thread.currentThread() instanceof RegionWorkerThread w)) return LandingGate.delayBase(now);
-        // A packet at the head of the listener's own unit comes before that tick, which then selects it.
+        if (!(Thread.currentThread() instanceof RegionWorkerThread w)) {
+            return IslandClock.delayBase(LandingGate.delayBase(now));
+        }
+        // What the head of the listener's own unit does comes before that tick, which then selects it.
         return w.currentDomain == d ? now - IslandClock.beforeTick() : now;
     }
 

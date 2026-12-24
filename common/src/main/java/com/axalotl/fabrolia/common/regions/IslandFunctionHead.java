@@ -32,6 +32,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Predicate;
+import java.util.function.Supplier;
 
 /**
  * Per-tick datapack roots executed per ownership partition instead of on Main
@@ -186,8 +187,7 @@ public final class IslandFunctionHead {
         entityTicked((FunctionPassMark) player);
         FunctionPartition partition =
                 FunctionPartition.removedPlayer(player, RegionScheduler.mainClaimOwnerOf(player));
-        runPassOnMain(armed.plan(), armed.steps(), partition.open(NEXT_ISLAND_PASS.getAndIncrement(), false),
-                player.level().getServer());
+        runPassOnMain(armed.plan(), armed.steps(), openLate(partition), player.level().getServer());
     }
 
     /**
@@ -393,7 +393,7 @@ public final class IslandFunctionHead {
         if (steps.isEmpty()) return;
         MinecraftServer server = rs.level.getServer();
         FunctionPartition partition = FunctionPartition.island(rs, island, armed.resting());
-        FunctionPartition.Pass pass = partition.open(NEXT_ISLAND_PASS.getAndIncrement(), false);
+        FunctionPartition.Pass pass = openLate(partition);
         if (pass.isEmpty()) return;
         CommandSourceStack source = server.getFunctions().getGameLoopSender();
         // FIX11 c2 (review B1): one read-side hold for the whole pass. A command-state writer (an
@@ -417,6 +417,22 @@ public final class IslandFunctionHead {
         RegionScheduler.throwWorkerFailureIfAny();
     }
 
+    /** The pass of an island's head, of an entity tree that Main ticks or of a removed player. */
+    private static FunctionPartition.Pass openLate(FunctionPartition partition) {
+        FunctionPartition.Pass pass = partition.open(NEXT_ISLAND_PASS.getAndIncrement(), false);
+        pass.late = true;
+        return pass;
+    }
+
+    /**
+     * Runs {@code body}, a part of {@code step} (null: of none), with the game time vanilla has there: it runs
+     * the {@code #minecraft:tick} functions before the level advances it, and the timer queue's loops after that.
+     */
+    private static <R> R atItsTime(FunctionPartition.Pass pass, Step step, MinecraftServer server, Supplier<R> body) {
+        return pass.late && step != null && step.root().role() == FunctionPlan.Role.TICK
+                ? IslandClock.callBeforeTick(server, body) : body.get();
+    }
+
     /**
      * The first line of a pass that must run fenced on Main, with the state the remainder needs. {@code matches} is
      * null when only the rewards of the line before it send the pass there.
@@ -438,7 +454,7 @@ public final class IslandFunctionHead {
             if (step.root() == aborted) continue;
             List<List<Entity>> matches = null;
             try {
-                matches = partitionStep(step.line(), source, pass, server);
+                matches = atItsTime(pass, step, server, () -> partitionStep(step.line(), source, pass, server));
             } catch (RuntimeException failure) {
                 functionFailure(step.root(), failure);
                 aborted = step.root();
@@ -499,18 +515,23 @@ public final class IslandFunctionHead {
         ArrayList<Entity> outer = born;
         born = new ArrayList<>();
         try {
-            AdvancementBuffer.applyHere();
+            // The line before the first one here has granted them.
+            atItsTime(pass, from > 0 ? steps.get(from - 1) : null, server, () -> {
+                AdvancementBuffer.applyHere();
+                return null;
+            });
             pass.adopt(born);
             born.clear();
             for (int j = from; j < steps.size(); j++) {
                 Step step = steps.get(j);
                 if (step.root() == abortedRoot) continue;
+                FanOut members = j == from && firstMatches != null
+                        ? fixedFanOut(firstMatches, pass.partition.holdsRemoved()) : fanOutOf(pass);
                 try {
-                    if (j == from && firstMatches != null) {
-                        runLine(step.line(), source, fixedFanOut(firstMatches, pass.partition.holdsRemoved()));
-                    } else {
-                        runLine(step.line(), source, fanOutOf(pass));
-                    }
+                    atItsTime(pass, step, server, () -> {
+                        runLine(step.line(), source, members);
+                        return null;
+                    });
                 } catch (RuntimeException failure) {
                     functionFailure(step.root(), failure);
                     abortedRoot = step.root();
@@ -660,7 +681,7 @@ public final class IslandFunctionHead {
         // Cheap common case first: the island head already took every member.
         if (!treeOwed(root)) return;
         FunctionPartition partition = FunctionPartition.mainSyncTree(root, heldIsland);
-        FunctionPartition.Pass pass = partition.open(NEXT_ISLAND_PASS.getAndIncrement(), false);
+        FunctionPartition.Pass pass = openLate(partition);
         if (pass.isEmpty()) return;
         runPassOnMain(armed.plan(), armed.steps(), pass, server);
     }

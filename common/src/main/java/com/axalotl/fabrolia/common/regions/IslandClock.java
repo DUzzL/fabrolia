@@ -85,51 +85,134 @@ public final class IslandClock {
         return level.getGameTime();
     }
 
-    /** Island time of the routed island body Main is executing right now. */
-    private record RoutedOwnerTime(long time) {}
+    /**
+     * The tick of the routed island body Main is executing right now. {@code before}: what the body does belongs
+     * ahead of that tick, where vanilla still reads the tick before it ({@link #callBeforeTick}).
+     */
+    private record RoutedOwnerTime(long tick, boolean before) {
+        long time() {
+            return before ? tick - 1L : tick;
+        }
+    }
 
     private static final ThreadLocal<RoutedOwnerTime> ROUTED_OWNER_TIME = new ThreadLocal<>();
+
+    /** {@link #callWithRoutedOwnerTime(long, boolean, java.util.function.BooleanSupplier)} for a body in the tick. */
+    public static boolean callWithRoutedOwnerTime(long ownerTime,
+                                                  java.util.function.BooleanSupplier body) {
+        return callWithRoutedOwnerTime(ownerTime, false, body);
+    }
 
     /**
      * Runs a routed island body (command block or escalated function line) on
      * physical Main with {@code ownerTime} bound as the routing island's clock:
      * the L value ({@link #contextTime()}) the island coordinator read when it
      * routed the body and parked. -1 (the router read W) binds nothing.
+     * {@code before}: it routed it from the head of its unit ({@link #beforeTick()}).
      *
-     * <p>The binding is NOT a second {@link #contextTime()}: Main keeps W for
-     * every world effect of the body (scheduled-tick rebase, entity timer
-     * bases, the W-ticked TimerQueue of {@code schedule}, the world border),
-     * which all resolve the caller clock from the thread. Only the readers
-     * that vanilla evaluates in the block's own tick read the binding through
-     * {@link #routedOwnerTime()}: {@code BaseCommandBlock.performCommand}'s
-     * once-per-tick guard and {@code time query gametime}. Deliberate
-     * boundary: inside a routed island body {@code time query gametime}
-     * answers the island clock L while {@code schedule} still queues in W,
-     * as on an island head.
+     * <p>The binding is NOT a second {@link #contextTime()}: Main's
+     * {@code getGameTime()} stays W, and what the body writes into a clock is
+     * converted from there (scheduled-tick rebase, vibrations, entity timer
+     * bases, the world border). Only the readers that vanilla evaluates in the
+     * block's own tick read the binding: {@code BaseCommandBlock.performCommand}'s
+     * once-per-tick guard, {@code time query gametime} and {@code schedule}
+     * ({@link #scheduleBase}).
      */
-    public static boolean callWithRoutedOwnerTime(long ownerTime,
+    public static boolean callWithRoutedOwnerTime(long ownerTime, boolean before,
                                                   java.util.function.BooleanSupplier body) {
         if (ownerTime < 0L) {
             return body.getAsBoolean();
         }
         RoutedOwnerTime previous = ROUTED_OWNER_TIME.get();
-        ROUTED_OWNER_TIME.set(new RoutedOwnerTime(ownerTime));
+        ROUTED_OWNER_TIME.set(new RoutedOwnerTime(ownerTime, before));
         try {
             return body.getAsBoolean();
         } finally {
-            if (previous == null) {
-                ROUTED_OWNER_TIME.remove();
-            } else {
-                ROUTED_OWNER_TIME.set(previous);
-            }
+            restoreRouted(previous);
         }
     }
 
-    /** The routing island's clock bound by {@link #callWithRoutedOwnerTime}
-     *  on this thread, or -1 outside a routed island body. */
+    private static void restoreRouted(RoutedOwnerTime previous) {
+        if (previous == null) {
+            ROUTED_OWNER_TIME.remove();
+        } else {
+            ROUTED_OWNER_TIME.set(previous);
+        }
+    }
+
+    /** What {@code getGameTime()} answered the routing island where it routed the body of
+     *  {@link #callWithRoutedOwnerTime}, or -1 outside a routed island body. */
     public static long routedOwnerTime() {
         RoutedOwnerTime bound = ROUTED_OWNER_TIME.get();
-        return bound != null ? bound.time : -1L;
+        return bound != null ? bound.time() : -1L;
+    }
+
+    /** The tick of that island's unit, or -1: one more than {@link #routedOwnerTime()} for a body ahead of the tick. */
+    static long routedOwnerTick() {
+        RoutedOwnerTime bound = ROUTED_OWNER_TIME.get();
+        return bound != null ? bound.tick : -1L;
+    }
+
+    /**
+     * Runs what vanilla does before the level ticks although this thread is in that tick already: the
+     * {@code #minecraft:tick} functions that an island runs at the head of its unit, and Main for the entities it
+     * ticks itself. Vanilla has not advanced its game time there yet, so {@code getGameTime()} answers the tick
+     * before, and the delays that the body starts count from it. On Main, whose {@code getGameTime()} stays W, that
+     * holds for what {@link #callWithRoutedOwnerTime} names: for the tick of the island that routed the body in
+     * progress, else for Main's.
+     */
+    static <R> R callBeforeTick(net.minecraft.server.MinecraftServer server,
+                                java.util.function.Supplier<R> body) {
+        if (Thread.currentThread() instanceof RegionWorkerThread w) {
+            boolean outer = w.beforeLevelTick;
+            w.beforeLevelTick = true;
+            try {
+                return body.get();
+            } finally {
+                w.beforeLevelTick = outer;
+            }
+        }
+        RoutedOwnerTime outer = ROUTED_OWNER_TIME.get();
+        ROUTED_OWNER_TIME.set(new RoutedOwnerTime(outer != null ? outer.tick : wallTime(server.overworld()), true));
+        try {
+            return body.get();
+        } finally {
+            restoreRouted(outer);
+        }
+    }
+
+    /** Whether Main runs something that belongs ahead of the tick it is in ({@link #callBeforeTick}). */
+    static boolean mainBeforeTick() {
+        RoutedOwnerTime bound = ROUTED_OWNER_TIME.get();
+        return bound != null && bound.before;
+    }
+
+    /**
+     * The tick from which a delay counts that Main writes into a timeline which is at {@code now}: that one, or for
+     * a body that belongs ahead of its tick the tick before it. A timeline that is not there yet counts from its own
+     * tick, and so does one that runs on another clock.
+     */
+    static long delayBase(long now) {
+        RoutedOwnerTime bound = ROUTED_OWNER_TIME.get();
+        if (bound == null || !bound.before) return now;
+        long past = now - bound.time();
+        return past > 0L && past < MainClock.OVERLOAD_LAG ? bound.time() : now;
+    }
+
+    /**
+     * The game time from which {@code schedule} counts {@code delay} on Main, which is at {@code wall}. The timer
+     * queue runs on Main's clock, but a command of an island counts from the tick that the island runs it in, as
+     * vanilla does: an island that is a tick behind has caught up when the function is due. The next run of the
+     * queue is the earliest there is (vanilla's queue does not forget the id of an event it runs late). An
+     * overloaded island stays behind, and one that is ahead of Main has a clock of its own: both count from Main's
+     * time.
+     */
+    public static long scheduleBase(long wall, int delay) {
+        RoutedOwnerTime bound = ROUTED_OWNER_TIME.get();
+        if (bound == null) return wall;
+        long behind = wall - bound.tick;
+        if (behind < 0L || behind >= MainClock.OVERLOAD_LAG) return wall;
+        return Math.max(bound.time(), wall + 1L - delay);
     }
 
     /** Island-local game time for the current execution context, or -1 when
@@ -149,10 +232,10 @@ public final class IslandClock {
     }
 
     /**
-     * 1 while this worker handles a packet at the head of its unit, else 0. Vanilla handles packets
-     * before the level advances its game time, so they still read the tick before: a tick they
-     * schedule with delay 1 is due in the tick that follows at once. A conversion into the clock of
-     * another timeline has to count from the unit's own tick, so it adds this.
+     * 1 while this worker handles a packet or runs a {@code #minecraft:tick} function at the head of its
+     * unit, else 0. Vanilla does both before the level advances its game time, so they still read the tick
+     * before: a tick they schedule with delay 1 is due in the tick that follows at once. A conversion into
+     * the clock of another timeline has to count from the unit's own tick, so it adds this.
      */
     static long beforeTick() {
         return Thread.currentThread() instanceof RegionWorkerThread w && w.beforeLevelTick ? 1L : 0L;

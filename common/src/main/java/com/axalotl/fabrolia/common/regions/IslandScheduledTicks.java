@@ -316,14 +316,17 @@ public final class IslandScheduledTicks {
             LevelTicksIslandAccess<T> source, LevelTicksIslandAccess<T> target,
             ClockStamp caller, long island, ScheduledTick<T> tick) {
         // Generations of one island id share a timeline.
-        if (source == target && caller.island == island) return tick;
+        if (source == target && caller.island == island
+                && (island != FabroliaTickDomain.WALL || !IslandClock.mainBeforeTick())) return tick;
         long sourceNow = source.fabrolia$clockNow(island);
         long callerNow;
         if (caller.island == FabroliaTickDomain.WALL) {
             callerNow = target.fabrolia$clockNow(FabroliaTickDomain.WALL);
-            // What a scheduled function writes counts from the island's next unit on (rebaseScheduledTick with
-            // LandingGate.delayBase). Read from there as well: a copied tick stays due in the tick of its source.
+            // What a scheduled function writes counts from the island's next unit on, and what belongs ahead of
+            // the tick from the tick before it (rebaseScheduledTick with the two delayBase). Read from there as
+            // well: a copied tick stays due in the tick of its source.
             if (island != FabroliaTickDomain.WALL) sourceNow = LandingGate.delayBase(sourceNow);
+            sourceNow = IslandClock.delayBase(sourceNow);
         } else {
             callerNow = IslandClock.contextTime();
         }

@@ -438,6 +438,28 @@ class TickDomainsProductionPathTest {
                 "main-thread trigger must be re-expressed on the container's island clock");
     }
 
+    /** Vanilla runs the tick functions with the game time of the tick before: a delay of 2 ends in the next tick. */
+    @Test
+    void aBlockTickOfATickFunctionCountsFromTheTickBefore() throws Exception {
+        ScheduledTick<String> tick = new ScheduledTick<>("repeater",
+                new BlockPos(16, 64, 16), 1_002L, TickPriority.HIGH, 12);  // wall + 2
+        for (long tag : new long[]{101, FabroliaTickDomain.WALL}) {
+            wireRebaseFixture(tag);
+            long now = tag == 101 ? 50_000L : 1_000L;
+            ScheduledTick<String>[] out = new ScheduledTick[2];
+            IslandClock.callWithRoutedOwnerTime(now, () -> {
+                out[0] = IslandCommands.rebaseScheduledTick(scheduler, tick);
+                return true;
+            });
+            IslandClock.callWithRoutedOwnerTime(now, true, () -> {
+                out[1] = IslandCommands.rebaseScheduledTick(scheduler, tick);
+                return true;
+            });
+            assertEquals(now + 2, out[0].triggerTick(), "a command block in the tick");
+            assertEquals(new ScheduledTick<>("repeater", tick.pos(), now + 1, TickPriority.HIGH, 12), out[1]);
+        }
+    }
+
     @Test
     void consumerHealPublishesBothRefreshedIndexesInsideThePairLock() throws Exception {
         String source = Files.readString(Path.of("src/main/java/com/axalotl/fabrolia/"

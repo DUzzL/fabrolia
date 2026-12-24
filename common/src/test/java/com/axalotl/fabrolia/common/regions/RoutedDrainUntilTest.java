@@ -43,7 +43,7 @@ class RoutedDrainUntilTest {
         Class<?> cmd = Class.forName(IslandCommands.class.getName() + "$RoutedCmd");
         Class<?> result = Class.forName(IslandCommands.class.getName() + "$RoutedResult");
         routedCmd = cmd.getDeclaredConstructor(IslandCommands.Invocation.class, BooleanSupplier.class, result,
-                Runnable.class, long.class, IslandRegistry.PIsland.class, Thread.class);
+                Runnable.class, long.class, boolean.class, IslandRegistry.PIsland.class, Thread.class);
         routedCmd.setAccessible(true);
         routedResult = result.getDeclaredConstructor();
         routedResult.setAccessible(true);
@@ -67,7 +67,7 @@ class RoutedDrainUntilTest {
             while (System.nanoTime() < end) Thread.onSpinWait();
             return true;
         };
-        Object cmd = routedCmd.newInstance(inv, body, fut, (Runnable) () -> { }, -1L, null, null);
+        Object cmd = routedCmd.newInstance(inv, body, fut, (Runnable) () -> { }, -1L, false, null, null);
         routed.add(cmd);
         return fut;
     }
@@ -113,7 +113,8 @@ class RoutedDrainUntilTest {
                     ran.add("done " + island.id);
                     return true;
                 };
-                routed.add(routedCmd.newInstance(inv, body, routedResult.newInstance(), null, 0L, island, waiter));
+                routed.add(routedCmd.newInstance(inv, body, routedResult.newInstance(), null, 0L, false,
+                        island, waiter));
             }
             IslandCommands.drainRoutedBatch();
             assertEquals(List.of("run 601", "run 602", "done 602", "done 601"), ran);

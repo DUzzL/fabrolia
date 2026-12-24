@@ -289,6 +289,43 @@ class FunctionPartitionedExecutionTest {
         assertEquals(2, w.scoreboard.getOrCreatePlayerScore(w.markers.get(1), w.objective("a")).get());
     }
 
+    /** An island runs both at the head of its unit; vanilla runs the tag before its game time moves, the timers after. */
+    @Test
+    void aTickFunctionReadsTheTickBeforeAndALoopTheTickItself() throws Exception {
+        World w = new World(1);
+        List<Entity> island = new ArrayList<>(w.markers);
+        List<Long> times = new ArrayList<>();
+        onTag(w, island, () -> times.add(IslandClock.gameTime()));
+        FunctionPlan plan = new FunctionPlanFixture()
+                .function("pack:tick", "execute as @e[type=marker] run tag @s add big")
+                .function("pack:loop", "execute as @e[type=marker] run tag @s add big", "schedule function pack:loop 1t")
+                .tag("minecraft:tick", "pack:tick").plan();
+        FunctionAnalyzer.activateInitial(FunctionAnalyzer.emptyPrepared(), plan);
+        FunctionPlan.RootPlan tick = plan.tickRoots.getFirst();
+        FunctionPlan.RootPlan loop = plan.partitionedLoop(Identifier.parse("pack:loop"));
+        List<IslandFunctionHead.Step> steps = List.of(new IslandFunctionHead.Step(tick, tick.lines().getFirst()),
+                new IslandFunctionHead.Step(loop, loop.lines().getFirst()));
+        EpochDomain domain = new EpochDomain();
+        domain.unitGameTime = 200L;
+        for (boolean late : new boolean[]{true, false}) {
+            FunctionPartition.Pass pass = new ListPartition(island, new HashMap<>()).open(1, false);
+            pass.late = late;
+            Throwable[] failure = new Throwable[1];
+            RegionWorkerThread worker = new RegionWorkerThread(() -> {
+                ((RegionWorkerThread) Thread.currentThread()).currentDomain = domain;
+                try {
+                    assertNull(IslandFunctionHead.runPassLines(plan, steps, w.root(), pass, w.server));
+                } catch (Throwable thrown) {
+                    failure[0] = thrown;
+                }
+            }, "function-clock-test");
+            worker.start();
+            worker.join(10_000L);
+            assertNull(failure[0]);
+        }
+        assertEquals(List.of(199L, 200L, 200L, 200L), times, "Main's own pass stands where vanilla has it");
+    }
+
     /** Puts a marker first that runs {@code event} when it gets a tag. */
     private static void onTag(World w, List<Entity> island, Runnable event) {
         Entity marker = new net.minecraft.world.entity.Marker(EntityTypes.MARKER, w.level) {

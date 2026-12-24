@@ -13,12 +13,11 @@ import org.spongepowered.asm.mixin.injection.At;
  * an escalated function line that executes on Main for an island) answers the
  * routing island's clock L, as the same command does when it runs inline on
  * the island: consecutive executions of one block differ by exactly one island
- * tick, like vanilla's per-tick delta. Outside a routed island body the read is
- * vanilla (Main: W; island worker: L via the getGameTime redirect).
- *
- * <p>Deliberate boundary, same as on an island head: {@code schedule} still
- * queues on the W-ticked server TimerQueue, so a datapack that compares a
- * stored gametime with a scheduled callback's gametime compares L with W.
+ * tick, like vanilla's per-tick delta. A {@code #minecraft:tick} function, which
+ * vanilla runs before it advances the game time, answers the tick before.
+ * Outside a routed island body the read is vanilla (Main: W; island worker: L
+ * via the getGameTime redirect). {@code schedule} counts from the same tick
+ * ({@link ScheduleCommandMixin}).
  */
 @Mixin(TimeCommand.class)
 public abstract class TimeCommandMixin {

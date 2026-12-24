@@ -128,8 +128,8 @@ Core concepts and the classes that own them:
 - **Global lane**: `RegionizedServer.globalDomain`, i.e. gap and unpopulated regions. Main dispatches it once per level tick and waits only for this lane. Do not confuse it with the pool queues in `RegionWorkerPool` (`unitTasks`, `globalTasks`, `mainSafeTasks`, `mainOnlyTasks`; workers never poll `mainOnlyTasks`).
 - **Clocks**:
   - **W** = world/day time: global and real-time anchored. Read with `IslandClock.wallTime` (`RawGameTime`).
-  - **L** = island logical tick: `PIsland.logicalTick` / `EpochDomain.unitGameTime`. `PrimaryLevelDataMixin` serves it from `getGameTime()` via `IslandClock.gameTime()`: `contextTime()`, but one less while a player packet of the unit head is handled (vanilla handles packets before its clock moves). Code that dates something in unit ticks during such a packet adds or subtracts `IslandClock.beforeTick()`.
-  - A routed island body (command block, escalated function line, enchantment `run_function` body) runs on Main and keeps W for its world effects; only vanilla's once-per-tick command-block guard and `time query gametime` read the routing island's L, bound by `IslandClock.callWithRoutedOwnerTime` (`BaseCommandBlockMixin`, `TimeCommandMixin`). `schedule` stays on the W-ticked TimerQueue; a per-tick root line that writes it keeps its root Main-resident (`FunctionPlanner`), so the line runs once per W tick as the queue's `(id, time)` dedupe assumes.
+  - **L** = island logical tick: `PIsland.logicalTick` / `EpochDomain.unitGameTime`. `PrimaryLevelDataMixin` serves it from `getGameTime()` via `IslandClock.gameTime()`: `contextTime()`, but one less while a player packet or a `#minecraft:tick` function of the unit head runs (vanilla does both before its clock moves; the loops of the timer queue come after that). Code that dates something in unit ticks there adds or subtracts `IslandClock.beforeTick()`.
+  - A routed island body (command block, escalated function line, enchantment `run_function` body) runs on Main and keeps W for its world effects, which are converted into the clock of what they touch; only vanilla's once-per-tick command-block guard, `time query gametime` and `schedule` read the routing island's L, bound by `IslandClock.callWithRoutedOwnerTime` (`BaseCommandBlockMixin`, `TimeCommandMixin`, `ScheduleCommandMixin`). The binding also says that a body comes from ahead of its tick (a packet, a `#minecraft:tick` line; Main uses `IslandClock.callBeforeTick` for the functions of the entities it ticks): the conversions then count from the tick before (`IslandClock.delayBase`). The TimerQueue itself ticks in W; a per-tick root line that writes it keeps its root Main-resident (`FunctionPlanner`), so the line runs once per W tick as the queue's `(id, time)` dedupe assumes.
   - **G** = `server.getTickCount()`, for infrastructure only.
   - Main's game time bounds L (`C/regions/MainClock.java`, `IslandTickUnit.catchUp`;
     `-Dfabrolia.islandClock.main=false` restores the older wall-clock catch-up rule within
@@ -552,11 +552,13 @@ Key files in `C/regions/`, grouped by topic. Each name is `C/regions/<Name>.java
   (`PlayerObservation`); a message with a `selector`, `score` or `nbt` component is ordered like any
   command that observes a player.
 - `schedule` inside a routed island body (command block, enchantment `run_function`, a
-  function they call) computes its trigger time in W, and the TimerQueue dedupes `(id, time)`.
-  When Main drains two island ticks of the same body within one W tick (Main tick jitter,
-  island rate or sprint), `append` keeps one event and a `replace` that vanilla keeps
-  postponing can fire. Exact parity needs a timer queue in island time; per-tick datapack
-  roots avoid it by staying Main-resident.
+  function they call) counts from the island's tick, but its event is due no earlier than the
+  TimerQueue's next run, and the queue dedupes `(id, time)`. When Main drains two island ticks
+  of the same body within one W tick and the delay is no longer than the island's lag,
+  `append` keeps one event and a `replace` that vanilla keeps postponing can fire. An island
+  that is overloaded (`MainClock.OVERLOAD_LAG`) or runs on its own clock (rate, sprint) counts
+  from W, with the same effect for any delay. Exact parity needs a timer queue in island time;
+  per-tick datapack roots avoid it by staying Main-resident.
 - The vanilla watchdog measures the tick schedule's backlog, not one tick: with Main below
   about 4 TPS for over a minute it kills the server.
 - Cross-dimension coupling (`CrossDimLinks`, on by default) links an Overworld and a

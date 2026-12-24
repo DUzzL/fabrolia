@@ -543,6 +543,19 @@ class ScheduledTickSliceRegistryTest {
                 gate.endTimerTick(1_000L);
                 LandingGate.uninstall(gate);
             }
+
+            // A tick function of an island copies ahead of that tick. What it copies stays due when it was.
+            source.containers.put(ChunkPos.pack(3, 0), wallTarget);
+            for (TestLevelTicks<String> to : List.of(target, source)) {
+                wallTarget.removeIf(t -> true);
+                IslandClock.callWithRoutedOwnerTime(1_000L, true, () -> {
+                    IslandScheduledTicks.copyCollectedAreaFrom(to, source,
+                            new BoundingBox(16, 0, 0, 31, 255, 15), new Vec3i(32, 0, 0));
+                    return true;
+                });
+                assertEquals(List.of("wall 1007"),
+                        wallTarget.getAll().map(t -> t.type() + " " + t.triggerTick()).toList());
+            }
         } finally {
             perLevel.remove(level);
             active.set(null, oldActive);

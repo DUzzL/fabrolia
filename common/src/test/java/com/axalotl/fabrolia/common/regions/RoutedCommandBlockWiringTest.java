@@ -63,14 +63,15 @@ class RoutedCommandBlockWiringTest {
         String park = section(commands, "private static boolean routeAndPark",
                 "private static boolean parkCommandWaiterForGlobalFence");
         int capture = park.indexOf("long ownerTime = IslandClock.contextTime();");
-        int command = park.indexOf("RoutedCmd command = new RoutedCmd(inv, body, fut, null, ownerTime,");
+        int command = park.indexOf(
+                "RoutedCmd command = new RoutedCmd(inv, body, fut, null, ownerTime, IslandClock.beforeTick() != 0L,");
         int publish = park.indexOf("ROUTED.add(command);");
         assertTrue(capture >= 0 && command > capture && publish > command,
                 "the coordinator captures the clock its inline bodies read before publishing");
         String execute = section(commands, "private static void execute(RoutedCmd rc)",
                 "private static Throwable failAcceptedRouted");
         assertTrue(execute.contains(
-                        "rc.inv.result = IslandClock.callWithRoutedOwnerTime(rc.ownerTime, rc.body) ? 1 : 0;"),
+                        "rc.inv.result = IslandClock.callWithRoutedOwnerTime(rc.ownerTime, rc.beforeTick, rc.body) ? 1 : 0;"),
                 "Main binds the routing island's clock around exactly the routed body");
         assertEquals(1, TestSources.occurrences(commands, "rc.body.getAsBoolean()") + TestSources.occurrences(commands, "rc.body)"),
                 "the routed body has a single entry point");
@@ -96,7 +97,16 @@ class RoutedCommandBlockWiringTest {
         assertTrue(TestSources.resourceOrThrow("fabrolia.common.mixins.json").contains("\"commands.TimeCommandMixin\""),
                 "the gametime query mixin is registered for both loaders");
 
-        // W stays W: schedule (W-ticked TimerQueue) and worldborder (global) are not wrapped.
+        String schedule = TestSources.fabroliaSourceOrThrow("common/mixin/commands/ScheduleCommandMixin.java");
+        assertTrue(schedule.contains("@ModifyExpressionValue(method = \"schedule\"")
+                        && schedule.contains("target = \"Lnet/minecraft/server/level/ServerLevel;getGameTime()J\"")
+                        && schedule.contains("require = 1, allow = 1")
+                        && schedule.contains("return IslandClock.scheduleBase(wall, delay);"),
+                "`schedule` counts from the routed island clock");
+        assertTrue(TestSources.resourceOrThrow("fabrolia.common.mixins.json").contains("\"commands.ScheduleCommandMixin\""),
+                "the schedule mixin is registered for both loaders");
+
+        // W stays W: worldborder (global) is not wrapped.
         String clock = TestSources.fabroliaSourceOrThrow("common/regions/IslandClock.java");
         String contextTime = section(clock, "public static long contextTime()", "\n    }\n");
         assertFalse(contextTime.contains("routedOwnerTime") || contextTime.contains("ROUTED_OWNER_TIME"),
@@ -107,6 +117,7 @@ class RoutedCommandBlockWiringTest {
     void vanillaReadsTheWrappedGameTimeExactlyWhereThePinsExpect() throws Exception {
         assertEquals(2, gameTimeReads("net/minecraft/world/level/BaseCommandBlock", "performCommand"));
         assertEquals(1, gameTimeReads("net/minecraft/server/commands/TimeCommand", "queryGameTime"));
+        assertEquals(1, gameTimeReads("net/minecraft/server/commands/ScheduleCommand", "schedule"));
     }
 
     private static int gameTimeReads(String owner, String method) throws Exception {

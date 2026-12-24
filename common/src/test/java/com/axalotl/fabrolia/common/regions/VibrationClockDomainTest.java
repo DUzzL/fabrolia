@@ -152,6 +152,10 @@ class VibrationClockDomainTest {
 
             domain.unitGameTime = 301;
             assertEquals(301, VibrationDomains.listenerStamp(f.level, sensor), "a command block whose unit waits for Main");
+            IslandClock.callWithRoutedOwnerTime(301, true, () -> {
+                assertEquals(300, VibrationDomains.listenerStamp(f.level, sensor), "a tick function whose unit waits for Main");
+                return true;
+            });
             assertEquals(301, onWorker(domain, false, f.level, sensor), "the island's own unit");
             assertEquals(300, onWorker(domain, true, f.level, sensor), "a packet at the head of that unit");
         } finally {

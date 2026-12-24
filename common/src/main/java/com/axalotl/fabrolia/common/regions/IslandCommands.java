@@ -666,7 +666,8 @@ public final class IslandCommands {
         // every second execution whenever Main drained two island ticks of
         // the same block within one W tick (sprint, rate, Main jitter).
         long ownerTime = IslandClock.contextTime();
-        RoutedCmd command = new RoutedCmd(inv, body, fut, null, ownerTime, owner, Thread.currentThread());
+        RoutedCmd command = new RoutedCmd(inv, body, fut, null, ownerTime, IslandClock.beforeTick() != 0L,
+                owner, Thread.currentThread());
         long w0;
         try {
             // Main can take the receipt as soon as it is queued, even if scheduling
@@ -997,7 +998,8 @@ public final class IslandCommands {
                 ctxId = cd.owner.id;
             }
         }
-        if (tagId == ctxId) {
+        // Main can also run what belongs ahead of the tick it is in: that counts from the tick before.
+        if (tagId == ctxId && (ctxId >= 0 || !rs.asyncActive || !IslandClock.mainBeforeTick())) {
             return tick;
         }
         if (!rs.asyncActive) {
@@ -1018,7 +1020,7 @@ public final class IslandCommands {
             }
             return tick;
         }
-        long tagNow = TickDomains.resolveNow(rs.level, c);
+        long tagNow = IslandClock.delayBase(TickDomains.resolveNow(rs.level, c));
         long ctxNow = rs.level.getGameTime() + IslandClock.beforeTick();  // redirected = caller clock
         long delta = tagNow - ctxNow;
         if (delta == 0) {
@@ -1085,12 +1087,12 @@ public final class IslandCommands {
      * {@code Scoreboard.forAllObjectives} on every player tick.
      */
     private record RoutedCmd(Invocation inv, BooleanSupplier body, RoutedResult fut,
-                             Runnable trackedBody, long ownerTime,
+                             Runnable trackedBody, long ownerTime, boolean beforeTick,
                              IslandRegistry.PIsland owner, Thread waiter) {
         /** A Main-side receipt or a body without a parked island waiter: never leased. */
         RoutedCmd(Invocation inv, BooleanSupplier body, RoutedResult fut,
                   Runnable trackedBody, long ownerTime) {
-            this(inv, body, fut, trackedBody, ownerTime, null, null);
+            this(inv, body, fut, trackedBody, ownerTime, false, null, null);
         }
     }
 
@@ -1853,7 +1855,7 @@ public final class IslandCommands {
         // A packet can pump the command it is waiting for. Its block journal does not own that body.
         var packet = MainPacketBlockCorrections.suspend();
         try {
-            rc.inv.result = IslandClock.callWithRoutedOwnerTime(rc.ownerTime, rc.body) ? 1 : 0;
+            rc.inv.result = IslandClock.callWithRoutedOwnerTime(rc.ownerTime, rc.beforeTick, rc.body) ? 1 : 0;
         } catch (Throwable t) {
             Throwable failure = publishFatalPreserving(t);
             rc.inv.failure = failure;
@@ -2201,7 +2203,7 @@ public final class IslandCommands {
         var worker = (RegionWorkerThread) Thread.currentThread();
         RoutedResult fut = new RoutedResult();
         RoutedCmd command = new RoutedCmd(inv, body, fut, null, IslandClock.contextTime(),
-                owner, worker);
+                IslandClock.beforeTick() != 0L, owner, worker);
         // Publish the park before the slot CAS. The lease belongs to the unit,
         // not its original carrier; every post lends its current physical claims.
         worker.parkedCommandFence = lease.frame;

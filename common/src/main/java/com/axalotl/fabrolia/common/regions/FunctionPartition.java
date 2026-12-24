@@ -90,6 +90,8 @@ public abstract class FunctionPartition {
         final List<ServerPlayer> players;
         /** Lines of it ran under the fence: they may have moved members away and brought new ones. */
         boolean fenced;
+        /** Opened in a tick that runs already, where vanilla has run the tick functions before it. */
+        boolean late;
 
         Pass(FunctionPartition partition, long id, List<Entity> entities, List<ServerPlayer> players) {
             this.partition = partition;

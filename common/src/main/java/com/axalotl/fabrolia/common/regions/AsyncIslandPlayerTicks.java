@@ -3567,7 +3567,7 @@ public final class AsyncIslandPlayerTicks {
                 || physicalMain(player) != MinecraftThreadCheck.YES) return;
         PlayerState state = access.fabrolia$asyncIslandPlayerState();
         if (state == null) return;
-        long routed = IslandClock.routedOwnerTime();
+        long routed = IslandClock.routedOwnerTick();
         synchronized (state) {
             if (state.activeMainEntityFallback != null && state.mainEntityFallbackAdmitted) return;
             long l = routed != -1L ? routed : unitOrMainTick();
