@@ -1,19 +1,31 @@
 package com.axalotl.fabrolia.common.regions;
 
+import com.axalotl.fabrolia.common.regions.crowd.CrowdPoiAcquisition;
 import com.axalotl.fabrolia.common.utils.PoiStripes;
 import com.axalotl.fabrolia.common.utils.FabroliaPoiLoadGate;
 import com.axalotl.fabrolia.common.utils.PoiChunkLoadFence;
 import com.axalotl.fabrolia.common.utils.PoiSectionReadSnapshot;
 import it.unimi.dsi.fastutil.shorts.Short2ObjectOpenHashMap;
+import net.minecraft.SharedConstants;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.GlobalPos;
 import net.minecraft.core.Holder;
 import net.minecraft.core.SectionPos;
+import net.minecraft.server.Bootstrap;
+import net.minecraft.util.RandomSource;
+import net.minecraft.world.entity.LivingEntity;
+import net.minecraft.world.entity.ai.Brain;
+import net.minecraft.world.entity.ai.memory.MemoryMap;
+import net.minecraft.world.entity.ai.memory.MemoryModuleType;
 import net.minecraft.world.entity.ai.village.poi.PoiRecord;
 import net.minecraft.world.entity.ai.village.poi.PoiType;
 import net.minecraft.world.level.ChunkPos;
+import net.minecraft.world.level.Level;
+import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
+import java.util.List;
 import java.util.Optional;
 import java.util.Set;
 import java.util.Map;
@@ -45,6 +57,17 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  */
 @Timeout(30)
 class PoiTakeTicketAtomicityTest {
+
+    @BeforeAll
+    static void bootstrap() {
+        SharedConstants.tryDetectVersion();
+        Bootstrap.bootStrap();
+    }
+
+    private static Brain<LivingEntity> jobSiteBrain() {
+        return new Brain<>(List.of(MemoryModuleType.JOB_SITE, MemoryModuleType.POTENTIAL_JOB_SITE),
+                List.of(), List.of(), MemoryMap.EMPTY, RandomSource.create(1)) {};
+    }
 
     private static PoiRecord oneBed(BlockPos pos) {
         // maxTickets = 1: a bed. No registries needed — PoiType is a plain record.
@@ -93,6 +116,50 @@ class PoiTakeTicketAtomicityTest {
         assertTrue(PoiStripes.takeTicketAtomically(storage, record).isEmpty(),
                 "a full POI must not be handed out — this is the discarded-boolean bug");
         assertEquals(0, record.getFreeTickets());
+    }
+
+    @Test
+    void jobSiteYieldedAfterSearchIsNotOverwrittenByASecondTicket() {
+        PoiRecord candidate = oneBed(new BlockPos(2, 64, 0));
+        Store storage = new Store(candidate);
+        Brain<LivingEntity> brain = jobSiteBrain();
+        var potential = MemoryModuleType.POTENTIAL_JOB_SITE;
+        PoiRecord transferred = oneBed(new BlockPos(5, 64, 0));
+        GlobalPos yielded = GlobalPos.of(Level.OVERWORLD, transferred.getPos());
+        assertEquals(Optional.of(transferred.getPos()), PoiStripes.takeTicketAtomically(new Store(transferred), transferred));
+
+        // YieldJobSite transferred the existing ticket after this villager chose a candidate.
+        brain.setMemory(potential, yielded);
+        assertFalse(CrowdPoiAcquisition.commit(brain, potential, storage, candidate, Level.OVERWORLD));
+        assertEquals(Optional.of(yielded), brain.getMemory(potential));
+        assertEquals(0, transferred.getFreeTickets());
+        assertEquals(1, candidate.getFreeTickets());
+
+        brain.eraseMemory(potential);
+        brain.setMemory(MemoryModuleType.JOB_SITE, yielded);
+        assertFalse(CrowdPoiAcquisition.commit(brain, potential, storage, candidate, Level.OVERWORLD));
+        assertTrue(brain.getMemory(potential).isEmpty());
+        assertEquals(1, candidate.getFreeTickets());
+
+        brain.eraseMemory(MemoryModuleType.JOB_SITE);
+        assertTrue(CrowdPoiAcquisition.commit(brain, potential, storage, candidate, Level.OVERWORLD));
+        assertEquals(Optional.of(GlobalPos.of(Level.OVERWORLD, candidate.getPos())), brain.getMemory(potential));
+        assertEquals(0, candidate.getFreeTickets());
+    }
+
+    @Test
+    void fullCandidateDoesNotPublishUnownedJobSite() {
+        PoiRecord candidate = oneBed(new BlockPos(2, 64, 0));
+        Store storage = new Store(candidate);
+        Brain<LivingEntity> first = jobSiteBrain();
+        Brain<LivingEntity> second = jobSiteBrain();
+        var potential = MemoryModuleType.POTENTIAL_JOB_SITE;
+
+        assertTrue(CrowdPoiAcquisition.commit(first, potential, storage, candidate, Level.OVERWORLD));
+        assertFalse(CrowdPoiAcquisition.commit(second, potential, storage, candidate, Level.OVERWORLD));
+        assertTrue(second.getMemory(potential).isEmpty());
+        assertEquals(Optional.of(GlobalPos.of(Level.OVERWORLD, candidate.getPos())), first.getMemory(potential));
+        assertEquals(0, candidate.getFreeTickets());
     }
 
     @Test

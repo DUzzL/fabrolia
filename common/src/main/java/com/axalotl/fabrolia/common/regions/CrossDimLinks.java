@@ -4,6 +4,7 @@ import com.axalotl.fabrolia.common.config.FabroliaConfig;
 import it.unimi.dsi.fastutil.longs.LongIterator;
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.util.Util;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.dimension.DimensionType;
 import org.slf4j.Logger;
@@ -143,6 +144,9 @@ public final class CrossDimLinks {
         /** Members in fixed global order (dimension order, then id). Built on
          *  main, never mutated after publication (replaced wholesale). */
         final ArrayList<IslandRegistry.PIsland> members = new ArrayList<>(2);
+        /** Earliest base for the next roll. The current obligation can have
+         * an older Main-grid timestamp until it actually completes. */
+        volatile long rollFloorNanos;
         /** Main-only: the shared anchor has been applied to every member. */
         boolean anchored;
     }
@@ -398,7 +402,7 @@ public final class CrossDimLinks {
             if (!c.anchored || shared <= 0 || c.members.size() < 2) {
                 continue;
             }
-            long now = System.nanoTime();
+            long now = Util.getNanos();
             long min = Long.MAX_VALUE;
             long max = Long.MIN_VALUE;
             for (int m = 0; m < c.members.size(); m++) {
@@ -546,8 +550,9 @@ public final class CrossDimLinks {
     }
 
     /**
-     * Write every member's {@code nextDeadlineNanos} from one shared anchor —
-     * the MINIMUM of the members' pending deadlines, clamped to "now", so no
+     * Roll each member's next deadline from one shared anchor, retaining
+     * overdue Main-grid labels until completion. The anchor is the minimum
+     * of the members' pending deadlines, clamped to "now", so no
      * member's obligation is ever postponed (an overdue deadline already means
      * "due now": the pacer fires at {@code max(now, deadline)}) and no member is
      * pushed into the past (linking can remove drift but never add latency), and
@@ -600,21 +605,23 @@ public final class CrossDimLinks {
                     anchor = d;
                 }
             }
-            // Never in the past: a stale deadline would make every partner
-            // "late" and charge it a missed deadline in complete().
-            long now = System.nanoTime();
-            if (anchor != 0 && anchor < now) {
-                anchor = now;
-            }
-
-            final long committedAnchor = anchor;
+            // Never charge a healthy partner another's overdue time. On the
+            // Main grid, though, an already overdue unit must retain its own
+            // tick identity: clamping T to now can put it beyond T+1's landing
+            // boundary. Both deadlines fire immediately on the pacer.
+            final long committedAnchor = anchor == 0 ? 0 : Math.max(anchor, Util.getNanos());
+            final long published = MainClock.ENABLED && c.sharedTargetNanos <= TemporalControl.globalIslandTargetNanos
+                    ? MainClock.tick() : Long.MIN_VALUE;
             RegionScheduler.commitSuccessIfHealthy(() -> {
                 if (committedAnchor != 0) {
                     for (IslandRegistry.PIsland member : members) {
+                        long old = member.nextDeadlineNanos;
+                        if (member.logicalTick < published && old != 0 && old < committedAnchor) continue;
                         member.nextDeadlineNanos = committedAnchor;
                     }
                 }
                 for (IslandRegistry.PIsland member : members) member.pacingGen++;
+                c.rollFloorNanos = committedAnchor;
                 c.anchored = true;
                 anchorsApplied++;
             });

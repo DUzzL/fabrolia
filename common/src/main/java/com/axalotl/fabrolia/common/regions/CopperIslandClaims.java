@@ -227,9 +227,10 @@ public final class CopperIslandClaims {
     }
 
     static boolean ownsExtra(IslandRegistry.PIsland owner, IslandRegistry.PIsland source) {
+        Thread principal = RegionWorkerThread.currentPrincipal();
         return owner != null && source != null && owner.containerClaimSource == source
-                && !owner.retired && owner.claimHolder == Thread.currentThread()
-                && source.claimHolder == Thread.currentThread() && owner.unitClaim.get();
+                && !owner.retired && owner.claimHolder == principal
+                && source.claimHolder == principal && owner.unitClaim.get();
     }
 
     /** A scheduled chest recheck is not necessarily inside a golem's transport scope.

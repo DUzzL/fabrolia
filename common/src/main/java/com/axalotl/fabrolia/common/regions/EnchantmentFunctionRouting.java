@@ -1,5 +1,6 @@
 package com.axalotl.fabrolia.common.regions;
 
+import com.axalotl.fabrolia.common.regions.crowd.CrowdPhase;
 import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.commands.functions.CommandFunction;
 import net.minecraft.server.ServerFunctionManager;
@@ -7,6 +8,7 @@ import net.minecraft.core.component.TypedDataComponent;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.resources.Identifier;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.enchantment.ConditionalEffect;
 import net.minecraft.world.item.enchantment.Enchantment;
 import net.minecraft.world.item.enchantment.TargetedConditionalEffect;
@@ -17,6 +19,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Predicate;
 
 /**
  * Vanilla's enchantment {@code run_function} effect ({@code RunFunction.apply};
@@ -51,6 +54,17 @@ public final class EnchantmentFunctionRouting {
     public static void execute(ServerLevel level, ServerFunctionManager manager,
                                CommandFunction<CommandSourceStack> function,
                                CommandSourceStack source, Runnable execute) {
+        if (CrowdPhase.active()) {
+            // Take the stop before the function proof/read lease. Even a proven
+            // owner-local function can mutate more than the mob being ticked.
+            CrowdPhase.runInvalidatingContactPlan(() -> executeEntered(level, manager, function, execute));
+        } else {
+            executeEntered(level, manager, function, execute);
+        }
+    }
+
+    private static void executeEntered(ServerLevel level, ServerFunctionManager manager,
+                                       CommandFunction<CommandSourceStack> function, Runnable execute) {
         if (!(Thread.currentThread() instanceof RegionWorkerThread)
                 || IslandFunctionScope.current() != null) {
             // Physical Main: the function fence quiesces (or reuses a held
@@ -100,26 +114,39 @@ public final class EnchantmentFunctionRouting {
             for (TypedDataComponent<?> component : e.getValue().effects()) {
                 Identifier slot = BuiltInRegistries.ENCHANTMENT_EFFECT_COMPONENT_TYPE.getKey(component.type());
                 String site = e.getKey() + " " + (slot == null ? "?" : slot.getPath());
-                collectFunctions(component.value(), site, out);
+                visitFunctions(component.value(), id -> {
+                    List<String> sites = out.computeIfAbsent(id, k -> new ArrayList<>());
+                    if (!sites.contains(site)) sites.add(site);
+                    return false;
+                });
             }
         }
         return out;
     }
 
-    private static void collectFunctions(Object effect, String site, Map<Identifier, List<String>> out) {
-        switch (effect) {
-            case RunFunction run -> {
-                List<String> sites = out.computeIfAbsent(run.function(), k -> new ArrayList<>());
-                if (!sites.contains(site)) sites.add(site);
+    /** Inspect the worn item, not every enchantment registered by the pack. */
+    public static boolean mayRunFunction(ItemStack stack) {
+        if (stack.isEmpty() || !stack.isEnchanted()) return false;
+        for (var enchantment : stack.getEnchantments().keySet()) {
+            for (var component : enchantment.value().effects()) {
+                if (visitFunctions(component.value(), id -> true)) return true;
             }
-            case List<?> list -> {
-                for (Object element : list) collectFunctions(element, site, out);
-            }
-            case ConditionalEffect<?> conditional -> collectFunctions(conditional.effect(), site, out);
-            case TargetedConditionalEffect<?> targeted -> collectFunctions(targeted.effect(), site, out);
-            case AllOf.EntityEffects all -> collectFunctions(all.effects(), site, out);
-            case AllOf.LocationBasedEffects all -> collectFunctions(all.effects(), site, out);
-            case null, default -> { }
         }
+        return false;
+    }
+
+    private static boolean visitFunctions(Object effect, Predicate<Identifier> stop) {
+        return switch (effect) {
+            case RunFunction run -> stop.test(run.function());
+            case List<?> list -> {
+                for (Object element : list) if (visitFunctions(element, stop)) yield true;
+                yield false;
+            }
+            case ConditionalEffect<?> conditional -> visitFunctions(conditional.effect(), stop);
+            case TargetedConditionalEffect<?> targeted -> visitFunctions(targeted.effect(), stop);
+            case AllOf.EntityEffects all -> visitFunctions(all.effects(), stop);
+            case AllOf.LocationBasedEffects all -> visitFunctions(all.effects(), stop);
+            case null, default -> false;
+        };
     }
 }

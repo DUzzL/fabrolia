@@ -14,7 +14,7 @@ final class ChunkSendEscalationTest {
     void escalationTakesTheClaimOnlyWithoutWaiting() throws Exception {
         String text = TestSources.fabroliaSource("common/regions/ChunkDelivery.java");
         int escalate = text.indexOf("IslandCommands.tryMainClaim(island, \"chunk-send escalation\")");
-        int build = text.indexOf("new ClientboundLevelChunkWithLightPacket(live,", escalate);
+        int build = text.indexOf("buildEntry(level, live,", escalate);
         int lease = text.indexOf("island.pendingChunkSnapshots.add(key);", build);
         assertTrue(escalate >= 0 && build > escalate && lease > build,
                 "a busy island falls through to the normal lease");

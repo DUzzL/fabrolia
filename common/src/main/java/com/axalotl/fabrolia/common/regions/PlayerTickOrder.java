@@ -193,6 +193,8 @@ public final class PlayerTickOrder {
     static final LongAdder HEAD_CHECKS = new LongAdder();
     /** Head waits skipped: inside a success body, a fence window or a held claim. */
     static final LongAdder HEAD_SKIPS = new LongAdder();
+    /** Player islands already blocked by Main at the initial head scan. */
+    static final LongAdder HEAD_HELD = new LongAdder();
     static final LongAdder HEAD_WAITS = new LongAdder();
     static final LongAdder HEAD_WAIT_NANOS = new LongAdder();
     static final AtomicLong HEAD_WAIT_MAX_NANOS = new AtomicLong();
@@ -245,19 +247,32 @@ public final class PlayerTickOrder {
         return observes;
     }
 
-    /** An island with players whose doTick of tick {@code l} has not run, and that is not lagging. */
-    private static boolean playersBehind(long l, boolean countLagging) {
+    enum PlayerCheck { ROUTED, HEAD, HEAD_POLL }
+
+    private static boolean playersBehind(long l, PlayerCheck check) {
         for (RegionizedServer rs : RegionScheduler.publishedLevels()) {
-            for (IslandRegistry.PIsland island : rs.islandRegistry.identitySnapshot()) {
-                if (island.retired || !hasPlayers(island)) continue;
-                long done = Math.max(island.logicalTick, island.playersDoneL);
-                if (done >= l) continue;
-                if (done < l - ACTIVE_TICKS) {
-                    if (countLagging) LAGGING.increment();
-                    continue;
-                }
-                return true;
+            if (playersBehind(rs, l, check)) return true;
+        }
+        return false;
+    }
+
+    /** The head must advance to release an idle island held for a rebuild or status
+     * drain. This does not publish progress: a routed observer can defer across
+     * Main phases and still needs the real doTick. */
+    static boolean playersBehind(RegionizedServer rs, long l, PlayerCheck check) {
+        for (IslandRegistry.PIsland island : rs.islandRegistry.identitySnapshot()) {
+            if (island.retired || !hasPlayers(island)) continue;
+            long done = Math.max(island.logicalTick, island.playersDoneL);
+            if (done >= l) continue;
+            if (done < l - ACTIVE_TICKS) {
+                if (check == PlayerCheck.HEAD) LAGGING.increment();
+                continue;
             }
+            if (check != PlayerCheck.ROUTED && MainClock.heldUntilMainAdvances(rs, island)) {
+                if (check == PlayerCheck.HEAD) HEAD_HELD.increment();
+                continue;
+            }
+            return true;
         }
         return false;
     }
@@ -268,7 +283,7 @@ public final class PlayerTickOrder {
      * player's island; the queued path defers it instead).
      */
     static boolean mustWaitForPlayers(IslandCommands.Invocation inv, long ownerTime) {
-        return ENABLED && ownerTime != Long.MIN_VALUE && observes(inv) && playersBehind(ownerTime - 1, false);
+        return ENABLED && ownerTime != Long.MIN_VALUE && observes(inv) && playersBehind(ownerTime - 1, PlayerCheck.ROUTED);
     }
 
     /**
@@ -277,7 +292,7 @@ public final class PlayerTickOrder {
      */
     static boolean deferredNow(IslandCommands.Invocation inv, long ownerTime, long now) {
         if (!ENABLED || ownerTime == Long.MIN_VALUE) return false;
-        if (!(observes(inv) && playersBehind(ownerTime - 1, false))) return false;
+        if (!(observes(inv) && playersBehind(ownerTime - 1, PlayerCheck.ROUTED))) return false;
         long since = inv.deferSince;
         return since == 0L || since != -1L && now - since <= WAIT_NANOS;
     }
@@ -294,7 +309,7 @@ public final class PlayerTickOrder {
      */
     static boolean deferRouted(IslandCommands.Invocation inv, long ownerTime, long now) {
         if (!ENABLED || ownerTime == Long.MIN_VALUE) return false;
-        boolean wait = observes(inv) && playersBehind(ownerTime - 1, false);
+        boolean wait = observes(inv) && playersBehind(ownerTime - 1, PlayerCheck.ROUTED);
         long since = inv.deferSince;
         if (wait) {
             if (since == 0L) {
@@ -406,7 +421,7 @@ public final class PlayerTickOrder {
         if (!ENABLED || !mainResidentRoots || server == null) return;
         HEAD_CHECKS.increment();
         long t = MainClock.tick();
-        if (t == Long.MIN_VALUE || !playersBehind(t, true)) return;
+        if (t == Long.MIN_VALUE || !playersBehind(t, PlayerCheck.HEAD)) return;
         if (RegionWorkerPool.currentThreadCausalOwnerOrNull() != null
                 || IslandCommands.fenceWindowHeld() || IslandCommands.mainHoldsAnyClaim()) {
             HEAD_SKIPS.increment();
@@ -415,7 +430,7 @@ public final class PlayerTickOrder {
         if (ClockTrace.ENABLED) ClockTrace.mainEdge("headWait");
         long start = System.nanoTime();
         HEAD_WAITS.increment();
-        while (playersBehind(t, false)) {
+        while (playersBehind(t, PlayerCheck.HEAD_POLL)) {
             if (System.nanoTime() - start > WAIT_NANOS || !RegionScheduler.poolRunning()) {
                 HEAD_TIMEOUTS.increment();
                 break;
@@ -956,6 +971,7 @@ public final class PlayerTickOrder {
                 + " d12MainPlayerTimeouts=" + MAIN_PLAYER_TIMEOUTS.sum()
                 + " d12HeadChecks=" + HEAD_CHECKS.sum()
                 + " d12HeadSkips=" + HEAD_SKIPS.sum()
+                + " d12HeadHeld=" + HEAD_HELD.sum()
                 + " d12HeadWaits=" + HEAD_WAITS.sum()
                 + " d12HeadWaitUs=" + HEAD_WAIT_NANOS.sum() / 1_000
                 + " d12HeadWaitMaxUs=" + HEAD_WAIT_MAX_NANOS.get() / 1_000

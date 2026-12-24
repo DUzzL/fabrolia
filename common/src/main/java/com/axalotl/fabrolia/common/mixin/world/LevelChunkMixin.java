@@ -4,6 +4,8 @@ import com.axalotl.fabrolia.common.utils.CopyOnWriteInt2ObjectMap;
 import com.axalotl.fabrolia.common.regions.ChunkRegionKeyed;
 import com.axalotl.fabrolia.common.regions.LevelTicksIslandAccess;
 import com.axalotl.fabrolia.common.regions.TickDomains;
+import com.axalotl.fabrolia.common.regions.crowd.CrowdGameEventLevel;
+import com.llamalad7.mixinextras.injector.ModifyExpressionValue;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
@@ -14,6 +16,7 @@ import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.chunk.ChunkAccess;
 import net.minecraft.world.level.chunk.LevelChunk;
+import net.minecraft.world.level.gameevent.EuclideanGameEventListenerRegistry;
 import net.minecraft.world.level.gameevent.GameEventListenerRegistry;
 import net.minecraft.world.ticks.LevelChunkTicks;
 import org.spongepowered.asm.mixin.Final;
@@ -40,6 +43,16 @@ public abstract class LevelChunkMixin implements ChunkRegionKeyed {
     @Shadow
     @Final
     private LevelChunkTicks<Block> blockTicks;
+
+    // Bind only the newly constructed registry, before computeIfAbsent publishes it.
+    // Taking an existing registry's monitor under the chunk lock would invert unregister.
+    @ModifyExpressionValue(method = "lambda$getListenerRegistry$0",
+            at = @At(value = "NEW", target = "net/minecraft/world/level/gameevent/EuclideanGameEventListenerRegistry"),
+            require = 0, allow = 1)
+    private EuclideanGameEventListenerRegistry fabrolia$bindListenerChunk(EuclideanGameEventListenerRegistry registry) {
+        ((CrowdGameEventLevel.ChunkBound) registry).fabrolia$bindListenerChunk(((ChunkAccess) (Object) this).getPos());
+        return registry;
+    }
 
     /** Lazily cached region-grid key (position is immutable for the chunk's
      *  lifetime). Plain fields: the grouping loop runs one-at-a-time per

@@ -16,18 +16,6 @@ final class CommandEntityCatchEdgeWiringTest {
         String source = TestSources.fabroliaSourceOrThrow("common/mixin/commands/ServerFunctionManagerMixin.java");
         assertBodyCatchBeforeCleanup(source, "fabrolia$markTickTag(",
                 "original.call()", "fabrolia$inTickTag = false");
-        int tick = source.indexOf("fabrolia$markTickTag(");
-        int drain = source.indexOf("AdvancementBuffer.beginTickHeadWindow(", tick);
-        int admission = source.indexOf(
-                "RegionScheduler.runSuccessBodyIfHealthy(() -> original.call())", drain);
-        int tickBody = source.indexOf("original.call()", admission);
-        int tickCatch = source.indexOf("catch (Throwable thrown)", tickBody);
-        int markerCleanup = source.indexOf("fabrolia$inTickTag = false", tickCatch);
-        assertTrue(tick >= 0 && drain > tick && admission > drain
-                        && tickBody > admission && tickCatch > tickBody
-                        && markerCleanup > tickCatch,
-                "the empty advancement-drain path must still atomically admit the tick-tag "
-                        + "vanilla body against peer W before marker cleanup");
         assertBodyCatchBeforeCleanup(source, "fabrolia$fenceFunction(",
                 "original.call(function, source)", "if (failure != null)");
         String function = section(source, "fabrolia$fenceFunction(", "\n    }\n");

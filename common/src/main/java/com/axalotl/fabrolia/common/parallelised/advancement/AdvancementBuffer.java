@@ -1,12 +1,21 @@
 package com.axalotl.fabrolia.common.parallelised.advancement;
 
+import com.axalotl.fabrolia.common.ParallelProcessor;
+import com.axalotl.fabrolia.common.mixin.advancement.EntityPredicatePartsMixin;
+import com.axalotl.fabrolia.common.regions.AsyncIslandPlayerTicks;
+import com.axalotl.fabrolia.common.regions.FailStops;
 import com.axalotl.fabrolia.common.regions.IslandCommands;
 import com.axalotl.fabrolia.common.regions.RegionScheduler;
 import com.axalotl.fabrolia.common.regions.RegionalPlayerEntityTicksV2;
-import com.axalotl.fabrolia.common.regions.FailStops;
 import net.minecraft.advancements.AdvancementRewards;
 import net.minecraft.advancements.predicates.entity.EntityPredicate;
+import net.minecraft.advancements.predicates.entity.EntitySubPredicate;
+import net.minecraft.advancements.predicates.entity.PeriodicEntityTickPredicate;
+import net.minecraft.advancements.triggers.BredAnimalsTrigger;
 import net.minecraft.advancements.triggers.CriterionTrigger;
+import net.minecraft.advancements.triggers.KilledByArrowTrigger;
+import net.minecraft.advancements.triggers.KilledTrigger;
+import net.minecraft.advancements.triggers.PlayerTrigger;
 import net.minecraft.advancements.triggers.SimpleCriterionTrigger;
 import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.commands.functions.CommandFunction;
@@ -18,6 +27,7 @@ import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.players.PlayerList;
 import net.minecraft.world.level.storage.loot.LootContext;
 import net.minecraft.world.level.storage.loot.predicates.LootItemCondition;
+import net.minecraft.world.level.storage.loot.predicates.LootItemEntityPropertyCondition;
 
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -27,6 +37,7 @@ import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.LongAdder;
 import java.util.function.Predicate;
 
 /**
@@ -74,6 +85,14 @@ public final class AdvancementBuffer {
 
     /** Sum of {@link #BACKLOG}: the per-trigger probe is one volatile read while nothing is routed. */
     private static final AtomicInteger BACKLOG_TOTAL = new AtomicInteger();
+
+    private static final LongAdder LOCAL_PERIODIC_MISSES = new LongAdder();
+    private static final LongAdder ROUTED_FENCE_HEADS = new LongAdder();
+
+    public static String routingDiagnostics() {
+        return "advancementLocalPeriodicMisses=" + LOCAL_PERIODIC_MISSES.sum()
+                + " advancementRoutedFenceHeads=" + ROUTED_FENCE_HEADS.sum();
+    }
 
     // ------------------------------------------------------------------ trigger
 
@@ -231,6 +250,78 @@ public final class AdvancementBuffer {
             return condition.isEmpty() || condition.get().value().test(context);
         }
         return true;
+    }
+
+    /**
+     * A standalone vanilla {@code player: {periodic_tick: …}} on THIS reads
+     * only the current player's tick counter. Inspect the actual combined
+     * evaluator: even a periodic term accompanied by another term is not a
+     * proof (that term might consume RNG, call mod code or read foreign state).
+     */
+    private static EntitySubPredicate periodicPart(Object instance) {
+        if (!(instance instanceof PlayerTrigger.TriggerInstance
+                || instance instanceof BredAnimalsTrigger.TriggerInstance
+                || instance instanceof KilledTrigger.TriggerInstance
+                || instance instanceof KilledByArrowTrigger.TriggerInstance)) {
+            return null;
+        }
+        // All four are final vanilla records whose player() is a field read.
+        var holder = ((SimpleCriterionTrigger.SimpleInstance) instance).player().orElse(null);
+        if (holder == null || !(holder instanceof Holder.Direct<?>
+                || (holder.getClass() == Holder.Reference.class && holder.isBound()))) {
+            return null;
+        }
+        if (!(holder.value() instanceof LootItemEntityPropertyCondition property)
+                || property.entityTarget() != LootContext.EntityTarget.THIS) {
+            return null;
+        }
+        return (Object) property.predicate().orElse(null) instanceof EntityPredicatePartsMixin parts
+                ? parts.fabrolia$combinedPart() : null;
+    }
+
+    static boolean periodicMiss(EntitySubPredicate part, int tick) {
+        return part instanceof PeriodicEntityTickPredicate periodic
+                && periodic.periodicTick() > 0 && tick % periodic.periodicTick() != 0;
+    }
+
+    /**
+     * Prove an entire FIFO head has no award. The fire-time matcher already ran;
+     * evaluate no arbitrary callbacks here, including when a later listener
+     * turns out to need the fence. Unknown types, a positive match, busy
+     * ownership and lifecycle replacement all keep the original fenced replay.
+     *
+     * <p>Called only where we could fence now. The read lease, not the
+     * player-order wait or an unpinned MAIN phase, authorizes tickCount.
+     * Hold it until the no-match head and its backlog receipt are consumed.</p>
+     */
+    private static boolean retirePeriodicMiss(PendingTrigger head) {
+        Object[] instances = head.instances();
+        EntitySubPredicate first = periodicPart(instances[0]);
+        if (!(first instanceof PeriodicEntityTickPredicate)) return false;
+        ServerPlayer player = head.player();
+        MinecraftServer server = ParallelProcessor.getServer();
+        PlayerList players = server == null ? null : server.getPlayerList();
+        if (player.getClass() != ServerPlayer.class
+                || players == null || players.getPlayer(player.getUUID()) != player) {
+            return false;
+        }
+
+        boolean[] retired = {false};
+        AsyncIslandPlayerTicks.tryRunMainPlayerRead(player, () -> {
+            if (player.isRemoved() || player.getAdvancements() != head.advancements()) return;
+            int tick = player.tickCount;
+            if (!periodicMiss(first, tick)) return;
+            for (int i = 1; i < instances.length; i++) {
+                if (!periodicMiss(periodicPart(instances[i]), tick)) return;
+            }
+            // One Main consumer. This read-only proof ran no code which could
+            // re-enter the drain, and producers only append.
+            ROUTED.remove();
+            retireBacklog(head);
+            LOCAL_PERIODIC_MISSES.increment();
+            retired[0] = true;
+        });
+        return retired[0];
     }
 
     // ------------------------------------------------------------------ routed work
@@ -399,6 +490,8 @@ public final class AdvancementBuffer {
             if (head == null) return;
             if (head.needsFence() && !AdvancementOwnership.quiescentContext()) {
                 if (!mayAcquireFence) return;
+                if (head instanceof PendingTrigger pending && retirePeriodicMiss(pending)) continue;
+                ROUTED_FENCE_HEADS.increment();
                 AdvancementBatchScope.ensureEvaluationFence();
             }
             // One admission per detached item: its detach and its vanilla body
@@ -414,12 +507,16 @@ public final class AdvancementBuffer {
         // applies the item as its own top-level execution, never queued behind
         // that command where it would run after the leaving player was saved.
         fabrolia$runRewardBody(() -> CommandContextIsolation.runTopLevel(item::apply));
+        retireBacklog(item);
+        return true;
+    }
+
+    private static void retireBacklog(Routed item) {
         PlayerAdvancements owner = item.backlogOwner();
         if (owner != null) {
             BACKLOG.computeIfPresent(owner, (ignored, count) -> count > 1 ? count - 1 : null);
             BACKLOG_TOTAL.decrementAndGet();
         }
-        return true;
     }
 
     /**

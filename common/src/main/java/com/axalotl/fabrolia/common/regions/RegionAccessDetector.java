@@ -72,7 +72,7 @@ public final class RegionAccessDetector {
         }
         Region target = rs.regionizer().peekByGridKey(writeKey);
         Thread holder = target != null ? target.currentWorker() : null;
-        boolean unsafeCross = holder != null && holder != t;
+        boolean unsafeCross = holder != null && holder != w.principal();
         // A7 islands mode: timeline escape (async only). Writer context domain
         // vs target region domain — package-private reads, worker thread.
         if (rs.asyncActive && target != null) {

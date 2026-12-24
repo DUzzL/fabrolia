@@ -239,8 +239,12 @@ public final class MainClock {
      * unit of it is in flight: it cannot finish before Main moves.
      */
     static boolean heldForRebuild(RegionizedServer rs, IslandRegistry.PIsland island) {
+        // A depopulated halo can close the frontier before a rebuild commits.
+        // The old HOLD identifies a candidate, not a permanent block.
         return island.frontierHeldTick == island.logicalTick
-                && island.frontierHeldRebuild == rs.topologyRebuilds;
+                && island.frontierHeldRebuild == rs.topologyRebuilds
+                && rs.topologyRebuildPending()
+                && IslandScheduledTicks.hasOpenPopulatedFrontier(rs, island.domain);
     }
 
     /**
@@ -251,6 +255,11 @@ public final class MainClock {
      */
     static boolean skipsHeldByMain(boolean heldByMain, boolean unitInFlight) {
         return heldByMain && !unitInFlight;
+    }
+
+    /** Do not treat transient service requests as a block until the next Main tick. */
+    static boolean heldUntilMainAdvances(RegionizedServer rs, IslandRegistry.PIsland island) {
+        return skipsHeldByMain(island.statusClaimWanted || heldForRebuild(rs, island), island.unitInFlight());
     }
 
     /** True when the island may start its next unit (tick {@code logicalTick + 1}). Pure. */
@@ -449,8 +458,7 @@ public final class MainClock {
             if (rs == null || !rs.asyncActive) continue;
             for (IslandRegistry.PIsland island : rs.islandRegistry.identitySnapshot()) {
                 if (trails(island.logicalTick, island.paceCostNanos, tick, period)
-                        && !skipsHeldByMain(island.statusClaimWanted || heldForRebuild(rs, island),
-                                island.unitClaim.get() || island.submitQueued.get())
+                        && !heldUntilMainAdvances(rs, island)
                         && keepsPace(rs, island)) {
                     return true;
                 }

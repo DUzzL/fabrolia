@@ -2,6 +2,7 @@ package com.axalotl.fabrolia.common.regions;
 
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.util.Util;
 import net.minecraft.world.level.timers.FunctionCallback;
 import net.minecraft.world.level.timers.FunctionTagCallback;
 import net.minecraft.world.level.timers.TimerCallback;
@@ -162,6 +163,10 @@ public final class LandingGate {
     interface Env {
         long nanoTime();
 
+        /** Absolute tick deadlines use Minecraft's clock. Holds, fence time
+         * and routed wait limits must still expire on the elapsed clock. */
+        default long scheduleTime() { return nanoTime(); }
+
         /** The first grid boundary after {@code instant}, or 0 without a wall grid. */
         long boundaryAfter(long instant);
 
@@ -310,7 +315,8 @@ public final class LandingGate {
      * {@code levelDetectorTick} is the last tick whose detector sample the island's level published
      * ({@link Long#MAX_VALUE} for a level without detector slots).
      */
-    long admit(Island g, long deadline, long now, long levelDetectorTick) {
+    long admit(Island g, long deadline, long scheduleNow, long levelDetectorTick) {
+        long now = env.nanoTime();
         if (deadline == 0) {
             endHoldIfAny(g, now);
             return 0L;
@@ -319,7 +325,7 @@ public final class LandingGate {
         // either Main sees this admission or this admission sees Main's ceiling.
         g.admitting = deadline;
         Ceiling c = ceiling;
-        boolean due = deadline <= now;
+        boolean due = deadline <= scheduleNow;
         if (due && g.passDeadline != deadline) {
             int reason = -1;
             if (deadline >= c.boundary) {
@@ -347,7 +353,7 @@ public final class LandingGate {
                 g.admitting = 0;
                 return NOT_DUE;
             }
-            early = deadline - now;
+            early = deadline - scheduleNow;
         }
         if (deadline > g.started) g.started = deadline;
         g.lastStartUnfenced = now - fence.at(now);
@@ -586,7 +592,7 @@ public final class LandingGate {
         if (!onMain() || !functionTick) return;
         functionTick = false;
         if (landing || !normal || headStale || headTick <= mainTick) return;
-        long now = env.nanoTime();
+        long now = env.scheduleTime();
         long own = env.boundaryAtOrBefore(frameStart);
         Ceiling current = ceiling;
         boolean exact = own != 0 && current.boundary == own && ceilingTick == mainTick && !broken();
@@ -655,7 +661,7 @@ public final class LandingGate {
             detector = DetectorHold.NONE;
             return;
         }
-        long now = env.nanoTime();
+        long now = env.scheduleTime();
         Ceiling current = ceiling;
         if (current.boundary != OPEN && !broken()) {
             if (ceilingTick >= nextWorldTick) {
@@ -827,6 +833,7 @@ public final class LandingGate {
     void land(Kind kind) {
         if (kind == Kind.NONE || landing || !normal) return;
         long now = env.nanoTime();
+        long scheduleNow = env.scheduleTime();
         // A head write belongs to the tick Main executes, any other write to the gap before the
         // next tick whose world phases have not begun.
         long tick = kind == Kind.HEAD ? mainTick : nextWorldTick;
@@ -841,7 +848,7 @@ public final class LandingGate {
             // boundary of its tick on Main's grid, not at the wall clock's next boundary (one tick
             // further while Main runs late, a tick no island may start yet).
             long onMain = MainClock.boundaryOf(tick);
-            boundary = onMain != 0 ? onMain : env.boundaryAfter(now);
+            boundary = onMain != 0 ? onMain : env.boundaryAfter(scheduleNow);
             if (boundary == 0) return;
             timeoutsAtArm = mainTimeouts();
             passedSinceArm = false;
@@ -849,7 +856,7 @@ public final class LandingGate {
         }
         landing = true;
         landingBoundary = boundary;
-        boolean pulling = boundary > now;
+        boolean pulling = boundary > scheduleNow;
         boolean done = false;
         try {
             ceiling = new Ceiling(boundary, pulling ? boundary : 0L, true);
@@ -1117,6 +1124,11 @@ public final class LandingGate {
         }
 
         @Override
+        public long scheduleTime() {
+            return Util.getNanos();
+        }
+
+        @Override
         public long boundaryAfter(long instant) {
             var frame = clock.frame();
             if (frame == null || frame.sprinting()) return 0;
@@ -1141,8 +1153,7 @@ public final class LandingGate {
                     long next = island.nextDeadlineNanos;
                     // FIX11 c3 (A): an island whose next unit waits for Main's tick cannot start
                     // before Main lands (Main publishes after it): complete against the boundary.
-                    if (!fenced && MainClock.holds(island) && !island.unitClaim.get()
-                            && !island.submitQueued.get()) {
+                    if (!fenced && MainClock.holds(island) && !island.unitInFlight()) {
                         out.add(COMPLETE);
                         continue;
                     }
@@ -1156,7 +1167,7 @@ public final class LandingGate {
                         out.add(cls);
                         continue;
                     }
-                    boolean running = island.unitClaim.get() || island.submitQueued.get();
+                    boolean running = island.unitInFlight();
                     // Main itself keeps such an island from running: the fence takes it as it is.
                     // Routed-command waiters are drained by waitStep() so their unit completes
                     // cleanly before Main takes the fence. An island held for Main's pending

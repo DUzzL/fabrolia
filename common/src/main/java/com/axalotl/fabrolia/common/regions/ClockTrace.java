@@ -2,6 +2,7 @@ package com.axalotl.fabrolia.common.regions;
 
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.util.Util;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -10,7 +11,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 /**
  * Diagnostic: a per-tick trace of island clocks against Main ({@code -Dfabrolia.debug.clockTrace=N}, the
  * number of lines to log; off by default). One line per island birth, island unit completion, level-tick
- * head and all-island fence edge, each with {@code System.nanoTime()} in microseconds, so the log shows
+ * head and all-island fence edge, each with {@code Util.getNanos()} in microseconds, so the log shows
  * when an island's L leaves Main's W and why (a held unit, a fence, a birth label).
  */
 public final class ClockTrace {
@@ -32,15 +33,15 @@ public final class ClockTrace {
     static void birth(String dim, long id, long gameTime, long lead) {
         if (!take()) return;
         MinecraftServer server = RegionScheduler.getServer();
-        long behind = server == null ? 0L : System.nanoTime() - server.getNextTickTime();
-        LOGGER.info("CT birth t={} dim={} island={} gt={} lead={} L0={} mainBehindUs={}", us(System.nanoTime()),
+        long behind = server == null ? 0L : Util.getNanos() - server.getNextTickTime();
+        LOGGER.info("CT birth t={} dim={} island={} gt={} lead={} L0={} mainBehindUs={}", us(Util.getNanos()),
                 dim, id, gameTime, lead, gameTime + lead, us(behind));
     }
 
     static void levelHead(ServerLevel level) {
         if (!take()) return;
         MinecraftServer server = level.getServer();
-        long now = System.nanoTime();
+        long now = Util.getNanos();
         LOGGER.info("CT level t={} dim={} W={} G={} mainBehindUs={}", us(now), level.dimension().identifier(),
                 level.getGameTime(), server.getTickCount(), us(now - server.getNextTickTime()));
     }
@@ -60,14 +61,14 @@ public final class ClockTrace {
     static void held(IslandRegistry.PIsland island, long l, boolean frontier) {
         if (!take()) return;
         ServerLevel level = island.level;
-        LOGGER.info("CT hold t={} dim={} island={} L={} frontier={}", us(System.nanoTime()),
+        LOGGER.info("CT hold t={} dim={} island={} L={} frontier={}", us(Util.getNanos()),
                 level == null ? "?" : level.dimension().identifier(), island.id, l, frontier);
     }
 
     /** Main runs a routed island body (a routed command, plain or leased) bound to its island's L. */
     static void routed(long ownerTime, long island, String command) {
         if (!take()) return;
-        LOGGER.info("CT routed t={} L={} island={} mainTick={} cmd={}", us(System.nanoTime()), ownerTime, island,
+        LOGGER.info("CT routed t={} L={} island={} mainTick={} cmd={}", us(Util.getNanos()), ownerTime, island,
                 MainClock.tick(), command);
     }
 
@@ -77,7 +78,7 @@ public final class ClockTrace {
         Thread thread = Thread.currentThread();
         long l = thread instanceof RegionWorkerThread ? IslandClock.contextTime() : Long.MIN_VALUE;
         MinecraftServer server = RegionScheduler.getServer();
-        LOGGER.info("CT pbody t={} k={} p={} th={} L={} mainTick={} G={} dead={}", us(System.nanoTime()), kind,
+        LOGGER.info("CT pbody t={} k={} p={} th={} L={} mainTick={} G={} dead={}", us(Util.getNanos()), kind,
                 player.getScoreboardName(), thread.getName(), l, MainClock.tick(),
                 server == null ? -1 : server.getTickCount(), player.isDeadOrDying());
     }
@@ -86,7 +87,7 @@ public final class ClockTrace {
     public static void ticketAwaitsLoad(ServerLevel level, net.minecraft.server.level.TicketType type, long chunkPos) {
         if (!take()) return;
         MinecraftServer server = RegionScheduler.getServer();
-        LOGGER.info("CT ticket-load t={} dim={} type={} chunk={},{} G={}", us(System.nanoTime()),
+        LOGGER.info("CT ticket-load t={} dim={} type={} chunk={},{} G={}", us(Util.getNanos()),
                 level.dimension().identifier(), net.minecraft.core.registries.BuiltInRegistries.TICKET_TYPE.getKey(type),
                 net.minecraft.world.level.ChunkPos.getX(chunkPos), net.minecraft.world.level.ChunkPos.getZ(chunkPos),
                 server == null ? -1 : server.getTickCount());
@@ -96,7 +97,7 @@ public final class ClockTrace {
     public static void mainEdge(String edge) {
         if (!take()) return;
         MinecraftServer server = RegionScheduler.getServer();
-        LOGGER.info("CT main t={} edge={} mainTick={} G={}", us(System.nanoTime()), edge, MainClock.tick(),
+        LOGGER.info("CT main t={} edge={} mainTick={} G={}", us(Util.getNanos()), edge, MainClock.tick(),
                 server == null ? -1 : server.getTickCount());
     }
 
@@ -104,7 +105,7 @@ public final class ClockTrace {
     static void mainSpan(String edge, long nanos) {
         if (!take()) return;
         MinecraftServer server = RegionScheduler.getServer();
-        LOGGER.info("CT main t={} edge={} dt={} mainTick={} G={}", us(System.nanoTime()), edge, nanos / 1_000L,
+        LOGGER.info("CT main t={} edge={} dt={} mainTick={} G={}", us(Util.getNanos()), edge, nanos / 1_000L,
                 MainClock.tick(), server == null ? -1 : server.getTickCount());
     }
 
@@ -113,7 +114,7 @@ public final class ClockTrace {
                           long lastTurnL, boolean owes) {
         if (!take()) return;
         LOGGER.info("CT lifecycle t={} p={} kind={} phase={} lastTurnL={} mainTick={} owes={} th={}",
-                us(System.nanoTime()), player.getScoreboardName(), kind, phase, lastTurnL, MainClock.tick(), owes,
+                us(Util.getNanos()), player.getScoreboardName(), kind, phase, lastTurnL, MainClock.tick(), owes,
                 Thread.currentThread().getName());
     }
 
@@ -121,7 +122,7 @@ public final class ClockTrace {
     static void listener(net.minecraft.server.level.ServerPlayer player, String decision, String phase) {
         if (!take()) return;
         MinecraftServer server = RegionScheduler.getServer();
-        LOGGER.info("CT listener t={} p={} d={} phase={} mainTick={} G={}", us(System.nanoTime()),
+        LOGGER.info("CT listener t={} p={} d={} phase={} mainTick={} G={}", us(Util.getNanos()),
                 player.getScoreboardName(), decision, phase, MainClock.tick(),
                 server == null ? -1 : server.getTickCount());
     }
@@ -130,7 +131,7 @@ public final class ClockTrace {
     static void ingress(net.minecraft.server.level.ServerPlayer player, int size) {
         if (!take()) return;
         MinecraftServer server = RegionScheduler.getServer();
-        LOGGER.info("CT ingress t={} p={} n={} mainTick={} G={}", us(System.nanoTime()),
+        LOGGER.info("CT ingress t={} p={} n={} mainTick={} G={}", us(Util.getNanos()),
                 player == null ? "?" : player.getScoreboardName(), size, MainClock.tick(),
                 server == null ? -1 : server.getTickCount());
     }
@@ -149,14 +150,14 @@ public final class ClockTrace {
         AsyncIslandPlayerTicks.InboundPacket mip = state.mainInteractionPacket;
         String packet = mip == null || mip.packet() == null ? "-" : mip.packet().getClass().getSimpleName();
         LOGGER.info("CT hpub t={} p={} site={} packet={} entity={} owedE={} owedD={} lastTurnL={} L={} mainTick={} th={}",
-                us(System.nanoTime()), player.getScoreboardName(), site, packet, entity, state.owedHandoffEntityL,
+                us(Util.getNanos()), player.getScoreboardName(), site, packet, entity, state.owedHandoffEntityL,
                 state.owedHandoffListenerL, state.lastIslandTurnL, IslandClock.contextTime(), MainClock.tick(),
                 Thread.currentThread().getName());
     }
 
     static void handoffDone(net.minecraft.server.level.ServerPlayer player) {
         if (!take()) return;
-        LOGGER.info("CT handoff t={} p={} mainTick={}", us(System.nanoTime()), player.getScoreboardName(),
+        LOGGER.info("CT handoff t={} p={} mainTick={}", us(Util.getNanos()), player.getScoreboardName(),
                 MainClock.tick());
     }
 
@@ -164,7 +165,7 @@ public final class ClockTrace {
     static void playerLate(IslandRegistry.PIsland island) {
         if (!take()) return;
         ServerLevel level = island.level;
-        LOGGER.info("CT late t={} dim={} island={} L={}", us(System.nanoTime()),
+        LOGGER.info("CT late t={} dim={} island={} L={}", us(Util.getNanos()),
                 level == null ? "?" : level.dimension().identifier(), island.id, IslandClock.contextTime());
     }
 
@@ -173,7 +174,7 @@ public final class ClockTrace {
                              long stallNanos, String kind) {
         if (!take()) return;
         LOGGER.info("CT order-timeout t={} island={} L={} other={} otherL={} otherClaim={} waitedUs={} stallUs={} kind={}",
-                us(System.nanoTime()), island.id, l, other.id, other.logicalTick, other.unitClaim.get(),
+                us(Util.getNanos()), island.id, l, other.id, other.logicalTick, other.unitClaim.get(),
                 us(waitedNanos), us(stallNanos), kind);
     }
 
@@ -183,14 +184,14 @@ public final class ClockTrace {
      */
     static void routedQueued(long ownerTime, long island, String command) {
         if (!take()) return;
-        LOGGER.info("CT rq t={} L={} island={} mainTick={} th={} cmd={}", us(System.nanoTime()), ownerTime, island,
+        LOGGER.info("CT rq t={} L={} island={} mainTick={} th={} cmd={}", us(Util.getNanos()), ownerTime, island,
                 MainClock.tick(), Thread.currentThread().getName(), command);
     }
 
     /** FIX11 26.4 (item 2): Main left an observing routed body queued behind the players (a deferral began). */
     static void routedDeferred(long ownerTime, long island, String command) {
         if (!take()) return;
-        LOGGER.info("CT rdefer t={} L={} island={} mainTick={} cmd={}", us(System.nanoTime()), ownerTime, island,
+        LOGGER.info("CT rdefer t={} L={} island={} mainTick={} cmd={}", us(Util.getNanos()), ownerTime, island,
                 MainClock.tick(), command);
     }
 
@@ -199,7 +200,7 @@ public final class ClockTrace {
                             boolean capped, String record) {
         if (!take()) return;
         LOGGER.info("CT parkTimeout t={} island={} L={} wallUs={} frameUs={} stallUs={} capped={} {}",
-                us(System.nanoTime()), island.id, l, us(wallNanos), us(frameNanos), us(stallNanos), capped, record);
+                us(Util.getNanos()), island.id, l, us(wallNanos), us(frameNanos), us(stallNanos), capped, record);
     }
 
     /**
@@ -221,7 +222,7 @@ public final class ClockTrace {
             b.append(cls.substring(cls.lastIndexOf('.') + 1)).append('.').append(e.getMethodName())
                     .append(':').append(e.getLineNumber());
         }
-        LOGGER.info("CT mainStack t={} label={} island={} L={} mainTick={} state={} stack={}", us(System.nanoTime()),
+        LOGGER.info("CT mainStack t={} label={} island={} L={} mainTick={} state={} stack={}", us(Util.getNanos()),
                 label, island.id, l, MainClock.tick(), main.getState(), b);
     }
 
@@ -230,15 +231,15 @@ public final class ClockTrace {
                            long stallMaxNanos) {
         if (!take()) return;
         LOGGER.info("CT order-stall t={} island={} L={} other={} otherL={} stallUs={} stallMaxUs={}",
-                us(System.nanoTime()), island.id, l, other.id, other.logicalTick, us(stallNanos), us(stallMaxNanos));
+                us(Util.getNanos()), island.id, l, other.id, other.logicalTick, us(stallNanos), us(stallMaxNanos));
     }
 
-    /** A fenced landing scan found {@code island} not complete against {@code boundary} (nanoTime). */
+    /** A fenced landing scan found {@code island} not complete against {@code boundary} (game clock). */
     static void landingScan(IslandRegistry.PIsland island, int cls, long boundary, long next, long started) {
         if (!take()) return;
         MinecraftServer server = RegionScheduler.getServer();
         ServerLevel level = island.level;
-        long now = System.nanoTime();
+        long now = Util.getNanos();
         LOGGER.info("CT land t={} dim={} island={} class={} L={} W={} boundaryUs={} nextUs={} startedUs={} mainTick={}"
                         + " mainBehindUs={}", us(now), level == null ? "?" : level.dimension().identifier(), island.id,
                 cls, island.logicalTick, level == null ? -1L : IslandClock.wallTime(level), us(boundary), us(next),
@@ -251,13 +252,13 @@ public final class ClockTrace {
                            boolean bounded, boolean denied) {
         if (!take()) return;
         LOGGER.info("CT nether t={} from={} S={} through={} D={} mainTick={} waitedUs={} bounded={} denied={}",
-                us(System.nanoTime()), source.dimension().identifier(), sourceTick,
+                us(Util.getNanos()), source.dimension().identifier(), sourceTick,
                 through == Long.MIN_VALUE ? "-" : String.valueOf(through), destinationTick, MainClock.tick(),
                 us(waitedNanos), bounded, denied);
     }
 
     static void fence(String edge) {
         if (!take()) return;
-        LOGGER.info("CT fence t={} {}", us(System.nanoTime()), edge);
+        LOGGER.info("CT fence t={} {}", us(Util.getNanos()), edge);
     }
 }

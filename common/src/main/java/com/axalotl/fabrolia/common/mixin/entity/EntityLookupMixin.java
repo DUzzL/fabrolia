@@ -1,7 +1,7 @@
 package com.axalotl.fabrolia.common.mixin.entity;
 
-import com.axalotl.fabrolia.api.fastutil.Int2ObjectConcurrentHashMap;
 import com.axalotl.fabrolia.api.utils.ConcurrentCollections;
+import com.axalotl.fabrolia.common.regions.crowd.EntityTypePages;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import it.unimi.dsi.fastutil.ints.Int2ObjectMap;
@@ -38,7 +38,8 @@ public abstract class EntityLookupMixin<T extends EntityAccess> {
 
     @Inject(method = "<init>", at = @At("TAIL"))
     private void replaceConVars(CallbackInfo ci) {
-        byId = new Int2ObjectConcurrentHashMap<>();
+        // Full-world selectors must retain the vanilla linked map's encounter order.
+        byId = EntityTypePages.newLookup();
         byUuid = ConcurrentCollections.newHashMap();
     }
 

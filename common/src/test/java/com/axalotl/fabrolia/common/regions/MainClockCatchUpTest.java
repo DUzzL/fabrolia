@@ -45,9 +45,7 @@ class MainClockCatchUpTest {
     @Test
     void oneStalledUnitDoesNotExemptAnIsland() throws Exception {
         String unit = commonRegionsSource("IslandTickUnit.java");
-        String plan = section(unit, "private static CompletionPlan prepareCompletion(IslandRegistry.PIsland island,",
-                "return new CompletionPlan(island, rsT, temporal, chain, nextLogicalTick,");
-        assertTrue(plan.contains("long nextPaceCost = Math.min(cost, island.costNanos);"),
+        assertTrue(unit.contains("long nextPaceCost = Math.min(cost, island.costNanos);"),
                 "the pace cost is the shorter of this unit and the one before it: a unit stretched by a stall "
                         + "(a routed body Main served late, a GC pause) is not the island's pace");
         // The section ends where the commit publishes L, its final publication token.
@@ -125,14 +123,6 @@ class MainClockCatchUpTest {
                 "a park is waiting; a longer gap is a nested task; the longest gap and pass tell the two apart");
         String islands = section(clock, "private static boolean islandTrails(", "static boolean trails(");
         assertTrue(islands.contains("rs.islandRegistry.identitySnapshot()"), "the committed island set");
-        assertTrue(islands.contains("trails(island.logicalTick, island.paceCostNanos, tick, period)\n"
-                        + "                        && !skipsHeldByMain(island.statusClaimWanted || heldForRebuild(rs, "
-                        + "island),\n"
-                        + "                                island.unitClaim.get() || island.submitQueued.get())\n"
-                        + "                        && keepsPace(rs, island)"),
-                "the cheap fields first, then the islands only Main can release (its entity-status claim, its "
-                        + "pending rebuild) while no unit of them is in flight (the landing scan's running test), "
-                        + "then the pacer check under the lifecycle lock");
         assertTrue(clock.contains("+ \" mainClockLeadNestedUs=\" + LEAD_NESTED_NANOS.sum() / 1_000")
                         && clock.contains("+ \" mainClockLeadServiceMaxUs=\" + LEAD_SERVICE_MAX_NANOS.get() / 1_000")
                         && clock.contains("+ \" mainClockLeadGapMaxUs=\" + LEAD_GAP_MAX_NANOS.get() / 1_000")

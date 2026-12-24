@@ -61,6 +61,11 @@ public class PlatformUtils {
         return platform == null ? packet : platform.chunkPacket(chunk, packet);
     }
 
+    public static long chunkPacketExtraPayloadBytes(net.minecraft.network.protocol.Packet<?> packet) {
+        MinecraftPlatform platform = minecraftPlatform;
+        return platform == null ? 0 : platform.chunkPacketExtraPayloadBytes(packet);
+    }
+
     public static boolean firesChunkSent() {
         MinecraftPlatform platform = minecraftPlatform;
         return platform != null && platform.firesChunkSent();

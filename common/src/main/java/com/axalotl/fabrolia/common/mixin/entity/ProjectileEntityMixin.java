@@ -1,6 +1,8 @@
 package com.axalotl.fabrolia.common.mixin.entity;
 
 import com.axalotl.fabrolia.common.regions.RegionWorkerThread;
+import com.axalotl.fabrolia.common.regions.crowd.CrowdCombat;
+import com.axalotl.fabrolia.common.regions.crowd.CrowdPhase;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
@@ -25,6 +27,17 @@ public class ProjectileEntityMixin {
 
     @WrapMethod(method = "spawnProjectile(Lnet/minecraft/world/entity/projectile/Projectile;Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/world/item/ItemStack;Ljava/util/function/Consumer;)Lnet/minecraft/world/entity/projectile/Projectile;")
     private static <T extends Projectile> T spawn(T projectile, ServerLevel serverLevel, ItemStack itemStack, Consumer<T> shootFunction, Operation<T> original) {
+        // Some behaviors fire directly rather than through a RangedAttackMob implementation.
+        // Stop outside the monitor: addFreshEntity inside the spawn can itself require the coordinator.
+        if (CrowdCombat.needsStop()) {
+            return CrowdPhase.callOnCoordinator(() -> fabrolia$spawnLocked(projectile, serverLevel, itemStack, shootFunction, original));
+        }
+        return fabrolia$spawnLocked(projectile, serverLevel, itemStack, shootFunction, original);
+    }
+
+    @Unique
+    private static <T extends Projectile> T fabrolia$spawnLocked(T projectile, ServerLevel serverLevel, ItemStack itemStack,
+                                                                Consumer<T> shootFunction, Operation<T> original) {
         if (!(Thread.currentThread() instanceof RegionWorkerThread)) {
             synchronized (FabroliaLocks.tickLockOr(lock)) {
                 return original.call(projectile, serverLevel, itemStack, shootFunction);

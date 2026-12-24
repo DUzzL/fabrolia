@@ -2,6 +2,7 @@ package com.axalotl.fabrolia.common.mixin.network;
 
 import com.axalotl.fabrolia.common.regions.AsyncIslandPlayerTicks;
 import com.axalotl.fabrolia.common.regions.ConnectionOutbox;
+import com.axalotl.fabrolia.common.regions.crowd.CrowdPhase;
 import com.axalotl.fabrolia.common.regions.FabroliaConnectionEventLoop;
 import com.axalotl.fabrolia.common.regions.IslandCommands;
 import com.axalotl.fabrolia.common.regions.NetherPortalPlayerAccess;
@@ -258,12 +259,12 @@ public abstract class ConnectionIslandPlayerMixin
     private void fabrolia$netherOrderedSend(Packet<?> packet,
                                            io.netty.channel.ChannelFutureListener listener,
                                            boolean flush, Operation<Void> original) {
-        // Only this transfer's own calls belong to its FIFO. Capturing unrelated
-        // sends by recipient can move a source UPDATE behind its deferred UNTRACK.
-        if (!NetherPortalPlayerAccess.capturesMetadata()
-                || !NetherPortalPlayerAccess.deferMetadata(
-                        () -> original.call(packet, listener, flush))) {
-            original.call(packet, listener, flush);
-        }
+        // A portal transfer's explicit FIFO takes precedence over general send order.
+        if (NetherPortalPlayerAccess.capturesMetadata()
+                && NetherPortalPlayerAccess.deferMetadata(() -> original.call(packet, listener, flush))) return;
+        // The exact recipient, listener and flush bit are fixed at the send site.
+        // Keep exclusive and nonexclusive packets in one per-body ordinal stream.
+        if (CrowdPhase.active() && CrowdPhase.journal(() -> original.call(packet, listener, flush))) return;
+        original.call(packet, listener, flush);
     }
 }

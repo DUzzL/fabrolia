@@ -1010,80 +1010,127 @@ public final class AsyncIslandPlayerTicks {
     }
 
     /**
-     * Main's optional chunk-view reconciliation owns both the player session
-     * and its island. Coordinates alone are not authority while an old-owner
-     * turn is crossing a boundary. The existing Main execution lease also
-     * prevents a new island from rebinding an idle session after our snapshot.
+     * Main's optional player read owns both the player session and its island.
+     * Coordinates alone are not authority while an old-owner turn is crossing
+     * a boundary. The Main execution lease prevents a new island from rebinding
+     * an idle session. Never wait for foreign ownership in the body: chunk-sent
+     * callbacks can need a second island, so delivery only tries that claim.
      */
-    public static boolean tryRunMainTrackingView(ServerPlayer player, Runnable body) {
-        if (physicalMain(player) != MinecraftThreadCheck.YES) {
-            throw new IllegalStateException("Main tracking view entered off physical Main");
+    public static boolean tryRunMainPlayerRead(ServerPlayer player, Runnable body) {
+        ServerLevel level = player.level();
+        if (!RegionalPlayerEntityTicksV2.isPhysicalServerThread(level.getServer())) {
+            throw new IllegalStateException("Main player read entered off physical Main");
         }
         PlayerState state = player instanceof AsyncIslandPlayerAccess ? state(player) : null;
-        MainExecutionLease lease;
-        IslandRegistry.PIsland attached = null;
+        ServerGamePacketListenerImpl listener = player.connection;
+        IslandPlayerTurnSession.OwnerStamp stamp = null;
+        IslandRegistry.PIsland owner;
         if (state == null) {
-            lease = new MainExecutionLease(null, true);
+            owner = mainReadSpatialOwner(level, player);
         } else {
             synchronized (state) {
-                var view = state.session.view();
-                if (state.netherReservation != null || state.mainDisconnectPending
-                        || (view.phase() != IslandPlayerTurnSession.Phase.MAIN
-                            && view.phase() != IslandPlayerTurnSession.Phase.ISLAND_READY)) {
+                if (state.netherReservation != null || state.mainDisconnectPending) {
                     return false;
                 }
-                if (view.phase() == IslandPlayerTurnSession.Phase.ISLAND_READY) {
-                    var stamp = view.owner();
-                    if (stamp == null || stamp.playerIdentity() != player
-                            || stamp.listenerIdentity() != player.connection
+                stamp = state.session.ownerInPhase(
+                        phase -> phase == IslandPlayerTurnSession.Phase.ISLAND_READY);
+                if (stamp != null) {
+                    if (stamp.playerIdentity() != player
+                            || stamp.listenerIdentity() != listener
                             || !(stamp.islandIdentity() instanceof IslandRegistry.PIsland island)
                             || stamp.islandId() != island.id || stamp.islandGeneration() != island.gen
                             || stamp.domainIdentity() != island.domain || island.retired) {
                         return false;
                     }
-                    attached = island;
+                    owner = island;
+                } else if (state.session.phase() == IslandPlayerTurnSession.Phase.MAIN) {
+                    owner = mainReadSpatialOwner(level, player);
+                } else {
+                    return false;
                 }
-                if (state.mainExecutionLeases == Integer.MAX_VALUE) {
-                    throw new IllegalStateException("A5 Main execution lease count exhausted");
-                }
-                lease = new MainExecutionLease(state, true);
-                state.mainExecutionLeases++;
             }
         }
-        IslandRegistry.PIsland owner = attached;
-        boolean release = false;
+        MainExecutionLease lease = null;
+        boolean tookClaim = false;
         boolean ran = false;
         Throwable failure = null;
         try {
-            RegionizedServer runtime = RegionScheduler.forLevel(player.level());
-            if (owner == null && runtime != null) {
-                owner = runtime.islandOwnerOfChunk(player.chunkPosition().pack());
-            }
-            if (owner == null
-                    || (runtime != null && runtime.currentThreadHoldsAllClaims())
-                    || IslandCommands.mainHolds(owner)) {
-                RegionScheduler.runSuccessBodyIfHealthy(body);
-                ran = true;
-            } else if (IslandCommands.tryMainClaim(owner)) {
-                release = true;
-                RegionScheduler.runSuccessBodyIfHealthy(body);
-                ran = true;
+            // Same order as an island turn: claim, then state. Reserving Main
+            // execution before a failed claim would send an otherwise admissible
+            // island ordinal to Main even though this optional body never ran.
+            if (owner == null || holdsMainReadClaim(owner)
+                    || (tookClaim = IslandCommands.tryMainClaim(owner, "mainPlayerRead"))) {
+                if (state != null) {
+                    synchronized (state) {
+                        if (player.level() == level && player.connection == listener
+                                && (listener == null || listener.player == player)
+                                && state(player) == state
+                                && state.netherReservation == null && !state.mainDisconnectPending) {
+                            boolean sameOwner;
+                            if (stamp == null) {
+                                sameOwner = state.session.phase() == IslandPlayerTurnSession.Phase.MAIN
+                                        && mainReadSpatialOwner(level, player) == owner;
+                            } else {
+                                sameOwner = state.session.ownerInPhase(
+                                        phase -> phase == IslandPlayerTurnSession.Phase.ISLAND_READY) == stamp
+                                        && !owner.retired && owner.gen == stamp.islandGeneration()
+                                        && owner.domain == stamp.domainIdentity();
+                                if (sameOwner) {
+                                    // A split may leave the old session and its island live, while
+                                    // another island is already approaching this player's ordinal.
+                                    // Only an ownerless crossing still belongs solely to the stamp.
+                                    var spatial = mainReadSpatialOwner(level, player);
+                                    sameOwner = spatial == null || spatial == owner;
+                                }
+                            }
+                            if (sameOwner) {
+                                if (state.mainExecutionLeases == Integer.MAX_VALUE) {
+                                    throw new IllegalStateException("A5 Main execution lease count exhausted");
+                                }
+                                lease = new MainExecutionLease(state, true);
+                                state.mainExecutionLeases++;
+                            }
+                        }
+                    }
+                }
+                if (state == null || lease != null) {
+                    RegionScheduler.runSuccessBodyIfHealthy(body);
+                    ran = true;
+                }
             }
         } catch (Throwable thrown) {
             failure = publishFatalFailure(thrown);
         } finally {
-            if (release) {
+            if (lease != null) {
+                try {
+                    failure = lease.finish(failure);
+                } catch (Throwable cleanup) {
+                    failure = publishFatalFailure(FailStops.mergeFailure(failure, cleanup));
+                }
+            }
+            if (tookClaim) {
                 try {
                     IslandCommands.mainRelease(owner);
                 } catch (Throwable cleanup) {
                     failure = publishFatalFailure(FailStops.mergeFailure(failure, cleanup));
                 }
             }
-            failure = lease.finish(failure);
         }
         if (failure != null) FailStops.rethrow(publishFatalFailure(failure));
         RegionScheduler.commitSuccessIfHealthy(() -> {});
         return ran;
+    }
+
+    private static IslandRegistry.PIsland mainReadSpatialOwner(ServerLevel level, ServerPlayer player) {
+        RegionizedServer runtime = RegionScheduler.publishedForLevel(level);
+        return runtime == null ? null : runtime.islandOwnerOfChunk(player.chunkPosition().pack());
+    }
+
+    private static boolean holdsMainReadClaim(IslandRegistry.PIsland owner) {
+        if (IslandCommands.mainHolds(owner) || IslandCommands.mainFenceOwns(owner)) return true;
+        ServerLevel ownerLevel = owner.domainLevel();
+        RegionizedServer runtime = ownerLevel == null ? null : RegionScheduler.publishedForLevel(ownerLevel);
+        return runtime != null && runtime.currentThreadHoldsAllClaims();
     }
 
     /**
@@ -7843,9 +7890,9 @@ public final class AsyncIslandPlayerTicks {
             // Work parks behind a lease only when a body under that lease pumped a task of this
             // listener (a managed block). The listener-tick lease exists only in MAIN and holds
             // MAIN against island attach, so only a disconnect ends MAIN meanwhile.
-            // tryRunMainTrackingView also takes a lease in ISLAND_READY, but its body
-            // (ChunkMap.updateChunkTracking) never pumps the task queue, so nothing parks behind
-            // it. Parked work in any other phase is a broken invariant.
+            // tryRunMainPlayerRead can enter ISLAND_READY, which has no Main
+            // ingress to park. Even if a loader callback pumps Main and hands
+            // off the session, the lease prevents reattachment until it ends.
             throw new IllegalStateException(
                     "A5 Main work parked behind a lease found phase " + phase);
         }

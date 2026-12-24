@@ -4,6 +4,7 @@ import com.axalotl.fabrolia.common.mixin.entity.CreeperExplosionAccessor;
 import com.axalotl.fabrolia.common.mixin.entity.LargeFireballExplosionAccessor;
 import com.axalotl.fabrolia.common.mixin.entity.MinecartTntExplosionAccessor;
 import com.axalotl.fabrolia.common.mixin.entity.PrimedTntExplosionAccessor;
+import com.axalotl.fabrolia.common.mixin.entity.SulfurCubeExplosionAccessor;
 import com.google.common.collect.ImmutableList;
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 import net.minecraft.SharedConstants;
@@ -12,9 +13,11 @@ import net.minecraft.server.Bootstrap;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EntityType;
+import net.minecraft.world.entity.SulfurCubeArchetype.ExplosionData;
 import net.minecraft.world.entity.animal.pig.Pig;
 import net.minecraft.world.entity.item.PrimedTnt;
 import net.minecraft.world.entity.monster.Creeper;
+import net.minecraft.world.entity.monster.cubemob.SulfurCube;
 import net.minecraft.world.entity.projectile.hurtingprojectile.LargeFireball;
 import net.minecraft.world.entity.vehicle.minecart.MinecartTNT;
 import net.minecraft.world.level.ChunkPos;
@@ -24,6 +27,7 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
 import java.lang.reflect.Method;
+import java.util.Optional;
 import com.axalotl.fabrolia.common.testsupport.TestSources;
 
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -62,6 +66,34 @@ final class ExplosiveTreeFenceTest {
         assertTrue(f.leaves(creeper(100, true, false)), "swelling creeper with ExplosionRadius 100");
         assertFalse(f.leaves(creeper(100, false, false)), "a creeper that is not swelling cannot explode this tick");
         assertTrue(f.leaves(fireball(100)), "fireball with ExplosionPower 100");
+    }
+
+    @Test
+    void zeroLengthCreeperFuseCanExplodeEvenWhenBackingOff() throws Exception {
+        Fixture f = new Fixture();
+        Boom creeper = creeper(100, false, false);
+        creeper.maxSwell = 0;
+        assertTrue(f.leaves(creeper));
+    }
+
+    @Test
+    void sulfurCubeFencesOnlyABlastThatCanLeaveItsIsland() throws Exception {
+        Fixture f = new Fixture();
+        Cube cube = at(Cube.class);
+        cube.fuse = 1;
+        assertFalse(f.leaves(cube), "no explosive archetype");
+        cube.data = new ExplosionData(4, false, 20);
+        assertFalse(f.leaves(cube), "local blast must stay in list order");
+        cube.data = new ExplosionData(100, true, 20);
+        assertTrue(f.leaves(cube), "the fuse decrements before the explosion check");
+        Pig vehicle = at(Pig.class);
+        passengers(vehicle, cube);
+        cube.fuse = 0;
+        assertTrue(f.leaves(vehicle), "mounted cube with expired fuse");
+        cube.fuse = 2;
+        assertFalse(f.leaves(vehicle), "not expiring yet");
+        cube.fuse = -1;
+        assertFalse(f.leaves(vehicle), "unprimed");
     }
 
     @Test
@@ -124,6 +156,7 @@ final class ExplosiveTreeFenceTest {
     private static Boom creeper(int radius, boolean swelling, boolean powered) throws Exception {
         Boom creeper = at(Boom.class);
         creeper.radius = radius;
+        creeper.maxSwell = 30;
         creeper.swelling = swelling;
         creeper.powered = powered;
         return creeper;
@@ -163,14 +196,24 @@ final class ExplosiveTreeFenceTest {
 
     @SuppressWarnings({"rawtypes", "unchecked"})
     private static final class Boom extends Creeper implements CreeperExplosionAccessor {
-        int radius;
+        int radius, maxSwell;
         boolean swelling;
         boolean powered;
         private Boom() { super((EntityType) null, (Level) null); }
         @Override public int fabrolia$explosionRadius() { return radius; }
+        @Override public int fabrolia$swell() { return 0; }
+        @Override public int fabrolia$maxSwell() { return maxSwell; }
         @Override public boolean isIgnited() { return false; }
         @Override public int getSwellDir() { return swelling ? 1 : -1; }
         @Override public boolean isPowered() { return powered; }
+    }
+
+    private static final class Cube extends SulfurCube implements SulfurCubeExplosionAccessor {
+        int fuse;
+        ExplosionData data;
+        private Cube() { super(null, null); }
+        @Override public int getFuse() { return fuse; }
+        @Override public Optional<ExplosionData> fabrolia$explosionData() { return Optional.ofNullable(data); }
     }
 
     @SuppressWarnings({"rawtypes", "unchecked"})

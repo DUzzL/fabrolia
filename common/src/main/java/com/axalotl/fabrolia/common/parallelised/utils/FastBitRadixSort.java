@@ -4,23 +4,30 @@ import com.axalotl.fabrolia.common.regions.RegionWorkerThread;
 import net.minecraft.world.entity.Entity;
 
 import java.lang.ref.WeakReference;
+import java.util.Arrays;
 
 /**
  * Distance sort for the sensor mixins: squared distances as raw long bits
- * (order-preserving for non-negative doubles), MSB radix partitioning, SIMD
- * batch distance when the Vector API is available.
- * Dense Java sorts rank and merge pairs of runs on regional workers. The owner
- * reads each position once and applies the resulting order after the join.
+ * (order-preserving for non-negative doubles), SIMD batch distance when the
+ * Vector API is available. A crowd spreads its squared distances fairly evenly,
+ * so one stable scatter over the observed range leaves only close neighbours to
+ * compare. Ranges that cannot be scaled use an MSB radix partition, or ranked
+ * runs on regional workers when dense. Java ranks one capture of the positions
+ * and applies the resulting order afterwards.
  *
  * <p><b>Stability:</b> vanilla sorts these lists with TimSort, which is
  * STABLE — equal distances keep encounter order, and ties are routine
- * (an item stack pile at one coordinate, paired mobs in one block). The radix
- * partition alone is not stable, so every comparison tie-breaks on the
- * original index: the result is exactly TimSort's, including which item of a
- * same-position pile a mob picks.
+ * (an item stack pile at one coordinate, paired mobs in one block). The scatter
+ * and insertion passes are stable. The radix partition is not, so it tie-breaks
+ * on the original index: the result is exactly TimSort's, including which item
+ * of a same-position pile a mob picks.
  */
 public final class FastBitRadixSort {
     private static final int SMALL_ARRAY_THRESHOLD = 6;
+    // Up to this size moving candidates directly beats ranking them first.
+    private static final int MAX_DIRECT_SORT = 16;
+    // Larger buckets are partitioned by key instead of insertion-sorted.
+    private static final int MAX_INSERTION_BUCKET = 48;
     // Below this size publishing and joining runs costs more than sorting locally.
     private static final int MIN_DENSE_SORT = 2048;
     private static final int MAX_DENSE_RUNS = 4;
@@ -59,7 +66,7 @@ public final class FastBitRadixSort {
     private static final class Workspace {
         boolean inUse;
         long[] bits;
-        int[] idx;
+        int[] order, buckets, bucketEnds;
         long[] packed, mergeScratch;
         double[] x, y, z;
         NativeBufs nativeBufs;
@@ -74,16 +81,24 @@ public final class FastBitRadixSort {
             }
         }
 
-        int[] ensureOrdinals(int size) {
-            if (idx == null || idx.length < size) idx = new int[bits.length];
-            return idx;
+        int[] ensureOrder(int size) {
+            if (order == null || order.length < size) order = new int[bits.length];
+            return order;
         }
 
-        void ensureDense(int size) {
-            if (packed == null || packed.length < size) {
-                mergeScratch = new long[bits.length];
-                packed = new long[bits.length];
-            }
+        void ensureBuckets(int size) {
+            if (buckets == null || buckets.length < size) buckets = new int[bits.length];
+            if (bucketEnds == null || bucketEnds.length < size * 2) bucketEnds = new int[bits.length * 2];
+        }
+
+        long[] ensurePacked(int size) {
+            if (packed == null || packed.length < size) packed = new long[bits.length];
+            return packed;
+        }
+
+        long[] ensureMergeScratch(int size) {
+            if (mergeScratch == null || mergeScratch.length < size) mergeScratch = new long[bits.length];
+            return mergeScratch;
         }
     }
 
@@ -122,7 +137,7 @@ public final class FastBitRadixSort {
         // Batch-FFI path: one Rust call computes squared distances AND the
         // stable permutation (ties by encounter index — TimSort-equivalent);
         // only the Object[] shuffle stays in Java.
-        if (DistanceSortBridge.available()) {
+        if (DistanceSortBridge.available() && size <= Integer.MAX_VALUE / Double.BYTES) {
             NativeBufs nb = workspace.nativeBufs;
             if (nb == null) workspace.nativeBufs = nb = new NativeBufs();
             nb.ensure(size);
@@ -141,7 +156,7 @@ public final class FastBitRadixSort {
                     System.arraycopy(scratch, 0, entities, 0, size);
                 } finally {
                     // Worker-local buffers outlive entities and their levels.
-                    java.util.Arrays.fill(scratch, 0, size, null);
+                    Arrays.fill(scratch, 0, size, null);
                 }
                 return;
             }
@@ -150,9 +165,9 @@ public final class FastBitRadixSort {
         RegionWorkerThread worker = size >= MIN_DENSE_SORT
                 && Thread.currentThread() instanceof RegionWorkerThread current
                 && current.allowsParallelCalculations() ? current : null;
+        // The bridge makes no input-buffer guarantees on a declined operation.
         workspace.ensureJava(size, VectorOpsBootstrap.AVAILABLE);
         long[] bits = workspace.bits;
-        int[] idx = worker == null ? workspace.ensureOrdinals(size) : null;
         long any = 0, all = -1L;
         if (VectorOpsBootstrap.AVAILABLE) {
             double[] ex = workspace.x, ey = workspace.y, ez = workspace.z;
@@ -161,7 +176,6 @@ public final class FastBitRadixSort {
                 ex[i] = e.getX();
                 ey[i] = e.getY();
                 ez[i] = e.getZ();
-                if (idx != null) idx[i] = i;
             }
             VectorOps.batchDistanceSquaredBits(ex, ey, ez, tx, ty, tz, bits, size);
             for (int i = 0; i < size; i++) {
@@ -173,7 +187,6 @@ public final class FastBitRadixSort {
                 Entity e = (Entity) entities[i];
                 long key = DenseDistanceOrder.squaredBits(e.getX() - tx, e.getY() - ty, e.getZ() - tz);
                 bits[i] = key;
-                if (idx != null) idx[i] = i;
                 any |= key;
                 all &= key;
             }
@@ -182,28 +195,151 @@ public final class FastBitRadixSort {
         // A pile of identical keys is already stable; don't publish any work.
         long variation = any ^ all;
         if (variation == 0) return;
+        if (size <= MAX_DIRECT_SORT) {
+            sortDirectly(entities, bits, size);
+            return;
+        }
+        if (rankByRange(workspace, bits, size, worker != null)) {
+            apply(entities, workspace.order, size);
+            return;
+        }
         if (worker != null) {
-            workspace.ensureDense(size);
-            var ranking = new DenseDistanceOrder(bits, workspace.packed, workspace.mergeScratch,
-                    size, MAX_DENSE_RUNS, variation);
+            var ranking = new DenseDistanceOrder(bits, workspace.ensurePacked(size),
+                    workspace.ensureMergeScratch(size), size, MAX_DENSE_RUNS, variation);
             if (worker.tryRankSensor(MAX_DENSE_RUNS, ranking::rankRuns)) {
                 ranking.apply(entities);
                 return;
             }
-            idx = workspace.ensureOrdinals(size);
-            for (int i = 0; i < size; i++) idx[i] = i;
         }
 
-        int varyingBit = Long.SIZE - 1 - Long.numberOfLeadingZeros(variation);
-        fastRadixSort(entities, bits, idx, 0, size - 1, varyingBit);
+        int[] order = workspace.ensureOrder(size);
+        for (int i = 0; i < size; i++) order[i] = i;
+        fastRadixSort(bits, order, 0, size - 1, highestBit(variation));
+        apply(entities, order, size);
     }
 
-    private static void fastRadixSort(Object[] ents, long[] bits, int[] idx, int low, int high, int bit) {
+    private static int highestBit(long variation) {
+        return Long.SIZE - 1 - Long.numberOfLeadingZeros(variation);
+    }
+
+    private static void sortDirectly(Object[] entities, long[] bits, int size) {
+        for (int i = 1; i < size; i++) {
+            long key = bits[i];
+            if (bits[i - 1] <= key) continue;
+            Object entity = entities[i];
+            int j = i;
+            do {
+                bits[j] = bits[j - 1];
+                entities[j] = entities[j - 1];
+            } while (--j > 0 && bits[j - 1] > key);
+            bits[j] = key;
+            entities[j] = entity;
+        }
+    }
+
+    /**
+     * Scatter keys stably into equal slices of their numeric range, then finish on the
+     * exact keys. Scaling is monotonic, so it can merge distinct keys into one bucket
+     * but never reorder buckets. Leaves {@code bits} untouched. Declines a range without
+     * a finite scale, or a dominant bucket when other workers can rank the runs.
+     */
+    private static boolean rankByRange(Workspace workspace, long[] bits, int size, boolean canShare) {
+        if (bits.length > Integer.MAX_VALUE / 2) return false; // two bucket ends per workspace slot
+        long min = bits[0], max = min;
+        for (int i = 1; i < size; i++) {
+            min = Math.min(min, bits[i]);
+            max = Math.max(max, bits[i]);
+        }
+        int count = size * 2;
+        double base = Double.longBitsToDouble(min);
+        double scale = (count - 1) / (Double.longBitsToDouble(max) - base);
+        // An infinite or NaN distance gives 0 or NaN; a subnormal range can overflow.
+        if (!(scale > 0 && scale < Double.POSITIVE_INFINITY)) return false;
+
+        workspace.ensureBuckets(size);
+        int[] buckets = workspace.buckets, ends = workspace.bucketEnds;
+        Arrays.fill(ends, 0, count, 0);
+        for (int i = 0; i < size; i++) {
+            int bucket = (int) ((Double.longBitsToDouble(bits[i]) - base) * scale);
+            buckets[i] = bucket;
+            ends[bucket]++;
+        }
+        int start = 0, largest = 0;
+        for (int bucket = 0; bucket < count; bucket++) {
+            int length = ends[bucket];
+            ends[bucket] = start;
+            start += length;
+            largest = Math.max(largest, length);
+        }
+        if (canShare && largest > size >>> 2) return false;
+
+        long[] keys = workspace.ensurePacked(size);
+        int[] order = workspace.ensureOrder(size);
+        for (int i = 0; i < size; i++) {
+            int dest = ends[buckets[i]]++;
+            keys[dest] = bits[i];
+            order[dest] = i;
+        }
+        if (largest <= MAX_INSERTION_BUCKET) {
+            finishEncounterOrdered(keys, order, 0, size);
+            return true;
+        }
+        int from = 0;
+        for (int bucket = 0; bucket < count; bucket++) {
+            int to = ends[bucket];
+            if (to - from <= MAX_INSERTION_BUCKET) {
+                finishEncounterOrdered(keys, order, from, to);
+            } else {
+                long first = keys[from], variation = 0;
+                for (int i = from + 1; i < to; i++) variation |= first ^ keys[i];
+                // The scatter already left exact ties in encounter order. The radix
+                // partition consumes tied keys, so only the order is valid after it.
+                if (variation != 0) fastRadixSort(keys, order, from, to - 1, highestBit(variation));
+            }
+            from = to;
+        }
+        return true;
+    }
+
+    /** Insertion sort for a range whose equal keys already have ascending ordinals. */
+    private static void finishEncounterOrdered(long[] keys, int[] order, int from, int to) {
+        for (int i = from + 1; i < to; i++) {
+            long key = keys[i];
+            if (keys[i - 1] <= key) continue;
+            int ordinal = order[i], j = i;
+            do {
+                keys[j] = keys[j - 1];
+                order[j] = order[j - 1];
+            } while (--j > from && keys[j - 1] > key);
+            keys[j] = key;
+            order[j] = ordinal;
+        }
+    }
+
+    /** Follow each cycle of the destination-to-source order, without copying live objects to scratch. */
+    private static void apply(Object[] entities, int[] order, int size) {
+        for (int start = 0; start < size; start++) {
+            int from = order[start];
+            if (from == start) continue;
+            Object first = entities[start];
+            int dest = start;
+            do {
+                entities[dest] = entities[from];
+                order[dest] = dest;
+                dest = from;
+                from = order[dest];
+            } while (from != start);
+            entities[dest] = first;
+            order[dest] = dest;
+        }
+    }
+
+    private static void fastRadixSort(long[] bits, int[] idx, int low, int high, int bit) {
         if (low >= high) {
             return;
         }
         if (high - low <= SMALL_ARRAY_THRESHOLD) {
-            insertionSort(ents, bits, idx, low, high);
+            insertionSort(bits, idx, low, high);
             return;
         }
         if (bit < 0) {
@@ -226,40 +362,44 @@ public final class FastBitRadixSort {
         int j = high;
         final long mask = 1L << bit;
 
-        while (i <= j) {
-            while (i <= j && (bits[i] & mask) == 0) i++;
-            while (i <= j && (bits[j] & mask) != 0) j--;
-            if (i < j) swap(ents, bits, idx, i++, j--);
+        while (i <= j && (bits[i] & mask) == 0) i++;
+        while (i <= j && (bits[j] & mask) != 0) j--;
+        if (i < j) {
+            do {
+                swap(bits, idx, i++, j--);
+                while (i <= j && (bits[i] & mask) == 0) i++;
+                while (i <= j && (bits[j] & mask) != 0) j--;
+            } while (i < j);
+        } else if (i > high || j < low) {
+            // An empty side means no entries moved. Skip the whole common
+            // prefix rather than repeatedly partitioning this same block.
+            long first = bits[low], variation = 0;
+            for (int k = low + 1; k <= high; k++) variation |= first ^ bits[k];
+            fastRadixSort(bits, idx, low, high, highestBit(variation));
+            return;
         }
-
-        if (low < j) fastRadixSort(ents, bits, idx, low, j, bit - 1);
-        if (i < high) fastRadixSort(ents, bits, idx, i, high, bit - 1);
+        if (low < j) fastRadixSort(bits, idx, low, j, bit - 1);
+        if (i < high) fastRadixSort(bits, idx, i, high, bit - 1);
     }
 
     /** Insertion sort on (distanceBits, originalIndex) — the stable order. */
-    private static void insertionSort(Object[] ents, long[] bits, int[] idx, int low, int high) {
+    private static void insertionSort(long[] bits, int[] idx, int low, int high) {
         for (int i = low + 1; i <= high; i++) {
             int j = i;
-            Object currentEntity = ents[j];
             long currentBits = bits[j];
             int currentIdx = idx[j];
             while (j > low && (bits[j - 1] > currentBits
                     || (bits[j - 1] == currentBits && idx[j - 1] > currentIdx))) {
-                ents[j] = ents[j - 1];
                 bits[j] = bits[j - 1];
                 idx[j] = idx[j - 1];
                 j--;
             }
-            ents[j] = currentEntity;
             bits[j] = currentBits;
             idx[j] = currentIdx;
         }
     }
 
-    private static void swap(Object[] ents, long[] bits, int[] idx, int a, int b) {
-        Object tempEntity = ents[a];
-        ents[a] = ents[b];
-        ents[b] = tempEntity;
+    private static void swap(long[] bits, int[] idx, int a, int b) {
         long tempBits = bits[a];
         bits[a] = bits[b];
         bits[b] = tempBits;

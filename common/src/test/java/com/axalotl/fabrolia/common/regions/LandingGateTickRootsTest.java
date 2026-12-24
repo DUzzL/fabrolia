@@ -3,9 +3,6 @@ package com.axalotl.fabrolia.common.regions;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 
-import java.io.IOException;
-import java.nio.file.Files;
-import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.regex.Matcher;
@@ -202,18 +199,5 @@ class LandingGateTickRootsTest {
         gate.endTimerTick(102);
         gate.afterWorldClock();
         assertTrue(gate.admit(island, boundary, env.now, Long.MAX_VALUE) <= 0, "released after the timer queue");
-    }
-
-    @Test
-    void theFunctionTickIsMarkedAroundTheTickTagWindow() throws IOException {
-        String mixin = Files.readString(Path.of(
-                "src/main/java/com/axalotl/fabrolia/common/mixin/commands/ServerFunctionManagerMixin.java"));
-        int begins = mixin.indexOf("OrderIds.functionTickBegins(");
-        int window = mixin.indexOf(".AdvancementBuffer.beginTickHeadWindow(functionsQueued)");
-        int original = mixin.indexOf("RegionScheduler.runSuccessBodyIfHealthy(() -> original.call());");
-        int endWindow = mixin.indexOf(".AdvancementBuffer.endTickHeadWindow(failure);");
-        int ends = mixin.indexOf("OrderIds.functionTickEnds();");
-        assertTrue(begins > 0 && begins < window, "marked before the sticky fence can be taken");
-        assertTrue(original < endWindow && endWindow < ends, "ended after the sticky fence was released");
     }
 }

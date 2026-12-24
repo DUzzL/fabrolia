@@ -8,4 +8,10 @@ import org.spongepowered.asm.mixin.gen.Accessor;
 public interface CreeperExplosionAccessor {
     @Accessor("explosionRadius")
     int fabrolia$explosionRadius();
+
+    @Accessor("swell")
+    int fabrolia$swell();
+
+    @Accessor("maxSwell")
+    int fabrolia$maxSwell();
 }

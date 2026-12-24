@@ -51,6 +51,10 @@ public class SynchronisePlugin implements IMixinConfigPlugin {
      */
     private static final int SKIP_SYNTHETIC_ABSTRACT_NATIVE_BRIDGE_STATIC = 0x1548;
     private static final int SYNCHRONIZED = 0x20; // synchronized
+    // The crowd tick wrapper narrows its own monitor to path state. Neither the
+    // wrapper nor the world probe after its monitor exit may receive the bit.
+    private static final Set<String> NAVIGATION_SPLIT_TICK =
+            Set.of("tick", "fabrolia$tickNavigation", "getGroundY");
     private final Multimap<String, String> mixin2MethodsExcludeMap = ArrayListMultimap.create();
     private final TreeSet<String> syncAllSet = new TreeSet<>();
 
@@ -121,8 +125,8 @@ public class SynchronisePlugin implements IMixinConfigPlugin {
         mixin2MethodsExcludeMap.put("com.axalotl.fabrolia.common.mixin.utils.SyncAllMixin", "canFloat");
         mixin2MethodsExcludeMap.put("com.axalotl.fabrolia.common.mixin.utils.SyncAllMixin", "getNodeEvaluator");
         // PathNavigation.stop is OWNER-ROUTED, not monitored (task #40): the body is
-        // one reference write (path = null), and FabroliaPathNavigationMixin's HEAD
-        // inject (fabrolia$routedStop) defers any cross-context call to the owner
+        // one reference write (path = null), and FabroliaPathNavigationMixin's wrapper
+        // (fabrolia$routedStop) defers any cross-context call to the owner
         // island's lane via NavRecompute.stopCrossContextDeferred — so a monitor
         // here would only re-arm the task-#32 cycle for the doors that reach stop
         // from MAIN (TeleportCommand.performTeleport, PiglinAi.stopWalking via
@@ -225,11 +229,14 @@ public class SynchronisePlugin implements IMixinConfigPlugin {
         Collection<String> excludedMethods = mixin2MethodsExcludeMap.get(mixinClassName);
 
         if (syncAllSet.contains(mixinClassName)) {
+            boolean navigation = "net.minecraft.world.entity.ai.navigation.PathNavigation".equals(targetClassName);
             for (MethodNode method : targetClass.methods) {
                 // isExcluded (not a plain contains) so that Mixin-mangled injector
                 // handler names (handler$xxx000$<name>) match their exemption too —
                 // otherwise a handler carries the very monitor its exemption removed.
-                if ((method.access & SKIP_SYNTHETIC_ABSTRACT_NATIVE_BRIDGE_STATIC) == 0 && !method.name.equals("<init>") && !isExcluded(method.name, excludedMethods)) {
+                if ((method.access & SKIP_SYNTHETIC_ABSTRACT_NATIVE_BRIDGE_STATIC) == 0 && !method.name.equals("<init>")
+                        && !isExcluded(method.name, excludedMethods)
+                        && !(navigation && isExcluded(method.name, NAVIGATION_SPLIT_TICK))) {
                     method.access |= SYNCHRONIZED;
                     logSynchronize(method.name, targetClassName, mixinClassName);
                 }

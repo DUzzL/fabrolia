@@ -15,8 +15,8 @@ in different places is limited by a single core. Fabrolia splits every dimension
 into regions of 8×8 chunks. Loaded regions that touch form an **island**, for
 example a player's base and everything around it. By default each island ticks
 on its own clock. Different islands can tick entities, block entities and
-scheduled ticks at the same time. Within one island, entities tick in vanilla's
-order.
+scheduled ticks at the same time. Within one island, workers can also share
+groups of vanilla mobs. Each mob still runs its full tick, including AI.
 
 Islands share a bounded set of worker threads. No extra JVM arguments are needed.
 
@@ -27,7 +27,8 @@ simulation frames. Unfreezing resumes each island's configured rate. The old
 ## When it helps
 
 Fabrolia gains where work is spread over separate areas, for example players in
-different bases. One huge base with everyone in it stays one island. World generation
+different bases. A large base still forms one island. A crowd needs enough space
+for independent work: mobs stacked inside one block are ticked in order. World generation
 is C2ME's field, and with piston-heavy redstone the single-threaded light engine
 becomes the limit (ScalableLux helps there).
 
@@ -69,16 +70,18 @@ Operators:
 | --- | --- | --- |
 | `/fabrolia regions player <player>` | 2 | TPS where another player is. |
 | `/fabrolia regions playerticks [on\|off]` | 4 | Tick eligible players on their own island (`on`) or on the server thread (`off`). |
-| `/fabrolia regions islandentities [vanilla\|parallel]` | 4 | Use serial or adaptive parallel calculations from the next island tick. Neither mode changes tick order. |
+| `/fabrolia regions islandentities [vanilla\|parallel]` | 4 | Use serial or adaptive parallel calculations from the next island tick. Independent of crowd ticking. |
+| `/fabrolia regions islandcrowd [on\|off]` | 4 | Share vanilla mob ticks or restore strict list order starting with the next entity phase. `/fabrolia regions` shows helper activity, local pair ticks, serial handoffs and reasons for serial execution. |
 | `/fabrolia regions on\|off\|toggle` | 4 | Region threading on or off. |
 | `/fabrolia regions rate here <tps>` | 4 | Change an autonomous island's rate. Islands never run ahead of the server's tick, so a rate above the server's tick rate runs at the server's rate. |
 | `/fabrolia regions sprint here <ticks>` | 4 | Advance an autonomous island by a tick count. |
 | `/fabrolia regions top verbose [count]` | 4 | Raw island figures for diagnosis. |
+| `/fabrolia regions debug fallbacks [reset]` | 4 | Main-thread work and waits by cause. Advancement counters show periodic misses resolved locally and routed heads that required a fence. They cover the process lifetime, even after `reset`. |
 | `/fabrolia regions debug orderids` | 4 | Item order-ID counters: records, dropped and late records, pending movement-gate skips, forced slot closes, write landings, waits and their timeouts (absent with `-Dfabrolia.orderIds=false`). |
 | `/fabrolia regions crossdim [on\|off]` | 4 | Overworld/Nether island coupling. |
 | `/fabrolia config reload` | 4 | Reloads `config/fabrolia.toml`. |
 | `/fabrolia config toggle` | 4 | Disables or enables Fabrolia. |
-| `/fabrolia config synchronizedEntities [add\|remove <entity>]` | 4 | Entity types that always tick on the main thread. |
+| `/fabrolia config synchronizedEntities [add\|remove <entity>]` | 4 | Exclude types from parallel mob groups and from parallel entity ticking when regions are off. |
 
 Diagnostics live under `/fabrolia regions debug`. On Fabric, a permissions mod
 that answers Fabric API's permission checks can grant the permissions
@@ -97,9 +100,10 @@ With Carpet, `/log tps` shows the main thread and the island you are on.
 | `enableRegionThreading` | `true` | Enable regional workers; does not select the clock. |
 | `enablePlayerTickActor` | `true` | Tick eligible players on their own island. |
 | `regionWorkerCount` | `-1` | Worker threads; `-1` uses the core count minus two. |
-| `islandEntityParallel` | `true` | Share large AI sensor and POI sorts, distance calculations for large multi-target paths, tracker page preparation and C2ME holder probes. The island owner still runs entity ticks, path expansion and world callbacks in order. `false` keeps these calculations on the calling thread. |
+| `islandEntityParallel` | `true` | Share large AI sensor and POI sorts, distance calculations for large multi-target paths, tracker page preparation and C2ME holder probes. `false` keeps these calculations on the calling thread. |
+| `islandCrowdParallel` | `true` | Share groups of at least 64 consecutive eligible vanilla mobs. A mob that needs its own turn breaks the group. Examples include modded mobs, riders, bosses, leashed, sleeping or burning mobs, mobs with active status effects and mobs wearing enchantments with `run_function` effects. Neighbours within four blocks horizontally (eight for groups with wide mobs) start in list order. Large moves stop further parallel starts for that group. Earlier ticks aren't replayed, so distant AI and newly formed contacts can observe a different order. Set to `false` for strict list order. |
 | `fabroliaCrossDimCoupling` | `true` | Overworld and Nether islands that overlap share one clock anchor. |
-| `synchronizedEntities` | TNT, item, XP orb | Entity types ticked serially; used only with `enableRegionThreading = false`. |
+| `synchronizedEntities` | TNT, item, XP orb | Entity types excluded from crowd ticking and from parallel entity ticking when region threading is off. |
 | `maxThreads` | `-1` | Threads of the helper pool; `-1` uses the core count. |
 | `threadPriority` | `4` | OS priority of the worker threads (1 to 10). |
 | `fabroliaSpawnLocalCapReservation` | `true` | Parallel spawning reserves a pack's slots in the per-player mob cap. |

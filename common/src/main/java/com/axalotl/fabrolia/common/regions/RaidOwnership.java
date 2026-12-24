@@ -1,5 +1,6 @@
 package com.axalotl.fabrolia.common.regions;
 
+import com.axalotl.fabrolia.common.regions.crowd.CrowdPhase;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.effect.MobEffects;
@@ -35,6 +36,14 @@ public final class RaidOwnership {
 
     /** The coordinator lends its claim only at an exclusive point, before taking any body lock. */
     public static void runFenced(ServerLevel level, String label, Runnable body) {
+        if (CrowdPhase.active()) {
+            CrowdPhase.runOnCoordinator(() -> runFencedEntered(level, label, body));
+        } else {
+            runFencedEntered(level, label, body);
+        }
+    }
+
+    private static void runFencedEntered(ServerLevel level, String label, Runnable body) {
         if (RegionalPlayerEntityTicksV2.isPhysicalServerThread(level.getServer())) {
             runMainFenced(body);
             return;

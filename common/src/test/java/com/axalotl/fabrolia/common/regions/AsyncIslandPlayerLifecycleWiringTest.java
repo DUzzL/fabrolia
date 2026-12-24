@@ -4,9 +4,11 @@ import com.axalotl.fabrolia.api.utils.SyncItemPickup;
 import com.axalotl.fabrolia.common.ParallelProcessor;
 import com.axalotl.fabrolia.common.mixin.network.PacketProcessorAccessor;
 import com.axalotl.fabrolia.common.mixin.network.ServerCommonPacketListenerAccessor;
+import com.axalotl.fabrolia.common.mixin.server.ChunkMapMixin;
 import com.axalotl.fabrolia.common.regions.AsyncIslandPlayerTicks.InboundPacket;
 import com.axalotl.fabrolia.common.regions.IslandPlayerTurnSession.OwnerStamp;
 import com.google.common.collect.ImmutableList;
+import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.axalotl.fabrolia.common.config.FabroliaConfig;
 import io.netty.channel.embedded.EmbeddedChannel;
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
@@ -23,6 +25,8 @@ import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.TickTask;
 
+import net.minecraft.server.level.ChunkMap;
+import net.minecraft.server.level.ChunkTrackingView;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.network.ServerGamePacketListenerImpl;
@@ -42,6 +46,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import com.axalotl.fabrolia.common.testsupport.TestSources;
@@ -2728,47 +2733,213 @@ final class AsyncIslandPlayerLifecycleWiringTest {
     }
 
     @Test
+    void busyOptionalMainReadDoesNotDivertAnUnstartedIslandPlayerTurn() throws Exception {
+        try (Fixture f = new Fixture(ClaimProbeServer.class)) {
+            var server = (ClaimProbeServer) f.level.getServer();
+            CountDownLatch startAdmission = new CountDownLatch(1);
+            CountDownLatch releaseUnit = new CountDownLatch(1);
+            CompletableFuture<OwnerStamp> admission = new CompletableFuture<>();
+            CompletableFuture<Void> unit = f.submitWorker(worker -> f.withClaim(worker, () -> {
+                assertTrue(startAdmission.await(5, TimeUnit.SECONDS));
+                admission.complete(f.admitReadyOwner());
+                assertTrue(releaseUnit.await(5, TimeUnit.SECONDS));
+            }));
+            // Pause at tryMainClaim's physical-thread check, after the read's
+            // initial check. The claimed unit now reaches the player's ordinal.
+            server.beforeClaim = () -> {
+                startAdmission.countDown();
+                try {
+                    admission.get(5, TimeUnit.SECONDS);
+                } catch (Exception failure) {
+                    throw new AssertionError(failure);
+                }
+            };
+            List<ChunkPos> reads = new ArrayList<>();
+            try {
+                assertFalse(AsyncIslandPlayerTicks.tryRunMainPlayerRead(
+                        f.player, () -> reads.add(f.player.chunkPosition())));
+                assertTrue(reads.isEmpty());
+                assertSame(f.owner, admission.get(5, TimeUnit.SECONDS),
+                        "a missed Main read must not force this ordinal onto Main");
+            } finally {
+                server.beforeClaim = null;
+                startAdmission.countDown();
+                releaseUnit.countDown();
+                unit.get(5, TimeUnit.SECONDS);
+            }
+        }
+    }
+
+    @Test
+    void reservedNetherTrackingPublishesBeforePeriodicReconciliationResumes() throws Exception {
+        try (Fixture f = new Fixture()) {
+            var map = (TrackingViewMap) unsafe().allocateInstance(TrackingViewMap.class);
+            set(ChunkMapMixin.class, map, "level", f.level);
+            var update = ChunkMapMixin.class.getDeclaredMethod("fabrolia$syncTrackingViewUpdate",
+                    ServerPlayer.class, Operation.class);
+            var periodic = ChunkMapMixin.class.getDeclaredMethod("fabrolia$ownerSafeViewUpdate",
+                    ChunkMap.class, ServerPlayer.class, Operation.class);
+            update.setAccessible(true);
+            periodic.setAccessible(true);
+
+            List<ChunkPos> published = new ArrayList<>();
+            Operation<Void> publishView = args -> {
+                published.add(((ServerPlayer) args[0]).chunkPosition());
+                return null;
+            };
+            Operation<Void> updateView = args -> {
+                try {
+                    update.invoke(map, args[1], publishView);
+                } catch (ReflectiveOperationException failure) {
+                    throw new AssertionError(failure);
+                }
+                return null;
+            };
+            assertTrue(IslandCommands.tryMainClaim(f.island));
+            try {
+                assertTrue(f.finishSessionOnMain(f.owner).isEmpty());
+                var reservation = NetherPortalPlayerAccess.reserve(f.player, new Object());
+                assertNotNull(reservation);
+                try {
+                    periodic.invoke(map, null, f.player, updateView);
+                    assertTrue(published.isEmpty(), "periodic reconciliation cannot enter a reserved player");
+                    update.invoke(map, f.player, publishView);
+                    assertEquals(List.of(new ChunkPos(8, 0)), published,
+                            "authoritative metadata must publish during its reserved body");
+                } finally {
+                    reservation.cancel(null);
+                }
+
+                f.position(16, 0, f.distant.gridKey);
+                periodic.invoke(map, null, f.player, updateView);
+                assertEquals(List.of(new ChunkPos(8, 0), new ChunkPos(16, 0)), published,
+                        "the next periodic callback samples the fresh destination");
+                assertTrue(IslandCommands.mainHolds(f.island),
+                        "a nested optional update must not release its caller's claim");
+            } finally {
+                IslandCommands.mainRelease(f.island);
+            }
+        }
+    }
+
+    /**
+     * Main changes the view distance while an island player's movement is between its provisional
+     * position and the rejection that takes it back. The distance applies now, around the last
+     * accepted position; the provisional one is never published.
+     */
+    @Test
+    void viewDistanceChangeDuringARejectedMoveKeepsTheAcceptedCenter() throws Exception {
+        try (Fixture f = new Fixture()) {
+            var map = (TrackingViewMap) unsafe().allocateInstance(TrackingViewMap.class);
+            set(ChunkMapMixin.class, map, "level", f.level);
+            var viewUpdate = ChunkMapMixin.class.getDeclaredMethod("fabrolia$ownerSafeViewUpdate",
+                    ChunkMap.class, ServerPlayer.class, Operation.class);
+            viewUpdate.setAccessible(true);
+            // Vanilla updateChunkTracking: the live position and the current distance.
+            Operation<Void> vanillaUpdate = args -> {
+                ServerPlayer player = (ServerPlayer) args[1];
+                synchronized (map) {
+                    map.applyChunkTrackingView(player,
+                            ChunkTrackingView.of(player.chunkPosition(), map.getPlayerViewDistance(player)));
+                }
+                return null;
+            };
+            ChunkPos accepted = new ChunkPos(8, 0);
+            f.player.setChunkTrackingView(ChunkTrackingView.of(accepted, 10));
+            CountDownLatch provisional = new CountDownLatch(1);
+            CountDownLatch reject = new CountDownLatch(1);
+            CompletableFuture<Void> unit = f.submitWorker(worker -> f.withClaim(worker, () -> {
+                var early = f.player.state.session.tryReserveEarly(f.owner, 1L).orElseThrow();
+                assertTrue(f.player.state.session.enterIslandBody(early));
+                f.position(16, 0, f.distant.gridKey);
+                provisional.countDown();
+                assertTrue(reject.await(5, TimeUnit.SECONDS));
+                f.position(8, 0, f.neighbor.gridKey);
+                assertTrue(f.player.state.session.completeRealEarly(early));
+                assertTrue(f.player.state.session.beginRealLate(early));
+                assertTrue(f.player.state.session.completeRealLate(early));
+            }));
+            try {
+                assertTrue(provisional.await(5, TimeUnit.SECONDS));
+                map.distance = 10;
+                viewUpdate.invoke(map, null, f.player, vanillaUpdate);
+                assertEquals(0, map.published, "an unchanged distance publishes nothing for a busy player");
+                for (int distance : new int[]{6, 12}) {
+                    map.distance = distance;
+                    viewUpdate.invoke(map, null, f.player, vanillaUpdate);
+                    assertEquals(ChunkTrackingView.of(accepted, distance), f.player.getChunkTrackingView());
+                }
+                assertEquals(0, f.player.state.mainExecutionLeases,
+                        "the update must not take the player's turn from its island");
+
+                f.player.setChunkTrackingView(ChunkTrackingView.EMPTY);
+                map.distance = 8;
+                viewUpdate.invoke(map, null, f.player, vanillaUpdate);
+                assertSame(ChunkTrackingView.EMPTY, f.player.getChunkTrackingView(),
+                        "a player that left the map gets no view back");
+                f.player.setChunkTrackingView(ChunkTrackingView.of(accepted, 12));
+            } finally {
+                reject.countDown();
+                unit.get(5, TimeUnit.SECONDS);
+            }
+            assertSame(f.owner, f.admitReadyOwner());
+
+            f.position(16, 0, f.distant.gridKey);
+            viewUpdate.invoke(map, null, f.player, vanillaUpdate);
+            assertEquals(ChunkTrackingView.of(new ChunkPos(16, 0), 8), f.player.getChunkTrackingView(),
+                    "an idle player's update is vanilla's, at the live position");
+            assertFalse(f.island.unitClaim.get());
+        }
+    }
+
+    @Test
+    void retainedSessionCannotAuthorizeAReadAfterItsCellSplitOff() throws Exception {
+        try (Fixture f = new Fixture()) {
+            var destination = new IslandRegistry.PIsland(f.island.id + 1, 0);
+            destination.level = f.level;
+            var domains = new Long2ObjectOpenHashMap<EpochDomain>();
+            domains.put(f.source.gridKey, f.island.domain);
+            domains.put(f.neighbor.gridKey, destination.domain);
+            f.neighbor.domain = destination.domain;
+            set(RegionizedServer.class, f.runtime, "cellDomainSnapshot", domains);
+            assertSame(destination, f.runtime.islandOwnerOfChunk(f.player.chunkPosition().pack()));
+            assertTrue(destination.tryClaimAutonomousWork());
+            try {
+                assertFalse(AsyncIslandPlayerTicks.tryRunMainPlayerRead(f.player,
+                        () -> fail("the live source claim does not exclude the destination's turn")));
+                assertFalse(f.island.unitClaim.get());
+                assertTrue(destination.unitClaim.get());
+                assertSame(f.owner, f.player.state.session.view().owner());
+                assertEquals(0, f.player.state.mainExecutionLeases);
+            } finally {
+                destination.unitClaim.set(false);
+            }
+        }
+    }
+
+    @Test
     void mainTrackingViewExcludesTheRetainedSourceSessionAfterAnOwnerlessCrossing() throws Exception {
         try (Fixture f = new Fixture()) {
             f.position(128, 0, f.source.gridKey);
             assertNull(f.runtime.islandOwnerOfChunk(f.player.chunkPosition().pack()));
             var early = f.player.state.session.tryReserveEarly(f.owner, 901L).orElseThrow();
             assertTrue(f.player.state.session.enterIslandBody(early));
-            assertFalse(AsyncIslandPlayerTicks.tryRunMainTrackingView(f.player,
+            assertFalse(AsyncIslandPlayerTicks.tryRunMainPlayerRead(f.player,
                     () -> fail("the source's entered movement still owns this player")));
             assertTrue(f.player.state.session.completeRealEarly(early));
             assertTrue(f.player.state.session.beginRealLate(early));
             assertTrue(f.player.state.session.completeRealLate(early));
 
-            var admit = AsyncIslandPlayerTicks.class.getDeclaredMethod("ensureOwner",
-                    AsyncIslandPlayerTicks.PlayerState.class, ServerPlayer.class,
-                    ServerGamePacketListenerImpl.class, RegionizedServer.class,
-                    IslandRegistry.PIsland.class, EpochDomain.class,
-                    IslandPlayerTurnSession.PlayerKind.class);
-            admit.setAccessible(true);
-            synchronized (f.player.state) {
-                assertSame(f.owner, admit.invoke(null, f.player.state, f.player, f.player.connection,
-                        f.runtime, f.island, f.island.domain, IslandPlayerTurnSession.PlayerKind.REAL),
-                        "the fixture must admit the idle source before the view acquires its lease");
-            }
-            assertTrue(AsyncIslandPlayerTicks.tryRunMainTrackingView(f.player, () -> {
+            assertSame(f.owner, f.admitReadyOwner(),
+                    "the fixture must admit the idle source before the view acquires its lease");
+            assertTrue(AsyncIslandPlayerTicks.tryRunMainPlayerRead(f.player, () -> {
                 assertTrue(IslandCommands.mainHolds(f.island),
                         "source session identity, not current ownerless coordinates, grants exclusion");
-                synchronized (f.player.state) {
-                    try {
-                        assertNull(admit.invoke(null, f.player.state, f.player, f.player.connection,
-                                f.runtime, f.island, f.island.domain, IslandPlayerTurnSession.PlayerKind.REAL),
-                                "a new island turn cannot attach during the complete view transaction");
-                    } catch (ReflectiveOperationException failure) {
-                        throw new AssertionError(failure);
-                    }
-                }
+                assertNull(f.admitReadyOwner(),
+                        "a new island turn cannot attach during the complete view transaction");
             }));
-            synchronized (f.player.state) {
-                assertSame(f.owner, admit.invoke(null, f.player.state, f.player, f.player.connection,
-                        f.runtime, f.island, f.island.domain, IslandPlayerTurnSession.PlayerKind.REAL),
-                        "the optional view must release session admission after its body");
-            }
+            assertSame(f.owner, f.admitReadyOwner(),
+                    "the optional view must release session admission after its body");
             assertFalse(f.island.unitClaim.get());
             assertFalse(IslandCommands.mainHolds(f.island));
         }
@@ -2932,10 +3103,14 @@ final class AsyncIslandPlayerLifecycleWiringTest {
         final Object previousActive = get(RegionScheduler.class, null, "active");
         final boolean previousThreading = FabroliaConfig.enableRegionThreading;
 
-        @SuppressWarnings("unchecked")
         Fixture() throws Exception {
+            this(TestDedicatedServer.class);
+        }
+
+        @SuppressWarnings("unchecked")
+        Fixture(Class<? extends MinecraftServer> serverType) throws Exception {
             assertNull(previousPool);
-            MinecraftServer server = (MinecraftServer) unsafe().allocateInstance(com.axalotl.fabrolia.common.regions.TestDedicatedServer.class);
+            MinecraftServer server = (MinecraftServer) unsafe().allocateInstance(serverType);
             set(MinecraftServer.class, server, "serverThread", Thread.currentThread());
             set(MinecraftServer.class, server, "levels", Map.of());
             set(net.minecraft.util.thread.BlockableEventLoop.class, server, "pendingRunnables", mainTasks);
@@ -3025,6 +3200,21 @@ final class AsyncIslandPlayerLifecycleWiringTest {
         }
 
         boolean owns() { return AsyncIslandPlayerTicks.ownsLifecycleMutation(player); }
+
+        OwnerStamp admitReadyOwner() {
+            synchronized (player.state) {
+                var signature = new Class<?>[]{AsyncIslandPlayerTicks.PlayerState.class, ServerPlayer.class,
+                        ServerGamePacketListenerImpl.class, RegionizedServer.class,
+                        IslandRegistry.PIsland.class, EpochDomain.class, IslandPlayerTurnSession.PlayerKind.class};
+                try {
+                    return (OwnerStamp) invokePlayerTicks("ensureOwner", signature,
+                            player.state, player, player.connection, runtime, island, island.domain,
+                            IslandPlayerTurnSession.PlayerKind.REAL);
+                } catch (Exception failure) {
+                    throw new AssertionError(failure);
+                }
+            }
+        }
 
         void withClaim(RegionWorkerThread worker, CheckedBody body) throws Exception {
             worker.currentDomain = island.domain;
@@ -3221,6 +3411,40 @@ final class AsyncIslandPlayerLifecycleWiringTest {
                 set(RegionScheduler.class, null, "server", previousServer);
                 set(RegionScheduler.class, null, "pool", previousPool);
             }
+        }
+    }
+
+    private static final class ClaimProbeServer extends net.minecraft.server.dedicated.DedicatedServer {
+        Runnable beforeClaim;
+        private int mainChecks;
+
+        private ClaimProbeServer() {
+            super(null, null, null, null, null, null, null, null, null, null);
+        }
+
+        @Override public boolean isSameThread() {
+            boolean main = super.isSameThread();
+            if (main && beforeClaim != null && ++mainChecks == 2) beforeClaim.run();
+            return main;
+        }
+
+        @Override public long getNextTickTime() { return Long.MAX_VALUE; }
+    }
+
+    private static final class TrackingViewMap extends ChunkMapMixin {
+        int distance;
+        int published;
+        private TrackingViewMap() { super(null, null, null, false, null); }
+        @Override protected int getPlayerViewDistance(ServerPlayer player) { return distance; }
+        @Override protected void applyChunkTrackingView(ServerPlayer player, ChunkTrackingView view) {
+            assertTrue(Thread.holdsLock(this), "a view is published under ChunkMap's monitor");
+            published++;
+            player.setChunkTrackingView(view);
+        }
+        @Override protected boolean skipPlayer(ServerPlayer player) { return false; }
+        @Override protected boolean playerIsCloseEnoughForSpawning(ServerPlayer player, ChunkPos pos) { return false; }
+        @Override public List<ServerPlayer> getPlayers(ChunkPos pos, boolean borderOnly) {
+            throw new AssertionError("tracking view diff must not enumerate entity-tracking viewers");
         }
     }
 

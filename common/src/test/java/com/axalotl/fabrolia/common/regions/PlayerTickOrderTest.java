@@ -1,5 +1,8 @@
 package com.axalotl.fabrolia.common.regions;
 
+import com.axalotl.fabrolia.common.regions.PlayerTickOrder.PlayerCheck;
+import com.axalotl.fabrolia.common.testsupport.TestUnsafe;
+import it.unimi.dsi.fastutil.longs.LongArrayList;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -180,6 +183,38 @@ class PlayerTickOrderTest {
         } finally {
             PlayerObservation.resetForTest();
         }
+    }
+
+    @Test
+    void headExcludesOnlyIdleMainBlockedPlayersAndNeverForgesTheirProgress() throws Exception {
+        var rs = TestUnsafe.allocate(RegionizedServer.class);
+        var registry = new IslandRegistry();
+        TestUnsafe.set(RegionizedServer.class, rs, "islandRegistry", registry);
+        registry.applyRebuildCells(java.util.List.of(LongArrayList.of(1), LongArrayList.of(33)), 99);
+        var held = registry.identitySnapshot().getFirst();
+        var other = registry.identitySnapshot().getLast();
+        addPlayer(held);
+        assertTrue(PlayerTickOrder.playersBehind(rs, 100, PlayerCheck.HEAD));
+        held.statusClaimWanted = true;
+        assertFalse(PlayerTickOrder.playersBehind(rs, 100, PlayerCheck.HEAD));
+        assertTrue(PlayerTickOrder.playersBehind(rs, 100, PlayerCheck.ROUTED));
+        held.submitQueued.set(true);
+        assertTrue(PlayerTickOrder.playersBehind(rs, 100, PlayerCheck.HEAD_POLL));
+        held.unitClaim.set(true);
+        held.submitQueued.set(false);
+        assertTrue(PlayerTickOrder.playersBehind(rs, 100, PlayerCheck.HEAD_POLL));
+        held.unitClaim.set(false);
+        assertFalse(PlayerTickOrder.playersBehind(rs, 100, PlayerCheck.HEAD_POLL));
+
+        addPlayer(other);
+        assertTrue(PlayerTickOrder.playersBehind(rs, 100, PlayerCheck.HEAD));
+        other.playersDoneL = 100;
+        assertFalse(PlayerTickOrder.playersBehind(rs, 100, PlayerCheck.HEAD_POLL));
+        assertTrue(PlayerTickOrder.playersBehind(rs, 100, PlayerCheck.ROUTED));
+        held.statusClaimWanted = false;
+        assertTrue(PlayerTickOrder.playersBehind(rs, 100, PlayerCheck.HEAD_POLL));
+        PlayerTickOrder.afterPlayersLate(held);
+        assertFalse(PlayerTickOrder.playersBehind(rs, 100, PlayerCheck.ROUTED));
     }
 
     @Test

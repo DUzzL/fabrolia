@@ -1,6 +1,7 @@
 package com.axalotl.fabrolia.common.commands;
 
 import com.axalotl.fabrolia.common.config.FabroliaConfig;
+import com.axalotl.fabrolia.common.parallelised.advancement.AdvancementBuffer;
 import com.axalotl.fabrolia.common.platform.PlatformPermission;
 import com.axalotl.fabrolia.common.platform.PlatformUtils;
 import com.axalotl.fabrolia.common.regions.Region;
@@ -8,6 +9,7 @@ import com.axalotl.fabrolia.common.regions.RegionScheduler;
 import com.axalotl.fabrolia.common.regions.RegionizedServer;
 import com.axalotl.fabrolia.common.regions.FailStops;
 import com.axalotl.fabrolia.common.regions.MainFallbackStats;
+import com.axalotl.fabrolia.common.regions.crowd.CrowdPhase;
 import net.minecraft.commands.arguments.IntegerArgument;
 import com.mojang.brigadier.builder.LiteralArgumentBuilder;
 import com.mojang.brigadier.context.CommandContext;
@@ -222,31 +224,36 @@ public final class RegionCommand {
                     return 1;
                 })));
 
-        // Each island reads this setting once before draining its region queues.
-        // Both modes keep insertion order even if another worker resumes the tick.
+        // Each island samples the calculation setting before its queue join.
         regionsCmd.then(literal("islandentities").requires(PlatformPermission.require("command.regions.toggle", 4))
                 .executes(ctx -> {
                     send(ctx, "island entity phase: ", FabroliaConfig.islandEntityParallel
-                            ? "parallel (adaptive calculations, vanilla tick order)"
-                            : "vanilla (serial calculations, vanilla tick order)", false);
+                            ? "parallel (adaptive calculations)"
+                            : "vanilla (serial calculations)", false);
                     return 1;
                 })
                 .then(literal("vanilla").executes(ctx -> {
                     FabroliaConfig.islandEntityParallel = false;
                     PlatformUtils.saveConfig();
                     send(ctx, "island entity phase: ",
-                            "vanilla — each island ticks its entities in one serial pass "
-                            + "in insertion order (from its next unit)", true);
+                            "vanilla — dense calculations stay on the calling thread (from the next unit)", true);
                     return 1;
                 }))
                 .then(literal("parallel").executes(ctx -> {
                     FabroliaConfig.islandEntityParallel = true;
                     PlatformUtils.saveConfig();
                     send(ctx, "island entity phase: ",
-                            "parallel — split dense calculations, keep vanilla tick order "
-                            + "(from the next unit)", true);
+                            "parallel — split dense calculations when useful (from the next unit)", true);
                     return 1;
                 })));
+
+        regionsCmd.then(literal("islandcrowd").requires(PlatformPermission.require("command.regions.toggle", 4))
+                .executes(ctx -> {
+                    send(ctx, "island crowd: ", FabroliaConfig.islandCrowdParallel ? "on" : "off", false);
+                    return 1;
+                })
+                .then(literal("on").executes(ctx -> setIslandCrowd(ctx, true)))
+                .then(literal("off").executes(ctx -> setIslandCrowd(ctx, false))));
 
         regionsCmd.then(literal("playerticks")
                 .requires(PlatformPermission.require("command.regions.toggle", 4))
@@ -693,6 +700,7 @@ public final class RegionCommand {
         out.note("Counted over the last " + String.format(Locale.ROOT, "%.0f",
                 MainFallbackStats.windowNanos() / 1e9) + " s (since start or the last reset);"
                 + " top " + FALLBACK_TOP + " per section.");
+        out.note("Advancement routing (process lifetime, not reset): " + AdvancementBuffer.routingDiagnostics());
         out.more("/fabrolia regions debug fallbacks reset");
         return out.build();
     }
@@ -743,8 +751,10 @@ public final class RegionCommand {
                 : InfoText.onOff(false));
         out.line("Async islands", InfoText.onOff(active && RegionScheduler.anyAsyncActive()));
         out.line("Players tick on their island", InfoText.onOff(FabroliaConfig.enablePlayerTickActor));
-        out.line("Island entities", InfoText.text(FabroliaConfig.islandEntityParallel
-                ? "parallel calculations (vanilla order)" : "vanilla order (serial)", ChatFormatting.WHITE));
+        out.line("Island entity calculations", InfoText.text(FabroliaConfig.islandEntityParallel
+                ? "parallel when useful" : "serial", ChatFormatting.WHITE));
+        out.line("Island crowd", InfoText.join(InfoText.onOff(FabroliaConfig.islandCrowdParallel),
+                InfoText.text(CrowdPhase.statistics(), ChatFormatting.WHITE)));
         out.line("Main thread", mainTick(server));
         if (!active) {
             out.note("Region threading is off: the whole server ticks on the main thread.");
@@ -1111,6 +1121,13 @@ public final class RegionCommand {
             sb.append(sb.isEmpty() ? "Pacing sessions: " : "; ").append(sn.label);
         }
         return sb.isEmpty() ? null : sb.toString();
+    }
+
+    private static int setIslandCrowd(CommandContext<CommandSourceStack> ctx, boolean enabled) {
+        FabroliaConfig.islandCrowdParallel = enabled;
+        PlatformUtils.saveConfig();
+        send(ctx, "island crowd: ", (enabled ? "on" : "off") + " (from the next island entity phase)", true);
+        return 1;
     }
 
     private static int setPlayerEntityTicks(

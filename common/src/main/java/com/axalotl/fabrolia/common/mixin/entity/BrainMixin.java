@@ -3,20 +3,27 @@ package com.axalotl.fabrolia.common.mixin.entity;
 import com.axalotl.fabrolia.api.utils.AtomicMemoryStorage;
 import com.axalotl.fabrolia.common.regions.CopperContainerFootprint;
 import com.axalotl.fabrolia.common.utils.FlatBehaviors;
+import com.axalotl.fabrolia.common.utils.RunningMarks;
+import com.axalotl.fabrolia.common.utils.SmallMembershipSet;
+import com.llamalad7.mixinextras.injector.ModifyExpressionValue;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.ai.Brain;
 import net.minecraft.world.entity.ai.memory.MemoryModuleType;
 import net.minecraft.world.entity.ai.memory.MemorySlot;
+import net.minecraft.world.entity.schedule.Activity;
+import org.objectweb.asm.Opcodes;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Mutable;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.Slice;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
+import java.util.HashSet;
 import java.util.Map;
 
 @Mixin(value = Brain.class, priority = 1500)
@@ -29,11 +36,18 @@ public class BrainMixin<E extends LivingEntity> implements CopperContainerFootpr
     // removeAllBehaviors, so a flattened snapshot (FlatBehaviors) in the
     // exact original iteration order (TreeMap ascending priority, inner maps'
     // own order, LinkedHashSet insertion order) is observably identical. As in
-    // vanilla, activeActivities is read live once per (priority, activity)
-    // entry, before that entry's behaviors; the STOPPED filter stays live per
-    // behavior.
+    // vanilla, activeActivities decides per (priority, activity) entry, before
+    // that entry's behaviors; the STOPPED filter stays live per behavior. The
+    // entries of the active activities are remembered until the set changes, so
+    // the inactive ones are not visited at all.
     @org.spongepowered.asm.mixin.Unique
     private volatile FlatBehaviors fabrolia$flatBehaviors;
+
+    @org.spongepowered.asm.mixin.Unique
+    private FlatBehaviors.Plan fabrolia$activePlan;
+
+    @org.spongepowered.asm.mixin.Unique
+    private RunningMarks fabrolia$runningMarks;
 
     @Shadow
     @org.spongepowered.asm.mixin.Final
@@ -42,6 +56,21 @@ public class BrainMixin<E extends LivingEntity> implements CopperContainerFootpr
     @Shadow
     @org.spongepowered.asm.mixin.Final
     private java.util.Set<net.minecraft.world.entity.schedule.Activity> activeActivities;
+
+    // Swapped at its creation, before anything can hold the vanilla set: the field stays final and
+    // the set returned by getActiveActivities() is the live one, whoever changes it. A set another
+    // mod put here instead is kept, and if the creation itself is gone the vanilla lookup stays.
+    @ModifyExpressionValue(method = "<init>*",
+            at = @At(value = "NEW", target = "java/util/HashSet"),
+            slice = @Slice(
+                    from = @At(value = "FIELD", opcode = Opcodes.PUTFIELD,
+                            target = "Lnet/minecraft/world/entity/ai/Brain;coreActivities:Ljava/util/Set;"),
+                    to = @At(value = "FIELD", opcode = Opcodes.PUTFIELD,
+                            target = "Lnet/minecraft/world/entity/ai/Brain;activeActivities:Ljava/util/Set;")),
+            require = 0)
+    private HashSet<Activity> fabrolia$activeActivitySet(HashSet<Activity> created) {
+        return SmallMembershipSet.inPlaceOf(created);
+    }
 
     @org.spongepowered.asm.mixin.injection.Inject(method = "addActivity*", at = @org.spongepowered.asm.mixin.injection.At("RETURN"))
     private void fabrolia$invalidateFlatOnAdd(org.spongepowered.asm.mixin.injection.callback.CallbackInfo ci) {
@@ -57,22 +86,30 @@ public class BrainMixin<E extends LivingEntity> implements CopperContainerFootpr
     private void fabrolia$startEachFlat(net.minecraft.server.level.ServerLevel level, E body,
                                         com.llamalad7.mixinextras.injector.wrapoperation.Operation<Void> original) {
         FlatBehaviors flat = fabrolia$flat();
-        net.minecraft.world.entity.schedule.Activity[] activities = flat.activities();
-        int[] ends = flat.ends();
-        net.minecraft.world.entity.ai.behavior.BehaviorControl<?>[] behaviors = flat.behaviors();
         long time = level.getGameTime();
-        for (int i = 0, start = 0; i < activities.length; i++) {
-            int end = ends[i];
-            if (this.activeActivities.contains(activities[i])) {
-                for (int j = start; j < end; j++) {
-                    @SuppressWarnings("unchecked")
-                    var behavior = (net.minecraft.world.entity.ai.behavior.BehaviorControl<? super E>) behaviors[j];
-                    if (FlatBehaviors.status(behavior) == net.minecraft.world.entity.ai.behavior.Behavior.Status.STOPPED) {
-                        behavior.tryStart(level, body, time);
-                    }
-                }
+        // A set another mod put here cannot say when it changes, so every entry is checked.
+        if (!(this.activeActivities instanceof SmallMembershipSet<Activity> active)) {
+            fabrolia$startCheckingEach(flat, 0, level, body, time);
+            return;
+        }
+        FlatBehaviors.Plan plan = fabrolia$activePlan;
+        if (plan == null || !plan.matches(flat, active)) fabrolia$activePlan = plan = flat.plan(active);
+        for (int entry : plan.entries()) {
+            flat.startStopped(entry, level, body, time);
+            // A behavior changed the activities: they decide anew from the next entry on.
+            if (active.version() != plan.version()) {
+                fabrolia$startCheckingEach(flat, entry + 1, level, body, time);
+                return;
             }
-            start = end;
+        }
+    }
+
+    @org.spongepowered.asm.mixin.Unique
+    private void fabrolia$startCheckingEach(FlatBehaviors flat, int from,
+                                            net.minecraft.server.level.ServerLevel level, E body, long time) {
+        Activity[] activities = flat.activities();
+        for (int i = from; i < activities.length; i++) {
+            if (this.activeActivities.contains(activities[i])) flat.startStopped(i, level, body, time);
         }
     }
 
@@ -109,8 +146,9 @@ public class BrainMixin<E extends LivingEntity> implements CopperContainerFootpr
     // a third of a villager's brain tick on the 2026-11-18 profiles. The flat
     // snapshot holds the same behaviors in the same order, so the list handed to
     // vanilla's loop is identical: complete before the first tickOrStop, same
-    // members, same order. getRunningBehaviors() itself stays vanilla for every
-    // other caller.
+    // members, same order. RunningMarks skips the behaviors that have not
+    // started since they last read STOPPED. getRunningBehaviors() itself stays
+    // vanilla for every other caller.
     @com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation(
             method = "tickEachRunningBehavior",
             at = @At(value = "INVOKE",
@@ -118,16 +156,12 @@ public class BrainMixin<E extends LivingEntity> implements CopperContainerFootpr
     private java.util.List<net.minecraft.world.entity.ai.behavior.BehaviorControl<? super E>> fabrolia$runningFromFlat(
             Brain<E> self,
             com.llamalad7.mixinextras.injector.wrapoperation.Operation<java.util.List<net.minecraft.world.entity.ai.behavior.BehaviorControl<? super E>>> original) {
-        it.unimi.dsi.fastutil.objects.ObjectArrayList<net.minecraft.world.entity.ai.behavior.BehaviorControl<? super E>> running =
-                new it.unimi.dsi.fastutil.objects.ObjectArrayList<>();
-        for (var control : fabrolia$flat().behaviors()) {
-            if (FlatBehaviors.status(control) == net.minecraft.world.entity.ai.behavior.Behavior.Status.RUNNING) {
-                @SuppressWarnings("unchecked")
-                var behavior = (net.minecraft.world.entity.ai.behavior.BehaviorControl<? super E>) control;
-                running.add(behavior);
-            }
+        net.minecraft.world.entity.ai.behavior.BehaviorControl<?>[] behaviors = fabrolia$flat().behaviors();
+        RunningMarks marks = fabrolia$runningMarks;
+        if (marks == null || !marks.covers(behaviors)) {
+            fabrolia$runningMarks = marks = new RunningMarks(behaviors, marks);
         }
-        return running;
+        return marks.running();
     }
 
     @Shadow

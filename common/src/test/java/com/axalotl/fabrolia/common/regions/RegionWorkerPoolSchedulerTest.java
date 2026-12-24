@@ -1,5 +1,7 @@
 package com.axalotl.fabrolia.common.regions;
 
+import com.axalotl.fabrolia.common.regions.crowd.ContactPlan;
+import com.axalotl.fabrolia.common.regions.crowd.CrowdWindow;
 import org.junit.jupiter.api.Test;
 
 import java.util.concurrent.ConcurrentHashMap;
@@ -187,6 +189,95 @@ class RegionWorkerPoolSchedulerTest {
             finishMember.countDown();
             stopTestPool(pool, retainedAdvanced.getCount() == 0L);
         }
+    }
+
+    @Test
+    void crowdStopLeavesACarrierForTheDetachedIslandThatMainMustFence() {
+        var pool = new RegionWorkerPool(2);
+        var retainedHead = new CountDownLatch(1);
+        var crowdEntered = new CountDownLatch(1);
+        var mainFenceRequested = new CountDownLatch(1);
+        var detachedTerminal = new CountDownLatch(1);
+        var mainFenceOpen = new CountDownLatch(1);
+        var crowdTerminal = new CountDownLatch(1);
+        pool.start();
+        try {
+            assertTrue(pool.enqueueUnit(() -> {
+                var retained = pool.retainUnit(() -> {}, failure -> {});
+                retainedHead.countDown();
+                await(crowdEntered);
+                // The crowd helper is already in the same global FIFO ahead of this
+                // prerequisite. No retained tail is visible until the prerequisite runs.
+                assertTrue(pool.enqueueGlobal(() -> assertTrue(retained.enqueue(() -> {
+                    retained.close();
+                    detachedTerminal.countDown();
+                }))));
+            }));
+            await(retainedHead);
+            assertTrue(pool.enqueueUnit(() -> {
+                ContactPlan plan = independentCrowdPlan();
+                try (var window = new CrowdWindow()) {
+                    long generation = window.open(plan, node -> {
+                        if (node != 0) return;
+                        crowdEntered.countDown();
+                        window.runOnCoordinator(node, () -> {
+                            mainFenceRequested.countDown();
+                            await(mainFenceOpen);
+                        });
+                    });
+                    RegionWorkerPool.runCrowdWindow(window, generation, plan.size());
+                }
+                crowdTerminal.countDown();
+            }));
+            await(mainFenceRequested);
+            await(detachedTerminal);
+            mainFenceOpen.countDown();
+            await(crowdTerminal);
+        } finally {
+            crowdEntered.countDown();
+            mainFenceOpen.countDown();
+            stopTestPool(pool, detachedTerminal.getCount() == 0 && crowdTerminal.getCount() == 0);
+        }
+    }
+
+    @Test
+    void loneCrowdCanUseTheSecondCarrier() {
+        var pool = new RegionWorkerPool(2);
+        var coordinatorEntered = new CountDownLatch(1);
+        var helperEntered = new CountDownLatch(1);
+        var releaseBodies = new CountDownLatch(1);
+        var crowdTerminal = new CountDownLatch(1);
+        pool.start();
+        try {
+            assertTrue(pool.enqueueUnit(() -> {
+                Thread coordinator = Thread.currentThread();
+                ContactPlan plan = independentCrowdPlan();
+                try (var window = new CrowdWindow()) {
+                    long generation = window.open(plan, node -> {
+                        if (Thread.currentThread() == coordinator) coordinatorEntered.countDown();
+                        else helperEntered.countDown();
+                        await(releaseBodies);
+                    });
+                    RegionWorkerPool.runCrowdWindow(window, generation, plan.size());
+                }
+                crowdTerminal.countDown();
+            }));
+            await(coordinatorEntered);
+            await(helperEntered);
+            releaseBodies.countDown();
+            await(crowdTerminal);
+        } finally {
+            releaseBodies.countDown();
+            stopTestPool(pool, crowdTerminal.getCount() == 0);
+        }
+    }
+
+    private static ContactPlan independentCrowdPlan() {
+        ContactPlan plan = new ContactPlan();
+        plan.reset(8);
+        for (int i = 0; i < plan.size(); i++) plan.node(i, i * 8, 0);
+        plan.seal();
+        return plan;
     }
 
     private static void stopTestPool(RegionWorkerPool pool, boolean completed) {

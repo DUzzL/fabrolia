@@ -1,5 +1,6 @@
 package com.axalotl.fabrolia.common.regions;
 
+import com.axalotl.fabrolia.common.regions.crowd.CrowdPhase;
 import it.unimi.dsi.fastutil.longs.Long2ByteOpenHashMap;
 import it.unimi.dsi.fastutil.objects.ObjectLinkedOpenHashSet;
 import net.minecraft.network.protocol.game.ClientboundBlockEventPacket;
@@ -77,6 +78,13 @@ public final class IslandBlockEvents {
      * island stashes and capture, until its single-event dequeue. Keeping
      * identities merely in a detached wave allowed A to repost still-pending B. */
     public static boolean enqueue(ServerLevel level, BlockEventData ev) {
+        if (CrowdPhase.active() && !CrowdPhase.inExclusive()) {
+            return CrowdPhase.exclusiveValue(() -> enqueueEntered(level, ev));
+        }
+        return enqueueEntered(level, ev);
+    }
+
+    private static boolean enqueueEntered(ServerLevel level, BlockEventData ev) {
         BlockEventQueueAccess acc = (BlockEventQueueAccess) level;
         synchronized (acc.fabrolia$blockEventLock()) {
             if (!acc.fabrolia$pendingBlockEventIdentities().add(ev)) return false;
@@ -137,6 +145,8 @@ public final class IslandBlockEvents {
         // seam events to the wrong island's queue (train stall).
         IslandRegistry.PIsland target = rs == null ? null : ownerIsland(rs, ev);
         if (target == ctx) {
+            // The entity window starts after endUnitCapture. Its posts use the
+            // next-unit stash on either carrier, just like the serial entity pass.
             if (CAPTURING.get()) {
                 ctx.captureUnitBlockEvent(ev);
             } else {
@@ -224,6 +234,13 @@ public final class IslandBlockEvents {
     /** Cancel the unconsumed suffix in every queue category. A dequeued event
      * is already executing, exactly as in vanilla; callbacks hold no queue lock. */
     public static boolean clearBlockEvents(ServerLevel level, Predicate<BlockEventData> filter) {
+        if (CrowdPhase.active() && !CrowdPhase.inExclusive()) {
+            return CrowdPhase.exclusiveValue(() -> clearBlockEventsEntered(level, filter));
+        }
+        return clearBlockEventsEntered(level, filter);
+    }
+
+    private static boolean clearBlockEventsEntered(ServerLevel level, Predicate<BlockEventData> filter) {
         RegionizedServer rs = RegionScheduler.forLevel(level);
         BlockEventQueueAccess acc = (BlockEventQueueAccess) level;
         synchronized (acc.fabrolia$blockEventLock()) {

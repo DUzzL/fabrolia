@@ -3,6 +3,7 @@ package com.axalotl.fabrolia.common.mixin.world;
 import com.axalotl.fabrolia.api.fastutil.Long2LongConcurrentHashMap;
 import com.axalotl.fabrolia.api.fastutil.Long2ObjectConcurrentHashMap;
 import com.axalotl.fabrolia.common.regions.IslandScheduledTicks;
+import com.axalotl.fabrolia.common.regions.crowd.CrowdPhase;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import it.unimi.dsi.fastutil.longs.Long2LongMap;
@@ -137,6 +138,15 @@ public abstract class LevelTicksMixin<T> implements LevelTickAccess<T>,
      */
     @WrapMethod(method = "schedule")
     private void fabrolia$syncSchedule(ScheduledTick<T> tick, Operation<Void> original) {
+        if (CrowdPhase.active() && !CrowdPhase.inExclusive()) {
+            CrowdPhase.exclusive(() -> fabrolia$scheduleEntered(tick, original));
+        } else {
+            fabrolia$scheduleEntered(tick, original);
+        }
+    }
+
+    @Unique
+    private void fabrolia$scheduleEntered(ScheduledTick<T> tick, Operation<Void> original) {
         // A8 clock-domain rebase: a trigger time computed in one timeline
         // (caller's getGameTime — main W or another island's L) must be
         // re-expressed in the OWNER island's timeline or it fires early/late
@@ -203,8 +213,13 @@ public abstract class LevelTicksMixin<T> implements LevelTickAccess<T>,
      *  state in one write-side visibility cut. */
     @WrapMethod(method = "clearArea")
     private void fabrolia$clearSliceArea(BoundingBox box, Operation<Void> original) {
-        IslandScheduledTicks.clearCollectedArea(
-                (LevelTicks<?>) (Object) this, box, () -> original.call(box));
+        if (CrowdPhase.active() && !CrowdPhase.inExclusive()) {
+            CrowdPhase.exclusive(() -> IslandScheduledTicks.clearCollectedArea(
+                    (LevelTicks<?>) (Object) this, box, () -> original.call(box)));
+        } else {
+            IslandScheduledTicks.clearCollectedArea(
+                    (LevelTicks<?>) (Object) this, box, () -> original.call(box));
+        }
     }
 
     /** Active custom slices are absent from vanilla's private queues. Snapshot
@@ -215,7 +230,12 @@ public abstract class LevelTicksMixin<T> implements LevelTickAccess<T>,
     @WrapMethod(method = "copyAreaFrom")
     private void fabrolia$copySliceAreaFrom(LevelTicks<T> source, BoundingBox box,
                                             Vec3i offset, Operation<Void> original) {
-        IslandScheduledTicks.copyCollectedAreaFrom(
-                (LevelTicks<T>) (Object) this, source, box, offset);
+        if (CrowdPhase.active() && !CrowdPhase.inExclusive()) {
+            CrowdPhase.exclusive(() -> IslandScheduledTicks.copyCollectedAreaFrom(
+                    (LevelTicks<T>) (Object) this, source, box, offset));
+        } else {
+            IslandScheduledTicks.copyCollectedAreaFrom(
+                    (LevelTicks<T>) (Object) this, source, box, offset);
+        }
     }
 }

@@ -1,6 +1,7 @@
 package com.axalotl.fabrolia.common.mixin.entity.movement;
 
 import com.axalotl.fabrolia.api.fastutil.ConcurrentLongOpenHashSet;
+import com.axalotl.fabrolia.common.regions.crowd.CrowdPhase;
 import com.axalotl.fabrolia.common.utils.FabroliaPoiLoadGate;
 import com.axalotl.fabrolia.common.utils.PoiStripes;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
@@ -15,6 +16,7 @@ import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Mutable;
 import org.spongepowered.asm.mixin.Shadow;
+import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
@@ -95,8 +97,8 @@ public class PoiManagerMixin {
      * failed acquire yields {@code Optional.empty()} instead of handing out a
      * full POI. Empty-on-failure is unreachable in single-threaded vanilla (the
      * HAS_SPACE filter guarantees success there), so semantics vs vanilla are
-     * unchanged; under contention it is the correct answer and AcquirePoi's
-     * retry logic already handles it.
+     * unchanged. The crowd AcquirePoi path commits the selected record together
+     * with the brain memory, without going through this generic search.
      */
     @WrapMethod(method = "take")
     private Optional<BlockPos> fabrolia$atomicTake(Predicate<Holder<PoiType>> typePredicate,
@@ -104,10 +106,15 @@ public class PoiManagerMixin {
                                                    BlockPos center, int distance,
                                                    Operation<Optional<BlockPos>> original) {
         PoiManager self = (PoiManager) (Object) this;
-        return self.getInRange(typePredicate, center, distance, PoiManager.Occupancy.HAS_SPACE)
+        PoiRecord candidate = self.getInRange(typePredicate, center, distance, PoiManager.Occupancy.HAS_SPACE)
                 .filter(poi -> combinedPredicate.test(poi.getPoiType(), poi.getPos()))
-                .findFirst()
-                .flatMap(record -> PoiStripes.takeTicketAtomically((FabroliaPoiLoadGate) self, record));
+                .findFirst().orElse(null);
+        if (candidate == null) return Optional.empty();
+        FabroliaPoiLoadGate storage = (FabroliaPoiLoadGate) self;
+        if (CrowdPhase.active() && !CrowdPhase.inExclusive()) {
+            return CrowdPhase.callOnCoordinator(() -> PoiStripes.takeTicketAtomically(storage, candidate));
+        }
+        return PoiStripes.takeTicketAtomically(storage, candidate);
     }
 
     /**
@@ -120,6 +127,14 @@ public class PoiManagerMixin {
      */
     @WrapMethod(method = "release")
     private boolean fabrolia$syncRelease(BlockPos pos, Operation<Boolean> original) {
+        if (CrowdPhase.active() && !CrowdPhase.inExclusive()) {
+            return CrowdPhase.callOnCoordinator(() -> fabrolia$releaseTicket(pos, original));
+        }
+        return fabrolia$releaseTicket(pos, original);
+    }
+
+    @Unique
+    private boolean fabrolia$releaseTicket(BlockPos pos, Operation<Boolean> original) {
         PoiManager self = (PoiManager) (Object) this;
         return PoiStripes.mutateColumn((FabroliaPoiLoadGate) this, pos.getX() >> 4, pos.getZ() >> 4,
                 () -> self.exists(pos, type -> true) && original.call(pos));

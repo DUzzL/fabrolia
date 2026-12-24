@@ -40,6 +40,9 @@ dependencies {
 
 tasks.named('test') {
     useJUnitPlatform()
+    if (providers.gradleProperty('testWithVector').isPresent()) {
+        jvmArgs '--add-modules=jdk.incubator.vector'
+    }
     def carpetJar = providers.gradleProperty('fabrolia.carpetArtifact')
             .orElse(providers.systemProperty('fabrolia.carpetArtifact'))
     if (carpetJar.isPresent()) {

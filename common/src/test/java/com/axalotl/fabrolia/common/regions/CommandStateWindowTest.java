@@ -4,16 +4,24 @@ import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.IntArrayTag;
 import net.minecraft.nbt.IntTag;
 import net.minecraft.nbt.ListTag;
+import net.minecraft.server.level.ServerPlayer;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.parallel.Isolated;
+
+import java.util.ArrayList;
+import java.util.List;
 
 import com.axalotl.fabrolia.common.testsupport.TestSources;
+import com.axalotl.fabrolia.common.testsupport.TestUnsafe;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static com.axalotl.fabrolia.common.testsupport.TestSources.section;
+import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.allocate;
 
 /** FIX11: storage bound, level order and the shape of the Main command-state window. */
+@Isolated
 class CommandStateWindowTest {
 
     // ------------------------------------------------------------------ storage bound (step 8)
@@ -83,6 +91,85 @@ class CommandStateWindowTest {
 
     // ------------------------------------------------------------------ window shape (steps 3, 5)
 
+    private static FunctionPlanFixture scoreboardTickTag() {
+        return new FunctionPlanFixture()
+                .function("t:first", "scoreboard players add #first o 1")
+                .function("t:second", "scoreboard players add #second o 1")
+                .tag("minecraft:tick", "t:first", "t:second");
+    }
+
+    @Test
+    void aStaleTagProofDoesNotEnterTheBodyOrPoisonTheNextWindow() {
+        var fixture = scoreboardTickTag();
+        var proof = fixture.plan().commandStateTickTag(List.of(fixture.fn("t:first"), fixture.fn("t:second")));
+        List<String> events = new ArrayList<>();
+        assertFalse(CommandState.tryMainTickTag(proof, () -> {
+            events.add("stale");
+            return false;
+        }, () -> events.add("stale body")));
+        assertTrue(CommandState.tryMainTickTag(proof, () -> {
+            events.add("fresh");
+            return true;
+        }, () -> events.add("fresh body")));
+        assertEquals(List.of("stale", "fresh", "fresh body"), events);
+    }
+
+    @Test
+    void foreignCallbackCannotEnterTheMainWriterEvenWhenTheServerHasStopped() throws Exception {
+        var server = allocate(TestDedicatedServer.class);
+        var previous = RegionScheduler.getServer();
+        var fixture = scoreboardTickTag();
+        var proof = fixture.plan().commandStateTickTag(List.of(fixture.fn("t:first"), fixture.fn("t:second")));
+        var calls = new ArrayList<String>();
+        TestUnsafe.set(net.minecraft.server.MinecraftServer.class, server, "serverThread", Thread.currentThread());
+        try {
+            TestUnsafe.set(RegionScheduler.class, null, "server", server);
+            var attempt = new java.util.concurrent.FutureTask<>(() -> CommandState.tryMainTickTag(
+                    proof, () -> true, () -> calls.add("foreign")));
+            Thread.ofVirtual().start(attempt);
+            assertFalse(attempt.get(5, java.util.concurrent.TimeUnit.SECONDS));
+            assertTrue(CommandState.tryMainTickTag(proof, () -> true, () -> calls.add("main")));
+            assertEquals(List.of("main"), calls);
+        } finally {
+            TestUnsafe.set(RegionScheduler.class, null, "server", previous);
+        }
+    }
+
+    @Test
+    void reentrantDispatchCannotBorrowTheTagsHolderOrStorageProof() throws InstantiationException {
+        var fixture = scoreboardTickTag()
+                .function("t:mod_callback", "scoreboard players add TagPeer o 1")
+                .function("t:uuid", "scoreboard players add 00000000-0000-0000-0000-000000000001 o 1")
+                .function("t:storage", "data get storage t:s payload");
+        var plan = fixture.plan();
+        var proof = plan.commandStateTickTag(List.of(fixture.fn("t:first"), fixture.fn("t:second")));
+        var callback = plan.commandState(fixture.fn("t:mod_callback"));
+        var uuid = plan.commandState(fixture.fn("t:uuid"));
+        var storage = plan.commandState(fixture.fn("t:storage"));
+        assertTrue(uuid.ok());
+        assertTrue(storage.ok());
+        ServerPlayer player = allocate(TagPeer.class);
+        var previous = FunctionPlayerSnapshot.players();
+        FunctionPlayerSnapshot.publish(List.of());
+        try {
+            assertTrue(CommandState.tryMainTickTag(proof, () -> true, () -> {
+                assertTrue(CommandState.tickTagFunctionAllowed(callback));
+                assertFalse(CommandState.tickTagFunctionAllowed(uuid));
+                assertFalse(CommandState.tickTagFunctionAllowed(storage));
+                assertFalse(CommandState.nestedAllowed("data get storage t:s payload"));
+                FunctionPlayerSnapshot.publish(List.of(player));
+                assertFalse(CommandState.tickTagFunctionAllowed(callback));
+            }));
+        } finally {
+            FunctionPlayerSnapshot.publish(previous);
+        }
+    }
+
+    private static final class TagPeer extends ServerPlayer {
+        private TagPeer() { super(null, null, null, null); }
+        @Override public String getScoreboardName() { return "TagPeer"; }
+    }
+
     @Test
     void theWindowLandsClaimsLocksAndChecksStorageBeforeTheBody() throws Exception {
         String state = TestSources.commonSourceWithFallback("regions/CommandState.java");
@@ -93,7 +180,7 @@ class CommandStateWindowTest {
         int lock = window.indexOf("lockWrite(MAIN_WAIT_NANOS)");
         int storage = window.indexOf("storagesWithinBound(RegionScheduler.getServer(), storages, storageLines)");
         int held = window.indexOf("LandingGate.commandStateLandingHeld()");
-        int flag = window.indexOf("MAIN_WINDOW.set(Boolean.TRUE)");
+        int flag = window.indexOf("MAIN_WINDOW.set(window)");
         int body = window.indexOf("RegionScheduler.runSuccessBodyIfHealthy(body)");
         int unlock = window.indexOf("LOCK.writeLock().unlock()");
         int release = window.indexOf("IslandCommands.mainRelease(island)");
@@ -102,7 +189,7 @@ class CommandStateWindowTest {
                         && held > storage && flag > held && body > flag && unlock > body && release > unlock
                         && end > release,
                 "holders, landing, claims, write side, storage bound, body; release in reverse");
-        String claim = section(state, "private static boolean claimOne(", "private static final ThreadLocal<Boolean> MAIN_WINDOW");
+        String claim = section(state, "private static boolean claimOne(", "private static final ThreadLocal<MainWindow> MAIN_WINDOW");
         assertTrue(claim.contains("island.announceClaimInterest()") && claim.contains("island.withdrawClaimInterest()"));
         assertTrue(claim.contains("IslandCommands.drainMainChunkServices()"), "every Main claim spin pumps");
         assertTrue(claim.contains("island.hasRoutedWaiter()") && claim.contains("island.playerOrderPark() != null"),
@@ -148,8 +235,5 @@ class CommandStateWindowTest {
         assertTrue(held > 0 && nested > held && sticky > nested && window > sticky && quiesce > window);
         assertTrue(fence.contains("if (!sticky && com.axalotl.fabrolia.common.regions.CommandState.tryMainFunction("),
                 "an advancement reward batch keeps its sticky fence");
-        String tick = section(mixin, "private boolean fabrolia$mainResidentTicking(", "\n    }\n");
-        assertTrue(tick.contains("resident == 1 && allCommandState"),
-                "only a single Main-resident command-state root skips the tick head's sticky fence");
     }
 }

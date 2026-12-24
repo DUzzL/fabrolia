@@ -44,6 +44,8 @@ class SynchronisePluginNavExemptionTest {
         // Simulate the post-merge state: the mixin's members are ordinary
         // public methods on the target by the time postApply runs.
         node.methods.add(stub("fabrolia$navMob", "()Lnet/minecraft/world/entity/Mob;"));
+        node.methods.add(stub("wrapMethod$abc123$fabrolia$tickNavigation",
+                "(Lcom/llamalad7/mixinextras/injector/wrapoperation/Operation;)V"));
         node.methods.add(stub("fabrolia$shouldRecomputePathSafe", "(Lnet/minecraft/core/BlockPos;)Z"));
         // Task #40: the routed-stop @Inject handler is merged under a Mixin-mangled
         // name (handler$<tag>$<originalName>) — simulate it too; whether Mixin marks
@@ -74,10 +76,11 @@ class SynchronisePluginNavExemptionTest {
         plugin.onLoad("com.axalotl.fabrolia.common.mixin");
         plugin.postApply(TARGET, node, SYNC_ALL_MIXIN, null);
 
-        // The protective blanket must NOT silently vanish: the owner-side
-        // entry points stay serialized on the nav monitor.
-        assertTrue(isSynchronized(method(node, "tick")),
-                "PathNavigation.tick must keep the sync bit (owner-side serialization)");
+        // The wrapper locks the path mutation itself. Locking the entire wrapper or
+        // floor lookup would hold the monitor while waiting for a crowd barrier.
+        for (String step : new String[]{"tick", "wrapMethod$abc123$fabrolia$tickNavigation", "getGroundY"}) {
+            assertTrue(!isSynchronized(method(node, step)), step + " must allow the floor probe outside the monitor");
+        }
         assertTrue(isSynchronized(method(node, "recomputePath")),
                 "PathNavigation.recomputePath must keep the sync bit");
         assertTrue(isSynchronized(method(node, "shouldRecomputePath")),

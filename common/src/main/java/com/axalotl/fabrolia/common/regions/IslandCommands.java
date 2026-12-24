@@ -1,5 +1,6 @@
 package com.axalotl.fabrolia.common.regions;
 
+import com.axalotl.fabrolia.common.regions.crowd.CrowdPhase;
 import net.minecraft.commands.CommandSource;
 import net.minecraft.commands.Commands;
 import net.minecraft.core.BlockPos;
@@ -313,6 +314,14 @@ public final class IslandCommands {
      * preserving conditional-chain and comparator semantics exactly.
      */
     public static boolean routeCommandBlock(BaseCommandBlock block, ServerLevel level, BooleanSupplier original) {
+        if (CrowdPhase.active()) {
+            return CrowdPhase.callOnCoordinator(() -> routeCommandBlockEntered(block, level, original));
+        }
+        return routeCommandBlockEntered(block, level, original);
+    }
+
+    private static boolean routeCommandBlockEntered(
+            BaseCommandBlock block, ServerLevel level, BooleanSupplier original) {
         if (!(Thread.currentThread() instanceof RegionWorkerThread)) {
             return RegionScheduler.callSuccessBooleanIfHealthy(original);
         }
@@ -414,7 +423,8 @@ public final class IslandCommands {
      * In particular a dependency pump may have no current region while groups still run. */
     static IslandRegistry.PIsland exclusiveCoordinatorIsland(ServerLevel level) {
         if (!(Thread.currentThread() instanceof RegionWorkerThread worker)
-                || worker.islandDispatchInFlight) return null;
+                || worker.islandDispatchInFlight
+                || CrowdPhase.active() && !CrowdPhase.inExclusive()) return null;
         EpochDomain domain = worker.currentDomain;
         IslandRegistry.PIsland owner = domain == null ? null : domain.owner;
         if (owner != null && !owner.retired && owner.domainLevel() == level && owner.domain == domain
@@ -532,8 +542,19 @@ public final class IslandCommands {
 
     private static boolean routeAndPark(RegionizedServer rs, IslandRegistry.PIsland owner,
                                         Invocation inv, BooleanSupplier body, String lane) {
+        // Main recognizes the actual claimant's park acknowledgement, not its logical
+        // principal. A crowd coordinator may only lend after its window has stopped.
+        boolean crowd = CrowdPhase.active();
+        if (crowd && (owner.claimHolder != Thread.currentThread() || !CrowdPhase.inExclusive())) {
+            throw new IllegalStateException("crowd command park without the stopped physical coordinator");
+        }
         // FIX11 c2 (B1): a command-block run's write hold ends before this island parks for Main.
         CommandState.beforeIslandPark();
+        if (crowd) {
+            // Main has no crowd frame and can append packets as soon as either
+            // publication path accepts the body. Publish the caller's prefix first.
+            CrowdPhase.flushBeforeExternalEffect();
+        }
         // Design 12 p3: inside this island's own fence lease Main runs the body at once,
         // without a new all-island fence. A closed or absent lease falls through to the
         // queued path below.
@@ -2741,6 +2762,24 @@ public final class IslandCommands {
             any = true;
         }
         return any;
+    }
+
+    /**
+     * This thread owns an ordinary all-island frame, so no {@link CommandState} writer can run:
+     * an inline command needs its island's unit claim, which this frame owns or borrows from a
+     * coordinator parked at a phase boundary (no write side held there), or which Main held before
+     * (a lending coordinator released the write side before its park). Main's own window never
+     * runs inside a frame. A command-state read here needs no lock.
+     *
+     * <p>Narrower than {@link #fenceWindowHeld}, false for: an acquiring, releasing or foreign
+     * frame; a routed batch's frame, which can become a lease; an open lease, whose island runs
+     * inside the frame; and per-level claims without a global frame.
+     */
+    public static boolean exclusiveFenceHeld() {
+        GlobalFenceFrame frame = ACTIVE_FENCE;
+        return frame != null && frame.owner == Thread.currentThread()
+                && frame.phase == GlobalFencePhase.HELD
+                && frame.except == null && !frame.routedBatch && LEASE == null;
     }
 
     /** Publish immediately so no waiter can run a successor before Main sees

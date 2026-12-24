@@ -124,6 +124,7 @@ public final class CommandState {
     private CommandState() {}
 
     private static final ReentrantReadWriteLock LOCK = new ReentrantReadWriteLock(true);
+    private static final String[] NO_STORAGES = new String[0];
 
     // Diagnostics (read by the orderids debug line).
     static final LongAdder ISLAND_INLINE = new LongAdder();
@@ -325,8 +326,24 @@ public final class CommandState {
             FUNCTION_NOT_STATE.increment();
             return false;
         }
-        if (!runMainWindow("fn:", verdict.holders(), verdict.storages(), Math.max(1L, verdict.storageLines()),
-                body)) {
+        return runMainFunctionWindow(verdict.holders(), verdict.storages(), Math.max(1L, verdict.storageLines()),
+                MainWindow.FUNCTION, null, body);
+    }
+
+    /**
+     * The whole storage-free tick tag, with a final non-pumping proof check.
+     * Main's claim acquisition may pump a function library replacement; a
+     * rejected check leaves the landing active and never enters the body.
+     */
+    public static boolean tryMainTickTag(FunctionPlan.TickTagProof proof,
+                                         BooleanSupplier admission, Runnable body) {
+        return FUNCTIONS_ENABLED && runMainFunctionWindow(proof.holders, NO_STORAGES, 0L,
+                MainWindow.TICK_TAG, admission, body);
+    }
+
+    private static boolean runMainFunctionWindow(String[] holders, String[] storages, long storageLines,
+                                                 MainWindow window, BooleanSupplier admission, Runnable body) {
+        if (!runMainWindow("fn:", holders, storages, storageLines, window, admission, body)) {
             return false;
         }
         FUNCTION_INLINE.increment();
@@ -356,7 +373,12 @@ public final class CommandState {
      * frame ends it as abandoned.
      */
     private static boolean runMainWindow(String kind, String[] holders, String[] storages, long storageLines,
-                                         Runnable body) {
+                                         MainWindow window, BooleanSupplier admission, Runnable body) {
+        // A fully fenced Main may read scores without taking our read side.
+        // A callback on another thread cannot use a Main writer window, even
+        // during shutdown when the normal handoff path is disabled.
+        var server = RegionScheduler.getServer();
+        if (server != null && !RegionalPlayerEntityTicksV2.isPhysicalServerThread(server)) return false;
         if (MAIN_WINDOW.get() != null) {
             throw new IllegalStateException("command-state window re-entered");
         }
@@ -382,9 +404,24 @@ public final class CommandState {
                 reject(kind + "storage-size");
                 return false;
             }
+            if (admission != null) {
+                if (!admission.getAsBoolean()) {
+                    reject(kind + "stale-proof");
+                    return false;
+                }
+                // Static holder exclusions have not changed, but a Main callback
+                // pumped during acquisition may have published a new player.
+                for (String h : holders) {
+                    if (FunctionPlayerSnapshot.isOnlinePlayerName(h)) {
+                        HOLDER_ROUTED.increment();
+                        reject(kind + "holder");
+                        return false;
+                    }
+                }
+            }
             if (landed) LandingGate.commandStateLandingHeld();
             entered = true;
-            MAIN_WINDOW.set(Boolean.TRUE);
+            MAIN_WINDOW.set(window);
             long t0 = System.nanoTime();
             try {
                 RegionScheduler.runSuccessBodyIfHealthy(body);
@@ -468,19 +505,34 @@ public final class CommandState {
         }
     }
 
-    private static final ThreadLocal<Boolean> MAIN_WINDOW = new ThreadLocal<>();
+    private enum MainWindow { FUNCTION, TICK_TAG }
+
+    private static final ThreadLocal<MainWindow> MAIN_WINDOW = new ThreadLocal<>();
 
     /**
      * Physical Main, inside the Main window: whether a nested Main command dispatch may run in
      * place. Only a command-state command without blocks or calls may; anything else would need
      * the fence, which cannot be taken while this thread holds the write side (an island reader
-     * blocked on it would never let its unit end).
+     * blocked on it would never let its unit end). The shared tick-tag window also excludes storage.
      */
     public static boolean nestedAllowed(String command) {
         if (command == null) return false;
         Plan plan = plan(command);
-        if (!plan.ok() || plan.blockCoords().length != 0) return false;
-        for (String h : plan.holders()) {
+        return plan.ok() && plan.blockCoords().length == 0
+                && (plan.storages().length == 0 || !mainTickTagWindowHeld())
+                && allHoldersOwnable(plan.holders());
+    }
+
+    /** A nested function can use the tag window only with its own exact, storage-free proof. */
+    public static boolean tickTagFunctionAllowed(CommandStateFunctions.Verdict verdict) {
+        // The nested dispatch need not be a tag root or in any root's call closure.
+        // Its holders must be checked now, including the current online names.
+        return verdict != null && verdict.ok() && verdict.storages().length == 0
+                && allHoldersOwnable(verdict.holders());
+    }
+
+    private static boolean allHoldersOwnable(String[] holders) {
+        for (String h : holders) {
             if (!holderOwnable(h)) return false;
         }
         return true;
@@ -518,6 +570,11 @@ public final class CommandState {
     /** True inside the Main window (a command or a function): nested dispatch must not fence. */
     public static boolean mainWindowHeld() {
         return ENABLED && MAIN_WINDOW.get() != null;
+    }
+
+    /** True inside the shared tick-tag window, which admits no storage access. */
+    public static boolean mainTickTagWindowHeld() {
+        return MAIN_WINDOW.get() == MainWindow.TICK_TAG;
     }
 
     private static boolean holdersOwnable(Plan plan) {

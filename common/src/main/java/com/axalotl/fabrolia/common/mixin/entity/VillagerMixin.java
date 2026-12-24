@@ -1,6 +1,7 @@
 package com.axalotl.fabrolia.common.mixin.entity;
 
 import com.axalotl.fabrolia.api.utils.SyncItemPickup;
+import com.axalotl.fabrolia.common.regions.crowd.CrowdPhase;
 import com.axalotl.fabrolia.common.regions.FabroliaLocks;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
@@ -23,6 +24,16 @@ public class VillagerMixin {
 
     @WrapMethod(method = "spawnGolemIfNeeded")
     private void spawnGolemIfNeeded(ServerLevel level, long timestamp, int villagersNeededToAgree, Operation<Void> original) {
+        if (CrowdPhase.active() && !CrowdPhase.inExclusive()
+                && ((Villager) (Object) this).wantsToSpawnGolem(timestamp)) {
+            CrowdPhase.runOnCoordinator(() -> fabrolia$spawnGolemLocked(level, timestamp, villagersNeededToAgree, original));
+        } else {
+            fabrolia$spawnGolemLocked(level, timestamp, villagersNeededToAgree, original);
+        }
+    }
+
+    @org.spongepowered.asm.mixin.Unique
+    private void fabrolia$spawnGolemLocked(ServerLevel level, long timestamp, int villagersNeededToAgree, Operation<Void> original) {
         synchronized (FabroliaLocks.tickLockOr(lock)) {
             original.call(level, timestamp, villagersNeededToAgree);
         }

@@ -1,6 +1,7 @@
 package com.axalotl.fabrolia.common.regions;
 
 import it.unimi.dsi.fastutil.longs.LongIterator;
+import net.minecraft.util.Util;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -446,6 +447,7 @@ public final class IslandTickUnit {
 
     /**
      * Deadline-drive/pacer submission bound to the island's current L frontier.
+     * {@code nowNanos} and the deadline are both on Minecraft's {@link Util#getNanos()} grid.
      * A follower stamped from a running unit's still-unrolled deadline is
      * rejected after claim; the stamp closes the remaining check→claim race.
      */
@@ -823,7 +825,7 @@ public final class IslandTickUnit {
                             && (!IslandUnitAdmission.isSameDeadline(submittedDeadlineNanos,
                                         island.nextDeadlineNanos)
                                 || !IslandUnitAdmission.isDeadlineDue(island.nextDeadlineNanos,
-                                        System.nanoTime(), deadlineSlackNanos)))) {
+                                        Util.getNanos(), deadlineSlackNanos)))) {
                     // The explicit CAS marker owns release even though this claim
                     // has not reached noteClaim. A hostile diagnostic is caught by
                     // the outer envelope and cannot retain the island claim.
@@ -1875,9 +1877,11 @@ public final class IslandTickUnit {
      */
     private static CompletionPlan prepareCompletion(IslandRegistry.PIsland island,
                                                     long startNanos) {
-        long end = System.nanoTime();
+        long cost = System.nanoTime() - startNanos;
+        // Cost and watchdogs measure elapsed time. Roll the deadline on the
+        // same grid as MinecraftServer.getNextTickTime(), also on integrated servers.
+        long end = Util.getNanos();
         long nextLogicalTick = island.logicalTick + 1;
-        long cost = end - startNanos;
         long ema = island.emaUnitNanos;
         long mx = island.maxUnitNanos - (island.maxUnitNanos >> 6);
         long nextEma = ema == 0 ? cost : (ema * 3 + cost) >> 2;
@@ -1909,9 +1913,15 @@ public final class IslandTickUnit {
         }
         long next = island.nextDeadlineNanos;
         long traceDeadline = next;
+        if (coupling != null && next != 0) {
+            // The deadline used for admission can predate the link. Do not
+            // spend that lag twice if a slower rate takes over before the roll.
+            long floor = coupling.rollFloorNanos;
+            if (floor != 0 && next < floor) next = floor;
+        }
         long nextMissedDeadlines = island.missedDeadlines;
         long nextLagNanos = island.lagNanos;
-        next = (next == 0 ? startNanos : next) + tickNanos;
+        next = (next == 0 ? end - cost : next) + tickNanos;
         if (end - next >= tickNanos && catchUp(end - next, tickNanos)) {
             // FIX11 c2 (A): ≥1 full tick behind, within vanilla's catch-up bound. The island keeps
             // its grid and runs the late units back to back, as vanilla's Main runs late ticks
@@ -1974,13 +1984,15 @@ public final class IslandTickUnit {
         boolean chain = rsT != null && !fenceWaiting
                 && temporal != null && temporal.chain();
         if (chain) next = end;
-        if (ClockTrace.ENABLED) {
-            ClockTrace.unit(island, startNanos, end, nextLogicalTick, traceDeadline, next,
-                    nextMissedDeadlines != island.missedDeadlines);
-        }
-        return new CompletionPlan(island, rsT, temporal, chain, nextLogicalTick,
+        var plan = new CompletionPlan(island, rsT, temporal, chain, nextLogicalTick,
                 cost, nextPaceCost, nextEma, nextMax, nextUnitsCompleted,
                 nextMissedDeadlines, nextLagNanos, next, observedPacingGen);
+        if (ClockTrace.ENABLED) {
+            // The landing mixin adjusts the deadline at plan construction.
+            ClockTrace.unit(island, end - cost, end, nextLogicalTick, traceDeadline, plan.nextDeadlineNanos(),
+                    nextMissedDeadlines != island.missedDeadlines);
+        }
+        return plan;
     }
 
     /** Units run while at least one full tick behind (kept grid), and backlogs given up. */

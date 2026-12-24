@@ -1,6 +1,7 @@
 package com.axalotl.fabrolia.common.regions;
 
 import com.axalotl.fabrolia.common.config.FabroliaConfig;
+import com.axalotl.fabrolia.common.regions.crowd.CrowdWindow;
 import com.axalotl.fabrolia.scheduler.ReadyQueue;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -2786,10 +2787,71 @@ public final class RegionWorkerPool {
         return accepted;
     }
 
+    static void runCrowdWindow(CrowdWindow window, long generation, int size) {
+        RegionWorkerPool pool = currentThreadCausalOwnerOrNull();
+        if (pool == null || pool.workers.length == 1) {
+            window.drainAsCoordinator();
+            return;
+        }
+        pool.offerCrowdHelpers(window, generation, size);
+    }
+
+    private void offerCrowdHelpers(CrowdWindow window, long generation, int size) {
+        var coordinator = (RegionWorkerThread) Thread.currentThread();
+        int count = Math.min(window.helperLimit(), Math.min(workers.length - 1, size / 8));
+        if (count == 0) {
+            throwIfFailed();
+            window.drainAsCoordinator();
+            return;
+        }
+        var children = new QueuedRootTask[count];
+        Runnable assist = () -> {
+            if (!(Thread.currentThread() instanceof RegionWorkerThread carrier) || carrier == coordinator
+                    || carrier.currentRegion != null || carrier.currentDomain != null
+                    || carrier.exclusiveEntityPhase != null || carrier.hasIslandHeadStep()) return;
+            StepToken step = currentThreadCausalStepForThisPoolOrNull();
+            if (step == null || step.unitActive || !reserveCrowdCarrier()) return;
+            try {
+                runAcceptedCausalBody(step, () -> window.helpUntilClosed(generation, this::hasQueuedUnitWork));
+            } finally {
+                releaseCarrier();
+            }
+        };
+        try {
+            synchronized (lifecycleLock) {
+                throwIfFailed();
+                for (int i = 0; i < count; i++) {
+                    var child = new QueuedRootTask(assist, null, true);
+                    children[i] = child;
+                    globalTasks.add(child);
+                }
+            }
+            wake(count);
+            window.drainAsCoordinator();
+        } finally {
+            for (var child : children) {
+                if (child != null && globalTasks.remove(child)) child.cancelQueuedBeforeStart();
+            }
+        }
+    }
+
+    private boolean reserveCrowdCarrier() {
+        synchronized (lifecycleLock) {
+            if (reservedCarriers >= workers.length || hasQueuedUnitWork()) return false;
+            reservedCarriers++;
+            return true;
+        }
+    }
+
+    private boolean hasQueuedUnitWork() {
+        return retainedTails.peek() != null || unitTasks.peek() != null;
+    }
+
     boolean tryRunEntityCalculation(int size, int minimumBatch, RegionScheduler.IntRangeTask body) {
         int ranges = Math.min(workers.length, size / minimumBatch);
         if (ranges < 2 || !(Thread.currentThread() instanceof RegionWorkerThread origin)
-                || origin.readyIndex(this) < 0 || currentThreadCausalStepForThisPoolOrNull() == null) {
+                || origin.crowdBody != null || origin.readyIndex(this) < 0
+                || currentThreadCausalStepForThisPoolOrNull() == null) {
             return false;
         }
         var fanIn = new RegionTaskFanIn();
@@ -3320,11 +3382,11 @@ public final class RegionWorkerPool {
     /** Already-admitted work must not sit behind a fresh head waiting for its slot. */
     private final ConcurrentLinkedQueue<Runnable> retainedTails = new ConcurrentLinkedQueue<>();
     /**
-     * Fresh unit heads can park while Main fences all islands. Count even detached
-     * coordinators until settlement so parked heads cannot occupy every carrier
-     * while Main waits for a detached island. Writes use lifecycleLock.
+     * Unit heads retain their slot through detached tails. Crowd helpers can park
+     * with their coordinators, so neither may borrow a slot owed to a detached unit.
+     * Writes use lifecycleLock.
      */
-    private volatile int liveCoordinators;
+    private volatile int reservedCarriers;
 
     RetainedUnit retainUnit(Runnable poll, Consumer<Throwable> abort) {
         StepToken step = currentThreadCausalStepForThisPoolOrNull();
@@ -3420,7 +3482,7 @@ public final class RegionWorkerPool {
                 if (exited && !ready) removeRetainedPollLocked(this);
                 retainedUnits.remove(this);
                 externalObligations--;
-                wakeHead = headReceiptRetired && releaseCoordinatorLocked();
+                wakeHead = headReceiptRetired && releaseCarrierLocked();
                 if (rootAdmissionClosed) shutdownActivityEpoch++;
                 signalLifecycleWaiters();
             }
@@ -3639,7 +3701,7 @@ public final class RegionWorkerPool {
                         if (step.admittedUnitHead) {
                             RetainedUnit retained = step.retainedUnit;
                             if (retained == null || retained.closed) {
-                                wakeHead = releaseCoordinatorLocked();
+                                wakeHead = releaseCarrierLocked();
                             } else {
                                 retained.headReceiptRetired = true;
                             }
@@ -3923,12 +3985,12 @@ public final class RegionWorkerPool {
             task.run();
             return true;
         }
-        if (liveCoordinators >= workers.length || unitTasks.peek() == null) return false;
+        if (reservedCarriers >= workers.length || unitTasks.peek() == null) return false;
         synchronized (lifecycleLock) {
-            if (liveCoordinators >= workers.length) return false;
+            if (reservedCarriers >= workers.length) return false;
             task = unitTasks.poll();
             if (task == null) return false;
-            liveCoordinators++;
+            reservedCarriers++;
         }
         StepToken step = currentThreadCausalStepForThisPoolOrNull();
         if (step != null) {
@@ -3941,11 +4003,7 @@ public final class RegionWorkerPool {
             if (step != null) {
                 step.unitActive = false;
             } else {
-                boolean wakeHead;
-                synchronized (lifecycleLock) {
-                    wakeHead = releaseCoordinatorLocked();
-                }
-                if (wakeHead) wake(1);
+                releaseCarrier();
             }
         }
         return true;
@@ -3954,12 +4012,20 @@ public final class RegionWorkerPool {
     /** Idle scout only; admission rechecks under lifecycleLock. */
     private boolean mayHaveEligibleUnit() {
         return retainedTails.peek() != null
-                || (liveCoordinators < workers.length && unitTasks.peek() != null);
+                || (reservedCarriers < workers.length && unitTasks.peek() != null);
+    }
+
+    private void releaseCarrier() {
+        boolean wakeHead;
+        synchronized (lifecycleLock) {
+            wakeHead = releaseCarrierLocked();
+        }
+        if (wakeHead) wake(1);
     }
 
     /** Caller holds lifecycleLock. A full-to-eligible transition can wake a parked carrier. */
-    private boolean releaseCoordinatorLocked() {
-        return liveCoordinators-- == workers.length && fatalFailure == null
+    private boolean releaseCarrierLocked() {
+        return reservedCarriers-- == workers.length && fatalFailure == null
                 && unitTasks.peek() != null;
     }
 

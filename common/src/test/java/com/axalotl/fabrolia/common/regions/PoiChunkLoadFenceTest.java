@@ -22,6 +22,7 @@ import java.util.Optional;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
@@ -531,15 +532,29 @@ class PoiChunkLoadFenceTest {
         map.put(upper, Optional.of("new workstation"));
         assertFalse(empty.empty(), "first POI must be visible immediately");
         var occupied = fence.column(pos, map, -1, 0);
-        assertFalse(occupied.test(-1));
-        assertTrue(occupied.test(0));
+        assertArrayEquals(new int[]{0}, occupied.heights(-1, 0).toArray());
         map.remove(lower);
-        assertTrue(occupied.test(-1), "a stale stream must return to ordinary acquisition");
+        assertArrayEquals(new int[]{-1, 0}, occupied.heights(-1, 0).toArray(),
+                "a stale stream must return to ordinary acquisition");
         assertNull(fence.column(pos, map, -1, 0), "out-of-band removal");
         map.put(lower, Optional.empty());
         var beforeUnload = fence.column(pos, map, -1, 0);
         fence.unload(loadLock, pos.pack(), key -> false,
-                () -> assertTrue(beforeUnload.test(-1), "revoked before unload body"));
+                () -> assertArrayEquals(new int[]{-1, 0}, beforeUnload.heights(-1, 0).toArray(),
+                        "revoked before unload body"));
+    }
+
+    @Test
+    void occupiedHeightsStayAscendingAcrossTheSignBoundary() {
+        var fence = new PoiChunkLoadFence();
+        var pos = new ChunkPos(0, 0);
+        var map = new LockedLong2ObjectMap<Optional<String>>(new Long2ObjectOpenHashMap<>());
+        var occupied = List.of(-4, -1, 0, 19);
+        for (int y = -4; y <= 19; y++) {
+            map.put(SectionPos.asLong(0, y, 0), occupied.contains(y) ? Optional.of("bed") : Optional.empty());
+        }
+        fence.publishResidency(new Object(), pos.pack(), key -> true);
+        assertArrayEquals(new int[]{-4, -1, 0, 19}, fence.column(pos, map, -4, 19).heights(-4, 19).toArray());
     }
 
     @Test
@@ -552,8 +567,8 @@ class PoiChunkLoadFenceTest {
         }
         fence.publishResidency(new Object(), pos.pack(), key -> true);
         assertNull(fence.column(pos, map, -32, 32), "do not alias heights in a taller dimension");
-        var mask = fence.column(pos, map, -32, 31);
-        var seen = java.util.stream.IntStream.rangeClosed(-32, 31).filter(mask)
+        var known = fence.column(pos, map, -32, 31);
+        var seen = known.heights(-32, 31)
                 .mapToObj(y -> map.get(SectionPos.asLong(2, y, -3))).flatMap(Optional::stream)
                 .peek(record -> {
                     if (record.equals("bed")) map.put(SectionPos.asLong(2, 30, -3), Optional.of("bell"));

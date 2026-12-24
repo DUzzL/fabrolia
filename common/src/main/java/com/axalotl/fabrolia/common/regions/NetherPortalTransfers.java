@@ -1328,6 +1328,9 @@ public final class NetherPortalTransfers {
         boolean pending = entity instanceof SyncItemPickup.PortalReservation reservation
                 && reservation.fabrolia$isPortalPending();
         if (entity instanceof Entity source) {
+            // Same negative gate as requestForLifecycle, before consulting the consumption guard.
+            if (!pending && source instanceof ParallelProcessor.TickGuard guard
+                    && !guard.fabrolia$mayBePortalCaptured()) return false;
             // Preparatory player custody cannot revoke the native consumer
             // that already owns the consumption guard. Other lifecycle callers
             // retain the full captured-custody protection.

@@ -38,6 +38,7 @@ public class FabroliaConfig {
 
     // ── Islands ─────────────────────────────────────────────────────────
     private static final ModConfigSpec.BooleanValue islandEntityParallel;
+    private static final ModConfigSpec.BooleanValue islandCrowdParallel;
     private static final ModConfigSpec.BooleanValue fabroliaCrossDimCoupling;
 
     static {
@@ -50,7 +51,7 @@ public class FabroliaConfig {
                 .defineInRange("maxThreads", com.axalotl.fabrolia.common.config.FabroliaConfig.maxThreads, -1, Integer.MAX_VALUE);
         threadPriority = BUILDER.comment("OS priority of the worker threads (1..10).")
                 .defineInRange("threadPriority", com.axalotl.fabrolia.common.config.FabroliaConfig.threadPriority, Thread.MIN_PRIORITY, Thread.MAX_PRIORITY);
-        synchronizedEntities = BUILDER.comment("Entity types ticked serially, 'minecraft:zombie' or 'minecraft:*'. Only used with enableRegionThreading=false.")
+        synchronizedEntities = BUILDER.comment("Entity types excluded from parallel crowds and flat entity ticking, e.g. 'minecraft:zombie' or 'minecraft:*'.")
                 .defineListAllowEmpty(
                         "synchronizedEntities",
                         () -> new ArrayList<>(com.axalotl.fabrolia.common.config.FabroliaConfig.synchronizedEntities),
@@ -85,8 +86,10 @@ public class FabroliaConfig {
         // ───── Islands ─────
         BUILDER.push("islands");
 
-        islandEntityParallel = BUILDER.comment("Parallelize dense entity calculations. Entity ticks stay in vanilla order. Runtime: /fabrolia regions islandentities vanilla|parallel.")
+        islandEntityParallel = BUILDER.comment("Parallelize dense calculations independently of crowd ticking. Runtime: /fabrolia regions islandentities vanilla|parallel.")
                 .define("islandEntityParallel", com.axalotl.fabrolia.common.config.FabroliaConfig.islandEntityParallel);
+        islandCrowdParallel = BUILDER.comment("Share independent vanilla mob ticks. Disable for strict list order. Runtime: /fabrolia regions islandcrowd on|off.")
+                .define("islandCrowdParallel", com.axalotl.fabrolia.common.config.FabroliaConfig.islandCrowdParallel);
         fabroliaCrossDimCoupling = BUILDER.comment("Overworld and Nether islands that overlap share one clock anchor and the lower TPS. Runtime: /fabrolia regions crossdim on|off.")
                 .define("fabroliaCrossDimCoupling", com.axalotl.fabrolia.common.config.FabroliaConfig.fabroliaCrossDimCoupling);
 
@@ -109,6 +112,7 @@ public class FabroliaConfig {
         com.axalotl.fabrolia.common.config.FabroliaConfig.regionWorkerCount = regionWorkerCount.get();
 
         com.axalotl.fabrolia.common.config.FabroliaConfig.islandEntityParallel = islandEntityParallel.get();
+        com.axalotl.fabrolia.common.config.FabroliaConfig.islandCrowdParallel = islandCrowdParallel.get();
         com.axalotl.fabrolia.common.config.FabroliaConfig.fabroliaCrossDimCoupling = fabroliaCrossDimCoupling.get();
 
         List<? extends String> entries = synchronizedEntities.get();
@@ -131,6 +135,7 @@ public class FabroliaConfig {
         regionWorkerCount.set(com.axalotl.fabrolia.common.config.FabroliaConfig.regionWorkerCount);
 
         islandEntityParallel.set(com.axalotl.fabrolia.common.config.FabroliaConfig.islandEntityParallel);
+        islandCrowdParallel.set(com.axalotl.fabrolia.common.config.FabroliaConfig.islandCrowdParallel);
         fabroliaCrossDimCoupling.set(com.axalotl.fabrolia.common.config.FabroliaConfig.fabroliaCrossDimCoupling);
 
         synchronizedEntities.set(new ArrayList<>(com.axalotl.fabrolia.common.config.FabroliaConfig.synchronizedEntities));

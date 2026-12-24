@@ -417,9 +417,9 @@ final class ResidualFailStopWiringTest {
                 "claim release must annotate rather than replace snapshot-build failure");
         String seal = section(delivery, "public static void sealPending",
                 "/** Publication commits");
-        int sealCut = seal.indexOf("RegionScheduler.runSuccessBodyIfHealthy(() ->");
+        int sealCut = seal.indexOf("RegionScheduler.runSuccessBodyIfHealthy(this)");
         int sealPoll = seal.indexOf("island.pendingChunkSnapshots.poll()", sealCut);
-        int sealPacket = seal.indexOf("new ClientboundLevelChunkWithLightPacket", sealPoll);
+        int sealPacket = seal.indexOf("buildEntry(level, chunk", sealPoll);
         assertTrue(sealCut >= 0 && sealPoll > sealCut && sealPacket > sealPoll,
                 "snapshot detach + seal body share one W admission");
     }

@@ -1,6 +1,7 @@
 package com.axalotl.fabrolia.common.regions;
 
 import com.axalotl.fabrolia.common.parallelised.utils.FabroliaSafeNavigation;
+import com.axalotl.fabrolia.common.regions.crowd.CrowdPhase;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.entity.Mob;
 import net.minecraft.world.entity.ai.navigation.PathNavigation;
@@ -75,8 +76,12 @@ public final class NavRecompute {
         // (merge/split/portal) between enqueue and unit start; the recursion
         // re-routes and converges on whoever owns it then (coalesced per nav,
         // so a migrating mob chases at most one pending task per island).
-        dispatch(rs, owner, new Key(nav), nav::recomputePath,
-                () -> recomputeOwnerSafe(level, nav));
+        if (CrowdPhase.active() && !CrowdPhase.isTicking(mob) && !CrowdPhase.inExclusive()) {
+            CrowdPhase.exclusive(() -> recomputeOwnerSafe(level, nav));
+        } else {
+            dispatch(rs, owner, new Key(nav), nav::recomputePath,
+                    () -> recomputeOwnerSafe(level, nav));
+        }
     }
 
     /**

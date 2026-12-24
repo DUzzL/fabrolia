@@ -135,6 +135,67 @@ class FastBitRadixSortTest {
     }
 
     @Test
+    void interleavedDistanceGroupsWithLongSharedPrefixesStillSortByExactKeyAndEncounterOrder()
+            throws ReflectiveOperationException {
+        int size = 144;
+        Object[] candidates = new Object[size + 1];
+        // Within each group only the lowest bits differ, and each exact key occurs many times.
+        for (int i = 0; i < size; i++) {
+            double base = (i & 1) == 0 ? 1.0 : 1.5;
+            int offset = switch ((i >>> 1) & 3) {
+                case 0 -> 0;
+                case 1 -> 7;
+                case 2 -> 2;
+                default -> 11;
+            };
+            double x = Double.longBitsToDouble(Double.doubleToLongBits(base) + offset);
+            candidates[i] = at((i & 2) == 0 ? x : -x);
+        }
+        candidates[size] = new Object();
+        Object[] expected = candidates.clone();
+        Arrays.sort(expected, 0, size, Comparator.comparingDouble(
+                candidate -> ((Entity) candidate).distanceToSqr(Vec3.ZERO)));
+
+        new FastBitRadixSort().sort(candidates, size, Vec3.ZERO);
+
+        assertOrder(expected, candidates);
+    }
+
+    @Test
+    void unevenDistanceRangesMatchVanillaAcrossSizeCutoffsAndReusedScratch() throws ReflectiveOperationException {
+        var sort = new FastBitRadixSort();
+        var random = new java.util.Random(7);
+        // Shrinking and growing exposes stale scratch from the preceding sort.
+        for (int size : new int[]{700, 16, 17, 2, 300, 18, 4100, 65}) {
+            for (int shape = 0; shape < 6; shape++) {
+                Object[] candidates = new Object[size + 1];
+                for (int i = 0; i < size; i++) {
+                    double spread = random.nextDouble() * 32 - 16;
+                    candidates[i] = at(switch (shape) {
+                        case 0 -> spread;
+                        // One far candidate leaves all others in a single slice of the range.
+                        case 1 -> i == size / 2 ? 1.0e9 : spread;
+                        case 2 -> i == size / 2 ? Double.POSITIVE_INFINITY : spread;
+                        case 3 -> i == size / 2 ? Double.NaN : spread;
+                        // Dense piles mixed with nearly equal keys.
+                        case 4 -> i % 3 == 0 ? 5 : i % 3 == 1 ? 5 + random.nextInt(4) * Math.ulp(5.0) : spread;
+                        // Subnormal squares have no finite reciprocal range.
+                        default -> random.nextInt(9) * 3.0e-162;
+                    });
+                }
+                candidates[size] = new Object();
+                Object[] expected = candidates.clone();
+                Arrays.sort(expected, 0, size, Comparator.comparingDouble(
+                        candidate -> ((Entity) candidate).distanceToSqr(Vec3.ZERO)));
+
+                sort.sort(candidates, size, Vec3.ZERO);
+
+                assertOrder(expected, candidates);
+            }
+        }
+    }
+
+    @Test
     void failureWhileReadingCandidateCoordinatesLeavesEncounterOrderAndAllowsAnotherSort()
             throws ReflectiveOperationException {
         var sort = new FastBitRadixSort();

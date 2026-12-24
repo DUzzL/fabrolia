@@ -2,6 +2,7 @@ package com.axalotl.fabrolia.common.regions;
 
 import com.axalotl.fabrolia.common.config.FabroliaConfig;
 import com.axalotl.fabrolia.common.parallelised.advancement.AdvancementBuffer;
+import com.axalotl.fabrolia.common.regions.crowd.CrowdPhase;
 import net.minecraft.core.BlockPos;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.TickTask;
@@ -1415,8 +1416,13 @@ public final class RegionScheduler {
         RegionizedServer runtime = PER_LEVEL.get(level);
         if (ownsRuntimeGeneration(runtime)) {
             if (runtime.currentThreadHoldsAllClaims()) return true;
-            if (caller instanceof RegionWorkerThread worker && worker.exclusiveEntityPhase != null) {
-                return worker.exclusiveEntityPhase.ownsTarget(level, pos);
+            if (caller instanceof RegionWorkerThread worker) {
+                if (worker.exclusiveEntityPhase != null) {
+                    return worker.exclusiveEntityPhase.ownsTarget(level, pos);
+                }
+                // Only the live joined phase can turn delegated authority into a
+                // spatial answer. The fallback checks below prove physical claims.
+                if (worker.principal() != worker) return false;
             }
             long chunk = ChunkPos.pack(pos);
             Region target = runtime.regionizer().peekRegionForChunk(chunk);
@@ -1491,10 +1497,10 @@ public final class RegionScheduler {
         out.append(" owner=").append(owner == null ? "none"
                 : (owner.retired ? "retired" : "live") + (owner.domain == domain ? "" : ",staleDomain"));
         if (caller instanceof RegionWorkerThread worker) {
-            out.append(" coordinator=").append(worker.currentRegion == null)
+            out.append(" coordinator=").append(worker.principal() == worker && worker.currentRegion == null)
                     .append(" sameDomain=").append(domain != null && worker.currentDomain == domain);
             if (owner != null) {
-                out.append(" claimHeld=").append(owner.unitClaim.get() && owner.claimHolder == caller);
+                out.append(" claimHeld=").append(owner.unitClaim.get() && owner.claimHolder == worker.principal());
             }
         }
         return out.toString();
@@ -2553,10 +2559,15 @@ public final class RegionScheduler {
             setWanted(island, true);
         }
 
+        private void endRequest(IslandRegistry.PIsland island) {
+            setWanted(island, false);
+            TemporalControl.PACER.serviceEnded(island);
+        }
+
         @Override
         public synchronized void serviced(IslandRegistry.PIsland island) {
             if (!wanted(island)) return;
-            setWanted(island, false);
+            endRequest(island);
             MainFallbackStats.SERVICE_STOPS.record(lane, System.nanoTime() - since(island));
             for (int i = requested.size() - 1; i >= 0; i--) {
                 if (requested.get(i) == island) requested.remove(i);
@@ -2566,7 +2577,7 @@ public final class RegionScheduler {
         @Override
         public synchronized void clearAll() {
             if (requested.isEmpty()) return;
-            for (IslandRegistry.PIsland island : requested) setWanted(island, false);
+            for (IslandRegistry.PIsland island : requested) endRequest(island);
             requested.clear();
         }
 
@@ -2575,7 +2586,7 @@ public final class RegionScheduler {
             for (int i = requested.size() - 1; i >= 0; i--) {
                 IslandRegistry.PIsland island = requested.get(i);
                 if (island.retired || !withWork.contains(island)) {
-                    setWanted(island, false);
+                    endRequest(island);
                     MainFallbackStats.SERVICE_STOPS.record(lane + " (ended without work)",
                             now - since(island));
                     requested.remove(i);
@@ -3204,6 +3215,16 @@ public final class RegionScheduler {
     }
 
     private static void executeAt(ServerLevel level, ChunkPos pos, Entity entity, Runnable task) {
+        if (CrowdPhase.active()) {
+            // The inline branch can enter arbitrary gameplay callbacks (including
+            // routed commands). Stop the window before resolving/creating the region.
+            CrowdPhase.runOnCoordinator(() -> executeAtEntered(level, pos, entity, task));
+        } else {
+            executeAtEntered(level, pos, entity, task);
+        }
+    }
+
+    private static void executeAtEntered(ServerLevel level, ChunkPos pos, Entity entity, Runnable task) {
         if (!active) {
             FlatOwnerTasks.execute(level, pos, entity, task);
             return;
@@ -3817,7 +3838,9 @@ public final class RegionScheduler {
      *  packet-snapshot builds need no claim — they ARE the claim). */
     public static boolean isOwningCoordinator(IslandRegistry.PIsland owner) {
         return Thread.currentThread() instanceof RegionWorkerThread w
-                && w.currentDomain != null && w.currentDomain.owner == owner;
+                && w.principal() == w
+                && w.currentDomain != null && w.currentDomain.owner == owner
+                && (!CrowdPhase.active() || CrowdPhase.inExclusive());
     }
 
     /**

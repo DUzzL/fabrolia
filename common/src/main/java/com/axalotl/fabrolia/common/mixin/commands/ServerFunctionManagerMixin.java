@@ -1,5 +1,7 @@
 package com.axalotl.fabrolia.common.mixin.commands;
 
+import com.axalotl.fabrolia.common.parallelised.advancement.AdvancementBatchScope;
+import com.axalotl.fabrolia.common.regions.CommandState;
 import com.axalotl.fabrolia.common.regions.IslandCommands;
 import com.axalotl.fabrolia.common.regions.FunctionAnalyzer;
 import com.axalotl.fabrolia.common.regions.FunctionLibraryAnalysisAccess;
@@ -175,8 +177,10 @@ public abstract class ServerFunctionManagerMixin implements FunctionTickTagAcces
             boolean runs = this.server.tickRateManager().runsNormally();
             boolean islands = IslandCommands.requiresMainFence();
             com.axalotl.fabrolia.common.regions.FunctionPlan plan = FunctionAnalyzer.plan();
-            boolean functionsQueued = runs
-                    && (this.postReload || fabrolia$mainResidentTicking(plan, islands));
+            var tagProof = runs && islands && !this.postReload && CommandState.FUNCTIONS_ENABLED
+                    ? plan.commandStateTickTag(this.ticking) : null;
+            boolean functionsQueued = runs && (this.postReload
+                    || (tagProof == null && fabrolia$mainResidentTicking(plan, islands)));
             boolean mainRoots = runs && islands && fabrolia$anyMainResidentRoot(plan);
             // FIX11 c4 (C): vanilla runs the #tick roots after every player's doTick of the last
             // tick. When a Main-resident root can observe a player, wait (bounded) for the player
@@ -192,13 +196,27 @@ public abstract class ServerFunctionManagerMixin implements FunctionTickTagAcces
                     com.axalotl.fabrolia.common.parallelised.advancement
                             .AdvancementBuffer.beginTickHeadWindow(functionsQueued));
             fabrolia$inTickTag = true;
-            // The window drain may return through its empty fast path while a
-            // peer worker is selecting W.  Treat the tick-tag invocation as its
-            // own vanilla body: either this admission wins first and the entered
-            // call finishes its cleanup chain, or W wins and original is never
-            // entered.
-            RegionScheduler.runSuccessBodyIfHealthy(() -> original.call());
-            IslandFunctionHead.publishTickRoots(plan, runs && islands);
+            boolean grouped = window[0] && tagProof != null && !IslandCommands.fenceWindowHeld()
+                    && IslandCommands.requiresMainFence();
+            var executionPlan = FunctionAnalyzer.plan();
+            Runnable tickTag = () -> original.call();
+            if (grouped && !CommandState.tryMainTickTag(tagProof,
+                    () -> !this.postReload
+                            && FunctionAnalyzer.plan().commandStateTickTag(this.ticking) == tagProof,
+                    tickTag)) {
+                // Refused claims/lock/bounds or a reload pumped while acquiring:
+                // fence before entering tick(), so vanilla obtains the current
+                // load and tick tags, never a captured stale collection.
+                AdvancementBatchScope.ensureFunctionRemainderFence();
+                executionPlan = FunctionAnalyzer.plan();
+                grouped = false;
+            }
+            if (!grouped) {
+                // Both venues make the same atomic admission, even on an empty advancement FIFO.
+                RegionScheduler.runSuccessBodyIfHealthy(tickTag);
+            }
+            IslandFunctionHead.publishTickRoots(executionPlan,
+                    runs && islands && !this.postReload && FunctionAnalyzer.plan() == executionPlan);
         } catch (Throwable thrown) {
             // tick() is an entered vanilla function body. Publish before
             // restoring the main-confined tick-tag marker.
@@ -259,10 +277,9 @@ public abstract class ServerFunctionManagerMixin implements FunctionTickTagAcces
             resident++;
             if (!plan.commandStateOk(f)) allCommandState = false;
         }
-        // FIX11: a single Main-resident root that is command state runs in its own command-state
-        // window instead of under the tick head's sticky fence. Two or more keep the sticky fence:
-        // vanilla runs the whole tag before any command block of the tick, and separate windows
-        // would let a command island run a unit between two roots.
+        // A singleton can use execute's existing command-state window. Multiple
+        // roots need the whole-tag proof and one shared window, not per-root
+        // windows that allow a command island to run between two roots.
         if (resident == 1 && allCommandState
                 && com.axalotl.fabrolia.common.regions.CommandState.FUNCTIONS_ENABLED) {
             return false;
@@ -347,6 +364,15 @@ public abstract class ServerFunctionManagerMixin implements FunctionTickTagAcces
             }
             return;
         }
+        boolean grouped = CommandState.mainTickTagWindowHeld();
+        if (grouped && !CommandState.tickTagFunctionAllowed(FunctionAnalyzer.plan().commandState(function))) {
+            // A reentrant dispatch need not be part of the preflighted tag. It
+            // must prove its own footprint, even if an owner-local reward could
+            // otherwise run it. Do not try to fence while holding the write side.
+            IslandCommands.publishAndPropagate(new IllegalStateException("function "
+                    + function.id() + " dispatched inside the shared tick-tag window without a safe proof"));
+            return;
+        }
         // C2 on physical Main: the advancement reward routing point proved this
         // exact call owner-local (exact plan object, generation lease) and runs it
         // inside the scope of a partition owning the player; no fence.
@@ -374,6 +400,13 @@ public abstract class ServerFunctionManagerMixin implements FunctionTickTagAcces
                     () -> original.call(function, source));
             return;
         }
+        // During shutdown the handoff queue no longer accepts work, but
+        // islands can still be live. Never acquire (or fail) Main's fence
+        // on behalf of the unadmitted foreign call.
+        if (!server.isSameThread()) {
+            throw new java.util.concurrent.RejectedExecutionException(
+                    "server unavailable for foreign function admission");
+        }
         // Reentrancy: a nested dispatch inside an already-held window (a
         // function called by a fenced function/command) is already quiescent
         // and runs inline in the same invocation.
@@ -386,8 +419,8 @@ public abstract class ServerFunctionManagerMixin implements FunctionTickTagAcces
         // command islands' claims) runs in place only when the active plan proves the function
         // command state. Anything else would need the fence, which must not be taken while
         // island readers can block on the write side.
-        if (com.axalotl.fabrolia.common.regions.CommandState.mainWindowHeld()) {
-            if (!FunctionAnalyzer.plan().commandStateOk(function)) {
+        if (grouped || CommandState.mainWindowHeld()) {
+            if (!grouped && !FunctionAnalyzer.plan().commandStateOk(function)) {
                 IslandCommands.publishAndPropagate(new IllegalStateException("function "
                         + function.id() + " dispatched inside a command-state window is not command state"));
                 return;

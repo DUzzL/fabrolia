@@ -98,7 +98,7 @@ final class IslandUnitContinuationTest {
             f.pool.pauseExactTurnAndAwait(() -> {});
             try {
                 var ordinary = IslandTickUnit.submitUnit(f.runtime, f.other);
-                var deadline = IslandTickUnit.submitDeadlineUnit(f.runtime, f.other, System.nanoTime(), 0L);
+                var deadline = IslandTickUnit.submitDeadlineUnit(f.runtime, f.other, net.minecraft.util.Util.getNanos(), 0L);
                 for (var receipt : List.of(ordinary, deadline)) {
                     assertTrue(receipt.isDone());
                     assertNull(receipt.failureOrNull());

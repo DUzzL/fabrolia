@@ -79,11 +79,12 @@ public final class IslandEntityPhaseScope implements AutoCloseable {
     }
 
     private boolean liveAuthority() {
-        return !closed && Thread.currentThread() == worker && worker.exclusiveEntityPhase == this
+        if (!(Thread.currentThread() instanceof RegionWorkerThread carrier)) return false;
+        return !closed && carrier.principal() == worker && carrier.exclusiveEntityPhase == this
                 && !island.retired && domain.owner == island && domain.epoch == epoch
                 && island.unitClaim.get() && island.claimHolder == worker
-                && worker.currentDomain == domain
-                && (worker.currentRegion == null || worker.currentRegion.domain == domain);
+                && carrier.currentDomain == domain
+                && (carrier.currentRegion == null || carrier.currentRegion.domain == domain);
     }
 
     /** Authenticates the completed-queue region claim used by the serial pass. */
@@ -102,12 +103,14 @@ public final class IslandEntityPhaseScope implements AutoCloseable {
         worker.currentRegion = region;
     }
 
-    /** A context stamp cannot authorize a foreign level, island, or helper body. */
+    /** Helpers use their visit stamp, never the coordinator's mutable selector. */
     boolean ownsTarget(Level level, BlockPos position) {
         if (level != runtime.level || worker.islandDispatchInFlight || !liveAuthority()
-                || worker.currentRegion != selectedRegion
-                || selectedRegion != null && selectedRegion.currentWorker() != worker
                 || !queueJoinSucceeded(domain, epoch)) return false;
+        RegionWorkerThread carrier = (RegionWorkerThread) Thread.currentThread();
+        Region region = carrier.currentRegion;
+        if (carrier.crowdBody == null && region != selectedRegion
+                || region != null && region.currentWorker() != worker) return false;
         IslandRegistry.PIsland owner = runtime.islandOwnerOfChunk(ChunkPos.pack(position));
         return owner == island || owner != null && owner.domainLevel() == level
                 && owner.domain.owner == owner && CopperIslandClaims.ownsExtra(owner, island);

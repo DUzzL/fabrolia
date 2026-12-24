@@ -33,13 +33,16 @@ abstract class PathPoiOrderMixin {
         return columns.filter(((PoiChunkLoadFence.ColumnView) this)::fabrolia$mayHavePoiSections);
     }
 
-    @ModifyExpressionValue(method = "getInChunk", at = @At(value = "INVOKE",
+    @WrapOperation(method = "getInChunk", at = @At(value = "INVOKE",
             target = "Ljava/util/stream/IntStream;rangeClosed(II)Ljava/util/stream/IntStream;"),
             require = 0, allow = 1)
-    private IntStream fabrolia$skipAbsentSections(IntStream heights, @Local(argsOnly = true) ChunkPos pos) {
-        if (!PathSearchCompatibility.nativePoiColumns() || ((Object) this).getClass() != PoiManager.class) return heights;
-        var known = ((PoiChunkLoadFence.ColumnView) this).fabrolia$poiColumn(pos);
-        return known == null ? heights : heights.filter(known);
+    private IntStream fabrolia$skipAbsentSections(int minY, int maxY, Operation<IntStream> original,
+            @Local(argsOnly = true) ChunkPos pos) {
+        if (PathSearchCompatibility.nativePoiColumns() && ((Object) this).getClass() == PoiManager.class) {
+            var known = ((PoiChunkLoadFence.ColumnView) this).fabrolia$poiColumn(pos);
+            if (known != null) return known.heights(minY, maxY);
+        }
+        return original.call(minY, maxY);
     }
 
     @WrapOperation(method = "findAllClosestFirstWithType", at = @At(value = "INVOKE",

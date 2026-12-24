@@ -129,6 +129,13 @@ public final class IslandRegistry {
         }
         public final java.util.concurrent.atomic.AtomicBoolean submitQueued =
                 new java.util.concurrent.atomic.AtomicBoolean();
+
+        /** A worker acquires the claim before clearing its queue reservation. Read
+         * in the opposite order so a queued-to-running handoff cannot look idle. */
+        boolean unitInFlight() {
+            return submitQueued.get() || unitClaim.get();
+        }
+
         /**
          * Exact publication cut between the autonomous pacer and one global
          * {@code /tick sprint} frame. Every writer of {@link #submitQueued}
@@ -276,6 +283,8 @@ public final class IslandRegistry {
                 new java.util.concurrent.ConcurrentLinkedQueue<>();
         final java.util.Set<Long> pendingSnapshotKeys =
                 java.util.concurrent.ConcurrentHashMap.newKeySet();
+        /** Last unit to consume at least one key; distinguishes backlog from an idle owner. */
+        volatile long lastSnapshotDrainNanos;
 
         /** Main-side claim waiters (mainClaim spins, the global fence, island
          *  bucket waits, topology/save quiesce intents) announce interest here
@@ -469,7 +478,7 @@ public final class IslandRegistry {
         // value spans the last five seconds, refreshed every second.
         final TpsWindow tpsWindow = new TpsWindow(TpsWindow.ONE_SECOND_NANOS, Double.NaN, 5);
 
-        /** Next tick deadline (nanos, System.nanoTime domain); 0 = unscheduled. */
+        /** Next tick on the Minecraft schedule (Util.getNanos); 0 = unscheduled. */
         public volatile long nextDeadlineNanos;
         /** Unit claim: true across all slices of one tick, including the detached
          *  barrier wait, or while Main holds the island quiesced. */

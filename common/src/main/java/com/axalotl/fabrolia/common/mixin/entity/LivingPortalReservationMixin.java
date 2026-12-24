@@ -1,6 +1,7 @@
 package com.axalotl.fabrolia.common.mixin.entity;
 
 import com.axalotl.fabrolia.common.regions.NetherPortalTransfers;
+import com.axalotl.fabrolia.common.regions.crowd.CrowdPhase;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import net.minecraft.server.level.ServerLevel;
@@ -17,6 +18,9 @@ public abstract class LivingPortalReservationMixin {
     private boolean fabrolia$guardReservedDamage(ServerLevel level, DamageSource source,
                                                 float damage, Operation<Boolean> original) {
         if (NetherPortalTransfers.isSourceMutationBlocked(this)) return false;
+        if (CrowdPhase.active() && !CrowdPhase.inExclusive()) {
+            return CrowdPhase.callOnCoordinator(() -> original.call(level, source, damage));
+        }
         return original.call(level, source, damage);
     }
 

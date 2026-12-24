@@ -4,6 +4,9 @@ import com.axalotl.fabrolia.common.ParallelProcessor;
 import com.axalotl.fabrolia.common.parallelised.utils.FabroliaTrackingDirtyFlag;
 import com.axalotl.fabrolia.common.regions.EntityTickLease;
 import com.axalotl.fabrolia.common.regions.RegionScheduler;
+import com.axalotl.fabrolia.common.regions.crowd.CrowdPhase;
+import com.axalotl.fabrolia.common.utils.SmallMembershipSet;
+import com.llamalad7.mixinextras.injector.ModifyExpressionValue;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import net.minecraft.world.entity.Entity;
@@ -11,13 +14,16 @@ import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.entity.EntityInLevelCallback;
+import org.objectweb.asm.Opcodes;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.Slice;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
+import java.util.HashSet;
 import java.util.concurrent.atomic.AtomicLong;
 import com.axalotl.fabrolia.common.regions.RegionKeyed;
 import com.axalotl.fabrolia.common.regions.FailStops;
@@ -26,6 +32,20 @@ import com.axalotl.fabrolia.common.regions.FailStops;
 public abstract class EntityMixin implements ParallelProcessor.TickGuard, RegionKeyed,
         com.axalotl.fabrolia.common.regions.TickListMember,
         com.axalotl.fabrolia.common.parallelised.utils.SpawnCensus.Ledger {
+
+    // A selector with tag= asks every candidate's set, mostly for a tag it does not have. Swapped at
+    // its creation, as in BrainMixin: entityTags() still returns the live set, whoever changes it.
+    @ModifyExpressionValue(method = "<init>",
+            at = @At(value = "NEW", target = "java/util/HashSet"),
+            slice = @Slice(
+                    from = @At(value = "FIELD", opcode = Opcodes.PUTFIELD,
+                            target = "Lnet/minecraft/world/entity/Entity;stringUUID:Ljava/lang/String;"),
+                    to = @At(value = "FIELD", opcode = Opcodes.PUTFIELD,
+                            target = "Lnet/minecraft/world/entity/Entity;tags:Ljava/util/Set;")),
+            require = 0)
+    private HashSet<String> fabrolia$tagSet(HashSet<String> created) {
+        return SmallMembershipSet.inPlaceOf(created);
+    }
 
     private final Object fabrolia$censusLock = new Object();
     private ServerLevel fabrolia$censusLevel;
@@ -304,6 +324,15 @@ public abstract class EntityMixin implements ParallelProcessor.TickGuard, Region
 
     @WrapMethod(method = "setRemoved(Lnet/minecraft/world/entity/Entity$RemovalReason;)V")
     private void setRemoved(Entity.RemovalReason reason, Operation<Void> original) {
+        if (CrowdPhase.active() && !CrowdPhase.inExclusive()) {
+            CrowdPhase.runOnCoordinator(() -> fabrolia$removeWithLease(reason, original));
+        } else {
+            fabrolia$removeWithLease(reason, original);
+        }
+    }
+
+    @Unique
+    private void fabrolia$removeWithLease(Entity.RemovalReason reason, Operation<Void> original) {
         Entity self = (Entity) (Object) this;
         if (fabrolia$portalPending && !(self instanceof ServerPlayer)
                 && !com.axalotl.fabrolia.common.regions.NetherPortalTransfers.isResolvingSource(self)) {
@@ -351,8 +380,8 @@ public abstract class EntityMixin implements ParallelProcessor.TickGuard, Region
         Entity self = (Entity) (Object) this;
         if (com.axalotl.fabrolia.common.regions.NetherPortalTransfers.isSourceMutationBlocked(self)
                 || com.axalotl.fabrolia.common.regions.NetherPortalTransfers.isSourceMutationBlocked(other)
-                || com.axalotl.fabrolia.common.regions.NetherPortalTransfers.isSourceMutationBlocked(self.getRootVehicle())
-                || com.axalotl.fabrolia.common.regions.NetherPortalTransfers.isSourceMutationBlocked(other.getRootVehicle())) {
+                || self.isPassenger() && com.axalotl.fabrolia.common.regions.NetherPortalTransfers.isSourceMutationBlocked(self.getRootVehicle())
+                || other.isPassenger() && com.axalotl.fabrolia.common.regions.NetherPortalTransfers.isSourceMutationBlocked(other.getRootVehicle())) {
             return;
         }
         original.call(other);
@@ -404,6 +433,14 @@ public abstract class EntityMixin implements ParallelProcessor.TickGuard, Region
 
     @WrapMethod(method = "startRiding(Lnet/minecraft/world/entity/Entity;ZZ)Z")
     private boolean startRiding(Entity entityToRide, boolean force, boolean sendEventAndTriggers, Operation<Boolean> original) {
+        if (CrowdPhase.active() && !CrowdPhase.inExclusive()) {
+            return CrowdPhase.callOnCoordinator(() -> fabrolia$rideWithLease(entityToRide, force, sendEventAndTriggers, original));
+        }
+        return fabrolia$rideWithLease(entityToRide, force, sendEventAndTriggers, original);
+    }
+
+    @Unique
+    private boolean fabrolia$rideWithLease(Entity entityToRide, boolean force, boolean sendEventAndTriggers, Operation<Boolean> original) {
         Entity self = (Entity) (Object) this;
         Entity[] participants = new Entity[]{self, entityToRide};
         return fabrolia$withPlayerLifecycleLease(
@@ -446,6 +483,15 @@ public abstract class EntityMixin implements ParallelProcessor.TickGuard, Region
 
     @WrapMethod(method = "removeVehicle()V")
     private void removeVehicle(Operation<Void> original) {
+        if (CrowdPhase.active() && !CrowdPhase.inExclusive()) {
+            CrowdPhase.runOnCoordinator(() -> fabrolia$dismountWithLease(original));
+        } else {
+            fabrolia$dismountWithLease(original);
+        }
+    }
+
+    @Unique
+    private void fabrolia$dismountWithLease(Operation<Void> original) {
         Entity self = (Entity) (Object) this;
         Entity[] participants = new Entity[]{self};
         fabrolia$withPlayerLifecycleLease(

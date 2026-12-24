@@ -695,23 +695,59 @@ public abstract class ChunkMapMixin extends SimpleRegionStorage implements Chunk
         }
     }
 
+    @Shadow
+    protected abstract int getPlayerViewDistance(ServerPlayer player);
+
+    @Shadow
+    protected abstract void applyChunkTrackingView(
+            ServerPlayer player, net.minecraft.server.level.ChunkTrackingView view);
+
     /**
-     * Main's periodic view reconciliation must not read a player's position
-     * half-way through an entered A5 movement. Try the exact owner before
-     * taking ChunkMap; a busy periodic update remains due on the next tick,
-     * which computes a fresh target rather than replaying a captured view.
+     * Main's view updates over all players (the periodic one, and a changed
+     * server view distance) must not read a player's position half-way through
+     * an entered A5 movement, which a rejected move takes back without another
+     * ChunkMap update. Try the exact owner before taking ChunkMap. While the
+     * owner is busy, a changed distance still applies at once, around the last
+     * published center; only a center change waits for the player's own move or
+     * the next tick, which computes a fresh target rather than replaying a
+     * captured view. VMP replaces tick() entirely, so its replacement may have
+     * no such call; its own distance update keeps its published centers.
      */
-    @WrapMethod(method = "updateChunkTracking")
-    private void fabrolia$ownerSafePeriodicView(ServerPlayer player, Operation<Void> original) {
+    @WrapOperation(method = {"tick()V", "setServerViewDistance"},
+            at = @At(value = "INVOKE",
+                    target = "Lnet/minecraft/server/level/ChunkMap;updateChunkTracking(Lnet/minecraft/server/level/ServerPlayer;)V"),
+            require = 0, expect = 0, allow = 2)
+    private void fabrolia$ownerSafeViewUpdate(
+            ChunkMap map, ServerPlayer player, Operation<Void> original) {
         if (!com.axalotl.fabrolia.common.regions.RegionalPlayerEntityTicksV2
                 .isPhysicalServerThread(this.level.getServer())) {
-            // Entered worker movement keeps its existing exact unit/session.
-            fabrolia$syncTrackingViewUpdate(player, original);
+            original.call(map, player);
             return;
         }
-        com.axalotl.fabrolia.common.regions.RegionScheduler.runSuccessBodyIfHealthy(() ->
-                com.axalotl.fabrolia.common.regions.AsyncIslandPlayerTicks.tryRunMainTrackingView(
-                        player, () -> fabrolia$syncTrackingViewUpdate(player, original)));
+        com.axalotl.fabrolia.common.regions.RegionScheduler.runSuccessBodyIfHealthy(() -> {
+            if (!com.axalotl.fabrolia.common.regions.AsyncIslandPlayerTicks.tryRunMainPlayerRead(
+                    player, () -> original.call(map, player))) {
+                fabrolia$resizePublishedView(player);
+            }
+        });
+    }
+
+    /** Needs no owner: ChunkMap's monitor alone orders every published view. */
+    @Unique
+    private void fabrolia$resizePublishedView(ServerPlayer player) {
+        if (!(player.getChunkTrackingView()
+                instanceof net.minecraft.server.level.ChunkTrackingView.Positioned seen)
+                || seen.viewDistance() == this.getPlayerViewDistance(player)) {
+            return;
+        }
+        synchronized (this) {
+            // A move may have published a new center, or a removal the empty view.
+            if (player.getChunkTrackingView()
+                    instanceof net.minecraft.server.level.ChunkTrackingView.Positioned published) {
+                this.applyChunkTrackingView(player, net.minecraft.server.level.ChunkTrackingView.of(
+                        published.center(), this.getPlayerViewDistance(player)));
+            }
+        }
     }
 
     /** Share move/status's transaction through both the old-view read and the
@@ -722,9 +758,12 @@ public abstract class ChunkMapMixin extends SimpleRegionStorage implements Chunk
      * never acquire this monitor. NeoForge watch hooks keep that existing
      * venue, while Main reconciliation gains no worker-to-Main wait edge.
      * VMP's replacement bodies remain unchanged. */
-    @Unique
+    @WrapMethod(method = "updateChunkTracking")
     private synchronized void fabrolia$syncTrackingViewUpdate(
             ServerPlayer player, Operation<Void> original) {
+        // Move and membership (including reserved Nether metadata) are
+        // authoritative; Main's updates over all players enter through
+        // fabrolia$ownerSafeViewUpdate.
         com.axalotl.fabrolia.common.regions.RegionScheduler.runSuccessBodyIfHealthy(
                 () -> original.call(player));
     }

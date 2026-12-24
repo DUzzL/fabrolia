@@ -1,5 +1,6 @@
 package com.axalotl.fabrolia.common.utils;
 
+import com.axalotl.fabrolia.common.regions.crowd.CrowdSpatialTransform;
 import com.llamalad7.mixinextras.utils.MixinInternals;
 import org.objectweb.asm.Opcodes;
 import org.objectweb.asm.tree.AbstractInsnNode;
@@ -55,14 +56,19 @@ public final class ProximityRosterTransform implements IExtension {
 
     @Override public void postApply(ITargetClassContext ctx) {
         ClassNode target = ctx.getClassNode();
-        if (!CHUNK_MAP.equals(target.name)) return;
+        boolean last = lastWriter();
+        CrowdSpatialTransform.after(target, last);
+        if (last && CHUNK_MAP.equals(target.name)) fuseRead(target);
+    }
+
+    private boolean lastWriter() {
         var active = MixinInternals.getExtensions().getActiveExtensions();
         int i = active.indexOf(this);
-        if (i < 0) return;
+        if (i < 0) return false;
         for (i++; i < active.size(); i++) {
-            if (!isReadOnlyMixinExtension(active.get(i))) return;
+            if (!isReadOnlyMixinExtension(active.get(i))) return false;
         }
-        fuseRead(target);
+        return true;
     }
 
     private static boolean isReadOnlyMixinExtension(IExtension extension) {

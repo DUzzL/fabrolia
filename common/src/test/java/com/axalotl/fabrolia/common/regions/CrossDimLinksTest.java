@@ -5,6 +5,7 @@ import it.unimi.dsi.fastutil.longs.LongArrayList;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.util.Util;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.dimension.DimensionType;
 import org.junit.jupiter.api.AfterEach;
@@ -323,7 +324,7 @@ class CrossDimLinksTest {
     @Test
     void anchorNeverDelaysEitherMembersNextUnit() {
         standardIntersectingTopo();
-        long now = System.nanoTime();
+        long now = Util.getNanos();
         IslandRegistry.PIsland ow = owIsland(cellKey(0, 0));
         IslandRegistry.PIsland ne = neIsland(cellKey(0, 0));
         long owPre = now + 30_000_000L;
@@ -355,7 +356,7 @@ class CrossDimLinksTest {
         IslandRegistry.PIsland ow = owIsland(cellKey(0, 0));
         IslandRegistry.PIsland ne = neIsland(cellKey(0, 0));
         TemporalControl.addRateSession(owRs, ow, 10.0, "test-10tps"); // 100ms/tick
-        long now = System.nanoTime();
+        long now = Util.getNanos();
         ow.nextDeadlineNanos = now;
         ne.nextDeadlineNanos = now + 5_000_000L;
 
@@ -400,11 +401,12 @@ class CrossDimLinksTest {
         CrossDimLinks.onRebuild(owRs);
         assertNull(ow.crossDimCoupling);
 
-        long now = System.nanoTime();
+        long now = Util.getNanos();
         ow.nextDeadlineNanos = now;
         ne.nextDeadlineNanos = now;
-        invokeComplete(ow, now);
-        invokeComplete(ne, now);
+        long start = System.nanoTime();
+        invokeComplete(ow, start);
+        invokeComplete(ne, start);
         assertEquals(50_000_000L, Math.abs(ow.nextDeadlineNanos - ne.nextDeadlineNanos),
                 "uncoupled members with different rates drift by the rate difference per unit");
     }
@@ -654,7 +656,7 @@ class CrossDimLinksTest {
         CrossDimLinks.onRebuild(owRs);
         IslandRegistry.PIsland ow = owIsland(cellKey(0, 0));
         IslandRegistry.PIsland ne = neIsland(cellKey(0, 0));
-        long now = System.nanoTime();
+        long now = Util.getNanos();
         long healthy = now + 40_000_000L;
         ow.nextDeadlineNanos = healthy;
         ne.nextDeadlineNanos = now - 150_000_000L; // overdue, waiting for a worker
@@ -671,6 +673,42 @@ class CrossDimLinksTest {
         assertEquals(missed, ow.missedDeadlines, "no missed deadline charged to it");
     }
 
+    @Test
+    void linkingWhileMainIsLateDoesNotHideAnUnfinishedTickFromLanding() throws Exception {
+        standardIntersectingTopo();
+        var ow = owIsland(cellKey(0, 0));
+        var ne = neIsland(cellKey(0, 0));
+        long now = Util.getNanos();
+        long boundary = now - 80_000_000L;
+        ow.logicalTick = 999;
+        ne.logicalTick = 1_000;
+        ow.nextDeadlineNanos = boundary - 50_000_000L;
+        ne.nextDeadlineNanos = boundary;
+        wall(1_000);
+        MainClock.publishForTest(1_000, boundary, 50_000_000L);
+        try {
+            CrossDimLinks.onRebuild(owRs);
+            assertSame(ow.crossDimCoupling, ne.crossDimCoupling);
+            assertNotNull(ow.crossDimCoupling);
+            assertEquals(LandingGate.INCOMPLETE, LandingGate.classify(new LandingGate.Island(),
+                    ow.nextDeadlineNanos, false, false, boundary));
+            assertEquals(LandingGate.COMPLETE, LandingGate.classify(new LandingGate.Island(),
+                    ne.nextDeadlineNanos, false, false, boundary));
+
+            long sharedAnchor = ne.nextDeadlineNanos;
+            TemporalControl.addRateSession(owRs, ow, 10.0, "slow after link");
+            CrossDimLinks.mainTick();
+            assertEquals(boundary - 50_000_000L, ow.nextDeadlineNanos, "old obligation stays visible");
+            long start = System.nanoTime();
+            invokeComplete(ow, start);
+            invokeComplete(ne, start);
+            assertEquals(sharedAnchor + 100_000_000L, ow.nextDeadlineNanos);
+            assertEquals(ow.nextDeadlineNanos, ne.nextDeadlineNanos);
+        } finally {
+            MainClock.resetForTest();
+        }
+    }
+
     /** An anchor is never written in the past: the overdue member stays due
      *  (now), the healthy one is not made "late". */
     @Test
@@ -678,13 +716,13 @@ class CrossDimLinksTest {
         standardIntersectingTopo();
         IslandRegistry.PIsland ow = owIsland(cellKey(0, 0));
         IslandRegistry.PIsland ne = neIsland(cellKey(0, 0));
-        long before = System.nanoTime();
+        long before = Util.getNanos();
         ow.nextDeadlineNanos = before + 40_000_000L;
         ne.nextDeadlineNanos = before - 150_000_000L;
 
         wall(1_000);
         CrossDimLinks.onRebuild(owRs);
-        long after = System.nanoTime();
+        long after = Util.getNanos();
 
         assertEquals(ow.nextDeadlineNanos, ne.nextDeadlineNanos, "one shared anchor");
         assertTrue(ow.nextDeadlineNanos >= before && ow.nextDeadlineNanos <= after,
@@ -707,7 +745,7 @@ class CrossDimLinksTest {
         CrossDimLinks.onRebuild(owRs);
         IslandRegistry.PIsland ow = owIsland(cellKey(0, 0));
         IslandRegistry.PIsland ne = neIsland(cellKey(0, 0));
-        long now = System.nanoTime();
+        long now = Util.getNanos();
         ow.nextDeadlineNanos = now + 10_000_000L;
         ne.nextDeadlineNanos = now + 400_000_000L;
         long anchors = CrossDimLinks.anchorsApplied;

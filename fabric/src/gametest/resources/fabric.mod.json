@@ -7,7 +7,8 @@
     "fabric-gametest": [
       "com.axalotl.fabrolia.fabric.gametest.PerPlayerSpawnGameTest",
       "com.axalotl.fabrolia.fabric.gametest.PathFinderGameTest",
-      "com.axalotl.fabrolia.fabric.gametest.CrowdQueryGameTest"
+      "com.axalotl.fabrolia.fabric.gametest.CrowdQueryGameTest",
+      "com.axalotl.fabrolia.fabric.gametest.VanillaMobGameTest"
     ]
   },
   "mixins": ["fabrolia.spawn-test.mixins.json"],

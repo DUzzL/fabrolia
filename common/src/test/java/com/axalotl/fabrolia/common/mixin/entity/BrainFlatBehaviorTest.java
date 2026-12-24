@@ -1,12 +1,16 @@
 package com.axalotl.fabrolia.common.mixin.entity;
 
+import com.axalotl.fabrolia.common.utils.RunningMarks;
+import com.axalotl.fabrolia.common.utils.SmallMembershipSet;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
+import com.mojang.datafixers.util.Pair;
 import net.minecraft.SharedConstants;
 import net.minecraft.server.Bootstrap;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.ai.behavior.Behavior;
 import net.minecraft.world.entity.ai.behavior.BehaviorControl;
+import net.minecraft.world.entity.ai.behavior.GateBehavior;
 import net.minecraft.world.entity.ai.behavior.OneShot;
 import net.minecraft.world.entity.ai.memory.MemoryModuleType;
 import net.minecraft.world.entity.schedule.Activity;
@@ -27,6 +31,8 @@ import java.util.Set;
 import java.util.TreeMap;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertSame;
 
 /** Drives the production flattened startEachNonRunningBehavior and running list against vanilla's loop shape. */
 class BrainFlatBehaviorTest {
@@ -131,6 +137,198 @@ class BrainFlatBehaviorTest {
         start(brain, level());
 
         assertEquals(List.of("first", "last", "work"), started);
+    }
+
+    @Test
+    void aCallbackSwitchingActivitiesSteersTheWalkLikeAHashSet() throws Exception {
+        List<String> vanilla = startWhileSwitching(new HashSet<>());
+        assertEquals(List.of("toRest", "core1", "rest2", "toIdle", "core3", "idle4"), vanilla);
+        assertEquals(vanilla, startWhileSwitching(new SmallMembershipSet<>()));
+    }
+
+    /** Behaviors that switch the activity mid-walk the way Brain.setActiveActivity does, and one by iterator. */
+    private static List<String> startWhileSwitching(Set<Activity> active) throws Exception {
+        BrainMixin<LivingEntity> brain = new BrainMixin<>();
+        List<String> started = new ArrayList<>();
+        switchTo(active, Activity.WORK);
+        Map<Integer, Map<Activity, Set<BehaviorControl<? super LivingEntity>>>> byPriority = new TreeMap<>();
+        byPriority.put(0, entry(Activity.WORK, new Recording("toRest", started, () -> switchTo(active, Activity.REST))));
+        byPriority.put(1, entry(Activity.CORE, new Recording("core1", started, null)));
+        byPriority.put(2, entry(Activity.REST, new Recording("rest2", started, null),
+                new Recording("toIdle", started, () -> {
+                    active.removeIf(activity -> activity == Activity.REST);
+                    active.add(Activity.IDLE);
+                })));
+        byPriority.put(3, entry(Activity.CORE, new Recording("core3", started, null)));
+        byPriority.put(4, entry(Activity.IDLE, new Recording("idle4", started, null)));
+        byPriority.put(5, entry(Activity.REST, new Recording("rest5", started, null)));
+        byPriority.put(6, entry(Activity.WORK, new Recording("work6", started, null)));
+        set(brain, "availableBehaviorsByPriority", byPriority);
+        set(brain, "activeActivities", active);
+        start(brain, level());
+        return started;
+    }
+
+    private static void switchTo(Set<Activity> active, Activity next) {
+        active.clear();
+        active.addAll(Set.of(Activity.CORE));
+        active.add(next);
+    }
+
+    @Test
+    void theNextTickFollowsTheActivitiesAndBehaviorsAsTheyAreThen() throws Exception {
+        BrainMixin<LivingEntity> brain = new BrainMixin<>();
+        List<String> started = new ArrayList<>();
+        Set<Activity> active = new SmallMembershipSet<>();
+        switchTo(active, Activity.WORK);
+        Map<Integer, Map<Activity, Set<BehaviorControl<? super LivingEntity>>>> byPriority = new TreeMap<>();
+        byPriority.put(0, entry(Activity.REST, new Recording("rest", started, null)));
+        byPriority.put(1, entry(Activity.WORK, new Recording("work", started, null)));
+        set(brain, "availableBehaviorsByPriority", byPriority);
+        set(brain, "activeActivities", active);
+
+        start(brain, level());
+        switchTo(active, Activity.REST);
+        start(brain, level());
+        // What addActivity does to the snapshot.
+        byPriority.put(2, entry(Activity.REST, new Recording("added", started, null)));
+        set(brain, "fabrolia$flatBehaviors", null);
+        start(brain, level());
+
+        assertEquals(List.of("work", "rest", "rest", "added"), started);
+    }
+
+    @Test
+    void aGateIsStartedOnlyWhileStopped() throws Exception {
+        BrainMixin<LivingEntity> brain = new BrainMixin<>();
+        List<String> started = new ArrayList<>();
+        GateBehavior<LivingEntity> gate = new GateBehavior<>(Map.of(), Set.of(), GateBehavior.OrderPolicy.ORDERED,
+                GateBehavior.RunningPolicy.TRY_ALL, List.of(Pair.of(new Recording("child", started, null), 1)));
+        Map<Integer, Map<Activity, Set<BehaviorControl<? super LivingEntity>>>> byPriority = new TreeMap<>();
+        byPriority.put(0, new HashMap<>(Map.of(Activity.CORE, ordered(gate))));
+        set(brain, "availableBehaviorsByPriority", byPriority);
+        set(brain, "activeActivities", new HashSet<>(Set.of(Activity.CORE)));
+
+        start(brain, level());
+        start(brain, level());
+
+        assertEquals(List.of("child"), started);
+        assertEquals(List.of(gate), running(brain));
+    }
+
+    @Test
+    void reportedStartsKeepTheRunningListLikeVanillas() throws Exception {
+        BrainMixin<LivingEntity> brain = new BrainMixin<>();
+        Tracked early = new Tracked();
+        Tracked late = new Tracked();
+        Tracked inactive = new Tracked();
+        early.starts = true;
+        early.tryStart(null, null, 0);
+        Map<Integer, Map<Activity, Set<BehaviorControl<? super LivingEntity>>>> byPriority = new TreeMap<>();
+        byPriority.put(0, new HashMap<>(Map.of(Activity.CORE, ordered(early, late))));
+        byPriority.put(1, new HashMap<>(Map.of(Activity.REST, ordered(inactive))));
+        set(brain, "availableBehaviorsByPriority", byPriority);
+        set(brain, "activeActivities", new HashSet<>(Set.of(Activity.CORE)));
+
+        assertEquals(List.of(early), running(brain));
+        late.starts = true;
+        start(brain, level());
+        assertEquals(List.of(early, late), running(brain));
+        early.doStop(null, null, 0);
+        assertEquals(List.of(late), running(brain));
+        // Started again, and one of an inactive activity, both from outside the brain's walk.
+        early.tryStart(null, null, 0);
+        inactive.starts = true;
+        inactive.tryStart(null, null, 0);
+        assertEquals(List.of(early, late, inactive), running(brain));
+
+        Tracked added = new Tracked();
+        byPriority.put(-1, new HashMap<>(Map.of(Activity.CORE, ordered(added))));
+        set(brain, "fabrolia$flatBehaviors", null);
+        assertEquals(List.of(early, late, inactive), running(brain));
+        late.doStop(null, null, 0);
+        assertEquals(List.of(early, inactive), running(brain));
+        added.starts = true;
+        added.tryStart(null, null, 0);
+        late.tryStart(null, null, 0);
+        assertEquals(List.of(added, early, late, inactive), running(brain));
+    }
+
+    @Test
+    void sharedInstancesAndStatusOverridesAreStillListed() throws Exception {
+        BrainMixin<LivingEntity> first = new BrainMixin<>();
+        BrainMixin<LivingEntity> second = new BrainMixin<>();
+        Tracked shared = new Tracked();
+        Overriding overriding = new Overriding();
+        Map<Integer, Map<Activity, Set<BehaviorControl<? super LivingEntity>>>> twice = new TreeMap<>();
+        twice.put(0, new HashMap<>(Map.of(Activity.CORE, ordered(shared, overriding))));
+        twice.put(1, new HashMap<>(Map.of(Activity.CORE, ordered(shared))));
+        set(first, "availableBehaviorsByPriority", twice);
+        Map<Integer, Map<Activity, Set<BehaviorControl<? super LivingEntity>>>> once = new TreeMap<>();
+        once.put(0, new HashMap<>(Map.of(Activity.CORE, ordered(shared))));
+        set(second, "availableBehaviorsByPriority", once);
+
+        assertEquals(List.of(), running(first));
+        assertEquals(List.of(), running(second));
+        shared.starts = true;
+        shared.tryStart(null, null, 0);
+        overriding.status = Behavior.Status.RUNNING;
+
+        assertEquals(List.of(shared, overriding, shared), running(first));
+        assertEquals(List.of(shared), running(second));
+    }
+
+    @SafeVarargs
+    private static Set<BehaviorControl<? super LivingEntity>> ordered(BehaviorControl<? super LivingEntity>... behaviors) {
+        return new LinkedHashSet<>(List.of(behaviors));
+    }
+
+    /** A one-shot reporting its starts the way the running mark mixin makes it. */
+    private static final class Tracked extends OneShot<LivingEntity> implements RunningMarks.Source {
+        private RunningMarks marks;
+        private int slot;
+        boolean starts;
+
+        @Override
+        public boolean fabrolia$reportTo(RunningMarks next, int nextSlot) {
+            if (!next.takesOver(marks)) return false;
+            marks = next;
+            slot = nextSlot;
+            return true;
+        }
+
+        @Override public Set<MemoryModuleType<?>> getRequiredMemories() { return Set.of(); }
+
+        @Override
+        public boolean trigger(ServerLevel level, LivingEntity body, long time) {
+            if (starts && marks != null) marks.started(slot);
+            return starts;
+        }
+    }
+
+    /** Its status does not come from tryStart, so no report can be expected from it. */
+    private static final class Overriding extends Behavior<LivingEntity> implements RunningMarks.Source {
+        Behavior.Status status = Behavior.Status.STOPPED;
+
+        Overriding() {
+            super(Map.of());
+        }
+
+        @Override public Behavior.Status getStatus() { return status; }
+        @Override public boolean fabrolia$reportTo(RunningMarks marks, int slot) { return true; }
+    }
+
+    @Test
+    void onlyVanillasOwnFreshSetIsReplaced() throws Exception {
+        Method method = BrainMixin.class.getDeclaredMethod("fabrolia$activeActivitySet", HashSet.class);
+        method.setAccessible(true);
+        BrainMixin<LivingEntity> brain = new BrainMixin<>();
+        assertInstanceOf(SmallMembershipSet.class, method.invoke(brain, new HashSet<>()));
+        // Another mod's set type or contents at this point are its behavior, not ours to drop.
+        HashSet<Activity> ordered = new LinkedHashSet<>();
+        assertSame(ordered, method.invoke(brain, ordered));
+        HashSet<Activity> filled = new HashSet<>(Set.of(Activity.CORE));
+        assertSame(filled, method.invoke(brain, filled));
     }
 
     @Test

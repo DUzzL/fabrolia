@@ -1,6 +1,7 @@
 package com.axalotl.fabrolia.common.mixin.orderid;
 
 import com.axalotl.fabrolia.common.regions.CommandState;
+import com.axalotl.fabrolia.common.regions.IslandCommands;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import it.unimi.dsi.fastutil.objects.Object2IntMap;
@@ -27,6 +28,10 @@ import java.util.function.Consumer;
  * owner-local function reads, loot score providers and conditions, score text components (signs,
  * books), the join scoreboard sync. Readers share; the per-holder maps they write are disjoint
  * (criteria writers write their own player's holder, which inline commands never name).
+ *
+ * <p>Exception: a single score read on the thread that owns an ordinary all-island fence
+ * ({@link IslandCommands#exclusiveFenceHeld}) takes no lock. That fence already excludes every
+ * writer, and a selector's score predicate makes this read once per candidate.
  */
 @Mixin(Scoreboard.class)
 public abstract class ScoreboardCommandStateMixin {
@@ -60,6 +65,7 @@ public abstract class ScoreboardCommandStateMixin {
     @WrapMethod(method = "getPlayerScoreInfo")
     private ReadOnlyScoreInfo fabrolia$scoreInfoReadsCommandState(ScoreHolder holder, Objective objective,
                                                                   Operation<ReadOnlyScoreInfo> original) {
+        if (IslandCommands.exclusiveFenceHeld()) return original.call(holder, objective);
         return CommandState.readValue(() -> original.call(holder, objective));
     }
 

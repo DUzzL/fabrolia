@@ -747,12 +747,12 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
             }
         }
 
-        // Tier 3: miss path — let vanilla's main-thread helper decide whether load=false
-        // may use an existing eligible holder or load=true must add a ticket.
-        // SAFE despite Server-thread parking in ParallelProcessor.pumpUntilDone because
-        // pumpUntilDone now drains mainThreadProcessor.pollTask() per level while waiting
-        // (chunk-system tasks only — never MinecraftServer.pollTask which can run Carpet
-        // bot-kill / mod tasks that re-enter ChunkMap monitor). See pumpUntilDone comment.
+        // Tier 3: the physical Main chunk executor decides whether load=false may use
+        // an eligible holder or whether load=true adds a ticket. Keep this wait on the
+        // caller and pump nothing here: a mob can reach this under its navigation
+        // monitor, where a crowd stop or a coordinator hop would retain that monitor.
+        // While waiting the body is still running for purposes of the crowd stop.
+        // Main services the dedicated chunk queue, not its gameplay task queue.
         cir.setReturnValue(fabrolia$awaitMainThreadResult(
                 fabrolia$submitMainThreadRequest(x, z, targetStatus, loadOrGenerate),
                 pos, targetStatus, loadOrGenerate));

@@ -66,9 +66,14 @@ public class FabroliaConfig {
     // same per-region [spawn][random][entities] FIFO and serial entity order. false = legacy
     // group dispatch (rollback lever).
     public static boolean regionEventScheduler = true;
-    /** Split dense entity calculations on the shared workers. Both modes commit in
-     *  EntityTickList order. Sampled once per island unit, before its queue join. */
+    /** Share expensive calculations independently of the island's mob scheduling policy. */
     public static volatile boolean islandEntityParallel = true;
+    /**
+     * Sampled once after the queue join. The contact plan orders neighbours and declared
+     * partners, not distant observations. After a large move, already entered ticks cannot
+     * be replayed in list order. Disable for the original serial visit of the entire cut.
+     */
+    public static volatile boolean islandCrowdParallel = true;
     /** Task #43 — cross-dimension deadline-anchor cadence coupling: linked
      *  Overworld↔Nether islands (populated-cell projections intersect, per
      *  CrossDimProjection) share one deadline anchor and one lower-TPS-wins

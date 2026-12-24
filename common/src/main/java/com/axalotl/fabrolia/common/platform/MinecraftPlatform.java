@@ -47,6 +47,11 @@ public interface MinecraftPlatform {
         return packet;
     }
 
+    /** Extra unframed payload bytes in the already-built loader packet. Do not query live chunk state. */
+    default long chunkPacketExtraPayloadBytes(net.minecraft.network.protocol.Packet<?> packet) {
+        return 0;
+    }
+
     /** Whether {@link #chunkSent} has anything to do now; asked once per completed batch. */
     default boolean firesChunkSent() {
         return false;

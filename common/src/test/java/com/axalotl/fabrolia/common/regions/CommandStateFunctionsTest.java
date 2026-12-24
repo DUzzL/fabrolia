@@ -11,6 +11,8 @@ import java.util.Map;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /** FIX11 step 3: the command-state verdict of datapack functions (whole call closure). */
@@ -145,6 +147,46 @@ class CommandStateFunctionsTest {
         assertEquals("L1:selector", verdict("t:sel").reason());
         assertEquals("L1:execute-as", verdict("t:as").reason());
         assertEquals("L1:schedule", verdict("t:sched").reason());
+    }
+
+    @Test
+    void entireTickTagRequiresTheExactProvenMainSequence() {
+        var fixture = new FunctionPlanFixture()
+                .function("t:first", "scoreboard players add #first o 1", "function t:shared")
+                .function("t:second", "scoreboard players add #second o 1", "function t:shared")
+                .function("t:shared", "scoreboard players add #shared o 1")
+                .tag("minecraft:tick", "t:first", "t:second");
+        var plan = fixture.plan();
+        var first = fixture.fn("t:first");
+        var second = fixture.fn("t:second");
+        var proof = plan.commandStateTickTag(List.of(first, second));
+        assertNotNull(proof);
+        assertArrayEquals(new String[]{"#first", "#shared", "#second"}, proof.holders);
+        assertNull(plan.commandStateTickTag(List.of(second, first)), "tag order is part of the proof");
+
+        fixture.function("t:second", "scoreboard players add #second o 1", "function t:shared");
+        assertNull(plan.commandStateTickTag(List.of(first, fixture.fn("t:second"))),
+                "a same-id recompilation does not borrow the old proof");
+
+        fixture.function("t:second", "kill @e[type=minecraft:zombie]");
+        assertNull(fixture.plan().commandStateTickTag(List.of(first, fixture.fn("t:second"))),
+                "mixed roots that can touch world entities keep the fence");
+    }
+
+    @Test
+    void storageGrowthInOneRootCanInvalidateTheNextRootsCopyBound() {
+        var fixture = new FunctionPlanFixture()
+                .function("t:grow", "function t:append")
+                .function("t:append", "data modify storage t:s payload append value 1")
+                .function("t:read", "data get storage t:s payload")
+                .tag("minecraft:tick", "t:grow", "t:read");
+        var plan = fixture.plan();
+        var grow = fixture.fn("t:grow");
+        var read = fixture.fn("t:read");
+        assertTrue(plan.commandStateOk(grow));
+        assertTrue(plan.commandStateOk(read));
+        assertNull(plan.commandStateTickTag(List.of(grow, read)),
+                "the tag must fence without relying on the storage's entry-time size");
     }
 
     @Test

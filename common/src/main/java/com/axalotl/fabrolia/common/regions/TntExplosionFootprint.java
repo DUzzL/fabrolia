@@ -4,9 +4,12 @@ import com.axalotl.fabrolia.common.mixin.entity.CreeperExplosionAccessor;
 import com.axalotl.fabrolia.common.mixin.entity.LargeFireballExplosionAccessor;
 import com.axalotl.fabrolia.common.mixin.entity.MinecartTntExplosionAccessor;
 import com.axalotl.fabrolia.common.mixin.entity.PrimedTntExplosionAccessor;
+import com.axalotl.fabrolia.common.mixin.entity.SulfurCubeExplosionAccessor;
+import com.axalotl.fabrolia.common.regions.crowd.CrowdCombat;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.item.PrimedTnt;
 import net.minecraft.world.entity.monster.Creeper;
+import net.minecraft.world.entity.monster.cubemob.SulfurCube;
 import net.minecraft.world.entity.projectile.hurtingprojectile.LargeFireball;
 import net.minecraft.world.entity.vehicle.minecart.MinecartTNT;
 import net.minecraft.world.phys.Vec3;
@@ -28,7 +31,7 @@ public final class TntExplosionFootprint {
 
     /**
      * The other entities whose own tick can explode (TNT minecart: fuse, wall hit
-     * or fall; creeper while swelling; large fireball on impact), and primed TNT
+     * or fall; creeper while swelling; sulfur cube on fuse expiry; large fireball on impact), and primed TNT
      * riding in the tree: their passengers tick inside the root's tick. NBT and
      * commands raise their power far past the halo (cart base and speed factor
      * 0..128 each, creeper radius and fireball power up to a byte); vanilla
@@ -60,9 +63,17 @@ public final class TntExplosionFootprint {
             // MinecartTNT#explode: base + factor * random * 1.5 * min(speed, 5).
             power = explosion.fabrolia$explosionPowerBase() + explosion.fabrolia$explosionSpeedFactor() * 7.5F;
         } else if (entity instanceof Creeper creeper) {
-            // Only a swelling creeper reaches maxSwell in this tick's own body.
-            if (!creeper.isIgnited() && creeper.getSwellDir() <= 0) return false;
+            // Also includes zero-length NBT fuses, even when the swelling direction is negative.
+            if (!CrowdCombat.needsBlastOwner(creeper)) return false;
             power = ((CreeperExplosionAccessor) creeper).fabrolia$explosionRadius() * (creeper.isPowered() ? 2.0F : 1.0F);
+        } else if (entity instanceof SulfurCube cube) {
+            // tickFuse decrements before testing for zero. Local detonations retain
+            // their normal turn, including when the cube rides in a passenger tree.
+            int fuse = cube.getFuse();
+            if (fuse != 0 && fuse != 1) return false;
+            var data = ((SulfurCubeExplosionAccessor) cube).fabrolia$explosionData();
+            if (data.isEmpty()) return false;
+            power = data.get().power();
         } else if (entity instanceof LargeFireball fireball) {
             power = ((LargeFireballExplosionAccessor) fireball).fabrolia$explosionPower();
         } else {

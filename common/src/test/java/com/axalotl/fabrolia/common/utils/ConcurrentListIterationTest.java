@@ -6,9 +6,14 @@ import org.junit.jupiter.api.Test;
 import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /** Iterators are snapshots, and every kind of mutation is visible to the next iterator. */
 final class ConcurrentListIterationTest {
@@ -40,6 +45,33 @@ final class ConcurrentListIterationTest {
             List<String> fromOpen = new ArrayList<>();
             open.forEachRemaining(fromOpen::add);
             assertEquals(before, fromOpen, "an iterator opened before mutation #" + i + " keeps its snapshot");
+        }
+    }
+
+    @Test
+    void simultaneousColdReadersPinOneGenerationUntilTheNextWrite() throws Exception {
+        var list = new ConcurrentList<>(java.util.Collections.nCopies(8192, "old"));
+        var ready = new CountDownLatch(8);
+        var go = new CountDownLatch(1);
+        try (var pool = Executors.newFixedThreadPool(8)) {
+            var reads = java.util.stream.IntStream.range(0, 8).mapToObj(i -> pool.submit(() -> {
+                ready.countDown();
+                assertTrue(go.await(5, TimeUnit.SECONDS));
+                return (ConcurrentList.SnapshotIterator<String>) list.readOnlyIterator();
+            })).toList();
+            try {
+                assertTrue(ready.await(5, TimeUnit.SECONDS));
+            } finally {
+                go.countDown();
+            }
+            for (var read : reads) assertTrue(list.isCurrentSnapshot(read.get(5, TimeUnit.SECONDS)));
+            list.set(0, "new");
+            for (var read : reads) {
+                var old = read.get();
+                assertFalse(list.isCurrentSnapshot(old));
+                assertEquals("old", old.next());
+            }
+            assertEquals("new", list.readOnlyIterator().next());
         }
     }
 

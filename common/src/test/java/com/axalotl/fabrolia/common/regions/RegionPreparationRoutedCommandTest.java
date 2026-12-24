@@ -266,6 +266,67 @@ class RegionPreparationRoutedCommandTest {
     }
 
     @Test
+    void stoppedForeignFunctionCannotEnterOrPoisonMainsLiveFence() throws Exception {
+        try (Fixture f = new Fixture()) {
+            f.pool.start();
+            assertFalse(f.server.isRunning());
+            var source = com.axalotl.fabrolia.common.testsupport.TestUnsafe.allocate(CommandSourceStack.class);
+            set(CommandSourceStack.class, source, "server", f.server);
+            var function = new FunctionPlanFixture().function("t:score", "scoreboard players add #i o 1").fn("t:score");
+            var wrapper = com.axalotl.fabrolia.common.mixin.commands.ServerFunctionManagerMixin.class
+                    .getDeclaredMethod("fabrolia$fenceFunction", net.minecraft.commands.functions.CommandFunction.class,
+                            CommandSourceStack.class, com.llamalad7.mixinextras.injector.wrapoperation.Operation.class);
+            wrapper.setAccessible(true);
+            assertTrue(IslandCommands.quiesceAllExcept(null));
+            try {
+                var foreign = new java.util.concurrent.FutureTask<>(() ->
+                        assertThrows(java.lang.reflect.InvocationTargetException.class, () ->
+                                wrapper.invoke(null, function, source,
+                                        (com.llamalad7.mixinextras.injector.wrapoperation.Operation<Void>)
+                                                args -> fail("foreign function entered"))).getCause());
+                Thread.ofVirtual().start(foreign);
+                assertInstanceOf(java.util.concurrent.RejectedExecutionException.class, foreign.get(5, TimeUnit.SECONDS));
+                assertTrue(IslandCommands.exclusiveFenceHeld());
+                RegionScheduler.throwWorkerFailureIfAny();
+            } finally {
+                IslandCommands.releaseAllExcept();
+            }
+        }
+    }
+
+    @Test
+    void onlyAnOrdinaryAcquiredFenceExcludesCommandStateWriters() throws Exception {
+        try (Fixture f = new Fixture()) {
+            f.pool.start();
+            assertTrue(f.island.tryClaimAutonomousWork());
+            try {
+                assertFalse(IslandCommands.quiesceAllExcept(null, 0L));
+                assertFalse(IslandCommands.exclusiveFenceHeld(), "a refused fence owns nothing");
+            } finally {
+                f.island.unitClaim.set(false);
+            }
+
+            assertTrue(IslandCommands.quiesceAllExcept(null));
+            try {
+                assertTrue(IslandCommands.exclusiveFenceHeld());
+                assertFalse(f.island.tryClaimAutonomousWork(), "no island can start a writer");
+            } finally {
+                IslandCommands.releaseAllExcept();
+            }
+            assertFalse(IslandCommands.exclusiveFenceHeld());
+
+            AtomicBoolean entered = new AtomicBoolean();
+            assertTrue(routeFromIslandUnit(f, "scoreboard players reset * pt_7", () -> {
+                assertTrue(IslandCommands.fenceWindowHeld());
+                assertFalse(IslandCommands.exclusiveFenceHeld(), "the routed batch's own fence can become a lease");
+                entered.set(true);
+                return true;
+            }));
+            assertTrue(entered.get());
+        }
+    }
+
+    @Test
     void riddenBodyOfAWindowUnitRunsUnderTheRoutedBatchFenceInsteadOfALend() throws Throwable {
         try (Fixture f = new Fixture(ServerLevel.class, 1, new long[]{3L, 6L})) {
             var chest = f.extra.getFirst();

@@ -84,16 +84,14 @@ import org.spongepowered.asm.mixin.Mixin;
         // → NavRecompute.stopCrossContextDeferred (covers TeleportCommand /
         // PiglinAi.stopWalking / randomTeleport — every MAIN-side mutator door the
         // 2026-08-01 audit found; the debug ENTITY_PATHS poll is covered by the
-        // read exemptions). RESIDUAL, accepted and documented: (a) the owner still
-        // holds the monitor across the getGroundY/trimPath/isStableDestination →
-        // getChunk(load=true) → ChunkBridgeWait park — after this change the only
-        // threads that can block on it are OTHER WORKERS (YieldJobSite cross-villager
-        // createPath, onAttributeUpdated), which is a bounded stall, not a cycle:
-        // main keeps pumping mainThreadProcessor, so the holder's chunk future
-        // completes. (b) subclass overrides (FlyingPathNavigation.tick has no
-        // super.tick()) are NOT covered by the blanket — flying mobs already run
-        // vanilla's unmonitored shape; do not "fix" that by listing subclasses here
-        // without re-auditing every door.
+        // read exemptions). FabroliaPathNavigationMixin takes the tick monitor
+        // explicitly and releases it before the crowd waypoint's getGroundY
+        // probe: a block-entity lookup there can quiesce the holder while the
+        // coordinator calls another mob's navigation (e.g. YieldJobSite).
+        // Remaining chunk bridge waits under this monitor keep the worker
+        // active and are serviced independently by Main. Subclass overrides
+        // without a super call (e.g. FlyingPathNavigation.tick) remain
+        // unmonitored; do not add those targets without re-auditing their callers.
         PathNavigation.class,
         // SectionStorage REMOVED 2026-08-01 (task #38, second half): the
         // staged blanket monitor from 7d58bbb is gone now that every one of

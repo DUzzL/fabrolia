@@ -123,7 +123,7 @@ public class FabroliaConfig {
                 "OS priority of the worker threads (1..10).",
                 () -> threadPriority, v -> threadPriority = v));
         e.add(stringList("synchronizedEntities", null,
-                "Entity types ticked serially, 'minecraft:zombie' or 'minecraft:*'. Only used with enableRegionThreading=false.",
+                "Entity types excluded from parallel crowds and flat entity ticking, e.g. 'minecraft:zombie' or 'minecraft:*'.",
                 () -> new ArrayList<>(synchronizedEntities),
                 v -> synchronizedEntities = new HashSet<>(v)));
 
@@ -137,8 +137,11 @@ public class FabroliaConfig {
                 "Region worker threads. -1 = cores minus 2.",
                 () -> regionWorkerCount, v -> regionWorkerCount = v));
         e.add(bool("islandEntityParallel", null,
-                "Parallelize dense entity calculations. Entity ticks stay in vanilla order. Runtime: /fabrolia regions islandentities vanilla|parallel.",
+                "Parallelize dense calculations independently of crowd ticking. Runtime: /fabrolia regions islandentities vanilla|parallel.",
                 () -> islandEntityParallel, v -> islandEntityParallel = v));
+        e.add(bool("islandCrowdParallel", null,
+                "Share independent vanilla mob ticks. Disable for strict list order. Runtime: /fabrolia regions islandcrowd on|off.",
+                () -> islandCrowdParallel, v -> islandCrowdParallel = v));
         e.add(bool("fabroliaCrossDimCoupling", null,
                 "Overworld and Nether islands that overlap share one clock anchor and the lower TPS. Runtime: /fabrolia regions crossdim on|off.",
                 () -> fabroliaCrossDimCoupling, v -> fabroliaCrossDimCoupling = v));

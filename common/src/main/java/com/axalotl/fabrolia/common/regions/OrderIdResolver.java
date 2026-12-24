@@ -153,7 +153,7 @@ final class OrderIdResolver {
             LOGGER.info("ORDER_ALLOC real={} nano={} L={} publishedG={} publishedTick={} deadline={} G={} dim={} phase={} priority={} sub={} island={} unit={} seq={} batch={} resolvedG={} resolvedNano={} id={} phaseOffset={} eff={}",
                     realId, trace.nano(), trace.logical(), trace.publishedSlot(), trace.publishedTick(),
                     trace.deadlineNanos(), unit.slot, unit.dimension, key.phase(), key.priority(),
-                    key.order(), unit.island, unit.sequence, localIndex, unit.slot, wallSlot, System.nanoTime(), rank, phaseOffset,
+                    key.order(), unit.island, unit.sequence, localIndex, unit.slot, wallSlot, net.minecraft.util.Util.getNanos(), rank, phaseOffset,
                     orderId + phaseOffset);
         }
     }

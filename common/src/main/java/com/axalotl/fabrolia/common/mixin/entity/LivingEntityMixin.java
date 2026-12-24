@@ -2,6 +2,7 @@ package com.axalotl.fabrolia.common.mixin.entity;
 
 import com.axalotl.fabrolia.common.utils.EffectMap;
 import com.axalotl.fabrolia.common.regions.RaidOwnership;
+import com.axalotl.fabrolia.common.regions.crowd.CrowdPhase;
 import net.minecraft.server.level.ServerPlayer;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
@@ -76,7 +77,16 @@ public abstract class LivingEntityMixin extends Entity {
     }
 
     @WrapMethod(method = "die")
-    private synchronized void die(DamageSource source, Operation<Void> original) {
+    private void die(DamageSource source, Operation<Void> original) {
+        if (CrowdPhase.active() && !CrowdPhase.inExclusive()) {
+            CrowdPhase.runOnCoordinator(() -> fabrolia$dieLocked(source, original));
+        } else {
+            fabrolia$dieLocked(source, original);
+        }
+    }
+
+    @Unique
+    private synchronized void fabrolia$dieLocked(DamageSource source, Operation<Void> original) {
         original.call(source);
     }
 
@@ -95,8 +105,12 @@ public abstract class LivingEntityMixin extends Entity {
     @WrapMethod(method = "tickEffects")
     private void tickStatusEffects(Operation<Void> original) {
         // Acquire both player and village authority before an effect callback owns the map mutex.
-        if ((Object) this instanceof ServerPlayer player && RaidOwnership.expiresThisTurn(player)) {
+        LivingEntity self = (LivingEntity) (Object) this;
+        if (self instanceof ServerPlayer player && RaidOwnership.expiresThisTurn(player)) {
             RaidOwnership.runFenced(player.level(), "raid omen effect tick", () -> fabrolia$tickEffectsLocked(original));
+        } else if (CrowdPhase.active() && !CrowdPhase.inExclusive() && !self.getActiveEffects().isEmpty()) {
+            // Poison/wither and effect expiry can invoke damage, removal and listeners.
+            CrowdPhase.runOnCoordinator(() -> fabrolia$tickEffectsLocked(original));
         } else {
             fabrolia$tickEffectsLocked(original);
         }
@@ -112,15 +126,31 @@ public abstract class LivingEntityMixin extends Entity {
 
     @WrapMethod(method = "addEffect(Lnet/minecraft/world/effect/MobEffectInstance;Lnet/minecraft/world/entity/Entity;)Z")
     private boolean addEffect(MobEffectInstance newEffect, Entity source, Operation<Boolean> original) {
+        if (newEffect == null) return false;
+        return CrowdPhase.active() && !CrowdPhase.inExclusive()
+                ? CrowdPhase.callOnCoordinator(() -> fabrolia$addEffectLocked(newEffect, source, original))
+                : fabrolia$addEffectLocked(newEffect, source, original);
+    }
+
+    @Unique
+    private boolean fabrolia$addEffectLocked(MobEffectInstance newEffect, Entity source, Operation<Boolean> original) {
         synchronized (this.fabrolia$lock) {
-            return newEffect != null ? original.call(newEffect, source) : false;
+            return original.call(newEffect, source);
         }
     }
 
     @WrapMethod(method = "removeEffect")
     private boolean removeEffect(Holder<MobEffect> effect, Operation<Boolean> original) {
+        if (effect == null) return false;
+        return CrowdPhase.active() && !CrowdPhase.inExclusive()
+                ? CrowdPhase.callOnCoordinator(() -> fabrolia$removeEffectLocked(effect, original))
+                : fabrolia$removeEffectLocked(effect, original);
+    }
+
+    @Unique
+    private boolean fabrolia$removeEffectLocked(Holder<MobEffect> effect, Operation<Boolean> original) {
         synchronized (this.fabrolia$lock) {
-            return effect != null ? original.call(effect) : false;
+            return original.call(effect);
         }
     }
 
@@ -131,6 +161,13 @@ public abstract class LivingEntityMixin extends Entity {
 
     @WrapMethod(method = "removeAllEffects")
     private boolean removeAllEffects(Operation<Boolean> original) {
+        return CrowdPhase.active() && !CrowdPhase.inExclusive()
+                ? CrowdPhase.callOnCoordinator(() -> fabrolia$removeAllEffectsLocked(original))
+                : fabrolia$removeAllEffectsLocked(original);
+    }
+
+    @Unique
+    private boolean fabrolia$removeAllEffectsLocked(Operation<Boolean> original) {
         synchronized (this.fabrolia$lock) {
             return original.call();
         }

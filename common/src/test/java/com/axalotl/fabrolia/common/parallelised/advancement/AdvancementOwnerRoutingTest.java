@@ -117,6 +117,25 @@ final class AdvancementOwnerRoutingTest {
     }
 
     @Test
+    void localPeriodicMissAgreesWithVanillaAndDoesNotRunAnUnprovenPart() throws Exception {
+        try (Fixture fixture = new Fixture()) {
+            ServerPlayer player = fixture.player();
+            var periodic = new net.minecraft.advancements.predicates.entity.PeriodicEntityTickPredicate(20);
+            for (int tick : new int[]{Integer.MIN_VALUE, -20, 0, 19, 20, 21}) {
+                player.tickCount = tick;
+                assertEquals(!periodic.matches(player, null, null),
+                        AdvancementBuffer.periodicMiss(periodic, tick));
+            }
+            assertFalse(AdvancementBuffer.periodicMiss((entity, level, origin) -> {
+                throw new AssertionError("an unproven part must remain in the fenced replay");
+            }, 19));
+            assertFalse(AdvancementBuffer.periodicMiss(
+                    new net.minecraft.advancements.predicates.entity.PeriodicEntityTickPredicate(0), 19),
+                    "malformed constructed predicates retain vanilla's failure path");
+        }
+    }
+
+    @Test
     void noFenceAndNoScopeWorkWhenNothingIsRouted() throws Exception {
         try (Fixture fixture = new Fixture()) {
             fixture.publishAsyncLevel();

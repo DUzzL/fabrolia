@@ -3,6 +3,7 @@ package com.axalotl.fabrolia.common.regions;
 import com.axalotl.fabrolia.api.fastutil.Long2ObjectConcurrentHashMap;
 import com.axalotl.fabrolia.common.ParallelProcessor;
 import com.axalotl.fabrolia.common.config.FabroliaConfig;
+import com.axalotl.fabrolia.common.regions.crowd.CrowdPhase;
 import it.unimi.dsi.fastutil.objects.ObjectArrays;
 import net.minecraft.server.level.ChunkHolder;
 import net.minecraft.world.level.chunk.LevelChunk;
@@ -23,6 +24,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.locks.LockSupport;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.atomic.AtomicReferenceArray;
 import java.util.function.LongPredicate;
 import java.util.function.LongSupplier;
 import net.minecraft.server.level.ServerChunkCache;
@@ -710,7 +712,7 @@ public final class RegionizedServer {
         EpochDomain domain = worker.currentDomain;
         IslandRegistry.PIsland unit = domain == null ? null : domain.owner;
         return unit != null && unit.domain == domain && unit.domainLevel() == level
-                && unit.claimHolder == worker && unit.unitClaim.get() && !unit.retired
+                && unit.claimHolder == worker.principal() && unit.unitClaim.get() && !unit.retired
                 && trackingTopologyTransition == null;
     }
 
@@ -3918,8 +3920,8 @@ public final class RegionizedServer {
      * Regions are an ownership index, not Vanilla's entity iteration order.
      * After the queue-only join, this island visits one finite cut of the
      * actual linked EntityTickList ({@link #collectIslandCut}). Independent island
-     * coordinators remain parallel; interacting regions of this island share the
-     * same serial pass.
+     * coordinators remain parallel. Within eligible runs the contact plan orders
+     * nearby bodies and declared partners; it does not order every pair of observers.
      */
     void tickIslandEntitiesInVanillaOrder(IslandRegistry.PIsland island, boolean parallelCalculations) {
         RegionWorkerThread worker = (RegionWorkerThread) Thread.currentThread();
@@ -3952,18 +3954,39 @@ public final class RegionizedServer {
                 // from its first entity to the next region's first entity.
                 IslandEntityRegionPhase timed = null;
                 long mark = 0L;
+                boolean crowdEnabled = visits.size >= CrowdPhase.MIN_BODIES && FabroliaConfig.islandCrowdParallel
+                        && !FabroliaConfig.disabled && RegionScheduler.workerCount() > 1;
+                boolean crowdDebug = crowdEnabled && CrowdPhase.debugActive(level);
+                int serialUntil = 0;
                 for (int i = 0, n = visits.size; i < n; i++) {
+                    if (crowdEnabled && i >= serialUntil) {
+                        CrowdPhase.Refusal refusal = crowdDebug ? CrowdPhase.Refusal.DEBUG : crowdRefusal(visits, i, tickRate);
+                        if (refusal != null) {
+                            refusal.count();
+                        } else {
+                            // Admission calls live getters (including mod hooks). It must stay
+                            // on the claimant and stop at the first ordinary visit.
+                            int end = CrowdPhase.runEnd(i + 1, n, at -> crowdRefusal(visits, at, tickRate));
+                            if (end - i < CrowdPhase.MIN_BODIES) {
+                                serialUntil = end;
+                                CrowdPhase.Refusal.SHORT_RUN.count(end - i);
+                            } else if (CrowdPhase.isSerialChain(visits.entities, i, end)) {
+                                serialUntil = end;
+                                CrowdPhase.Refusal.ORDERED.count(end - i);
+                            } else {
+                                tickCrowd(visits, serial, worker, i, end, tickRate, readTickingRange, timed, mark);
+                                timed = null;
+                                i = end - 1;
+                                continue;
+                            }
+                        }
+                    }
                     IslandEntityRegionPhase phase = visits.phases[i];
                     Entity entity = visits.entities[i];
                     // A fenced callback may have re-keyed a later root or rider
                     // while this unit was parked. The cut fixes order, not rights
                     // over a different island. Do not spend the new owner's token.
-                    long key = ((RegionKeyed) entity).fabrolia$getRegionKey();
-                    if (key != phase.region.gridKey) {
-                        if (key == RegionKeyed.NO_REGION) continue;
-                        Region destination = regionizer.peekByGridKey(key);
-                        if (destination == null || destination.domain != domain) continue;
-                    }
+                    if (!stillOwnsVisit(phase.region, entity)) continue;
                     serial.selectRegion(phase.region);
                     if (phase != timed) {
                         long now = System.nanoTime();
@@ -4013,6 +4036,88 @@ public final class RegionizedServer {
         }
         if (failure != null) FailStops.<RuntimeException>rethrow(failure);
         RegionScheduler.throwWorkerFailureIfAny();
+    }
+
+    private CrowdPhase.Refusal crowdRefusal(IslandVisits visits, int i, TickRateManager tickRate) {
+        Entity entity = visits.entities[i];
+        Region region = visits.phases[i].region;
+        if (((RegionKeyed) entity).fabrolia$getRegionKey() != region.gridKey) return CrowdPhase.Refusal.REGION;
+        long liveCell = regionizer.grid.keyFor(entity.chunkPosition().pack());
+        if (liveCell != region.gridKey) {
+            // A normal move at the end of last tick leaves the index one visit
+            // behind. Both cells must already be claimed by this exact island pass.
+            // Keep the entry in the plan but route its real visit to the coordinator.
+            if (CrowdPhase.active() || !joinedMove(region, liveCell)) return CrowdPhase.Refusal.REGION;
+        }
+        CrowdPhase.Refusal refusal = CrowdPhase.refusal(entity);
+        if (refusal != null) return refusal;
+        // Crowd admission already excludes vehicles, primed cubes and swelling creepers.
+        if (ParallelProcessor.teleportsToOwnerOutsideIsland(entity, this, region.domain.owner)) {
+            return CrowdPhase.Refusal.OWNER;
+        }
+        return tickRate.isEntityFrozen(entity) ? CrowdPhase.Refusal.FROZEN : null;
+    }
+
+    private boolean stillOwnsVisit(Region region, Entity entity) {
+        long key = ((RegionKeyed) entity).fabrolia$getRegionKey();
+        if (key == RegionKeyed.NO_REGION) return false;
+        if (key == region.gridKey) return true;
+        Region destination = regionizer.peekByGridKey(key);
+        return destination != null && destination.domain == region.domain;
+    }
+
+    boolean joinedMove(Region source, long liveCell) {
+        Region destination = regionizer.peekByGridKey(liveCell);
+        return destination != null && destination.domain == source.domain
+                && source.currentWorker() == Thread.currentThread() && destination.currentWorker() == source.currentWorker()
+                && IslandEntityPhaseScope.owns(source) && IslandEntityPhaseScope.owns(destination);
+    }
+
+    private void tickCrowd(IslandVisits visits, IslandEntityPhaseScope serial, RegionWorkerThread coordinator,
+                           int base, int end, TickRateManager tickRate, LongPredicate readTickingRange,
+                           IslandEntityRegionPhase timed, long mark) {
+        long start = System.nanoTime();
+        if (timed != null) timed.nanos += start - mark;
+        int count = end - base;
+        CrowdPhase crowd = visits.crowd(count);
+        CrowdChunkSnapshot snapshot = visits.crowdChunks(count);
+        var chunks = snapshot.chunks;
+        var ticking = snapshot.ticking;
+        for (int i = base; i < end; i++) {
+            long packed = visits.entities[i].chunkPosition().pack();
+            var phase = visits.phases[i];
+            chunks[i - base] = packed;
+            ticking[i - base] = phase.gate.permits(packed, regionizer.grid.keyFor(packed), readTickingRange);
+        }
+        crowd.run(visits.entities, base, end - base, (body, action) -> {
+            int at = base + body.index();
+            var carrier = (RegionWorkerThread) Thread.currentThread();
+            carrier.enterCrowdBody(coordinator, serial, this, visits.phases[at].region, body, action);
+        }, body -> RegionScheduler.runSuccessBodyIfHealthy(() -> {
+            int node = body.index();
+            int at = base + node;
+            Entity entity = visits.entities[at];
+            var phase = visits.phases[at];
+            if (!stillOwnsVisit(phase.region, entity)) return;
+            CrowdPhase.Refusal refusal = entity.chunkPosition().pack() != chunks[node]
+                    ? CrowdPhase.Refusal.REGION : crowdRefusal(visits, at, tickRate);
+            if (refusal != null) {
+                refusal.count();
+                CrowdPhase.runOnCoordinator(() -> {
+                    // A fenced Main call may transfer this root while the helper is parked.
+                    if (stillOwnsVisit(phase.region, entity)) {
+                        tickOne(phase.region, entity, level, tickRate, readTickingRange, phase.gate);
+                    }
+                });
+            } else {
+                tickOneAdmitted(phase.region, entity, level, tickRate, readTickingRange, null, ticking[node]);
+            }
+        }), RegionWorkerPool::runCrowdWindow);
+
+        long elapsed = System.nanoTime() - start;
+        long slice = elapsed / count;
+        int remainder = (int) (elapsed % count);
+        for (int i = base; i < end; i++) visits.phases[i].nanos += slice + (i - base < remainder ? 1 : 0);
     }
 
     private static void claimAfterQueueJoin(Region region, RegionWorkerThread worker, EpochDomain domain) {
@@ -4068,6 +4173,10 @@ public final class RegionizedServer {
     static final class IslandVisits implements AutoCloseable {
         // Bound idle memory, not gameplay: even an oversized cut grows normally.
         private static final int MAX_RETAINED = 4096;
+        private static final int LARGE_LIMIT = 16384;
+        // Two spare large cuts across the whole server, not one high-water mark
+        // per carrier. A nested visit never waits for the outer visit's storage.
+        private static final AtomicReferenceArray<LargeCut> SPARES = new AtomicReferenceArray<>(2);
         private static final Entity[] NO_ENTITIES = new Entity[0];
         private static final IslandEntityRegionPhase[] NO_PHASES = new IslandEntityRegionPhase[0];
 
@@ -4083,7 +4192,35 @@ public final class RegionizedServer {
         private Entity[] retainedEntities;
         private IslandEntityRegionPhase[] retainedPhases;
         private long[] retainedSeqs;
+        private CrowdPhase crowd;
+        private CrowdChunkSnapshot crowdChunks;
         private int size;
+        private LargeCut large;
+
+        private static final class LargeCut {
+            final Entity[] entities = new Entity[LARGE_LIMIT];
+            final IslandEntityRegionPhase[] phases = new IslandEntityRegionPhase[LARGE_LIMIT];
+            final long[] seqs = new long[LARGE_LIMIT];
+            final CrowdPhase crowd = new CrowdPhase(LARGE_LIMIT);
+            final CrowdChunkSnapshot chunks = new CrowdChunkSnapshot(LARGE_LIMIT);
+
+            static LargeCut borrow() {
+                for (int i = 0; i < SPARES.length(); i++) {
+                    LargeCut cut = SPARES.getAndSet(i, null);
+                    if (cut != null) return cut;
+                }
+                return new LargeCut();
+            }
+
+            void release(int used) {
+                int occupied = Math.min(used, LARGE_LIMIT);
+                Arrays.fill(entities, 0, occupied, null);
+                Arrays.fill(phases, 0, occupied, null);
+                for (int i = 0; i < SPARES.length(); i++) {
+                    if (SPARES.compareAndSet(i, null, this)) return;
+                }
+            }
+        }
 
         private IslandVisits(RegionWorkerThread worker) {
             this.worker = worker;
@@ -4097,16 +4234,22 @@ public final class RegionizedServer {
         }
 
         private void add(Entity entity, IslandEntityRegionPhase phase, long seq) {
-            if (size == entities.length) {
+            if (size == MAX_RETAINED) {
+                large = LargeCut.borrow();
+                retainedEntities = entities;
+                retainedPhases = phases;
+                retainedSeqs = seqs;
+                System.arraycopy(entities, 0, large.entities, 0, size);
+                System.arraycopy(phases, 0, large.phases, 0, size);
+                System.arraycopy(seqs, 0, large.seqs, 0, size);
+                entities = large.entities;
+                phases = large.phases;
+                seqs = large.seqs;
+            } else if (size == entities.length) {
                 // Keep the old arrays intact if any allocation fails.
                 Entity[] grown = grow(entities);
                 IslandEntityRegionPhase[] grownPhases = grow(phases);
                 long[] grownSeqs = Arrays.copyOf(seqs, grown.length);
-                if (size == MAX_RETAINED) {
-                    retainedEntities = entities;
-                    retainedPhases = phases;
-                    retainedSeqs = seqs;
-                }
                 entities = grown;
                 phases = grownPhases;
                 seqs = grownSeqs;
@@ -4115,6 +4258,22 @@ public final class RegionizedServer {
             phases[size] = phase;
             seqs[size] = seq;
             size++;
+        }
+
+        private CrowdPhase crowd(int count) {
+            if (count > LARGE_LIMIT) return new CrowdPhase();
+            if (count > MAX_RETAINED) return large.crowd;
+            if (crowd == null) crowd = new CrowdPhase();
+            return crowd;
+        }
+
+        private CrowdChunkSnapshot crowdChunks(int count) {
+            if (count > LARGE_LIMIT) return new CrowdChunkSnapshot(count);
+            if (count > MAX_RETAINED) return large.chunks;
+            if (crowdChunks == null || crowdChunks.chunks.length < count) {
+                crowdChunks = new CrowdChunkSnapshot(Math.min(MAX_RETAINED, Integer.highestOneBit(count - 1) * 2));
+            }
+            return crowdChunks;
         }
 
         /** Put the cut in EntityTickList order; phases are listed at their first appearance. */
@@ -4149,7 +4308,10 @@ public final class RegionizedServer {
             boolean keep = byKey.size() <= 256;
             ordered.clear();
             byKey.clear();
-            if (retainedEntities != null) {
+            if (large != null) {
+                // All helpers joined, output delivered or unwound, and the graph
+                // detached by CrowdPhase.run before this cut can become idle.
+                int used = size;
                 entities = retainedEntities;
                 phases = retainedPhases;
                 seqs = retainedSeqs;
@@ -4157,6 +4319,8 @@ public final class RegionizedServer {
                 retainedPhases = null;
                 retainedSeqs = null;
                 size = entities.length;
+                large.release(used);
+                large = null;
             }
             Arrays.fill(entities, 0, size, null);
             Arrays.fill(phases, 0, size, null);
@@ -4165,6 +4329,12 @@ public final class RegionizedServer {
             if (keep && (worker.idleIslandVisits == null || entities.length >= worker.idleIslandVisits.entities.length)) {
                 worker.idleIslandVisits = this;
             }
+        }
+    }
+
+    private record CrowdChunkSnapshot(long[] chunks, boolean[] ticking) {
+        CrowdChunkSnapshot(int count) {
+            this(new long[count], new boolean[count]);
         }
     }
 
@@ -4186,7 +4356,7 @@ public final class RegionizedServer {
     private void tickOne(Region region, Entity e, ServerLevel lvl, TickRateManager trm,
                          LongPredicate readTickingRange, EntityChunkGate gate) {
         RegionScheduler.runSuccessBodyIfHealthy(
-                () -> tickOneAdmitted(region, e, lvl, trm, readTickingRange, gate));
+                () -> tickOneAdmitted(region, e, lvl, trm, readTickingRange, gate, false));
     }
 
     private boolean fabrolia$fishingOwnerIsRemote(Region region, ServerPlayer owner) {
@@ -4270,7 +4440,7 @@ public final class RegionizedServer {
     /** One entity through vanilla admission and tick on the region owner.
      *  The per-entity tick token deduplicates same-epoch migration visits. */
     private void tickOneAdmitted(Region region, Entity e, ServerLevel lvl, TickRateManager trm,
-                                 LongPredicate readTickingRange, EntityChunkGate gate) {
+                                 LongPredicate readTickingRange, EntityChunkGate gate, boolean preparedRange) {
         if (e == null) return;
         if (e.isRemoved()) {
             // Removal callbacks normally pull entities out; repair a stale key.
@@ -4293,7 +4463,7 @@ public final class RegionizedServer {
         boolean containsPlayerTick = ParallelProcessor.containsServerPlayerTick(e);
         // Use the first completed ticket-view answer for this chunk in the region task.
         // Later publications must not give different eligibility to entities in the same chunk.
-        if (!directPlayer && !gate.permits(packed, curKey, readTickingRange)) {
+        if (!directPlayer && !(gate == null ? preparedRange : gate.permits(packed, curKey, readTickingRange))) {
             // VANILLA ORDER (26.2 ServerLevel guarded entity loop, bytecode-
             // verified): checkDespawn runs BEFORE the entity-ticking range
             // gate, for every tick-list entity — a mob parked beyond the
@@ -4434,7 +4604,8 @@ public final class RegionizedServer {
 
         e.checkDespawn();
         if (e.isRemoved()) {
-            dropFromRegion(region, e);
+            if (CrowdPhase.active()) CrowdPhase.runOnCoordinator(() -> dropFromRegion(region, e));
+            else dropFromRegion(region, e);
             return;
         }
         ParallelProcessor.tickEntity(lvl, e, true);

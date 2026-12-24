@@ -10,11 +10,14 @@ import net.minecraft.core.SectionPos;
 import net.minecraft.world.level.ChunkPos;
 
 import java.util.Optional;
+import java.util.Spliterator;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.locks.StampedLock;
-import java.util.function.IntPredicate;
+import java.util.function.IntConsumer;
 import java.util.function.LongPredicate;
 import java.util.function.Supplier;
+import java.util.stream.IntStream;
+import java.util.stream.StreamSupport;
 
 /**
  * Per-chunk completion handshake for {@code SectionStorage.unpackChunk} (task
@@ -72,8 +75,8 @@ public final class PoiChunkLoadFence {
         }
     }
 
-    /** A lazy filter, not a snapshot of the records. A predicate can create a later section. */
-    public static final class Presence implements IntPredicate {
+    /** Which heights to visit, not a snapshot of the records. A predicate can create a later section. */
+    public static final class Presence {
         private final Residency owner;
         private final StampedLock lock;
         private final long stamp;
@@ -94,9 +97,42 @@ public final class PoiChunkLoadFence {
             return mask == 0 && current();
         }
 
-        @Override public boolean test(int y) {
-            // Java shifts long by y mod 64. Consecutive signed heights are unique in that range.
-            return (mask & (1L << y)) != 0 || !current();
+        /**
+         * Vanilla's ascending {@code rangeClosed(minY, maxY)}, stepping over absent heights
+         * without sending each one down the stream. The range is the one the mask was built for.
+         * Each step is decided when the stream asks for it: after a map write, none are skipped.
+         */
+        public IntStream heights(int minY, int maxY) {
+            return StreamSupport.intStream(new Spliterator.OfInt() {
+                private int next = minY;
+
+                @Override public boolean tryAdvance(IntConsumer action) {
+                    int y = next;
+                    if (y > maxY) return false;
+                    // Bit y mod 64 stands for height y. With under 64 heights, no set bit at
+                    // or above y puts the result past maxY, including an empty mask (64).
+                    if (current()) y += Long.numberOfTrailingZeros(Long.rotateRight(mask, y));
+                    if (y > maxY) {
+                        next = y;
+                        return false;
+                    }
+                    next = y + 1;
+                    action.accept(y);
+                    return true;
+                }
+
+                @Override public Spliterator.OfInt trySplit() {
+                    return null;
+                }
+
+                @Override public long estimateSize() {
+                    return Math.max(0, maxY - next + 1);
+                }
+
+                @Override public int characteristics() {
+                    return Spliterator.ORDERED | Spliterator.DISTINCT | Spliterator.NONNULL;
+                }
+            }, false);
         }
     }
 

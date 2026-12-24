@@ -32,6 +32,11 @@ class LandingGateTest {
 
     private static final class FakeEnv implements LandingGate.Env {
         long now = 1_000 * TICK; // On the grid.
+        long scheduleOffset;
+
+        @Override public long scheduleTime() {
+            return now + scheduleOffset;
+        }
         long step = MS;
         int wakes;
         int scans;
@@ -144,6 +149,26 @@ class LandingGateTest {
     }
 
     // ---- no write, no wait
+
+    @Test
+    void aDifferentClockOriginCannotEraseTheTimerCeilingOrExtendTheWaitBudget() {
+        env.scheduleOffset = -env.now + 10 * TICK;
+        long due = env.scheduleTime() + TICK;
+        env.nextTrigger = 101;
+        gate.beginMainFrame(true, TICK, 99, due);
+        gate.beginTimerTick();
+        gate.endTimerTick(100);
+        gate.afterWorldClock();
+        var island = new LandingGate.Island();
+        assertEquals(LandingGate.NOT_DUE, gate.admit(island, due, env.scheduleTime(), Long.MAX_VALUE));
+        env.now += TICK;
+        assertTrue(gate.admit(island, due, env.scheduleTime(), Long.MAX_VALUE) > 0);
+        // A stopped schedule must never stop accounting for an elapsed hold.
+        env.now += CAP + TICK;
+        env.scheduleOffset -= CAP + TICK;
+        assertEquals(0L, gate.admit(island, due, env.scheduleTime(), Long.MAX_VALUE));
+        assertEquals(due, island.started);
+    }
 
     @Test
     void withoutACeilingADueUnitStartsAndAFutureOneIsNotDue() {

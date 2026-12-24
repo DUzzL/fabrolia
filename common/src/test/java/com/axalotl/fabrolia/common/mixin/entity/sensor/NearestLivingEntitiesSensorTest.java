@@ -1,5 +1,6 @@
 package com.axalotl.fabrolia.common.mixin.entity.sensor;
 
+import com.axalotl.fabrolia.common.parallelised.utils.NearestLivingCandidates;
 import com.axalotl.fabrolia.common.parallelised.utils.SensorCandidateScratch;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import net.minecraft.SharedConstants;
@@ -13,6 +14,7 @@ import net.minecraft.world.entity.ai.attributes.Attribute;
 import net.minecraft.world.entity.ai.memory.MemoryModuleType;
 import net.minecraft.world.entity.ai.memory.NearestVisibleLivingEntities;
 import net.minecraft.world.entity.monster.piglin.Piglin;
+import net.minecraft.world.entity.npc.villager.Villager;
 import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
 import org.junit.jupiter.api.BeforeAll;
@@ -154,6 +156,63 @@ class NearestLivingEntitiesSensorTest {
         assertCleared(idle);
     }
 
+    @Test
+    void typedCandidatesKeepSensorOrderAndSurviveTheNextPublication() throws ReflectiveOperationException {
+        Fixture f = new Fixture();
+        LivingEntity villager = villagerAt(1), first = at(-3), tied = at(3);
+        f.level.candidates = new ArrayList<>(List.of(first, tied, villager));
+        f.run();
+        NearestLivingCandidates retained = (NearestLivingCandidates) f.body.memory.visible.nearbyEntities();
+        var before = retained.withoutVillagers();
+        assertSame(first, before.next());
+        assertSame(tied, before.next());
+        assertFalse(before.hasNext());
+        assertOrder(retained, villager, first, tied);
+
+        f.level.candidates.clear();
+        f.run();
+        assertFalse(((NearestLivingCandidates) f.body.memory.visible.nearbyEntities()).withoutVillagers().hasNext());
+        var after = retained.withoutVillagers();
+        assertSame(first, after.next());
+        assertSame(tied, after.next());
+        assertFalse(after.hasNext());
+    }
+
+    @Test
+    void typedScanSeesAnExcludedSlotReplacedWhileCheckingAnEarlierCandidate() throws ReflectiveOperationException {
+        Fixture f = new Fixture();
+        LivingEntity first = at(1), original = villagerAt(2), replacement = at(2);
+        f.level.candidates = new ArrayList<>(List.of(original, first));
+        f.run();
+        NearestLivingCandidates snapshot = (NearestLivingCandidates) f.body.memory.visible.nearbyEntities();
+
+        var candidates = snapshot.withoutVillagers();
+        assertSame(first, candidates.next());
+        f.body.memory.nearest.set(1, replacement);
+        assertTrue(candidates.hasNext());
+        assertSame(replacement, candidates.next());
+        assertFalse(candidates.hasNext());
+    }
+
+    @Test
+    void typedScanSeesAnExcludedSlotReplacedThroughAnExistingListView() throws ReflectiveOperationException {
+        Fixture f = new Fixture();
+        LivingEntity original = villagerAt(1), replacement = at(1);
+        f.level.candidates = new ArrayList<>(List.of(original));
+        f.run();
+        NearestLivingCandidates snapshot = (NearestLivingCandidates) f.body.memory.visible.nearbyEntities();
+
+        var view = f.body.memory.nearest.subList(0, 1);
+        var filter = new NearestLivingCandidates.WithoutVillagers(candidate -> true);
+        assertFalse(filter.test(snapshot.withoutVillagers().next()));
+        view.set(0, replacement);
+        var candidates = snapshot.withoutVillagers();
+        LivingEntity selected = candidates.next();
+        assertTrue(filter.test(selected));
+        assertSame(replacement, selected);
+        assertFalse(candidates.hasNext());
+    }
+
     private static Object[] snapshotStorage(Fixture f, List<LivingEntity> list) {
         return SensorCandidateScratch.withSortedSnapshot(list, true, f.level, f.body, (candidates, _, _, _) -> candidates);
     }
@@ -170,6 +229,12 @@ class NearestLivingEntitiesSensorTest {
 
     private static LivingEntity at(double x) throws ReflectiveOperationException {
         Piglin entity = allocate(Piglin.class);
+        position.set(entity, new Vec3(x, 0, 0));
+        return entity;
+    }
+
+    private static LivingEntity villagerAt(double x) throws ReflectiveOperationException {
+        Villager entity = allocate(Villager.class);
         position.set(entity, new Vec3(x, 0, 0));
         return entity;
     }

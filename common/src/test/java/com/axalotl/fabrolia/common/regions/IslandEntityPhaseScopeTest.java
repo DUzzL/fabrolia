@@ -3,6 +3,7 @@ package com.axalotl.fabrolia.common.regions;
 import com.axalotl.fabrolia.api.fastutil.Int2ObjectConcurrentHashMap;
 import com.axalotl.fabrolia.common.ParallelProcessor;
 import com.axalotl.fabrolia.common.config.FabroliaConfig;
+import com.axalotl.fabrolia.common.regions.crowd.CrowdPhase;
 import com.google.common.collect.ImmutableList;
 import it.unimi.dsi.fastutil.ints.Int2ObjectLinkedOpenHashMap;
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
@@ -38,6 +39,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.parallel.Isolated;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.ArrayList;
@@ -96,6 +98,136 @@ class IslandEntityPhaseScopeTest {
                 }
             });
         }
+    }
+
+    @Test
+    void crowdCannotLookPastASerialBarrierToMeetItsMinimum() throws Exception {
+        var barrier = (PrimedTnt) unsafe().allocateInstance(PrimedTnt.class);
+        int firstRun = CrowdPhase.MIN_BODIES - 1;
+        int nextRun = firstRun + 1;
+        int end = nextRun + CrowdPhase.MIN_BODIES;
+        java.util.function.IntFunction<CrowdPhase.Refusal> eligibility =
+                node -> node == firstRun ? CrowdPhase.refusal(barrier) : null;
+        assertEquals(CrowdPhase.Refusal.CLASS, eligibility.apply(firstRun));
+        assertEquals(firstRun, CrowdPhase.runEnd(0, end, eligibility));
+        assertEquals(firstRun, CrowdPhase.runEnd(firstRun, end, eligibility));
+        assertEquals(end, CrowdPhase.runEnd(nextRun, end, eligibility));
+    }
+
+    @Test
+    void crowdHelperBorrowsFrameAndHopsWithoutMovingTheClaimOrLeakingTheSource() throws Exception {
+        try (Fixture f = new Fixture()) {
+            var pool = new RegionWorkerPool(2);
+            onWorker(pool, () -> {
+                var owner = (RegionWorkerThread) Thread.currentThread();
+                f.claimUnit(owner);
+                try (var scope = IslandEntityPhaseScope.enter(f.runtime, f.own)) {
+                    scope.parallelCalculations = true;
+                    assertTrue(f.source.tryClaimIslandEntityPhase(owner, f.own.domain, f.own.domain.epoch));
+                    long oldSource = OrderIds.enterSource(21);
+                    try {
+                        scope.selectRegion(f.target);
+                        var probe = (CrowdProbe) unsafe().allocateInstance(CrowdProbe.class);
+                        TestUnsafe.setUnchecked(Entity.class, probe, "position", new Vec3(127, 64, 16));
+                        probe.fabrolia$entityTickOrder(43);
+                        var entered = new CountDownLatch(1);
+                        var helperRef = new AtomicReference<RegionWorkerThread>();
+                        var helperResult = new AtomicReference<FutureTask<Void>>();
+                        var delivered = new ArrayList<String>();
+                        new CrowdPhase().run(new Entity[] {probe}, 0, 1, (body, action) -> {
+                            var carrier = (RegionWorkerThread) Thread.currentThread();
+                            carrier.enterCrowdBody(owner, scope, f.runtime, f.source, body, action);
+                        }, body -> {
+                            entered.countDown();
+                            var helper = helperRef.get();
+                            assertSame(helper, Thread.currentThread());
+                            assertSame(owner, helper.principal());
+                            assertSame(owner, f.source.currentWorker());
+                            assertSame(f.own.domain, helper.currentDomain);
+                            assertSame(f.runtime, helper.unitRuntime);
+                            assertFalse(helper.allowsParallelCalculations());
+                            assertTrue(f.runtime.unitPinsTrackingTopology());
+                            assertTrue(scope.ownsTarget(f.level, TARGET));
+                            assertFalse(scope.ownsTarget(f.level, FOREIGN));
+                            assertNull(IslandCommands.exclusiveCoordinatorIsland(f.level));
+                            assertFalse(RegionScheduler.isOwningCoordinator(f.own));
+                            assertEquals(43, currentOrderSource());
+                            assertTrue(CrowdPhase.journal(() -> delivered.add("before")));
+                            int receipt = CrowdPhase.callOnCoordinator(() -> {
+                                assertSame(owner, Thread.currentThread());
+                                assertSame(f.source, owner.currentRegion);
+                                assertEquals(43, currentOrderSource());
+                                assertTrue(CrowdPhase.inExclusive());
+                                assertSame(f.own, IslandCommands.exclusiveCoordinatorIsland(f.level));
+                                assertTrue(RegionScheduler.isOwningCoordinator(f.own));
+                                assertTrue(delivered.isEmpty());
+                                CrowdPhase.flushBeforeExternalEffect();
+                                assertEquals(List.of("before"), delivered);
+                                CrowdPhase.journal(() -> delivered.add("during"));
+                                return 42;
+                            });
+                            assertEquals(42, receipt);
+                            assertSame(helper, Thread.currentThread());
+                            assertEquals(43, currentOrderSource());
+                            CrowdPhase.journal(() -> delivered.add("after"));
+                        }, (window, generation, count) -> {
+                            var task = new FutureTask<Void>(() -> {
+                                long oldHelperSource = OrderIds.enterSource(84);
+                                try {
+                                    window.helpUntilClosed(generation);
+                                    var helper = (RegionWorkerThread) Thread.currentThread();
+                                    assertSame(helper, helper.principal());
+                                    assertNull(helper.currentRegion);
+                                    assertNull(helper.exclusiveEntityPhase);
+                                    assertFalse(scope.ownsTarget(f.level, TARGET));
+                                    assertEquals(84, currentOrderSource());
+                                    return null;
+                                } finally {
+                                    OrderIds.leaveSource(oldHelperSource);
+                                }
+                            });
+                            var helper = new RegionWorkerThread(task, "crowd-authority-helper", pool, 1);
+                            helper.setDaemon(true);
+                            helperRef.set(helper);
+                            helperResult.set(task);
+                            helper.start();
+                            try {
+                                assertTrue(entered.await(2, TimeUnit.SECONDS));
+                            } catch (InterruptedException interrupted) {
+                                Thread.currentThread().interrupt();
+                                throw new AssertionError(interrupted);
+                            }
+                            window.drainAsCoordinator();
+                        });
+                        helperResult.get().get(2, TimeUnit.SECONDS);
+                        assertSame(f.target, owner.currentRegion);
+                        assertEquals(21, currentOrderSource());
+                        assertEquals(List.of("before", "during", "after"), delivered);
+                    } finally {
+                        OrderIds.leaveSource(oldSource);
+                        f.source.release(owner);
+                        f.source.finishClaimTransaction();
+                    }
+                } finally {
+                    f.releaseUnit(owner);
+                }
+            });
+        }
+    }
+
+    private static long currentOrderSource() {
+        long source = OrderIds.enterSource(Long.MAX_VALUE);
+        OrderIds.leaveSource(source);
+        return source;
+    }
+
+    private static final class CrowdProbe extends PrimedTnt implements OrderIds.EntityAccess {
+        private long order;
+
+        private CrowdProbe() { super(null, null); }
+
+        @Override public long fabrolia$entityTickOrder() { return order; }
+        @Override public void fabrolia$entityTickOrder(long order) { this.order = order; }
     }
 
     @Test
@@ -234,6 +366,39 @@ class IslandEntityPhaseScopeTest {
                             CrossRegionGuard.crossRegionTargetOrNull(fixture.level, TARGET));
                 } finally {
                     fixture.releaseUnit(worker);
+                }
+            });
+        }
+    }
+
+    @Test
+    void movementCanStayInThePlanOnlyBetweenTwoHeldRegionsOfTheSameIsland() throws Exception {
+        try (Fixture f = new Fixture()) {
+            onWorker(() -> {
+                var worker = (RegionWorkerThread) Thread.currentThread();
+                f.claimUnit(worker);
+                try (var scope = IslandEntityPhaseScope.enter(f.runtime, f.own)) {
+                    var domain = f.own.domain;
+                    scope.selectRegion(f.source);
+                    assertTrue(f.source.tryClaimIslandEntityPhase(worker, domain, domain.epoch));
+                    try {
+                        assertFalse(f.runtime.joinedMove(f.source, f.target.gridKey));
+                        assertTrue(f.target.tryClaimIslandEntityPhase(worker, domain, domain.epoch));
+                        try {
+                            assertTrue(f.runtime.joinedMove(f.source, f.target.gridKey));
+                            assertFalse(f.runtime.joinedMove(f.source, f.foreign.gridKey));
+                            assertFalse(f.runtime.joinedMove(f.source, f.runtime.regionizer().grid.keyFor(1600, 0)));
+                        } finally {
+                            f.target.release(worker);
+                            f.target.finishClaimTransaction();
+                        }
+                        assertFalse(f.runtime.joinedMove(f.source, f.target.gridKey));
+                    } finally {
+                        f.source.release(worker);
+                        f.source.finishClaimTransaction();
+                    }
+                } finally {
+                    f.releaseUnit(worker);
                 }
             });
         }
@@ -649,14 +814,14 @@ class IslandEntityPhaseScopeTest {
     }
 
     @ParameterizedTest(name = "parallel entity calculations: {0}")
-    @ValueSource(booleans = {false, true})
-    void oversizedCutVisitsEveryEntityAndUnwindsBothClaimsOnPostFailure(boolean parallel) throws Exception {
+    @CsvSource({"false,8193", "true,8193", "true,16384", "true,16385"})
+    void oversizedCutVisitsEveryEntityAndUnwindsBothClaimsOnPostFailure(boolean parallel, int size) throws Exception {
         try (Fixture f = new Fixture()) {
             PassCut cut = installCut(f);
             List<Object> trace = new ArrayList<>();
-            List<Entity> members = new ArrayList<>();
-            for (int id = 1; id <= 8_192; id++) members.add(VisitProbe.at(id, f.source, 0, trace));
-            members.add(VisitProbe.at(8_193, f.target, 8, trace));
+            List<Entity> members = new ArrayList<>(size);
+            for (int id = 1; id < size; id++) members.add(VisitProbe.at(id, f.source, 0, trace));
+            members.add(VisitProbe.at(size, f.target, 8, trace));
             cut.set(f, members);
             onWorker(() -> {
                 RegionWorkerThread worker = (RegionWorkerThread) Thread.currentThread();
@@ -1134,8 +1299,12 @@ class IslandEntityPhaseScopeTest {
     }
 
     private static void onWorker(CheckedRunnable body) throws Exception {
+        onWorker(null, body);
+    }
+
+    private static void onWorker(RegionWorkerPool pool, CheckedRunnable body) throws Exception {
         FutureTask<Void> task = new FutureTask<>(() -> { body.run(); return null; });
-        Thread worker = new RegionWorkerThread(task, "island-entity-scope-regression");
+        Thread worker = new RegionWorkerThread(task, "island-entity-scope-regression", pool, pool == null ? -1 : 0);
         worker.start();
         try { task.get(5, TimeUnit.SECONDS); }
         finally { worker.join(5_000); }

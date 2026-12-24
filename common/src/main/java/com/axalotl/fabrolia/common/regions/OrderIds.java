@@ -1,10 +1,13 @@
 package com.axalotl.fabrolia.common.regions;
 
+import com.axalotl.fabrolia.common.regions.crowd.CrowdPhase;
+
 import java.lang.ref.WeakReference;
 
 import net.minecraft.core.BlockPos;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.util.Util;
 import net.minecraft.world.attribute.EnvironmentAttribute;
 import net.minecraft.world.attribute.EnvironmentAttributes;
 import net.minecraft.world.attribute.EnvironmentAttributeSystem;
@@ -100,10 +103,20 @@ public final class OrderIds {
         boolean fabrolia$isOrderAttributePositional(EnvironmentAttribute<?> attribute);
     }
 
-    public interface EntityAccess {
+    public interface EntityAccess extends CrowdPhase.Ordered {
         long fabrolia$entityTickOrder();
 
         void fabrolia$entityTickOrder(long order);
+
+        @Override
+        default void fabrolia$withTickSource(Runnable action) {
+            long previous = enterSource(fabrolia$entityTickOrder());
+            try {
+                action.run();
+            } finally {
+                leaveSource(previous);
+            }
+        }
     }
 
     public interface ItemAccess {
@@ -312,7 +325,7 @@ public final class OrderIds {
     public void beginWallTick(MinecraftServer server, boolean sprinting) {
         long deadline = server.getNextTickTime();
         if (!sprinting) deadline -= frameNanosPerTick;
-        clock.publish(deadline, sprinting, server.getTickCount(), frameNanosPerTick, System.nanoTime());
+        clock.publish(deadline, sprinting, server.getTickCount(), frameNanosPerTick, Util.getNanos());
         if (debugParkFrames > 0) debugPark();
     }
 
@@ -342,7 +355,7 @@ public final class OrderIds {
     }
 
     public void finishWallTick() {
-        long slot = closingSlot(MainClock.ENABLED, MainClock.tick(), clock.frame(), System.nanoTime());
+        long slot = closingSlot(MainClock.ENABLED, MainClock.tick(), clock.frame(), Util.getNanos());
         if (slot != Long.MIN_VALUE) resolver.advance(slot);
     }
 
@@ -453,8 +466,9 @@ public final class OrderIds {
                                    OrderIdResolver.Lane lane, long startNanos) {
         long deadline = island.nextDeadlineNanos;
         state.unitTick = gameTick(island.domain.unitGameTime, MainClock.tick());
-        long slot = islandSlot(MainClock.ENABLED, clock.frame(), state.floor(), state.unitTick,
-                deadline == 0 ? startNanos : deadline, System.nanoTime());
+        long now = Util.getNanos();
+        if (deadline == 0) deadline = now - (System.nanoTime() - startNanos);
+        long slot = islandSlot(MainClock.ENABLED, clock.frame(), state.floor(), state.unitTick, deadline, now);
         slot = resolver.admissibleSlot(slot);
         var unit = new IslandUnit(slot, level.dimension, island, state.sequence, level.token);
         unit.repeat = state.nextRound(slot);
@@ -561,7 +575,7 @@ public final class OrderIds {
         if (domain == worker.currentDomain) return island;
         // A claimed member body is joined by the unit barrier. Detached
         // help work is auxiliary, even when it carries a routing region.
-        return state.parallel && region != null && region.currentWorker() == worker ? island : null;
+        return state.parallel && region != null && region.currentWorker() == worker.principal() ? island : null;
     }
 
     public static ScheduledTick<?> enterScheduled(ScheduledTick<?> tick) {
@@ -668,7 +682,7 @@ public final class OrderIds {
                 : new OrderIdResolver.Key(state.phase, tick.priority().ordinal(), tag != null,
                         tag == null ? tick.subTickOrder() : tag.stamp().prefix(), 0, tag);
         var frame = TRACE ? ids.clock.frame() : null;
-        var trace = frame == null ? null : new OrderIdResolver.AllocationTrace(System.nanoTime(),
+        var trace = frame == null ? null : new OrderIdResolver.AllocationTrace(Util.getNanos(),
                 level.getGameTime(), frame.slot(), frame.serverTick(), island.nextDeadlineNanos);
         lane.append(new OrderIdResolver.Record(unit, item, realId, key, trace));
     }
@@ -676,7 +690,7 @@ public final class OrderIds {
     public static void expireItemOrder(ItemEntity entity, ItemOrderPhase item) {
         if (item.expire() && TRACE) {
             LOGGER.info("ORDER_ITEM_EXPIRE real={} tick={} nano={}",
-                    entity.getId(), entity.tickCount, System.nanoTime());
+                    entity.getId(), entity.tickCount, Util.getNanos());
         }
     }
 
@@ -710,7 +724,7 @@ public final class OrderIds {
             // inputs here, before it publishes the tick to the islands (LandingGate.levelPublished).
             clock.publishGameTick(IslandClock.wallTime(level), inputs);
         } else {
-            clock.publishMainFrame(frame.wallSlot(System.nanoTime()), frame.slot(), IslandClock.wallTime(level), inputs);
+            clock.publishMainFrame(frame.wallSlot(Util.getNanos()), frame.slot(), IslandClock.wallTime(level), inputs);
         }
     }
 

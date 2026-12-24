@@ -1,23 +1,31 @@
 package com.axalotl.fabrolia.fabric.gametest;
 
+import com.axalotl.fabrolia.common.regions.RegionWorkerThread;
+import com.axalotl.fabrolia.common.regions.crowd.CrowdPhase;
 import net.fabricmc.fabric.api.gametest.v1.GameTest;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.SectionPos;
 import net.minecraft.gametest.framework.GameTestHelper;
 import net.minecraft.util.Continuation;
+import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EntitySpawnReason;
 import net.minecraft.world.entity.EntityTypes;
+import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.ai.village.poi.PoiManager;
 import net.minecraft.world.entity.ai.village.poi.PoiTypes;
 import net.minecraft.world.entity.npc.villager.Villager;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.entity.EntitySection;
 import net.minecraft.world.level.entity.EntitySectionStorage;
+import net.minecraft.world.level.entity.EntityTypeTest;
 import net.minecraft.world.level.entity.Visibility;
 import net.minecraft.world.phys.AABB;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
+import java.util.regex.Pattern;
 
 public final class CrowdQueryGameTest {
     @GameTest
@@ -99,5 +107,96 @@ public final class CrowdQueryGameTest {
         });
         test.assertTrue(seen.equals(List.of(first, second)), "signed X order changed");
         test.succeed();
+    }
+
+    @GameTest
+    public void crowdClassQueryUsesMasksWithoutChangingHits(GameTestHelper test) throws Exception {
+        var origin = test.absolutePos(new BlockPos(2, 3, 2)).above(48);
+        // Section-local positions; the detached section never enters the level.
+        double x = (origin.getX() & ~15) + 2, y = origin.getY(), z = (origin.getZ() & ~15) + 2;
+        var section = new EntitySection<>(Entity.class, Visibility.HIDDEN);
+        var cut = new Entity[96];
+        var near = new ArrayList<Entity>();
+        for (int i = 0; i < cut.length; i++) {
+            var villager = EntityTypes.VILLAGER.create(test.getLevel(), EntitySpawnReason.COMMAND);
+            boolean hit = i % 3 == 0;
+            villager.snapTo(hit ? x : x + 11, y, hit ? z : z + 11, 0, 0);
+            section.add(villager);
+            cut[i] = villager;
+            if (hit) near.add(villager);
+        }
+        var area = new AABB(x - 1, y, z - 1, x + 1, y + 1, z + 1);
+        var living = EntityTypeTest.<Entity, LivingEntity>forClass(LivingEntity.class);
+        var casts = new ArrayList<Entity>();
+        var custom = new EntityTypeTest<Entity, LivingEntity>() {
+            @Override public LivingEntity tryCast(Entity entity) {
+                casts.add(entity);
+                return living.tryCast(entity);
+            }
+            @Override public Class<? extends Entity> getBaseClass() { return living.getBaseClass(); }
+        };
+        List<Entity> plain = new ArrayList<>(), tested = new ArrayList<>(), aborted = new ArrayList<>(), moved = new ArrayList<>();
+        var entrant = cut[70];
+        var home = entrant.getBoundingBox();
+
+        var job = new FutureTask<Void>(() -> {
+            var worker = (RegionWorkerThread) Thread.currentThread();
+            new CrowdPhase().run(cut, 0, cut.length, (body, action) -> {
+                var previous = worker.crowdBody;
+                worker.crowdBody = body;
+                try {
+                    action.run();
+                } finally {
+                    worker.crowdBody = previous;
+                }
+            }, body -> {
+                if (body.index() != 0) return;
+                section.getEntities(living, area, entity -> {
+                    plain.add(entity);
+                    return Continuation.CONTINUE;
+                });
+                section.getEntities(custom, area, entity -> {
+                    tested.add(entity);
+                    return Continuation.CONTINUE;
+                });
+                section.getEntities(living, area, entity -> {
+                    aborted.add(entity);
+                    return Continuation.ABORT;
+                });
+                section.getEntities(living, area, entity -> {
+                    if (moved.isEmpty()) entrant.setBoundingBox(near.getFirst().getBoundingBox());
+                    moved.add(entity);
+                    return Continuation.CONTINUE;
+                });
+                entrant.setBoundingBox(home);
+            }, (window, generation, count) -> window.drainAsCoordinator());
+            return null;
+        });
+        int before = maskedSections();
+        var constructor = RegionWorkerThread.class.getDeclaredConstructor(Runnable.class, String.class);
+        constructor.setAccessible(true);
+        var thread = constructor.newInstance(job, "crowd-query-gametest");
+        thread.setDaemon(true);
+        thread.start();
+        try {
+            job.get(5, TimeUnit.SECONDS);
+        } finally {
+            job.cancel(true);
+        }
+
+        test.assertTrue(maskedSections() > before, "class query never reached the section masks");
+        test.assertTrue(plain.equals(near), "class query changed hits or their order");
+        test.assertTrue(tested.equals(near) && casts.equals(List.of(cut)), "custom type test did not see every entity");
+        test.assertTrue(aborted.equals(near.subList(0, 1)), "query continued after an abort");
+        var withEntrant = new ArrayList<>(near);
+        withEntrant.add(24, entrant); // After ordinals 0, 3, ... 69.
+        test.assertTrue(moved.equals(withEntrant), "a move inside the callback was missed or reordered");
+        test.succeed();
+    }
+
+    private static int maskedSections() {
+        var count = Pattern.compile("masked sections=(\\d+)").matcher(CrowdPhase.statistics());
+        if (!count.find()) throw new IllegalStateException("crowd statistics no longer report masked sections");
+        return Integer.parseInt(count.group(1));
     }
 }

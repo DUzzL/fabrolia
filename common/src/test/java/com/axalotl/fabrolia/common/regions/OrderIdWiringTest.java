@@ -339,8 +339,6 @@ class OrderIdWiringTest {
         String publisher = source.substring(source.indexOf("public static void publishDetector("),
                 source.indexOf("public static long detectorEpoch("));
         assertTrue(publisher.contains("clock.publishGameTick(IslandClock.wallTime(level), inputs);"));
-        assertTrue(publisher.contains("clock.publishMainFrame(frame.wallSlot(System.nanoTime()), frame.slot(), "
-                + "IslandClock.wallTime(level), inputs);"));
         assertFalse(publisher.contains("clock.publish("));
     }
 

@@ -1,6 +1,7 @@
 package com.axalotl.fabrolia.common.regions;
 
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
+import net.minecraft.util.Util;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -132,9 +133,14 @@ public final class TemporalControl {
          *  instead of leaving it up to 2 ms late. */
         private final java.util.concurrent.ConcurrentHashMap<IslandRegistry.PIsland, ClaimWaiter>
                 claimRetryWaiters = new java.util.concurrent.ConcurrentHashMap<>();
+        /** A Main service bucket releases the claim BEFORE it clears its
+         * standing request. The claim wake cannot consume this registration. */
+        private final java.util.concurrent.ConcurrentHashMap<IslandRegistry.PIsland, ClaimWaiter>
+                serviceWaiters = new java.util.concurrent.ConcurrentHashMap<>();
         private final java.util.concurrent.ConcurrentLinkedQueue<ClaimWaiter> releasedClaims =
                 new java.util.concurrent.ConcurrentLinkedQueue<>();
-        /** FIX11 c3 (A): islands whose next unit waits for Main's tick, with their retry ticket. */
+        /** FIX11 c3 (A): islands whose next unit waits for Main's tick, with their retry ticket;
+         *  also while a global fence holds them ({@link #retryAtMainTick}). */
         private final java.util.concurrent.ConcurrentHashMap<IslandRegistry.PIsland, ClaimWaiter>
                 mainClockWaiters = new java.util.concurrent.ConcurrentHashMap<>();
         /** Islands whose unit held at its L for Main's pending topology rebuild (the attempt's
@@ -146,7 +152,11 @@ public final class TemporalControl {
         private final java.util.concurrent.ConcurrentHashMap<IslandRegistry.PIsland, ClaimWaiter>
                 rebuildWaiters = new java.util.concurrent.ConcurrentHashMap<>();
 
-        private record ClaimWaiter(RegionizedServer rs, IslandRegistry.PIsland island, long ticketId) {}
+        private enum Signal { CLAIM, SERVICE, CLOCK, REBUILD }
+        // IDs restart when a cancelled island is re-enabled. A queued signal
+        // must name the actual authority, not a number reusable by a new state.
+        private record ClaimWaiter(RegionizedServer rs, IslandRegistry.PIsland island,
+                                   TicketState.Ticket ticket, Signal signal) {}
 
         /** Re-evaluate the daemon's park deadline. A flag write plus a bare unpark:
          *  it runs no callback and publishes nothing, so it is safe inside any
@@ -167,7 +177,16 @@ public final class TemporalControl {
          * pacer body (see {@link #pullReleasedClaimRetries}).
          */
         void claimReleased(IslandRegistry.PIsland island) {
-            ClaimWaiter waiter = claimRetryWaiters.remove(island);
+            signal(claimRetryWaiters.remove(island));
+        }
+
+        /** Only a notification. No scheduler admission or user callback under
+         * the service monitor; the daemon revalidates the exact ticket. */
+        void serviceEnded(IslandRegistry.PIsland island) {
+            if (!island.mainServiceWanted()) signal(serviceWaiters.remove(island));
+        }
+
+        private void signal(ClaimWaiter waiter) {
             if (waiter == null) return;
             releasedClaims.add(waiter);
             wake();
@@ -225,7 +244,13 @@ public final class TemporalControl {
          * Package-private for the focused concurrency-free state tests.
          */
         static final class TicketState {
+            // deadlineNanos is on Minecraft's schedule. Only fireAtNanos belongs
+            // to the DelayQueue (System.nanoTime), including after a retry.
             record Ticket(long id, long pacingGen, long deadlineNanos, long fireAtNanos) {}
+
+            static long fireAt(long deadline, long now, long scheduleNow) {
+                return deadline == 0 || deadline <= scheduleNow ? now : now + (deadline - scheduleNow);
+            }
 
             private long nextId;
             private Ticket current;
@@ -265,17 +290,15 @@ public final class TemporalControl {
             }
 
             /**
-             * The queued ticket {@code expectedId} pulled forward to its own pacing
+             * The queued ticket {@code expected} pulled forward to its own pacing
              * frontier (never before its deadline): the replacement supersedes it
              * once accepted. Null when that exact ticket is no longer the queued
              * authority of this generation or already fires no later.
              */
-            synchronized Ticket prepareEarlier(long expectedId, long pacingGen, long nowNanos) {
+            synchronized Ticket prepareEarlier(Ticket expected, long pacingGen, long nowNanos, long scheduleNow) {
                 Ticket old = current;
-                if (!queued || old == null || old.id != expectedId
-                        || old.pacingGen != pacingGen) return null;
-                long fireAt = old.deadlineNanos == 0
-                        ? nowNanos : Math.max(nowNanos, old.deadlineNanos);
+                if (!queued || old != expected || old.pacingGen != pacingGen) return null;
+                long fireAt = fireAt(old.deadlineNanos, nowNanos, scheduleNow);
                 if (fireAt >= old.fireAtNanos) return null;
                 return new Ticket(++nextId, pacingGen, old.deadlineNanos, fireAt);
             }
@@ -538,6 +561,13 @@ public final class TemporalControl {
             }
         }
 
+        // SDL and the JVM need not share an epoch or even a rate. Convert only
+        // the remaining delay; on wake, admission checks the live schedule again.
+        private static long scheduledFire(long deadline) {
+            long now = System.nanoTime();
+            return deadline == 0 ? now : TicketState.fireAt(deadline, now, Util.getNanos());
+        }
+
         /** Main-side bootstrap/watchdog. Idempotent while a matching ticket or
          *  attempt already owns the island's current deadline. */
         void ensure(RegionizedServer rs, IslandRegistry.PIsland island) {
@@ -549,10 +579,8 @@ public final class TemporalControl {
                 cancel(island); // wall-coherent mode remains main-driven
                 return;
             }
-            long now = System.nanoTime();
             long deadline = island.nextDeadlineNanos;
-            long fireAt = deadline == 0 ? now : Math.max(now, deadline);
-            arm(rs, island, deadline, fireAt, false);
+            arm(rs, island, deadline, scheduledFire(deadline), false);
         }
 
         PreparedArm prepareAfterUnit(RegionizedServer rs, IslandRegistry.PIsland island,
@@ -570,9 +598,7 @@ public final class TemporalControl {
                 return prepareArm(rs, island, deadlineNanos,
                         System.nanoTime() + CONTROL_RETRY_NANOS, true);
             }
-            long fireAt = deadlineNanos == 0
-                    ? System.nanoTime() : Math.max(System.nanoTime(), deadlineNanos);
-            return prepareArm(rs, island, deadlineNanos, fireAt, true);
+            return prepareArm(rs, island, deadlineNanos, scheduledFire(deadlineNanos), true);
         }
 
         /** Explicit rate/sprint transition. An older pacing generation becomes
@@ -586,9 +612,8 @@ public final class TemporalControl {
                 cancel(island);
                 return;
             }
-            long now = System.nanoTime();
             long deadline = island.nextDeadlineNanos;
-            arm(rs, island, deadline, deadline == 0 ? now : Math.max(now, deadline), true);
+            arm(rs, island, deadline, scheduledFire(deadline), true);
         }
 
         /** Topology commit: retire dead identities, then seed every fresh or
@@ -610,6 +635,10 @@ public final class TemporalControl {
             queue.removeIf(entry -> entry.rs == rs && !live.contains(entry.island));
             claimRetryWaiters.keySet().removeIf(
                     island -> island.level == rs.level && !live.contains(island));
+            mainClockWaiters.keySet().removeIf(
+                    island -> island.level == rs.level && !live.contains(island));
+            serviceWaiters.keySet().removeIf(
+                    island -> island.level == rs.level && !live.contains(island));
             rebuildWaiters.keySet().removeIf(
                     island -> island.level == rs.level && !live.contains(island));
             for (IslandRegistry.PIsland island : live) ensure(rs, island);
@@ -625,12 +654,14 @@ public final class TemporalControl {
             });
             queue.removeIf(entry -> entry.rs == rs);
             claimRetryWaiters.values().removeIf(waiter -> waiter.rs() == rs);
+            serviceWaiters.values().removeIf(waiter -> waiter.rs() == rs);
             mainClockWaiters.values().removeIf(waiter -> waiter.rs() == rs);
             rebuildWaiters.values().removeIf(waiter -> waiter.rs() == rs);
         }
 
         private void cancel(IslandRegistry.PIsland island) {
             claimRetryWaiters.remove(island);
+            serviceWaiters.remove(island);
             mainClockWaiters.remove(island);
             rebuildWaiters.remove(island);
             TicketState state = states.remove(island);
@@ -642,6 +673,7 @@ public final class TemporalControl {
             states.clear();
             queue.clear();
             claimRetryWaiters.clear();
+            serviceWaiters.clear();
             mainClockWaiters.clear();
             rebuildWaiters.clear();
             releasedClaims.clear();
@@ -918,18 +950,43 @@ public final class TemporalControl {
                 // A MAIN_SYNC service request whose island sits idle (its last
                 // unit ended before the request, or a short non-unit hold made
                 // Main's double check miss it): nobody else wakes an idle Main.
-                if (e.island.mainServiceWanted() && !e.island.unitClaim.get()) {
+                boolean serviceWanted = e.island.mainServiceWanted();
+                if (serviceWanted && !e.island.unitClaim.get()) {
                     RegionScheduler.requestMainSyncService();
                 }
+                // Under a global fence the end of the fence admits nothing while Main's clock is
+                // closed: wait for the publish instead of polling the held claim.
+                // An intent is not a claim. Never traverse mutable membership
+                // here to resolve a sprint or a coherent session during rebuild.
+                if (!serviceWanted && MainClock.ENABLED && e.rs.globalFenceIntentReceipt() != null
+                        && LandingGate.active() != null && e.rs.temporalSessions.isEmpty()) {
+                    long wait = MainClock.gate(e.island, System.nanoTime());
+                    if (wait > 0) {
+                        retryAtMainTick(e, wait);
+                        return null;
+                    }
+                }
                 TicketState.Ticket retry = finishAndReseed(e, CLAIM_RETRY_NANOS);
+                if (retry == null) return null;
+                if (serviceWanted) {
+                    // Keep the short retry: Main may need another nudge after
+                    // a nested pump. On actual service completion don't wait
+                    // out the remainder of the poll interval.
+                    ClaimWaiter waiter = new ClaimWaiter(e.rs, e.island, retry, Signal.SERVICE);
+                    serviceWaiters.put(e.island, waiter);
+                    if (!e.island.mainServiceWanted() && serviceWaiters.remove(e.island, waiter)) {
+                        pullForward(waiter);
+                    }
+                    return null;
+                }
                 long now = System.nanoTime();
                 long lastPull = e.state.lastPullNanos;
-                if (retry != null && e.island.unitClaim.get()
+                if (e.island.unitClaim.get()
                         && (lastPull == Long.MIN_VALUE || now - lastPull >= CLAIM_RETRY_NANOS)) {
                     // Register, then re-read: Main clears the claim before it
                     // looks the waiter up, so a release either finds this
                     // registration or is observed here (pulled at once).
-                    ClaimWaiter waiter = new ClaimWaiter(e.rs, e.island, retry.id());
+                    ClaimWaiter waiter = new ClaimWaiter(e.rs, e.island, retry, Signal.CLAIM);
                     claimRetryWaiters.put(e.island, waiter);
                     if (!e.island.unitClaim.get()
                             && claimRetryWaiters.remove(e.island, waiter)) {
@@ -954,11 +1011,12 @@ public final class TemporalControl {
                 return null;
             }
             long deadline = e.island.nextDeadlineNanos;
-            if (deadline != 0 && deadline > now) {
-                finishAndReseed(e, deadline - now);
+            long scheduleNow = Util.getNanos();
+            if (deadline != 0 && deadline > scheduleNow) {
+                finishAndReseed(e, deadline - scheduleNow);
                 return null;
             }
-            return IslandTickUnit.submitDeadlineUnit(e.rs, e.island, now, 0L);
+            return IslandTickUnit.submitDeadlineUnit(e.rs, e.island, scheduleNow, 0L);
         }
 
         private void finishAttempt(Entry e, IslandTickUnit.AttemptReceipt attempt) {
@@ -1027,7 +1085,7 @@ public final class TemporalControl {
                         // then compare: the rebuild moves the count before its commit drains the
                         // waiters, so it either finds this registration or its count is seen here
                         // (pulled at once; a claim still held then refuses with a claim retry).
-                        ClaimWaiter waiter = new ClaimWaiter(e.rs, e.island, retry.ticket.id());
+                        ClaimWaiter waiter = new ClaimWaiter(e.rs, e.island, retry.ticket, Signal.REBUILD);
                         rebuildWaiters.put(e.island, waiter);
                         if (e.rs.topologyRebuilds != attempt.frontierHoldRebuild()
                                 && rebuildWaiters.remove(e.island, waiter)) {
@@ -1110,6 +1168,9 @@ public final class TemporalControl {
         private void pullForward(ClaimWaiter waiter) {
             RegionizedServer rs = waiter.rs();
             IslandRegistry.PIsland island = waiter.island();
+            // An inherited service can finish inside a fence. Consuming its
+            // timer now would only restart the full retry period on refusal.
+            if (waiter.signal == Signal.SERVICE && rs.mainClaimsFenceActive()) return;
             if (!eligible(rs, island) || isCoherent(rs, island)) return;
             TicketState state = states.get(island);
             if (state == null) return;
@@ -1118,10 +1179,10 @@ public final class TemporalControl {
             TicketState.Ticket ticket;
             synchronized (state) {
                 superseded = state.current;
-                ticket = state.prepareEarlier(waiter.ticketId(), island.pacingGen, now);
+                ticket = state.prepareEarlier(waiter.ticket(), island.pacingGen, now, Util.getNanos());
             }
             if (ticket == null) return;
-            state.lastPullNanos = now;
+            if (waiter.signal == Signal.CLAIM) state.lastPullNanos = now;
             Entry entry = new Entry(this, rs, island, state, ticket);
             PreparedArm prepared = null;
             try {
@@ -1148,10 +1209,7 @@ public final class TemporalControl {
                 return PreparedArm.NONE;
             }
             long deadline = e.island.nextDeadlineNanos;
-            long fireAt = delayNanos > 0
-                    ? System.nanoTime() + delayNanos
-                    : (deadline == 0 ? System.nanoTime()
-                            : Math.max(System.nanoTime(), deadline));
+            long fireAt = delayNanos > 0 ? System.nanoTime() + delayNanos : scheduledFire(deadline);
             return prepareArm(e.rs, e.island, deadline, fireAt, true, e.ticket);
         }
 
@@ -1180,39 +1238,46 @@ public final class TemporalControl {
             return e.pacer.fireLanding(e);
         }
 
+        /**
+         * Main's clock is closed for this island ({@link MainClock#gate} returned {@code wait}):
+         * the retry ticket is registered for Main's publish wake. The re-check after the
+         * registration closes the race with a publish in between.
+         */
+        private void retryAtMainTick(Entry e, long wait) {
+            TicketState.Ticket retry = finishAndReseed(e, wait);
+            if (retry == null) return;
+            ClaimWaiter waiter = new ClaimWaiter(e.rs, e.island, retry, Signal.CLOCK);
+            mainClockWaiters.put(e.island, waiter);
+            if (MainClock.open(e.island) && mainClockWaiters.remove(e.island, waiter)) {
+                pullForward(waiter);
+            }
+        }
+
         private IslandTickUnit.AttemptReceipt fireLanding(Entry e) {
             LandingGate gate = LandingGate.active();
             long now = System.nanoTime();
-            // FIX11 c3 (A): no unit of a tick Main has not published (MainClock). The retry ticket
-            // is registered for Main's publish wake; the re-check after the registration closes the
-            // race with a publish in between.
+            // FIX11 c3 (A): no unit of a tick Main has not published (MainClock).
             boolean ordinary = pacedNormally(e.rs, e.island);
             if (MainClock.ENABLED && ordinary) {
                 long wait = MainClock.gate(e.island, now);
                 if (wait > 0) {
-                    TicketState.Ticket retry = finishAndReseed(e, wait);
-                    if (retry != null) {
-                        ClaimWaiter waiter = new ClaimWaiter(e.rs, e.island, retry.id());
-                        mainClockWaiters.put(e.island, waiter);
-                        if (MainClock.open(e.island) && mainClockWaiters.remove(e.island, waiter)) {
-                            pullForward(waiter);
-                        }
-                    }
+                    retryAtMainTick(e, wait);
                     return null;
                 }
             }
             long deadline = e.island.nextDeadlineNanos;
-            long decision = gate == null ? (deadline != 0 && deadline > now ? LandingGate.NOT_DUE : 0L)
-                    : gate.admit(OrderIds.landing(e.island), deadline, now, OrderIds.detectorTick(e.island.level));
+            long scheduleNow = Util.getNanos();
+            long decision = gate == null ? (deadline != 0 && deadline > scheduleNow ? LandingGate.NOT_DUE : 0L)
+                    : gate.admit(OrderIds.landing(e.island), deadline, scheduleNow, OrderIds.detectorTick(e.island.level));
             if (decision > 0) {
                 finishAndReseed(e, decision);
                 return null;
             }
             if (decision == LandingGate.NOT_DUE) {
-                finishAndReseed(e, deadline - now);
+                finishAndReseed(e, deadline - scheduleNow);
                 return null;
             }
-            return IslandTickUnit.submitDeadlineUnit(e.rs, e.island, now, -decision);
+            return IslandTickUnit.submitDeadlineUnit(e.rs, e.island, scheduleNow, -decision);
         }
 
         /**

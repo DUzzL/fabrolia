@@ -1,5 +1,6 @@
 package com.axalotl.fabrolia.common.mixin.entity.sensor;
 
+import com.axalotl.fabrolia.common.parallelised.utils.NearestLivingCandidates;
 import com.axalotl.fabrolia.common.parallelised.utils.SensorCandidateScratch;
 import com.axalotl.fabrolia.common.utils.SensorCandidateBridge;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
@@ -15,7 +16,6 @@ import net.minecraft.world.phys.AABB;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Unique;
 
-import java.util.ArrayList;
 import java.util.List;
 
 @Mixin(value = NearestLivingEntitySensor.class, priority = 1500)
@@ -50,7 +50,7 @@ public class NearestLivingEntitiesSensorMixin<T extends LivingEntity> {
     @Unique
     private static List<LivingEntity> fabrolia$copySorted(
             Object[] candidates, int size, ServerLevel ignoredLevel, LivingEntity ignoredBody) {
-        List<LivingEntity> sorted = new ArrayList<>(size);
+        List<LivingEntity> sorted = new NearestLivingCandidates(size);
         for (int i = 0; i < size; i++) sorted.add((LivingEntity) candidates[i]);
         return sorted;
     }

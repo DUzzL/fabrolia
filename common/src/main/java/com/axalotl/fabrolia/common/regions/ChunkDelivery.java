@@ -18,6 +18,7 @@ import java.util.ArrayList;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.LongSupplier;
 
 /**
  * THE authoritative full-chunk delivery pipeline (2026-07-14 rewrite).
@@ -42,7 +43,7 @@ import java.util.concurrent.atomic.AtomicLong;
  *       (seal), stamping {@code sealL = logicalTick}. Ownerless (global-
  *       domain) chunks build inline on main — main IS their executor, so
  *       that is the vanilla path, not a race.</li>
- *   <li>The sender/main NEVER acquires an island claim and never spins.</li>
+ *   <li>Main uses only nonblocking claims for delivery. A busy owner defers the work.</li>
  * </ul>
  *
  * Revision fence (no lost increments, no overtaking): selection first checks
@@ -76,9 +77,12 @@ public final class ChunkDelivery {
     /** REQUESTED lease age before escalating past a non-draining (idle/retired)
      *  owner mailbox. 1s = ~20 healthy unit completions worth of patience. */
     static final long REQUESTED_TIMEOUT_NANOS = 1_000_000_000L;
-    /** Max chunks sealed per island unit (claim-tail bound; fairness via FIFO). */
+    /** Allow a progressing FIFO more time, but never postpone a Main claim attempt forever. */
+    static final long REQUESTED_MAX_WAIT_NANOS = 4 * REQUESTED_TIMEOUT_NANOS;
+    /** Bound mailbox work as well as payload volume at the end of each island unit. */
     static final int SEALS_PER_UNIT = 32;
-    /** Snapshot cache byte budget (payload estimate) — evict-at-zero-refs LRU. */
+    static final long SEAL_BYTES_PER_UNIT = 1024 * 1024;
+    /** Budget for payloads resident in the cache, not for outstanding sends. */
     static final long CACHE_BYTE_BUDGET = 96L * 1024 * 1024;
 
     // ------------------------------------------------------------------
@@ -109,9 +113,8 @@ public final class ChunkDelivery {
         volatile int fenceFails;
         volatile long stateNanos = System.nanoTime();
         /**
-         * Sampled before this record's owner-mailbox lease. Only an entry built
-         * after it can answer that request; an older cached entry is the one
-         * lease() already rejected (stale write witness or unloaded chunk).
+         * Sampled before this record's owner-mailbox lease. An older entry may
+         * only answer it when revalidated: lease() may already have rejected it.
          */
         volatile long leaseNanos;
         /**
@@ -385,16 +388,19 @@ public final class ChunkDelivery {
         final PIslandRef ownerRef;
         final AtomicInteger refs = new AtomicInteger();
         final long bytes;
+        // A queued request can outlive an escalation that already sealed its payload.
+        // Renew only the cache grace period, never the build witness used by adoptSeal.
         final long builtNanos = System.nanoTime();
+        volatile long protectedSince = builtNanos;
 
         Entry(LevelChunk chunk, long writeGenBeforeCopy, ClientboundLevelChunkWithLightPacket packet,
-              long sealL, IslandRegistry.PIsland island) {
+              long payloadBytes, long sealL, IslandRegistry.PIsland island) {
             this.chunk = chunk;
             this.packet = com.axalotl.fabrolia.common.platform.PlatformUtils.chunkPacket(chunk, packet);
             this.sealL = sealL;
             this.writeGenAtSeal = writeGenBeforeCopy;
             this.ownerRef = new PIslandRef(island);
-            this.bytes = 40_000; // section-payload class estimate for budget math
+            this.bytes = payloadBytes + com.axalotl.fabrolia.common.platform.PlatformUtils.chunkPacketExtraPayloadBytes(this.packet);
         }
     }
 
@@ -1209,44 +1215,43 @@ public final class ChunkDelivery {
     // Stage 2: owner capture. Main leases; the island seals at unit end.
     // ------------------------------------------------------------------
 
-    /** Called from the batcher (main): ensure a build is underway. */
-    private static void lease(ServerLevel level, RegionizedServer rs, Rec r) {
+    private static Entry buildEntry(ServerLevel level, LevelChunk chunk, long sealL,
+                                    IslandRegistry.PIsland island) {
+        long beforeCopy = ((FabroliaWriteGen) chunk).fabrolia$writeGen();
+        var packet = new ClientboundLevelChunkWithLightPacket(chunk, level.getLightEngine(), null, null);
+        int sectionBytes = ((FabroliaChunkPacketData) packet.chunkData()).fabrolia$sectionPayloadBytes();
+        long bytes = ChunkDeliveryPayload.bytes(packet, sectionBytes, level.registryAccess());
+        return new Entry(chunk, beforeCopy, packet, bytes, sealL, island);
+    }
+
+    private static boolean matchesLive(Entry entry, LevelChunk live) {
+        return entry != null && live != null && entry.chunk == live
+                && entry.writeGenAtSeal == ((FabroliaWriteGen) live).fabrolia$writeGen();
+    }
+
+    /** Main: start a build or reissue an overdue lease without resetting its age. */
+    private static void lease(ServerLevel level, RegionizedServer rs, Rec r, St from) {
         long key = r.chunkKey;
-        Entry cached = cache(level).get(key);
+        var entries = cache(level);
         LevelChunk live = level.getChunkSource().getChunkNow(
                 net.minecraft.world.level.ChunkPos.getX(key), net.minecraft.world.level.ChunkPos.getZ(key));
         if (live == null) {
+            if (from == St.REQUESTED) r.cas(St.REQUESTED, St.TRACKED);
             return; // not server-ready anymore; tracking will re-fire
         }
-        if (cached != null && cached.chunk == live) {
-            if (((FabroliaWriteGen) live).fabrolia$writeGen() == cached.writeGenAtSeal) {
-                // fresh shared seal — reuse, no new build
-                cached.refs.incrementAndGet();
-                r.entry = cached;
-                if (!r.cas(St.TRACKED, St.READY)) {
-                    r.entry = null;
-                    cached.refs.decrementAndGet(); // retired concurrently
-                    return;
-                }
-                return;
-            }
+        Entry cached = entries.get(key);
+        if (matchesLive(cached, live)) {
+            makeReady(r, from, cached);
+            return;
         }
         IslandRegistry.PIsland island = rs == null ? null : rs.islandOwnerOfChunk(key);
         if (island == null || !rs.asyncActive) {
             // Ownerless / sync: main IS the executor of the global domain —
             // building here is the vanilla path (zero fence gap by
             // construction, exactly like sendNextChunks always did).
-            Entry e = new Entry(live, ((FabroliaWriteGen) live).fabrolia$writeGen(),
-                    new ClientboundLevelChunkWithLightPacket(live,
-                            level.getLightEngine(), null, null),
-                    island == null ? 0 : island.logicalTick, island);
+            Entry e = buildEntry(level, live, island == null ? 0 : island.logicalTick, island);
             publish(level, key, e);
-            e.refs.incrementAndGet();
-            r.entry = e;
-            if (!r.cas(St.TRACKED, St.READY)) {
-                r.entry = null;
-                e.refs.decrementAndGet();
-            }
+            makeReady(r, from, e);
             return;
         }
         boolean heldByMain = r.fenceFails >= ESCALATE_AFTER && IslandCommands.mainHolds(island);
@@ -1260,18 +1265,15 @@ public final class ChunkDelivery {
             boolean took = !heldByMain;
             Throwable failure = null;
             try {
-                Entry e = new Entry(live, ((FabroliaWriteGen) live).fabrolia$writeGen(),
-                        new ClientboundLevelChunkWithLightPacket(live,
-                                level.getLightEngine(), null, null),
-                        island.logicalTick, island);
-                publish(level, key, e);
-                e.refs.incrementAndGet();
-                r.entry = e;
-                r.fenceFails = 0;
-                if (!r.cas(St.TRACKED, St.READY)) {
-                    r.entry = null;
-                    e.refs.decrementAndGet();
+                Entry e = entries.get(key);
+                // The owner may have won the race to finish sealing before
+                // Main acquired the claim. Use that body instead of copying it again.
+                if (!matchesLive(e, live)) {
+                    e = buildEntry(level, live, island.logicalTick, island);
+                    publish(level, key, e);
                 }
+                r.fenceFails = 0;
+                makeReady(r, from, e);
             } catch (Throwable bodyFailure) {
                 failure = RegionScheduler.publishFatalAndSelectWinner(bodyFailure);
             }
@@ -1288,59 +1290,88 @@ public final class ChunkDelivery {
             }
             return;
         }
-        // normal path: lease to the owner's mailbox (coalesced by key). The
-        // stamp precedes the mailbox add: a coalesced pending key is removed
-        // from the set before its owner builds the entry, so that seal is
-        // always younger than the stamp.
-        r.leaseNanos = System.nanoTime();
+        // A reissue may still get a usable answer to its original lease.
+        if (from == St.TRACKED) r.leaseNanos = System.nanoTime();
         if (island.pendingSnapshotKeys.add(key)) {
             island.pendingChunkSnapshots.add(key);
         }
-        r.cas(St.TRACKED, St.REQUESTED); // no-op if retired concurrently
+        if (from == St.TRACKED) r.cas(St.TRACKED, St.REQUESTED);
     }
 
-    /** Island unit end, under the unit claim: seal up to SEALS_PER_UNIT
-     *  pending leases. FIFO queue = age promotion; per-player fairness comes
-     *  from coalescing (one seal serves every waiting player). */
+    /** Island unit tail, under its claim; the next unserviced key stays at the FIFO head. */
     public static void sealPending(RegionizedServer rs, IslandRegistry.PIsland island) {
-        if (island.pendingChunkSnapshots.isEmpty()) return;
-        ServerLevel level = rs.level;
-        int budget = SEALS_PER_UNIT;
-        int[] outcome = new int[1]; // 0=empty, 1=consumed, 2=sealed
-        while (budget > 0) {
-            outcome[0] = 0;
-            // Detach and execute one exact snapshot/publication body in the
-            // same admission. A nested post-poll admission could be refused by
-            // peer W after the key had left the FIFO while its coalescing bit
-            // remained set, permanently orphaning that accepted request.
-            RegionScheduler.runSuccessBodyIfHealthy(() -> {
-                Long key = island.pendingChunkSnapshots.poll();
-                if (key == null) return;
-                long k = key;
-                outcome[0] = 1;
-                island.pendingSnapshotKeys.remove(k);
-                // fire-time validation: still owned by THIS island?
-                if (rs.islandOwnerOfChunk(k) != island) {
-                    requeueToCurrentOwner(rs, k); // owner moved: re-lease, never lost
-                    return;
+        if (!island.pendingChunkSnapshots.isEmpty() && drainSeals(new SealUnit(rs, island))) {
+            island.lastSnapshotDrainNanos = System.nanoTime();
+        }
+    }
+
+    /**
+     * Charge every consumed key against the count and every new body against
+     * the bytes. A body's exact size is only known after copying, so a call can
+     * cross the byte threshold by one indivisible seal, even on its first key.
+     * Zero means no new body, negative means the mailbox was empty.
+     */
+    static boolean drainSeals(LongSupplier sealNext) {
+        long remaining = SEAL_BYTES_PER_UNIT;
+        int polled = 0;
+        for (; polled < SEALS_PER_UNIT && remaining > 0; polled++) {
+            long bytes = sealNext.getAsLong();
+            if (bytes < 0) break;
+            remaining -= bytes;
+        }
+        return polled != 0;
+    }
+
+    private static final class SealUnit implements LongSupplier, Runnable {
+        private final RegionizedServer rs;
+        private final IslandRegistry.PIsland island;
+        private long bytes;
+
+        SealUnit(RegionizedServer rs, IslandRegistry.PIsland island) {
+            this.rs = rs;
+            this.island = island;
+        }
+
+        @Override
+        public long getAsLong() {
+            bytes = -1;
+            // Detach and execute the exact snapshot/publication body in the
+            // same admission, so W cannot orphan a polled key.
+            RegionScheduler.runSuccessBodyIfHealthy(this);
+            return bytes;
+        }
+
+        @Override
+        public void run() {
+            Long key = island.pendingChunkSnapshots.poll();
+            if (key == null) return;
+            bytes = 0;
+            island.pendingSnapshotKeys.remove(key);
+            long k = key;
+            if (rs.islandOwnerOfChunk(k) != island) {
+                requeueToCurrentOwner(rs, k);
+                return;
+            }
+            ServerLevel level = rs.level;
+            LevelChunk chunk = level.getChunkSource().getChunkNow(ChunkPos.getX(k), ChunkPos.getZ(k));
+            if (chunk == null) return; // readiness returns via tracking/batcher
+
+            var entries = cache(level);
+            Entry cached = entries.get(key);
+            if (matchesLive(cached, chunk)) {
+                // Main may already have sealed this key while the owner was stalled.
+                // Pair the refresh with budget eviction; a detached entry cannot
+                // answer another sender's outstanding request.
+                synchronized (cached) {
+                    if (entries.get(key) == cached) {
+                        cached.protectedSince = System.nanoTime();
+                        return;
+                    }
                 }
-                LevelChunk chunk = level.getChunkSource().getChunkNow(
-                        net.minecraft.world.level.ChunkPos.getX(k),
-                        net.minecraft.world.level.ChunkPos.getZ(k));
-                if (chunk == null) {
-                    // not-ready wait state: readiness returns via tracking/batcher,
-                    // NOT by per-tick recollection through the sender
-                    return;
-                }
-                Entry e = new Entry(chunk, ((FabroliaWriteGen) chunk).fabrolia$writeGen(),
-                        new ClientboundLevelChunkWithLightPacket(chunk,
-                                level.getLightEngine(), null, null),
-                        island.logicalTick + 1, island); // unit runs AT L+1 (unitGameTime)
-                publish(level, k, e);
-                outcome[0] = 2;
-            });
-            if (outcome[0] == 0) break;
-            if (outcome[0] == 2) budget--;
+            }
+            Entry e = buildEntry(level, chunk, island.logicalTick + 1, island);
+            publish(level, k, e);
+            bytes = e.bytes;
         }
     }
 
@@ -1366,9 +1397,13 @@ public final class ChunkDelivery {
             // delivery; a record holding a ref keeps its entry alive. The
             // conditional remove never drops a newer seal published meanwhile
             // (publish already uncounted the entry it replaced).
-            if (e.refs.get() == 0 && now - e.builtNanos > SNAPSHOT_MIN_AGE_NANOS
-                    && map.remove(en.getKey(), e)) {
-                CACHE_BYTES.addAndGet(-e.bytes);
+            if (e.refs.get() == 0 && now - e.protectedSince > SNAPSHOT_MIN_AGE_NANOS) {
+                synchronized (e) {
+                    if (e.refs.get() == 0 && now - e.protectedSince > SNAPSHOT_MIN_AGE_NANOS
+                            && map.remove(en.getKey(), e)) {
+                        CACHE_BYTES.addAndGet(-e.bytes);
+                    }
+                }
             }
             if (CACHE_BYTES.get() <= CACHE_BYTE_BUDGET / 2) break;
         }
@@ -1431,18 +1466,19 @@ public final class ChunkDelivery {
     // Stage 4+5: per-player transactional batching + acks (main thread)
     // ------------------------------------------------------------------
 
-    /** Replaces vanilla sendNextChunks entirely. Returns the number of full
-     *  chunk packets synchronously completed. Publication is asynchronous, so
-     *  this method returns zero after offering a batch; the next Main sender
-     *  pass obtains the real completed count from
-     *  {@link #applyCompletedChunkBatch}. */
     /**
      * Main, sender pass: the loader's chunk-sent event for chunks whose send
      * committed (NeoForge ChunkWatchEvent.Sent, Fabric API's initial attachment
      * sync; both read the chunk's block entities). Fired in send order under the
      * chunk owner's claim, taken only when free: a busy island keeps the rest for
-     * the next pass, so the sender never waits for a running unit (audit A-12). A
-     * chunk the player no longer tracks is dropped, also when it tracks the chunk
+     * the next pass, so the sender never waits for a running unit (audit A-12).
+     *
+     * <p>Runs only inside {@link AsyncIslandPlayerTicks#tryRunMainPlayerRead}: the
+     * chunk may be ownerless or belong to another island than its player, so its claim
+     * alone does not stop the player's unit from dropping it (Forget) between the
+     * record check and the event's packets.
+     *
+     * <p>A chunk the player no longer tracks is dropped, also when it tracks the chunk
      * again: the client forgot the sent one, and the new record's send brings its
      * own event. So is one sent to a respawned player's predecessor: the respawn
      * retired that view, and the new player gets the event with its own send.
@@ -1481,10 +1517,15 @@ public final class ChunkDelivery {
         }
     }
 
+    /** Publication is asynchronous. The next Main sender pass obtains the
+     * completed count from {@link #applyCompletedChunkBatch}. */
     public static int sendNextChunks(ServerPlayer p, ServerLevel level, int maxToSend) {
         RegionScheduler.throwWorkerFailureIfAny();
         PlayerState ps = PLAYERS.get(p.connection);
-        if (ps != null && !ps.pendingChunkSent.isEmpty()) fireChunkSentEvents(ps, p, level);
+        if (ps != null && !ps.pendingChunkSent.isEmpty()) {
+            // A refused read keeps the owed events for the next pass.
+            AsyncIslandPlayerTicks.tryRunMainPlayerRead(p, () -> fireChunkSentEvents(ps, p, level));
+        }
         if (ps == null || ps.closed || ps.activePublication != null
                 || ps.records.isEmpty() || maxToSend <= 0) return 0;
         RegionizedServer[] runtime = new RegionizedServer[1];
@@ -1541,27 +1582,37 @@ public final class ChunkDelivery {
         return 0;
     }
 
+    private static boolean requestTimedOut(RegionizedServer rs, Rec r) {
+        long now = System.nanoTime();
+        long age = now - r.stateNanos;
+        if (age <= REQUESTED_TIMEOUT_NANOS) return false;
+        IslandRegistry.PIsland owner = rs == null || !rs.asyncActive ? null : rs.islandOwnerOfChunk(r.chunkKey);
+        return overdueRequest(owner, r.chunkKey, now, age);
+    }
+
+    /** Called past the no-progress timeout. Resolve the current owner, not the
+     * original mailbox: split/merge can transfer this key without a new lease. */
+    static boolean overdueRequest(IslandRegistry.PIsland owner, long key, long now, long age) {
+        if (age > REQUESTED_MAX_WAIT_NANOS || owner == null || owner.retired) return true;
+        long drain = owner.lastSnapshotDrainNanos;
+        return drain == 0 || now - drain > REQUESTED_TIMEOUT_NANOS || !owner.pendingSnapshotKeys.contains(key);
+    }
+
     private static void selectCandidate(ServerLevel level,
                                         RegionizedServer rs,
                                         PlayerState ps,
                                         Rec r,
                                         ArrayList<Reservation> reservations) {
         if (r.st == St.TRACKED) {
-            lease(level, rs, r);
+            lease(level, rs, r, St.TRACKED);
         }
-        // Owner mailbox owns a REQUESTED record — but ONLY a ticking island
-        // drains its mailbox. A lease into an idle island (no entities → the
-        // drive never submits units → sealPending never runs) stalled forever,
-        // hence the bounded escalation. A seal that already answered the
-        // request is adopted first: a sender paused past the bound by the
-        // unacked-batch cap has nothing to escalate. Escalation remains in the
-        // same admitted candidate.
+        // Work already sealed is adopted before checking the wait. An idle
+        // island still needs the old escalation; a draining FIFO gets grace.
         if (r.st == St.REQUESTED && !adoptSeal(level, r)
-                && System.nanoTime() - r.stateNanos > REQUESTED_TIMEOUT_NANOS
-                && r.cas(St.REQUESTED, St.TRACKED)) {
+                && requestTimedOut(rs, r) && r.st == St.REQUESTED) {
+            if (r.fenceFails < ESCALATE_AFTER) r.owner.requestedTimeouts++;
             r.fenceFails = ESCALATE_AFTER;
-            r.owner.requestedTimeouts++;
-            lease(level, rs, r);
+            lease(level, rs, r, St.REQUESTED);
         }
         if (r.st != St.READY) {
             return;
@@ -1619,21 +1670,26 @@ public final class ChunkDelivery {
         return publication == null ? 0 : publication.applySuccessOnMain();
     }
 
-    /** REQUESTED record: adopt a seal the owner published for this request.
-     *  An entry built before the lease cannot be fresher than the one lease()
-     *  rejected; adopting it would only count a false fence failure and, after
-     *  {@link #ESCALATE_AFTER}, force a fenced Main build. */
+    /** A coalesced lease can use an older, still-current body. Never adopt an
+     * older stale body that this lease may have already rejected. */
     private static boolean adoptSeal(ServerLevel level, Rec r) {
         Entry e = cache(level).get(r.chunkKey);
-        if (e == null || e.builtNanos - r.leaseNanos < 0) return false;
+        if (e == null) return false;
+        if (e.builtNanos - r.leaseNanos < 0) {
+            long key = r.chunkKey;
+            LevelChunk live = level.getChunkSource().getChunkNow(ChunkPos.getX(key), ChunkPos.getZ(key));
+            if (!matchesLive(e, live)) return false;
+        }
+        return makeReady(r, St.REQUESTED, e);
+    }
+
+    private static boolean makeReady(Rec r, St from, Entry e) {
         e.refs.incrementAndGet();
         r.entry = e;
-        if (!r.cas(St.REQUESTED, St.READY)) {
-            r.entry = null;
-            e.refs.decrementAndGet(); // retired (or escalated) concurrently
-            return false;
-        }
-        return true;
+        if (r.cas(from, St.READY)) return true;
+        r.entry = null;
+        e.refs.decrementAndGet(); // retired concurrently
+        return false;
     }
 
     /** Client acked one batch: retire the OLDEST outstanding record set.
@@ -1737,13 +1793,10 @@ public final class ChunkDelivery {
                                     ? "waiting for chunk load/generation (server-side, not a delivery stall)"
                                     : "loaded but never selected — batch quota/unacked-cap starvation";
                         }
-                        // selectCandidate escalates a REQUESTED record past the 1s
-                        // bound whenever it reaches it; the distance-ordered pass
-                        // stops at the batch quota (and does not run while the
-                        // unacked cap pauses the sender), so a far record waits
-                        // while nearer chunks fill every batch, as in vanilla.
-                        case REQUESTED -> "leased to owner mailbox, not reselected since — "
-                                + "batch quota/unacked-cap starvation (escalates on reselection)";
+                        // Reselection attempts a nonblocking Main claim when
+                        // the mailbox stops advancing or its grace expires.
+                        case REQUESTED -> "leased to owner mailbox — waiting for its seal "
+                                + "or an overdue claim attempt on Main reselection";
                         case READY -> "sealed payload awaiting batch quota (unacked cap or quota starvation)";
                         case RESERVED -> "stuck inside a batch transaction (actionable)";
                         default -> "unexpected pending state";

@@ -39,6 +39,21 @@ class ScheduledFluidFrontierTest {
     }
 
     @Test
+    void aDepopulatedHaloStopsExemptingThePlayerBeforeRebuild() throws Exception {
+        try (Fixture f = new Fixture(false)) {
+            var island = f.owner;
+            island.playerArrivalL = island.logicalTick + 1;
+            island.frontierHeldRebuild = f.runtime.topologyRebuilds;
+            island.frontierHeldTick = island.logicalTick;
+            assertFalse(PlayerTickOrder.playersBehind(f.runtime, island.playerArrivalL, PlayerTickOrder.PlayerCheck.HEAD));
+            long key = island.haloCells.iterator().nextLong();
+            f.runtime.regionizer().peekByGridKey(key).fullChunkCount.set(0);
+            assertTrue(PlayerTickOrder.playersBehind(f.runtime, island.playerArrivalL, PlayerTickOrder.PlayerCheck.HEAD_POLL));
+            assertFalse(MainClock.heldForRebuild(f.runtime, island));
+        }
+    }
+
+    @Test
     void openPopulatedHaloHoldsTheWholeUnitUntilItsFrontierCloses() throws Exception {
         // Audit X-03: random ticks, spawning, block entities and block events of
         // the open halo share the scheduled-tick rule, through a whole-unit hold.

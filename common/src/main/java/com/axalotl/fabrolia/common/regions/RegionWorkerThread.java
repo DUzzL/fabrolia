@@ -1,6 +1,7 @@
 package com.axalotl.fabrolia.common.regions;
 
 import com.axalotl.fabrolia.common.config.FabroliaConfig;
+import com.axalotl.fabrolia.common.regions.crowd.CrowdPhase;
 
 import java.util.function.IntConsumer;
 
@@ -70,6 +71,53 @@ public final class RegionWorkerThread extends Thread {
     /** Exact post-queue, serial island entity phase; thread-confined and stacked. */
     IslandEntityPhaseScope exclusiveEntityPhase;
 
+    RegionWorkerThread actingFor;
+    public CrowdPhase.Body crowdBody;
+    public CrowdPhase.Body crowdExclusiveBody;
+    public boolean crowdDeliveringOutput;
+
+    public RegionWorkerThread principal() {
+        return actingFor == null ? this : actingFor;
+    }
+
+    public static Thread currentPrincipal() {
+        Thread thread = Thread.currentThread();
+        return thread instanceof RegionWorkerThread worker ? worker.principal() : thread;
+    }
+
+    void enterCrowdBody(RegionWorkerThread coordinator, IslandEntityPhaseScope scope,
+                        RegionizedServer runtime, Region region, CrowdPhase.Body body, Runnable action) {
+        Region previousRegion = currentRegion;
+        EpochDomain previousDomain = currentDomain;
+        RegionizedServer previousRuntime = unitRuntime;
+        IslandEntityPhaseScope previousScope = exclusiveEntityPhase;
+        RegionWorkerThread previousPrincipal = actingFor;
+        CrowdPhase.Body previousBody = crowdBody;
+        if (this != coordinator && (previousDomain != null || previousRegion != null || previousScope != null
+                || readyOwner == null || readyOwner != coordinator.readyOwner)) {
+            throw new IllegalStateException("crowd carrier already has authority or belongs to another pool");
+        }
+        if (region.currentWorker() != coordinator || region.level != runtime.level) {
+            throw new IllegalStateException("crowd body without the coordinator's region claim");
+        }
+        if (this != coordinator) actingFor = coordinator;
+        exclusiveEntityPhase = scope;
+        currentDomain = region.domain;
+        unitRuntime = runtime;
+        currentRegion = region;
+        crowdBody = body;
+        try {
+            body.runWithSource(action);
+        } finally {
+            crowdBody = previousBody;
+            currentRegion = previousRegion;
+            unitRuntime = previousRuntime;
+            currentDomain = previousDomain;
+            exclusiveEntityPhase = previousScope;
+            actingFor = previousPrincipal;
+        }
+    }
+
     /** The one reusable serial entity cut; detached while in use on this worker. */
     RegionizedServer.IslandVisits idleIslandVisits;
 
@@ -80,7 +128,7 @@ public final class RegionWorkerThread extends Thread {
     /** A joined island entity pass keeps the setting sampled before its queue join.
      * Other preparations, including shared-clock sorts and chunk work, use the live setting. */
     public boolean allowsParallelCalculations() {
-        if (readyOwner == null || Thread.currentThread() != this
+        if (readyOwner == null || Thread.currentThread() != this || crowdBody != null
                 || FabroliaConfig.disabled || !FabroliaConfig.enableRegionThreading) return false;
         var scope = exclusiveEntityPhase;
         return scope == null ? FabroliaConfig.islandEntityParallel : scope.parallelCalculations;

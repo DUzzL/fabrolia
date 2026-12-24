@@ -10,6 +10,7 @@ import net.minecraft.resources.Identifier;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.IdentityHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -64,6 +65,16 @@ public final class FunctionPlan {
     /** FIX11: command-state verdicts, per exact function object and per id. */
     private final Map<CommandFunction<?>, CommandStateFunctions.Verdict> commandStateFunctions;
     private final Map<Identifier, CommandStateFunctions.Verdict> commandStateIds;
+    private final TickTagProof commandStateTickTag;
+
+    /** Command-state proof of one exact storage-free tick tag in this generation. */
+    public static final class TickTagProof {
+        final String[] holders;
+
+        private TickTagProof(String[] holders) {
+            this.holders = holders;
+        }
+    }
 
     FunctionPlan(List<RootPlan> tickRoots, Map<Identifier, RootPlan> loops,
                  Set<CommandFunction<?>> ownerLocalFunctions, Set<Identifier> ownerLocalIds,
@@ -83,6 +94,36 @@ public final class FunctionPlan {
         this.notes = notes;
         this.commandStateFunctions = commandStateFunctions;
         this.commandStateIds = commandStateIds;
+        this.commandStateTickTag = combineTickTag(tickRoots, commandStateFunctions);
+    }
+
+    /**
+     * All of the exact active Main tick roots can share a single command-state
+     * window. A partitioned root can run a remainder that needs a global fence.
+     * A storage write in one root can invalidate the entry-time copy bound for
+     * another, so the shared window requires storage-free call closures.
+     */
+    private static TickTagProof combineTickTag(List<RootPlan> roots,
+            Map<CommandFunction<?>, CommandStateFunctions.Verdict> verdicts) {
+        if (roots.size() < 2) return null; // a singleton already runs in its own window
+        LinkedHashSet<String> holders = new LinkedHashSet<>();
+        for (RootPlan root : roots) {
+            var verdict = verdicts.get(root.function());
+            if (root.partitioned() || verdict == null || !verdict.ok() || verdict.storages().length != 0) return null;
+            Collections.addAll(holders, verdict.holders());
+            if (holders.size() > CommandStateFunctions.CLOSURE_CAP) return null;
+        }
+        return new TickTagProof(holders.toArray(String[]::new));
+    }
+
+    /** Exact tag order and object identities; a stale plan cannot admit the current tag. */
+    public TickTagProof commandStateTickTag(
+            List<CommandFunction<CommandSourceStack>> functions) {
+        if (commandStateTickTag == null || functions.size() != tickRoots.size()) return null;
+        for (int i = 0, n = functions.size(); i < n; i++) {
+            if (functions.get(i) != tickRoots.get(i).function()) return null;
+        }
+        return commandStateTickTag;
     }
 
     /** Exact-object command-state verdict of this generation, or null (no verdict). */

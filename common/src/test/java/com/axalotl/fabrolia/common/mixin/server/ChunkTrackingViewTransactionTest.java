@@ -163,6 +163,12 @@ final class ChunkTrackingViewTransactionTest {
     private static final class ViewMap extends ChunkMapMixin {
         private ViewMap() { super(null, null, null, false, null); }
         @Override protected boolean skipPlayer(ServerPlayer player) { return false; }
+        @Override protected int getPlayerViewDistance(ServerPlayer player) {
+            throw new AssertionError("the view is supplied by the test");
+        }
+        @Override protected void applyChunkTrackingView(ServerPlayer player, ChunkTrackingView view) {
+            throw new AssertionError("the view is supplied by the test");
+        }
         @Override protected boolean playerIsCloseEnoughForSpawning(ServerPlayer player, ChunkPos pos) { return false; }
         @Override public java.util.List<ServerPlayer> getPlayers(ChunkPos pos, boolean borderOnly) {
             throw new AssertionError("view diff must not enumerate entity-tracking viewers");
