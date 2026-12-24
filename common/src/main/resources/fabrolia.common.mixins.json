@@ -123,6 +123,7 @@
     "entity.sensor.NearestItemSensorMixin",
     "entity.sensor.NearestLivingEntitiesSensorMixin",
     "entity.sensor.PlayerSensorMixin",
+    "entity.sensor.SensorMixin",
     "entity.spawn.LivingEntityDeathCensusMixin",
     "entity.spawn.MobPersistenceCensusMixin",
     "entity.spawn.LocalMobCapCalculatorMixin",
