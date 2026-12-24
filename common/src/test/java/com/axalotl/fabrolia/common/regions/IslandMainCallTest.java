@@ -412,7 +412,8 @@ final class IslandMainCallTest {
             assertTrue(f.pool.enqueueUnit(() -> RegionPreparationRoutedCommandTest.islandUnit(
                     f, island, 9_000L, failure, done, body)));
         }
-        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        // Only a hang takes this long: on slow cores two islands that take turns need seconds.
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(60);
         try {
             while (!done.await(1, TimeUnit.MILLISECONDS)) {
                 main.run();
