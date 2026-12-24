@@ -331,12 +331,13 @@ final class IslandMainCallTest {
             IllegalArgumentException refusal = ForeignMod.exception("the call fails");
             assertSame(refusal, onModThread(f, () -> IslandMainCall.run("test call", () -> { throw refusal; })));
 
-            TestUnsafe.field(net.minecraft.server.MinecraftServer.class, "running").setBoolean(f.server, false);
+            // The fixture's close puts this back.
+            TestUnsafe.field(RegionScheduler.class, "active").setBoolean(null, false);
             AtomicReference<Thread> ran = new AtomicReference<>();
             Thread stopping = new Thread(() -> IslandMainCall.run("test call", () -> ran.set(Thread.currentThread())));
             stopping.start();
             stopping.join(5_000L);
-            assertSame(stopping, ran.get(), "a server that starts or stops runs no tasks: vanilla's call");
+            assertSame(stopping, ran.get(), "without islands it is vanilla's call");
         }
     }
 

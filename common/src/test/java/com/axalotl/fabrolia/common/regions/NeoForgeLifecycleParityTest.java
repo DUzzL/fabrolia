@@ -25,6 +25,11 @@ final class NeoForgeLifecycleParityTest {
         String stop = TestSources.repoSource("neoforge/src/main/java/com/axalotl/fabrolia/neoforge/mixin/server/ServerStopRuntimeMixin.java");
         assertTrue(stop.contains("@Inject(method = \"stopServer\", at = @At(\"HEAD\"))")
                 && stop.contains("ParallelProcessor.stopServerRuntime();"));
+        assertTrue(stop.indexOf("ServerLifecycleHooks;handleServerStopping(") < stop.indexOf("method = \"stopServer\""),
+                "the islands end before the mods hear of the stop");
+        String fabric = TestSources.repoSource("fabric/src/main/java/com/axalotl/fabrolia/fabric/FabroliaFabric.java");
+        assertTrue(fabric.contains("SERVER_STOPPING.addPhaseOrdering(beforeOtherMods, Event.DEFAULT_PHASE);")
+                && fabric.contains("SERVER_STOPPING.register(beforeOtherMods, "), "and on Fabric as well");
         assertTrue(TestSources.repoSource("neoforge/src/main/resources/fabrolia.neoforge.mixins.json")
                 .contains("\"server.ServerStopRuntimeMixin\""));
 

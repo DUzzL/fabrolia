@@ -1,6 +1,7 @@
 package com.axalotl.fabrolia.common.regions;
 
 import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.TickTask;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -9,6 +10,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Supplier;
 
 /**
@@ -19,12 +21,14 @@ import java.util.function.Supplier;
  * timer while a player rode a vehicle). Such a call runs on the server thread instead, as one of its
  * tasks, and the caller waits for it, bounded, so it returns after the work as in vanilla.
  *
- * <p>Region workers are not foreign: their own rules apply. During start and stop
- * ({@code !server.isRunning()}) and with the islands off nothing is handed over.
+ * <p>Region workers are not foreign: their own rules apply. With the islands off nothing is handed over.
+ * While the server stops, its thread may not look for tasks any more. A caller that waits then runs the
+ * body itself as soon as the islands have ended, as in vanilla.
  */
 public final class ForeignThreadHandoff {
     private static final Logger LOGGER = LoggerFactory.getLogger("Fabrolia-Handoff");
     private static final long WAIT_SECONDS = 30L;
+    private static final long LOOK_MILLIS = 50L;
 
     private static final ConcurrentHashMap<String, Boolean> LOGGED = new ConcurrentHashMap<>();
 
@@ -32,7 +36,7 @@ public final class ForeignThreadHandoff {
 
     /** The current thread is neither the server thread nor a region worker while islands run. */
     public static boolean isForeign(MinecraftServer server) {
-        if (server == null || !RegionScheduler.isActive() || !server.isRunning()) return false;
+        if (server == null || !RegionScheduler.isActive()) return false;
         return !(Thread.currentThread() instanceof RegionWorkerThread)
                 && !RegionalPlayerEntityTicksV2.isPhysicalServerThread(server);
     }
@@ -46,21 +50,50 @@ public final class ForeignThreadHandoff {
             LOGGER.info("[handoff] {} called from thread '{}' runs on the server thread (logged once per call site)",
                     what, Thread.currentThread().getName());
         }
-        CompletableFuture<T> done = server.submit(body);
-        try {
-            return done.get(WAIT_SECONDS, TimeUnit.SECONDS);
-        } catch (TimeoutException timeout) {
-            LOGGER.warn("[handoff] {} from thread '{}' did not finish on the server thread within {} s;"
-                    + " it stays queued there", what, Thread.currentThread().getName(), WAIT_SECONDS);
-            return onTimeout;
-        } catch (InterruptedException interrupted) {
-            Thread.currentThread().interrupt();
-            return onTimeout;
-        } catch (ExecutionException failed) {
-            Throwable cause = failed.getCause() != null ? failed.getCause() : failed;
-            if (cause instanceof RuntimeException re) throw re;
-            if (cause instanceof Error err) throw err;
-            throw new IllegalStateException(cause);
+        Call<T> call = new Call<>(body);
+        // Not submit(): a server that is stopping runs a submitted task on the calling thread at once.
+        server.schedule(new TickTask(server.getTickCount(), call));
+        long start = System.nanoTime();
+        while (true) {
+            try {
+                return call.result.get(LOOK_MILLIS, TimeUnit.MILLISECONDS);
+            } catch (TimeoutException waiting) {
+                if (System.nanoTime() - start > TimeUnit.SECONDS.toNanos(WAIT_SECONDS)) {
+                    LOGGER.warn("[handoff] {} from thread '{}' did not finish on the server thread within {} s;"
+                            + " it stays queued there", what, Thread.currentThread().getName(), WAIT_SECONDS);
+                    return onTimeout;
+                }
+                if (!RegionScheduler.isActive()) call.run();
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                return onTimeout;
+            } catch (ExecutionException failed) {
+                Throwable cause = failed.getCause() != null ? failed.getCause() : failed;
+                if (cause instanceof RuntimeException re) throw re;
+                if (cause instanceof Error err) throw err;
+                throw new IllegalStateException(cause);
+            }
+        }
+    }
+
+    /** Runs once, on the server thread or on the caller's, whichever comes first. */
+    private static final class Call<T> implements Runnable {
+        private final Supplier<T> body;
+        private final AtomicBoolean taken = new AtomicBoolean();
+        private final CompletableFuture<T> result = new CompletableFuture<>();
+
+        private Call(Supplier<T> body) {
+            this.body = body;
+        }
+
+        @Override
+        public void run() {
+            if (!taken.compareAndSet(false, true)) return;
+            try {
+                result.complete(body.get());
+            } catch (Throwable thrown) {
+                result.completeExceptionally(thrown);
+            }
         }
     }
 

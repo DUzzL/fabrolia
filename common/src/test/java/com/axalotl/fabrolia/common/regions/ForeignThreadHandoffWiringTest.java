@@ -40,21 +40,4 @@ class ForeignThreadHandoffWiringTest {
         assertHandsOverFirst("mixin/commands/ServerFunctionManagerMixin.java",
                 "fabrolia$fenceFunction(", "Thread.currentThread() instanceof RegionWorkerThread");
     }
-
-    @Test
-    void onlyThreadsOutsideTheServerAndItsWorkersAreForeignAndTheyWaitBounded() throws Exception {
-        String src = TestSources.commonSource("regions/ForeignThreadHandoff.java");
-        String isForeign = src.substring(src.indexOf("public static boolean isForeign("),
-                src.indexOf("public static <T> T callOnMain("));
-        assertTrue(isForeign.contains("RegionScheduler.isActive()") && isForeign.contains("server.isRunning()"),
-                "nothing is handed over while islands are off or the server starts or stops");
-        assertTrue(isForeign.contains("instanceof RegionWorkerThread")
-                        && isForeign.contains("RegionalPlayerEntityTicksV2.isPhysicalServerThread(server)"),
-                "region workers and the server thread keep their own rules");
-        String call = src.substring(src.indexOf("public static <T> T callOnMain("));
-        assertTrue(call.contains("server.submit(body)") && call.contains("done.get(WAIT_SECONDS, TimeUnit.SECONDS)"),
-                "the caller waits, bounded, for the server thread");
-        assertTrue(call.contains("catch (ExecutionException failed)") && call.contains("throw re;"),
-                "a failure of the body reaches the caller as in vanilla");
-    }
 }
