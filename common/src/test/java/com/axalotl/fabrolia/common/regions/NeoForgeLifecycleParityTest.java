@@ -27,9 +27,13 @@ final class NeoForgeLifecycleParityTest {
                 && stop.contains("ParallelProcessor.stopServerRuntime();"));
         assertTrue(stop.indexOf("ServerLifecycleHooks;handleServerStopping(") < stop.indexOf("method = \"stopServer\""),
                 "the islands end before the mods hear of the stop");
-        String fabric = TestSources.repoSource("fabric/src/main/java/com/axalotl/fabrolia/fabric/FabroliaFabric.java");
-        assertTrue(fabric.contains("SERVER_STOPPING.addPhaseOrdering(beforeOtherMods, Event.DEFAULT_PHASE);")
-                && fabric.contains("SERVER_STOPPING.register(beforeOtherMods, "), "and on Fabric as well");
+        String fabric = TestSources.repoSource("fabric/src/main/java/com/axalotl/fabrolia/fabric/mixin/server/ServerStopRuntimeMixin.java");
+        assertTrue(fabric.contains("@Mixin(value = MinecraftServer.class, priority = 500)")
+                && fabric.contains("@Inject(method = \"stopServer\", at = @At(\"HEAD\"))")
+                && fabric.contains("ParallelProcessor.stopServerRuntime();"),
+                "and on Fabric as well: ahead of Fabric API's mixin of the default priority, which calls the event");
+        assertTrue(TestSources.repoSource("fabric/src/main/resources/fabrolia.fabric.mixins.json")
+                .contains("\"server.ServerStopRuntimeMixin\""));
         assertTrue(TestSources.repoSource("neoforge/src/main/resources/fabrolia.neoforge.mixins.json")
                 .contains("\"server.ServerStopRuntimeMixin\""));
 

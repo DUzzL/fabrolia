@@ -10,6 +10,7 @@
     "balm.BalmLevelMixin",
     "event.ArrayBackedEventMixin",
     "server.ServerLevelSleepClockMixin",
+    "server.ServerStopRuntimeMixin",
     "server.ServerWatchdogMixin"
   ],
   "client": [

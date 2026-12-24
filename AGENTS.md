@@ -376,7 +376,7 @@ Commands are registered in `FabroliaCommand.register` (bare `/fabrolia` and `hel
 | Island merge/split surprises | `IslandRegistry.applyRebuildCells` (survivor rules), `RegionizedServer.rebuildIslandsBody`, `regions debug islandsummary` |
 | A config key | `C/config/FabroliaConfig.java` (static field, read directly). The file is `config/fabrolia.toml`, written by the loader's `FabroliaConfig` (Fabric: flat `ENTRIES`; NeoForge: `ModConfigSpec`). Runtime: `/fabrolia config`. Only the 11 keys of the README table are persisted; internal levers (`regionEventScheduler`, `fabroliaRedstoneCrossRegionGuard`) are static fields without a file key that only tests change. |
 | A `/fabrolia ...` command | `C/commands/FabroliaCommand.java` → `RegionCommand`, `StatsCommand`, `ConfigCommand`, `FunctionsCommand`. Permissions: `C/platform/PlatformPermission.java`. |
-| Startup / shutdown order | `FabroliaFabric.onInitialize` / `FabroliaNeoForge`: `ParallelProcessor.setupThreadPool`, `RegionScheduler.start`, `ParallelProcessor.stopServerRuntime`; after a failure `RegionScheduler.retireForFinalSave` and `StopAfterFailure` (§9) |
+| Startup / shutdown order | `FabroliaFabric.onInitialize` / `FabroliaNeoForge`: `ParallelProcessor.setupThreadPool`, `RegionScheduler.start`; `ServerStopRuntimeMixin` of each loader: `ParallelProcessor.stopServerRuntime`, ahead of every other mod's stop listener; after a failure `RegionScheduler.retireForFinalSave` and `StopAfterFailure` (§9) |
 | Something must run "on the owner" from outside | `C/api/FabroliaIslandApi.java` (`executeOnOwner`, `causalHandoff`), `CommandShards.enqueueIslandTask` |
 
 ## 9. Conventions for editing

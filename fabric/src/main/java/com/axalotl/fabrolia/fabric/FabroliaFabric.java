@@ -9,10 +9,8 @@ import com.axalotl.fabrolia.fabric.compat.BalmFreshBlockEntities;
 import com.axalotl.fabrolia.fabric.spawn.PerPlayerPlugin;
 import net.fabricmc.api.ModInitializer;
 import net.fabricmc.fabric.api.command.v2.CommandRegistrationCallback;
-import net.fabricmc.fabric.api.event.Event;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerChunkEvents;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents;
-import net.minecraft.resources.Identifier;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -56,16 +54,6 @@ public class FabroliaFabric extends FabroliaCommon implements ModInitializer {
                 (server, world) -> RegionScheduler.onLevelUnload(world));
 
         CommandRegistrationCallback.EVENT.register((dispatcher, _, _) -> FabroliaCommand.register(dispatcher));
-
-        // Ahead of every other mod: what a mod changes when the server stops must not meet an island that
-        // still runs its last tick.
-        Identifier beforeOtherMods = Identifier.fromNamespaceAndPath("fabrolia", "before_other_mods");
-        ServerLifecycleEvents.SERVER_STOPPING.addPhaseOrdering(beforeOtherMods, Event.DEFAULT_PHASE);
-        ServerLifecycleEvents.SERVER_STOPPING.register(beforeOtherMods, _ -> {
-            // Stop region scheduler FIRST so any in-flight cross-region tasks can drain
-            // before the fabrolia pool they may submit follow-up work to goes away.
-            ParallelProcessor.stopServerRuntime();
-        });
 
         LOGGER.info("Fabrolia Initialized Successfully!");
     }
