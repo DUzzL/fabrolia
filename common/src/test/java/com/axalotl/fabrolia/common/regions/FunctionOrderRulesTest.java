@@ -92,6 +92,23 @@ class FunctionOrderRulesTest {
         main(oneLine("execute as @a if block 0 64 0 stone if function p:f run say first", "setblock 0 64 0 dirt", "return 1"),
                 "p:t", "blocks");
         islands(oneLine("execute as @a if function p:f run say ready", "scoreboard players add @s asked 1", "return 1"), "p:t");
+        // One and the same condition runs for one player after the other, as a command does.
+        islands(oneLine("execute as @a if function p:f run say ready", "scoreboard players add #n asked 1", "return 1"), "p:t");
+        main(pack("p:t").function("p:t", "execute as @a if function p:f run function p:g")
+                .function("p:f", "execute if entity @s[tag=red] run setblock 0 64 0 red_wool", "return 1")
+                .function("p:g", "execute if block 0 64 0 red_wool run tag @s add won").plan(), "p:t", "blocks");
+    }
+
+    /** The usual check for an arrow that hit. A match depends on what it names, not on the whole entity. */
+    @Test
+    void aMatchedCompoundReadsWhatItNames() {
+        for (String match : new String[]{"inGround", "{inGround:1b}", "{Tags:[\"hit\"]}"}) {
+            FunctionPlan plan = pack("p:t", "p:o")
+                    .function("p:t", "execute as @e[type=arrow] if data entity @s " + match + " run kill @s")
+                    .function("p:o", "tag @a remove hit").plan();
+            if (match.contains("Tags")) main(plan, "p:t", "reads any tag, which is written by p:o");
+            else islands(plan, "p:t");
+        }
     }
 
     /** `tp @s` of an NPC does not move the player it looks at. */
@@ -109,6 +126,36 @@ class FunctionOrderRulesTest {
         main(oneLine(look, "tag @p add npc"), "p:t", "position of minecraft:player");
         main(oneLine("execute as @e[tag=!npc] at @s facing entity @p feet run tp @s ~ ~ ~ ~ ~"), "p:t", "position of");
         main(oneLine("execute as @e[tag=minion] unless entity @e[tag=boss] run kill @s"), "p:t", "existence of !minecraft:player");
+    }
+
+    /** Only the text of a macro tells which tags it gives, and to whom. */
+    @Test
+    void aPlayerMayGetATagFromAMacro() {
+        String look = "execute as @e[tag=npc] at @s facing entity @p feet run tp @s ~ ~ ~ ~ ~", moves = "position of minecraft:player";
+        for (String line : new String[]{"$tag $(who) add npc", "$tag @s add $(what)", "$$(anything)", "$execute as @a run $(anything)",
+                "$execute as $(who) run tag @s add npc", "$tag @a[tag=$(a)] add npc"}) {
+            main(oneLine(look, line), "p:t", moves);
+        }
+        for (String line : new String[]{"$tag $(who) add other", "$tag $(who) remove npc", "$tag @e[type=pig,name=$(n)] add npc", "$say $(anything)"}) {
+            islands(oneLine(look, line), "p:t");
+        }
+        String[] calls = {"$say $(x)", "$execute as $(who) run function p:f", "$function p:$(name)", "$function $(any)", "$function #p:$(any)"};
+        for (String call : calls) {
+            FunctionPlan plan = pack("p:t").function("p:t", look).function("p:f", "tag @s add npc").function("p:m", call)
+                    .function("p:new", "execute as @e[type=villager,tag=!npc] run function p:f").plan();
+            if (call.equals(calls[0])) islands(plan, "p:t");
+            else main(plan, "p:t", moves);
+        }
+        islands(pack("p:t").function("p:t", look).function("p:f", "$tag @s add $(what)")
+                .function("p:new", "execute as @e[type=villager,tag=!npc] run function p:f {what:npc}").plan(), "p:t");
+    }
+
+    /** Nothing but each other calls them: a player starts one of them by hand. */
+    @Test
+    void aPlayerMayGetATagFromFunctionsThatCallEachOther() {
+        main(pack("p:t").function("p:t", "execute as @e[tag=npc] at @s facing entity @p feet run tp @s ~ ~ ~ ~ ~")
+                .function("p:a", "tag @s add npc", "function p:b").function("p:b", "function p:a").plan(), "p:t",
+                "position of minecraft:player");
     }
 
     /** The merged data may bring tags and a team along. */

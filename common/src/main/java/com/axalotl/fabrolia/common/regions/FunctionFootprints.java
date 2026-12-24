@@ -26,6 +26,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.function.Supplier;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 import static com.axalotl.fabrolia.common.regions.FunctionFootprint.*;
 
@@ -56,6 +59,13 @@ final class FunctionFootprints {
         final Set<Call> calls = new LinkedHashSet<>();
     }
 
+    /** In the text of a macro: a tag for somebody, a call, a command that is a variable itself, another {@code @s}. */
+    private static final Pattern MACRO_TAG = Pattern.compile("\\btag (.+?) add (\\S+)"),
+            MACRO_CALL = Pattern.compile("\\bfunction (\\S+)"),
+            MACRO_COMMAND = Pattern.compile("^\\$\\$\\(|\\brun \\$\\("),
+            MACRO_SELF = Pattern.compile("\\b(as|on|summon) "),
+            OF_MOBS = Pattern.compile("\\btype=(?!!|#|\\$|(minecraft:)?player\\b)");
+
     private final FunctionPlanner.Sources sources;
     private final Map<Call, Own> known = new HashMap<>();
     private Set<Key> scratch;
@@ -71,46 +81,64 @@ final class FunctionFootprints {
         return withCalls(own);
     }
 
-    /** One root line in two parts, and both together. */
-    record RootLine(FunctionFootprint conditions, FunctionFootprint command, FunctionFootprint whole) {
+    /** The conditions of one root line, its command, and all together. */
+    record RootLine(List<FunctionFootprint> conditions, FunctionFootprint command, FunctionFootprint whole) {
         private static final Key BLOCK = new Key(BLOCKS, ANY);
 
         /**
-         * Vanilla takes the conditions for all entities before it runs the command for the first of them. An island
-         * that comes later must not find what the command has changed already.
+         * Vanilla takes one condition after the other for all entities, and then runs the command for the first of
+         * them. An island that comes later must not find what a later part has changed already. A condition can change
+         * something as well: a called function, a summon. What one and the same part does for several entities hangs on
+         * their order alone.
          *
          * @return what stands against running the line island by island, or null
          */
         String dependsOnItself(Set<Key> scratch) {
             // The blocks beside an entity are not those at a fixed place, and code nobody can look into says nothing.
-            if (conditions.farReads.contains(BLOCK)
-                    && (command.farWrites.contains(BLOCK) || conditions.farWrites.contains(BLOCK))) {
-                return "it changes blocks that its conditions read";
-            }
             Set<Key> ignored = new HashSet<>(scratch);
             ignored.add(BLOCK);
             ignored.add(Key.EVERYTHING);
-            String why = conditions.farDependsOn(command, ignored);
-            if (why != null) return "its condition " + why + " its command";
-            why = command.farDependsOn(conditions, ignored);
-            if (why != null) return "its command " + why + " its condition";
-            // A called function and a summon change something too, and the next stage runs after they ran for all.
-            why = conditions.farDependsOn(conditions, ignored);
-            return why == null ? null : "its condition " + why + " its conditions";
+            for (int i = 0; i < conditions.size(); i++) {
+                FunctionFootprint condition = conditions.get(i);
+                if (sameBlocks(condition, command)) return "it changes blocks that both its condition and its command use";
+                String why = condition.farDependsOn(command, ignored);
+                if (why != null) return "its condition " + why + " its command";
+                why = command.farDependsOn(condition, ignored);
+                if (why != null) return "its command " + why + " its condition";
+                for (FunctionFootprint later : conditions.subList(i + 1, conditions.size())) {
+                    if (sameBlocks(condition, later)) return "it changes blocks that two of its conditions use";
+                    why = later.farDependsOn(condition, ignored);
+                    if (why == null) why = condition.farDependsOn(later, ignored);
+                    if (why != null) return "its condition " + why + " its conditions";
+                }
+            }
+            return null;
+        }
+
+        private static boolean sameBlocks(FunctionFootprint a, FunctionFootprint b) {
+            boolean changes = a.farWrites.contains(BLOCK), others = b.farWrites.contains(BLOCK);
+            return changes && (others || b.farReads.contains(BLOCK)) || others && a.farReads.contains(BLOCK);
         }
     }
 
     /** One root line, run for the entities its stage {@code fanOut} selects. */
     RootLine of(FunctionIR.Line line, int fanOut) {
-        Own conditions = new Own(), command = new Own();
+        List<Own> conditions = new ArrayList<>();
+        Supplier<Own> condition = () -> {
+            conditions.add(new Own());
+            return conditions.getLast();
+        };
+        Own command = new Own();
         List<FunctionIR.Stage> stages = line.stages();
         Place place = Place.MAIN;
-        for (int i = 0; i < fanOut; i++) place = modifier(stages.get(i), place, conditions);
+        for (int i = 0; i < fanOut; i++) place = modifier(stages.get(i), place, condition.get());
         // The entity itself is what the head runs the line for.
-        Place entity = select(stages.get(fanOut).arg("targets").text(), new Place(ANY, true, true), conditions.touched, true);
-        stages(stages, fanOut + 1, new Place(entity.type, true, false), conditions, command);
-        FunctionFootprint first = withCalls(conditions), second = withCalls(command), whole = new FunctionFootprint();
-        whole.addAll(first);
+        Place entity = select(stages.get(fanOut).arg("targets").text(), new Place(ANY, true, true), condition.get().touched, true);
+        stages(stages, fanOut + 1, new Place(entity.type, true, false), condition, command);
+        List<FunctionFootprint> first = new ArrayList<>();
+        for (Own own : conditions) first.add(withCalls(own));
+        FunctionFootprint second = withCalls(command), whole = new FunctionFootprint();
+        first.forEach(whole::addAll);
         whole.addAll(second);
         return new RootLine(first, second, whole);
     }
@@ -131,15 +159,42 @@ final class FunctionFootprints {
     private Own own(Call call) {
         Own own = known.get(call);
         if (own != null) return own;
-        own = new Own();
+        Own one = new Own();
         FunctionIR.Function ir = sources.ir(call.function);
         if (ir == null || ir.macro()) {
-            own.touched.everything();
+            one.touched.everything();
+            if (ir != null && given != null) macro(ir.text(), call.place, one);
         } else {
-            for (FunctionIR.Line line : ir.lines()) stages(line.stages(), 0, call.place, own, own);
+            for (FunctionIR.Line line : ir.lines()) stages(line.stages(), 0, call.place, () -> one, one);
         }
-        known.put(call, own);
-        return own;
+        known.put(call, one);
+        reached.add(call.function);
+        return one;
+    }
+
+    /** What the text of a macro tells about the tags that it gives to players, and the functions that it calls. */
+    private void macro(List<String> text, Place at, Own own) {
+        for (String line : text) {
+            boolean same = !MACRO_SELF.matcher(line).find();
+            if (MACRO_COMMAND.matcher(line).find()) given.add(ANY);
+            Matcher tag = MACRO_TAG.matcher(line);
+            if (tag.find() && (same && tag.group(1).startsWith("@s") ? at.type.equals(ANY) || at.type.equals(PLAYER)
+                    : !OF_MOBS.matcher(tag.group(1)).find())) {
+                given.add(tag.group(2).contains("$(") ? ANY : tag.group(2));
+            }
+            for (Matcher call = MACRO_CALL.matcher(line); call.find(); ) {
+                String name = call.group(1);
+                int open = name.indexOf("$(");
+                if (open < 0) {
+                    call(name, same ? at : Place.MAIN, own);
+                    continue;
+                }
+                String known = name.startsWith("#") || name.lastIndexOf(':', open) < 0 ? "" : name.substring(0, open);
+                for (Identifier id : sources.functionIds()) {
+                    if (id.toString().startsWith(known)) own.calls.add(new Call(id, same ? at : Place.MAIN));
+                }
+            }
+        }
     }
 
     // ------------------------------------------------------------------
@@ -242,7 +297,7 @@ final class FunctionFootprints {
 
         Step(FunctionIR.Line line, FunctionFootprints footprints) {
             Own own = new Own();
-            footprints.stages(line.stages(), 0, Place.MAIN, own, own);
+            footprints.stages(line.stages(), 0, Place.MAIN, () -> own, own);
             for (Key key : own.touched.reads) if (key.family().equals(FAKE)) reads.add(key);
             for (Key key : own.touched.writes) if (key.family().equals(FAKE)) writes.add(key);
             for (Call call : own.calls) calls.add(call.function);
@@ -294,14 +349,15 @@ final class FunctionFootprints {
     // Stages
     // ------------------------------------------------------------------
 
-    private void stages(List<FunctionIR.Stage> stages, int from, Place place, Own conditions, Own command) {
+    /** {@code condition}: what the next stage before the command goes to. */
+    private void stages(List<FunctionIR.Stage> stages, int from, Place place, Supplier<Own> condition, Own command) {
         String alias = null;
         for (int i = from; i < stages.size(); i++) {
             FunctionIR.Stage stage = stages.get(i);
             if (stage.executable()) command(alias == null ? stage.head() : alias, stage, place, command);
             else if (ALIASES.contains(stage.head())) alias = stage.head();
             // The result is stored when the command has run.
-            else place = modifier(stage, place, stage.head().equals("store") ? command : conditions);
+            else place = modifier(stage, place, stage.head().equals("store") ? command : condition.get());
         }
     }
 
@@ -367,7 +423,12 @@ final class FunctionFootprints {
                 if (s.arg("source") != null) score(s.arg("source"), s.arg("sourceObjective"), at, f, true, false);
             }
             case "predicate" -> predicate(textOf(s.arg("predicate")), at, f);
-            case "data" -> data(lits.size() > 2 ? lits.get(2) : "", s, "source", "path", at, f, false);
+            case "data" -> {
+                String type = lits.size() > 2 ? lits.get(2) : "";
+                // It hangs on what the path names alone, even where that has to match the whole entity.
+                if (type.equals("entity")) nbt(textOf(s.arg("path")), select(s.arg("source"), at, f), f, false);
+                else data(type, s, "source", "path", at, f, false);
+            }
             case "items", "slots" -> {
                 if (s.hasLiteral("block")) {
                     f.read(near(s.arg("source"), at), BLOCKS, ANY);
@@ -570,7 +631,7 @@ final class FunctionFootprints {
         }
     }
 
-    /** {@code storage}, {@code entity} or {@code block} data, as {@code data}, {@code if data} and {@code store} name it. */
+    /** {@code storage}, {@code entity} or {@code block} data, as {@code data} and {@code store} name it. */
     private void data(String type, FunctionIR.Stage s, String target, String path, Place at, FunctionFootprint f,
                       boolean write) {
         switch (type) {
@@ -708,7 +769,7 @@ final class FunctionFootprints {
 
     /** Packs mark their mobs and markers by a tag and often leave the type out of the selector. */
     private boolean hasMobTag(FunctionSelectorOptions options) {
-        if (given != null) return false;
+        if (given != null || playerTags().contains(ANY)) return false;
         for (FunctionSelectorOptions.Option o : options.all("tag")) {
             String tag = FunctionSelectorOptions.unquote(o.value());
             if (!o.negated() && !tag.isEmpty() && !playerTags().contains(tag)) return true;
@@ -718,9 +779,10 @@ final class FunctionFootprints {
 
     /** What a walk through all functions collects for {@link #playerTags}; null in any other use. */
     private Set<String> given;
+    private final Set<Identifier> reached = new HashSet<>();
     private Set<String> playerTags;
 
-    /** The tags that some function may give to a player. */
+    /** The tags that some function may give to a player; {@code *}: any. */
     private Set<String> playerTags() {
         if (playerTags != null) return playerTags;
         FunctionFootprints calls = new FunctionFootprints(sources), walk = new FunctionFootprints(sources);
@@ -738,6 +800,13 @@ final class FunctionFootprints {
             if (!called.contains(id) || startedByItself(id)) starts.calls.add(new Call(id, Place.MAIN));
         }
         walk.withCalls(starts);
+        // Functions that only call each other start with one of them.
+        for (Identifier id : sources.functionIds()) {
+            if (walk.reached.contains(id)) continue;
+            Own start = new Own();
+            start.calls.add(new Call(id, Place.MAIN));
+            walk.withCalls(start);
+        }
         return playerTags = walk.given;
     }
 

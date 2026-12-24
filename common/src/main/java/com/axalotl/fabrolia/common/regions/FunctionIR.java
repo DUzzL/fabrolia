@@ -70,8 +70,15 @@ public final class FunctionIR {
     /** One command entry: its 1-based source line, text and stages. */
     public record Line(int sourceLine, String text, List<Stage> stages) {}
 
-    /** {@code macro} functions keep no lines: they are never analyzable. */
-    public record Function(Identifier id, boolean macro, List<Line> lines) {}
+    /**
+     * {@code macro} functions keep no lines: they are never analyzable. Their {@code text}, one entry per command, is
+     * good for hints only; it is empty for all others.
+     */
+    public record Function(Identifier id, boolean macro, List<Line> lines, List<String> text) {
+        public Function(Identifier id, boolean macro, List<Line> lines) {
+            this(id, macro, lines, List.of());
+        }
+    }
 
     /** The exact parsed chain of one plain-text entry. */
     @SuppressWarnings("unchecked")
@@ -84,7 +91,9 @@ public final class FunctionIR {
 
     public static Function of(Identifier id, CommandFunction<?> function, List<String> sourceLines) {
         if (!(function instanceof PlainTextFunction<?> plain)) {
-            return new Function(id, true, List.of());
+            ArrayList<String> text = new ArrayList<>();
+            entries(sourceLines, (line, number) -> text.add(line));
+            return new Function(id, true, List.of(), List.copyOf(text));
         }
         int[] lineNumbers = entryLineNumbers(sourceLines);
         List<? extends UnboundEntryAction<?>> entries = plain.entries();
@@ -155,14 +164,19 @@ public final class FunctionIR {
         return new Stage(List.copyOf(nodes), ctx.isForked(), executable);
     }
 
+    /** 1-based source line of each command entry. */
+    static int[] entryLineNumbers(List<String> sourceLines) {
+        java.util.stream.IntStream.Builder out = java.util.stream.IntStream.builder();
+        entries(sourceLines, (line, number) -> out.add(number));
+        return out.build().toArray();
+    }
+
     /**
-     * 1-based source line of each command entry, mirroring
+     * Text and 1-based source line of each command entry, mirroring
      * {@code CommandFunction.fromLines}: blank and {@code #} lines produce no
      * entry; a trailing backslash joins the next line into the same entry.
      */
-    static int[] entryLineNumbers(List<String> sourceLines) {
-        int[] out = new int[sourceLines.size()];
-        int n = 0;
+    private static void entries(List<String> sourceLines, java.util.function.ObjIntConsumer<String> entry) {
         for (int i = 0; i < sourceLines.size(); i++) {
             int lineNumber = i + 1;
             String line = sourceLines.get(i).trim();
@@ -170,9 +184,8 @@ public final class FunctionIR {
                 line = line.substring(0, line.length() - 1) + sourceLines.get(++i).trim();
             }
             if (line.isEmpty() || line.charAt(0) == '#') continue;
-            out[n++] = lineNumber;
+            entry.accept(line, lineNumber);
         }
-        return java.util.Arrays.copyOf(out, n);
     }
 
     /** Typed selector of an argument node, or null. */
