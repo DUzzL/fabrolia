@@ -2,5 +2,5 @@
   "required": true,
   "package": "com.axalotl.fabrolia.modcheck.mixin",
   "compatibilityLevel": "JAVA_25",
-  "client": ["ConfirmScreenAccessor", "CreateWorldScreenInvoker", "PromotionReadMixin"]
+  "client": ["ConfirmScreenAccessor", "CreateWorldScreenInvoker", "PromotionReadMixin", "VillagerAiProbeMixin"]
 }

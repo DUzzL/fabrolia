@@ -21,6 +21,7 @@ jobs:
           - minecraft: '26.4.1'
             api: '0.170.0+26.4.1'
             lithium: 'mc26.4-0.27.1'
+            sensor_jvm: '-PtestWithVector'
     env:
       ORG_GRADLE_PROJECT_minecraft_version: ${{ matrix.minecraft }}
       ORG_GRADLE_PROJECT_fabric_version: ${{ matrix.api }}
@@ -34,15 +35,23 @@ jobs:
           distribution: temurin
           java-version: '25'
       - uses: gradle/actions/setup-gradle@v4
-      - name: Compare path scores, POI order and invalidation against vanilla
+      - name: Check crowd ordering, path scores, POI order and invalidation
         run: |
-          ./gradlew :common:test --stacktrace \
+          ./gradlew :common:test --stacktrace ${{ matrix.sensor_jvm }} \
+            --tests '*regions.crowd.*' --tests '*CrowdEffectJournalTest' --tests '*SharedReadMixinsTest' \
+            --tests '*CrowdPartnerTest' --tests '*FastBitRadixSortTest' --tests '*DenseDistanceOrderTest' \
+            --tests '*SmallMembershipSetTest' --tests '*ClassInstanceMultiMapViewTest' \
+            --tests '*SelectorAbsenceTest' --tests '*TrackerSnapshotsTest' \
+            --tests '*mixin.entity.sensor.*' \
+            --tests '*StructureDataFixIsolationTest' \
+            --tests '*IslandEntityPhaseScopeTest' --tests '*NavStopRoutingTest' \
+            --tests '*SynchronisePluginNavExemptionTest' --tests '*RegionWorkerPoolSchedulerTest.*Crowd*' \
+            --tests '*RegionWorkerPoolSchedulerTest.crowd*' \
             --tests '*PathCalculationTest' --tests '*PathTypeSlotsTest' \
             --tests '*FlatWalkTest' --tests '*SealedPathTest' \
             --tests '*BrainFlatBehaviorTest' --tests '*GateBehaviorMixinTest' \
             --tests '*HardColliderIndexTest' --tests '*LithiumAiTaskCancellationTest' \
             --tests '*PoiChunkLoadFenceTest' --tests '*PoiTakeTicketAtomicityTest' \
-            --tests '*IslandEntityPhaseScopeTest.trackerPagesUseTheSampledIslandModeAndFallBackOnTheOwner' \
             --tests '*RegionWorkerPoolSchedulerTest.pureCalculation*' \
             --tests '*StatsRecordingTest' --tests '*ServerClockIsolationTest' \
             --tests '*PlayerTickOrderTest' --tests '*TransferredLateHandoffRaceTest' \

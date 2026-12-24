@@ -68,7 +68,10 @@ public final class ModCheck implements ClientModInitializer {
     private static final int CHUNK_RADIUS = 2;
     /** Beyond the largest vanilla view distance, so the client must drop the home chunks. */
     private static final int AWAY_CHUNKS = 40;
-    private static final int VILLAGERS = 4;
+    private static final boolean CROWD = Boolean.getBoolean("fabrolia.crowd.verify");
+    private static final int VILLAGERS = CROWD ? 128 : 4;
+    public static volatile boolean observedHelperAi;
+    public static volatile boolean observedAnimalAi;
     private static final String VILLAGER_TAG = "fabrolia_modcheck";
 
     // The circuit inside the box, west to east: source, repeater, wires, lamp. It crosses a chunk border.
@@ -243,11 +246,22 @@ public final class ModCheck implements ClientModInitializer {
                 run(server, "fill " + at(o, -6, -1, -6) + " " + at(o, 6, 4, 6) + " minecraft:glass hollow");
                 run(server, "fill " + at(o, -6, -1, -6) + " " + at(o, 6, -1, 6) + " minecraft:smooth_stone");
                 teleport(server, player, 0);
+                BlockPos pen = CROWD ? o.above(7) : o;
+                if (CROWD) {
+                    // Groups of four in contact, separated enough to admit independent AI turns.
+                    run(server, "fill " + at(pen, -15, -1, -7) + " " + at(pen, 16, 4, 8) + " minecraft:glass hollow");
+                }
                 for (int i = 0; i < VILLAGERS; i++) {
-                    double x = o.getX() + 3.4 + 0.2 * (i & 1);
-                    double z = o.getZ() + 3.4 + 0.2 * (i >> 1);
-                    run(server, "summon minecraft:villager " + x + " " + o.getY() + " " + z
+                    int group = i / 4;
+                    double x = pen.getX() + (CROWD ? (group % 8) * 4 - 14 : 3) + 0.4 + 0.2 * (i & 1);
+                    double z = pen.getZ() + (CROWD ? (group / 8) * 4 - 6 : 3) + 0.4 + 0.2 * ((i >> 1) & 1);
+                    run(server, "summon minecraft:villager " + x + " " + pen.getY() + " " + z
                             + " {Tags:[\"" + VILLAGER_TAG + "\"]}");
+                    if (CROWD && (i & 1) == 0) {
+                        String species = (i & 2) == 0 ? "cow" : "pig";
+                        run(server, "summon minecraft:" + species + " " + (x + 0.3) + " " + pen.getY() + " " + z
+                                + " {Tags:[\"" + VILLAGER_TAG + "\"]}");
+                    }
                 }
                 run(server, "setblock " + at(o, WIRE_X + WIRES, 0, CIRCUIT_Z) + " minecraft:redstone_lamp");
                 for (int i = 0; i < WIRES; i++) {
@@ -439,8 +453,12 @@ public final class ModCheck implements ClientModInitializer {
             }
             case RETURN -> {
                 if (atHome(chunk) && circuitIs(level, false) && villagersTick(level, server)) {
-                    result = "{\"clientTicks\": %d, \"serverTicks\": %d, \"attachment\": true, \"villagers\": %d}\n"
-                            .formatted(clientTicks, server.ticks(), server.villagers());
+                    if (CROWD && (!observedHelperAi || !observedAnimalAi)) {
+                        fail(client, "Crowd helper AI missing: villagers=" + observedHelperAi + ", animals=" + observedAnimalAi);
+                        return;
+                    }
+                    result = "{\"clientTicks\": %d, \"serverTicks\": %d, \"attachment\": true, \"villagers\": %d, \"helperAI\": %b, \"animalAI\": %b}\n"
+                            .formatted(clientTicks, server.ticks(), server.villagers(), observedHelperAi, observedAnimalAi);
                     LOGGER.info("All stages passed, stopping: {}", result.strip());
                     stage = Stage.DONE;
                     client.stop();
