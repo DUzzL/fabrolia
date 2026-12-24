@@ -926,8 +926,7 @@ public final class TemporalControl {
             }
             if (e.island.mainInterest()
                     || e.rs.mainClaimsFenceActive()
-                    || e.island.unitClaim.get()
-                    || e.island.submitQueued.get()) {
+                    || e.island.unitInFlight()) {
                 // A MAIN_SYNC service request whose island sits idle (its last
                 // unit ended before the request, or a short non-unit hold made
                 // Main's double check miss it): nobody else wakes an idle Main.

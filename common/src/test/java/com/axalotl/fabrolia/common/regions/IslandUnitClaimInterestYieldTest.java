@@ -5,6 +5,7 @@ import net.minecraft.server.Bootstrap;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.unsafe;
@@ -53,6 +54,34 @@ class IslandUnitClaimInterestYieldTest {
         assertThrows(IllegalStateException.class, island::withdrawClaimInterest,
                 "an unmatched withdrawal is a bug, not a silent negative count");
         assertFalse(island.mainInterest());
+    }
+
+    /** The unit takes the claim before it gives the queue flag back; a reader in between must not find it idle. */
+    @Test
+    void aStartingUnitIsAlwaysInFlight() throws Exception {
+        IslandRegistry.PIsland island = new IslandRegistry.PIsland(45L, 0L);
+        assertFalse(island.unitInFlight());
+        AtomicInteger round = new AtomicInteger(), started = new AtomicInteger();
+        int rounds = 300_000;
+        Thread unit = new Thread(() -> {
+            for (int i = 1; i <= rounds; i++) {
+                while (round.get() < i) Thread.onSpinWait();
+                island.unitClaim.set(true);
+                island.submitQueued.set(false);
+                started.set(i);
+            }
+        }, "unit");
+        unit.setDaemon(true);
+        unit.start();
+        int idle = 0;
+        for (int i = 1; i <= rounds; i++) {
+            island.submitQueued.set(true);
+            island.unitClaim.set(false);
+            round.set(i);
+            while (started.get() < i) if (!island.unitInFlight()) idle++;
+        }
+        unit.join(10_000L);
+        assertEquals(0, idle);
     }
 
     private static void assertYieldsWithNoBody(IslandRegistry.PIsland island) throws Exception {

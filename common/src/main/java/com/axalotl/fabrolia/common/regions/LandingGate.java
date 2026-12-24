@@ -1164,8 +1164,7 @@ public final class LandingGate {
                     long next = island.nextDeadlineNanos;
                     // FIX11 c3 (A): an island whose next unit waits for Main's tick cannot start
                     // before Main lands (Main publishes after it): complete against the boundary.
-                    if (!fenced && MainClock.holds(island) && !island.unitClaim.get()
-                            && !island.submitQueued.get()) {
+                    if (!fenced && MainClock.holds(island) && !island.unitInFlight()) {
                         out.add(COMPLETE);
                         continue;
                     }
@@ -1180,7 +1179,7 @@ public final class LandingGate {
                         out.add(cls);
                         continue;
                     }
-                    boolean running = island.unitClaim.get() || island.submitQueued.get();
+                    boolean running = island.unitInFlight();
                     // Main itself keeps such an island from running: the fence takes it as it is.
                     // Routed-command waiters are drained by waitStep() so their unit completes
                     // cleanly before Main takes the fence. An island held for Main's pending

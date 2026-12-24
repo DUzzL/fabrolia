@@ -526,7 +526,7 @@ public final class MainClock {
             for (IslandRegistry.PIsland island : rs.islandRegistry.identitySnapshot()) {
                 if (trails(island.logicalTick, island.paceCostNanos, tick, period)
                         && !skipsHeldByMain(island.statusClaimWanted || heldForRebuild(rs, island),
-                                island.unitClaim.get() || island.submitQueued.get())
+                                island.unitInFlight())
                         && keepsPace(rs, island)) {
                     return true;
                 }

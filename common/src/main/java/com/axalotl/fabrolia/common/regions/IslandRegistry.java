@@ -515,6 +515,13 @@ public final class IslandRegistry {
          *  barrier wait, or while Main holds the island quiesced. */
         public final java.util.concurrent.atomic.AtomicBoolean unitClaim =
                 new java.util.concurrent.atomic.AtomicBoolean();
+        /**
+         * A unit is queued or runs, or somebody else holds the claim. The queue flag comes first: a unit that starts
+         * takes the claim before it gives that flag back, so a look at the claim first can miss it in both places.
+         */
+        boolean unitInFlight() {
+            return submitQueued.get() || unitClaim.get();
+        }
         final IslandWorkContext executionContext = new IslandWorkContext();
         final AfterIslandTick afterTick = new AfterIslandTick();
         /** Non-Main claim admission for one autonomous unit/body. */

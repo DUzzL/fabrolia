@@ -128,7 +128,7 @@ class MainClockCatchUpTest {
         assertTrue(islands.contains("trails(island.logicalTick, island.paceCostNanos, tick, period)\n"
                         + "                        && !skipsHeldByMain(island.statusClaimWanted || heldForRebuild(rs, "
                         + "island),\n"
-                        + "                                island.unitClaim.get() || island.submitQueued.get())\n"
+                        + "                                island.unitInFlight())\n"
                         + "                        && keepsPace(rs, island)"),
                 "the cheap fields first, then the islands only Main can release (its entity-status claim, its "
                         + "pending rebuild) while no unit of them is in flight (the landing scan's running test), "
