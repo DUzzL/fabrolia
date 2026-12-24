@@ -211,6 +211,90 @@ final class TimerClocksTest {
         assertEquals(1600L, deferred.stamp - ahead.logicalTick, "the old deferred conversion held it");
     }
 
+    /** A mob: anger is saved, the throttle of its path is not. */
+    private static final class Mob extends OneTimer {
+        long pathRecompute;
+
+        Mob(IslandRegistry.PIsland basis, long anger, long pathRecompute) {
+            super(basis, anger, 0L);
+            this.pathRecompute = pathRecompute;
+        }
+
+        @Override public void fabrolia$shiftTimers(long delta, boolean clamp) {
+            super.fabrolia$shiftTimers(delta, clamp);
+            pathRecompute = TimerClocks.shift(pathRecompute, delta, TimerClocks.NO_SENTINEL, clamp);
+        }
+    }
+
+    /** Item fuzz, seed 4: a chunk with a mob that a function edits. The gap was taken off its path throttle, and off
+     *  the end of a running behaviour, with every edit. */
+    @Test
+    void aDataWriteLeavesTheTimersAloneThatAreNotSaved() {
+        for (long gap : new long[] {60L, 1L, -400L}) {
+            long wall = 50_000L;
+            IslandRegistry.PIsland island = island(1, wall - gap);
+            Mob mob = new Mob(island, island.logicalTick + 600L, island.logicalTick - 7L);
+            for (int write = 0; write < 20; write++) {
+                long read = save(mob, wall);
+                TimerClocks.load(mob, mob.basis, wall, null, args -> {
+                    assertEquals(1, args.length);
+                    assertNull(mob.basis, "what the load leaves alone is in W as well");
+                    mob.stamp = read;
+                    return null;
+                });
+            }
+            assertSame(island, mob.basis);
+            assertEquals(island.logicalTick + 600L, mob.stamp, "gap " + gap);
+            assertEquals(island.logicalTick - 7L, mob.pathRecompute, "gap " + gap);
+        }
+        // A chunk load, or an entity that is not in the level yet: the values stay in W.
+        Mob loaded = new Mob(island(1, 100L), 700L, 100L);
+        TimerClocks.load(loaded, null, 0L, null, args -> null);
+        assertNull(loaded.basis);
+        assertEquals(700L, loaded.stamp);
+    }
+
+    /** Which of the two threads has begun the tick already must not decide over a timer. */
+    @Test
+    void anIslandThatIsOnlyLateStampsTheTickOfTheWorld() {
+        long wall = 10_000L;
+        for (int behind = 0; behind < MainClock.OVERLOAD_LAG; behind++) {
+            IslandRegistry.PIsland late = island(1, wall - behind);
+            assertEquals(0L, TimerClocks.toWallForSave(late, wall), "behind " + behind);
+            assertEquals(0L, TimerClocks.delta(null, late, wall), "behind " + behind);
+            assertEquals(0L, TimerClocks.delta(late, island(2, wall - 1L), wall), "behind " + behind);
+        }
+        IslandRegistry.PIsland inItsUnit = island(1, wall - 1L);
+        inItsUnit.domain.unitGameTime = wall;
+        assertEquals(0L, TimerClocks.delta(null, inItsUnit, wall));
+        assertEquals(0L, TimerClocks.delta(null, inItsUnit, wall + 1L), "Main has gone on to the next tick");
+        IslandRegistry.PIsland gone = island(3, wall - 1L);
+        gone.retiredWallTime = wall;
+        gone.retired = true;
+        assertEquals(0L, TimerClocks.delta(gone, null, wall + 300L));
+
+        IslandRegistry.PIsland overloaded = island(4, wall - MainClock.OVERLOAD_LAG);
+        assertEquals(MainClock.OVERLOAD_LAG, TimerClocks.toWallForSave(overloaded, wall));
+        assertEquals(-MainClock.OVERLOAD_LAG, TimerClocks.delta(null, overloaded, wall));
+        assertEquals(1L, TimerClocks.delta(null, island(5, wall + 1L), wall), "ahead: a clock of its own");
+    }
+
+    /** The scheduled ticks of the region move by the difference of the counters, and its timers with them. */
+    @Test
+    void aMergeMovesTimersAsItMovesScheduledTicks() {
+        long wall = 10_000L;
+        IslandRegistry.PIsland source = island(1, wall);
+        IslandRegistry.PIsland survivor = island(2, wall - 2L);
+        OneTimer timer = new OneTimer(source, wall + 40L, 0L);
+        TimerClocks.moveTo(timer, survivor, wall, true);
+        assertSame(survivor, timer.basis);
+        assertEquals(40L, timer.stamp - survivor.logicalTick);
+        // What Main made or loaded is in W: the island is only late.
+        OneTimer loaded = new OneTimer(null, wall + 40L, 0L);
+        TimerClocks.moveTo(loaded, survivor, wall, true);
+        assertEquals(wall + 40L, loaded.stamp);
+    }
+
     @Test
     void aBehindIslandStillSavesInWallTime() {
         IslandRegistry.PIsland behind = island(1, 9_790L);

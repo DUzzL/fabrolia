@@ -55,19 +55,13 @@ public abstract class EntityTimerClockMixin implements TimerClocks.Stamped {
         }
     }
 
-    /** Loaded values are in W, the clock saves use. An entity already in its
-     *  level (a {@code /data} write of a live entity; chunk loads and dimension
-     *  copies load before they are added) goes straight back to its clock
-     *  ({@link TimerClocks#reloadedInPlace}). */
-    @Inject(method = "load", at = @At("TAIL"))
-    private void fabrolia$loadedTimersAreWall(ValueInput input, CallbackInfo ci) {
-        IslandRegistry.PIsland previous = this.fabrolia$timerBasis;
-        this.fabrolia$timerBasis = null;
+    /** An entity already in its level is loaded again by a {@code /data} write; chunk loads and dimension copies
+     *  load before they are added. */
+    @WrapMethod(method = "load")
+    private void fabrolia$loadTimersInWall(ValueInput input, Operation<Void> original) {
         Entity self = (Entity) (Object) this;
-        if (previous != null && this.levelCallback != EntityInLevelCallback.NULL
-                && !(self instanceof Player) && self.level() instanceof ServerLevel level) {
-            TimerClocks.reloadedInPlace(this, previous, level);
-        }
+        TimerClocks.load(this, this.levelCallback != EntityInLevelCallback.NULL && !(self instanceof Player)
+                && self.level() instanceof ServerLevel level ? level : null, input, original);
     }
 
     @WrapMethod(method = "saveWithoutId")

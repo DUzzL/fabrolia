@@ -17,19 +17,12 @@ import org.spongepowered.asm.mixin.Mixin;
 @Mixin(TrialSpawnerBlockEntity.class)
 public abstract class TrialSpawnerBlockEntityTimerClockMixin {
 
-    /** A load leaves the timers in W ({@code TrialSpawnerTimerClockMixin}). A
-     *  spawner already in its level (a {@code /data} write; chunk loads set the
-     *  level afterwards) goes straight back to its clock
-     *  ({@link TimerClocks#reloadedInPlace}). */
+    /** A spawner already in its level is loaded again by a {@code /data} write; chunk loads set the level afterwards. */
     @WrapMethod(method = "loadAdditional")
-    private void fabrolia$reloadKeepsClock(ValueInput input, Operation<Void> original) {
+    private void fabrolia$loadTimersInWall(ValueInput input, Operation<Void> original) {
         TrialSpawnerBlockEntity self = (TrialSpawnerBlockEntity) (Object) this;
-        TimerClocks.Stamped spawner = (TimerClocks.Stamped) (Object) self.getTrialSpawner();
-        IslandRegistry.PIsland previous = spawner.fabrolia$timerBasis();
-        original.call(input);
-        if (self.getLevel() instanceof ServerLevel level) {
-            TimerClocks.reloadedInPlace(spawner, previous, level);
-        }
+        TimerClocks.load((TimerClocks.Stamped) (Object) self.getTrialSpawner(),
+                self.getLevel() instanceof ServerLevel level ? level : null, input, original);
     }
 
     @WrapMethod(method = "saveAdditional")

@@ -54,6 +54,7 @@ import net.minecraft.world.entity.animal.golem.CopperGolem;
 import net.minecraft.world.entity.npc.villager.Villager;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.level.block.entity.trialspawner.TrialSpawner;
+import net.minecraft.world.level.storage.ValueInput;
 import net.minecraft.world.level.storage.ValueOutput;
 
 /**
@@ -92,12 +93,13 @@ import net.minecraft.world.level.storage.ValueOutput;
  * </ul>
  * A shift keeps "remaining = stamp - now" exactly; unset sentinels never move,
  * and a shift into the past stops just above the sentinel (an expired timer
- * stays expired).
+ * stays expired). Nothing moves between W and an island that is only late: what
+ * it stamps is the tick of the world, as in vanilla ({@link #delta}).
  *
  * <p>Deviations (release notes): saves made before this fix hold island-clock
  * values, which load as W once (those timers end early once); an island-head
  * datapack that compares {@code /data} timers (W) with {@code time query
- * gametime} (island clock) is off by the gap; a retired island in a basis is read as its
+ * gametime} (island clock) is off by the gap of an overloaded island; a retired island in a basis is read as its
  * final L plus the wall time since it retired; an entity read by a neighbour
  * between a clock change and its own first tick there (outside a region
  * rebase) reads the old clock once. Goal, navigation and behaviour throttles
@@ -192,9 +194,21 @@ public final class TimerClocks {
         return VibrationDomains.domainNow(basis.logicalTick, basis.domain.unitGameTime);
     }
 
-    /** Ticks to add to a timer in {@code from} to express it in {@code to}. */
+    /**
+     * Ticks to add to a timer in {@code from} to express it in {@code to}. An island less than
+     * {@link MainClock#OVERLOAD_LAG} ticks behind W is only late: it runs the ticks it has missed one after the
+     * other, and what it stamps on the way is the tick that vanilla stamps. Its timers are in W as they are. The
+     * two counters differ by one all the time, for as long as only one of the threads has begun the tick; that
+     * difference added a tick to a timer, or not, with every change between them.
+     */
     static long delta(IslandRegistry.PIsland from, IslandRegistry.PIsland to, long wall) {
-        return from == to ? 0L : now(to, wall) - now(from, wall);
+        return from == to ? 0L : worldTime(to, wall) - worldTime(from, wall);
+    }
+
+    private static long worldTime(IslandRegistry.PIsland basis, long wall) {
+        long now = now(basis, wall);
+        long behind = wall - now;
+        return behind > 0L && behind < MainClock.OVERLOAD_LAG ? wall : now;
     }
 
     /** Move {@code s} onto the clock this thread reads. */
@@ -206,7 +220,15 @@ public final class TimerClocks {
     }
 
     static void moveTo(Stamped s, IslandRegistry.PIsland target, long wall) {
-        long d = delta(s.fabrolia$timerBasis(), target, wall);
+        moveTo(s, target, wall, false);
+    }
+
+    /** {@code merged}: beside the scheduled ticks of a region that goes from one island to another, by the same
+     *  difference of the two counters. */
+    static void moveTo(Stamped s, IslandRegistry.PIsland target, long wall, boolean merged) {
+        IslandRegistry.PIsland basis = s.fabrolia$timerBasis();
+        long d = merged && basis != null && target != null
+                ? now(target, wall) - now(basis, wall) : delta(basis, target, wall);
         if (d != 0L) s.fabrolia$shiftTimers(d, true);
         s.fabrolia$setTimerBasis(target);
     }
@@ -233,7 +255,7 @@ public final class TimerClocks {
 
     /** {@link #toWallForSave(Stamped, ServerLevel)} for a basis and the raw wall counter. */
     static long toWallForSave(IslandRegistry.PIsland basis, long wall) {
-        return basis == null ? 0L : wall - now(basis, wall);
+        return delta(basis, null, wall);
     }
 
     /** The owner (or claim holder) writes in W without changing the live clock basis. */
@@ -251,17 +273,31 @@ public final class TimerClocks {
     }
 
     /**
-     * A live entity or block entity loaded again in place ({@code /data merge},
-     * {@code modify}, {@code remove}: a read and a write in one command, under
-     * the command's claim, so at one reading of both clocks). The load left its
-     * timers in W; move them back to {@code previous} with the same readings the
-     * read used, so that writing back what was read is the identity. Leaving
+     * Loaded values are in W, the clock saves use. In a live level ({@code live}, else null) the entity or block
+     * entity is loaded again in place ({@code /data merge}, {@code modify}, {@code remove}: a read and a write in
+     * one command, under the command's claim, so at one reading of both clocks). Its timers go back to their clock
+     * at once, with the readings the read used, so that writing back what was read is the identity. Leaving
      * them in W until the next tick would convert them with a later W reading:
      * up to one tick per merge whenever the island ticks before Main does (a
      * datapack merging every tick would freeze the timer).
+     *
+     * <p>A load does not touch the timers that are never saved: the throttles of goals and paths, the end of a
+     * running behaviour. They go to W ahead of it and come back with the others. Before, they came back without
+     * having left: every {@code /data} command moved them by the gap, and a datapack that edits a mob every tick
+     * let its behaviours end early.
      */
-    public static void reloadedInPlace(Stamped s, IslandRegistry.PIsland previous, ServerLevel level) {
-        if (previous != null) moveTo(s, previous, IslandClock.wallTime(level));
+    public static void load(Stamped s, ServerLevel live, ValueInput input, Operation<Void> original) {
+        load(s, live == null ? null : s.fabrolia$timerBasis(), live == null ? 0L : IslandClock.wallTime(live),
+                input, original);
+    }
+
+    /** {@link #load(Stamped, ServerLevel, ValueInput, Operation)} for the clock to go back to and the raw wall counter. */
+    static void load(Stamped s, IslandRegistry.PIsland previous, long wall, ValueInput input,
+                     Operation<Void> original) {
+        if (previous != null) moveTo(s, null, wall);
+        original.call(input);
+        s.fabrolia$setTimerBasis(null);
+        if (previous != null) moveTo(s, previous, wall);
     }
 
     // ------------------------------------------------------------ rules
@@ -502,7 +538,7 @@ public final class TimerClocks {
                 section.getEntities().forEach(ea -> {
                     if (ea instanceof Entity e && !(e instanceof Player) && (Object) e instanceof Stamped s
                             && s.fabrolia$timerBasis() != target) {
-                        moveTo(s, target, wall);
+                        moveTo(s, target, wall, true);
                         moved[0]++;
                     }
                 });
@@ -520,7 +556,7 @@ public final class TimerClocks {
                 if (be instanceof net.minecraft.world.level.block.entity.TrialSpawnerBlockEntity t
                         && (Object) t.getTrialSpawner() instanceof Stamped s
                         && s.fabrolia$timerBasis() != target) {
-                    moveTo(s, target, wall);
+                    moveTo(s, target, wall, true);
                     moved[0]++;
                 }
             }
