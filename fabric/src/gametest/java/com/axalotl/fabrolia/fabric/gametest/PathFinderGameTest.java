@@ -125,7 +125,10 @@ public final class PathFinderGameTest {
             types.invalidate(wall);
             test.assertTrue(types.getOrCompute(narrow, wall) == PathType.OPEN, "outside view must be air");
             test.assertTrue(types.getOrCompute(full, wall) == PathType.BLOCKED, "placeholder masked the wall");
-            test.assertTrue(types.getOrCompute(narrow, wall) == PathType.OPEN, "cached wall escaped into narrow view");
+            test.assertTrue(types.getOrCompute(narrow, wall) == PathType.BLOCKED, "narrow view bypassed a level cache hit");
+            types.invalidate(wall);
+            test.assertTrue(types.getOrCompute(narrow, wall) == PathType.OPEN, "invalidated wall survived the cache miss");
+            test.assertTrue(types.getOrCompute(full, wall) == PathType.BLOCKED, "second miss published placeholder air");
         }
         test.succeed();
     }

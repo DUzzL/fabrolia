@@ -18,7 +18,7 @@ import java.util.function.Predicate;
 @Mixin(EntityGetter.class)
 public interface EntityGetterColliderSelectorMixin {
 
-    @ModifyVariable(method = "getEntityCollisions", at = @At("STORE"), require = 1, allow = 1)
+    @ModifyVariable(method = "getEntityCollisions", at = @At("STORE"), require = 0, allow = 1)
     private Predicate<Entity> fabrolia$tagColliderSelector(Predicate<Entity> canCollide,
                                                            Entity source, AABB testArea) {
         return HardColliderIndex.selector((EntityGetter) this, source, canCollide);

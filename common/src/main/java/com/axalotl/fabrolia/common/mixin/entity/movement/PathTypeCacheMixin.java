@@ -38,14 +38,14 @@ abstract class PathTypeCacheMixin {
         int slot = index(key);
         long stamp = fabrolia$slots.beginRead(slot);
         PathType cached = fabrolia$slots.get(slot, key, stamp);
-        // A navigation region can omit a loaded chunk. Its placeholder air is local to this
-        // search; neither return a cached wall there nor publish air over a real wall.
-        if (cached == PathType.OPEN) return cached;
+        // Vanilla consults the level cache before the current search's chunk view.
+        if (cached != null) return cached;
+        // On a miss, placeholder air is private to this search. Publishing it would
+        // let an incomplete view replace a real wall for another pathfinder.
         if (level instanceof PathNavigationRegion region
                 && region.getChunkForCollisions(pos.getX() >> 4, pos.getZ() >> 4) instanceof EmptyLevelChunk) {
             return WalkNodeEvaluatorInvoker.fabrolia$pathType(level, pos);
         }
-        if (cached != null) return cached;
         PathType type = WalkNodeEvaluatorInvoker.fabrolia$pathType(level, pos);
         fabrolia$slots.publish(slot, key, stamp, type);
         return type;

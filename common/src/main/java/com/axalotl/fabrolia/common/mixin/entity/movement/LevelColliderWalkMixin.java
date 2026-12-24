@@ -29,7 +29,7 @@ public abstract class LevelColliderWalkMixin {
             at = @At(value = "INVOKE",
                     target = "Lnet/minecraft/world/level/entity/LevelEntityGetter;get("
                             + "Lnet/minecraft/world/phys/AABB;Ljava/util/function/Consumer;)V"),
-            require = 1,
+            require = 0,
             allow = 1)
     private boolean fabrolia$walkOnlyIfCollidersNear(
             LevelEntityGetter<Entity> storage, AABB area, Consumer<Entity> output,

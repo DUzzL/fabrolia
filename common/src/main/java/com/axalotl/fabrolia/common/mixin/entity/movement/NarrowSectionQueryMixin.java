@@ -19,7 +19,7 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 abstract class NarrowSectionQueryMixin<T extends EntityAccess> {
     @Shadow public abstract EntitySection<T> getSection(long key);
 
-    @Inject(method = "forEachAccessibleNonEmptySection", cancellable = true,
+    @Inject(method = "forEachAccessibleNonEmptySection", cancellable = true, require = 0, allow = 1,
             at = @At(value = "INVOKE_ASSIGN", ordinal = 5, target = "Lnet/minecraft/core/SectionPos;posToSectionCoord(D)I"))
     private void fabrolia$singleKeyPerSlice(AABB box, AbortableIterationConsumer<EntitySection<T>> output,
             CallbackInfo ci, @Local(ordinal = 0) int minX, @Local(ordinal = 1) int minY,
