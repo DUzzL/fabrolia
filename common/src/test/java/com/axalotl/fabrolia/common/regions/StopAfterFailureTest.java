@@ -3,6 +3,7 @@ package com.axalotl.fabrolia.common.regions;
 import com.axalotl.fabrolia.common.testsupport.TestSources;
 import net.minecraft.server.level.ServerLevel;
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
@@ -16,6 +17,7 @@ import java.util.concurrent.TimeUnit;
 import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.allocate;
 import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.get;
 import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.set;
+import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
@@ -32,6 +34,11 @@ class StopAfterFailureTest {
 
     private final Map<String, Object> before = new HashMap<>();
     private Object enabled;
+
+    @BeforeAll
+    static void bootstrap() {
+        TickDomainsProductionPathTest.bootstrapMinecraft();
+    }
 
     @BeforeEach
     void remember() throws Exception {
@@ -122,6 +129,18 @@ class StopAfterFailureTest {
         StopAfterFailure.forget();
         assertFalse(StopAfterFailure.waitsNoMore());
         assertTrue(StopAfterFailure.stillUnloads(overworld, 2, now + minutes(5)), "the next server of this JVM");
+    }
+
+    /** NeoForge announces a server after it opened its port. With the port in use the stop spoke of a failed tick. */
+    @Test
+    void aServerThatNeverStartedHasNoFailure() throws Exception {
+        Object known = get(NetherPortalTransfers.class, null, "server");
+        set(NetherPortalTransfers.class, null, "server", null);
+        try {
+            assertDoesNotThrow(NetherPortalTransfers::flushQuiescent);
+        } finally {
+            set(NetherPortalTransfers.class, null, "server", known);
+        }
     }
 
     /** The failure of a Nether island surfaces on Main in the tick of any level: the report named that one, or none. */

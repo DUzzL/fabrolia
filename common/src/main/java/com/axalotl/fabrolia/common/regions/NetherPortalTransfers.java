@@ -1771,6 +1771,8 @@ public final class NetherPortalTransfers {
     }
 
     public static void flushQuiescent() {
+        // NeoForge announces the server late: one that cannot use its port stops before it ever had a runtime.
+        if (server == null && SOURCES.isEmpty()) return;
         if (!RegionalPlayerEntityTicksV2.isPhysicalServerThread(server)
                 || RegionScheduler.isActive())
             throw new IllegalStateException("Nether compatibility flush requires retired worker execution");
