@@ -270,6 +270,7 @@
     "world.ChunkGeneratorMixin",
     "world.ChunkHolderMixin",
     "world.CollectingNeighborUpdaterMixin",
+    "world.CrafterBlockMixin",
     "world.CrossDimTeleportMixin",
     "world.DaylightDetectorBlockEntityMixin",
     "world.DaylightDetectorBlockMixin",
