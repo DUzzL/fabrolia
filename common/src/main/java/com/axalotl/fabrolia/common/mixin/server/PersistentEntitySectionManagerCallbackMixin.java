@@ -7,12 +7,14 @@ import com.llamalad7.mixinextras.injector.ModifyExpressionValue;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
+import com.llamalad7.mixinextras.sugar.Local;
 import net.minecraft.core.SectionPos;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.level.entity.EntityAccess;
 import net.minecraft.world.level.entity.EntitySection;
 import net.minecraft.world.level.entity.EntitySectionStorage;
 import net.minecraft.world.level.entity.PersistentEntitySectionManager;
+import org.objectweb.asm.Opcodes;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
@@ -224,14 +226,16 @@ public abstract class PersistentEntitySectionManagerCallbackMixin implements
     }
 
     /**
-     * Vanilla looks at the position again. When a setPos in another island's tick changed it since the check above,
-     * this thread leaves the section alone: the one that wrote the position moves the entity, under the lock.
+     * Vanilla looks at the position again and compares it with this key. When a setPos in another island's tick
+     * changed either since the check above, this thread leaves the section alone: the one that wrote the position
+     * moves the entity, under the lock.
      */
-    @ModifyExpressionValue(method = "onMove", at = @At(value = "INVOKE",
-            target = "Lnet/minecraft/core/SectionPos;asLong(Lnet/minecraft/core/BlockPos;)J"), require = 0)
-    private long fabrolia$sectionUnderLock(long section) {
-        return section == this.currentSectionKey || this.fabrolia$pearlSectionLock != null
-                || Thread.holdsLock(FabroliaLocks.entityLock(this)) ? section : this.currentSectionKey;
+    @ModifyExpressionValue(method = "onMove", at = @At(value = "FIELD", opcode = Opcodes.GETFIELD, ordinal = 0,
+            target = "Lnet/minecraft/world/level/entity/PersistentEntitySectionManager$Callback;currentSectionKey:J"),
+            require = 0)
+    private long fabrolia$sectionUnderLock(long key, @Local(ordinal = 0) long section) {
+        return section == key || this.fabrolia$pearlSectionLock != null
+                || Thread.holdsLock(FabroliaLocks.entityLock(this)) ? key : section;
     }
 
     @Unique

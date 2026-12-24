@@ -15,7 +15,8 @@ import net.minecraft.world.entity.animal.pig.Pig;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.entity.EntityInLevelCallback;
 import org.junit.jupiter.api.Test;
-import org.objectweb.asm.tree.MethodInsnNode;
+import org.objectweb.asm.Opcodes;
+import org.objectweb.asm.tree.FieldInsnNode;
 
 import java.util.HashMap;
 import java.util.List;
@@ -166,13 +167,16 @@ final class ForeignEntityEffectsTest {
         assertTrue(move.contains("synchronized (FabroliaLocks.entityLock(this)) {\n                original.call();"));
         // The other thread can write its position between that check and vanilla's own.
         String mixin = TestSources.fabroliaSource("common/mixin/server/PersistentEntitySectionManagerCallbackMixin.java");
-        assertTrue(mixin.contains("|| Thread.holdsLock(FabroliaLocks.entityLock(this)) ? section : this.currentSectionKey;"));
-        int reads = 0;
+        assertTrue(mixin.contains("opcode = Opcodes.GETFIELD, ordinal = 0,"));
+        assertTrue(mixin.contains("|| Thread.holdsLock(FabroliaLocks.entityLock(this)) ? key : section;"));
+        int compares = -1;
         for (var insn : TestAsm.method(TestAsm.readClass("net/minecraft/world/level/entity/PersistentEntitySectionManager$Callback"),
                 "onMove", "()V").instructions) {
-            if (insn instanceof MethodInsnNode call && call.name.equals("asLong") && call.desc.equals("(Lnet/minecraft/core/BlockPos;)J")) reads++;
+            if (compares < 0 && insn instanceof FieldInsnNode field && field.name.equals("currentSectionKey")) {
+                compares = field.getNext().getOpcode();
+            }
         }
-        assertEquals(1, reads, "the mixin needs vanilla's one look at the position");
+        assertEquals(Opcodes.LCMP, compares, "vanilla's first look at the key decides about the move");
     }
 
     private static void assertForeignRoute(String source, String wrap) {
