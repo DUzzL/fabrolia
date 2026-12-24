@@ -1091,66 +1091,61 @@ public final class AsyncIslandPlayerTicks {
     /**
      * Main's optional chunk-view reconciliation owns both the player session
      * and its island. Coordinates alone are not authority while an old-owner
-     * turn is crossing a boundary. The existing Main execution lease also
-     * prevents a new island from rebinding an idle session after our snapshot.
+     * turn is crossing a boundary. The claim comes first and goes last, as in a
+     * turn of the island: a lease that an island at work can see sends the
+     * player's tick to Main, although the view only waits for the next one. The
+     * lease also prevents a new island from rebinding an idle session after our
+     * snapshot.
      */
     public static boolean tryRunMainTrackingView(ServerPlayer player, Runnable body) {
         if (physicalMain(player) != MinecraftThreadCheck.YES) {
             throw new IllegalStateException("Main tracking view entered off physical Main");
         }
         PlayerState state = player instanceof AsyncIslandPlayerAccess ? state(player) : null;
-        MainExecutionLease lease;
-        IslandRegistry.PIsland attached = null;
-        if (state == null) {
-            lease = new MainExecutionLease(null, true);
-        } else {
-            synchronized (state) {
-                var view = state.session.view();
-                if (state.netherReservation != null || state.mainDisconnectPending
-                        || (view.phase() != IslandPlayerTurnSession.Phase.MAIN
-                            && view.phase() != IslandPlayerTurnSession.Phase.ISLAND_READY)) {
-                    return false;
-                }
-                if (view.phase() == IslandPlayerTurnSession.Phase.ISLAND_READY) {
-                    var stamp = view.owner();
-                    if (stamp == null || stamp.playerIdentity() != player
-                            || stamp.listenerIdentity() != player.connection
-                            || !(stamp.islandIdentity() instanceof IslandRegistry.PIsland island)
-                            || stamp.islandId() != island.id || stamp.islandGeneration() != island.gen
-                            || stamp.domainIdentity() != island.domain || island.retired) {
-                        return false;
-                    }
-                    attached = island;
-                }
-                if (state.mainExecutionLeases == Integer.MAX_VALUE) {
-                    throw new IllegalStateException("A5 Main execution lease count exhausted");
-                }
-                lease = new MainExecutionLease(state, true);
-                state.mainExecutionLeases++;
-            }
-        }
-        IslandRegistry.PIsland owner = attached;
+        RegionizedServer runtime = RegionScheduler.forLevel(player.level());
+        IslandRegistry.PIsland owner = state != null
+                && state.session.ownerInPhase(IslandPlayerTurnSession.Phase.ISLAND_READY::equals)
+                        instanceof IslandPlayerTurnSession.OwnerStamp stamp
+                && stamp.islandIdentity() instanceof IslandRegistry.PIsland attached
+                ? attached : islandHere(runtime, player);
+        if (!viewIdleAt(state, player, runtime, owner)) return false;
+        MainExecutionLease lease = null;
         boolean release = false;
         boolean ran = false;
         Throwable failure = null;
         try {
-            RegionizedServer runtime = RegionScheduler.forLevel(player.level());
-            if (owner == null && runtime != null) {
-                owner = runtime.islandOwnerOfChunk(player.chunkPosition().pack());
-            }
             if (owner == null
                     || (runtime != null && runtime.currentThreadHoldsAllClaims())
-                    || IslandCommands.mainHolds(owner)) {
-                RegionScheduler.runSuccessBodyIfHealthy(body);
-                ran = true;
-            } else if (IslandCommands.tryMainClaim(owner)) {
-                release = true;
-                RegionScheduler.runSuccessBodyIfHealthy(body);
-                ran = true;
+                    || IslandCommands.mainHolds(owner) || IslandCommands.mainFenceOwns(owner)
+                    || (release = IslandCommands.tryMainClaim(owner, "tracking view"))) {
+                if (state == null) {
+                    lease = new MainExecutionLease(null, true);
+                } else {
+                    synchronized (state) {
+                        if (viewIdleAt(state, player, runtime, owner)) {
+                            if (state.mainExecutionLeases == Integer.MAX_VALUE) {
+                                throw new IllegalStateException("A5 Main execution lease count exhausted");
+                            }
+                            lease = new MainExecutionLease(state, true);
+                            state.mainExecutionLeases++;
+                        }
+                    }
+                }
+                if (lease != null) {
+                    RegionScheduler.runSuccessBodyIfHealthy(body);
+                    ran = true;
+                }
             }
         } catch (Throwable thrown) {
             failure = publishFatalFailure(thrown);
         } finally {
+            if (lease != null) {
+                try {
+                    failure = lease.finish(failure);
+                } catch (Throwable cleanup) {
+                    failure = publishFatalFailure(FailStops.mergeFailure(failure, cleanup));
+                }
+            }
             if (release) {
                 try {
                     IslandCommands.mainRelease(owner);
@@ -1158,11 +1153,37 @@ public final class AsyncIslandPlayerTicks {
                     failure = publishFatalFailure(FailStops.mergeFailure(failure, cleanup));
                 }
             }
-            failure = lease.finish(failure);
         }
         if (failure != null) FailStops.rethrow(publishFatalFailure(failure));
         RegionScheduler.commitSuccessIfHealthy(() -> {});
         return ran;
+    }
+
+    private static IslandRegistry.PIsland islandHere(RegionizedServer runtime, ServerPlayer player) {
+        return runtime == null ? null : runtime.islandOwnerOfChunk(player.chunkPosition().pack());
+    }
+
+    /**
+     * No turn of the player runs or is on its way, and nobody but {@code owner} can start one. After a split the
+     * session can still belong to one island while another one has the player's chunk.
+     */
+    private static boolean viewIdleAt(PlayerState state, ServerPlayer player, RegionizedServer runtime,
+                                      IslandRegistry.PIsland owner) {
+        if (state == null) return true;
+        synchronized (state) {
+            if (state.netherReservation != null || state.mainDisconnectPending) return false;
+            var view = state.session.view();
+            IslandRegistry.PIsland here = islandHere(runtime, player);
+            if (view.phase() == IslandPlayerTurnSession.Phase.MAIN) return here == owner;
+            var stamp = view.owner();
+            return view.phase() == IslandPlayerTurnSession.Phase.ISLAND_READY
+                    && stamp != null && stamp.playerIdentity() == player
+                    && stamp.listenerIdentity() == player.connection
+                    && owner != null && stamp.islandIdentity() == owner
+                    && stamp.islandId() == owner.id && stamp.islandGeneration() == owner.gen
+                    && stamp.domainIdentity() == owner.domain && !owner.retired
+                    && (here == null || here == owner);
+        }
     }
 
     /**

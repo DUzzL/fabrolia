@@ -47,6 +47,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import com.axalotl.fabrolia.common.testsupport.TestSources;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -3022,6 +3023,60 @@ final class AsyncIslandPlayerLifecycleWiringTest {
             }
             assertFalse(f.island.unitClaim.get());
             assertFalse(IslandCommands.mainHolds(f.island));
+        }
+    }
+
+    /** A turn takes the island's claim first and then looks whether Main uses the player. */
+    @Test
+    void aTurnOfTheIslandNeverMeetsTheLeaseOfMainsTrackingView() throws Exception {
+        try (Fixture f = new Fixture()) {
+            var stop = new java.util.concurrent.atomic.AtomicBoolean();
+            var turns = new AtomicInteger();
+            var met = new AtomicInteger();
+            Thread unit = new Thread(() -> {
+                while (!stop.get()) {
+                    if (!f.island.unitClaim.compareAndSet(false, true)) continue;
+                    for (int look = 0; look < 50; look++) {
+                        synchronized (f.player.state) {
+                            if (f.player.state.mainExecutionLeases != 0) met.incrementAndGet();
+                        }
+                    }
+                    turns.incrementAndGet();
+                    f.island.unitClaim.set(false);
+                    Thread.onSpinWait();
+                }
+            }, "unit");
+            unit.setDaemon(true);
+            unit.start();
+            int views = 0;
+            for (long end = System.nanoTime() + 1_000_000_000L; System.nanoTime() < end; ) {
+                if (AsyncIslandPlayerTicks.tryRunMainTrackingView(f.player, () -> {})) views++;
+            }
+            stop.set(true);
+            unit.join(10_000L);
+            assertTrue(views > 0 && turns.get() > 0, views + " views, " + turns + " turns");
+            assertEquals(0, met.get(), "such a turn leaves the player's tick to Main");
+        }
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void afterASplitMainsTrackingViewWaitsForTheSessionToFollowThePlayer() throws Exception {
+        try (Fixture f = new Fixture()) {
+            long far = f.runtime.regionizer().grid.keyFor(80, 0);
+            f.runtime.islandRegistry.applyRebuildCells(List.of(
+                    new it.unimi.dsi.fastutil.longs.LongArrayList(f.island.cells),
+                    it.unimi.dsi.fastutil.longs.LongArrayList.of(far)), 0L);
+            ((Map<Long, EpochDomain>) get(RegionizedServer.class, f.runtime, "cellDomainSnapshot"))
+                    .put(far, f.runtime.islandRegistry.byCell(far).domain);
+            f.position(80, 0, far);
+            var other = f.runtime.islandOwnerOfChunk(f.player.chunkPosition().pack());
+            assertTrue(other != null && other != f.island && !f.island.retired);
+            assertSame(f.owner, f.player.state.session.view().owner());
+            assertFalse(AsyncIslandPlayerTicks.tryRunMainTrackingView(f.player,
+                    () -> fail("the other island can start the player's turn at any moment")));
+            f.position(8, 0, f.neighbor.gridKey);
+            assertTrue(AsyncIslandPlayerTicks.tryRunMainTrackingView(f.player, () -> {}));
         }
     }
 
