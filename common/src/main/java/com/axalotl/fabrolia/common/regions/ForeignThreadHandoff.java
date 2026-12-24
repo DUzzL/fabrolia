@@ -23,7 +23,8 @@ import java.util.function.Supplier;
  *
  * <p>Region workers are not foreign: their own rules apply. With the islands off nothing is handed over.
  * While the server stops, its thread may not look for tasks any more. A caller that waits then runs the
- * body itself as soon as the islands have ended, as in vanilla.
+ * body itself as soon as the islands are gone, as in vanilla: not before the server thread has written back
+ * what they left.
  */
 public final class ForeignThreadHandoff {
     private static final Logger LOGGER = LoggerFactory.getLogger("Fabrolia-Handoff");
@@ -34,9 +35,9 @@ public final class ForeignThreadHandoff {
 
     private ForeignThreadHandoff() {}
 
-    /** The current thread is neither the server thread nor a region worker while islands run. */
+    /** The current thread is neither the server thread nor a region worker while islands hold a part of the world. */
     public static boolean isForeign(MinecraftServer server) {
-        if (server == null || !RegionScheduler.isActive()) return false;
+        if (server == null || RegionScheduler.isGone()) return false;
         return !(Thread.currentThread() instanceof RegionWorkerThread)
                 && !RegionalPlayerEntityTicksV2.isPhysicalServerThread(server);
     }
@@ -63,7 +64,7 @@ public final class ForeignThreadHandoff {
                             + " it stays queued there", what, Thread.currentThread().getName(), WAIT_SECONDS);
                     return onTimeout;
                 }
-                if (!RegionScheduler.isActive()) call.run();
+                if (RegionScheduler.isGone()) call.run();
             } catch (InterruptedException interrupted) {
                 Thread.currentThread().interrupt();
                 return onTimeout;

@@ -78,7 +78,9 @@ public final class RegionScheduler {
     /** Short scheduler lifecycle lock.  It is never held while joining a worker. */
     private static final Object LIFECYCLE_LOCK = new Object();
     private enum LifecycleState { STOPPED, STARTING, RUNNING, STOPPING, FAILED }
-    private static LifecycleState lifecycleState = LifecycleState.STOPPED;
+    private static volatile LifecycleState lifecycleState = LifecycleState.STOPPED;
+    /** Main writes back what a failed generation left ({@link #retireForFinalSave}). */
+    private static volatile boolean retiring;
     private static Thread lifecycleOwner;
     private static long lifecycleGeneration;
 
@@ -323,6 +325,15 @@ public final class RegionScheduler {
     }
 
     public static boolean isActive() { return active; }
+
+    /**
+     * No island holds a part of the world any more, and Main has written back what the islands left.
+     * {@link #isActive()} answers false before that, as soon as the last worker is gone.
+     */
+    public static boolean isGone() {
+        return !active && lifecycleState != LifecycleState.STOPPING && lifecycleState != LifecycleState.FAILED
+                && !retiring;
+    }
 
     /**
      * True when no region worker can still run a unit: no pool is published, or every
@@ -977,6 +988,7 @@ public final class RegionScheduler {
             if (!failed) return true;
             levels = failedLevels.isEmpty() ? new java.util.ArrayList<>(PER_LEVEL.values()) : failedLevels;
             failedLevels = java.util.List.of();
+            retiring = true;
             active = false;
             accepting = false;
             asyncLive = false;
@@ -988,24 +1000,28 @@ public final class RegionScheduler {
             mainCurrentLevel = null;
             lifecycleState = LifecycleState.STOPPED;
         }
-        StopAfterFailure.begin();
-        IslandCommands.forgetClaimsAfterStop();
-        Throwable failure = null;
         try {
-            RegionalPlayerEntityTicksV2.setEnabled(null, false);
-        } catch (Throwable cleanup) {
-            failure = cleanup;
+            StopAfterFailure.begin();
+            IslandCommands.forgetClaimsAfterStop();
+            Throwable failure = null;
+            try {
+                RegionalPlayerEntityTicksV2.setEnabled(null, false);
+            } catch (Throwable cleanup) {
+                failure = cleanup;
+            }
+            failure = finishQuiescedRuntime(levels, failure, false);
+            PER_LEVEL.clear();
+            forgetIslands();
+            try {
+                failure = ReconfigurationDeparture.forgetOpenTurns(ParallelProcessor.getServer(), failure);
+                AdvancementBuffer.drainShutdownPassIfPending();
+            } catch (Throwable cleanup) {
+                failure = FailStops.mergeFailureCapped(failure, cleanup);
+            }
+            if (failure != null) LOGGER.error("Some of the last tick could not be written back before the save", failure);
+        } finally {
+            retiring = false;
         }
-        failure = finishQuiescedRuntime(levels, failure, false);
-        PER_LEVEL.clear();
-        forgetIslands();
-        try {
-            failure = ReconfigurationDeparture.forgetOpenTurns(ParallelProcessor.getServer(), failure);
-            AdvancementBuffer.drainShutdownPassIfPending();
-        } catch (Throwable cleanup) {
-            failure = FailStops.mergeFailureCapped(failure, cleanup);
-        }
-        if (failure != null) LOGGER.error("Some of the last tick could not be written back before the save", failure);
         return true;
     }
 

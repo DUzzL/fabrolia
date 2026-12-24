@@ -70,6 +70,7 @@ class StopAfterFailureTest {
 
         assertNull(RegionScheduler.workerFailureOrNull());
         assertFalse(RegionScheduler.isActive());
+        assertTrue(RegionScheduler.isGone(), "other threads may call into the world again");
         assertTrue(StopAfterFailure.active());
         boolean[] ran = new boolean[1];
         RegionScheduler.runSuccessBodyIfHealthy(() -> ran[0] = true);
@@ -178,6 +179,18 @@ class StopAfterFailureTest {
         assertEquals(1, TestSources.occurrences(
                 TestSources.fabroliaSourceOrThrow("common/ParallelProcessor.java"), "RegionScheduler.forgetFinalSave();"),
                 "a new server starts with a closed book");
+    }
+
+    /** Main writes back what the failed generation left. Until then no other thread may call into the world. */
+    @Test
+    void theWorldIsOpenForOtherThreadsOnlyBehindTheWriteBack() throws Exception {
+        String retire = TestSources.section(TestSources.fabroliaSourceOrThrow("common/regions/RegionScheduler.java"),
+                "public static boolean retireForFinalSave(boolean failed) {", "\n    }\n");
+        int closed = retire.indexOf("retiring = true;");
+        int stopped = retire.indexOf("lifecycleState = LifecycleState.STOPPED;");
+        int writeBack = retire.indexOf("finishQuiescedRuntime(levels, failure, false)");
+        int open = retire.indexOf("} finally {\n            retiring = false;");
+        assertTrue(closed >= 0 && stopped > closed && writeBack > stopped && open > writeBack, retire);
     }
 
     private static RegionWorkerPool failedPool(Throwable failure) throws Exception {

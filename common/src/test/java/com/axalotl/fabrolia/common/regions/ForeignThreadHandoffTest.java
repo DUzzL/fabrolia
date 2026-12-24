@@ -35,6 +35,7 @@ class ForeignThreadHandoffTest {
     private final ConcurrentLinkedQueue<TickTask> tasks = new ConcurrentLinkedQueue<>();
     private MinecraftServer server;
     private Object activeBefore;
+    private Object stateBefore;
 
     @BeforeAll
     static void bootstrap() throws Exception {
@@ -47,12 +48,22 @@ class ForeignThreadHandoffTest {
         set(MinecraftServer.class, server, "serverThread", Thread.currentThread());
         set(net.minecraft.util.thread.BlockableEventLoop.class, server, "pendingRunnables", tasks);
         activeBefore = get(RegionScheduler.class, null, "active");
+        stateBefore = get(RegionScheduler.class, null, "lifecycleState");
         set(RegionScheduler.class, null, "active", true);
+        lifecycle("RUNNING");
     }
 
     @AfterEach
     void restore() throws Exception {
         set(RegionScheduler.class, null, "active", activeBefore);
+        set(RegionScheduler.class, null, "lifecycleState", stateBefore);
+        set(RegionScheduler.class, null, "retiring", false);
+    }
+
+    private void lifecycle(String state) throws Exception {
+        for (Object constant : stateBefore.getClass().getEnumConstants()) {
+            if (constant.toString().equals(state)) set(RegionScheduler.class, null, "lifecycleState", constant);
+        }
     }
 
     private <T> CompletableFuture<T> onAModsThread(Supplier<T> body) {
@@ -117,7 +128,11 @@ class ForeignThreadHandoffTest {
         assertNotNull(task);
         Thread.sleep(200L);
         assertEquals(0, runs.get(), "not beside a running island");
+        lifecycle("STOPPING");
         set(RegionScheduler.class, null, "active", false);
+        Thread.sleep(200L);
+        assertEquals(0, runs.get(), "not beside the server thread, which writes back what the islands left");
+        lifecycle("STOPPED");
         assertEquals(1, call.get(20L, TimeUnit.SECONDS));
         assertEquals("mod", ranOn.get().getName());
         task.run();
@@ -135,6 +150,15 @@ class ForeignThreadHandoffTest {
         new RegionWorkerThread(() -> onWorker.complete(ForeignThreadHandoff.isForeign(server)), "worker").start();
         assertFalse(onWorker.get(20L, TimeUnit.SECONDS));
         set(RegionScheduler.class, null, "active", false);
+        for (String state : new String[] {"STOPPING", "FAILED"}) {
+            lifecycle(state);
+            assertTrue(CompletableFuture.supplyAsync(() -> ForeignThreadHandoff.isForeign(server)).get(), state);
+        }
+        lifecycle("STOPPED");
+        set(RegionScheduler.class, null, "retiring", true);
+        assertTrue(CompletableFuture.supplyAsync(() -> ForeignThreadHandoff.isForeign(server)).get(),
+                "the write-back after a failure");
+        set(RegionScheduler.class, null, "retiring", false);
         assertFalse(CompletableFuture.supplyAsync(() -> ForeignThreadHandoff.isForeign(server)).get());
     }
 }
