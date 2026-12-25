@@ -2,12 +2,19 @@ package com.axalotl.fabrolia.common.regions;
 
 import com.axalotl.fabrolia.common.testsupport.TestSources;
 import org.junit.jupiter.api.Test;
+import org.objectweb.asm.tree.MethodInsnNode;
 import org.objectweb.asm.tree.MethodNode;
+
+import java.util.Arrays;
 
 import static com.axalotl.fabrolia.common.testsupport.TestAsm.callIndex;
 import static com.axalotl.fabrolia.common.testsupport.TestAsm.method;
 import static com.axalotl.fabrolia.common.testsupport.TestAsm.readClass;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -26,18 +33,39 @@ class LoginRespawnFenceTest {
         int wait = callIndex(spawn, "net/minecraft/server/level/ServerLevel", "waitForEntities");
         int place = callIndex(spawn, "net/minecraft/server/players/PlayerList", "placeNewPlayer");
         assertTrue(wait >= 0 && wait < place, "the wait comes before anything that needs the fence");
-        assertEquals(org.objectweb.asm.Opcodes.ICONST_3, spawn.instructions.toArray()[wait - 1].getOpcode(),
-                "the mixin waits for the same radius");
+        assertEquals(1, Arrays.stream(spawn.instructions.toArray())
+                .filter(node -> node instanceof MethodInsnNode call && call.name.equals("waitForEntities")).count());
     }
 
+    /**
+     * Ksyxis loads only the player's own chunk and changes the radius of vanilla's wait. A wait of our own for the
+     * chunks around it never ended: nobody could log in.
+     */
     @Test
-    void theWholeLoginRunsUnderOneFence() throws Exception {
+    void theFenceBeginsAfterVanillasOwnWaitAndLastsToTheEnd() throws Exception {
         String login = TestSources.fabroliaSourceOrThrow("common/mixin/server/PrepareSpawnReadyMixin.java");
-        int wait = login.indexOf("this.spawnLevel.waitForEntities(");
-        int fence = login.indexOf("AsyncIslandPlayerTicks.runFencedMainMutation(");
-        int vanilla = login.indexOf("player[0] = original.call(connection, cookie)");
-        assertTrue(wait > 0 && wait < fence && fence < vanilla, "Main waits for chunks while the islands go on");
+        assertTrue(login.contains("return fence.during(() -> original.call(connection, cookie));"));
+        int wait = login.indexOf("original.call(level, chunk, radius);");
+        int fence = login.indexOf("this.fabrolia$fence.begin();");
+        assertTrue(wait > 0 && wait < fence, "Main waits for chunks while the islands go on");
+        assertFalse(login.contains(".waitForEntities("), "the wait is the one that other mods may have changed");
         assertTrue(TestSources.resourceOrThrow("fabrolia.common.mixins.json").contains("\"server.PrepareSpawnReadyMixin\""));
+    }
+
+    /** Without regions there is nothing to stop: the vanilla method runs as it is, and so do its exceptions. */
+    @Test
+    void theLateFenceIsTransparentWithoutRegions() {
+        LateMainFence fence = new LateMainFence("test");
+        assertEquals("player", fence.during(() -> {
+            fence.begin();
+            return "player";
+        }));
+        RuntimeException broken = new RuntimeException("invalid player data");
+        broken.setStackTrace(new StackTraceElement[] {new StackTraceElement("some.mod.Listener", "onJoin", "Listener.java", 1)});
+        assertSame(broken, assertThrows(RuntimeException.class, () -> new LateMainFence("test").during(() -> {
+            throw broken;
+        })));
+        assertNull(RegionScheduler.workerFailureOrNull(), "one player's bad data does not end the server");
     }
 
     /** Fake players and respawns by mods do not come through the packets. */
