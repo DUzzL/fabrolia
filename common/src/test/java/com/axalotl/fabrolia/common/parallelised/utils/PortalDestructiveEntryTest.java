@@ -251,6 +251,27 @@ class PortalDestructiveEntryTest {
 
     /** A new vanilla entity whose damage does something of its own needs a guard, or a reason here. */
     @Test
+    void fireAndEffectsGoOnAtTheCopy() throws Exception {
+        String entity = TestSources.commonSource("mixin/entity/EntityMixin.java");
+        int hook = entity.indexOf("fabrolia$departedEntityTakesItsFireAlong(Entity self, int ticks)");
+        assertTrue(hook > 0 && entity.startsWith("return !fabrolia$portalPending || self instanceof ServerPlayer;",
+                entity.indexOf("return ", hook)));
+        String living = TestSources.commonSource("mixin/entity/LivingEntityMixin.java");
+        int effects = living.indexOf("private void tickStatusEffects(Operation<Void> original)");
+        int skip = living.indexOf("mob.fabrolia$isPortalPending()", effects);
+        assertTrue(effects > 0 && skip > effects && skip < living.indexOf("fabrolia$tickEffectsLocked(", effects));
+
+        // Vanilla counts the fire down once per tick, right after the portal, and the effects at the end.
+        var base = com.axalotl.fabrolia.common.testsupport.TestAsm.readClass("net/minecraft/world/entity/Entity")
+                .methods.stream().filter(m -> m.name.equals("baseTick")).findFirst().orElseThrow();
+        List<String> calls = java.util.stream.StreamSupport.stream(base.instructions.spliterator(), false)
+                .filter(i -> i instanceof org.objectweb.asm.tree.MethodInsnNode)
+                .map(i -> ((org.objectweb.asm.tree.MethodInsnNode) i).name)
+                .filter(List.of("handlePortal", "setRemainingFireTicks")::contains).toList();
+        assertEquals(List.of("handlePortal", "setRemainingFireTicks"), calls);
+    }
+
+    @Test
     void everyVanillaDamageMethodIsGuardedOrHarmless() throws Exception {
         java.util.Set<String> guarded = new java.util.TreeSet<>();
         for (Class<?> mixin : List.of(HitPortalReservationMixin.class, LivingPortalReservationMixin.class,

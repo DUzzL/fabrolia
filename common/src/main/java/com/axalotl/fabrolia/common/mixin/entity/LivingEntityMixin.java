@@ -1,5 +1,6 @@
 package com.axalotl.fabrolia.common.mixin.entity;
 
+import com.axalotl.fabrolia.api.utils.SyncItemPickup;
 import com.axalotl.fabrolia.common.utils.EffectMap;
 import com.axalotl.fabrolia.common.regions.DistantItems;
 import com.axalotl.fabrolia.common.regions.FabroliaLocks;
@@ -130,6 +131,10 @@ public abstract class LivingEntityMixin extends Entity {
 
     @WrapMethod(method = "tickEffects")
     private void tickStatusEffects(Operation<Void> original) {
+        // A mob that has just entered a Nether portal takes its effects along as they are, as in vanilla. It can no
+        // longer be hurt here, so a hit of poison that is due in this tick would be lost.
+        if ((Object) this instanceof SyncItemPickup.PortalReservation mob && mob.fabrolia$isPortalPending()
+                && !(mob instanceof ServerPlayer)) return;
         // Acquire both player and village authority before an effect callback owns the map mutex.
         if ((Object) this instanceof ServerPlayer player && RaidOwnership.expiresThisTurn(player)) {
             RaidOwnership.runFenced(player.level(), "raid omen effect tick", () -> fabrolia$tickEffectsLocked(original));

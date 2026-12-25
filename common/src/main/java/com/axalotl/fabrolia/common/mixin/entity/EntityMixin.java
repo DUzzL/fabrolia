@@ -537,6 +537,16 @@ public abstract class EntityMixin implements ParallelProcessor.TickGuard, Region
         return !fabrolia$portalPending;
     }
 
+    /**
+     * The fire of an entity that has just entered a Nether portal goes on at its copy, with the ticks it had at the
+     * portal as in vanilla. The entity itself can no longer be hurt, so a hit due in this tick would be lost.
+     */
+    @com.llamalad7.mixinextras.injector.v2.WrapWithCondition(method = "baseTick",
+            at = @At(value = "INVOKE", target = "Lnet/minecraft/world/entity/Entity;setRemainingFireTicks(I)V"))
+    private boolean fabrolia$departedEntityTakesItsFireAlong(Entity self, int ticks) {
+        return !fabrolia$portalPending || self instanceof ServerPlayer;
+    }
+
     @WrapMethod(method = "removeVehicle()V")
     private void removeVehicle(Operation<Void> original) {
         Entity self = (Entity) (Object) this;
