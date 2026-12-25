@@ -1,0 +1,34 @@
+name: Fabrolia author check
+on:
+  push:
+    branches: ['**']
+  pull_request: { }
+
+permissions:
+  contents: read
+
+jobs:
+  authors:
+    # Pull requests up to #15 were opened before this rule existed.
+    if: github.event_name == 'push' || github.event.pull_request.number > 15
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Look for AI tools among authors and co-authors
+        run: |
+          names='noreply@anthropic\.com|claude (code|opus|sonnet|haiku)|claude\[bot\]|openai|chatgpt|codex|copilot'
+          names+='|gemini-(cli|code)|google-labs-jules|cursoragent|cursor agent|devin-ai|aider'
+          notes='generated (with|by) .*(claude|chatgpt|codex|copilot|gemini|cursor)|claude\.ai/code|chatgpt\.com/codex'
+          failed=0
+          for commit in $(git rev-list "origin/${GITHUB_BASE_REF:-main}..HEAD"); do
+            if git show -s --format='Author: %an <%ae>%nCommitter: %cn <%ce>%n%B' "$commit" \
+                | grep -iE "^(author|committer|co-authored-by):.*($names)|$notes" > /dev/null; then
+              echo "::error::Commit ${commit:0:8} names an AI tool as author or co-author. See CONTRIBUTING.md."
+              failed=1
+            fi
+          done
+          exit $failed

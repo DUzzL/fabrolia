@@ -328,8 +328,8 @@ Requires the JDK named in `gradle.properties` (`java_version`).
 ```
 
 Jars are written to `fabric/build/libs/` and `neoforge/build/libs/`. Before
-changing code, read [AGENTS.md](AGENTS.md): the contract, the build and test rules
-and a map of the code.
+changing code, read [CONTRIBUTING.md](CONTRIBUTING.md) for the rules of a pull
+request and [AGENTS.md](AGENTS.md) for the contract and a map of the code.
 
 ## Credits and license
 

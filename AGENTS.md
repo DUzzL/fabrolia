@@ -616,7 +616,8 @@ fences per cause) on production, then prove the change against vanilla
 
 ## 13. Git, commits and README
 
-- `main` is the release branch. Work on a topic branch and merge into `main`.
+- `main` is the release branch. Work on a topic branch and merge into `main`. The rules for pull
+  requests are in `CONTRIBUTING.md`.
 - Commit messages: imperative summary; prefix with the area or an issue id when there is
   one (`fix(A-12): ...`). No AI attribution, co-author trailers or generated-by notes.
 - Code comments are in English.
