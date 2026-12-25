@@ -443,6 +443,7 @@ public abstract class ServerFunctionManagerMixin implements FunctionTickTagAcces
                 });
             }
             RegionScheduler.commitSuccessIfHealthy(IslandCommands.FUNCTION_FENCED::increment);
+            if (cleanMainRoot && !sticky) IslandCommands.settleHandedOver();
             RegionScheduler.runSuccessBodyIfHealthy(
                     () -> original.call(function, source));
         } catch (Throwable thrown) {

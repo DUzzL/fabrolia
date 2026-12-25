@@ -571,11 +571,13 @@ public final class AdvancementBuffer {
         Throwable failure = null;
         AdvancementBatchScope.begin();
         try {
+            if (tickFunctionsQueued) {
+                // First the fence: what a late island still hands over meanwhile belongs to its last tick.
+                AdvancementBatchScope.ensureEvaluationFence();
+                IslandCommands.settleHandedOver();
+            }
             if (!ROUTED.isEmpty()) {
                 drainRouted(true);
-            }
-            if (tickFunctionsQueued) {
-                AdvancementBatchScope.ensureEvaluationFence();
             }
             RegionScheduler.throwWorkerFailureIfAny();
         } catch (Throwable thrown) {

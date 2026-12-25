@@ -11,6 +11,40 @@ import static com.axalotl.fabrolia.common.testsupport.TestSources.section;
 /** Pins publication-before-cleanup at wrappers which enter vanilla/Fabric bodies. */
 final class CommandEntityCatchEdgeWiringTest {
 
+    /**
+     * A console command, a player's command, a function of the tick and one of {@code /schedule} come after
+     * what the islands left to Main. The command of another mod does not: its caller may walk through a list
+     * that this work changes.
+     */
+    @Test
+    void onlyCleanStartsApplyWhatTheIslandsLeftToMain() throws Exception {
+        String commands = TestSources.fabroliaSourceOrThrow("common/mixin/commands/CommandsMixin.java");
+        assertSettlesBeforeBody(commands, "private void fabrolia$fenceMainCommands(",
+                "if (cleanMainRoot) IslandCommands.settleHandedOver();", "original.call(source, command)));");
+        assertSettlesBeforeBody(commands, "private static void fabrolia$fenceParsedMainCommands(",
+                "if (cleanPlayerRoot) IslandCommands.settleHandedOver();", "original.call(source, parsed, command)));");
+        String functions = TestSources.fabroliaSourceOrThrow("common/mixin/commands/ServerFunctionManagerMixin.java");
+        assertSettlesBeforeBody(functions, "boolean cleanMainRoot =",
+                "if (cleanMainRoot && !sticky) IslandCommands.settleHandedOver();", "original.call(function, source));");
+        assertSettlesBeforeBody(TestSources.fabroliaSourceOrThrow("common/mixin/commands/TimerQueueMixin.java"),
+                "SCHEDULED_WINDOWS::increment", "IslandCommands.settleHandedOver();", "original.call(context, currentTick)");
+
+        String buffer = TestSources.fabroliaSourceOrThrow("common/parallelised/advancement/AdvancementBuffer.java");
+        int head = buffer.indexOf("public static boolean beginTickHeadWindow(");
+        int fence = buffer.indexOf("AdvancementBatchScope.ensureEvaluationFence();", head);
+        int settle = buffer.indexOf("IslandCommands.settleHandedOver();", fence);
+        int drain = buffer.indexOf("drainRouted(true);", head);
+        assertTrue(head > 0 && fence > head && settle > fence && drain > settle,
+                "a late island hands over its last work while Main waits for it: first the fence, then the drain");
+    }
+
+    private static void assertSettlesBeforeBody(String source, String start, String settle, String body) {
+        int from = source.indexOf(start);
+        int settled = source.indexOf(settle, from);
+        int runs = source.indexOf(body, settled);
+        assertTrue(from >= 0 && settled > from && runs > settled && runs - settled < 400, start);
+    }
+
     @Test
     void functionBodiesPublishBeforeMarkerOrFenceCleanup() throws Exception {
         String source = TestSources.fabroliaSourceOrThrow("common/mixin/commands/ServerFunctionManagerMixin.java");

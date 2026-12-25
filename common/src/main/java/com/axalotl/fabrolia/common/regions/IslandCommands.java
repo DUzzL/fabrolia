@@ -3026,6 +3026,22 @@ public final class IslandCommands {
     }
 
     /**
+     * Applies what the islands left to Main before it fenced them: a pearl's landing, the statistic or the
+     * advancement of a distant player, a chunk ticket. In vanilla that happened inside their ticks. A console
+     * command runs at the end of a tick and a function at the start of the next one, so a {@code /tp}, an
+     * {@code /advancement revoke} or a {@code /scoreboard} has to come after it.
+     *
+     * <p>Only for a command or function that starts at a clean point of Main: inside the call of another mod, this
+     * work could change a list that the caller walks through.
+     */
+    public static void settleHandedOver() {
+        requireMain("settleHandedOver");
+        if (!fenceWindowHeld()) return;
+        RegionScheduler.runSuccessBodyIfHealthy(RegionScheduler::drainMainSafeNow);
+        com.axalotl.fabrolia.common.parallelised.advancement.AdvancementBuffer.applyDeferred();
+    }
+
+    /**
      * True while a published global frame is only intent, not ownership.
      * Main callbacks which still own their queue entry must defer rather than
      * enter a command/function body against this incomplete capability.

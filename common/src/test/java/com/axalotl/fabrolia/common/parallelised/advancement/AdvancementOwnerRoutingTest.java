@@ -163,6 +163,31 @@ final class AdvancementOwnerRoutingTest {
         }
     }
 
+    /** The console revokes an advancement at the end of the tick in which an island granted it. */
+    @Test
+    void aFencedCommandComesAfterWhatTheIslandsLeftToMain() throws Exception {
+        try (Fixture fixture = new Fixture()) {
+            fixture.publishAsyncLevel();
+            AdvancementHolder holder = advancement("pair", AdvancementRewards.EMPTY, "a", "b");
+            ServerPlayer player = fixture.player();
+            PlayerAdvancements advancements = fixture.advancements(player);
+            AdvancementBuffer.publish(new AdvancementBuffer.RoutedAward(advancements,
+                    new PlayerAdvancements.TriggerInstanceKey(holder, "a")));
+
+            IslandCommands.settleHandedOver();
+            assertEquals(1, fixture.routed.size(), "without the fence it stays where it is");
+
+            fixture.holdAllClaims();
+            long fences = MainFallbackStats.FENCE_WAITS.events();
+            IslandCommands.settleHandedOver();
+            assertTrue(fixture.routed.isEmpty());
+            assertTrue(revoke(advancements, player, holder, "a"), "the command finds the advancement");
+            assertFalse(advancements.getOrStartProgress(holder).getCriterion("a").isDone(), "and nothing grants it again");
+            assertEquals(fences, MainFallbackStats.FENCE_WAITS.events());
+            assertFalse(AdvancementBatchScope.active());
+        }
+    }
+
     @Test
     void aCompletionNeedingTheFenceIsRoutedWholeSoRefiresBeforeTheDrainAreKept() throws Exception {
         try (Fixture fixture = new Fixture()) {

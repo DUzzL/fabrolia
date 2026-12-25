@@ -135,6 +135,7 @@ public abstract class CommandsMixin {
         try {
             RegionScheduler.commitSuccessIfHealthy(
                     IslandCommands.MAIN_FENCED::increment);
+            if (cleanMainRoot) IslandCommands.settleHandedOver();
             RegionScheduler.runSuccessBodyIfHealthy(
                     () -> outcome.run(() -> original.call(source, command)));
         } catch (Throwable thrown) {
@@ -215,6 +216,7 @@ public abstract class CommandsMixin {
         try {
             RegionScheduler.commitSuccessIfHealthy(
                     IslandCommands.MAIN_FENCED::increment);
+            if (cleanPlayerRoot) IslandCommands.settleHandedOver();
             RegionScheduler.runSuccessBodyIfHealthy(
                     () -> outcome.run(() -> original.call(source, parsed, command)));
         } catch (Throwable thrown) {

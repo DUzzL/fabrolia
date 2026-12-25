@@ -235,7 +235,7 @@ Core concepts and the classes that own them:
    - V2 on: `RegionalPlayerEntityTicksV2.beginServerTick` → body → `RegionScheduler.commitSuccessIfHealthy` → `finishServerTick` / `abortServerTick`.
    - V2 off: `commitSuccessIfHealthy(() -> {})` before and after the body; no permit is held across it.
    - Connection tick: `throwWorkerFailureIfAny` → `RegionalPlayerEntityTicksV2.beforeConnections` → `ConsoleCommandFenceScope.runDedicatedTickConnection`.
-   - Function tick: `ServerFunctionManagerMixin.fabrolia$markTickTag` → `AdvancementBuffer.beginTickHeadWindow` → `IslandFunctionHead.publishTickRoots`. The tick head takes the global fence for the rewards of triggers that repeat every tick (`AdvancementBuffer.Repeating`).
+   - Function tick: `ServerFunctionManagerMixin.fabrolia$markTickTag` → `AdvancementBuffer.beginTickHeadWindow` → `IslandFunctionHead.publishTickRoots`. The tick head takes the global fence for the rewards of triggers that repeat every tick (`AdvancementBuffer.Repeating`). A console, RCON or player command, a tick function and a scheduled function first apply what the islands left to Main (`IslandCommands.settleHandedOver`: `mainOnlyTasks`, `mainSafeTasks` and the advancement FIFO), because in vanilla it happened inside the tick before them.
 3. Per `ServerLevel.tick`:
    1. HEAD, `C/mixin/world/ServerLevelNearestPlayerMixin.java` `fabrolia$rebuildPlayerIndex`, in this order:
       - `PlayerChunkIndex.rebuild`

@@ -105,6 +105,7 @@ public abstract class TimerQueueMixin<T> implements IslandFunctionHead.Timers {
         Throwable failure = null;
         try {
             RegionScheduler.commitSuccessIfHealthy(IslandCommands.SCHEDULED_WINDOWS::increment);
+            IslandCommands.settleHandedOver();
             RegionScheduler.runSuccessBodyIfHealthy(() -> original.call(context, currentTick));
         } catch (Throwable thrown) {
             failure = RegionScheduler.publishFatalAndSelectWinner(thrown);

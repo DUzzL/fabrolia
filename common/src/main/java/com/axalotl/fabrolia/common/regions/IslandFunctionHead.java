@@ -619,6 +619,7 @@ public final class IslandFunctionHead {
             }
             // Armed before the body: the timer tick's end owns the release.
             timerStickyFence = true;
+            IslandCommands.settleHandedOver();
             RegionScheduler.runSuccessBodyIfHealthy(() -> runMainPassMembers(roots, pass, server));
             return;
         }
