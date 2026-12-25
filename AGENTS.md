@@ -587,6 +587,12 @@ Key files in `C/regions/`, grouped by topic. Each name is `C/regions/<Name>.java
 - Island tick functions run for a player on the death screen at Main's connection tick, later in
   the tick than in vanilla, and for an entity that rests in a freshly loaded chunk only once the
   chunk's cell has an island.
+- A tick function's line whose command reads and changes the same global state for one entity after the
+  other (a counter that hands out numbers, a flag that the first one sets) runs for the islands in the order
+  in which they reach it. Each command runs as a whole and nothing is lost or counted twice, but entities of
+  different islands get their numbers in another order than in vanilla, which takes the first loaded first. Leaving
+  such roots on Main (`FunctionFootprints.RootLine.dependsOnItself`) would take the island run from every pack
+  that numbers its entities, in every tick.
 - Maps in item frames read the inventory and equipment of players ticking on another
   island: a documented residual risk (a stale or torn item read); restricting it would
   lose vanilla map updates.
