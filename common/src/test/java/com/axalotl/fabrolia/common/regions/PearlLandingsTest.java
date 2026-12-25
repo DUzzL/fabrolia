@@ -47,6 +47,16 @@ class PearlLandingsTest {
         assertTrue(begin > 0 && fence > begin && settle > fence && pending > settle,
                 "no island can hand over another landing, and the player is still a normal one");
 
+        String departure = TestSources.commonRegionsSource("ReconfigurationDeparture.java");
+        settle = departure.indexOf("fabrolia$pearlLandings().settle();", departure.indexOf("IslandCommands.quiesceAllExcept(null)"));
+        assertTrue(settle > 0 && departure.indexOf("failure = runBody(", settle) > settle, "before the switch");
+        String list = TestSources.commonSource("mixin/server/PlayerListMixin.java");
+        fence = list.indexOf("IslandCommands.quiesceAllExcept(null)", list.indexOf("private void fabrolia$removeOnMain("));
+        settle = list.indexOf(".fabrolia$pearlLandings().settle();", fence);
+        int remove = list.indexOf("fabrolia$removeSettled(player, original);", settle);
+        assertTrue(fence > 0 && settle > fence && remove > settle && list.indexOf("releaseAllExcept(", remove) > remove,
+                "one fence from the landings to the save");
+
         String pearl = TestSources.commonSource("mixin/entity/ThrownEnderpearlMixin.java");
         int body = pearl.indexOf("Runnable mainContinuation");
         int enqueue = pearl.indexOf("fabrolia$pearlLandings().handOver(mainContinuation)", body);

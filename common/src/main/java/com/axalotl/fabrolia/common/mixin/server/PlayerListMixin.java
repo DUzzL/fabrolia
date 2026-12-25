@@ -285,6 +285,30 @@ public abstract class PlayerListMixin {
                             "PlayerList.remove entered outside physical Main"));
             return;
         }
+        // A player owns pearls in arbitrary levels/islands. Claiming only
+        // the player's current island cannot make vanilla's
+        // saveEnderPearls -> UWP-removal pair atomic: a remote pearl may
+        // finish a cross-dimension copy between the weak save iteration
+        // and the second getEnderPearls iteration.
+        boolean tookFence = false;
+        Throwable failure = null;
+        try {
+            tookFence = !com.axalotl.fabrolia.common.regions.IslandCommands.fenceWindowHeld()
+                    && RegionScheduler.isActive()
+                    && com.axalotl.fabrolia.common.regions.IslandCommands.quiesceAllExcept(null);
+            // A logout has done this already. A mod's removal of a player, or of one without a real connection, has not.
+            ((com.axalotl.fabrolia.common.parallelised.utils.PearlOwnerSessionAccess) player)
+                    .fabrolia$pearlLandings().settle();
+            fabrolia$removeSettled(player, original);
+        } catch (Throwable thrown) {
+            failure = RegionScheduler.publishFatalAndSelectWinner(thrown);
+        }
+        if (tookFence) failure = com.axalotl.fabrolia.common.regions.IslandCommands.releaseAllExcept(failure);
+        if (failure != null) com.axalotl.fabrolia.common.regions.IslandCommands.publishAndPropagate(failure);
+    }
+
+    @org.spongepowered.asm.mixin.Unique
+    private void fabrolia$removeSettled(ServerPlayer player, Operation<Void> original) {
         var lifecycle = com.axalotl.fabrolia.common.regions.RegionalPlayerEntityTicksV2
                 .beginLifecycleMutation(
                         com.axalotl.fabrolia.common.regions.RegionalPlayerEntityTicksV2
@@ -297,7 +321,6 @@ public abstract class PlayerListMixin {
         boolean contextPublished = false;
         ServerPlayer previousRemoval = null;
         boolean[] completed = new boolean[1];
-        boolean tookFence = false;
         try {
             if (!access.fabrolia$beginPlayerListRemoval()) {
                 com.axalotl.fabrolia.common.parallelised.utils.PearlLoadRecovery
@@ -309,20 +332,7 @@ public abstract class PlayerListMixin {
                 previousRemoval = FabroliaRemovalContext.CURRENT.get();
                 FabroliaRemovalContext.CURRENT.set(player);
                 contextPublished = true;
-                // A player owns pearls in arbitrary levels/islands. Claiming only
-                // the player's current island cannot make vanilla's
-                // saveEnderPearls -> UWP-removal pair atomic: a remote pearl may
-                // finish a cross-dimension copy between the weak save iteration
-                // and the second getEnderPearls iteration.
-                boolean fenceHeld = com.axalotl.fabrolia.common.regions.IslandCommands
-                        .fenceWindowHeld();
-                if (!fenceHeld && com.axalotl.fabrolia.common.regions.RegionScheduler.isActive()) {
-                    tookFence = com.axalotl.fabrolia.common.regions.IslandCommands
-                            .quiesceAllExcept(null);
-                    fenceHeld = tookFence || com.axalotl.fabrolia.common.regions.IslandCommands
-                            .fenceWindowHeld();
-                }
-                if (fenceHeld) {
+                if (com.axalotl.fabrolia.common.regions.IslandCommands.fenceWindowHeld()) {
                     com.axalotl.fabrolia.common.regions.CrossDimArrivals
                             .registerPendingPearls(player);
                 }
@@ -365,10 +375,6 @@ public abstract class PlayerListMixin {
             } catch (Throwable cleanup) {
                 lifecycleFailure = FailStops.publishMergedFailure(lifecycleFailure, cleanup);
             }
-        }
-        if (tookFence) {
-            lifecycleFailure = com.axalotl.fabrolia.common.regions.IslandCommands
-                    .releaseAllExcept(lifecycleFailure);
         }
         try {
             lifecycleFailure = lifecycle.finish(lifecycleFailure);

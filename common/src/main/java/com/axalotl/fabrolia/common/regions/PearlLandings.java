@@ -7,7 +7,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
 /**
  * Landings of one player's ender pearls that islands left to Main. In vanilla the owner moves inside the pearl's
  * tick, so whoever leaves after that is saved at the new place. Here a logout could come between the hit and the
- * landing: the pearl was used up and its owner stayed. The logout runs what is open first.
+ * landing: the pearl was used up and its owner stayed. The logout runs what is open first, and so do a client's
+ * return to the configuration phase and every other removal of the player.
  */
 public final class PearlLandings {
     private final Queue<Landing> open = new ConcurrentLinkedQueue<>();
@@ -19,8 +20,8 @@ public final class PearlLandings {
         return landing;
     }
 
-    /** Physical Main, before the owner's logout, with every island waiting: nobody adds a landing meanwhile. */
-    void settle() {
+    /** Physical Main, before the owner leaves. Where every island waits, nobody adds a landing meanwhile. */
+    public void settle() {
         for (Landing landing; (landing = open.peek()) != null; ) landing.run();
     }
 

@@ -9,6 +9,8 @@ import net.minecraft.server.players.PlayerList;
 import net.minecraft.server.network.ServerConnectionListener;
 import net.minecraft.network.Connection;
 
+import com.axalotl.fabrolia.common.parallelised.utils.PearlOwnerSessionAccess;
+
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -256,6 +258,10 @@ public final class ReconfigurationDeparture {
             // claim to is this command's) or was handed to Main's listener ingress. Both close through
             // Main; the next post-tick boundary asks again, under a fence of its own.
             betweenHalves = AsyncIslandPlayerTicks.lateHalfPending(listener);
+            // The switch saves and removes the player like a logout.
+            if (!betweenHalves && leaving instanceof PearlOwnerSessionAccess owner) {
+                owner.fabrolia$pearlLandings().settle();
+            }
         } catch (Throwable thrown) {
             failure = RegionScheduler.publishFatalAndSelectWinner(thrown);
         }
