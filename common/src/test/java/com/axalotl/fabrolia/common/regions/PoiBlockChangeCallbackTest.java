@@ -20,7 +20,6 @@ import java.util.function.Consumer;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.fail;
 
 /**
  * Executes the production wrap of the {@code server.execute} call in
@@ -64,9 +63,12 @@ class PoiBlockChangeCallbackTest {
         // Physical Main (and any foreign thread) keeps MinecraftServer.execute,
         // which itself decides between inline and queued exactly as vanilla.
         List<Runnable> executed = new ArrayList<>();
-        Runnable callback = () -> fail("the wrap must not run the callback off a simulation thread");
-        publish(PoiTypes.FLETCHER, callback, executed::add);
-        assertEquals(List.of(callback), executed);
+        List<String> events = new ArrayList<>();
+        publish(PoiTypes.FLETCHER, () -> events.add("callback"), executed::add);
+        assertEquals(1, executed.size());
+        assertEquals(List.of(), events, "the wrap must not run the callback off a simulation thread");
+        executed.get(0).run();
+        assertEquals(List.of("callback"), events);
     }
 
     // 26.4: PoiTypes constants are holders (26.3: resource keys looked up here).

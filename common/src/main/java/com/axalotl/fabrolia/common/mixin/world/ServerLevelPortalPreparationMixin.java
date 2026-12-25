@@ -2,6 +2,7 @@ package com.axalotl.fabrolia.common.mixin.world;
 
 import com.axalotl.fabrolia.common.ParallelProcessor;
 import com.axalotl.fabrolia.common.regions.NetherPortalPreparation;
+import com.axalotl.fabrolia.common.regions.PoiChangeOrder;
 import com.axalotl.fabrolia.common.regions.PoiPublicationFence;
 import com.axalotl.fabrolia.common.regions.RegionScheduler;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
@@ -21,16 +22,16 @@ import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
+import java.util.function.Consumer;
+
 @Mixin(ServerLevel.class)
 public abstract class ServerLevelPortalPreparationMixin implements NetherPortalPreparation.PoiAccess {
     @Unique
     private final PoiPublicationFence fabrolia$portalPublications =
             new PoiPublicationFence(RegionScheduler::publishFatalAndSelectWinner);
 
-    /** Positions with a queued nether_portal POI publication (count per position). */
     @Unique
-    private final java.util.concurrent.ConcurrentHashMap<Long, Integer> fabrolia$pendingPortalPositions =
-            new java.util.concurrent.ConcurrentHashMap<>();
+    private final PoiChangeOrder fabrolia$poiChanges = new PoiChangeOrder();
 
     @Override
     public PoiPublicationFence fabrolia$portalPublications() {
@@ -62,39 +63,18 @@ public abstract class ServerLevelPortalPreparationMixin implements NetherPortalP
                                                 Operation<Void> original,
                                                 @Local(argsOnly = true) BlockPos pos,
                                                 @Local(argsOnly = true) Holder<PoiType> poiType) {
-        long key = pos.asLong();
+        long position = pos.asLong();
+        Consumer<Runnable> execute = change -> original.call(server, change);
+        Consumer<Runnable> queue = change -> server.schedule(new TickTask(server.getTickCount(), change));
         if (!poiType.is(PoiTypes.NETHER_PORTAL)) {
-            if (this.fabrolia$pendingPortalPositions.containsKey(key)) {
-                // A portal publication of this position is still queued (portal
-                // frame broken, then a POI block placed, or one state change
-                // portal -> other POI). Vanilla applies them in order; running this
-                // one inline would let the queued portal remove delete the new
-                // record (audit D-19). Queue it behind, never inline.
-                server.schedule(new TickTask(server.getTickCount(), callback));
-            } else if (ParallelProcessor.isServerExecutionThread()) {
-                callback.run();
-            } else {
-                original.call(server, callback);
-            }
+            this.fabrolia$poiChanges.publish(position, callback, ParallelProcessor.isServerExecutionThread(), execute, queue);
             return;
         }
-        this.fabrolia$pendingPortalPositions.merge(key, 1, Integer::sum);
-        Runnable counted = () -> {
-            try {
-                callback.run();
-            } finally {
-                this.fabrolia$pendingPortalPositions.computeIfPresent(key, (k, v) -> v > 1 ? v - 1 : null);
-            }
-        };
-        this.fabrolia$portalPublications.submit(counted, tracked -> {
-            if (NetherPortalPreparation.deferGenerationPublication((ServerLevel) (Object) this)) {
-                // execute may inline on Main even with older queued worldgen adds.
-                // Do not let a portal replacement remove overtake its earlier add.
-                server.schedule(new TickTask(server.getTickCount(), tracked));
-            } else {
-                original.call(server, tracked);
-            }
-        });
+        // execute may run at once on Main although adds of the world generation still wait there.
+        // A replaced portal block must not be removed before it was added.
+        boolean generating = NetherPortalPreparation.deferGenerationPublication((ServerLevel) (Object) this);
+        this.fabrolia$portalPublications.submit(callback,
+                tracked -> this.fabrolia$poiChanges.publish(position, tracked, false, generating ? queue : execute, queue));
     }
 
     @Inject(method = "getWorldBorder", at = @At("HEAD"), cancellable = true)
