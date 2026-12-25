@@ -213,6 +213,8 @@
     "modwork.PlayerMixin",
     "modwork.ServerPlayerGameModeMixin",
     "modwork.ServerPlayerMixin",
+    "modwork.ShelfContainerMixin",
+    "modwork.SingleItemContainerMixin",
     "modwork.TickTaskAccessor",
     "network.ClientboundLevelChunkWithLightPacketMixin",
     "network.ServerCommonPacketListenerAccessor",

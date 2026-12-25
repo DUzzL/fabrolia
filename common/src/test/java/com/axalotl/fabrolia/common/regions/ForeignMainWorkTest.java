@@ -378,6 +378,36 @@ final class ForeignMainWorkTest {
                 .contains("ForeignMainWork.changesBlockEntity(this.level, this.worldPosition)"));
     }
 
+    /** Containers that are not of the base class of chests, hoppers and furnaces. */
+    @Test
+    void potsJukeboxesAndShelvesHaveHooksToo() throws Exception {
+        java.util.Set<String> others = new java.util.TreeSet<>();
+        Class<?> base = net.minecraft.world.level.block.entity.BaseContainerBlockEntity.class;
+        try (var vanilla = new java.util.jar.JarFile(java.nio.file.Path.of(
+                base.getProtectionDomain().getCodeSource().getLocation().toURI()).toFile())) {
+            for (String name : vanilla.stream().map(java.util.jar.JarEntry::getName).toList()) {
+                if (!name.startsWith("net/minecraft/world/level/block/entity/") || !name.endsWith(".class")) continue;
+                Class<?> type = Class.forName(name.replace('/', '.').substring(0, name.length() - 6), false,
+                        base.getClassLoader());
+                if (net.minecraft.world.level.block.entity.BlockEntity.class.isAssignableFrom(type)
+                        && net.minecraft.world.Container.class.isAssignableFrom(type) && !base.isAssignableFrom(type)) {
+                    others.add(type.getSimpleName());
+                }
+            }
+        }
+        assertEquals(java.util.Set.of("ChiseledBookShelfBlockEntity", "DecoratedPotBlockEntity", "JukeboxBlockEntity",
+                "ShelfBlockEntity"), others);
+        String single = TestSources.fabroliaSource("common/mixin/modwork/SingleItemContainerMixin.java");
+        assertTrue(single.contains("@Mixin({DecoratedPotBlockEntity.class, JukeboxBlockEntity.class})"));
+        assertTrue(section(single, "method = \"getTheItem()", "\n    }\n").contains("ForeignMainWork.readsBlockEntity("));
+        for (String write : new String[]{"splitTheItem(I)", "setTheItem("}) {
+            assertTrue(section(single, "method = \"" + write, "\n    }\n").contains("ForeignMainWork.changesBlockEntity("), write);
+        }
+        String shelves = TestSources.fabroliaSource("common/mixin/modwork/ShelfContainerMixin.java");
+        assertTrue(shelves.contains("@Mixin({ChiseledBookShelfBlockEntity.class, ShelfBlockEntity.class})"));
+        assertTrue(section(shelves, "method = \"getItems()", "\n    }\n").contains("ForeignMainWork.readsBlockEntity("));
+    }
+
     private static java.util.Set<String> containersWithTheirOwn(String name) throws Exception {
         java.util.Set<String> own = new java.util.TreeSet<>();
         for (String type : new String[]{"AbstractFurnaceBlockEntity", "BarrelBlockEntity", "BrewingStandBlockEntity",
@@ -411,7 +441,8 @@ final class ForeignMainWorkTest {
         String mixins = TestSources.resourceOrThrow("fabrolia.common.mixins.json");
         for (String mixin : new String[]{"BlockableEventLoop", "ContainerBlockEntity",
                 "ContainerBlockEntityWrite", "CrafterBlockEntityRead", "Entity", "HopperBlockEntityTake", "Inventory",
-                "ItemEntity", "ItemStack", "Level", "LivingEntity", "Player", "ServerPlayerGameMode", "ServerPlayer"}) {
+                "ItemEntity", "ItemStack", "Level", "LivingEntity", "Player", "ServerPlayerGameMode", "ServerPlayer",
+                "ShelfContainer", "SingleItemContainer"}) {
             assertTrue(mixins.contains("\"modwork." + mixin + "Mixin\""), mixin);
         }
         assertFirst("entity/EntityMixin", "private void setRemoved(", "ForeignMainWork.changes(self);");
