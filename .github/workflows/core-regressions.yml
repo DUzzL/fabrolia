@@ -53,6 +53,10 @@ jobs:
             --tests '*BrainFlatBehaviorTest' --tests '*GateBehaviorMixinTest' \
             --tests '*HardColliderIndexTest' --tests '*LithiumAiTaskCancellationTest' \
             --tests '*PoiChunkLoadFenceTest' --tests '*PoiTakeTicketAtomicityTest' \
+            --tests '*PoiSearchTest' --tests '*MemoryGateMixinsTest' --tests '*SelectorIndexTest' \
+            --tests '*BlockSweepTest' --tests '*WalkTypeCacheTest' \
+            --tests '*IslandRangesTest' --tests '*IslandVisitsOrderTest' \
+            --tests '*IslandEntityTrackingWiringTest' --tests '*FunctionPartitionListingWiringTest' \
             --tests '*RegionWorkerPoolSchedulerTest.pureCalculation*' \
             --tests '*StatsRecordingTest' --tests '*ServerClockIsolationTest' \
             --tests '*PlayerTickOrderTest' --tests '*TransferredLateHandoffRaceTest' \
