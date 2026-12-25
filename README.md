@@ -76,9 +76,10 @@ Operators:
 | `/fabrolia regions top verbose [count]` | 4 | Raw island figures for diagnosis. |
 | `/fabrolia regions debug orderids` | 4 | Item order-ID counters: records, dropped and late records, pending movement-gate skips, forced slot closes, write landings, waits and their timeouts (absent with `-Dfabrolia.orderIds=false`). |
 | `/fabrolia regions crossdim [on\|off]` | 4 | Overworld/Nether island coupling. |
+| `/fabrolia functions plan` | 4 | How the tick functions of datapacks are split among the islands, line by line. |
 | `/fabrolia config reload` | 4 | Reloads `config/fabrolia.toml`. |
 | `/fabrolia config toggle` | 4 | Disables or enables Fabrolia. |
-| `/fabrolia config synchronizedEntities [add\|remove <entity>]` | 4 | Entity types that always tick on the main thread. |
+| `/fabrolia config synchronizedEntities [add\|remove <entity>]` | 4 | Entity types that tick serially when region threading is off. |
 
 Diagnostics live under `/fabrolia regions debug`. On Fabric, a permissions mod
 that answers Fabric API's permission checks can grant the permissions

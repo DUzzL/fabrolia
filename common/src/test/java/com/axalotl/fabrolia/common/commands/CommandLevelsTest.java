@@ -35,7 +35,8 @@ class CommandLevelsTest {
     void everyCommandNeedsTheLevelTheReadmeNames() throws Exception {
         String readme = TestSources.repoSourceOrSkip("README.md");
         CommandNode<CommandSourceStack> root =
-                RegionCommand.register(StatsCommand.registerStatus(Commands.literal("fabrolia"))).build();
+                FunctionsCommand.register(RegionCommand.register(
+                        StatsCommand.registerStatus(Commands.literal("fabrolia")))).build();
         int rows = 0;
         for (Matcher row = ROW.matcher(readme); row.find(); ) {
             String command = row.group(1).replace("\\|", "|");
