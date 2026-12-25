@@ -3025,6 +3025,35 @@ public final class IslandCommands {
         return false;
     }
 
+    /** {@link #runConsoleCommands} inside vanilla's own drain of the console commands; elsewhere {@code commands}. */
+    public static Runnable consoleCommandsUnderOneFence(Object server, Runnable commands) {
+        return () -> {
+            if (ConsoleCommandFenceScope.inDedicatedConsoleInputs(server)) runConsoleCommands(commands);
+            else commands.run();
+        };
+    }
+
+    /**
+     * Runs all console commands of one tick under one fence. In vanilla nothing ticks between two of them. With a
+     * fence for each command an island behind Main ran its next tick in between, and Main waited for it every time.
+     */
+    private static void runConsoleCommands(Runnable commands) {
+        if (!requiresMainFence() || fenceWindowHeld() || !quiesceAllExcept(null)) {
+            commands.run(); // Each command still takes the fence that it needs.
+            return;
+        }
+        VanillaOutcome<Void> outcome = new VanillaOutcome<>();
+        Throwable failure = null;
+        try {
+            settleHandedOver();
+            RegionScheduler.runSuccessBodyIfHealthy(() -> outcome.run(commands));
+        } catch (Throwable thrown) {
+            failure = RegionScheduler.publishFatalAndSelectWinner(thrown);
+        }
+        releaseAllExceptAndPropagate(failure);
+        outcome.get();
+    }
+
     /**
      * Applies what the islands left to Main before it fenced them: a pearl's landing, the statistic or the
      * advancement of a distant player, a chunk ticket. In vanilla that happened inside their ticks. A console

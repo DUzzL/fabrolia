@@ -38,6 +38,32 @@ final class CommandEntityCatchEdgeWiringTest {
                 "a late island hands over its last work while Main waits for it: first the fence, then the drain");
     }
 
+    /** Nothing ticks between two console commands of one tick, and a late island is waited for once. */
+    @Test
+    void theConsoleCommandsOfOneTickShareTheirFence() throws Exception {
+        String mixin = TestSources.fabroliaSourceOrThrow("common/mixin/commands/DedicatedServerConsoleCommandMixin.java");
+        String entry = section(mixin, "private void fabrolia$frameExactConsoleInputEntry(", "\n    }\n");
+        assertTrue(entry.contains("this.consoleInput.size() > 1")
+                && entry.contains("? IslandCommands.consoleCommandsUnderOneFence(server, commands) : commands);"));
+
+        String commands = TestSources.fabroliaSourceOrThrow("common/regions/IslandCommands.java");
+        assertTrue(commands.contains(
+                "if (ConsoleCommandFenceScope.inDedicatedConsoleInputs(server)) runConsoleCommands(commands);"));
+        String shared = section(commands, "private static void runConsoleCommands(Runnable commands) {", "\n    }\n");
+        int fence = shared.indexOf("|| !quiesceAllExcept(null)");
+        int settle = shared.indexOf("settleHandedOver();", fence);
+        int body = shared.indexOf("RegionScheduler.runSuccessBodyIfHealthy(() -> outcome.run(commands));", settle);
+        int failed = shared.indexOf("failure = RegionScheduler.publishFatalAndSelectWinner(thrown);", body);
+        int released = shared.indexOf("releaseAllExceptAndPropagate(failure);", failed);
+        assertTrue(fence > 0 && settle > fence && body > settle && failed > body && released > failed
+                && shared.indexOf("outcome.get();", released) > released);
+
+        String landing = TestSources.fabroliaSourceOrThrow("common/mixin/orderid/IslandCommandsLandingMixin.java");
+        String marked = section(landing, "@Inject(method = \"runConsoleCommands\", at = @At(\"HEAD\")", "\n    }\n");
+        assertTrue(marked.contains("LandingGate.markTail();"),
+                "without the mark Main does not wait for the islands to complete the tick");
+    }
+
     private static void assertSettlesBeforeBody(String source, String start, String settle, String body) {
         int from = source.indexOf(start);
         int settled = source.indexOf(settle, from);

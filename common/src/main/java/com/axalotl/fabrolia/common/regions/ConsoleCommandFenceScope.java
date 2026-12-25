@@ -160,6 +160,11 @@ public final class ConsoleCommandFenceScope {
         finishAndRethrow(failure, cleanup);
     }
 
+    /** Whether this is vanilla's own drain of the console commands, where Main holds no lock. */
+    public static boolean inDedicatedConsoleInputs(Object server) {
+        return inExactDrainEntry(LOCAL.get(), server);
+    }
+
     /** Exact innermost invoke. Direct/public/player paths run unchanged; the
      * separate authenticated RCON topology has its own provenance ledger. */
     public static void runDedicatedConsolePrefixedCommand(

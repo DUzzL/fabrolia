@@ -1,6 +1,7 @@
 package com.axalotl.fabrolia.common.mixin.commands;
 
 import com.axalotl.fabrolia.common.regions.ConsoleCommandFenceScope;
+import com.axalotl.fabrolia.common.regions.IslandCommands;
 import com.axalotl.fabrolia.common.regions.RconCommandFenceScope;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
@@ -8,8 +9,12 @@ import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.commands.Commands;
 import net.minecraft.server.dedicated.DedicatedServer;
+import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.injection.At;
+
+import java.util.Queue;
 
 /**
  * Marks Minecraft 26.2's exact top-level dedicated-console dispatch and the
@@ -19,6 +24,8 @@ import org.spongepowered.asm.mixin.injection.At;
  */
 @Mixin(DedicatedServer.class)
 public abstract class DedicatedServerConsoleCommandMixin {
+
+    @Shadow @Final private Queue<String> consoleInput;
 
     @WrapMethod(
             method = "runCommand(Ljava/lang/String;)Ljava/lang/String;",
@@ -96,8 +103,9 @@ public abstract class DedicatedServerConsoleCommandMixin {
     @WrapMethod(method = "handleConsoleInputs()V", require = 1, allow = 1)
     private void fabrolia$frameExactConsoleInputEntry(Operation<Void> original) {
         DedicatedServer server = (DedicatedServer) (Object) this;
-        ConsoleCommandFenceScope.runDedicatedConsoleInputsEntry(
-                server, () -> original.call());
+        Runnable commands = () -> original.call();
+        ConsoleCommandFenceScope.runDedicatedConsoleInputsEntry(server, this.consoleInput.size() > 1
+                ? IslandCommands.consoleCommandsUnderOneFence(server, commands) : commands);
     }
 
     @WrapOperation(

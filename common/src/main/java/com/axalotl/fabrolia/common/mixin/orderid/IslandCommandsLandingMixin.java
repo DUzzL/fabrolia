@@ -7,6 +7,7 @@ import org.objectweb.asm.Opcodes;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 /**
@@ -17,6 +18,12 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
  */
 @Mixin(value = IslandCommands.class, remap = false)
 abstract class IslandCommandsLandingMixin {
+    /** The fence that all console commands of one tick share is a tail write, like that of a single command. */
+    @Inject(method = "runConsoleCommands", at = @At("HEAD"), require = 1, allow = 1)
+    private static void fabrolia$markConsoleCommands(CallbackInfo ci) {
+        LandingGate.markTail();
+    }
+
     @Inject(method = "quiesceAllExcept(Lcom/axalotl/fabrolia/common/regions/IslandRegistry$PIsland;J)Z",
             require = 1, allow = 1,
             at = @At(value = "NEW", target = "com/axalotl/fabrolia/common/regions/IslandCommands$GlobalFenceFrame"))
