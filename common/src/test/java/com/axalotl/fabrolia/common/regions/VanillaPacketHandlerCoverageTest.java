@@ -263,6 +263,9 @@ class VanillaPacketHandlerCoverageTest {
             assertTrue(heads.contains("packet instanceof net.minecraft.network.protocol.game." + packet), packet);
         }
         assertTrue(heads.contains("!listener.player.isPassenger()"), "a rider's look costs no wait");
+        assertTrue(!heads.contains("ServerboundClientTickEndPacket"), "the end of a client tick waits for no island");
+        assertTrue(ticks.contains("if (venueClaim != null && venueClaim != venue && !endsClientTick(inbound)) {"),
+                "but it keeps the claim of the movement before it");
     }
 
     /** The handlers that {@code PlayerInteractionOwnerMixin} wraps. */

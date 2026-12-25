@@ -8987,7 +8987,7 @@ public final class AsyncIslandPlayerTicks {
             try {
                 IslandRegistry.PIsland venue = ownVenueHead
                         ? ownVenueIsland(inbound, listener) : null;
-                if (venueClaim != null && venueClaim != venue) {
+                if (venueClaim != null && venueClaim != venue && !endsClientTick(inbound)) {
                     IslandRegistry.PIsland released = venueClaim;
                     venueClaim = null;
                     IslandCommands.mainRelease(released);
@@ -9146,6 +9146,14 @@ public final class AsyncIslandPlayerTicks {
                         && listener.player != null && !listener.player.isPassenger()
                 || packet instanceof net.minecraft.network.protocol.game.ServerboundAcceptTeleportationPacket
                 || packet instanceof net.minecraft.network.protocol.game.ServerboundSetCarriedItemPacket;
+    }
+
+    /**
+     * The end of a client's tick follows every movement and resets the marks that movement left. It keeps the claim of
+     * the movement before it, so that no unit of the island starts between two of them, but takes none of its own.
+     */
+    private static boolean endsClientTick(InboundPacket inbound) {
+        return inbound.packet instanceof net.minecraft.network.protocol.game.ServerboundClientTickEndPacket;
     }
 
     /** The live island an own-venue head's body would claim, or null when it would take none. */
