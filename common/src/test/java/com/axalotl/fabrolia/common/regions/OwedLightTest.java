@@ -47,6 +47,7 @@ import java.util.function.ObjLongConsumer;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
@@ -420,6 +421,100 @@ class OwedLightTest {
         }
     }
 
+    /** In vanilla a save comes between two unloads, never into one. */
+    @Test
+    void aLevelSaveInTheWaitForAnIslandUnloadsWhatWaits() throws Exception {
+        try (World w = new World()) {
+            w.f.pool.start();
+            Unloads unloads = new Unloads(w);
+            unloads.of(LAMP).run();
+            unloads.of(LAMP.east(16)).run();
+            assertEquals(2, unloads.deferred.size());
+            AtomicBoolean ticks = new AtomicBoolean();
+            AtomicInteger savedInTheWait = new AtomicInteger();
+            IslandMainCallTest.runUnits(w.f, List.of(() -> {
+                ticks.set(true);
+                IslandMainCall.run("a save", () -> {
+                    unloads.levelSave();
+                    savedInTheWait.set(unloads.saved);
+                });
+            }), () -> {
+                if (ticks.get()) unloads.atProcessHead();
+            });
+            assertEquals(2, savedInTheWait.get());
+            assertEquals(2, unloads.saved, "each once");
+            assertTrue(unloads.deferred.isEmpty());
+        }
+        String map = TestSources.fabroliaSource("common/mixin/server/ChunkMapMixin.java");
+        assertTrue(map.contains("if (deferred == null || draining && !levelSave) return;"));
+        assertTrue(map.contains("fabrolia$drainingOwnerUnloads = draining;"));
+    }
+
+    @Test
+    void aListenerOfAnUnloadMaySaveTheLevel() throws Exception {
+        try (World w = new World()) {
+            w.f.pool.start();
+            Unloads unloads = new Unloads(w);
+            unloads.listener = () -> {
+                unloads.listener = () -> {};
+                unloads.levelSave();
+            };
+            unloads.of(LAMP).run();
+            unloads.of(LAMP.east(16)).run();
+            unloads.atProcessHead();
+            assertEquals(2, unloads.saved);
+            assertTrue(unloads.deferred.isEmpty());
+        }
+    }
+
+    /** Vanilla saves all chunks after a failure. This one is in no other place any more. */
+    @Test
+    void anUnloadThatDidNotBeginOutlivesAFailure() throws Exception {
+        World w = new World();
+        try {
+            w.f.pool.start();
+            Unloads unloads = new Unloads(w);
+            Runnable waits = unloads.of(LAMP), comes = unloads.of(LAMP.east(16));
+            waits.run();
+            RegionScheduler.publishFatalFailure(new IllegalStateException("an island failed"));
+            assertThrows(IllegalStateException.class, unloads::atProcessHead);
+            assertThrows(IllegalStateException.class, comes::run);
+            assertEquals(List.of(waits, comes), List.copyOf(unloads.deferred));
+            assertEquals(0, unloads.saved);
+        } finally {
+            try {
+                w.close();
+            } catch (Throwable failed) {
+                // The pool stops with the failure.
+            }
+        }
+    }
+
+    /** It took the chunk out of the map before it failed. */
+    @Test
+    void anUnloadThatFailedIsNotTriedAgain() throws Exception {
+        World w = new World();
+        try {
+            w.f.pool.start();
+            Unloads unloads = new Unloads(w);
+            unloads.of(LAMP).run();
+            unloads.listener = () -> {
+                throw new AssertionError("a listener of a mod");
+            };
+            assertThrows(AssertionError.class, unloads::atProcessHead);
+            assertEquals(1, unloads.saved);
+            unloads.atProcessHead();
+            assertEquals(1, unloads.saved);
+            assertTrue(unloads.deferred.isEmpty());
+        } finally {
+            try {
+                w.close();
+            } catch (Throwable failed) {
+                // The pool stops with the failure.
+            }
+        }
+    }
+
     /** ScalableLux without C2ME passes what it hears on to the server thread. A later change there is not to overtake it. */
     @Test
     void anEngineOfTheServerThreadHearsOfTheChangesInTheirOrder() throws Exception {
@@ -632,6 +727,7 @@ class OwedLightTest {
         final Method due;
         final ConcurrentHashMap<Long, Runnable> unloading = new ConcurrentHashMap<>();
         int saved;
+        Runnable listener = () -> {};
 
         Unloads(World world) throws Exception {
             this.world = world;
@@ -644,7 +740,7 @@ class OwedLightTest {
             task = type.getDeclaredConstructor(ServerLevel.class, long.class, ChunkHolder.class,
                     Long2ObjectLinkedOpenHashMap.class, ConcurrentLinkedQueue.class, ConcurrentHashMap.class, Runnable.class);
             task.setAccessible(true);
-            due = type.getDeclaredMethod("runAtProcessHead");
+            due = type.getDeclaredMethod("runDue", ConcurrentLinkedQueue.class);
             due.setAccessible(true);
         }
 
@@ -659,13 +755,15 @@ class OwedLightTest {
             long chunk = ChunkPos.containing(pos).pack();
             ChunkHolder holder = pending.get(chunk);
             return (Runnable) task.newInstance(world.f.level, chunk, holder, pending, deferred, unloading, (Runnable) () -> {
-                if (pending.remove(chunk, holder)) saved++;
+                if (!pending.remove(chunk, holder)) return;
+                saved++;
+                listener.run();
             });
         }
 
         void atProcessHead() {
             try {
-                for (int left = deferred.size(); left > 0; left--) due.invoke(deferred.poll());
+                due.invoke(null, deferred);
             } catch (InvocationTargetException failed) {
                 FailStops.<RuntimeException>rethrow(failed.getCause());
             } catch (IllegalAccessException impossible) {

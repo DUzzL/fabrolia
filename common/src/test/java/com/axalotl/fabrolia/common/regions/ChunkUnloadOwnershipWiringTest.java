@@ -77,11 +77,13 @@ final class ChunkUnloadOwnershipWiringTest {
         assertEquals(1, callCount(method(taskType, "comeAgain"),
                 "com/axalotl/fabrolia/common/regions/RegionScheduler",
                 "commitSuccessIfHealthy"));
-        assertEquals(1, taskType.methods.stream().mapToInt(candidate ->
+        assertEquals(1, callCount(execute, "java/util/concurrent/ConcurrentLinkedQueue", "add"),
+                "a failure ahead of the body leaves the chunk to the save that follows");
+        assertEquals(2, taskType.methods.stream().mapToInt(candidate ->
                         callCount(candidate,
                                 "java/util/concurrent/ConcurrentLinkedQueue",
                                 "add")).sum(),
-                "an owned continuation has exactly one deferred publication edge");
+                "an owned continuation has exactly one deferred publication edge besides");
         assertEquals(1, callCount(execute, REGION_RUNTIME, "islandOwnerOfChunk"));
         assertEquals(1, callCount(execute, "java/util/concurrent/CompletableFuture",
                 "completeExceptionally"),
@@ -112,7 +114,7 @@ final class ChunkUnloadOwnershipWiringTest {
                 "fabrolia$drainDeferredOwnerUnloads"));
 
         MethodNode drain = method(mixin, "fabrolia$drainDeferredOwnerUnloads");
-        assertEquals(1, callCount(drain, UNLOAD_TASK, "runAtProcessHead"));
+        assertEquals(1, callCount(drain, UNLOAD_TASK, "runDue"));
         assertTrue(drain.tryCatchBlocks.stream().anyMatch(block -> block.type == null),
                 "the re-entry flag must clear on every exceptional drain exit");
 
