@@ -4501,6 +4501,10 @@ public final class RegionizedServer {
             RegionScheduler.queueMainSyncFencedTick(e, () -> fabrolia$admitFencedTick(e, lvl), null);
             return;
         }
+        if (ParallelProcessor.leashedOutsideIsland(e, this, region.domain.owner)) {
+            RegionScheduler.queueMainSyncFencedTick(e, () -> fabrolia$admitFencedTick(e, lvl), null);
+            return;
+        }
         if (e instanceof net.minecraft.world.entity.item.PrimedTnt tnt
                 && TntExplosionFootprint.requiresGlobalFence(this, region, tnt)) {
             RegionScheduler.queueMainSyncFencedTick(e, () -> fabrolia$admitFencedTick(e, lvl), null);

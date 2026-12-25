@@ -632,6 +632,37 @@ public final class ParallelProcessor {
     }
 
     /**
+     * True when a leash in {@code entity}'s tree leads into another island: the mob or its holder was moved by a
+     * command, a pearl or a gateway, or a loaded mob looks for its fence. Vanilla's {@code Leashable.tickLeash}
+     * then breaks the leash, which searches the mobs at the holder and removes a fence knot there, or puts a new
+     * knot on the fence. A leash breaks after a few blocks, so this lasts one tick. A holder in another level
+     * does not break it; vanilla leaves that one alone.
+     */
+    public static boolean leashedOutsideIsland(Entity entity,
+                                               com.axalotl.fabrolia.common.regions.RegionizedServer runtime,
+                                               com.axalotl.fabrolia.common.regions.IslandRegistry.PIsland owner) {
+        if (runtime == null) return false;
+        if (entity instanceof net.minecraft.world.entity.Leashable leashable) {
+            var leash = leashable.getLeashData();
+            if (leash != null) {
+                Entity holder = leash.leashHolder;
+                net.minecraft.core.BlockPos fence = leash.delayedLeashInfo == null ? null
+                        : leash.delayedLeashInfo.right().orElse(null);
+                if (holder != null && holder.level() == runtime.level
+                        && runtime.islandOwnerOfChunk(holder.chunkPosition().pack()) != owner
+                        || fence != null && runtime.islandOwnerOfChunk(
+                        net.minecraft.world.level.ChunkPos.pack(fence)) != owner) {
+                    return true;
+                }
+            }
+        }
+        for (Entity passenger : entity.getPassengers()) {
+            if (leashedOutsideIsland(passenger, runtime, owner)) return true;
+        }
+        return false;
+    }
+
+    /**
      * True when a non-player in {@code entity}'s tree holds an End-portal process
      * in the End: vanilla's exit-portal destination
      * ({@code EndPortalBlock#getPortalDestination} → {@code Entity#adjustSpawnLocation})
