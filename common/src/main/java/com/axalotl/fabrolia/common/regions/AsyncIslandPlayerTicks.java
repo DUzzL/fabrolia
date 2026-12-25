@@ -8971,7 +8971,7 @@ public final class AsyncIslandPlayerTicks {
                     break;
                 }
                 ownVenueHead = state.mainInteractionPacket != inbound
-                        && isOwnVenueIngressHead(inbound);
+                        && isOwnVenueIngressHead(inbound, listener);
                 if (state.mainExecutionLeases > 0) OWN_LEASE_INGRESS_HANDLERS.increment();
                 state.mainIngressHandlerActive = true;
             }
@@ -9124,12 +9124,22 @@ public final class AsyncIslandPlayerTicks {
      * sends both every tick; each used to take — and wait for — that same island
      * claim separately, and the island could start a whole new unit in every gap
      * between two heads. One drain now holds the claim across such a run.
+     *
+     * <p>Movement and the hotbar normally run in the player's own turn on the island. Behind a packet that needs
+     * Main, such as the use of a block, they run here, and no wrapper of their handlers claims the island: a step
+     * tramples farmland, presses plates and falls to death, all of it in blocks and items that the island ticks.
+     * A passenger's movement packet only turns the head, and riders send it all the time.
      */
-    private static boolean isOwnVenueIngressHead(InboundPacket inbound) {
+    private static boolean isOwnVenueIngressHead(InboundPacket inbound,
+                                                 ServerGamePacketListenerImpl listener) {
         if (inbound.listenerTick != null) return true;
         Packet<?> packet = inbound.packet;
         return packet instanceof net.minecraft.network.protocol.game.ServerboundMoveVehiclePacket
-                || packet instanceof net.minecraft.network.protocol.game.ServerboundPaddleBoatPacket;
+                || packet instanceof net.minecraft.network.protocol.game.ServerboundPaddleBoatPacket
+                || packet instanceof net.minecraft.network.protocol.game.ServerboundMovePlayerPacket
+                        && listener.player != null && !listener.player.isPassenger()
+                || packet instanceof net.minecraft.network.protocol.game.ServerboundAcceptTeleportationPacket
+                || packet instanceof net.minecraft.network.protocol.game.ServerboundSetCarriedItemPacket;
     }
 
     /** The live island an own-venue head's body would claim, or null when it would take none. */

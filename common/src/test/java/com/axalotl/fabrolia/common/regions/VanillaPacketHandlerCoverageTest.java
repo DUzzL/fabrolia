@@ -224,6 +224,47 @@ class VanillaPacketHandlerCoverageTest {
         assertEquals(packets, routed, "a menu of another island goes to Main");
     }
 
+    /**
+     * What Main handles beside the running islands. A new handler here needs a reason, or a wrapper in
+     * {@code PlayerInteractionOwnerMixin}.
+     */
+    @Test
+    void theHandlersThatRunBesideTheIslandsAreKnown() throws Exception {
+        java.util.Set<String> unowned = new java.util.TreeSet<>();
+        for (MethodNode handler : publicPacketHandlers(readClass(readClassBytes(ServerGamePacketListenerImpl.class))).values()) {
+            Class<?> packet = Class.forName(org.objectweb.asm.Type.getArgumentTypes(handler.desc)[0].getClassName());
+            // The four movement packets extend an abstract one.
+            if (callsPacketUtils(handler) && !java.lang.reflect.Modifier.isAbstract(packet.getModifiers())
+                    && AsyncIslandPacketPolicy.classifyType(packet) == AsyncIslandPacketPolicy.Lane.MAIN_FIFO) {
+                unowned.add(handler.name);
+            }
+        }
+        unowned.removeAll(ownerWraps().keySet());
+        assertEquals(java.util.Set.of(
+                // Its teleport takes the fence itself.
+                "handleTeleportToEntityPacket",
+                // Only the camera of a spectator.
+                "handleSpectatorAction",
+                // Fields that are written whole, and synced data whose change marks come last.
+                "handleClientInformation",
+                // Chat keys: Main's alone.
+                "handleChatSessionUpdate"), unowned);
+    }
+
+    /** Behind a packet that needs Main these run there too, and no wrapper of their handlers claims the island. */
+    @Test
+    void movementAndHotbarOnMainHoldTheIslandOfThePlayer() throws Exception {
+        String ticks = com.axalotl.fabrolia.common.testsupport.TestSources.fabroliaSourceOrThrow(
+                "common/regions/AsyncIslandPlayerTicks.java");
+        int from = ticks.indexOf("private static boolean isOwnVenueIngressHead(");
+        String heads = ticks.substring(from, ticks.indexOf("\n    }\n", from));
+        for (String packet : java.util.List.of("ServerboundMovePlayerPacket", "ServerboundAcceptTeleportationPacket",
+                "ServerboundSetCarriedItemPacket", "ServerboundMoveVehiclePacket", "ServerboundPaddleBoatPacket")) {
+            assertTrue(heads.contains("packet instanceof net.minecraft.network.protocol.game." + packet), packet);
+        }
+        assertTrue(heads.contains("!listener.player.isPassenger()"), "a rider's look costs no wait");
+    }
+
     /** The handlers that {@code PlayerInteractionOwnerMixin} wraps. */
     private static Map<String, MethodNode> ownerWraps() throws Exception {
         Map<String, MethodNode> wrapped = new TreeMap<>();

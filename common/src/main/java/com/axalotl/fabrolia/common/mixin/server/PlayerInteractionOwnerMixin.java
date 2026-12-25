@@ -338,6 +338,46 @@ public abstract class PlayerInteractionOwnerMixin {
                 body -> withOperatorFence("game rule screen", body), () -> original.call(packet));
     }
 
+    /** The game mode switcher (F3+F4), as {@code /gamemode}: it can also set down a parrot or freeze water. */
+    @WrapMethod(method = "handleChangeGameMode")
+    private void fabrolia$fenceGameMode(ServerboundChangeGameModePacket packet, Operation<Void> original) {
+        AsyncIslandPlayerTicks.runVanillaPacketBody(
+                body -> withOperatorFence("game mode switcher", body), () -> original.call(packet));
+    }
+
+    /** The pause menu, as {@code /difficulty}: all mobs of a tick see the same difficulty. */
+    @WrapMethod(method = "handleChangeDifficulty")
+    private void fabrolia$fenceDifficulty(ServerboundChangeDifficultyPacket packet, Operation<Void> original) {
+        AsyncIslandPlayerTicks.runVanillaPacketBody(
+                body -> withHostFence("difficulty screen", body), () -> original.call(packet));
+    }
+
+    @WrapMethod(method = "handleLockDifficulty")
+    private void fabrolia$fenceDifficultyLock(ServerboundLockDifficultyPacket packet, Operation<Void> original) {
+        AsyncIslandPlayerTicks.runVanillaPacketBody(
+                body -> withHostFence("difficulty screen", body), () -> original.call(packet));
+    }
+
+    /**
+     * The statistics screen empties the list of changed statistics, to which the island adds: a mob that the
+     * player's arrow kills counts there. A respawn takes its own fence.
+     */
+    @WrapMethod(method = "handleClientCommand")
+    private void fabrolia$ownStatistics(ServerboundClientCommandPacket packet, Operation<Void> original) {
+        if (packet.getAction() != ServerboundClientCommandPacket.Action.REQUEST_STATS) {
+            original.call(packet);
+            return;
+        }
+        AsyncIslandPlayerTicks.runVanillaPacketBody(this::withPlayerOwner, () -> original.call(packet));
+    }
+
+    /** The host of a singleplayer world may change the difficulty without cheats. */
+    private void withHostFence(String operation, Runnable body) {
+        if (fabrolia$rawEntry() || !fabrolia$operator()
+                && !this.player.level().getServer().isSingleplayerOwner(this.player.nameAndId())) body.run();
+        else AsyncIslandPlayerTicks.runFencedMainMutation(operation, body);
+    }
+
     private void withOperatorBlock(BlockPos pos, Runnable body) {
         if (fabrolia$rawEntry() || !fabrolia$operator()) body.run();
         else withOwner(ChunkPos.pack(pos), body);
