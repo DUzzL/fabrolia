@@ -621,7 +621,8 @@ Key files in `C/regions/`, grouped by topic. Each name is `C/regions/<Name>.java
   shrieker needs in its tick.
 - Absolute timers in entities and block entities (trial spawner, neutral-mob anger, villager
   sleep/work/restock/gossip, brain behaviour ends and schedule check, camel pose, copper golem
-  weathering, armor stand double hit, bell)
+  weathering, armor stand double hit, bell, the last hit; of players also the hits of their spear and the
+  shoulder parrot)
   are kept in the clock of their basis (`TimerClocks`): saves write them in W (also from an
   island ahead of W), loads read W, a region domain change moves them with its scheduled
   ticks, and an entity tick moves them to the clock the thread reads. Goal, navigation and

@@ -50,13 +50,13 @@ public abstract class EntityTimerClockMixin implements TimerClocks.Stamped {
     @Inject(method = "commonTick", at = @At("HEAD"))
     private void fabrolia$timersOnTickClock(CallbackInfo ci) {
         Entity self = (Entity) (Object) this;
-        if (!(self instanceof Player) && self.level() instanceof ServerLevel level) {
+        if (self.level() instanceof ServerLevel level) {
             TimerClocks.ensureCurrent(this, level);
         }
     }
 
     /** An entity already in its level is loaded again by a {@code /data} write; chunk loads and dimension copies
-     *  load before they are added. */
+     *  load before they are added. Nothing that a player saves is a timer. */
     @WrapMethod(method = "load")
     private void fabrolia$loadTimersInWall(ValueInput input, Operation<Void> original) {
         Entity self = (Entity) (Object) this;

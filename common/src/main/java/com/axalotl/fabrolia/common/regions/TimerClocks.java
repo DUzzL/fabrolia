@@ -19,6 +19,7 @@ import com.axalotl.fabrolia.common.mixin.timer.NearestBedSensorTimerAccessor;
 import com.axalotl.fabrolia.common.mixin.timer.PathNavigationTimerAccessor;
 import com.axalotl.fabrolia.common.mixin.timer.PatrolGoalTimerAccessor;
 import com.axalotl.fabrolia.common.mixin.timer.PrepareRamNearestTargetTimerAccessor;
+import com.axalotl.fabrolia.common.mixin.timer.ServerPlayerTimerAccessor;
 import com.axalotl.fabrolia.common.mixin.timer.SleepInBedTimerAccessor;
 import com.axalotl.fabrolia.common.mixin.timer.TrialSpawnerStateDataTimerAccessor;
 import com.axalotl.fabrolia.common.mixin.timer.UseBonemealTimerAccessor;
@@ -33,6 +34,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.Mob;
@@ -52,7 +54,6 @@ import net.minecraft.world.entity.ai.sensing.Sensor;
 import net.minecraft.world.entity.animal.camel.Camel;
 import net.minecraft.world.entity.animal.golem.CopperGolem;
 import net.minecraft.world.entity.npc.villager.Villager;
-import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.level.block.entity.trialspawner.TrialSpawner;
 import net.minecraft.world.level.storage.ValueInput;
 import net.minecraft.world.level.storage.ValueOutput;
@@ -115,8 +116,9 @@ import net.minecraft.world.level.storage.ValueOutput;
  * cooldown late). Potent sulfur's
  * eruption time is read only on clients. Vault, brushable blocks, Lithium
  * hopper sleep, vibrations, warden warnings and torch history keep their own
- * fixes and are not touched here; players are not stamped, a parrot on their
- * shoulder that sat down "in the future" may leave at once ({@link #shoulderStart}).
+ * fixes and are not touched here. Players carry the last hit they took, the hits of
+ * their spear and the time a parrot sat down on their shoulder; one that sat down
+ * "in the future" all the same may leave at once ({@link #shoulderStart}).
  */
 public final class TimerClocks {
 
@@ -343,9 +345,12 @@ public final class TimerClocks {
 
     // ------------------------------------------------------------ stores
 
-    /** All timers of {@code e} (players carry none). */
+    /** All timers of {@code e}. */
     public static void shiftEntity(Entity e, long d, boolean clamp) {
-        if (e instanceof Player) return;
+        if (e instanceof ServerPlayer player) {
+            ServerPlayerTimerAccessor a = (ServerPlayerTimerAccessor) player;
+            a.fabrolia$setTimeEntitySatOnShoulder(shift(a.fabrolia$timeEntitySatOnShoulder(), d, 0L, clamp));
+        }
         if (e instanceof LivingEntity le) {
             LivingEntityTimerAccessor a = (LivingEntityTimerAccessor) (Object) le;
             if (a.fabrolia$lastDamageSource() != null) {
@@ -536,7 +541,7 @@ public final class TimerClocks {
             long chunkKey = it.nextLong();
             for (var section : storage.getExistingSectionsInChunk(chunkKey).toList()) {
                 section.getEntities().forEach(ea -> {
-                    if (ea instanceof Entity e && !(e instanceof Player) && (Object) e instanceof Stamped s
+                    if (ea instanceof Entity e && (Object) e instanceof Stamped s
                             && s.fabrolia$timerBasis() != target) {
                         moveTo(s, target, wall, true);
                         moved[0]++;

@@ -148,6 +148,31 @@ final class TimerClocksGoalWiringTest {
                 TimerClocks.STROLL_TO_POI_LIST_MAX_LEAD));
     }
 
+    /**
+     * A tamed wolf asks for its owner's last hit of the past 100 ticks. A player who came from an island 170 ticks
+     * behind kept the old stamp, and the wolves did not defend them.
+     */
+    @Test
+    void theTimersOfAPlayerMoveWithThePlayer() throws IOException {
+        String entity = read("src/main/java/com/axalotl/fabrolia/common/mixin/timer/EntityTimerClockMixin.java");
+        int tick = entity.indexOf("@Inject(method = \"commonTick\", at = @At(\"HEAD\"))");
+        assertFalse(entity.substring(tick, entity.indexOf("\n    }\n", tick)).contains("Player"));
+        String clocks = read("src/main/java/com/axalotl/fabrolia/common/regions/TimerClocks.java");
+        assertFalse(clocks.contains("instanceof Player"), "neither a clock change nor a merge leaves players out");
+        assertTrue(clocks.contains("a.fabrolia$setTimeEntitySatOnShoulder("));
+        String mixins = read("src/main/resources/fabrolia.common.mixins.json");
+        assertTrue(mixins.contains("\"timer.ServerPlayerTimerAccessor\"")
+                && mixins.contains("\"timer.LastDamageTimerClockMixin\""));
+
+        var living = com.axalotl.fabrolia.common.testsupport.TestAsm.readClass("net/minecraft/world/entity/LivingEntity");
+        var stampers = living.methods.stream().filter(m -> java.util.stream.StreamSupport
+                .stream(m.instructions.spliterator(), false)
+                .anyMatch(i -> i instanceof org.objectweb.asm.tree.FieldInsnNode f
+                        && f.getOpcode() == org.objectweb.asm.Opcodes.PUTFIELD && f.name.equals("lastDamageStamp")))
+                .map(m -> m.name).toList();
+        assertEquals(java.util.List.of("setLastDamageSource"), stampers, "the only place that LastDamageTimerClockMixin has to cover");
+    }
+
     /** Vanilla: {@code timeEntitySatOnShoulder + 20 < getGameTime()} lets the parrot leave. */
     @Test
     void aParrotLeavesTheShoulderOnAnIslandWhoseClockIsBehind() throws IOException {

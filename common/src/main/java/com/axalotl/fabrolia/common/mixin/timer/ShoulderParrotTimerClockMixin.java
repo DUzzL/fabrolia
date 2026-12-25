@@ -9,8 +9,8 @@ import org.spongepowered.asm.mixin.injection.At;
 
 /**
  * Timer clock fix ({@link TimerClocks}): a parrot leaves the shoulder at the next fall, hit or swim once
- * it sat there for 20 ticks. The timers of players do not move with them, so on an island whose clock is
- * behind the parrot would stay until that clock passed the time it sat down.
+ * it sat there for 20 ticks. The stamp moves with the player at its first tick on an island. Before that tick,
+ * on an island whose clock is behind, the parrot would stay until that clock passed the time it sat down.
  */
 @Mixin(ServerPlayer.class)
 public abstract class ShoulderParrotTimerClockMixin {
