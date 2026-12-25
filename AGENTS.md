@@ -628,6 +628,12 @@ Key files in `C/regions/`, grouped by topic. Each name is `C/regions/<Name>.java
   every mod (voice chat, maps, minimaps).
 - A mod that changes the stack of a distant player in place (`getItem(slot).shrink(1)`), or their ender chest,
   from its island is not seen by `DistantItems`, which knows only calls that set a slot.
+- The inventory of a horse, a donkey or a llama is a `SimpleContainer` that does not know whose it is, so
+  `ForeignMainWork` does not see another mod's code on Main that moves items there.
+- `ForeignMainWork` can claim an island while the mod has an item transaction of its loader open, and Main runs
+  routed bodies of other islands while it waits for the claim. A routed body that opens an outer transaction
+  itself then fails, which stops the server. It takes a mod that reaches a second island inside one transaction
+  and such a body in the same moment; no run has shown it. Not running the bodies could leave both waiting.
 - Maps in item frames read the inventory and equipment of players ticking on another
   island: a documented residual risk (a stale or torn item read); restricting it would
   lose vanilla map updates.
