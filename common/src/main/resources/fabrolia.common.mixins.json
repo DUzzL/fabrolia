@@ -233,6 +233,7 @@
     "server.NetherChunkMapMetadataMixin",
     "server.NetherLevelMetadataMixin",
     "server.PortalPreparationChunkMixin",
+    "server.PrepareSpawnReadyMixin",
     "server.PersistentEntitySectionManagerCallbackMixin",
     "server.PersistentEntitySectionManagerMixin",
     "server.PersistentEntityUnloadRetryMixin",

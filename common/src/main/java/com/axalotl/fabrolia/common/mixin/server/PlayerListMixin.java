@@ -147,11 +147,25 @@ public abstract class PlayerListMixin {
             net.minecraft.server.network.CommonListenerCookie cookie,
             Operation<Void> original) {
         ServerPlayer displaced = this.playersByUUID.get(player.getUUID());
-        fabrolia$withPlayerLifecycleLease(
+        fabrolia$betweenIslandTicks("a player's login", () -> fabrolia$withPlayerLifecycleLease(
                 new net.minecraft.world.entity.Entity[]{player, displaced}, () -> {
                     original.call(connection, player, cookie);
                     return null;
-                });
+                }));
+    }
+
+    /**
+     * The lease below stops the islands only for a player that one of them ticks. Somebody who logs in, lies dead or
+     * comes from the credits belongs to none, and yet enters a world whose islands run: a respawn also takes a charge
+     * from the anchor.
+     */
+    @org.spongepowered.asm.mixin.Unique
+    private <T> T fabrolia$betweenIslandTicks(String operation, java.util.function.Supplier<T> body) {
+        if (!this.server.isSameThread()
+                || !com.axalotl.fabrolia.common.regions.IslandCommands.requiresMainFence()) return body.get();
+        java.util.concurrent.atomic.AtomicReference<T> result = new java.util.concurrent.atomic.AtomicReference<>();
+        AsyncIslandPlayerTicks.runFencedMainMutation(operation, () -> result.set(body.get()));
+        return result.get();
     }
 
     /**
@@ -398,13 +412,13 @@ public abstract class PlayerListMixin {
             ServerPlayer oldPlayer, boolean keepEverything,
             net.minecraft.world.entity.Entity.RemovalReason reason,
             Operation<ServerPlayer> original) {
-        return fabrolia$withPlayerLifecycleLease(
+        return fabrolia$betweenIslandTicks("a player's respawn", () -> fabrolia$withPlayerLifecycleLease(
                 new net.minecraft.world.entity.Entity[]{oldPlayer},
                 () -> {
                     ServerPlayer fresh = original.call(oldPlayer, keepEverything, reason);
                     AsyncIslandPlayerTicks.noteRespawn(oldPlayer);
                     return fresh;
-                });
+                }));
     }
 
     /**

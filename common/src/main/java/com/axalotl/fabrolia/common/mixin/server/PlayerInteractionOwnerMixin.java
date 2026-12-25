@@ -360,15 +360,25 @@ public abstract class PlayerInteractionOwnerMixin {
 
     /**
      * The statistics screen empties the list of changed statistics, to which the island adds: a mob that the
-     * player's arrow kills counts there. A respawn takes its own fence.
+     * player's arrow kills counts there. A respawn ends with changes to the new player, which the islands may
+     * already see.
      */
     @WrapMethod(method = "handleClientCommand")
-    private void fabrolia$ownStatistics(ServerboundClientCommandPacket packet, Operation<Void> original) {
-        if (packet.getAction() != ServerboundClientCommandPacket.Action.REQUEST_STATS) {
+    private void fabrolia$ownClientCommand(ServerboundClientCommandPacket packet, Operation<Void> original) {
+        var action = packet.getAction();
+        if (action == ServerboundClientCommandPacket.Action.REQUEST_STATS) {
+            AsyncIslandPlayerTicks.runVanillaPacketBody(this::withPlayerOwner, () -> original.call(packet));
+        } else if (action == ServerboundClientCommandPacket.Action.PERFORM_RESPAWN) {
+            AsyncIslandPlayerTicks.runVanillaPacketBody(this::withRespawnFence, () -> original.call(packet));
+        } else {
             original.call(packet);
-            return;
         }
-        AsyncIslandPlayerTicks.runVanillaPacketBody(this::withPlayerOwner, () -> original.call(packet));
+    }
+
+    /** Vanilla ignores the button of a player who is alive. */
+    private void withRespawnFence(Runnable body) {
+        if (fabrolia$rawEntry() || !this.player.wonGame && this.player.getHealth() > 0.0F) body.run();
+        else AsyncIslandPlayerTicks.runFencedMainMutation("a player's respawn", body);
     }
 
     /** The host of a singleplayer world may change the difficulty without cheats. */
