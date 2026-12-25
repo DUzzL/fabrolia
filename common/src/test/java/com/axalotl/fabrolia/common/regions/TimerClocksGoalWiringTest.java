@@ -190,6 +190,20 @@ final class TimerClocksGoalWiringTest {
         assertEquals(1L, reads);
         assertTrue(read("src/main/resources/fabrolia.common.mixins.json")
                 .contains("\"timer.ShoulderParrotTimerClockMixin\""));
+
+        // A command asks in W, before the hit stamps anything.
+        String mixin = read("src/main/java/com/axalotl/fabrolia/common/mixin/timer/ShoulderParrotTimerClockMixin.java");
+        for (String method : new String[] {"removeEntitiesOnShoulder", "setEntityOnShoulder"}) {
+            int head = mixin.indexOf("@Inject(method = \"" + method + "\", at = @At(\"HEAD\"))");
+            assertTrue(head > 0 && mixin.indexOf("TimerClocks.ensureCurrent(", head) - head < 300, method);
+        }
+        var player = com.axalotl.fabrolia.common.testsupport.TestAsm.readClass("net/minecraft/world/entity/player/Player");
+        var hurt = player.methods.stream().filter(m -> m.name.equals("hurtServer")).findFirst().orElseThrow();
+        var calls = java.util.stream.StreamSupport.stream(hurt.instructions.spliterator(), false)
+                .filter(i -> i instanceof org.objectweb.asm.tree.MethodInsnNode)
+                .map(i -> ((org.objectweb.asm.tree.MethodInsnNode) i).name).toList();
+        assertTrue(calls.indexOf("removeEntitiesOnShoulder") >= 0
+                && calls.indexOf("removeEntitiesOnShoulder") < calls.lastIndexOf("hurtServer"));
     }
 
     /** /data writes of live entities and spawners go to W and back at the read's clock readings. */
