@@ -29,6 +29,7 @@ class LandingGateTest {
         long next;
         boolean running;
         boolean blocked;
+        boolean hopeless;
     }
 
     static final class FakeEnv implements LandingGate.Env {
@@ -65,6 +66,7 @@ class LandingGateTest {
             for (Paced p : islands) {
                 out.add(fenced ? LandingGate.classify(p.gate, p.next, false, false, boundary)
                         : LandingGate.classify(p.gate, p.next, p.running, p.blocked, boundary));
+                if (p.hopeless && !fenced) out.hopeless++;
             }
             // The pacer and the workers act while Main waits for the next scan.
             if (!fenced) pacer.run();
@@ -379,6 +381,49 @@ class LandingGateTest {
         assertEquals(1, stat(gate, "landBehind"));
         assertEquals(0, stat(gate, "landSyncTimeouts"));
         assertTrue(env.wakes >= 2, "the pacer is woken for the pull and after the release");
+    }
+
+    /** An overloaded island cost Main 150 ms per command, and the command landed late there all the same. */
+    @Test
+    void w2DoesNotWaitForAnIslandThatCannotCatchUpInTime() {
+        assertFalse(LandingGate.cannotCatchUp(95, 100, 200 * MS, TICK), "four ticks behind: only late");
+        assertFalse(LandingGate.cannotCatchUp(94, 100, 44 * MS, TICK), "it catches up by itself");
+        assertTrue(LandingGate.cannotCatchUp(94, 100, 51 * MS, TICK));
+        assertFalse(LandingGate.cannotCatchUp(94, 100, 30 * MS, 10 * MS), "five short ticks fit into the wait");
+        assertFalse(LandingGate.cannotCatchUp(99, 100, 400 * MS, TICK), "complete");
+
+        frame(100);
+        long boundary = env.boundaryAfter(env.now);
+        var overloaded = new Paced();
+        overloaded.running = true;
+        overloaded.next = boundary - 6 * TICK;
+        overloaded.hopeless = true;
+        env.islands.add(overloaded);
+        long start = env.now;
+        gate.mark(LandingGate.Kind.TAIL);
+        gate.beforeGlobalFence();
+        assertEquals(start, env.now);
+        gate.fenceHeld();
+        gate.afterGlobalFence();
+        assertEquals(1, stat(gate, "landHopeless"));
+        assertEquals(0, stat(gate, "landSyncTimeouts"));
+        assertEquals(1, stat(gate, "landInexact"));
+
+        // Beside it, one that is only late is waited for as before.
+        var late = new Paced();
+        late.running = true;
+        late.next = boundary - TICK;
+        env.islands.add(late);
+        env.pacer = () -> {
+            if (env.now >= start + 20 * MS) {
+                late.running = false;
+                late.next = boundary + TICK;
+            }
+        };
+        gate.mark(LandingGate.Kind.TAIL);
+        gate.beforeGlobalFence();
+        assertEquals(20 * MS, env.now - start, 2 * MS);
+        assertEquals(2, stat(gate, "landHopeless"));
     }
 
     @Test

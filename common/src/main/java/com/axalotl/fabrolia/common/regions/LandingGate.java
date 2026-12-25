@@ -24,7 +24,8 @@ import java.util.concurrent.locks.LockSupport;
  *   <li>W1, head hold: a Main-resident scheduled function is due in Main's next tick; islands whose
  *       deadline is at or after that tick's boundary wait until its timer queue has run.</li>
  *   <li>W2, landing sync: Main waits at most {@link #SYNC_NANOS} until every island completed its
- *       units below the boundary, then takes the plain fence.</li>
+ *       units below the boundary, then takes the plain fence. An overloaded island that cannot get
+ *       there in this time is not waited for ({@link #cannotCatchUp}).</li>
  *   <li>W3, hold during a landing: an island whose deadline passed the boundary while Main lands.</li>
  *   <li>W4, detector sample hold: an island that ticks a daylight detector waits at the boundary of
  *       Main's tick with world time divisible by 20 until its own level published that tick's
@@ -151,11 +152,14 @@ public final class LandingGate {
     /** Result of one scan of every paced island against a boundary. */
     static final class Scan {
         int incomplete;
+        /** Those of the incomplete islands that no wait can complete. */
+        int hopeless;
         int passed;
         int blocked;
 
         void reset() {
             incomplete = 0;
+            hopeless = 0;
             passed = 0;
             blocked = 0;
         }
@@ -274,6 +278,7 @@ public final class LandingGate {
     private long landingWaitMaxNanos;
     private long landingBehind;
     private long syncTimeouts;
+    private long hopelessWaits;
     private long exactLandings;
     private long inexactLandings;
     private long passedIslands;
@@ -486,6 +491,17 @@ public final class LandingGate {
         if (completed >= tick) return PASSED;
         if (!running && completed == tick - 1) return COMPLETE;
         return blocked ? BLOCKED : INCOMPLETE;
+    }
+
+    /**
+     * Whether an island that has completed the tick {@code completed} is overloaded (its ticks take longer than
+     * the server's) and too far behind to reach the start of {@code tick} within a landing's wait. Main waited the
+     * full time for it before every command, 150 ms each, and then landed as without the wait. An island that
+     * keeps up again is worth the wait: it catches up in it.
+     */
+    static boolean cannotCatchUp(long completed, long tick, long unitNanos, long tickNanos) {
+        long missing = tick - 1 - completed;
+        return missing >= MainClock.OVERLOAD_LAG && unitNanos > tickNanos && missing * unitNanos > SYNC_NANOS;
     }
 
     // ------------------------------------------------------------------ Main side
@@ -889,6 +905,10 @@ public final class LandingGate {
                     tickRootBehind++;
                     break;
                 }
+                if (scan.hopeless == scan.incomplete) {
+                    hopelessWaits++;
+                    break;
+                }
                 if (env.nanoTime() - limit > 0) {
                     syncTimeouts++;
                     break;
@@ -923,6 +943,7 @@ public final class LandingGate {
                 .append(" landWaitMicros=").append(landingWaitNanos / 1000)
                 .append(" landWaitMaxMicros=").append(landingWaitMaxNanos / 1000)
                 .append(" landBehind=").append(landingBehind).append(" landSyncTimeouts=").append(syncTimeouts)
+                .append(" landHopeless=").append(hopelessWaits)
                 .append(" landHeadArms=").append(headArms).append(" landDetArms=").append(detectorArms)
                 .append(" landPulled=").append(pulledUnits.sum())
                 .append(" landPulledMicros=").append(pulledNanos.sum() / 1000)
@@ -1186,8 +1207,13 @@ public final class LandingGate {
                     // topology rebuild cannot move before Main's next level head either.
                     boolean blocked = IslandCommands.mainHolds(island)
                             || (!running && (island.mainInterest() || MainClock.heldForRebuild(rs, island)));
-                    out.add(onMainsClock ? classify(island.logicalTick, running, blocked, tick)
-                            : classify(OrderIds.landing(island), next, running, blocked, boundary));
+                    int state = onMainsClock ? classify(island.logicalTick, running, blocked, tick)
+                            : classify(OrderIds.landing(island), next, running, blocked, boundary);
+                    out.add(state);
+                    if (state == INCOMPLETE && onMainsClock && cannotCatchUp(island.logicalTick, tick,
+                            island.emaUnitNanos, MainClock.period(Long.MAX_VALUE))) {
+                        out.hopeless++;
+                    }
                 }
             }
         }
