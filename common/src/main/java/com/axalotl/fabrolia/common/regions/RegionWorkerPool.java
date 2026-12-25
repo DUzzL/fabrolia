@@ -2704,6 +2704,16 @@ public final class RegionWorkerPool {
         }
     }
 
+    /** A root of the Main-only lane, with the island tick that left it to Main. */
+    private final class MainOnlyTask extends QueuedRootTask {
+        private final HandedOver from;
+
+        private MainOnlyTask(Runnable body, HandedOver from) {
+            super(() -> from.run(body), body);
+            this.from = from;
+        }
+    }
+
     /** Replay publication held outside the ordinary queues during an exact Main turn. */
     private final class DeferredRoot extends QueuedRootTask {
         private DeferredRoot(Runnable replay, Runnable cancellationTarget) {
@@ -2925,7 +2935,7 @@ public final class RegionWorkerPool {
                 if (deferred != null) {
                     accepted = true;
                 } else if (acceptSubmissionLocked()) {
-                    queued = new QueuedRootTask(task);
+                    queued = new MainOnlyTask(task, HandedOver.here());
                     mainOnlyTasks.add(queued);
                     accepted = true;
                 }
@@ -3015,6 +3025,33 @@ public final class RegionWorkerPool {
                 continue;
             }
             g.run();
+        }
+    }
+
+    /**
+     * Physical Main, under the all-island fence: runs what the islands left in the Main-only lane before a command
+     * block of {@code island} runs its command in {@code tick} ({@link HandedOver#precedes}).
+     */
+    void drainMainOnlyBefore(long tick, IslandRegistry.PIsland island) {
+        if (mainOnlyTasks.isEmpty()) return;
+        Runnable body = () -> drainMainOnlyBeforeBody(tick, island);
+        StepToken causalAuthority = currentThreadCausalStepForThisPoolOrNull();
+        if (causalAuthority != null) {
+            runAcceptedCausalBody(causalAuthority, body);
+            return;
+        }
+        ExternalPermit permit = reserveSuccessBodyPermit(true);
+        if (permit != null) runAcceptedExternalBody(permit, body);
+    }
+
+    private void drainMainOnlyBeforeBody(long tick, IslandRegistry.PIsland island) {
+        throwIfFailed();
+        for (Runnable queued : mainOnlyTasks) {
+            // A task can drain the lane itself, so the walk may meet one that is gone.
+            if (queued instanceof MainOnlyTask task && task.from.fromIsland() && task.from.precedes(tick, island)
+                    && mainOnlyTasks.remove(task)) {
+                task.run();
+            }
         }
     }
 

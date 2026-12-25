@@ -4285,6 +4285,12 @@ public final class RegionScheduler {
         if (p != null) p.drainMainSafeAll(physicalMain);
     }
 
+    /** See {@link RegionWorkerPool#drainMainOnlyBefore}. */
+    static void drainMainOnlyBefore(long tick, IslandRegistry.PIsland island) {
+        RegionWorkerPool p = pool;
+        if (p != null) p.drainMainOnlyBefore(tick, island);
+    }
+
     /**
      * R4 liveness backstop, called by the barrier pump while main idles.
      * Regions born MID-tick (an entity crossing into a fresh grid cell via

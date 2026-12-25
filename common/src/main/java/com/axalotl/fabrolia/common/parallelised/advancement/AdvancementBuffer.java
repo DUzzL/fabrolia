@@ -1,6 +1,7 @@
 package com.axalotl.fabrolia.common.parallelised.advancement;
 
 import com.axalotl.fabrolia.common.regions.FunctionPartition;
+import com.axalotl.fabrolia.common.regions.HandedOver;
 import com.axalotl.fabrolia.common.regions.IslandCommands;
 import com.axalotl.fabrolia.common.regions.IslandFunctionScope;
 import com.axalotl.fabrolia.common.regions.IslandMainCall;
@@ -25,6 +26,8 @@ import net.minecraft.world.level.storage.loot.predicates.LootItemCondition;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -75,7 +78,7 @@ public final class AdvancementBuffer {
     private AdvancementBuffer() {}
 
     /** Routed work for the Main lane, FIFO across all producers. */
-    private static final ConcurrentLinkedQueue<Routed> ROUTED = new ConcurrentLinkedQueue<>();
+    private static final ConcurrentLinkedQueue<Queued> ROUTED = new ConcurrentLinkedQueue<>();
 
     /** Outstanding routed items per PlayerAdvancements (identity keys); absent means zero. */
     private static final ConcurrentHashMap<PlayerAdvancements, Integer> BACKLOG = new ConcurrentHashMap<>();
@@ -399,14 +402,26 @@ public final class AdvancementBuffer {
         return advancements != null && BACKLOG_TOTAL.get() != 0 && BACKLOG.containsKey(advancements);
     }
 
+    /** One place in the FIFO: the item and the island tick that left it to Main. */
+    static final class Queued {
+        final Routed item;
+        final HandedOver from = HandedOver.here();
+
+        private Queued(Routed item) {
+            this.item = item;
+        }
+    }
+
     /** Publish one routed item; its backlog position is counted before it is visible. */
-    static void publish(Routed item) {
+    static Queued publish(Routed item) {
         PlayerAdvancements owner = item.backlogOwner();
         if (owner != null) {
             BACKLOG_TOTAL.incrementAndGet();
             BACKLOG.merge(owner, 1, Integer::sum);
         }
-        RegionScheduler.runSuccessBodyIfHealthy(() -> ROUTED.add(item));
+        Queued queued = new Queued(item);
+        RegionScheduler.runSuccessBodyIfHealthy(() -> ROUTED.add(queued));
+        return queued;
     }
 
     /**
@@ -432,9 +447,9 @@ public final class AdvancementBuffer {
      * next command can be a {@code tellraw} to the same players. Behind other work it comes after the line.
      */
     static void announceInPass(RoutedAnnouncement announcement, FunctionPartition pass) {
-        publish(announcement);
+        Queued queued = publish(announcement);
         if (announcementNext()) announceHere();
-        if (ROUTED.contains(announcement)) pass.oweRewards();
+        if (ROUTED.contains(queued)) pass.oweRewards();
     }
 
     private static void announceHere() {
@@ -449,7 +464,8 @@ public final class AdvancementBuffer {
     }
 
     private static boolean announcementNext() {
-        return ROUTED.peek() instanceof RoutedAnnouncement;
+        Queued head = ROUTED.peek();
+        return head != null && head.item instanceof RoutedAnnouncement;
     }
 
     private static void drainAnnouncements() {
@@ -460,9 +476,9 @@ public final class AdvancementBuffer {
     /** Main-only, inside the batch scope. Stops at a fence-requiring item it may not fence. */
     private static void drainRouted(boolean mayAcquireFence) {
         for (;;) {
-            Routed head = ROUTED.peek();
+            Queued head = ROUTED.peek();
             if (head == null) return;
-            if (head.needsFence() && !AdvancementOwnership.quiescentContext()) {
+            if (head.item.needsFence() && !AdvancementOwnership.quiescentContext()) {
                 if (!mayAcquireFence) return;
                 AdvancementBatchScope.ensureEvaluationFence();
             }
@@ -473,8 +489,13 @@ public final class AdvancementBuffer {
     }
 
     private static boolean applyOneRouted() {
-        Routed item = ROUTED.poll();
-        if (item == null) return false;
+        Queued head = ROUTED.poll();
+        if (head == null) return false;
+        applyDetached(head.item);
+        return true;
+    }
+
+    private static void applyDetached(Routed item) {
         // A drain nested in a running command (a kick reaching PlayerList.remove)
         // applies the item as its own top-level execution, never queued behind
         // that command where it would run after the leaving player was saved.
@@ -484,7 +505,6 @@ public final class AdvancementBuffer {
             BACKLOG.computeIfPresent(owner, (ignored, count) -> count > 1 ? count - 1 : null);
             BACKLOG_TOTAL.decrementAndGet();
         }
-        return true;
     }
 
     /**
@@ -552,6 +572,41 @@ public final class AdvancementBuffer {
     public static void applyDeferred() {
         if (!hasDeferred()) return;
         runInScope(() -> drainRouted(false));
+    }
+
+    /** Whether routed work waits that {@code precedes} selects. */
+    public static boolean hasPreceding(Predicate<HandedOver> precedes) {
+        if (ROUTED.isEmpty()) return false;
+        for (Queued queued : ROUTED) {
+            if (precedes.test(queued.from)) return true;
+        }
+        return false;
+    }
+
+    /**
+     * MAIN, under the fence, before the command of a command block: applies the routed work that vanilla did before
+     * it. The rest stays, and with it all later work of the same player. Announcements stay in order as well.
+     */
+    public static void applyPreceding(Predicate<HandedOver> precedes) {
+        // Inside a reward, the command belongs to that reward.
+        if (AdvancementBatchScope.rewardFunctionActive() || !hasPreceding(precedes)) return;
+        // A scope that waits for its fence has not taken an item yet.
+        if (AdvancementBatchScope.active()) drainPreceding(precedes);
+        else runInScope(() -> drainPreceding(precedes));
+    }
+
+    private static void drainPreceding(Predicate<HandedOver> precedes) {
+        Set<PlayerAdvancements> stays = Collections.newSetFromMap(new IdentityHashMap<>());
+        for (Queued queued : ROUTED) {
+            PlayerAdvancements owner = queued.item.backlogOwner();
+            if (stays.contains(owner) || !precedes.test(queued.from)) {
+                stays.add(owner);
+                continue;
+            }
+            RegionScheduler.runSuccessBodyIfHealthy(() -> {
+                if (ROUTED.remove(queued)) applyDetached(queued.item);
+            });
+        }
     }
 
     /**

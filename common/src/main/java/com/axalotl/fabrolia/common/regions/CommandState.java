@@ -209,6 +209,12 @@ public final class CommandState {
             return null;
         }
         long l = d.unitGameTime;
+        if (AdvancementBuffer.hasPreceding(from -> from.precedes(l, island))) {
+            // A reward function of the last tick can write the same score. Main applies it before the routed command.
+            HANDED_OVER_ROUTED.increment();
+            reject("handed-over");
+            return null;
+        }
         RegionWorkerThread w = (RegionWorkerThread) Thread.currentThread();
         boolean inRun = w.commandStateRunDepth > 0;
         boolean reused = w.commandStateRunHeld;

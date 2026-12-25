@@ -1,6 +1,7 @@
 package com.axalotl.fabrolia.common.parallelised.advancement;
 
 import com.axalotl.fabrolia.common.ParallelProcessor;
+import com.axalotl.fabrolia.common.regions.HandedOver;
 import com.axalotl.fabrolia.common.regions.IslandCommands;
 import com.axalotl.fabrolia.common.regions.MainFallbackStats;
 import com.axalotl.fabrolia.common.regions.RegionScheduler;
@@ -188,6 +189,61 @@ final class AdvancementOwnerRoutingTest {
         }
     }
 
+    /**
+     * A command block of tick 6 runs before the entities of tick 6: the rewards of tick 5 come first, those that a
+     * faster island already left in tick 6 stay behind it, and with them the later work of the same player.
+     */
+    @Test
+    void aCommandBlockComesBetweenTheRewardsOfTwoTicks() throws Exception {
+        try (Fixture fixture = new Fixture()) {
+            fixture.publishAsyncLevel();
+            AdvancementHolder holder = advancement("some", AdvancementRewards.EMPTY, "a", "b", "c", "never");
+            ServerPlayer one = fixture.player();
+            ServerPlayer two = fixture.player();
+            PlayerAdvancements first = fixture.advancements(one);
+            PlayerAdvancements second = fixture.advancements(two);
+            publish(first, holder, "a", 5L);
+            publish(second, holder, "a", 6L);
+            publish(second, holder, "b", 5L);
+            publish(first, holder, "b", 5L);
+            publish(first, holder, "c", 6L);
+
+            java.util.function.Predicate<HandedOver> before = from -> from.precedes(6L, null);
+            assertTrue(AdvancementBuffer.hasPreceding(before));
+            fixture.holdAllClaims();
+            AdvancementBuffer.applyPreceding(before);
+
+            assertTrue(isDone(first, holder, "a"));
+            assertTrue(isDone(first, holder, "b"));
+            assertFalse(isDone(first, holder, "c"), "vanilla gives it after the command block");
+            assertFalse(isDone(second, holder, "a"));
+            assertFalse(isDone(second, holder, "b"), "the work of one player keeps its order");
+            assertEquals(3, fixture.routed.size());
+            assertTrue(AdvancementBuffer.hasBacklog(first));
+            assertFalse(AdvancementBatchScope.active());
+
+            // Main waits for the fence of a drain and runs the command block meanwhile.
+            publish(first, holder, "a", 5L);
+            AdvancementBatchScope.begin();
+            AdvancementBuffer.applyPreceding(from -> from.precedes(7L, null));
+            AdvancementBatchScope.end();
+            assertTrue(fixture.routed.isEmpty());
+            assertTrue(isDone(second, holder, "b"));
+            assertFalse(AdvancementBuffer.hasBacklog(first));
+        }
+    }
+
+    private static void publish(PlayerAdvancements advancements, AdvancementHolder holder, String criterion,
+                                long tick) throws Exception {
+        AdvancementBuffer.Queued queued = AdvancementBuffer.publish(new AdvancementBuffer.RoutedAward(advancements,
+                new PlayerAdvancements.TriggerInstanceKey(holder, criterion)));
+        TestUnsafe.setUnchecked(AdvancementBuffer.Queued.class, queued, "from", new HandedOver(tick, null));
+    }
+
+    private static boolean isDone(PlayerAdvancements advancements, AdvancementHolder holder, String criterion) {
+        return advancements.getOrStartProgress(holder).getCriterion(criterion).isDone();
+    }
+
     @Test
     void aCompletionNeedingTheFenceIsRoutedWholeSoRefiresBeforeTheDrainAreKept() throws Exception {
         try (Fixture fixture = new Fixture()) {
@@ -218,8 +274,8 @@ final class AdvancementOwnerRoutingTest {
             // The same tick fires the counter again, then completes the pair.
             AdvancementBuffer.awardOnOwner(advancements, List.of(hit, pairB), true);
             List<PlayerAdvancements.TriggerInstanceKey> order = new ArrayList<>();
-            for (Object item : fixture.routed) {
-                order.add(assertInstanceOf(AdvancementBuffer.RoutedAward.class, item).key());
+            for (AdvancementBuffer.Queued queued : fixture.routed) {
+                order.add(assertInstanceOf(AdvancementBuffer.RoutedAward.class, queued.item).key());
             }
             assertEquals(List.of(hit, hit, pairB), order,
                     "every refire is kept and later awards follow it through the FIFO");
@@ -298,7 +354,7 @@ final class AdvancementOwnerRoutingTest {
 
             onOtherThread(() -> AdvancementRewardRouting.dispatchRewardFunction(reward, source, () -> executed.set(true)));
             assertFalse(executed.get(), "a function no plan proved owner-local never runs unfenced");
-            assertInstanceOf(AdvancementBuffer.RoutedReward.class, fixture.routed.peek());
+            assertInstanceOf(AdvancementBuffer.RoutedReward.class, fixture.routed.peek().item);
             assertTrue(AdvancementBuffer.hasBacklog(advancements));
 
             onOtherThread(() -> assertTrue(AdvancementRewardRouting.routeGrant(xp, player),
@@ -417,7 +473,7 @@ final class AdvancementOwnerRoutingTest {
             });
 
             assertFalse(executed.get(), "not run (or queued) under the pass's guards");
-            assertInstanceOf(AdvancementBuffer.RoutedReward.class, fixture.routed.peek());
+            assertInstanceOf(AdvancementBuffer.RoutedReward.class, fixture.routed.peek().item);
             assertTrue(grantRouted.get(), "loot leaves the pass");
             assertTrue(announcementRouted.get(), "the announcement leaves the pass");
             fixture.clearRouted();
@@ -550,7 +606,7 @@ final class AdvancementOwnerRoutingTest {
         private final Object previousFence = TestUnsafe.getUnchecked(IslandCommands.class, null, "ACTIVE_FENCE");
         private final Map<Object, Object> levels;
         private final Map<Object, Object> previousLevels;
-        final Queue<?> routed;
+        final Queue<AdvancementBuffer.Queued> routed;
         private final Map<?, ?> backlog;
         private RegionizedServer runtime;
 
@@ -564,7 +620,7 @@ final class AdvancementOwnerRoutingTest {
             TestUnsafe.setUnchecked(BlockableEventLoop.class, server, "pendingRunnables", tasks);
             levels = (Map<Object, Object>) TestUnsafe.getUnchecked(RegionScheduler.class, null, "PER_LEVEL");
             previousLevels = new HashMap<>(levels);
-            routed = (Queue<?>) TestUnsafe.getUnchecked(AdvancementBuffer.class, null, "ROUTED");
+            routed = (Queue<AdvancementBuffer.Queued>) TestUnsafe.getUnchecked(AdvancementBuffer.class, null, "ROUTED");
             backlog = (Map<?, ?>) TestUnsafe.getUnchecked(AdvancementBuffer.class, null, "BACKLOG");
             if (!routed.isEmpty() || !backlog.isEmpty()) {
                 throw new IllegalStateException("another test retained advancement work");

@@ -1844,6 +1844,7 @@ public final class IslandCommands {
                     "routed command invocation " + rc.inv.id
                             + " entered twice (state=" + rc.inv.state + ")");
         }
+        settleBefore(rc);
         if (!rc.inv.enter()) return;
         if (ClockTrace.ENABLED) ClockTrace.routed(rc.ownerTime, rc.inv.sourceIslandId, rc.inv.command);
         if (rc.owner != null) PlayerTickOrder.observedAt(rc.inv, rc.ownerTime);
@@ -1865,6 +1866,21 @@ public final class IslandCommands {
             MainPacketBlockCorrections.restore(packet);
             IslandBlockEvents.exitRoutedBody(outerRoutedOwner);
         }
+    }
+
+    /**
+     * {@link #settleHandedOver} for a command block: only what vanilla did before it. Main ran the block of tick t
+     * under the fence that the end of the islands' tick t - 1 had just let through, and the pearl that landed there
+     * then took the player back from where the {@code /tp} had sent them.
+     */
+    private static void settleBefore(RoutedCmd rc) {
+        if (rc.owner == null || rc.ownerTime < 0L || !"command_block".equals(rc.inv.sourceKind) || !fenceWindowHeld()) {
+            return;
+        }
+        HandedOver.runWaitingBefore(rc.ownerTime, rc.owner);
+        RegionScheduler.drainMainOnlyBefore(rc.ownerTime, rc.owner);
+        com.axalotl.fabrolia.common.parallelised.advancement.AdvancementBuffer.applyPreceding(
+                from -> from.precedes(rc.ownerTime, rc.owner));
     }
 
     /** W is already selected; only failure terminalization may wake this waiter. */

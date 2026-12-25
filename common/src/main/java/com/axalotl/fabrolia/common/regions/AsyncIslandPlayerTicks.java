@@ -739,7 +739,17 @@ public final class AsyncIslandPlayerTicks {
     private static void runFencedRoutedMutation(String operation,
                                                 RoutedPlayerMutation mutation) {
         boolean asyncLive = IslandCommands.requiresMainFence();
-        boolean tookFence = asyncLive && IslandCommands.quiesceAllExcept(null);
+        // The caller decides about another mod's exception: a packet handler reports it, an entity tick
+        // on Main ends the server with it.
+        VanillaOutcome<Void> outcome = new VanillaOutcome<>();
+        Runnable body = () -> outcome.run(() -> mutation.run(null, null, null));
+        HandedOver.Waiting waiting = asyncLive ? HandedOver.beforeFence(body) : null;
+        boolean tookFence;
+        try {
+            tookFence = asyncLive && IslandCommands.quiesceAllExcept(null);
+        } finally {
+            if (waiting != null) waiting.ends();
+        }
         // Diagnostics only: one count per all-island fence this mutation took.
         // A mutation nested in an already held fence window takes none.
         if (tookFence) MainFallbackStats.FENCES.increment(operation);
@@ -748,13 +758,9 @@ public final class AsyncIslandPlayerTicks {
                     "A5 routed player mutation '" + operation
                             + "' could not establish its Main world fence");
         }
-        // The caller decides about another mod's exception: a packet handler reports it, an entity tick
-        // on Main ends the server with it.
-        VanillaOutcome<Void> outcome = new VanillaOutcome<>();
         Throwable failure = null;
         try {
-            RegionScheduler.runSuccessBodyIfHealthy(
-                    () -> outcome.run(() -> mutation.run(null, null, null)));
+            RegionScheduler.runSuccessBodyIfHealthy(waiting == null ? body : waiting::runOnce);
         } catch (Throwable thrown) {
             // Select W before releasing the existing command/lifecycle fence.
             failure = publishFatalFailure(thrown);

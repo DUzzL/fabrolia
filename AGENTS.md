@@ -235,7 +235,7 @@ Core concepts and the classes that own them:
    - V2 on: `RegionalPlayerEntityTicksV2.beginServerTick` → body → `RegionScheduler.commitSuccessIfHealthy` → `finishServerTick` / `abortServerTick`.
    - V2 off: `commitSuccessIfHealthy(() -> {})` before and after the body; no permit is held across it.
    - Connection tick: `throwWorkerFailureIfAny` → `RegionalPlayerEntityTicksV2.beforeConnections` → `ConsoleCommandFenceScope.runDedicatedTickConnection`.
-   - Function tick: `ServerFunctionManagerMixin.fabrolia$markTickTag` → `AdvancementBuffer.beginTickHeadWindow` → `IslandFunctionHead.publishTickRoots`. The tick head takes the global fence for the rewards of triggers that repeat every tick (`AdvancementBuffer.Repeating`). A console, RCON or player command, a tick function and a scheduled function first apply what the islands left to Main (`IslandCommands.settleHandedOver`: `mainOnlyTasks`, `mainSafeTasks` and the advancement FIFO), because in vanilla it happened inside the tick before them. All console commands of one tick share one fence (`IslandCommands.consoleCommandsUnderOneFence`): in vanilla nothing ticks between two of them.
+   - Function tick: `ServerFunctionManagerMixin.fabrolia$markTickTag` → `AdvancementBuffer.beginTickHeadWindow` → `IslandFunctionHead.publishTickRoots`. The tick head takes the global fence for the rewards of triggers that repeat every tick (`AdvancementBuffer.Repeating`). A console, RCON or player command, a tick function and a scheduled function first apply what the islands left to Main (`IslandCommands.settleHandedOver`: `mainOnlyTasks`, `mainSafeTasks` and the advancement FIFO), because in vanilla it happened inside the tick before them. A command block that Main runs for its island does the same under the fence of the routed batch, but only with what the islands left before its own tick (`HandedOver`, `IslandCommands.settleBefore`): the entities of a tick follow its command blocks. All console commands of one tick share one fence (`IslandCommands.consoleCommandsUnderOneFence`): in vanilla nothing ticks between two of them.
 3. Per `ServerLevel.tick`:
    1. HEAD, `C/mixin/world/ServerLevelNearestPlayerMixin.java` `fabrolia$rebuildPlayerIndex`, in this order:
       - `PlayerChunkIndex.rebuild`
@@ -458,7 +458,7 @@ Key files in `C/regions/`, grouped by topic. Each name is `C/regions/<Name>.java
   - Work of other mods on Main: `ForeignMainWork`
 - **Islands, time, metrics:**
   - Islands and clocks: `IslandRegistry`, `IslandTickUnit`, `IslandUnitAdmission`, `IslandClock`, `MainClock`, `BirthClock`, `RawGameTime`, `TemporalControl`
-  - Order IDs and write landing: `OrderIds`, `OrderIdResolver`, `OrderSlotClock`, `DetectorOrderClock`, `LandingGate`
+  - Order IDs and write landing: `OrderIds`, `OrderIdResolver`, `OrderSlotClock`, `DetectorOrderClock`, `LandingGate`, `HandedOver`
   - Unit continuations: `IslandWorkContext` (the state a coordinator suspended at its entity barrier takes to the worker that resumes it)
   - Views: `CompletedSimulationView`, `CompletedChunkLevels`
   - Metrics and logging: `IslandMetrics`, `TpsHud`, `TpsWindow`, `CarpetTpsLines`, `MainFallbackStats`, `ThrottledLog`
