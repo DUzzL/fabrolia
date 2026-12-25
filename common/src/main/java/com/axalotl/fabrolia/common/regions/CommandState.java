@@ -1,5 +1,6 @@
 package com.axalotl.fabrolia.common.regions;
 
+import com.axalotl.fabrolia.common.parallelised.advancement.AdvancementBuffer;
 import net.minecraft.core.BlockPos;
 import net.minecraft.nbt.CollectionTag;
 import net.minecraft.nbt.CompoundTag;
@@ -136,6 +137,8 @@ public final class CommandState {
     static final LongAdder READ_WAIT_NANOS = new LongAdder();
     static final LongAdder FUNCTION_INLINE = new LongAdder();
     static final LongAdder STORAGE_ROUTED = new LongAdder();
+    /** Functions that took the fence because an island had left Main work that precedes them. */
+    static final LongAdder HANDED_OVER_ROUTED = new LongAdder();
     static final LongAdder CLAIMS = new LongAdder();
     static final LongAdder CLAIM_CONTENDED = new LongAdder();
     static final LongAdder CLAIM_WAIT_NANOS_TOTAL = new LongAdder();
@@ -351,6 +354,9 @@ public final class CommandState {
      *   routed command waits for Main, so the window gives up at once.</li>
      *   <li>Write side, bounded by {@link #MAIN_WAIT_NANOS}.</li>
      *   <li>Storage bound ({@link #STORAGE_MAX_TAGS}).</li>
+     *   <li>No statistic, advancement or reward function of an island's last tick waits for Main:
+     *   vanilla ran it inside that tick, before this function. The fence applies it first
+     *   ({@link IslandCommands#settleHandedOver}).</li>
      * </ol>
      *
      * A landing whose body did not run stays in force: the fence the caller takes next completes
@@ -382,6 +388,11 @@ public final class CommandState {
             if (!storagesWithinBound(RegionScheduler.getServer(), storages, storageLines)) {
                 STORAGE_ROUTED.increment();
                 reject(kind + "storage-size");
+                return false;
+            }
+            if (AdvancementBuffer.hasDeferred()) {
+                HANDED_OVER_ROUTED.increment();
+                reject(kind + "handed-over");
                 return false;
             }
             if (landed) LandingGate.commandStateLandingHeld();
@@ -1100,6 +1111,7 @@ public final class CommandState {
                 .append(" d12WindowHoldUs=").append(WINDOW_HOLD_NANOS.sum() / 1_000)
                 .append(" d12WindowHoldMaxUs=").append(WINDOW_HOLD_MAX_NANOS.get() / 1_000)
                 .append(" d12StorageRouted=").append(STORAGE_ROUTED.sum())
+                .append(" d12HandedOverRouted=").append(HANDED_OVER_ROUTED.sum())
                 .append(" d12StorageMaxTags=").append(STORAGE_MAX_TAGS)
                 .append(" d12WindowClaims=").append(CLAIMS.sum())
                 .append(" d12WindowClaimContended=").append(CLAIM_CONTENDED.sum())

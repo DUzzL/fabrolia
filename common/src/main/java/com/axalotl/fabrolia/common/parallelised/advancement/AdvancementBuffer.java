@@ -537,6 +537,12 @@ public final class AdvancementBuffer {
 
     // ------------------------------------------------------------------ drain points
 
+    /** MAIN: whether {@link #applyDeferred} would find routed work here. */
+    public static boolean hasDeferred() {
+        return !ROUTED.isEmpty()
+                && !IslandCommands.globalFenceTransitionInProgress() && !AdvancementBatchScope.active();
+    }
+
     /**
      * MAIN, level entity-batch end. Never acquires the fence: applies routed work
      * only while a held fence can be borrowed or no island is live (lockstep and
@@ -544,8 +550,7 @@ public final class AdvancementBuffer {
      * plus fence-free announcements at the FIFO head.
      */
     public static void applyDeferred() {
-        if (ROUTED.isEmpty()) return;
-        if (IslandCommands.globalFenceTransitionInProgress() || AdvancementBatchScope.active()) return;
+        if (!hasDeferred()) return;
         runInScope(() -> drainRouted(false));
     }
 

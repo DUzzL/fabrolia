@@ -92,6 +92,7 @@ class CommandStateWindowTest {
         int claims = window.indexOf("claimWriters(claimed, kind)");
         int lock = window.indexOf("lockWrite(MAIN_WAIT_NANOS)");
         int storage = window.indexOf("storagesWithinBound(RegionScheduler.getServer(), storages, storageLines)");
+        int handedOver = window.indexOf("if (AdvancementBuffer.hasDeferred()) {");
         int held = window.indexOf("LandingGate.commandStateLandingHeld()");
         int flag = window.indexOf("MAIN_WINDOW.set(Boolean.TRUE)");
         int body = window.indexOf("RegionScheduler.runSuccessBodyIfHealthy(body)");
@@ -99,9 +100,11 @@ class CommandStateWindowTest {
         int release = window.indexOf("IslandCommands.mainRelease(island)");
         int end = window.indexOf("if (entered && landed) LandingGate.commandStateLandingEnds()");
         assertTrue(holders > 0 && land > holders && claims > land && lock > claims && storage > lock
-                        && held > storage && flag > held && body > flag && unlock > body && release > unlock
+                        && handedOver > storage && held > handedOver && flag > held && body > flag && unlock > body && release > unlock
                         && end > release,
-                "holders, landing, claims, write side, storage bound, body; release in reverse");
+                "holders, landing, claims, write side, storage bound, rewards of the last tick, body; release in reverse");
+        assertTrue(window.substring(handedOver, held).contains("return false;"),
+                "a statistic or reward that waits for Main came before the function: only the fence applies it");
         String claim = section(state, "private static boolean claimOne(", "private static final ThreadLocal<Boolean> MAIN_WINDOW");
         assertTrue(claim.contains("island.announceClaimInterest()") && claim.contains("island.withdrawClaimInterest()"));
         assertTrue(claim.contains("IslandCommands.drainMainChunkServices()"), "every Main claim spin pumps");
