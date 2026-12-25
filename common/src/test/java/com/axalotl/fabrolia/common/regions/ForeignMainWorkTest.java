@@ -367,21 +367,32 @@ final class ForeignMainWorkTest {
                 assertTrue(unit.ended() && f.held(NEAR), "from the look on, the chest is the pipe's");
             });
         });
-        // Every vanilla container that stores a stack without this class's setItem is hooked on its own.
+        // Every vanilla container whose method does not go through this class's has a hook of its own.
+        assertEquals(java.util.Set.of("AbstractFurnaceBlockEntity", "HopperBlockEntity"), containersWithTheirOwn("setItem"));
+        assertEquals(java.util.Set.of("CrafterBlockEntity"), containersWithTheirOwn("getItem"));
+        assertEquals(java.util.Set.of("HopperBlockEntity"), containersWithTheirOwn("removeItem"));
+        assertEquals(java.util.Set.of(), containersWithTheirOwn("removeItemNoUpdate"));
+        assertTrue(TestSources.fabroliaSource("common/mixin/modwork/CrafterBlockEntityReadMixin.java")
+                .contains("ForeignMainWork.readsBlockEntity(this.level, this.worldPosition)"));
+        assertTrue(TestSources.fabroliaSource("common/mixin/modwork/HopperBlockEntityTakeMixin.java")
+                .contains("ForeignMainWork.changesBlockEntity(this.level, this.worldPosition)"));
+    }
+
+    private static java.util.Set<String> containersWithTheirOwn(String name) throws Exception {
         java.util.Set<String> own = new java.util.TreeSet<>();
         for (String type : new String[]{"AbstractFurnaceBlockEntity", "BarrelBlockEntity", "BrewingStandBlockEntity",
                 "ChestBlockEntity", "CrafterBlockEntity", "DispenserBlockEntity", "HopperBlockEntity",
                 "RandomizableContainerBlockEntity", "ShulkerBoxBlockEntity"}) {
             for (var method : com.axalotl.fabrolia.common.testsupport.TestAsm.readClass(
                     "net/minecraft/world/level/block/entity/" + type).methods) {
-                if (!method.name.equals("setItem")) continue;
+                if (!method.name.equals(name)) continue;
                 boolean toSuper = java.util.stream.StreamSupport.stream(method.instructions.spliterator(), false)
                         .anyMatch(i -> i instanceof org.objectweb.asm.tree.MethodInsnNode call
-                                && call.getOpcode() == org.objectweb.asm.Opcodes.INVOKESPECIAL && call.name.equals("setItem"));
+                                && call.getOpcode() == org.objectweb.asm.Opcodes.INVOKESPECIAL && call.name.equals(name));
                 if (!toSuper) own.add(type);
             }
         }
-        assertEquals(java.util.Set.of("AbstractFurnaceBlockEntity", "HopperBlockEntity"), own);
+        return own;
     }
 
     /** Runs a hook as if it were merged into the chest. */
@@ -399,8 +410,8 @@ final class ForeignMainWorkTest {
     void everyHookComesFirst() throws Exception {
         String mixins = TestSources.resourceOrThrow("fabrolia.common.mixins.json");
         for (String mixin : new String[]{"BlockableEventLoop", "ContainerBlockEntity",
-                "ContainerBlockEntityWrite", "Entity", "Inventory", "ItemEntity", "ItemStack", "Level",
-                "LivingEntity", "Player", "ServerPlayerGameMode", "ServerPlayer"}) {
+                "ContainerBlockEntityWrite", "CrafterBlockEntityRead", "Entity", "HopperBlockEntityTake", "Inventory",
+                "ItemEntity", "ItemStack", "Level", "LivingEntity", "Player", "ServerPlayerGameMode", "ServerPlayer"}) {
             assertTrue(mixins.contains("\"modwork." + mixin + "Mixin\""), mixin);
         }
         assertFirst("entity/EntityMixin", "private void setRemoved(", "ForeignMainWork.changes(self);");
