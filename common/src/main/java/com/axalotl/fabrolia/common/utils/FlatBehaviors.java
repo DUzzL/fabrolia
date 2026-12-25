@@ -68,7 +68,9 @@ public record FlatBehaviors(Activity[] activities, int[] ends, BehaviorControl<?
         for (int i = entry == 0 ? 0 : ends[entry - 1], end = ends[entry]; i < end; i++) {
             BehaviorControl<?> behavior = behaviors[i];
             if (behavior instanceof OneShot<?> oneShot) {
-                if (oneShot.getStatus() == Behavior.Status.STOPPED) ((OneShot<E>) oneShot).tryStart(level, body, time);
+                if (oneShot.getStatus() == Behavior.Status.STOPPED && !MemoryGate.rejects(oneShot, body)) {
+                    ((OneShot<E>) oneShot).tryStart(level, body, time);
+                }
             } else if (behavior instanceof Behavior<?> timed) {
                 if (timed.getStatus() == Behavior.Status.STOPPED) ((Behavior<E>) timed).tryStart(level, body, time);
             } else if (behavior instanceof GateBehavior<?> gate) {
@@ -77,6 +79,16 @@ public record FlatBehaviors(Activity[] activities, int[] ends, BehaviorControl<?
                 ((BehaviorControl<E>) behavior).tryStart(level, body, time);
             }
         }
+    }
+
+    /** {@code behavior.tryStart}, for the caller that just read it STOPPED. */
+    @SuppressWarnings("unchecked")
+    public static <E extends LivingEntity> boolean tryStart(BehaviorControl<? super E> behavior,
+                                                            ServerLevel level, E body, long time) {
+        if (behavior instanceof OneShot<?> oneShot) {
+            return !MemoryGate.rejects(oneShot, body) && ((OneShot<E>) oneShot).tryStart(level, body, time);
+        }
+        return behavior.tryStart(level, body, time);
     }
 
     /** {@code behavior.getStatus()}. */

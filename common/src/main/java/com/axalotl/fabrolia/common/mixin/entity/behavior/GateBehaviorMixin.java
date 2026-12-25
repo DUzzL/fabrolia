@@ -1,6 +1,8 @@
 package com.axalotl.fabrolia.common.mixin.entity.behavior;
 
 import com.axalotl.fabrolia.common.parallelised.utils.PathSearchCompatibility;
+import com.axalotl.fabrolia.common.utils.FlatBehaviors;
+import com.axalotl.fabrolia.common.utils.MemoryGate;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
@@ -12,6 +14,7 @@ import net.minecraft.world.entity.ai.behavior.BehaviorControl;
 import net.minecraft.world.entity.ai.behavior.GateBehavior;
 import net.minecraft.world.entity.ai.behavior.ShufflingList;
 import net.minecraft.world.entity.ai.memory.MemoryModuleType;
+import net.minecraft.world.entity.ai.memory.MemoryStatus;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
@@ -19,6 +22,7 @@ import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.stream.Stream;
 
@@ -46,6 +50,23 @@ public class GateBehaviorMixin<E extends LivingEntity> {
     @Shadow
     private Behavior.Status status;
 
+    @Shadow
+    @Final
+    private Map<MemoryModuleType<?>, MemoryStatus> entryCondition;
+
+    @Unique
+    private MemoryGate fabrolia$entryGate;
+
+    @WrapMethod(method = "hasRequiredMemories")
+    private boolean fabrolia$checkFlat(LivingEntity body, Operation<Boolean> original) {
+        if (PathSearchCompatibility.nativeGates()) {
+            MemoryGate gate = fabrolia$entryGate;
+            if (gate == null) fabrolia$entryGate = gate = MemoryGate.of(this.entryCondition);
+            if (gate != MemoryGate.UNCACHEABLE) return gate.holds(body.getBrain());
+        }
+        return original.call(body);
+    }
+
     @WrapMethod(method = "tickOrStop")
     void fabrolia$tickGate(ServerLevel level, E body, long timestamp, Operation<Void> original) {
         if (!PathSearchCompatibility.nativeGates()) {
@@ -55,13 +76,13 @@ public class GateBehaviorMixin<E extends LivingEntity> {
         List<ShufflingList.WeightedEntry<BehaviorControl<? super E>>> entries = fabrolia$gateEntries();
         for (ShufflingList.WeightedEntry<BehaviorControl<? super E>> entry : entries) {
             BehaviorControl<? super E> behavior = entry.getData();
-            if (behavior.getStatus() == Behavior.Status.RUNNING) {
+            if (FlatBehaviors.status(behavior) == Behavior.Status.RUNNING) {
                 behavior.tickOrStop(level, body, timestamp);
             }
         }
         // Not foldable into the loop above: a later behavior can stop or start an earlier one.
         for (ShufflingList.WeightedEntry<BehaviorControl<? super E>> entry : entries) {
-            if (entry.getData().getStatus() == Behavior.Status.RUNNING) return;
+            if (FlatBehaviors.status(entry.getData()) == Behavior.Status.RUNNING) return;
         }
         fabrolia$stopChildren(level, body, timestamp);
     }
@@ -77,7 +98,7 @@ public class GateBehaviorMixin<E extends LivingEntity> {
         this.status = Behavior.Status.STOPPED;
         for (ShufflingList.WeightedEntry<BehaviorControl<? super E>> entry : fabrolia$gateEntries()) {
             BehaviorControl<? super E> behavior = entry.getData();
-            if (behavior.getStatus() == Behavior.Status.RUNNING) {
+            if (FlatBehaviors.status(behavior) == Behavior.Status.RUNNING) {
                 behavior.doStop(level, body, timestamp);
             }
         }
@@ -101,8 +122,8 @@ public class GateBehaviorMixin<E extends LivingEntity> {
         }
         for (ShufflingList.WeightedEntry<BehaviorControl<? super E>> entry : fabrolia$gateEntries()) {
             BehaviorControl<? super E> behavior = entry.getData();
-            if (behavior.getStatus() == Behavior.Status.STOPPED
-                    && behavior.tryStart(level, body, timestamp) && runOne) {
+            if (FlatBehaviors.status(behavior) == Behavior.Status.STOPPED
+                    && FlatBehaviors.tryStart(behavior, level, body, timestamp) && runOne) {
                 return;
             }
         }

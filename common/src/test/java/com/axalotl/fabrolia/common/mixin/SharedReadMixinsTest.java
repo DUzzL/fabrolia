@@ -53,11 +53,21 @@ class SharedReadMixinsTest {
         }
     }
 
-    private static final class TransformingLoader extends SecureClassLoader {
-        private BiFunction<String, byte[], byte[]> transformer;
+    static final class TransformingLoader extends SecureClassLoader {
+        BiFunction<String, byte[], byte[]> transformer;
+        /** Further classes that must see this loader's Minecraft classes. */
+        private final String[] isolated;
 
-        private TransformingLoader() {
+        TransformingLoader(String... isolated) {
             super(SharedReadMixinsTest.class.getClassLoader());
+            this.isolated = isolated;
+        }
+
+        private boolean isolated(String name) {
+            for (String prefix : isolated) {
+                if (name.startsWith(prefix)) return true;
+            }
+            return false;
         }
 
         @Override
@@ -84,7 +94,7 @@ class SharedReadMixinsTest {
                     || name.startsWith("net.fabricmc.fabric.") || name.startsWith("org.spongepowered.asm.")
                     || name.startsWith("com.llamalad7.mixinextras.")
                     || name.startsWith(SharedReadMixinLauncher.class.getName())
-                    || name.startsWith(SharedReadCases.class.getName())
+                    || name.startsWith(SharedReadCases.class.getName()) || isolated(name)
                     || name.equals("com.axalotl.fabrolia.common.mixin.entity.sensor.SensorRangeAccessor"))) {
                 return super.loadClass(name, resolve);
             }

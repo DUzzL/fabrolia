@@ -123,6 +123,33 @@ public final class FastBitRadixSort {
         }
     }
 
+    /**
+     * The same stable order for keys the caller already captured with
+     * {@link DenseDistanceOrder#squaredBits}. Reorders {@code entities}; {@code keys} is only read.
+     */
+    void sortKeyed(Object[] entities, long[] keys, int size) {
+        if (size <= 1) {
+            return;
+        }
+        Workspace scratch = size <= MAX_RETAINED ? LOCAL.get() : overflow();
+        if (scratch.inUse) scratch = new Workspace();
+        scratch.inUse = true;
+        try {
+            scratch.ensureJava(size, false);
+            long[] bits = scratch.bits;
+            long any = 0, all = -1L;
+            for (int i = 0; i < size; i++) {
+                long key = keys[i];
+                bits[i] = key;
+                any |= key;
+                all &= key;
+            }
+            rank(scratch, entities, size, any ^ all, parallelWorker(size));
+        } finally {
+            scratch.inUse = false;
+        }
+    }
+
     private static Workspace overflow() {
         WeakReference<Workspace> idle = OVERFLOW.get();
         Workspace scratch = idle == null ? null : idle.get();
@@ -162,9 +189,7 @@ public final class FastBitRadixSort {
             }
         }
 
-        RegionWorkerThread worker = size >= MIN_DENSE_SORT
-                && Thread.currentThread() instanceof RegionWorkerThread current
-                && current.allowsParallelCalculations() ? current : null;
+        RegionWorkerThread worker = parallelWorker(size);
         // The bridge makes no input-buffer guarantees on a declined operation.
         workspace.ensureJava(size, VectorOpsBootstrap.AVAILABLE);
         long[] bits = workspace.bits;
@@ -192,9 +217,21 @@ public final class FastBitRadixSort {
             }
         }
 
+        rank(workspace, entities, size, any ^ all, worker);
+    }
+
+    private static RegionWorkerThread parallelWorker(int size) {
+        return size >= MIN_DENSE_SORT
+                && Thread.currentThread() instanceof RegionWorkerThread current
+                && current.allowsParallelCalculations() ? current : null;
+    }
+
+    /** {@code workspace.bits} holds the keys; {@code variation} the bits that differ between them. */
+    private static void rank(Workspace workspace, Object[] entities, int size, long variation,
+                             RegionWorkerThread worker) {
         // A pile of identical keys is already stable; don't publish any work.
-        long variation = any ^ all;
         if (variation == 0) return;
+        long[] bits = workspace.bits;
         if (size <= MAX_DIRECT_SORT) {
             sortDirectly(entities, bits, size);
             return;

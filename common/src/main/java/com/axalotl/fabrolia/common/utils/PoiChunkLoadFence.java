@@ -98,6 +98,15 @@ public final class PoiChunkLoadFence {
         }
 
         /**
+         * The next height at or above {@code y} that may hold a section, {@code y} itself after a
+         * map write. Bit y mod 64 stands for height y. With under 64 heights, no set bit at or
+         * above y puts the result past maxY, including an empty mask (64).
+         */
+        int next(int y) {
+            return current() ? y + Long.numberOfTrailingZeros(Long.rotateRight(mask, y)) : y;
+        }
+
+        /**
          * Vanilla's ascending {@code rangeClosed(minY, maxY)}, stepping over absent heights
          * without sending each one down the stream. The range is the one the mask was built for.
          * Each step is decided when the stream asks for it: after a map write, none are skipped.
@@ -109,9 +118,7 @@ public final class PoiChunkLoadFence {
                 @Override public boolean tryAdvance(IntConsumer action) {
                     int y = next;
                     if (y > maxY) return false;
-                    // Bit y mod 64 stands for height y. With under 64 heights, no set bit at
-                    // or above y puts the result past maxY, including an empty mask (64).
-                    if (current()) y += Long.numberOfTrailingZeros(Long.rotateRight(mask, y));
+                    y = Presence.this.next(y);
                     if (y > maxY) {
                         next = y;
                         return false;

@@ -15,6 +15,7 @@ import net.minecraft.world.entity.ai.memory.MemoryModuleType;
 import net.minecraft.world.entity.ai.memory.NearestVisibleLivingEntities;
 import net.minecraft.world.entity.monster.piglin.Piglin;
 import net.minecraft.world.entity.npc.villager.Villager;
+import net.minecraft.world.level.entity.EntityTypeTest;
 import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
 import org.junit.jupiter.api.BeforeAll;
@@ -26,7 +27,9 @@ import java.lang.invoke.MethodType;
 import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.List;
+import java.util.Random;
 import java.util.function.Predicate;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -78,35 +81,78 @@ class NearestLivingEntitiesSensorTest {
     }
 
     @Test
-    void outerSortKeepsItsSnapshotWhenThePositionHookMutatesTheQueryListAndSortsAgain()
+    void outerGatherKeepsItsCandidatesWhenAHookTicksAnotherSensorDuringTheQuery()
             throws ReflectiveOperationException {
         Fixture outer = new Fixture(), inner = new Fixture();
         LivingEntity outerFar = at(12), outerNear = at(3), innerFar = at(14), innerNear = at(1);
         outer.level.candidates = new ArrayList<>(List.of(outerFar, outerNear));
         inner.level.candidates = new ArrayList<>(List.of(innerFar, innerNear));
-        outer.body.onPosition = () -> {
-            outer.level.candidates.clear();
-            inner.run();
-        };
+        outer.level.afterFirst = inner::run;
         outer.run();
         assertOrder(outer.body.memory.nearest, outerNear, outerFar);
         assertOrder(inner.body.memory.nearest, innerNear, innerFar);
     }
 
     @Test
-    void customListUsesItsUntypedSnapshotBeforePositionAndPublication() throws ReflectiveOperationException {
+    void gatheredOrderIsVanillasStableDistanceSortForRandomCrowdsWithTies() throws ReflectiveOperationException {
+        Random random = new Random(7);
+        Fixture f = new Fixture();
+        // Grows and shrinks the retained buffers and crosses the sorter's size thresholds.
+        for (int size : new int[]{0, 1, 2, 16, 17, 300, 3000, 40, 5000, 65}) {
+            for (boolean ties : new boolean[]{true, false}) {
+                f.body.origin = new Vec3(random.nextInt(5), 0, random.nextInt(5));
+                List<LivingEntity> crowd = new ArrayList<>(size);
+                for (int i = 0; i < size; i++) {
+                    crowd.add(ties
+                            ? at(new Vec3(random.nextInt(9), random.nextInt(2), random.nextInt(9)))
+                            : at(new Vec3(random.nextDouble() * 32, random.nextDouble(), random.nextDouble() * 32)));
+                }
+                f.level.candidates = crowd;
+                f.run();
+                List<LivingEntity> expected = new ArrayList<>(crowd);
+                Vec3 origin = f.body.origin;
+                expected.sort(Comparator.comparingDouble(entity -> origin.distanceToSqr(entity.position())));
+                if (size == 0) {
+                    assertOrder(f.body.memory.nearest);
+                } else {
+                    assertOrder(f.body.memory.nearest, expected.toArray(LivingEntity[]::new));
+                }
+            }
+        }
+    }
+
+    @Test
+    void customListUsesItsUntypedSnapshotWithoutFurtherObservations() throws ReflectiveOperationException {
         Fixture f = new Fixture();
         LivingEntity far = at(10), near = at(1);
-        f.level.candidates = new ArrayList<>() {
+        List<LivingEntity> provided = new ArrayList<>() {
             @Override public Object[] toArray() { f.trace.add("snapshot"); return new Object[]{far, near}; }
             @Override public <T> T[] toArray(T[] a) { throw new AssertionError("typed snapshot"); }
             @Override public int size() { throw new AssertionError("extra size read"); }
             @Override public LivingEntity get(int i) { throw new AssertionError("indexed observation"); }
         };
+        SensorCandidateScratch.withSortedSnapshot(provided, false, f.level, f.body, (candidates, size, _, _) -> {
+            assertEquals(2, size);
+            assertSame(near, candidates[0]);
+            assertSame(far, candidates[1]);
+            return null;
+        });
+        assertEquals(List.of("snapshot", "position"), f.trace);
+    }
+
+    @Test
+    void queryFailureLeavesNothingForTheNextGather() throws ReflectiveOperationException {
+        Fixture f = new Fixture();
+        LivingEntity stale = at(1), fresh = at(2);
+        LinkageError failure = new LinkageError("query");
+        f.level.candidates = new ArrayList<>(List.of(stale));
+        f.level.afterFirst = () -> { throw failure; };
+        assertSame(failure, assertThrows(LinkageError.class, f::run));
+        assertNull(f.body.memory.nearest);
+        f.level.afterFirst = null;
+        f.level.candidates = new ArrayList<>(List.of(fresh));
         f.run();
-        assertOrder(f.body.memory.nearest, near, far);
-        assertOrder(f.body.memory.visible.nearbyEntities(), near, far);
-        assertEquals(List.of("range", "query", "snapshot", "position", "brain", "nearest", "visible"), f.trace);
+        assertOrder(f.body.memory.nearest, fresh);
     }
 
     @Test
@@ -228,8 +274,12 @@ class NearestLivingEntitiesSensorTest {
     }
 
     private static LivingEntity at(double x) throws ReflectiveOperationException {
+        return at(new Vec3(x, 0, 0));
+    }
+
+    private static LivingEntity at(Vec3 where) throws ReflectiveOperationException {
         Piglin entity = allocate(Piglin.class);
-        position.set(entity, new Vec3(x, 0, 0));
+        position.set(entity, where);
         return entity;
     }
 
@@ -267,11 +317,19 @@ class NearestLivingEntitiesSensorTest {
         private Level() { super(null, null, null, null, null, null, null, false); }
         List<String> trace;
         List<LivingEntity> candidates;
+        Runnable afterFirst;
 
+        /** Appends as vanilla does, one candidate at a time; the alive filter needs a real world. */
         @Override @SuppressWarnings("unchecked")
-        public <T extends Entity> List<T> getEntitiesOfClass(Class<T> type, AABB box, Predicate<? super T> filter) {
+        public <T extends Entity> void getEntities(EntityTypeTest<Entity, T> type, AABB box,
+                Predicate<? super T> filter, List<? super T> output) {
             trace.add("query");
-            return (List<T>) candidates;
+            boolean first = true;
+            for (LivingEntity candidate : candidates) {
+                output.add((T) candidate);
+                if (first && afterFirst != null) afterFirst.run();
+                first = false;
+            }
         }
     }
 
@@ -280,13 +338,14 @@ class NearestLivingEntitiesSensorTest {
         List<String> trace;
         Memory memory;
         Runnable onPosition;
+        Vec3 origin;
 
         @Override public double getAttributeValue(Holder<Attribute> attribute) { trace.add("range"); return 16; }
         @Override public Brain<Piglin> getBrain() { trace.add("brain"); return memory; }
         @Override public Vec3 position() {
             trace.add("position");
             if (onPosition != null) onPosition.run();
-            return Vec3.ZERO;
+            return origin == null ? Vec3.ZERO : origin;
         }
     }
 

@@ -2,7 +2,9 @@ package com.axalotl.fabrolia.common.mixin.entity;
 
 import com.axalotl.fabrolia.api.utils.AtomicMemoryStorage;
 import com.axalotl.fabrolia.common.regions.CopperContainerFootprint;
+import com.axalotl.fabrolia.common.utils.BrainCompatibility;
 import com.axalotl.fabrolia.common.utils.FlatBehaviors;
+import com.axalotl.fabrolia.common.utils.MemoryGate;
 import com.axalotl.fabrolia.common.utils.RunningMarks;
 import com.axalotl.fabrolia.common.utils.SmallMembershipSet;
 import com.llamalad7.mixinextras.injector.ModifyExpressionValue;
@@ -12,6 +14,8 @@ import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.ai.Brain;
 import net.minecraft.world.entity.ai.memory.MemoryModuleType;
 import net.minecraft.world.entity.ai.memory.MemorySlot;
+import net.minecraft.world.entity.ai.sensing.Sensor;
+import net.minecraft.world.entity.ai.sensing.SensorType;
 import net.minecraft.world.entity.schedule.Activity;
 import org.objectweb.asm.Opcodes;
 import org.spongepowered.asm.mixin.Final;
@@ -27,7 +31,7 @@ import java.util.HashSet;
 import java.util.Map;
 
 @Mixin(value = Brain.class, priority = 1500)
-public class BrainMixin<E extends LivingEntity> implements CopperContainerFootprint.RetainedTarget {
+public class BrainMixin<E extends LivingEntity> implements CopperContainerFootprint.RetainedTarget, MemoryGate.Slots {
 
     // ---- flat behavior snapshot (2026-07-12) --------------------------------
     // startEachNonRunningBehavior walked TreeMap -> HashMap -> LinkedHashSet
@@ -174,5 +178,34 @@ public class BrainMixin<E extends LivingEntity> implements CopperContainerFootpr
         if (!(this.memories instanceof AtomicMemoryStorage)) {
             this.memories = new AtomicMemoryStorage(BuiltInRegistries.MEMORY_MODULE_TYPE, this.memories);
         }
+    }
+
+    @Override
+    public AtomicMemoryStorage fabrolia$memorySlots() {
+        return this.memories instanceof AtomicMemoryStorage storage ? storage : null;
+    }
+
+    // ---- sensors from an array -----------------------------------------------
+    // Only the constructor adds sensors, so the values never change while the size is the same.
+    @Shadow
+    @Final
+    private Map<SensorType<? extends Sensor<? super E>>, Sensor<? super E>> sensors;
+
+    @org.spongepowered.asm.mixin.Unique
+    private Sensor<? super E>[] fabrolia$sensors;
+
+    @SuppressWarnings("unchecked")
+    @com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod(method = "tickSensors")
+    private void fabrolia$tickSensorArray(net.minecraft.server.level.ServerLevel level, E body,
+            com.llamalad7.mixinextras.injector.wrapoperation.Operation<Void> original) {
+        if (!BrainCompatibility.nativeBrainReads()) {
+            original.call(level, body);
+            return;
+        }
+        Sensor<? super E>[] array = fabrolia$sensors;
+        if (array == null || array.length != this.sensors.size()) {
+            fabrolia$sensors = array = this.sensors.values().toArray(new Sensor[0]);
+        }
+        for (Sensor<? super E> sensor : array) sensor.tick(level, body);
     }
 }

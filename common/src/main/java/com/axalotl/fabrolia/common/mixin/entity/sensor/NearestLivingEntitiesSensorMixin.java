@@ -29,18 +29,15 @@ public class NearestLivingEntitiesSensorMixin<T extends LivingEntity> {
         // the vanilla query below, just without the section walk. Null →
         // not applicable this sense (not batched / coverage / no provider).
         List<LivingEntity> list = SensorCandidateBridge.tryNearestLiving(level, body, d0);
-        boolean ownsList = list == null; // The provider does not promise ownership of its result.
-        if (ownsList) {
+        List<LivingEntity> sorted;
+        if (list == null) {
             AABB aabb = body.getBoundingBox().inflate(d0, d0, d0);
-            list = level.getEntitiesOfClass(
-                    LivingEntity.class,
-                    aabb,
-                    e -> e != body && e.isAlive()
-            );
+            sorted = SensorCandidateScratch.nearestLiving(level, aabb, body);
+        } else {
+            // The provider does not promise ownership of its result.
+            sorted = SensorCandidateScratch.withSortedSnapshot(
+                    list, false, level, body, NearestLivingEntitiesSensorMixin::fabrolia$copySorted);
         }
-
-        List<LivingEntity> sorted = SensorCandidateScratch.withSortedSnapshot(
-                list, ownsList, level, body, NearestLivingEntitiesSensorMixin::fabrolia$copySorted);
         Brain<?> brain = body.getBrain();
         brain.setMemory(MemoryModuleType.NEAREST_LIVING_ENTITIES, sorted);
         brain.setMemory(MemoryModuleType.NEAREST_VISIBLE_LIVING_ENTITIES,

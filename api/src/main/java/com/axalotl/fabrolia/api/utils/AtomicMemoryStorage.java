@@ -76,6 +76,11 @@ public final class AtomicMemoryStorage implements Map<MemoryModuleType<?>, Memor
         return (id < 0 || id >= slots.length()) ? -1 : id;
     }
 
+    /** The slot of the memory type with registry id {@code id}, or null when it is not registered. */
+    public @Nullable MemorySlot<?> slot(int id) {
+        return id >= 0 && id < slots.length() ? slots.get(id) : null;
+    }
+
     @Override public int size() { return ids.length; }
     @Override public boolean isEmpty() { return ids.length == 0; }
 

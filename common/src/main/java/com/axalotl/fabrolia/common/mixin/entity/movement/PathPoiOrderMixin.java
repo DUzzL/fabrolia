@@ -4,7 +4,9 @@ import com.axalotl.fabrolia.common.parallelised.utils.PathPoiOrder;
 import com.axalotl.fabrolia.common.parallelised.utils.PathSearchCompatibility;
 import com.axalotl.fabrolia.common.regions.RegionWorkerThread;
 import com.axalotl.fabrolia.common.utils.PoiChunkLoadFence;
+import com.axalotl.fabrolia.common.utils.PoiSearch;
 import com.llamalad7.mixinextras.injector.ModifyExpressionValue;
+import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import com.llamalad7.mixinextras.sugar.Local;
@@ -18,6 +20,8 @@ import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
 
 import java.util.Comparator;
+import java.util.Optional;
+import java.util.function.Predicate;
 import java.util.stream.IntStream;
 import java.util.stream.Stream;
 
@@ -31,6 +35,16 @@ abstract class PathPoiOrderMixin {
     private Stream<ChunkPos> fabrolia$skipAbsentColumns(Stream<ChunkPos> columns) {
         if (!PathSearchCompatibility.nativePoiColumns() || ((Object) this).getClass() != PoiManager.class) return columns;
         return columns.filter(((PoiChunkLoadFence.ColumnView) this)::fabrolia$mayHavePoiSections);
+    }
+
+    /** A terminal query, so nothing can observe that it no longer streams. */
+    @WrapMethod(method = "findClosest(Ljava/util/function/Predicate;Lnet/minecraft/core/BlockPos;ILnet/minecraft/world/entity/ai/village/poi/PoiManager$Occupancy;)Ljava/util/Optional;")
+    private Optional<BlockPos> fabrolia$closestByLoop(Predicate<Holder<PoiType>> type, BlockPos center, int radius,
+            PoiManager.Occupancy occupancy, Operation<Optional<BlockPos>> original) {
+        PoiManager self = (PoiManager) (Object) this;
+        return PoiSearch.supports(self)
+                ? PoiSearch.findClosest(self, type, center, radius, occupancy)
+                : original.call(type, center, radius, occupancy);
     }
 
     @WrapOperation(method = "getInChunk", at = @At(value = "INVOKE",

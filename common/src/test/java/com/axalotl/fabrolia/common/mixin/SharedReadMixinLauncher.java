@@ -23,7 +23,7 @@ import java.util.Set;
 import java.util.function.BiFunction;
 import java.util.jar.Manifest;
 
-/** Applies the six production mixins in an isolated loader, without launching Minecraft. */
+/** Applies selected production mixins in an isolated loader, without launching Minecraft. */
 final class SharedReadMixinLauncher extends FabricLauncherBase {
     private static final String CONFIG = "fabrolia.shared-read-test.mixins.json";
     private static final Set<String> MIXINS = Set.of(
@@ -34,15 +34,23 @@ final class SharedReadMixinLauncher extends FabricLauncherBase {
             "world.AttributeTrackSamplerMixin",
             "world.EnvironmentValueSamplerMixin");
     private final ClassLoader loader;
+    private final Set<String> mixins;
 
-    private SharedReadMixinLauncher(ClassLoader loader) { this.loader = loader; }
+    private SharedReadMixinLauncher(ClassLoader loader, Set<String> mixins) {
+        this.loader = loader;
+        this.mixins = mixins;
+    }
 
     static BiFunction<String, byte[], byte[]> bootstrap(ClassLoader loader) {
+        return bootstrap(loader, MIXINS);
+    }
+
+    static BiFunction<String, byte[], byte[]> bootstrap(ClassLoader loader, Set<String> mixins) {
         var thread = Thread.currentThread();
         ClassLoader previous = thread.getContextClassLoader();
         thread.setContextClassLoader(loader);
         try {
-            new SharedReadMixinLauncher(loader);
+            new SharedReadMixinLauncher(loader, mixins);
             setProperties(new HashMap<>());
             MixinBootstrap.init();
             MixinExtrasBootstrap.init();
@@ -80,7 +88,7 @@ final class SharedReadMixinLauncher extends FabricLauncherBase {
             var production = JsonParser.parseReader(reader).getAsJsonObject();
             var selected = new JsonArray();
             for (var entry : production.getAsJsonArray("mixins")) {
-                if (MIXINS.contains(entry.getAsString())) selected.add(entry);
+                if (mixins.contains(entry.getAsString())) selected.add(entry);
             }
             production.add("mixins", selected);
             production.remove("plugin");
