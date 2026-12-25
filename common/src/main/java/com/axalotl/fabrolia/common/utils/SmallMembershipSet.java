@@ -2,6 +2,8 @@ package com.axalotl.fabrolia.common.utils;
 
 import net.minecraft.world.entity.schedule.Activity;
 
+import net.minecraft.world.entity.Entity;
+
 import java.io.IOException;
 import java.io.ObjectInputStream;
 import java.io.Serial;
@@ -42,6 +44,10 @@ public final class SmallMembershipSet<E> extends HashSet<E> {
     // A member can query that partial set through a back-reference in readResolve.
     private transient boolean ready = true;
     private transient int version;
+    // Set while the entity owning these scoreboard tags is a member of an indexed lookup.
+    transient SelectorIndex home;
+    transient Entity owner;
+    transient long order;
 
     /**
      * What a mixin should store where vanilla creates {@code created}. A set type or contents
@@ -73,19 +79,26 @@ public final class SmallMembershipSet<E> extends HashSet<E> {
         if (!super.add(member)) return false;
         version++;
         keep(member);
+        if (home != null && member instanceof String tag) home.tagged(this, tag);
         return true;
     }
 
     @Override
     public boolean remove(Object member) {
+        // While every member sits in a field, a miss there is a miss in the set.
+        if (ready && first != SEE_HASH_SET && hasFixedHash(member) && !contains(member)) return false;
         if (!super.remove(member)) return false;
         version++;
         forgetRemoved();
+        reportRemoved(member);
         return true;
     }
 
     @Override
     public void clear() {
+        if (home != null) {
+            for (Object member : this) reportRemoved(member);
+        }
         super.clear();
         version++;
         first = null;
@@ -96,6 +109,8 @@ public final class SmallMembershipSet<E> extends HashSet<E> {
     public Iterator<E> iterator() {
         Iterator<E> members = super.iterator();
         return new Iterator<>() {
+            private E current;
+
             @Override
             public boolean hasNext() {
                 return members.hasNext();
@@ -103,7 +118,7 @@ public final class SmallMembershipSet<E> extends HashSet<E> {
 
             @Override
             public E next() {
-                return members.next();
+                return current = members.next();
             }
 
             @Override
@@ -111,8 +126,23 @@ public final class SmallMembershipSet<E> extends HashSet<E> {
                 members.remove();
                 version++;
                 forgetRemoved();
+                reportRemoved(current);
             }
         };
+    }
+
+    /** A copy belongs to nobody: its changes must not reach the original's index. */
+    @Override
+    @SuppressWarnings("unchecked")
+    public Object clone() {
+        SmallMembershipSet<E> copy = (SmallMembershipSet<E>) super.clone();
+        copy.home = null;
+        copy.owner = null;
+        return copy;
+    }
+
+    private void reportRemoved(Object member) {
+        if (home != null && member instanceof String tag) home.untagged(this, tag);
     }
 
     private static boolean hasFixedHash(Object object) {

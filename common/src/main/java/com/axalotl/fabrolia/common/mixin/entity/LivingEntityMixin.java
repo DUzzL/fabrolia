@@ -66,9 +66,12 @@ public abstract class LivingEntityMixin extends Entity {
         }
     }
 
-    @WrapMethod(method = "isAlive")
-    private boolean fabrolia$isAliveCached(Operation<Boolean> original) {
-        return !this.isRemoved() && fabrolia$healthPositive;
+    // A redirect, not a method wrapper: this runs per entity per selector and per push pair, and a
+    // wrapper allocates its Operation on every call.
+    @Redirect(method = "isAlive", require = 0, at = @At(value = "INVOKE",
+            target = "Lnet/minecraft/world/entity/LivingEntity;getHealth()F"))
+    private float fabrolia$cachedHealthSign(LivingEntity self) {
+        return fabrolia$healthPositive ? 1.0F : 0.0F;
     }
 
 

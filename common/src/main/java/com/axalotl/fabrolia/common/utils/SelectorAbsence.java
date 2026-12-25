@@ -56,6 +56,7 @@ public final class SelectorAbsence {
         private static volatile boolean nativeOptions = true;
         private static volatile boolean nativeTypeTags = true;
         private static volatile boolean nativeScores = true;
+        private static volatile boolean nativeLookups = true;
 
         private Hooks() {}
 
@@ -80,6 +81,8 @@ public final class SelectorAbsence {
                             nativeTypeTags = false;
                         }
                     }
+                    case "net.minecraft.world.level.entity.EntityLookup",
+                            "net.minecraft.world.level.entity.LevelEntityGetterAdapter" -> nativeLookups = false;
                     case "net.minecraft.world.scores.Scoreboard", "net.minecraft.server.ServerScoreboard" -> {
                         // Auto HUD observes writes; it doesn't supply synthetic scores on reads.
                         if (!mixin.equals("mod.crend.autohud.mixin.ScoreboardMixin")) nativeScores = false;
@@ -128,15 +131,43 @@ public final class SelectorAbsence {
         return tags.getClass() == SmallMembershipSet.class && VANILLA_TAGS.get(type);
     }
 
+    /** Whether lookups and selector predicates are vanilla's, so a member may be left unvisited. */
+    static boolean nativeLookups() {
+        return Hooks.nativeLookups && Hooks.nativeOptions;
+    }
+
+    /** Whether every entity's tag changes reach its {@link SmallMembershipSet}. */
+    static boolean tagsTracked() {
+        return !untrackedTags && CrowdSpatialTransform.nativeTagAccess();
+    }
+
+    /** The tag set of {@code entity} if it reports to us, or {@code null}. */
+    @SuppressWarnings("unchecked")
+    static SmallMembershipSet<String> trackedTags(Entity entity) {
+        // The class is checked first: another getter must not be called where vanilla would not.
+        return CrowdSpatialTransform.nativeTagAccess() && VANILLA_TAGS.get(entity.getClass())
+                && entity.entityTags() instanceof SmallMembershipSet<?> tags
+                ? (SmallMembershipSet<String>) tags : null;
+    }
+
+    /** The predicate at {@code index} if it and every one before it is a gate that only reads. */
+    static Gate gateAt(List<Predicate<Entity>> predicates, int index) {
+        if (index >= predicates.size() || !(predicates.get(index) instanceof Gate gate)) return null;
+        if (gate.types != null && !Hooks.nativeTypeTags || gate.objectives != null && !Hooks.nativeScores) return null;
+        return gate;
+    }
+
     /** A vanilla read-only predicate, with what is needed to prove that nothing passes it. */
     public static final class Gate implements Predicate<Entity> {
         private final Predicate<Entity> test;
-        private final String tag;
+        /** A tag every match holds, or {@code null}. */
+        final String tag;
         private final TagKey<EntityType<?>> types;
-        private final List<String> objectives;
+        /** Objectives every match has a score in, or {@code null}. */
+        final List<String> objectives;
         private int probePause;
 
-        private Gate(Predicate<Entity> test, String tag, TagKey<EntityType<?>> types, List<String> objectives) {
+        Gate(Predicate<Entity> test, String tag, TagKey<EntityType<?>> types, List<String> objectives) {
             this.test = test;
             this.tag = tag;
             this.types = types;

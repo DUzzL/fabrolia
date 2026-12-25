@@ -2,6 +2,7 @@ package com.axalotl.fabrolia.common.mixin.entity;
 
 import com.axalotl.fabrolia.api.utils.ConcurrentCollections;
 import com.axalotl.fabrolia.common.regions.crowd.EntityTypePages;
+import com.axalotl.fabrolia.common.utils.SelectorIndex;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import it.unimi.dsi.fastutil.ints.Int2ObjectMap;
@@ -12,6 +13,7 @@ import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Mutable;
 import org.spongepowered.asm.mixin.Shadow;
+import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
@@ -20,7 +22,15 @@ import java.util.Map;
 import java.util.UUID;
 
 @Mixin(EntityLookup.class)
-public abstract class EntityLookupMixin<T extends EntityAccess> {
+public abstract class EntityLookupMixin<T extends EntityAccess> implements SelectorIndex.Indexed {
+
+    @Unique
+    private final SelectorIndex fabrolia$selectorIndex = new SelectorIndex();
+
+    @Override
+    public SelectorIndex fabrolia$selectorIndex() {
+        return this.fabrolia$selectorIndex;
+    }
 
     @Shadow
     @Final
@@ -52,10 +62,10 @@ public abstract class EntityLookupMixin<T extends EntityAccess> {
 
         byUuid.compute(uuid, (_, existing) -> {
             if (existing == null) {
-                byId.put(id, entity);
+                fabrolia$selectorIndex.put(byId, id, entity);
                 return entity;
             } else if (existing.getId() == id) {
-                byId.put(id, entity);
+                fabrolia$selectorIndex.put(byId, id, entity);
                 return entity;
             } else {
                 LOGGER.warn("Duplicate entity UUID {}: existing={}, new={}", uuid, existing, entity);
@@ -73,7 +83,7 @@ public abstract class EntityLookupMixin<T extends EntityAccess> {
 
         byUuid.computeIfPresent(uuid, (_, existing) -> {
             if (existing.getId() == id) {
-                byId.remove(id);
+                fabrolia$selectorIndex.remove(byId, id);
                 return null;
             }
             return existing;

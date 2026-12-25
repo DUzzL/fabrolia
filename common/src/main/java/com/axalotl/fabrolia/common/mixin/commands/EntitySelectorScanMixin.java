@@ -3,6 +3,8 @@ package com.axalotl.fabrolia.common.mixin.commands;
 import com.axalotl.fabrolia.common.regions.IslandCommands;
 import com.axalotl.fabrolia.common.regions.crowd.EntityTypePages;
 import com.axalotl.fabrolia.common.utils.SelectorAbsence;
+import com.axalotl.fabrolia.common.utils.SelectorIndex;
+import com.llamalad7.mixinextras.sugar.Local;
 import net.minecraft.commands.arguments.selector.EntitySelector;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.tags.TagKey;
@@ -21,7 +23,9 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import java.util.List;
 import java.util.function.Predicate;
 
-/** Skips or narrows the entity scan of a selector that cannot match ({@link SelectorAbsence}). */
+/**
+ * Skips or narrows the entity scan of a selector ({@link SelectorAbsence}, {@link SelectorIndex}).
+ */
 @Mixin(EntitySelector.class)
 public abstract class EntitySelectorScanMixin {
 
@@ -44,9 +48,13 @@ public abstract class EntitySelectorScanMixin {
             target = "Lnet/minecraft/server/level/ServerLevel;getEntities("
                     + "Lnet/minecraft/world/level/entity/EntityTypeTest;Ljava/util/function/Predicate;"
                     + "Ljava/util/List;I)V"), index = 0)
-    private EntityTypeTest<Entity, ?> fabrolia$narrowByTypeTag(EntityTypeTest<Entity, ?> test) {
-        if (test != ANY_TYPE) return test;
-        TagKey<EntityType<?>> tag = SelectorAbsence.requiredTypes(this.contextFreePredicates);
-        return tag == null ? test : new EntityTypePages.TaggedTypes<>(test, tag);
+    private EntityTypeTest<Entity, ?> fabrolia$narrowScan(EntityTypeTest<Entity, ?> test,
+                                                         @Local(argsOnly = true) ServerLevel level) {
+        if (test == ANY_TYPE) {
+            TagKey<EntityType<?>> tag = SelectorAbsence.requiredTypes(this.contextFreePredicates);
+            if (tag != null) test = new EntityTypePages.TaggedTypes<>(test, tag);
+        }
+        return SelectorIndex.query(test, this.contextFreePredicates,
+                IslandCommands.exclusiveFenceHeld() ? level.getServer().getScoreboard() : null);
     }
 }

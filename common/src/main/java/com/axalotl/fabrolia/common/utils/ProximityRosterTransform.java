@@ -58,6 +58,7 @@ public final class ProximityRosterTransform implements IExtension {
         ClassNode target = ctx.getClassNode();
         boolean last = lastWriter();
         CrowdSpatialTransform.after(target, last);
+        SelectorNameTransform.after(target, last);
         if (last && CHUNK_MAP.equals(target.name)) fuseRead(target);
     }
 
