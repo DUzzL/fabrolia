@@ -97,6 +97,43 @@ final class ForeignMainWorkTest {
         });
     }
 
+    /** A transfer that fails restores the stack it saw. After a wait the island has long worked with the other one. */
+    @Test
+    void takingTheVeryFirstChangeBackDoesNotWait() throws Exception {
+        onMain(f -> {
+            Entity cart = f.pig(NEAR);
+            Unit unit = f.unit(NEAR, 5_000);
+            f.window("tries a cart", () -> {
+                ForeignMainWork.changes(cart);
+                ForeignMainWork.readsLoad(cart);
+                ForeignMainWork.changes(cart);
+                assertFalse(unit.ended());
+            });
+            f.window("tries a chest", () -> {
+                BlockPos.MutableBlockPos chest = NEAR.mutable();
+                ForeignMainWork.changesBlockEntity(f.level, chest);
+                chest.move(1, 0, 0);
+                ForeignMainWork.readsBlockEntity(f.level, NEAR);
+                ForeignMainWork.changesBlockEntity(f.level, NEAR);
+                assertFalse(unit.ended());
+            });
+            unit.end();
+            Unit second = f.unit(NEAR, 60);
+            f.window("tries two carts", () -> {
+                ForeignMainWork.changes(cart);
+                assertFalse(second.ended());
+                ForeignMainWork.readsLoad(f.pig(NEAR));
+                assertTrue(second.ended(), "the next look waits: from now on nothing happens between look and change");
+                assertTrue(f.held(NEAR));
+            });
+            Unit third = f.unit(NEAR, 60);
+            f.window("tries a cart", () -> {
+                ForeignMainWork.changes(cart);
+                assertTrue(third.ended(), "known code waits");
+            });
+        });
+    }
+
     @Test
     void knownCodeWaitsForTheIslandOfWhatItLooksAt() throws Exception {
         onMain(f -> {
@@ -398,7 +435,7 @@ final class ForeignMainWorkTest {
         assertEquals(java.util.Set.of("ChiseledBookShelfBlockEntity", "DecoratedPotBlockEntity", "JukeboxBlockEntity",
                 "ShelfBlockEntity"), others);
         String single = TestSources.fabroliaSource("common/mixin/modwork/SingleItemContainerMixin.java");
-        assertTrue(single.contains("@Mixin({DecoratedPotBlockEntity.class, JukeboxBlockEntity.class})"));
+        assertTrue(single.contains("@Mixin(value = {DecoratedPotBlockEntity.class, JukeboxBlockEntity.class}, priority = 900)"));
         assertTrue(section(single, "method = \"getTheItem()", "\n    }\n").contains("ForeignMainWork.readsBlockEntity("));
         for (String write : new String[]{"splitTheItem(I)", "setTheItem("}) {
             assertTrue(section(single, "method = \"" + write, "\n    }\n").contains("ForeignMainWork.changesBlockEntity("), write);
@@ -406,6 +443,40 @@ final class ForeignMainWorkTest {
         String shelves = TestSources.fabroliaSource("common/mixin/modwork/ShelfContainerMixin.java");
         assertTrue(shelves.contains("@Mixin({ChiseledBookShelfBlockEntity.class, ShelfBlockEntity.class})"));
         assertTrue(section(shelves, "method = \"getItems()", "\n    }\n").contains("ForeignMainWork.readsBlockEntity("));
+        String list = TestSources.fabroliaSource("common/mixin/modwork/ListBackedContainerMixin.java");
+        for (String write : new String[]{"removeItem(II)", "removeItemNoUpdate(I)", "setItemNoUpdate(I", "clearContent()"}) {
+            assertTrue(list.contains("\"" + write), write);
+        }
+        String books = TestSources.fabroliaSource("common/mixin/modwork/BookShelfContainerMixin.java");
+        assertTrue(books.contains("\"removeItem(II)") && books.contains("\"setItem(I") && books.contains("require = 2"));
+        String vehicles = TestSources.fabroliaSource("common/mixin/modwork/ContainerVehicleMixin.java");
+        assertTrue(section(vehicles, "\"getChestVehicleItem(I)", "\n    }\n").contains("ForeignMainWork.readsLoad(vehicle)"));
+        for (String write : new String[]{"removeChestVehicleItem(II)", "removeChestVehicleItemNoUpdate(I)",
+                "setChestVehicleItem(I", "clearChestVehicleContent()"}) {
+            assertTrue(section(vehicles, "\"" + write, "\n    }\n").contains("ForeignMainWork.changes(vehicle)"), write);
+        }
+    }
+
+    /** Both loaders' item transfers write without a word to the level, and Fabric's ends vanilla's method early. */
+    @Test
+    void theHooksComeBeforeTheItemTransfersOfTheLoaders() throws Exception {
+        for (String mixin : new String[]{"BookShelfContainer", "ContainerBlockEntity", "ContainerBlockEntityWrite",
+                "ContainerVehicle", "ListBackedContainer", "SingleItemContainer"}) {
+            assertTrue(TestSources.fabroliaSource("common/mixin/modwork/" + mixin + "Mixin.java")
+                    .contains(", priority = 900)"), mixin);
+        }
+        String config = TestSources.repoSource("neoforge/src/main/resources/fabrolia.neoforge.mixins.json");
+        String neoForge = "neoforge/src/main/java/com/axalotl/fabrolia/neoforge/mixin/modwork/";
+        assertTrue(config.contains("\"modwork.ContainerTransactionMixin\"")
+                && config.contains("\"modwork.EquipmentTransactionMixin\""));
+        String containers = TestSources.repoSource(neoForge + "ContainerTransactionMixin.java");
+        assertTrue(containers.contains("method = \"setItem(ILnet/minecraft/world/item/ItemStack;Z)V\"")
+                && containers.contains("ForeignMainWork.changesBlockEntity(this.level, this.worldPosition)"));
+        for (String type : new String[]{"AbstractFurnace", "BaseContainer", "ChiseledBookShelf", "Jukebox", "Shelf"}) {
+            assertTrue(containers.contains(type + "BlockEntity.class"), type);
+        }
+        assertTrue(TestSources.repoSource(neoForge + "EquipmentTransactionMixin.java")
+                .contains("ForeignMainWork.changes((LivingEntity) (Object) this)"));
     }
 
     private static java.util.Set<String> containersWithTheirOwn(String name) throws Exception {
@@ -439,10 +510,10 @@ final class ForeignMainWorkTest {
     @Test
     void everyHookComesFirst() throws Exception {
         String mixins = TestSources.resourceOrThrow("fabrolia.common.mixins.json");
-        for (String mixin : new String[]{"BlockableEventLoop", "ContainerBlockEntity",
-                "ContainerBlockEntityWrite", "CrafterBlockEntityRead", "Entity", "HopperBlockEntityTake", "Inventory",
-                "ItemEntity", "ItemStack", "Level", "LivingEntity", "Player", "ServerPlayerGameMode", "ServerPlayer",
-                "ShelfContainer", "SingleItemContainer"}) {
+        for (String mixin : new String[]{"BlockableEventLoop", "BookShelfContainer", "ContainerBlockEntity",
+                "ContainerBlockEntityWrite", "ContainerVehicle", "CrafterBlockEntityRead", "Entity", "HopperBlockEntityTake", "Inventory",
+                "ItemEntity", "ItemStack", "Level", "ListBackedContainer", "LivingEntity", "Player",
+                "ServerPlayerGameMode", "ServerPlayer", "ShelfContainer", "SingleItemContainer"}) {
             assertTrue(mixins.contains("\"modwork." + mixin + "Mixin\""), mixin);
         }
         assertFirst("entity/EntityMixin", "private void setRemoved(", "ForeignMainWork.changes(self);");

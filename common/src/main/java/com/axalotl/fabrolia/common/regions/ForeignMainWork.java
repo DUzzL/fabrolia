@@ -41,8 +41,9 @@ import java.util.function.LongConsumer;
  * and hold it to the end of the window, so that nothing happens between its look and its change. Code that runs every
  * tick takes the islands of its last places before it starts.</li>
  * <li>For the very first change the look is already over. A block still waits for its island, because two threads must
- * never write one chunk section. An entity or item takes its island only if that is free: waiting would only make the
- * time since the look longer.</li>
+ * never write one chunk section. An entity, item or container takes its island only if that is free: waiting would
+ * only make the time since the look longer. If it was not free, the code can also take the change back without a wait:
+ * an item transfer that fails restores the stack it has seen before.</li>
  * </ul>
  *
  * <p>The cost is Main's wait for the islands that such code works on. It is small while their ticks end within
@@ -128,11 +129,17 @@ public final class ForeignMainWork {
         private final Player[] inventories = new Player[4];
         private int nextInventory;
         private int stackSearches;
+        /** The entity or the place of the container that the very first change was made to while an island had it. */
+        private Object unowned;
 
         private Window(Source source, Window outer, ServerPlayer sender) {
             this.source = source;
             this.outer = outer;
             this.sender = sender;
+        }
+
+        private boolean isUnowned(Object what) {
+            return unowned != null && (unowned == what || unowned instanceof BlockPos && unowned.equals(what));
         }
     }
 
@@ -276,7 +283,7 @@ public final class ForeignMainWork {
     public static void changesBlock(Level level, BlockPos pos) {
         Window window = window();
         if (window != null && level instanceof ServerLevel serverLevel) {
-            change(window, serverLevel, cell(pos), true);
+            change(window, serverLevel, cell(pos), true, null);
         }
     }
 
@@ -284,14 +291,14 @@ public final class ForeignMainWork {
     public static void changesBlockEntity(Level level, BlockPos pos) {
         Window window = window();
         if (window != null && level instanceof ServerLevel serverLevel) {
-            change(window, serverLevel, cell(pos), false);
+            change(window, serverLevel, cell(pos), false, pos);
         }
     }
 
     public static void changesBlocksAround(ServerLevel level, double x, double z, double reach) {
         Window window = window();
         if (window == null) return;
-        forEachCell(x - reach, z - reach, x + reach, z + reach, cell -> change(window, level, cell, true));
+        forEachCell(x - reach, z - reach, x + reach, z + reach, cell -> change(window, level, cell, true, null));
     }
 
     /** Before an entity, its items or its effects are changed. */
@@ -300,7 +307,7 @@ public final class ForeignMainWork {
         if (window == null || entity == window.sender || !(entity.level() instanceof ServerLevel level)) return;
         long cell = ((RegionKeyed) entity).fabrolia$getRegionKey();
         // An entity that is in no level yet belongs to the code that made it.
-        if (cell != RegionKeyed.NO_REGION) change(window, level, cell, false);
+        if (cell != RegionKeyed.NO_REGION) change(window, level, cell, false, entity);
     }
 
     /** A stack does not know who has it, so it is looked for where the code has just read. */
@@ -344,8 +351,14 @@ public final class ForeignMainWork {
     public static void readsBlockEntity(Level level, BlockPos pos) {
         Window window = window();
         if (window != null && window.source.changes && level instanceof ServerLevel serverLevel) {
-            claim(window, serverLevel, cell(pos), true);
+            claim(window, serverLevel, cell(pos), !window.isUnowned(pos));
         }
+    }
+
+    /** What a vehicle has loaded. */
+    public static void readsLoad(Entity vehicle) {
+        Window window = window();
+        if (window != null && window.source.changes) takeForLook(window, vehicle);
     }
 
     /** The inventory or equipment, through which the code can change stacks. */
@@ -373,7 +386,7 @@ public final class ForeignMainWork {
     private static void takeForLook(Window window, Entity entity) {
         if (!(entity.level() instanceof ServerLevel level)) return;
         long cell = ((RegionKeyed) entity).fabrolia$getRegionKey();
-        if (cell != RegionKeyed.NO_REGION) claim(window, level, cell, true);
+        if (cell != RegionKeyed.NO_REGION) claim(window, level, cell, !window.isUnowned(entity));
     }
 
     // ---- The islands of a window ----
@@ -384,7 +397,8 @@ public final class ForeignMainWork {
         return window != null && window.source != null && window.thread == Thread.currentThread() ? window : null;
     }
 
-    private static void change(Window window, ServerLevel level, long cell, boolean always) {
+    /** @param what the entity or the place of the container; null for blocks, which always wait */
+    private static void change(Window window, ServerLevel level, long cell, boolean always, Object what) {
         // A command of the code runs under the fence, so it can change what it likes.
         if (window.ownCellChanged && window.ownCell == cell && window.ownLevel == level
                 || IslandCommands.fenceWindowHeld()) return;
@@ -400,7 +414,8 @@ public final class ForeignMainWork {
         if (place != null && (source.places.size() < MOST_PLACES || source.places.containsKey(place))) {
             source.places.put(place, source.runs);
         }
-        window.ownCellChanged = claim(window, level, cell, known || always);
+        window.ownCellChanged = claim(window, level, cell, always || known && !window.isUnowned(what));
+        if (!known && !window.ownCellChanged) window.unowned = what instanceof BlockPos pos ? pos.immutable() : what;
     }
 
     private static void claimLastPlaces(Window window, ServerLevel level) {

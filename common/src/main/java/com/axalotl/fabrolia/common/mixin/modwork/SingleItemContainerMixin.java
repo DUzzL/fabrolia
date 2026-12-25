@@ -15,7 +15,7 @@ import org.spongepowered.asm.mixin.injection.ModifyVariable;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 /** What {@link ContainerBlockEntityMixin} does, for the containers of one stack, which have another base class. */
-@Mixin({DecoratedPotBlockEntity.class, JukeboxBlockEntity.class})
+@Mixin(value = {DecoratedPotBlockEntity.class, JukeboxBlockEntity.class}, priority = 900)
 public abstract class SingleItemContainerMixin extends BlockEntity {
 
     protected SingleItemContainerMixin(BlockEntityType<?> type, BlockPos pos, BlockState state) {

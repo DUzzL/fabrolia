@@ -7,6 +7,8 @@
     "attachment.AttachmentHolderMixin",
     "attachment.AttachmentSyncMixin",
     "event.MinecraftServerMixin",
+    "modwork.ContainerTransactionMixin",
+    "modwork.EquipmentTransactionMixin",
     "server.ServerLevelSleepClockMixin",
     "server.ServerStopRuntimeMixin",
     "server.ServerWatchdogMixin",

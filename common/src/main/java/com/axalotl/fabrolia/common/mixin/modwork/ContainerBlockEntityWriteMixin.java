@@ -12,7 +12,7 @@ import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.ModifyVariable;
 
 /** The containers whose {@code setItem} does not go through the one of {@link ContainerBlockEntityMixin}. */
-@Mixin({AbstractFurnaceBlockEntity.class, HopperBlockEntity.class})
+@Mixin(value = {AbstractFurnaceBlockEntity.class, HopperBlockEntity.class}, priority = 900)
 public abstract class ContainerBlockEntityWriteMixin extends BlockEntity {
 
     protected ContainerBlockEntityWriteMixin(BlockEntityType<?> type, BlockPos pos, BlockState state) {

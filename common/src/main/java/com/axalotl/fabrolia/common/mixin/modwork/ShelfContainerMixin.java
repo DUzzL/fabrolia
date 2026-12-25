@@ -15,8 +15,8 @@ import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 /**
- * What {@link ContainerBlockEntityMixin} does, for both kinds of shelf. All their methods, which come from an
- * interface, start with the list. The level hears of every change that they make.
+ * What {@link ContainerBlockEntityMixin} does when a mod looks into a chest, for both kinds of shelf: all their
+ * methods start with the list. For what changes it see {@link ListBackedContainerMixin}.
  */
 @Mixin({ChiseledBookShelfBlockEntity.class, ShelfBlockEntity.class})
 public abstract class ShelfContainerMixin extends BlockEntity {
