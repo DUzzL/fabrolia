@@ -1,21 +1,17 @@
 package com.axalotl.fabrolia.common.regions;
 
+import net.minecraft.commands.CommandSourceStack;
+import net.minecraft.commands.functions.CommandFunction;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.entity.Entity;
 
 /**
- * Runtime ownership envelope of an owner-local function body (island head
- * partition pass, Main remainder pass, inline owner-local function on a
- * worker). The planner proves these bodies owner-local; the guards in this
- * scope turn any miss of that proof into a fail-stop instead of a race:
- * foreign entities/chunks, TimerQueue, command storage writes, team changes,
- * score creation for non-owned holders, unbounded selectors and live
- * PlayerList access.
- *
- * <p>The scope lives in a plain field of the executing thread (region worker)
- * or, for the one non-worker executor (physical Main), in a static field
- * owned by that thread: hot guards (chunk access) read no shared cache line.
+ * Runtime ownership envelope of an owner-local function body (island head pass, Main remainder pass,
+ * or inline owner-local worker call). Guards turn any miss of the static proof into a fail-stop.
+ * Stored in a plain field on region worker threads or a Main-confined static field to avoid shared
+ * cache lines on hot chunk guards.
  */
 public final class IslandFunctionScope {
 
@@ -60,7 +56,7 @@ public final class IslandFunctionScope {
         }
     }
 
-    /** Leave the scope for a body that is NOT owner-local (fenced Main escalation). */
+    /** Temporarily leaves the scope for a non-owner-local body (fenced Main escalation). */
     public static void runUnscoped(Runnable body) {
         Thread t = Thread.currentThread();
         if (t instanceof RegionWorkerThread w) {
@@ -87,17 +83,11 @@ public final class IslandFunctionScope {
     }
 
     /**
-     * C2 inline owner-local reward: the same proof as C3 (exact object of the
-     * active plan, current library object, read lease across the body), run
-     * inside the enclosing pass's scope or the venue's own partition, which
-     * must own {@code player}.
-     *
-     * @return the partition it ran in, null when not proven or not owned here — the caller routes it
+     * Runs an owner-local reward inline inside the enclosing pass or current venue's partition if
+     * it owns {@code player}; returns the partition used, or null when the caller must route it.
      */
-    public static FunctionPartition runOwnerLocalReward(MinecraftServer server,
-                                                        net.minecraft.server.level.ServerPlayer player,
-                                                        net.minecraft.commands.functions.CommandFunction<
-                                                                net.minecraft.commands.CommandSourceStack> function,
+    public static FunctionPartition runOwnerLocalReward(MinecraftServer server, ServerPlayer player,
+                                                        CommandFunction<CommandSourceStack> function,
                                                         Runnable body) {
         return FunctionAnalyzer.withExactOwnerLocalProof(server.getFunctions(), function, proven -> {
             if (!proven) return null;
@@ -112,12 +102,8 @@ public final class IslandFunctionScope {
         });
     }
 
-    /**
-     * Main's partition for {@code player}: its island while Main holds that
-     * island's claim (MAIN_SYNC bucket, routed body), else Main's remainder.
-     */
-    private static FunctionPartition mainPartitionFor(MinecraftServer server,
-                                                      net.minecraft.server.level.ServerPlayer player) {
+    /** Main's partition for {@code player}: its island if Main holds that island's claim, else Main's remainder. */
+    private static FunctionPartition mainPartitionFor(MinecraftServer server, ServerPlayer player) {
         if (player.level() instanceof ServerLevel level) {
             RegionizedServer rs = RegionScheduler.forLevel(level);
             IslandRegistry.PIsland island = rs == null ? null
@@ -129,11 +115,7 @@ public final class IslandFunctionScope {
         return FunctionPartition.main(server);
     }
 
-    /**
-     * Partition of the entity context this region worker currently executes
-     * for: its island (coordinator or claimed island region) or the Main
-     * remainder (a global-domain region of Main's entity phase).
-     */
+    /** Partition of the entity context this region worker currently executes for. */
     public static FunctionPartition partitionOfCurrentWorker(MinecraftServer server) {
         if (!(Thread.currentThread() instanceof RegionWorkerThread w)) {
             throw new IllegalStateException("not a region worker: " + Thread.currentThread().getName());
@@ -161,10 +143,8 @@ public final class IslandFunctionScope {
     }
 
     /**
-     * The Main remainder partition while this thread holds the all-island fence: every island is
-     * at its unit boundary, so no access races an island tick. The owner-local proof then guards
-     * nothing; a line that reaches past its partition (an entity or chunk whose owner changed after
-     * the pass opened) runs as vanilla would instead of stopping the server.
+     * While Main holds the all-island fence, no access races an island tick, so a Main remainder pass
+     * reaching an entity/chunk whose owner changed after the pass opened runs like vanilla.
      */
     private static boolean fencedMain(FunctionPartition p) {
         return p instanceof FunctionPartition.MainPartition && IslandCommands.fenceWindowHeld();

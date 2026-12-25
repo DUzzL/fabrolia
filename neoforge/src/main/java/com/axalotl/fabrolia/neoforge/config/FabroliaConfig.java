@@ -19,40 +19,30 @@ import static com.axalotl.fabrolia.common.config.FabroliaConfig.*;
 
 /**
  * NeoForge ModConfigSpec persistence for {@link com.axalotl.fabrolia.common.config.FabroliaConfig}.
- *
- * <p>Every key here mirrors the Fabric counterpart. When adding a new
- * runtime-toggleable flag, register it in BOTH platforms or the toggle will
- * not survive a restart on one of them. Keep the table names (core, subsystems,
- * regions, islands): renaming one resets its saved values.
+ * Keep keys in parity with Fabric and preserve table names (core, subsystems, regions, islands).
  */
 public class FabroliaConfig {
     public static final String FILE_NAME = "fabrolia.toml";
     public static final ModConfigSpec SPEC;
     private static final ModConfigSpec.Builder BUILDER = new ModConfigSpec.Builder();
 
-    // ── Core ────────────────────────────────────────────────────────────
     private static final ModConfigSpec.BooleanValue disabled;
     private static final ModConfigSpec.IntValue maxThreads;
     private static final ModConfigSpec.IntValue threadPriority;
     private static final ModConfigSpec.ConfigValue<List<? extends String>> synchronizedEntities;
 
-    // ── Subsystems ──────────────────────────────────────────────────────
     private static final ModConfigSpec.BooleanValue fabroliaSpawnLocalCapReservation;
     private static final ModConfigSpec.BooleanValue enableFabroliaVmpTracking;
 
-    // ── Regions ─────────────────────────────────────────────────────────
     private static final ModConfigSpec.BooleanValue enableRegionThreading;
     private static final ModConfigSpec.BooleanValue enablePlayerTickActor;
     private static final ModConfigSpec.IntValue regionWorkerCount;
 
-    // ── Islands ─────────────────────────────────────────────────────────
     private static final ModConfigSpec.BooleanValue islandEntityParallel;
     private static final ModConfigSpec.BooleanValue fabroliaCrossDimCoupling;
 
     static {
-        // ───── Core ─────
         BUILDER.push("core");
-
         disabled = BUILDER.comment("true = Fabrolia stays loaded but everything runs as vanilla. Runtime: /fabrolia config toggle.")
                 .define("disabled", com.axalotl.fabrolia.common.config.FabroliaConfig.disabled);
         maxThreads = BUILDER.comment("Threads of the helper pool. -1 = number of cores.")
@@ -66,39 +56,29 @@ public class FabroliaConfig {
                         () -> "",
                         obj -> obj instanceof String
                 );
-
         BUILDER.pop();
 
-        // ───── Subsystems ─────
         BUILDER.push("subsystems");
-
         fabroliaSpawnLocalCapReservation = BUILDER.comment("Parallel spawning reserves a pack's slots in the per-player mob cap. false = vanilla approval. Runtime: /fabrolia regions localcapreserve on|off.")
                 .define("fabroliaSpawnLocalCapReservation", com.axalotl.fabrolia.common.config.FabroliaConfig.fabroliaSpawnLocalCapReservation);
         enableFabroliaVmpTracking = BUILDER.comment("Run VMP's entity tracking on the Fabrolia pool. No effect without VMP. Runtime: /fabrolia config setFabroliaVmpTracking.")
                 .define("enableFabroliaVmpTracking", com.axalotl.fabrolia.common.config.FabroliaConfig.enableFabroliaVmpTracking);
-
         BUILDER.pop();
 
-        // ───── Regions ─────
         BUILDER.push("regions");
-
         enableRegionThreading = BUILDER.comment("Tick islands on worker threads. Runtime: /fabrolia regions on|off.")
                 .define("enableRegionThreading", com.axalotl.fabrolia.common.config.FabroliaConfig.enableRegionThreading);
         enablePlayerTickActor = BUILDER.comment("Players tick on their own island. Runtime: /fabrolia regions playerticks on|off.")
                 .define("enablePlayerTickActor", com.axalotl.fabrolia.common.config.FabroliaConfig.enablePlayerTickActor);
         regionWorkerCount = BUILDER.comment("Region worker threads. -1 = cores minus 2.")
                 .defineInRange("regionWorkerCount", com.axalotl.fabrolia.common.config.FabroliaConfig.regionWorkerCount, -1, Integer.MAX_VALUE);
-
         BUILDER.pop();
 
-        // ───── Islands ─────
         BUILDER.push("islands");
-
         islandEntityParallel = BUILDER.comment("Parallelize dense entity calculations. Entity ticks stay in vanilla order. Runtime: /fabrolia regions islandentities vanilla|parallel.")
                 .define("islandEntityParallel", com.axalotl.fabrolia.common.config.FabroliaConfig.islandEntityParallel);
         fabroliaCrossDimCoupling = BUILDER.comment("Overworld and Nether islands that overlap share one clock anchor and the lower TPS. Runtime: /fabrolia regions crossdim on|off.")
                 .define("fabroliaCrossDimCoupling", com.axalotl.fabrolia.common.config.FabroliaConfig.fabroliaCrossDimCoupling);
-
         BUILDER.pop();
 
         SPEC = BUILDER.build();

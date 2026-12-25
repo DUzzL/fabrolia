@@ -6,41 +6,23 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Supplier;
 
 /**
- * Exact provenance for the vanilla RCON command path.
- *
- * <p>An unbounded command fence is offered only when two independent receipts
- * meet on physical Main:</p>
- *
- * <ol>
- *   <li>the command came through Minecraft 26.2's exact
- *       {@code RconClient.run -> DedicatedServer.runCommand -> executeBlocking}
- *       chain, and</li>
- *   <li>that exact queued task is being executed at depth one by the
- *       monitor-free {@code runServer -> waitUntilNextTick} task drain.</li>
- * </ol>
- *
- * <p>A task pumped by a nested {@code managedBlock} keeps the bounded unknown
- * caller path. Every capability is identity-bound and one-shot. The methods
- * below use {@code finally} only to retire provenance frames; no command body is
- * caught, retried, replayed, skipped, or acknowledged early.</p>
- *
- * <p>A receipt nobody used is retired without an error: another mod may answer or stop
- * an RCON command before it is dispatched, which vanilla allows. A missing link only
- * keeps the bounded path.</p>
+ * One-shot, reference-bound provenance for the vanilla RCON command path. An unbounded fence is
+ * offered on physical Main only when both receipts meet: the command entered via
+ * {@code RconClient.run -> DedicatedServer.runCommand -> executeBlocking} and that task executes at
+ * depth one in the monitor-free {@code runServer -> waitUntilNextTick} drain. Nested
+ * {@code managedBlock} pumps or missing links keep the bounded path; unused receipts retire cleanly.
  */
 public final class RconCommandFenceScope {
 
     private static final int DRAIN_RUN_ALL_TASKS = 1;
     private static final int DRAIN_MANAGED_BLOCK = 2;
 
-    private static final ThreadLocal<Frame> LOCAL =
-            ThreadLocal.withInitial(Frame::new);
+    private static final ThreadLocal<Frame> LOCAL = ThreadLocal.withInitial(Frame::new);
 
     private RconCommandFenceScope() {}
 
     /** Exact authenticated RconClient callsite on the RCON client thread. */
-    public static <T> T runRconClientCommand(
-            Object server, Object command, Supplier<T> body) {
+    public static <T> T runRconClientCommand(Object server, Object command, Supplier<T> body) {
         if (body == null) throw new NullPointerException("body");
         Frame frame = LOCAL.get();
         if (frame.originActive) {
@@ -63,12 +45,9 @@ public final class RconCommandFenceScope {
         } finally {
             String invariant = null;
             if (returned) {
-                if (!frame.originActive
-                        || frame.originServer != server
-                        || frame.originCommand != command) {
+                if (!frame.originActive || frame.originServer != server || frame.originCommand != command) {
                     invariant = "exact RCON client root frame was replaced";
-                } else if (frame.runCommandDepth != 0
-                        || frame.exactRunCommandDepth != 0) {
+                } else if (frame.runCommandDepth != 0 || frame.exactRunCommandDepth != 0) {
                     invariant = "exact RCON client root did not close cleanly";
                 }
             }
@@ -78,12 +57,10 @@ public final class RconCommandFenceScope {
     }
 
     /** Frames every public DedicatedServer.runCommand entry. */
-    public static <T> T runDedicatedRconCommandEntry(
-            Object server, Object command, Supplier<T> body) {
+    public static <T> T runDedicatedRconCommandEntry(Object server, Object command, Supplier<T> body) {
         if (body == null) throw new NullPointerException("body");
         Frame frame = LOCAL.get();
-        if (!frame.originActive
-                || frame.originServer != server) {
+        if (!frame.originActive || frame.originServer != server) {
             return body.get();
         }
         if (frame.runCommandDepth == Integer.MAX_VALUE) {
@@ -91,14 +68,9 @@ public final class RconCommandFenceScope {
         }
 
         int enteredDepth = ++frame.runCommandDepth;
-        // Every same-server entry participates in the depth ledger, including
-        // a recursive/mod-mediated runCommand carrying a different String.
-        // Otherwise that nested entry reaches the shared executeBlocking
-        // callsite while the outer exact depth is still visible and can steal
-        // the outer command's one-shot task wrapper.
-        boolean exact = enteredDepth == 1
-                && frame.originCommand == command
-                && !frame.runCommandClaimed;
+        // Every same-server entry increments depth so nested/mod runCommand calls cannot steal the
+        // outer command's one-shot executeBlocking wrapper.
+        boolean exact = enteredDepth == 1 && frame.originCommand == command && !frame.runCommandClaimed;
         if (exact) {
             frame.runCommandClaimed = true;
             frame.exactRunCommandDepth = enteredDepth;
@@ -120,12 +92,8 @@ public final class RconCommandFenceScope {
         }
     }
 
-    /**
-     * Exact executeBlocking edge. Unknown/direct/recursive runCommand calls keep
-     * their original Runnable unchanged.
-     */
-    public static Runnable wrapDedicatedRconExecuteTask(
-            Object server, Runnable body) {
+    /** Exact executeBlocking edge; direct/recursive runCommand calls keep their Runnable unchanged. */
+    public static Runnable wrapDedicatedRconExecuteTask(Object server, Runnable body) {
         if (body == null) throw new NullPointerException("body");
         Frame frame = LOCAL.get();
         if (!inExactRunCommandEntry(frame, server)) return body;
@@ -158,12 +126,9 @@ public final class RconCommandFenceScope {
         } finally {
             String invariant = null;
             if (returned) {
-                if (!frame.serverLoopRootActive
-                        || frame.serverLoopServer != server) {
+                if (!frame.serverLoopRootActive || frame.serverLoopServer != server) {
                     invariant = "exact MinecraftServer runServer root was replaced";
-                } else if (frame.runServerDepth != 0
-                        || frame.exactRunServerDepth != 0
-                        || frame.waitRootActive) {
+                } else if (frame.runServerDepth != 0 || frame.exactRunServerDepth != 0 || frame.waitRootActive) {
                     invariant = "exact MinecraftServer runServer root did not close cleanly";
                 }
             }
@@ -235,10 +200,8 @@ public final class RconCommandFenceScope {
             if (returned) {
                 if (!frame.waitRootActive || frame.waitServer != server) {
                     invariant = "exact runServer wait root frame was replaced";
-                } else if (frame.waitEntryDepth != 0
-                        || frame.exactWaitEntryDepth != 0
-                        || frame.cleanDrainActive
-                        || frame.rconMainTaskActive) {
+                } else if (frame.waitEntryDepth != 0 || frame.exactWaitEntryDepth != 0
+                        || frame.cleanDrainActive || frame.rconMainTaskActive) {
                     invariant = "exact runServer wait root did not close cleanly";
                 }
             }
@@ -282,24 +245,20 @@ public final class RconCommandFenceScope {
     }
 
     /** Exact first task drain in waitUntilNextTick. */
-    public static void runWaitUntilNextTickRunAllTasks(
-            Object server, Runnable body) {
+    public static void runWaitUntilNextTickRunAllTasks(Object server, Runnable body) {
         runCleanDrain(server, DRAIN_RUN_ALL_TASKS, body);
     }
 
     /** Exact top-level managedBlock drain in waitUntilNextTick. */
-    public static void runWaitUntilNextTickManagedBlock(
-            Object server, Runnable body) {
+    public static void runWaitUntilNextTickManagedBlock(Object server, Runnable body) {
         runCleanDrain(server, DRAIN_MANAGED_BLOCK, body);
     }
 
     /** Exact private lambda entry on physical Main. */
-    public static void runDedicatedRconLambdaEntry(
-            Object server, Object command, Runnable body) {
+    public static void runDedicatedRconLambdaEntry(Object server, Object command, Runnable body) {
         if (body == null) throw new NullPointerException("body");
         Frame frame = LOCAL.get();
-        if (!frame.rconMainTaskActive
-                || frame.rconMainTaskServer != server
+        if (!frame.rconMainTaskActive || frame.rconMainTaskServer != server
                 || frame.rconMainTaskCommand != command) {
             body.run();
             return;
@@ -332,8 +291,7 @@ public final class RconCommandFenceScope {
 
     /** Exact lambda -> Commands.performPrefixedCommand invoke. */
     public static void runDedicatedRconPrefixedCommand(
-            Object server, Object commands, Object source, Object command,
-            Runnable body) {
+            Object server, Object commands, Object source, Object command, Runnable body) {
         if (body == null) throw new NullPointerException("body");
         Frame frame = LOCAL.get();
         if (!inExactRconLambdaEntry(frame, server, command)) {
@@ -357,10 +315,8 @@ public final class RconCommandFenceScope {
             returned = true;
         } finally {
             String invariant = null;
-            if (returned && (!frame.rconPrefixedActive
-                    || frame.rconCommands != commands
-                    || frame.rconSource != source
-                    || frame.rconInvokeCommand != command)) {
+            if (returned && (!frame.rconPrefixedActive || frame.rconCommands != commands
+                    || frame.rconSource != source || frame.rconInvokeCommand != command)) {
                 invariant = "exact RCON prefixed-command frame was replaced";
             }
             clearRconPrefixed(frame);
@@ -372,19 +328,15 @@ public final class RconCommandFenceScope {
     public static boolean claimDedicatedRconPrefixedCommand(
             Object commands, Object source, Object command) {
         Frame frame = LOCAL.get();
-        if (!frame.rconPrefixedActive
-                || frame.rconPrefixedClaimed
-                || frame.rconCommands != commands
-                || frame.rconSource != source
-                || frame.rconInvokeCommand != command) {
+        if (!frame.rconPrefixedActive || frame.rconPrefixedClaimed || frame.rconCommands != commands
+                || frame.rconSource != source || frame.rconInvokeCommand != command) {
             return false;
         }
         frame.rconPrefixedClaimed = true;
         return true;
     }
 
-    private static void runCleanDrain(
-            Object server, int kind, Runnable body) {
+    private static void runCleanDrain(Object server, int kind, Runnable body) {
         if (body == null) throw new NullPointerException("body");
         Frame frame = LOCAL.get();
         if (!inExactWaitEntry(frame, server)) {
@@ -415,8 +367,7 @@ public final class RconCommandFenceScope {
             returned = true;
         } finally {
             String invariant = null;
-            if (returned && (!frame.cleanDrainActive
-                    || frame.cleanDrainServer != server
+            if (returned && (!frame.cleanDrainActive || frame.cleanDrainServer != server
                     || frame.cleanDrainKind != kind)) {
                 invariant = "exact top-level Main task drain frame was replaced";
             }
@@ -427,15 +378,10 @@ public final class RconCommandFenceScope {
         }
     }
 
-    /**
-     * Read-only proof that the current task is running at depth one in the exact
-     * monitor-free server wait drain. This does not create, consume, or otherwise
-     * mutate any RCON provenance.
-     */
+    /** Read-only check that the current task runs at depth one in the monitor-free server wait drain. */
     static boolean exactMonitorFreeMainTask(Object server) {
         Frame frame = LOCAL.get();
-        if (!frame.cleanDrainActive
-                || frame.cleanDrainServer != server) return false;
+        if (!frame.cleanDrainActive || frame.cleanDrainServer != server) return false;
         var physicalServer = RegionScheduler.getServer();
         if (physicalServer != null
                 && (physicalServer != server
@@ -446,13 +392,10 @@ public final class RconCommandFenceScope {
                 && accessor.fabrolia$getReentrantCount() == 1;
     }
 
-    static void runExactRconMainTask(
-            Object server, Object command, int reentrantDepth, Runnable body) {
+    static void runExactRconMainTask(Object server, Object command, int reentrantDepth, Runnable body) {
         if (body == null) throw new NullPointerException("body");
         Frame frame = LOCAL.get();
-        if (!frame.cleanDrainActive
-                || frame.cleanDrainServer != server
-                || reentrantDepth != 1) {
+        if (!frame.cleanDrainActive || frame.cleanDrainServer != server || reentrantDepth != 1) {
             body.run();
             return;
         }
@@ -476,12 +419,10 @@ public final class RconCommandFenceScope {
         } finally {
             String invariant = null;
             if (returned) {
-                if (!frame.rconMainTaskActive
-                        || frame.rconMainTaskServer != server
+                if (!frame.rconMainTaskActive || frame.rconMainTaskServer != server
                         || frame.rconMainTaskCommand != command) {
                     invariant = "exact RCON Main task frame was replaced";
-                } else if (frame.rconLambdaDepth != 0
-                        || frame.exactRconLambdaDepth != 0
+                } else if (frame.rconLambdaDepth != 0 || frame.exactRconLambdaDepth != 0
                         || frame.rconPrefixedActive) {
                     invariant = "exact RCON Main task did not close its command chain";
                 }
@@ -492,34 +433,24 @@ public final class RconCommandFenceScope {
     }
 
     private static boolean inExactRunCommandEntry(Frame frame, Object server) {
-        return frame.originActive
-                && frame.originServer == server
-                && frame.exactRunCommandDepth != 0
-                && frame.runCommandDepth == frame.exactRunCommandDepth;
+        return frame.originActive && frame.originServer == server
+                && frame.exactRunCommandDepth != 0 && frame.runCommandDepth == frame.exactRunCommandDepth;
     }
 
     private static boolean inExactRunServerEntry(Frame frame, Object server) {
-        return frame.serverLoopRootActive
-                && frame.serverLoopServer == server
-                && frame.exactRunServerDepth != 0
-                && frame.runServerDepth == frame.exactRunServerDepth;
+        return frame.serverLoopRootActive && frame.serverLoopServer == server
+                && frame.exactRunServerDepth != 0 && frame.runServerDepth == frame.exactRunServerDepth;
     }
 
     private static boolean inExactWaitEntry(Frame frame, Object server) {
-        return frame.waitRootActive
-                && frame.waitServer == server
-                && frame.exactWaitEntryDepth != 0
-                && frame.waitEntryDepth == frame.exactWaitEntryDepth;
+        return frame.waitRootActive && frame.waitServer == server
+                && frame.exactWaitEntryDepth != 0 && frame.waitEntryDepth == frame.exactWaitEntryDepth;
     }
 
-    private static boolean inExactRconLambdaEntry(
-            Frame frame, Object server, Object command) {
-        return frame.rconMainTaskActive
-                && frame.rconMainTaskServer == server
-                && frame.rconMainTaskCommand == command
-                && frame.exactRconLambdaDepth != 0
-                && frame.rconLambdaDepth == frame.exactRconLambdaDepth
-                && !frame.rconPrefixedEdgeClaimed;
+    private static boolean inExactRconLambdaEntry(Frame frame, Object server, Object command) {
+        return frame.rconMainTaskActive && frame.rconMainTaskServer == server
+                && frame.rconMainTaskCommand == command && frame.exactRconLambdaDepth != 0
+                && frame.rconLambdaDepth == frame.exactRconLambdaDepth && !frame.rconPrefixedEdgeClaimed;
     }
 
     private static void clearOrigin(Frame frame) {
@@ -576,8 +507,7 @@ public final class RconCommandFenceScope {
 
     private static void requirePhysicalMain(String operation) {
         var server = RegionScheduler.getServer();
-        if (server != null
-                && !RegionalPlayerEntityTicksV2.isPhysicalServerThread(server)) {
+        if (server != null && !RegionalPlayerEntityTicksV2.isPhysicalServerThread(server)) {
             throw fatalInvariant(operation + " entered off physical Main");
         }
     }
@@ -610,8 +540,7 @@ public final class RconCommandFenceScope {
             if (!(server instanceof ReentrantBlockableEventLoopAccessor accessor)) {
                 throw fatalInvariant("MinecraftServer is missing its reentrant-depth accessor");
             }
-            runExactRconMainTask(
-                    server, command, accessor.fabrolia$getReentrantCount(), body);
+            runExactRconMainTask(server, command, accessor.fabrolia$getReentrantCount(), body);
         }
     }
 

@@ -17,8 +17,6 @@ import java.util.concurrent.CompletableFuture;
  */
 @Mixin(targets = "com.ishland.c2me.rewrites.chunksystem.common.statuses.ReadFromDisk", remap = false)
 public abstract class FabroliaC2mePoiResidencyMixin {
-    // Minecraft 26.4: SectionStorage.prefetch takes the chunk's x and z (26.3: a ChunkPos), and
-    // C2ME's 26.4 build calls that overload here.
     @WrapOperation(
             method = "lambda$invokeInitialChunkRead$3",
             at = @At(value = "INVOKE",

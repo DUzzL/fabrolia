@@ -11,10 +11,8 @@ import net.minecraft.world.level.block.state.BlockState;
 import org.spongepowered.asm.mixin.Mixin;
 
 /**
- * FIX11 c2 (review B1): one command-block tick (the impulse or repeat head and the chain blocks it
- * runs synchronously) is one run against other command-state writers, as in vanilla: on an island
- * worker its inline command-state commands keep the write side from the first to the end of the
- * tick ({@link CommandState#islandRun}).
+ * Treats a command-block tick (head plus synchronous chain) as one {@link CommandState#islandRun}
+ * so its inline command-state commands keep the write side through the end of the tick.
  */
 @Mixin(CommandBlock.class)
 public abstract class CommandBlockRunMixin {

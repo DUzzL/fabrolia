@@ -3,17 +3,9 @@ package com.axalotl.fabrolia.common.compat;
 import java.util.Map;
 
 /**
- * Alternate Current's wire handler, one per thread.
- *
- * <p>The mod keeps one {@code WireHandler} per level. Between two calls the handler holds
- * nothing but its configuration, but inside a call it holds the network being updated, the
- * update queues and the "already updating" flag. Two islands with redstone would work on
- * the same network at the same time. A lock is no way out: a redstone update can wait for a
- * chunk, which Main loads, while Main waits for the lock.
- *
- * <p>So {@code ServerLevel.alternate_current$getWireHandler()} answers every thread with a
- * handler of its own ({@link WireHandlerTransform}). All of them share the configuration
- * object of the level's handler, which the mod's command changes.
+ * Per-thread Alternate Current {@code WireHandler} instances sharing the level's configuration
+ * ({@link WireHandlerTransform}). A lock would deadlock when a redstone update waits on Main to
+ * load a chunk while Main waits on the handler.
  */
 public final class ThreadWireHandlers {
 

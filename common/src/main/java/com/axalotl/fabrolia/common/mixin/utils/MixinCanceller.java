@@ -79,59 +79,18 @@ public class MixinCanceller implements com.bawnorton.mixinsquared.api.MixinCance
         if (mixinClassName.contains("ishland.vmp") && !mixinClassName.contains("fabrolia")) {
             VMP = true;
         }
-        // C2ME 0.4.2-alpha.0.41: this class contains no state and exactly one
-        // injection handler.  Its @WrapOperation makes ServerLevel#getNextEntityId
-        // call hasEntityWithId only when IWorld#getThread equals currentThread.
-        // Cancel the one-method provider; the paired Fabrolia wrapper
-        // (FabroliaC2meServerLevelActorThreadMixin) reproduces its complete
-        // semantics. Do not broaden this to the package or module.
+        // Replaced by FabroliaC2meServerLevelActorThreadMixin (single-method provider).
         if (mixinClassName.equals(
                 "com.ishland.c2me.fixes.worldgen.threading_issues.mixin.threading.MixinServerWorld")) {
             return true;
         }
-        // ai.task.launch — a genuine target conflict, NOT a crutch.
-        //
-        // lithium's launch/BrainMixin @Overwrite's Brain.startEachNonRunningBehavior
-        // (cached possibleTasks list) and Brain.getRunningBehaviors (a MaskedList),
-        // and maintains that MaskedList from four more injectors. Fabrolia's own
-        // entity/BrainMixin (priority 1500) already @WrapMethod's
-        // startEachNonRunningBehavior with a volatile flat (activity, behaviors[])
-        // snapshot and never calls original — so lithium's @Overwrite of that method
-        // is dead code, while its runningTasks bookkeeping keeps running against a
-        // list nothing rebuilds. Two implementations of the same method, ours wins,
-        // theirs is left half-live. On top of that lithium's MaskedList has no
-        // Fabrolia guard: ReferenceMaskedListMixin below targets a DIFFERENT class
-        // (common.util.collections.ReferenceMaskedList, used by the cramming
-        // EntitySection path), not the plain MaskedList that launch hands out of
-        // getRunningBehaviors. If launch is ever wanted, clone ReferenceMaskedListMixin
-        // against MaskedList first and drop Fabrolia's startEachNonRunningBehavior wrap.
-        //
-        // The rest of ai.task is ENABLED as of 2026-08-01. It used to be cancelled
-        // wholesale to kill the villager freeze (2026-07-14 bisect: fabrolia+lithium =
-        // stationary villagers). The recorded diagnosis on that cancel — "a memory-change
-        // counter with no cross-thread visibility" — was WRONG, and the fix is now in
-        // mixin/lithium/FabroliaLithiumBrainMemoryCounterMixin (atomic, fenced counter)
-        // + FabroliaLithiumBrainMemoryBumpMixin (a bump AFTER every mutation). The real
-        // defect was ORDERING, not visibility: ai.task.memory_changes bumps the counter
-        // BEFORE the mutation it announces, so a reader in that window caches a result
-        // computed from pre-mutation state against the post-bump count and the start gate
-        // latches FOREVER. See those two classes for the full writeup. ai.task.replace_streams
-        // and ai.task.run are stateless and were never implicated.
+        // Target conflict with Fabrolia's BrainMixin (@WrapMethod startEachNonRunningBehavior)
+        // and exposes an unguarded MaskedList from getRunningBehaviors.
         if (mixinClassName.startsWith("net.caffeinemc.mods.lithium.mixin.ai.task.launch.")) {
             return true;
         }
-        // Task #38 (review D5): fast_portals @Overwrite's ensureLoadedAndValid
-        // with two unguarded @Unique fields on PoiManager (preloadedCenterChunks:
-        // plain LongOpenHashSet, clear()+add on every call; preloadRadius) that
-        // region workers hit concurrently via AcquirePoi-class behaviors — the
-        // same fastutil-rehash AIOOBE family as the 2026-07-29 01:51 crash, live.
-        // Do NOT monitor-wrap it instead: the body calls getChunk(EMPTY), and a
-        // main caller waiting on that monitor while a worker-holder waits on the
-        // chunk future is precisely the task-#32 nav-monitor deadlock shape.
-        // Cancelling restores the vanilla body, whose loadedChunks dedup set is
-        // replaced with a concurrent one in PoiManagerMixin. The package's
-        // PortalForcerMixin stays active — it only needs ensureLoadedAndValid
-        // (vanilla now) and lithium$findNearestForPortalLogic (ai.poi, alive).
+        // Overwrites ensureLoadedAndValid with unguarded LongOpenHashSet fields; cancelling
+        // restores vanilla (guarded by PoiManagerMixin) without a monitor that can deadlock getChunk.
         if (mixinClassName.equals("net.caffeinemc.mods.lithium.mixin.ai.poi.fast_portals.PoiManagerMixin")) {
             return true;
         }
@@ -140,40 +99,19 @@ public class MixinCanceller implements com.bawnorton.mixinsquared.api.MixinCance
             case "com.ishland.c2me.fixes.general.threading_issues.mixin.asynccatchers.MixinThreadedAnvilChunkStorage":
             case "com.ishland.c2me.fixes.worldgen.threading_issues.mixin.threading_detections.random_instances.MixinWorld":
 
-            // SUPERSEDED, not disabled. lithium re-seats AttributeMap's
-            // attributesToUpdate/attributesToSync from @Inject(<init>, RETURN) purely to
-            // get ReferenceOpenHashSets with initial capacity 0; vanilla 26.2 already uses
-            // ObjectOpenHashSet and AttributeInstance overrides neither equals nor hashCode,
-            // so the two are semantically identical and NEITHER is thread-safe. Fabrolia's
-            // entity/AttributeMapMixin (priority 1500) installs ConcurrentCollections.newHashSet()
-            // at the same injection point. Keeping both would make the winner depend on
-            // callback ordering at an identical injection point; the win forgone is two
-            // allocations. If both are ever wanted, the robust lever is order = MAX_VALUE
-            // on Fabrolia's @Inject, not mixin priority.
+            // Superseded by AttributeMapMixin at the same <init> RETURN point (avoids order ambiguity).
             case "net.caffeinemc.mods.lithium.mixin.collections.attributes.AttributeMapMixin":
 
-            // MATCHED PAIR with mixin/lithium/FabroliaLithiumEntitySectionMixin — the cancel
-            // exists so that Fabrolia's class is the SOLE implementor of lithium's
-            // EntityMovementTrackerSection / PositionedEntityTrackingSection duck interfaces
-            // on EntitySection. lithium's version adds three plain mutable fields (a
-            // ReferenceOpenHashSet of visibility listeners, an ArrayList[] of per-class
-            // once-listeners, a long[] of change times) and mutates them from every worker
-            // that moves an entity. Fabrolia's is a full lock-free reimplementation of the
-            // same interfaces (ConcurrentHashMap key set, CAS-installed
-            // AtomicReferenceArray<ConcurrentLinkedQueue>, AtomicLongArray). DO NOT un-cancel:
-            // two implementations of the same interface methods on one class is a mixin apply
-            // error at best and silent duplicate state at worst.
+            // Replaced by FabroliaLithiumEntitySectionMixin (sole lock-free implementor of movement-tracker
+            // interfaces).
             case "net.caffeinemc.mods.lithium.mixin.util.entity_movement_tracking.EntitySectionMixin":
 
             // Fabrolia installs the concurrent type index at constructor return.
-            // Lithium's earlier byClass copy would be allocated and discarded.
             case "net.caffeinemc.mods.lithium.mixin.collections.entity_by_type.ClassInstanceMultiMapMixin":
             case "net.caffeinemc.mods.lithium.mixin.collections.entity_filtering.ClassInstanceMultiMapMixin":
             case "com.ishland.vmp.mixins.general.collections.MixinTypeFilterableList":
 
-            // Separate from find: this provider implements ClassGroupFilterableList and
-            // mutates its group cache at add/remove HEAD. FabroliaLithiumClassGroupFilterableListMixin
-            // supplies that interface with ordered snapshots of successful mutations instead.
+            // Replaced by FabroliaLithiumClassGroupFilterableListMixin (ordered snapshots of mutations).
             case "net.caffeinemc.mods.lithium.mixin.chunk.entity_class_groups.ClassInstanceMultiMapMixin":
 
             case "me.drex.vanish.mixin.interaction.SimpleCriterionTriggerMixin":
@@ -183,27 +121,19 @@ public class MixinCanceller implements com.bawnorton.mixinsquared.api.MixinCance
             String provider = LITHIUM_COMPANIONS.get(mixinClassName.substring(FABROLIA_LITHIUM.length()));
             return !LITHIUM || provider != null && !OtherModOptions.lithiumApplies(provider);
         }
+        // C2ME-paired mixins (chunk system, POI unload/residency, actor-thread check, worker cache unit).
         if (mixinClassName.endsWith("com.axalotl.fabrolia.common.mixin.c2me.TheChunkSystemMixin") ||
-                // Task #38 (review D3): wraps the C2ME-merged c2me$unloadPoi.
                 mixinClassName.endsWith("com.axalotl.fabrolia.common.mixin.c2me.PoiUnloadGuardMixin") ||
                 mixinClassName.endsWith("com.axalotl.fabrolia.common.mixin.c2me.FabroliaC2mePoiResidencyMixin") ||
                 mixinClassName.endsWith("com.axalotl.fabrolia.common.mixin.c2me.FabroliaC2meChunkTeardownMixin") ||
-                // Replacement of C2ME's entity-id thread check. The accessor/wrapper
-                // form a pair and must both disappear when C2ME is not present.
                 mixinClassName.endsWith("com.axalotl.fabrolia.common.mixin.c2me.FabroliaC2meLevelThreadAccessor") ||
                 mixinClassName.endsWith("com.axalotl.fabrolia.common.mixin.c2me.FabroliaC2meServerLevelActorThreadMixin") ||
-                // Worker FULL-chunk cache: the lookup, its C2ME-shortcut
-                // capture and the two holder-transition brackets it is exact
-                // against form one unit and must all disappear without C2ME.
                 mixinClassName.endsWith("com.axalotl.fabrolia.common.mixin.c2me.FabroliaC2meWorkerChunkCacheMixin") ||
                 mixinClassName.endsWith("com.axalotl.fabrolia.common.mixin.c2me.FabroliaC2meHolderStatusTransitionMixin") ||
                 mixinClassName.endsWith("com.axalotl.fabrolia.common.mixin.c2me.FabroliaC2meDeferredStatusTransitionMixin")) {
             return !C2ME;
         }
-        // Exact VMP 0.2.0+beta.7.236 player-watching hardening and the
-        // VMP-merged vmp$tickAlways target. Gate the @Pseudo ones as well: with
-        // VMP absent there is no target; with VMP present every required
-        // injector must bind or fail loudly.
+        // Gate VMP mixins (including @Pseudo ones so required injectors bind loudly when VMP is present).
         if (mixinClassName.endsWith("com.axalotl.fabrolia.common.mixin.vmp."
                 + "FabroliaVmpAreaMapAccessor")
                 || mixinClassName.endsWith("com.axalotl.fabrolia.common.mixin.vmp."

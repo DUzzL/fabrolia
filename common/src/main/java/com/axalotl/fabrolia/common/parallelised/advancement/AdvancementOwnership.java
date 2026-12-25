@@ -4,6 +4,7 @@ import com.axalotl.fabrolia.common.ParallelProcessor;
 import com.axalotl.fabrolia.common.regions.AsyncIslandPlayerTicks;
 import com.axalotl.fabrolia.common.regions.ForeignThreadHandoff;
 import com.axalotl.fabrolia.common.regions.IslandCommands;
+import com.axalotl.fabrolia.common.regions.IslandFunctionScope;
 import com.axalotl.fabrolia.common.regions.IslandMainCall;
 import com.axalotl.fabrolia.common.regions.PlayerTurnOwnership;
 import com.axalotl.fabrolia.common.regions.RegionWorkerThread;
@@ -14,17 +15,8 @@ import net.minecraft.server.level.ServerPlayer;
 import java.util.function.BooleanSupplier;
 
 /**
- * Venue rules for advancement state (contract C1).
- *
- * <p>{@link #ownsPlayer}: the current thread may evaluate the player's criteria and
- * mutate its {@code PlayerAdvancements} now ({@link PlayerTurnOwnership}). Award, revoke
- * and flush run synchronously there with vanilla's return value. Another mod may ask for
- * them elsewhere, as vanilla allows: see {@link #mutateOnOwner}.
- *
- * <p>{@link #quiescentContext}: the current thread runs with no concurrently
- * ticking island — physical Main holding the global fence, or physical Main with
- * no live island. Everything advancement-related runs
- * there exactly as vanilla, including reward functions and announcements.
+ * Venue rules for advancement state: {@link #ownsPlayer} permits synchronous owner mutations;
+ * {@link #quiescentContext} means physical Main with no concurrently ticking island.
  */
 public final class AdvancementOwnership {
 
@@ -41,32 +33,17 @@ public final class AdvancementOwnership {
         return !IslandCommands.requiresMainFence() || IslandCommands.fenceWindowHeld();
     }
 
-    /**
-     * Quiescent AND outside an owner-local function pass. Inside a pass, work
-     * run "now" is either queued into the pass's ExecutionContext or executed
-     * under its ownership guards (vanilla nests a function call inside the
-     * active context), so the vanilla shortcut never applies there: reward
-     * functions, loot and announcements take the routing point's decision.
-     */
+    /** Quiescent and outside an owner-local function pass (whose ownership guards reject global work). */
     public static boolean quiescentOutsidePass() {
-        return com.axalotl.fabrolia.common.regions.IslandFunctionScope.current() == null
-                && quiescentContext();
+        return IslandFunctionScope.current() == null && quiescentContext();
     }
 
-    /** Physical Main (or the logical server thread when no server is published yet). */
     static boolean onPhysicalMain() {
         MinecraftServer server = ParallelProcessor.getServer();
         return server == null || RegionalPlayerEntityTicksV2.isPhysicalServerThread(server);
     }
 
-    /**
-     * C1 award/revoke/flush body: runs {@code vanilla} synchronously on the player's owner and
-     * returns its exact result. For the code of another mod physical Main becomes the owner for
-     * the length of the body: its tick handler or task takes the all-island fence, and a call in
-     * the tick of another island or on a thread of the mod itself goes to Main at this point
-     * ({@link IslandMainCall}). A region worker outside an island's tick is rejected before vanilla
-     * is entered.
-     */
+    /** Runs award/revoke/flush on the player's owner, or fenced on Main for foreign/mod callers. */
     public static boolean mutateOnOwner(String operation, ServerPlayer player, Object subject,
                                         BooleanSupplier vanilla) {
         if (ownsPlayer(player)) return vanilla.getAsBoolean();
@@ -80,7 +57,7 @@ public final class AdvancementOwnership {
         return result[0];
     }
 
-    /** Runs {@code vanilla} on physical Main while no island ticks, for the code of another mod. */
+    /** Runs {@code vanilla} on physical Main while no island ticks, for mod callers. */
     public static void runQuiescent(String operation, Runnable vanilla) {
         if (quiescentContext()) {
             vanilla.run();
@@ -97,7 +74,6 @@ public final class AdvancementOwnership {
         }
     }
 
-    /** A mod's or the client's thread while no island runs. Vanilla has no rule for it. */
     private static boolean besideNoIsland() {
         return !(Thread.currentThread() instanceof RegionWorkerThread) && !onPublishedMain();
     }
@@ -107,7 +83,6 @@ public final class AdvancementOwnership {
         return server != null && RegionalPlayerEntityTicksV2.isPhysicalServerThread(server);
     }
 
-    /** Off-owner mutation of a player's advancements: no deferral, no fabricated result. */
     public static IllegalStateException offOwnerMutation(String operation, ServerPlayer player, Object subject) {
         return new IllegalStateException("PlayerAdvancements." + operation + "(" + subject
                 + ") off the player's owner thread: " + PlayerTurnOwnership.describe(player));

@@ -12,33 +12,17 @@ import java.util.List;
 import java.util.function.Consumer;
 
 /**
- * Runs vanilla's own {@code PlayerChunkSender.sendNextChunks} for the code that the loader and other
- * mods have in it ({@link ChunkSendHooks}). {@link ChunkDelivery} sends chunks without that method: an
- * island seals the packet and the connection's event loop writes the batch. What a mod sends together
- * with a chunk (synced attachments, components, NeoForge's {@code ChunkWatchEvent.Sent}) would stay
- * on the server.
- *
- * <ul>
- * <li>Code that follows a chunk runs for each chunk once its batch is in the connection's queue, with
- * vanilla's packets left out ({@link #follow}). Its data arrives behind the batch instead of between
- * the chunks, and later if the chunk's island is in the middle of a tick.</li>
- * <li>If a mod changes the batch itself (Polymer translates blocks for each client), vanilla's body
- * builds and sends it ({@link #sendBatch}).</li>
- * </ul>
- *
- * <p>All of it runs on Main, as in vanilla, while Main holds the player's island and the chunk's. Main
- * never waits for a running island: what is left over is taken up when that island ends its tick
- * ({@link Owed}).
+ * Runs vanilla's {@code PlayerChunkSender.sendNextChunks} on Main for mod hooks ({@link ChunkSendHooks}):
+ * {@link #follow} invokes post-send hooks once a {@link ChunkDelivery} batch is queued; {@link #sendBatch}
+ * lets vanilla build and send batches when a mod intercepts chunk packets (e.g., Polymer).
+ * Holds the player's and chunks' islands non-blockingly and defers busy islands via {@link Owed}.
  */
 public final class VanillaChunkSends {
 
-    /** A chunk whose islands never pause together gets a fence of all islands after this time. */
     private static final long FENCE_AFTER_NANOS = 1_000_000_000L;
 
-    private VanillaChunkSends() {
-    }
+    private VanillaChunkSends() {}
 
-    /** A chunk on its way to {@code recipient}: what follows it is still owed. */
     record SentChunk(Rec record, LevelChunk chunk, ClientboundLevelChunkWithLightPacket sentPacket,
                      ServerPlayer recipient) implements ChunkSendBody {
         @Override
@@ -46,14 +30,12 @@ public final class VanillaChunkSends {
             return List.of(chunk);
         }
 
-        /** A respawn, a new level, a drop or a newer send of the chunk ends the debt. */
         private boolean owedTo(PlayerState session, ServerPlayer player, ServerLevel level) {
             return recipient == player && chunk.getLevel() == level
                     && session.records.get(record.chunkKey) == record;
         }
     }
 
-    /** Runs {@code vanillaBody} for each sent chunk that is still owed to the player, in the order of the sends. */
     public static void follow(ServerPlayer player, ServerLevel level, Consumer<ChunkSendBody> vanillaBody) {
         PlayerState session = ChunkDelivery.session(player);
         if (session == null || session.pendingChunkSent.isEmpty()) return;
@@ -62,16 +44,12 @@ public final class VanillaChunkSends {
             session.pendingChunkSent.clear();
             for (SentChunk sent : owed) {
                 if (session.closed || !sent.owedTo(session, player, level)) continue;
-                if (islands.hold(sent.record.chunkKey)) {
-                    vanillaBody.accept(sent);
-                } else {
-                    session.pendingChunkSent.add(sent);
-                }
+                if (islands.hold(sent.record.chunkKey)) vanillaBody.accept(sent);
+                else session.pendingChunkSent.add(sent);
             }
         });
     }
 
-    /** Lets {@code vanillaBody} send the player's next batch. */
     public static void sendBatch(ServerPlayer player, ServerLevel level, Consumer<ChunkSendBody> vanillaBody) {
         PlayerState session = ChunkDelivery.session(player);
         if (session == null || session.closed || !session.hasUnsent()) return;
@@ -189,7 +167,10 @@ public final class VanillaChunkSends {
             return false;
         }
 
-        /** The player's chunk if its island is in a tick; null if the player is between owners (the next send looks again). */
+        /**
+         * The player's chunk if its island is in a tick; null if the player is between owners (the next send looks
+         * again).
+         */
         private Long runsPlayer(ServerPlayer player) {
             long chunkKey = player.chunkPosition().pack();
             IslandRegistry.PIsland owner = runtime == null ? null : runtime.islandOwnerOfChunk(chunkKey);

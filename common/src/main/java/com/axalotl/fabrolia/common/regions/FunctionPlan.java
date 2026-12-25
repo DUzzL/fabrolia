@@ -11,28 +11,16 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 
 /**
- * Immutable execution plan of one activated function generation.
- *
- * <p>Per-tick roots ({@code #minecraft:tick} members and unconditional 1t
- * self-rearming loops) are split per root line:
- * <ul>
- *   <li>{@link LineKind#PARTITION}: {@code execute ... as <@a|@e[...]> ...} with
- *       an owner-local body — each partition (island head / Main remainder)
- *       runs it for its own entities;</li>
- *   <li>{@link LineKind#ESCALATE}: same fan-out, global body — the partition
- *       evaluates the fan-out and, only on a match, runs the line on fenced
- *       Main restricted to its own entities (product decision Q1);</li>
- *   <li>{@link LineKind#REARM}: the loop's own {@code schedule function <self> 1t}
- *       re-arm, executed on Main by the TimerQueue dispatch;</li>
- *   <li>{@link LineKind#GLOBAL}: anything else — the whole root stays a
- *       Main-resident fenced function.</li>
- * </ul>
- * A root also stays with Main when the order between its lines and those of other
- * functions matters beyond one island ({@link FunctionPlanner}).
+ * Immutable execution plan of one activated function generation. Per-tick roots
+ * ({@code #minecraft:tick} and unconditional 1t self-rearming loops) split into {@code PARTITION}
+ * (owner-local fan-out), {@code ESCALATE} (fan-out match runs on fenced Main for this partition's
+ * entities), {@code REARM} (1t self-schedule on Main), or {@code GLOBAL} (whole root stays on
+ * fenced Main; also used when cross-island ordering with other functions matters).
  */
 public final class FunctionPlan {
 
@@ -40,7 +28,6 @@ public final class FunctionPlan {
 
     public enum Role { TICK, LOOP }
 
-    /** One root line with everything the executor needs. */
     public record LinePlan(int index, int sourceLine, String text, LineKind kind, String reason,
                            int fanOutStage, EntitySelector fanOut,
                            List<FunctionEffects.FakeScore> fakeReads, boolean playerSnapshot,
@@ -54,16 +41,13 @@ public final class FunctionPlan {
     static final FunctionPlan EMPTY = new FunctionPlan(List.of(), Map.of(),
             Collections.newSetFromMap(new IdentityHashMap<>()), Set.of(), List.of());
 
-    /** Every {@code #minecraft:tick} root, in tag order (partitioned or not). */
+    /** Every {@code #minecraft:tick} root in tag order. */
     public final List<RootPlan> tickRoots;
-    /** Self-rearming 1t loops, partitioned or not. */
     public final Map<Identifier, RootPlan> loops;
     private final Set<CommandFunction<?>> ownerLocalFunctions;
     private final Set<Identifier> ownerLocalIds;
-    /** Plan diagnostics (Main-resident roots, conflicts) for the plan command. */
     public final List<String> notes;
 
-    /** FIX11: command-state verdicts, per exact function object and per id. */
     private final Map<CommandFunction<?>, CommandStateFunctions.Verdict> commandStateFunctions;
     private final Map<Identifier, CommandStateFunctions.Verdict> commandStateIds;
     private final Set<String> looseTimers;
@@ -89,7 +73,6 @@ public final class FunctionPlan {
         this.looseTimers = looseTimers;
     }
 
-    /** Exact-object command-state verdict of this generation, or null (no verdict). */
     public CommandStateFunctions.Verdict commandState(CommandFunction<?> function) {
         return commandStateFunctions.get(function);
     }
@@ -99,7 +82,6 @@ public final class FunctionPlan {
         return v != null && v.ok();
     }
 
-    /** Exact-object proof: this function body (this generation) is owner-local. */
     public boolean ownerLocal(CommandFunction<?> function) {
         return ownerLocalFunctions.contains(function);
     }
@@ -108,7 +90,6 @@ public final class FunctionPlan {
         return ownerLocalIds.contains(id);
     }
 
-    /** The partitioned #tick root executing {@code function}, or null. */
     public RootPlan partitionedTickRoot(CommandFunction<?> function) {
         for (RootPlan r : tickRoots) {
             if (r.function() == function) return r.partitioned() ? r : null;
@@ -121,10 +102,7 @@ public final class FunctionPlan {
         return false;
     }
 
-    /**
-     * Whether a scheduled function or tag may run before the islands' tick functions of the same tick. Nothing is
-     * known about one that no function schedules. A loop of the islands comes after their tick functions anyway.
-     */
+    /** True if a scheduled function/tag may run before islands' tick functions of the same tick. */
     public boolean looseTimer(Identifier id, boolean tag) {
         return looseTimers.contains(tag ? "#" + id : id.toString()) || !tag && partitionedLoop(id) != null;
     }
@@ -134,7 +112,6 @@ public final class FunctionPlan {
         return r != null && r.partitioned() ? r : null;
     }
 
-    /** Human-readable plan for {@code /fabrolia functions plan}. */
     public List<String> describe() {
         ArrayList<String> out = new ArrayList<>();
         for (RootPlan r : tickRoots) describeRoot(out, "#minecraft:tick", r);
@@ -156,7 +133,7 @@ public final class FunctionPlan {
                 : "MAIN-RESIDENT (fenced): " + r.blocking()));
         for (LinePlan l : r.lines()) {
             StringBuilder sb = new StringBuilder("  L").append(l.sourceLine()).append(' ')
-                    .append(l.kind().name().toLowerCase(java.util.Locale.ROOT));
+                    .append(l.kind().name().toLowerCase(Locale.ROOT));
             if (l.reason() != null) sb.append(" [").append(l.reason()).append(']');
             if (!l.acceptedReads().isEmpty()) {
                 sb.append(" {≤1-tick reads of Main-written ").append(String.join(", ", l.acceptedReads())).append('}');

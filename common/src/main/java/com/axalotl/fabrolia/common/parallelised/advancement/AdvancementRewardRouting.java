@@ -20,51 +20,26 @@ import net.minecraft.server.players.PlayerList;
 import java.util.Optional;
 
 /**
- * The single routing point for the global side effects of an award (contract C2),
- * checked against vanilla 26.3 {@code PlayerAdvancements.award} and
- * {@code AdvancementRewards.grant}:
- * <ul>
- *   <li>progress, listeners, visibility, xp, recipes (incl. the nested
- *       RECIPE_UNLOCKED trigger), the level-up sound: owner-safe, inline;</li>
- *   <li>the reward function: inline on the owner iff
- *       {@link FunctionPlans#ownerLocal}, otherwise the fenced Main lane;</li>
- *   <li>loot (loot functions such as {@code exploration_map} read far chunks;
- *       drops spawn entities): the whole grant goes to the fenced Main lane;</li>
- *   <li>the chat announcement iterates {@code PlayerList.players} and its
- *       broadcast listeners (chat bridges, Vanish): physical Main only, no
- *       fence needed.</li>
- * </ul>
- * In a quiescent context (held fence, no live island) every piece
- * runs exactly as vanilla. The fenced Main lane runs its work at vanilla's point of
- * the tick where the owner can wait for it ({@link AdvancementBuffer#applyHere}).
- * While a player has routed work outstanding, its later grants and announcements
- * follow that work through the same FIFO.
+ * Routes global side effects of an advancement award:
+ * owner-local reward functions run inline; non-owner-local functions and loot grants route to the
+ * fenced Main lane; chat announcements route to physical Main (no fence). While a player has routed
+ * work queued, later grants and announcements follow it through the same FIFO.
  */
 public final class AdvancementRewardRouting {
 
     private AdvancementRewardRouting() {}
 
-    /** The exact inline owner-local reward call this routing point admitted. */
     private record OwnerLocalCall(CommandFunction<?> function, CommandSourceStack source) {}
 
     private static final ScopedValue<OwnerLocalCall> OWNER_LOCAL_REWARD = ScopedValue.newInstance();
 
-    /**
-     * True only on the thread running this routing point's inline owner-local
-     * execution of exactly {@code function} with exactly {@code source}: proven by
-     * the active plan's exact object under the live-generation lease and running
-     * inside the ownership scope of a partition that owns the player.
-     */
+    /** True only during this router's inline owner-local execution of {@code function} with {@code source}. */
     public static boolean isOwnerLocalReward(CommandFunction<?> function, CommandSourceStack source) {
         if (!OWNER_LOCAL_REWARD.isBound()) return false;
         OwnerLocalCall call = OWNER_LOCAL_REWARD.get();
         return call.function() == function && call.source() == source;
     }
 
-    /**
-     * {@code AdvancementRewards.grant}'s function dispatch.
-     * @param execute the vanilla {@code ServerFunctionManager.execute} call
-     */
     public static void dispatchRewardFunction(CommandFunction<CommandSourceStack> function,
                                               CommandSourceStack source, Runnable execute) {
         if (AdvancementOwnership.quiescentOutsidePass()) {
@@ -80,7 +55,7 @@ public final class AdvancementRewardRouting {
                         () -> ScopedValue.where(OWNER_LOCAL_REWARD, new OwnerLocalCall(function, source)).run(execute))
                 : null;
         if (ran != null) {
-            // What it has granted itself could not wait for Main inside the function. A running pass sees to its own.
+            // Drain rewards queued inside the function unless an outer pass is responsible for them.
             if (ran != IslandFunctionScope.current() && ran.takeOwedRewards()) AdvancementBuffer.applyHere();
             return;
         }
@@ -88,13 +63,12 @@ public final class AdvancementRewardRouting {
         AdvancementBuffer.applyHere();
     }
 
-    /** The source {@code AdvancementRewards.grant} builds for {@code player}'s reward function. */
     static CommandSourceStack rewardSource(ServerPlayer player) {
         return player.createCommandSourceStack().withSuppressedOutput()
                 .withPermission(LevelBasedPermissionSet.GAMEMASTER);
     }
 
-    /** @return {@code true} when the whole grant was routed and must not run now. */
+    /** Returns true when the whole grant was routed and must not run now. */
     public static boolean routeGrant(AdvancementRewards rewards, ServerPlayer player) {
         if (grantsNothing(rewards) || AdvancementOwnership.quiescentOutsidePass()) return false;
         PlayerAdvancements advancements = player.getAdvancements();
@@ -104,12 +78,7 @@ public final class AdvancementRewardRouting {
         return true;
     }
 
-    /**
-     * @return {@code true} when the announcement was routed to physical Main. A grant
-     * made inside an owner-local function pass (island head or Main partition) is
-     * always routed: the pass's ownership guards reject the global chat broadcast. It
-     * still goes out before the pass goes on.
-     */
+    /** Returns true when the announcement was routed to physical Main (always routed inside a function pass). */
     public static boolean routeAnnouncement(PlayerList playerList, Component message, boolean overlay,
                                             ServerPlayer player) {
         if (AdvancementOwnership.quiescentOutsidePass()) return false;
@@ -125,10 +94,8 @@ public final class AdvancementRewardRouting {
     }
 
     /**
-     * Whether awarding {@code criterion} completes {@code holder} for this player and
-     * its rewards then need the fenced Main lane. Such an award is routed whole: its
-     * listener stays registered until then, so a same-tick refire is still seen
-     * (revoke-and-rerun counters keep every fire).
+     * True when awarding {@code criterion} completes {@code holder} and its rewards need the fenced
+     * Main lane. Routing the award whole keeps its listener registered until drain for same-tick refires.
      */
     static boolean completionNeedsFence(PlayerAdvancements advancements, AdvancementHolder holder,
                                         String criterion) {

@@ -11,17 +11,10 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.ReentrantLock;
 
 /**
- * Lets one thread at a time run code of another mod that keeps its working data once for the whole
- * server, such as the variables of a script. In vanilla only the server thread runs it.
- * {@link ModSharedState#turn} puts the calls around that code.
- *
- * <p>A monitor would not do, because such code can wait: an island for Main when it reaches beyond the
- * island, and Main for an island. A thread gives its turn away for as long as it waits ({@link #pause},
- * {@link #giveWay}), so the code of others can run in between, but never at the same time. Main keeps
- * loading chunks while it waits for its turn: the thread whose turn it is may need one.
- *
- * <p>A thread that does not get its turn within {@link #LONGEST_WAIT_NANOS} goes on without it, as it
- * would without this class. That ends any circle through a lock this class does not know.
+ * Fair reentrant turn for mod code that holds server-global state ({@link ModSharedState#turn})
+ * and may wait for Main or a chunk, where a monitor would deadlock. Waiters yield their turn via
+ * {@link #pause}/{@link #giveWay}, Main drains chunk services while waiting, and waits time out
+ * after {@link #LONGEST_WAIT_NANOS} to break cycles through unknown locks.
  */
 public final class SharedTurn {
 

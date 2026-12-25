@@ -1,57 +1,46 @@
 package com.axalotl.fabrolia.common.parallelised.utils;
 
 import com.axalotl.fabrolia.common.regions.RegionWorkerThread;
+import net.minecraft.core.Position;
 import net.minecraft.world.entity.Entity;
 
 import java.lang.ref.WeakReference;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.util.Arrays;
 
 /**
- * Distance sort for the sensor mixins: squared distances as raw long bits
- * (order-preserving for non-negative doubles), MSB radix partitioning, SIMD
- * batch distance when the Vector API is available.
- * Dense Java sorts rank and merge pairs of runs on regional workers. The owner
- * reads each position once and applies the resulting order after the join.
- *
- * <p><b>Stability:</b> vanilla sorts these lists with TimSort, which is
- * STABLE — equal distances keep encounter order, and ties are routine
- * (an item stack pile at one coordinate, paired mobs in one block). The radix
- * partition alone is not stable, so every comparison tie-breaks on the
- * original index: the result is exactly TimSort's, including which item of a
- * same-position pile a mob picks.
+ * Stable distance sort for sensor mixins (squared distance bits + original index tie-break,
+ * matching vanilla TimSort): native batch path, parallel dense runs on region workers, or MSB radix.
  */
 public final class FastBitRadixSort {
     private static final int SMALL_ARRAY_THRESHOLD = 6;
-    // Below this size publishing and joining runs costs more than sorting locally.
     private static final int MIN_DENSE_SORT = 2048;
     private static final int MAX_DENSE_RUNS = 4;
 
-    // A coordinate hook can synchronously sort another sensor's candidates on this thread.
     private static final int MAX_RETAINED = 4096;
     private static final ThreadLocal<Workspace> LOCAL = ThreadLocal.withInitial(Workspace::new);
-    // Reuse a run of dense sorts without pinning a peak or its direct buffers until worker shutdown.
+    // Weakly retain overflow scratch across consecutive dense sorts without pinning direct buffers forever.
     private static final ThreadLocal<WeakReference<Workspace>> OVERFLOW = new ThreadLocal<>();
 
     private static int capacityFor(int size) {
         if (size <= MAX_RETAINED) return Integer.highestOneBit(size - 1) << 1;
-        // Give a growing pile some headroom without doubling a large direct allocation.
         int extra = size >>> 3;
         return size <= Integer.MAX_VALUE / Double.BYTES - extra ? size + extra : size;
     }
 
-    /** Rust path scratch: coordinate + permutation direct buffers and an
-     *  Object[] for applying the permutation. */
     private static final class NativeBufs {
-        java.nio.ByteBuffer xs, ys, zs, perm;
+        ByteBuffer xs, ys, zs, perm;
         Object[] scratch;
 
         void ensure(int n) {
             if (xs == null || xs.capacity() / Double.BYTES < n) {
                 int cap = capacityFor(Math.max(64, n));
-                ys = java.nio.ByteBuffer.allocateDirect(cap * 8).order(java.nio.ByteOrder.nativeOrder());
-                zs = java.nio.ByteBuffer.allocateDirect(cap * 8).order(java.nio.ByteOrder.nativeOrder());
-                perm = java.nio.ByteBuffer.allocateDirect(cap * 4).order(java.nio.ByteOrder.nativeOrder());
+                ys = ByteBuffer.allocateDirect(cap * 8).order(ByteOrder.nativeOrder());
+                zs = ByteBuffer.allocateDirect(cap * 8).order(ByteOrder.nativeOrder());
+                perm = ByteBuffer.allocateDirect(cap * 4).order(ByteOrder.nativeOrder());
                 scratch = new Object[cap];
-                xs = java.nio.ByteBuffer.allocateDirect(cap * 8).order(java.nio.ByteOrder.nativeOrder());
+                xs = ByteBuffer.allocateDirect(cap * 8).order(ByteOrder.nativeOrder());
             }
         }
     }
@@ -87,10 +76,8 @@ public final class FastBitRadixSort {
         }
     }
 
-    public void sort(Object[] entities, int size, net.minecraft.core.Position target) {
-        if (size <= 1) {
-            return;
-        }
+    public void sort(Object[] entities, int size, Position target) {
+        if (size <= 1) return;
 
         double tx = target.x();
         double ty = target.y();
@@ -119,9 +106,6 @@ public final class FastBitRadixSort {
     }
 
     private static void sort(Workspace workspace, Object[] entities, int size, double tx, double ty, double tz) {
-        // Batch-FFI path: one Rust call computes squared distances AND the
-        // stable permutation (ties by encounter index — TimSort-equivalent);
-        // only the Object[] shuffle stays in Java.
         if (DistanceSortBridge.available()) {
             NativeBufs nb = workspace.nativeBufs;
             if (nb == null) workspace.nativeBufs = nb = new NativeBufs();
@@ -141,7 +125,7 @@ public final class FastBitRadixSort {
                     System.arraycopy(scratch, 0, entities, 0, size);
                 } finally {
                     // Worker-local buffers outlive entities and their levels.
-                    java.util.Arrays.fill(scratch, 0, size, null);
+                    Arrays.fill(scratch, 0, size, null);
                 }
                 return;
             }

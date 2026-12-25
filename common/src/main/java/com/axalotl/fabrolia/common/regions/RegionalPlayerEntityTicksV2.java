@@ -10,13 +10,9 @@ import java.util.List;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
- * Shared player-tick gate and server-tick phase marker.
- *
- * <p>The mutable runtime gate remains here, while
- * {@link FabroliaConfig#enablePlayerTickActor} stores the operator preference restored
- * after scheduler startup. With autonomous islands active the gate is consumed by
- * {@link AsyncIslandPlayerTicks} (A5: players tick on their own island). Synchronous
- * region threading always ticks players on physical main in vanilla order.
+ * Shared player-tick runtime gate and server-tick phase marker.
+ * {@link FabroliaConfig#enablePlayerTickActor} holds the saved preference; autonomous islands
+ * consume the gate via {@link AsyncIslandPlayerTicks}, while synchronous mode ticks players on Main.
  */
 public final class RegionalPlayerEntityTicksV2 {
 
@@ -36,38 +32,21 @@ public final class RegionalPlayerEntityTicksV2 {
         return server.isSameThread();
     }
 
-    /** Scheduler generations may change only between complete tickChildren phases. */
     public static boolean schedulerLifecycleTransitionAllowed(MinecraftServer server) {
         return isPhysicalServerThread(server) && CURRENT.get() == null;
     }
 
-    /** One authoritative runtime gate. Safety predicates are not feature gates. */
+    // Server thread only: a reward function or mod callback in a player body must not split the phase from a worker.
     public static boolean setEnabled(MinecraftServer server, boolean value) {
-        // Advancement reward functions and mod callbacks can execute commands from
-        // inside a player body. A gate transition is a server-phase operation:
-        // never let such a callback split the current phase or stop the worker pool
-        // from one of its own threads.
         if (server != null && !isPhysicalServerThread(server)) return false;
         if (value && refusalReason(server) != null) return false;
-        // Keep the old gate published until every exact A5 session has entered
-        // MAIN_HANDOFF. Netty then continues appending to that old FIFO until
-        // physical Main closes it; publishing OFF first allowed a vanilla Main task
-        // to overtake already-intercepted packets.
+        // Clear island sessions before publishing enabled=false so Netty keeps appending to the old FIFO until Main
+        // closes it.
         quiesceIslandsAndClear(server, !value, () -> enabled = value);
         return true;
     }
 
-    /**
-     * /tick freeze, steps included: island units run no body while the server is frozen, but
-     * vanilla keeps ticking players, so no player is eligible for its island then
-     * ({@code AsyncIslandPlayerTicks.eligible}). The sessions islands still own are handed to Main
-     * here, at the head of each frozen server tick, through the gate's quiesced island clear. Main
-     * then runs both bodies: the entity body in its pass over the frozen level
-     * ({@link RegionizedServer#tickGlobalEntitiesInVanillaOrder}), the listener tick in its connection tick. A
-     * freeze from the connection tick (a player's or the console's command) comes after that
-     * tick's level ticks, so the players already tick on Main in the first frozen tick; one from a
-     * function or command block within the level ticks leaves that tick's island turns unrun.
-     */
+    /** Hands island-owned players to Main while the server is frozen (/tick freeze, steps included). */
     public static void handOffPlayersWhileFrozen(MinecraftServer server) {
         if (!server.tickRateManager().isFrozen() || !AsyncIslandPlayerTicks.enabledForAsync()) return;
         if (AsyncIslandPlayerTicks.anyIslandOwnsPlayer(server)) quiesceIslandsAndClear(server, true, () -> {});
@@ -75,9 +54,6 @@ public final class RegionalPlayerEntityTicksV2 {
     }
 
     private static void quiesceIslandsAndClear(MinecraftServer server, boolean clear, Runnable publish) {
-        // A live A5 transition is an explicit operator boundary.  Quiesce every
-        // autonomous island once so no early/late transaction straddles the volatile
-        // gate publication. Ordinary ticks never take this global fence.
         ArrayList<RegionizedServer> quiesced = new ArrayList<>();
         Throwable failure = null;
         try {
@@ -86,9 +62,6 @@ public final class RegionalPlayerEntityTicksV2 {
                     if (rs.quiesceAllIslands()) quiesced.add(rs);
                 }
             }
-            // Claim ownership and global-failure admission are separate cuts. A
-            // peer can select W after the last island claim is acquired, so the
-            // actual A5 lifecycle mutation must atomically win body entry too.
             RegionScheduler.runSuccessBodyIfHealthy(() -> {
                 if (clear) {
                     for (RegionizedServer rs : RegionScheduler.allAsync()) AsyncIslandPlayerTicks.clearIslands(rs);
@@ -100,8 +73,6 @@ public final class RegionalPlayerEntityTicksV2 {
         }
         for (int i = quiesced.size() - 1; i >= 0; i--) {
             try {
-                // Pass the selected body W through every release so cleanup is
-                // exhaustive without ever reopening admission between levels.
                 failure = quiesced.get(i).releaseAllIslands(failure);
             } catch (Throwable cleanup) {
                 failure = RegionScheduler.publishFatalAndSelectWinner(
@@ -110,8 +81,6 @@ public final class RegionalPlayerEntityTicksV2 {
         }
         if (failure == null) {
             try {
-                // Claim release is mandatory cleanup, not permission to report a
-                // successful gate transition. Refuse normal return if W won there.
                 RegionScheduler.commitSuccessIfHealthy(() -> {});
             } catch (Throwable peerFailure) {
                 failure = RegionScheduler.publishFatalAndSelectWinner(peerFailure);
@@ -120,12 +89,7 @@ public final class RegionalPlayerEntityTicksV2 {
         rethrow(failure);
     }
 
-    /**
-     * Applies the persisted operator preference through the same fail-closed runtime
-     * transition used by the command. This must run only after the region scheduler has
-     * published an active generation. A saved ON which is currently unsafe remains saved,
-     * but the runtime gate is normalized to OFF until a later safe startup/reload.
-     */
+    /** Applies saved preference fail-closed after scheduler startup. */
     public static boolean applyConfiguredPreference(MinecraftServer server) {
         if (!isPhysicalServerThread(server)) return false;
         if (!FabroliaConfig.enablePlayerTickActor) {
@@ -167,11 +131,6 @@ public final class RegionalPlayerEntityTicksV2 {
                 + onlineEligibilityStatus(server) + ")";
     }
 
-    /**
-     * Operational explanation for an enabled mode which is deliberately leaving
-     * one or more online players on the canonical physical-main path. This runs
-     * only for the status command; the entity hot path remains allocation-free.
-     */
     private static String onlineEligibilityStatus(MinecraftServer server) {
         if (server == null) return "; eligibleOnline=0/0";
         List<ServerPlayer> players = server.getPlayerList().getPlayers();
@@ -201,16 +160,12 @@ public final class RegionalPlayerEntityTicksV2 {
         return AsyncIslandPlayerTicks.playerRefusal(player);
     }
 
-    /** Called by the tickChildren wrapper before any level ticks. */
     public static void beginServerTick(MinecraftServer server) {
         if (!isPhysicalServerThread(server)) {
             rethrow(RegionScheduler.publishFatalAndSelectWinner(
                     new IllegalStateException(
                             "regional player phase began off the server thread")));
         }
-        // Always publish an allocation-free phase marker: a command/mod-thread toggle
-        // during tickChildren can therefore affect only the next server tick, and a
-        // scheduler lifecycle transition can never split the current level sequence.
         if (!CURRENT.compareAndSet(null, DISABLED_PHASE)) {
             rethrow(RegionScheduler.publishFatalAndSelectWinner(
                     new IllegalStateException("regional player tick phase already open")));
@@ -224,10 +179,7 @@ public final class RegionalPlayerEntityTicksV2 {
                     "regional player connection barrier ran off main");
         }
         if (ClockTrace.ENABLED) ClockTrace.mainEdge("conn");
-        // FIX11 c4: the observers' commands of this tick first (they can move or kill a player),
-        // then the bodies Main owes its players, then their listener ticks.
         PlayerTickOrder.beforeConnections(server);
-        // Owner question 13: the island turn of T of a player whose channel closed, before the loop.
         AsyncIslandPlayerTicks.awaitClosedPlayerTurns(server);
         AsyncIslandPlayerTicks.landBeforeConnections(server);
         GlobalPhase phase = CURRENT.get();
@@ -239,7 +191,6 @@ public final class RegionalPlayerEntityTicksV2 {
         }
     }
 
-    /** Successful tickChildren epilogue; the connection barrier closed the phase. */
     public static Throwable finishServerTick() {
         GlobalPhase phase = CURRENT.get();
         if (phase == null) return null;
@@ -248,11 +199,6 @@ public final class RegionalPlayerEntityTicksV2 {
                         "disabled player phase survived tickChildren"));
     }
 
-    /**
-     * Cleanup when tickChildren exits exceptionally before its connection phase.
-     *
-     * @return a secondary failure to suppress onto the original world failure
-     */
     public static Throwable abortServerTick() {
         GlobalPhase phase = CURRENT.get();
         if (phase == null) return null;
@@ -264,17 +210,12 @@ public final class RegionalPlayerEntityTicksV2 {
         return null;
     }
 
-    /**
-     * Kind of a player lifecycle mutation (teleport, respawn, removal, death).
-     * Only autonomous island turns need a lifecycle scope: synchronous region
-     * threading ticks players on physical main, which already owns them.
-     */
     public enum LifecycleMutationKind {
-        /** The player stays live, so its completed physics still needs publication. */
+        /** Player stays live; completed physics still needs publication. */
         SOFT_HANDOFF,
-        /** Exact ServerPlayer.die origin; its ordinary listener stage remains owed. */
+        /** {@code ServerPlayer.die}: ordinary listener stage remains owed. */
         DEATH,
-        /** The mutation removes or replaces the player and makes old state unpublishable. */
+        /** Removes or replaces the player; old state becomes unpublishable. */
         HARD_EXIT
     }
 
@@ -289,10 +230,7 @@ public final class RegionalPlayerEntityTicksV2 {
         try {
             return LifecycleLeaseScope.async(asyncScope);
         } catch (Throwable wrapperFailure) {
-            // AsyncIslandPlayerLifecycle.begin may already have armed an exact
-            // body depth, retained a handoff closer and taken the global
-            // island fence.  Losing that scope because this tiny facade could
-            // not be allocated would strand all three authorities forever.
+            // begin() may already hold body depth, handoff closer and global fence; losing the scope strands them.
             Throwable failure = RegionScheduler.publishFatalAndSelectWinner(wrapperFailure);
             try {
                 failure = asyncScope.finish(failure);
@@ -318,12 +256,10 @@ public final class RegionalPlayerEntityTicksV2 {
             return new LifecycleLeaseScope(scope);
         }
 
-        /** True when nothing is leased: Main has to make the mutation ({@link IslandMainCall}). */
         public boolean belongsToMain() {
             return asyncScope == AsyncIslandPlayerLifecycle.Scope.FOR_MAIN;
         }
 
-        /** Return the shared first-wins body failure with cleanup only as context. */
         public Throwable finish(Throwable primary) {
             if (asyncScope == null) return primary;
             Throwable failure = primary == null

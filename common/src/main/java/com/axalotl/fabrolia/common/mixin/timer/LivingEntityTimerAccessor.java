@@ -1,11 +1,13 @@
 package com.axalotl.fabrolia.common.mixin.timer;
 
+import it.unimi.dsi.fastutil.objects.Object2LongMap;
 import net.minecraft.world.damagesource.DamageSource;
+import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.LivingEntity;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.gen.Accessor;
 
-/** Timer clock fix: the last-damage stamp ({@code TimerClocks}). */
+/** Last-damage and kinetic-weapon timer accessors ({@code TimerClocks}). */
 @Mixin(LivingEntity.class)
 public interface LivingEntityTimerAccessor {
     @Accessor("lastDamageStamp")
@@ -26,5 +28,5 @@ public interface LivingEntityTimerAccessor {
 
     /** Kinetic weapon: when each target was last stabbed (null when no weapon is in use). */
     @Accessor("recentKineticEnemies")
-    it.unimi.dsi.fastutil.objects.Object2LongMap<net.minecraft.world.entity.Entity> fabrolia$recentKineticEnemies();
+    Object2LongMap<Entity> fabrolia$recentKineticEnemies();
 }

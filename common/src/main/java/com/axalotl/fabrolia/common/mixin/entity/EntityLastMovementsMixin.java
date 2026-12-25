@@ -19,14 +19,8 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import java.util.List;
 
 /**
- * An item at rest repeats the block effects of its last movement in three ticks out of four, also
- * after a teleport: vanilla remembers the movement, and a teleport does not clear it. A warp plate
- * that sends an item to another island was run again by the island the item arrived on, and that
- * plate's write stopped the server.
- *
- * <p>Only the owner of those blocks may run their effects, and the item is gone from its island. So
- * the movement is forgotten when it lies on another island than the item. Vanilla repeats it for up
- * to three ticks, until the item moves by itself; on the same island that is unchanged.
+ * Vanilla replays {@code finalMovementsThisTick} for up to 3 ticks even after a teleport. Clear it
+ * when those positions belong to another island so the destination island does not run foreign block effects.
  */
 @Mixin(Entity.class)
 public abstract class EntityLastMovementsMixin {

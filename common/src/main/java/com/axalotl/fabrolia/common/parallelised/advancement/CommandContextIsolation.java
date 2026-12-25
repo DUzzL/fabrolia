@@ -5,14 +5,9 @@ import net.minecraft.commands.Commands;
 import java.lang.reflect.Field;
 
 /**
- * Runs routed advancement work as its own top-level command execution.
- *
- * <p>{@code ServerFunctionManager.execute} only queues a function into
- * {@code Commands.CURRENT_EXECUTION_CONTEXT} when one is active, to run after the
- * current command. Routed work belongs to its earlier fire time, not to the
- * command that happens to reach a drain (a kick reaching {@code PlayerList.remove});
- * queued there it would run after the leaving player's advancements were saved.
- * The enclosing context is suspended for the body and restored afterwards.
+ * Suspends {@code Commands.CURRENT_EXECUTION_CONTEXT} while running routed advancement work so a
+ * drain nested inside a command (e.g. kick -> {@code PlayerList.remove}) executes immediately
+ * instead of queuing after the enclosing command and player save.
  */
 final class CommandContextIsolation {
 

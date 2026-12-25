@@ -1,5 +1,6 @@
 package com.axalotl.fabrolia.common.mixin.advancement;
 
+import com.axalotl.fabrolia.common.parallelised.advancement.AdvancementCacheContext;
 import com.axalotl.fabrolia.common.parallelised.advancement.NbtPredicateFastPath;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
@@ -12,13 +13,9 @@ import org.jspecify.annotations.Nullable;
 import org.spongepowered.asm.mixin.Mixin;
 
 /**
- * Fast-path parity for 26.2's entity-subpredicate entry shape. {@code EntityNbtPredicate}
- * calls the static {@code NbtPredicate.getEntityTagToCompare} directly — it never goes
- * through {@code NbtPredicate.matches(Entity)} — so without this wrap the direct-accessor
- * fast path ({@link NbtPredicateFastPath}) was dead for every criterion parsed into this
- * shape (BACAP's hot using_item / enter_block predicates included). Fast-path
- * hits avoid serialization; other shapes use the original fetch guarded by
- * {@link NbtPredicateMixin}. Neither path reuses state from an earlier predicate.
+ * {@code EntityNbtPredicate} calls {@code NbtPredicate.getEntityTagToCompare} directly
+ * rather than {@code NbtPredicate.matches(Entity)}, so this applies
+ * {@link NbtPredicateFastPath} and fire-time checks here as well.
  */
 @Mixin(EntityNbtPredicate.class)
 public abstract class EntityNbtPredicateMixin {
@@ -31,8 +28,7 @@ public abstract class EntityNbtPredicateMixin {
             Boolean fast = NbtPredicateFastPath.tryMatch(entity, expected);
             if (fast != null) return fast;
         }
-        com.axalotl.fabrolia.common.parallelised.advancement.AdvancementCacheContext
-                .checkFireTimeCompare(entity, expected);
+        AdvancementCacheContext.checkFireTimeCompare(entity, expected);
         return original.call(entity, level, position);
     }
 }

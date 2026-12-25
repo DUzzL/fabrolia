@@ -9,28 +9,10 @@ import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 
 /**
- * Task #35 — detector for the c2me FLAG_BROKEN latch
- * (root cause of the 2026-07-28 06:56 production wedge, verified against
- * decompiled c2me 0.4.1-beta.1.0/0.4.2-alpha sources; see
- * docs/C2ME-FLAG_BROKEN-STRAND.md for the full analysis and the upstream
- * report):
- *
- * <p>One exception in a chunk upgrade transaction makes c2me's
- * {@code TheChunkSystem.handleTransactionException} return MARK_BROKEN;
- * flowsched sets {@code ItemHolder.FLAG_BROKEN} WITHOUT failing the live
- * pending status futures, and {@code tickHolder0} silently early-returns for
- * broken holders forever after. Upstream has no recovery: {@code clearFlag}
- * has zero call sites and {@code FLAG_HAVE_RETRIED} is dead code — the retry
- * it was evidently reserved for was never built. Every later vanilla
- * {@code getChunk(FULL)} attaches to the never-completing future and hangs.
- * Fabrolia may diagnose that state, but never starts a replacement upgrade.
- *
- * <p>The old implementation cleared the latch and marked the holder dirty,
- * which retried a chunk-upgrade transaction after its original body had
- * already thrown and may have partially mutated state. The probe is now
- * forensic only until it recognizes the broken latch; that recognized state
- * is a fatal invariant and escapes unchanged. Without c2me (or on a build
- * that renamed the optional surface), the probe declines before entry.
+ * Detects C2ME's {@code ItemHolder.FLAG_BROKEN} latch. When a chunk upgrade throws, C2ME sets
+ * {@code FLAG_BROKEN} without failing pending status futures and skips the holder forever, hanging
+ * later {@code getChunk(FULL)} calls. Rather than retrying a partially failed upgrade, Fabrolia
+ * fail-stops on a broken latch; without C2ME (or if reflection fails), the probe declines.
  */
 public final class C2meStrandHeal {
 
@@ -39,30 +21,27 @@ public final class C2meStrandHeal {
     private C2meStrandHeal() {}
 
     public enum Probe {
-        /** Holder is not c2me's, or reflection bootstrap failed — no verdict. */
+        /** Holder is not C2ME's, or reflection bootstrap failed. */
         NOT_APPLICABLE,
-        /** c2me holder inspected; FLAG_BROKEN not set — the stall is NOT the latch. */
+        /** C2ME holder inspected; {@code FLAG_BROKEN} is not set. */
         NOT_BROKEN
     }
 
-    // ---- reflective surface (bootstrapped once, fail-closed) ----
     private static volatile boolean bootstrapTried;
     private static volatile boolean bootstrapOk;
-    private static Field newHolderField;          // NewChunkHolderVanillaInterface.newHolder
-    private static Method getFlags;               // ItemHolder.getFlags()
-    private static Method isOpen;                 // ItemHolder.isOpen()
-    private static Method getStatus;              // ItemHolder.getStatus()
-    private static Method getTargetStatus;        // ItemHolder.getTargetStatus()
-    private static int flagBroken = 2;            // ItemHolder.FLAG_BROKEN (read reflectively)
+    private static Field newHolderField;
+    private static Method getFlags;
+    private static Method isOpen;
+    private static Method getStatus;
+    private static Method getTargetStatus;
+    private static int flagBroken = 2;
 
     private static final String VANILLA_IFACE =
             "com.ishland.c2me.rewrites.chunksystem.common.NewChunkHolderVanillaInterface";
 
     /**
-     * Called from the chunk-bridge timeout paths with the CURRENT visible
-     * holder (may be null) and the level's ChunkMap. Optional bootstrap
-     * incompatibility declines the probe before entry; a failure after a
-     * recognized c2me holder is entered propagates unchanged.
+     * Called from chunk-bridge timeout paths. Declines if optional bootstrap fails; fail-stops if a
+     * recognized C2ME holder has {@code FLAG_BROKEN} or reflection throws after entry.
      */
     public static Probe inspectAndMaybeHeal(Object chunkHolder, Object chunkMap, long pos) {
         try {

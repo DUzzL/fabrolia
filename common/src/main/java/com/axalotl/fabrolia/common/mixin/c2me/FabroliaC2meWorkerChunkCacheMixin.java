@@ -14,13 +14,10 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 /**
- * Region-worker FULL-chunk cache in front of C2ME's off-thread
- * {@code shortcutGetChunk} ({@link WorkerChunkCache} holds the exactness
- * argument). Injector order 950 places the lookup after the portal-scope
- * router (order 900, which must see every read) and before every
- * default-order HEAD handler, the first of which is C2ME's shortcut: a hit
- * returns exactly what that shortcut would return. Entries are captured only
- * at the shortcut's own return, from the answer it gave.
+ * Region-worker FULL-chunk cache in front of C2ME's off-thread {@code shortcutGetChunk}
+ * (see {@link WorkerChunkCache}). Order 950 runs after the portal-scope router (900) and before
+ * default-order HEAD handlers (starting with C2ME's shortcut); entries are captured only at the
+ * shortcut's own return.
  */
 @Mixin(value = ServerChunkCache.class, priority = 2000)
 public abstract class FabroliaC2meWorkerChunkCacheMixin {

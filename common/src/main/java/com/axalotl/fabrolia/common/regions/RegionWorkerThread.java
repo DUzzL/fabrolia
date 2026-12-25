@@ -1,59 +1,51 @@
 package com.axalotl.fabrolia.common.regions;
 
 import com.axalotl.fabrolia.common.config.FabroliaConfig;
+import it.unimi.dsi.fastutil.objects.ReferenceOpenHashSet;
 import net.minecraft.world.entity.player.Player;
 
+import java.util.Objects;
+import java.util.concurrent.ThreadLocalRandom;
+import java.util.function.Consumer;
 import java.util.function.IntConsumer;
 
 /**
- * Marker thread subclass for region workers. Detected by
- * {@link com.axalotl.fabrolia.common.ParallelProcessor#isServerExecutionThread} so
- * vanilla code that checks "am I on the server tick thread" passes for region
- * workers too — region workers DO drive server-side entity ticks while they hold
- * a region claim, same semantic as Fabrolia-Tick-Pool workers.
- *
- * <p>{@code currentRegion} is set by {@link RegionWorkerPool#workerLoop} before
- * drain and cleared after. {@link FabroliaLocks#tickLockOr(Object)} reads it on
- * the hot path to pick a per-region monitor instead of a global static one —
- * plain field access (one volatile load), no ThreadLocal map lookup (per
- * memory: ThreadLocal.set/remove is expensive on the hot path).
+ * Marker thread for region workers, recognized by
+ * {@link com.axalotl.fabrolia.common.ParallelProcessor#isServerExecutionThread} so vanilla
+ * server-thread checks pass while a worker holds a region claim.
+ * {@link #currentRegion} is set around drain in {@link RegionWorkerPool#workerLoop} and read
+ * by {@link FabroliaLocks#tickLockOr(Object)} as a plain volatile load instead of a ThreadLocal.
  */
 public final class RegionWorkerThread extends Thread {
     public volatile Region currentRegion;
 
-    /** A2: the island timeline this worker is coordinating a tick unit for
-     *  (set around IslandTickUnit execution, null otherwise). Secondary input
-     *  to {@link RegionizedServer#domainForCreation} — a claimed region's own
-     *  domain wins when present — and, later, the anchor for the island-local
-     *  getGameTime redirect. */
+    /** Island timeline this worker coordinates a tick unit for; secondary input to
+     *  {@link RegionizedServer#domainForCreation} (claimed region wins) and anchor for island {@code getGameTime}. */
     volatile EpochDomain currentDomain;
 
-    /** Carrier-local level lookup only. Never grants a spatial or session claim. */
+    /** Carrier-local level lookup only; never grants a spatial or session claim. */
     RegionizedServer unitRuntime;
 
-    /** Thread-confined memo of this worker's last {@code VisibleChunkReadSnapshot.get}: the snapshot, the key and
-     *  the holder it answered. A snapshot never changes, so the memo answers exactly as the snapshot does. */
+    /** Thread-confined memo of the last immutable {@code VisibleChunkReadSnapshot.get}. */
     public Object visibleMemoSnapshot;
     public long visibleMemoKey;
     public Object visibleMemoValue;
 
-    /** Thread-confined memo of this worker's last {@link CompletedChunkLevels#get} page lookup (snapshot, page key,
-     *  page or null); published snapshots never change. */
+    /** Thread-confined memo of the last immutable {@link CompletedChunkLevels#get} page lookup. */
     CompletedChunkLevels levelsMemoSnapshot;
     long levelsMemoPageKey;
     byte[] levelsMemoPage;
 
-    /** Thread-confined: the player whose turn this worker runs ({@link AsyncIslandPlayerTicks}); null outside. */
+    /** Thread-confined player whose turn this worker runs ({@link AsyncIslandPlayerTicks}). */
     Player turnPlayer;
 
-    /** Thread-confined: the distant players at whose items this step looked ({@link DistantItems}). */
-    final it.unimi.dsi.fastutil.objects.ReferenceOpenHashSet<Player> seenPlayers =
-            new it.unimi.dsi.fastutil.objects.ReferenceOpenHashSet<>();
+    /** Thread-confined distant players inspected by this step ({@link DistantItems}). */
+    final ReferenceOpenHashSet<Player> seenPlayers = new ReferenceOpenHashSet<>();
 
-    /** Thread-confined: the running code looks at players and changes nothing ({@link DistantItems#onlyGlance}). */
+    /** Thread-confined read-only player inspection flag ({@link DistantItems#onlyGlance}). */
     boolean onlyGlances;
 
-    /** End of a worker step: an idle worker keeps no chunk map, and so no chunk and no closed level, in memory. */
+    /** Cleared at step end so an idle worker retains no chunk map or closed level. */
     void clearReadMemos() {
         seenPlayers.clear();
         onlyGlances = false;
@@ -63,47 +55,40 @@ public final class RegionWorkerThread extends Thread {
         levelsMemoPage = null;
     }
 
-    /** Thread-confined: this worker's {@code RegionWorkerPool} causal step token (the pool's ThreadLocal on other
-     *  threads). */
+    /** Thread-confined {@code RegionWorkerPool} causal step token (ThreadLocal on other threads). */
     Object causalStep;
 
-    /** Thread-confined: this worker's order-id execution state, created on first use by its owner (a ThreadLocal
-     *  there on other threads). Opaque here. */
+    /** Thread-confined opaque order-id execution state (ThreadLocal on other threads). */
     Object orderExecution;
 
-    /** Thread-confined: this worker's tracker publication and pairing-commit markers (a ThreadLocal in
-     *  {@link IslandEntityTracking} on other threads). */
+    /** Thread-confined tracker publication/commit markers ({@link IslandEntityTracking}). */
     final IslandEntityTracking.TrackingScope trackingScope = new IslandEntityTracking.TrackingScope();
 
-    /** Coordinator-confined: a member group can execute from dispatch until the exact join.
-     * Queue-only groups do not contribute to EpochDomain.entityPending. */
+    /** Coordinator-confined: member group in flight until join (queue-only groups skip entityPending). */
     boolean islandDispatchInFlight;
 
-    /** This worker alone sets/clears its ACK. Main must match this very worker as
-     * claim holder, its coordinating domain, and the exact active fence intent. */
+    /** Worker-written ACK; Main matches this worker as claim holder, its domain, and the active fence intent. */
     volatile Object parkedCommandFence;
 
-    /** As {@link #parkedCommandFence}, for a unit parked at a phase boundary (the player order,
-     *  before its entity phase): it lends its claim to every global fence, not only to the
-     *  routed batch's own. */
+    /**
+     * Like {@link #parkedCommandFence}, for a unit parked at a phase boundary lending its claim to any global fence.
+     */
     volatile Object parkedUnitFence;
 
-    /** Exact post-queue, serial island entity phase; thread-confined and stacked. */
+    /** Post-queue serial island entity phase; thread-confined and stacked. */
     IslandEntityPhaseScope exclusiveEntityPhase;
 
-    /** Thread-confined: this worker handles a packet or a tick function at the head of its unit
-     *  ({@link IslandClock#beforeTick}). */
+    /** Thread-confined: handling a packet or tick function at unit head ({@link IslandClock#beforeTick}). */
     boolean beforeLevelTick;
 
-    /** The one reusable serial entity cut; detached while in use on this worker. */
+    /** Reusable serial entity cut, detached while in use on this worker. */
     RegionizedServer.IslandVisits idleIslandVisits;
 
-    /** Carrier-confined preparation buffer and the scoped hint for a native table lookup. */
+    /** Carrier-confined preparation buffer and scoped hint for native table lookup. */
     RegionalHolderLookup idleHolderLookup;
     RegionalHolderLookup activeHolderLookup;
 
-    /** A joined island entity pass keeps the setting sampled before its queue join.
-     * Other preparations, including shared-clock sorts and chunk work, use the live setting. */
+    /** Joined island entity passes keep the pre-join setting; other preparations read the live config. */
     public boolean allowsParallelCalculations() {
         if (readyOwner == null || Thread.currentThread() != this
                 || FabroliaConfig.disabled || !FabroliaConfig.enableRegionThreading) return false;
@@ -111,15 +96,12 @@ public final class RegionWorkerThread extends Thread {
         return scope == null ? FabroliaConfig.islandEntityParallel : scope.parallelCalculations;
     }
 
-    /** Probe opaque table entries under the backend's non-blocking read protocol. This grants
-     * no world access. Admission and physical join are tied to this worker's own pool generation. */
+    /** Probe opaque table entries under non-blocking reads on this worker's pool generation; grants no world access. */
     boolean tryPrepareHolderRanges(int ranges, RegionScheduler.IntRangeTask probes) {
         return allowsParallelCalculations() && readyOwner.tryRunEntityCalculation(ranges, 1, probes);
     }
 
-    /** A tracker page contains opaque references. Workers never call into the
-     * level, the tracker, or a viewer, and cannot block on a stripe writer. A
-     * declined preparation leaves the snapshot reader to capture its pages. */
+    /** Prepare opaque tracker pages without blocking on stripe writers; declined work falls back to the reader. */
     public static void prepareTrackerPages(int entries, int stripes, IntConsumer prepare) {
         // Below 32k dirty entries the join cost outweighs a cold stripe copy.
         if (entries < 32_768 || !(Thread.currentThread() instanceof RegionWorkerThread owner)
@@ -132,7 +114,7 @@ public final class RegionWorkerThread extends Thread {
         });
     }
 
-    /** Same-generation calculation only. Helpers never encounter a live entity. */
+    /** Same-generation calculation only; helpers never touch a live entity. */
     public boolean tryRankSensor(int runs, RegionScheduler.IntRangeTask ranking) {
         if (!allowsParallelCalculations()) return false;
         boolean ranked = readyOwner.tryRunEntityCalculation(runs, 1, (from, to) -> {
@@ -144,55 +126,49 @@ public final class RegionWorkerThread extends Thread {
         return ranked;
     }
 
-    /** Ownership partition of the owner-local function body this thread is
-     *  executing ({@link IslandFunctionScope}); thread-confined, null outside. */
+    /** Thread-confined ownership partition of the active owner-local function ({@link IslandFunctionScope}). */
     FunctionPartition functionScope;
-    /** Thread-confined: the command of the command block that this worker runs, until its dispatch. It is proven
-     *  for this island ({@link IslandCommands#routeCommandBlock}), unlike a command that a mod runs meanwhile. */
+    /** Thread-confined command-block text proven for this island ({@link IslandCommands#routeCommandBlock}). */
     String provenCommand;
-    /** Design 12: a command-state command runs inline on this worker (CommandState). */
+    /** Command-state command runs inline on this worker ({@link CommandState}). */
     public boolean commandStateInline;
-    /** FIX11 c2 (B1): depth of the island command-block run on this worker ({@link CommandState#islandRun}). */
+    /** Depth of the island command-block run on this worker ({@link CommandState#islandRun}). */
     int commandStateRunDepth;
-    /** The run holds the command-state write side (taken at its first inline command), since when. */
+    /** Whether the run holds the command-state write side (acquired on first inline command) and since when. */
     boolean commandStateRunHeld;
     long commandStateRunHeldSince;
 
-    /** Thread-confined FULL-chunk lookup cache ({@link WorkerChunkCache});
-     *  cleared after every worker step. */
+    /** Thread-confined FULL-chunk lookup cache ({@link WorkerChunkCache}), cleared after each step. */
     final WorkerChunkCache chunkCache = new WorkerChunkCache();
 
-    /** R5 targeted wake: set (volatile) BEFORE the final lane re-check preceding park,
-     *  cleared after park returns. Submitters publish work first, then scan these flags
-     *  and unpark only as many workers as there are new units — Dekker-style: either the
-     *  worker's re-check sees the task, or the submitter's scan sees the flag. Replaces
-     *  the unpark-ALL storm (1.1s of Unsafe.unpark self-time, 2026-07-01 profile). */
+    /** Dekker wake flag: set before the final lane re-check prior to park, cleared after;
+     *  submitters publish work first, then unpark only as many parked workers as needed. */
     volatile boolean parked;
 
-    /** Single-writer counters for this generation's operator summary; never synchronization inputs. */
+    /** Single-writer counters for operator summary; never synchronization inputs. */
     volatile long unitResumes;
     volatile long remoteCalculations;
     volatile long sensorSorts;
     volatile long remoteSensorRuns;
     volatile long remoteTrackerRuns;
 
-    /** Exclusive entropy stripes of the currently attached worker step or island unit. */
+    /** Exclusive entropy stripes of the attached worker step or island unit. */
     public Object randomStripes;
 
-    /** Thread-confined: this worker's {@code Level.randValue}, see {@link com.axalotl.fabrolia.common.utils.RandomTickSequence}. */
-    public int randomTickValue = java.util.concurrent.ThreadLocalRandom.current().nextInt();
+    /** Thread-confined {@code Level.randValue} ({@link com.axalotl.fabrolia.common.utils.RandomTickSequence}). */
+    public int randomTickValue = ThreadLocalRandom.current().nextInt();
 
-    /** Swapped only by the carrier: held sends belong to the unit even while it is suspended. */
+    /** Swapped only by the carrier so held sends stay with a suspended unit. */
     ConnectionOutbox.WorkerScope outbound = new ConnectionOutbox.WorkerScope();
 
-    private java.util.function.Consumer<Throwable> islandHeadExit;
+    private Consumer<Throwable> islandHeadExit;
 
-    /** Only the top-level worker step can hand an island off, once and after physical cleanup. */
-    void afterIslandHeadStep(java.util.function.Consumer<Throwable> handoff) {
+    /** Only the top-level worker step can register one island handoff, invoked after physical cleanup. */
+    void afterIslandHeadStep(Consumer<Throwable> handoff) {
         if (Thread.currentThread() != this || islandHeadExit != null) {
             throw new IllegalStateException("island handoff already occupied or not on carrier");
         }
-        islandHeadExit = java.util.Objects.requireNonNull(handoff);
+        islandHeadExit = Objects.requireNonNull(handoff);
     }
 
     /** Read only by the carrier after its physical step scopes are closed. */

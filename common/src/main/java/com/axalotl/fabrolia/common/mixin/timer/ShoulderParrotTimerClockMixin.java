@@ -12,12 +12,9 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 /**
- * Timer clock fix ({@link TimerClocks}): a parrot leaves the shoulder at the next fall, hit or swim once
- * it sat there for 20 ticks. The stamp moves with the player at its first tick on an island. Before that tick,
- * on an island whose clock is behind, the parrot would stay until that clock passed the time it sat down.
- *
- * <p>A command such as {@code /damage} or {@code /gamemode spectator} asks on Main, in W, and does so before the
- * hit stamps anything: the stamps move to W first, or the parrot of an island behind W would leave at once.
+ * Aligns {@code timeEntitySatOnShoulder} with the caller's clock ({@link TimerClocks}) so
+ * commands on Main (W) and players entering a behind island before their first tick preserve
+ * the 20-tick shoulder hold window.
  */
 @Mixin(ServerPlayer.class)
 public abstract class ShoulderParrotTimerClockMixin {

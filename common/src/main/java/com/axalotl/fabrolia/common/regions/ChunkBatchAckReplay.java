@@ -5,17 +5,10 @@ import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.network.PlayerChunkSender;
 
 /**
- * One-shot authority for replaying a compacted chunk-batch ACK on physical
- * Main. Every external invocation of PlayerChunkSender's ACK method enters the
- * bounded mailbox, including invocations that happen to arrive on Main during
- * a lane hand-off. Only {@link #replay} may arm the transformed vanilla body.
- *
- * <p>The permit is exact-sender and thread-local: an island call can never
- * steal Main's permit for the same sender. {@link #consume} removes the permit
- * before the transformed vanilla body runs, so a re-entrant external ACK is
- * enqueued behind it instead of bypassing FIFO. A separate active marker makes
- * nested internal replay fail closed even after the one-shot permit has been
- * consumed.</p>
+ * One-shot thread-local authority for replaying a compacted chunk-batch ACK on physical Main.
+ * Every external ACK enters the mailbox; only {@link #replay} arms the vanilla body, and
+ * {@link #consume} clears the permit before the body runs so re-entrant ACKs enqueue behind it
+ * while {@link #ACTIVE} rejects nested internal replays.
  */
 public final class ChunkBatchAckReplay {
 

@@ -12,18 +12,10 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
- * Design 11 prototype: coupling groups.
- *
- * <p>Islands that can write the same server-wide state in the same tick are run as ONE island.
- * The island BFS treats every cell of a group as adjacent, so the existing merge path builds a
- * single unit that executes all member regions in vanilla's phase order (scheduled ticks by
- * trigger/priority/subTick, one block-event FIFO, entity-list order, block-entity registration
- * order). The prototype has one predictor: cells that hold a command block. Every such cell of a
- * level belongs to one group. The group is known before any of its command blocks runs, so the
- * first coupled tick already has vanilla order.
- *
- * <p>Feature off ({@code -Dfabrolia.orderIds=false} or {@code -Dfabrolia.coupling=false}): the
- * tracking mixins are not applied and {@link #ENABLED} is a constant false, so the BFS is unchanged.
+ * Unions islands that may write shared server-wide state in the same tick into one island so their
+ * member regions execute in vanilla phase order. Currently groups all cells holding a command block
+ * per level. When disabled ({@code -Dfabrolia.orderIds=false} or {@code -Dfabrolia.coupling=false}),
+ * tracking mixins are skipped and the BFS is unchanged.
  */
 public final class CouplingGroups {
     private static final Logger LOGGER = LoggerFactory.getLogger("Fabrolia-Coupling");
@@ -117,10 +109,8 @@ public final class CouplingGroups {
     }
 
     /**
-     * Physical Main, FIX11: true when {@code island} is its level's command island, i.e. the level
-     * has at least one command-block cell and the island holds all of them. Not cached (the cache of
-     * {@link #holdsAllCommandCells} is confined to the island's units); island cells change only in
-     * a rebuild on Main, so Main reads them directly.
+     * Physical Main: true when the level has at least one command-block cell and {@code island}
+     * holds all of them. Uncached (the cache in {@link #holdsAllCommandCells} is island-unit-only).
      */
     static boolean isCommandIsland(IslandRegistry.PIsland island) {
         ServerLevel level = island.domainLevel();

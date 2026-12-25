@@ -17,6 +17,7 @@ import net.minecraft.network.chat.Component;
 import net.minecraft.network.chat.MutableComponent;
 import net.minecraft.resources.Identifier;
 
+import java.util.ArrayList;
 import java.util.Set;
 
 import static com.axalotl.fabrolia.common.commands.FabroliaCommand.prefix;
@@ -95,9 +96,7 @@ public class ConfigCommand {
 
     private static LiteralArgumentBuilder<CommandSourceStack> buildToggleCommand() {
         return literal("toggle").executes(ctx -> {
-            // Region workers read disabled on every tick while the scheduler runs;
-            // flipping it under them switches off their guards before the async
-            // collapse at the next level head (audit D-02). Stop regions first.
+            // Workers read disabled live; flipping it while active drops guards before collapse.
             if (!FabroliaConfig.disabled && com.axalotl.fabrolia.common.regions.RegionScheduler.isActive()) {
                 sendErrorMessage(ctx, "Region threading is running: ", "run /fabrolia regions off first",
                         ", then toggle.");
@@ -304,9 +303,7 @@ public class ConfigCommand {
     private static int removeEntity(CommandContext<CommandSourceStack> ctx) {
         Identifier id = IdentifierArgument.getId(ctx, "entity");
 
-        // Only an exact entry can be removed. An entity that is synchronized
-        // through a namespace wildcard stays synchronized until the wildcard
-        // itself is removed, so reporting success here would be false.
+        // Only an exact entry can be removed; wildcard matches stay synchronized until the wildcard is removed.
         if (!FabroliaConfig.synchronizedEntities.contains(id.toString())) {
             String wildcard = id.getNamespace() + ":*";
             if (FabroliaConfig.synchronizedEntities.contains(wildcard)) {
@@ -341,11 +338,7 @@ public class ConfigCommand {
         return 1;
     }
 
-    /**
-     * Keys a reload must not flip under a running server: workers and the
-     * scheduler read them live, and their safe transitions are the runtime
-     * commands (audit D-02). A file edit of them takes effect at the next start.
-     */
+    /** Keys reload must not flip live; workers read them directly, so only runtime commands or restart change them. */
     record LifecycleKeys(boolean disabled, boolean enableRegionThreading, int regionWorkerCount) {
         static LifecycleKeys capture() {
             return new LifecycleKeys(FabroliaConfig.disabled, FabroliaConfig.enableRegionThreading,
@@ -354,7 +347,7 @@ public class ConfigCommand {
 
         /** Restores every key the reload changed; returns their names, or null. */
         String restoreChanged() {
-            java.util.ArrayList<String> kept = new java.util.ArrayList<>();
+            ArrayList<String> kept = new ArrayList<>();
             if (FabroliaConfig.disabled != disabled) kept.add("disabled=" + disabled);
             if (FabroliaConfig.enableRegionThreading != enableRegionThreading) {
                 kept.add("enableRegionThreading=" + enableRegionThreading);
@@ -392,8 +385,6 @@ public class ConfigCommand {
                 .append(Component.literal(prefix).withStyle(style -> style.withColor(ChatFormatting.RED)))
                 .append(Component.literal(error).withStyle(style -> style.withColor(ChatFormatting.RED)))
                 .append(Component.literal(suffix).withStyle(style -> style.withColor(ChatFormatting.RED)));
-        // A refused request is reported to its sender only, as a failure; it
-        // used to be broadcast to every operator as a success message.
         ctx.getSource().sendFailure(message);
     }
 }

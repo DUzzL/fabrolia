@@ -6,13 +6,9 @@ import java.util.List;
 import java.util.Objects;
 
 /**
- * Small synchronized backlog with a hard retention bound.
- *
- * <p>An overflow drops the old snapshot and keeps the newest value.  The
- * caller can use the {@code true} return from {@link #offer(Object)} to mark
- * its derived index invalid and rebuild it from the authoritative source.
- * Keeping the newest value closes the registration-vs-rebuild seam without
- * allowing a cold derived index to retain an unbounded number of values.
+ * Small synchronized backlog with a hard retention bound. Overflow drops older entries and keeps
+ * only the newest value (closing the registration-vs-rebuild seam) while returning {@code true} so
+ * callers can invalidate and rebuild their derived index.
  */
 final class BoundedPendingQueue<T> {
     private final int limit;
@@ -21,12 +17,10 @@ final class BoundedPendingQueue<T> {
     BoundedPendingQueue(int limit) {
         if (limit < 1) throw new IllegalArgumentException("limit must be positive");
         this.limit = limit;
-        this.queue = new ArrayDeque<>(Math.min(limit, 64));
+        queue = new ArrayDeque<>(Math.min(limit, 64));
     }
 
-    /**
-     * @return true when old backlog entries had to be discarded
-     */
+    /** Returns {@code true} if older entries were discarded on overflow. */
     synchronized boolean offer(T value) {
         Objects.requireNonNull(value, "value");
         boolean overflow = queue.size() >= limit;

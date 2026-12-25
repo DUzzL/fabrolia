@@ -9,27 +9,20 @@ import java.util.HashMap;
 import java.util.Map;
 
 /**
- * Tells a long wait between Main and an island from one that can never end.
- *
- * <p>Main may hold a monitor or lock of vanilla or of another mod while it waits for a claim. A unit that
- * waits for that lock, directly or through other threads, never gives its claim back. Every other unit
- * ends, however long it takes, as a long tick of vanilla does. The same holds the other way round for a
- * coordinator that parks until Main ran a call for it ({@link Watch}).
+ * Distinguishes a slow wait between Main and an island from a lock cycle (deadlock) where one side
+ * holds a monitor/lock that the other side waits for while holding or awaiting an island claim.
  */
 final class LockCircle {
 
     private LockCircle() {}
 
     /**
-     * Names a Fabrolia thread that waits for a lock the calling thread owns, and that lock, or returns
-     * null. One reading can meet a wait that is just ending: only the same answer twice, some time
-     * apart, proves a circle.
+     * Names a Fabrolia thread waiting on a lock held by the caller, or null (requires two spaced readings to prove).
      */
     static String throughCurrentThread() {
         return read(null).worker;
     }
 
-    /** What waits for a lock of the calling thread: a Fabrolia thread, and Main. Null for nothing. */
     private record Reading(String worker, String main) {
         private static final Reading NOTHING = new Reading(null, null);
     }
@@ -64,11 +57,7 @@ final class LockCircle {
         return null;
     }
 
-    /**
-     * One wait of a parked coordinator, which keeps the locks it holds. Tells it that Main, or a worker
-     * whose unit Main needs, waits for one of them. A reading stops all threads for a moment, so the
-     * watch takes the first after {@link #FIRST_NANOS} and then ever fewer.
-     */
+    /** Backoff watch for a parked coordinator; dumps threads starting after {@link #FIRST_NANOS} to detect cycles. */
     static final class Watch {
         static final long FIRST_NANOS = 10_000_000L;
         private static final long LONGEST_NANOS = 500_000_000L;
@@ -83,24 +72,21 @@ final class LockCircle {
             this(FIRST_NANOS);
         }
 
-        /** For a wait that is seldom part of a circle and often lasts longer than {@link #FIRST_NANOS}. */
         Watch(long firstNanos) {
             pause = firstNanos;
             due = System.nanoTime() + firstNanos;
         }
 
-        /** Proven by two readings; stays true. */
+        /** Proven by two consecutive readings; stays true. */
         boolean closed() {
             if (System.nanoTime() - due >= 0L && !main) look();
             return circle != null;
         }
 
-        /** The proven circle goes through Main itself. */
         boolean mainWaits() {
             return main;
         }
 
-        /** Who waits for which lock, once {@link #closed}. */
         String circle() {
             return circle;
         }

@@ -6,6 +6,9 @@ import com.mojang.brigadier.CommandDispatcher;
 import com.mojang.brigadier.builder.LiteralArgumentBuilder;
 import net.minecraft.ChatFormatting;
 import net.minecraft.commands.CommandSourceStack;
+import net.minecraft.commands.Commands;
+import net.minecraft.commands.arguments.FloatArgument;
+import net.minecraft.commands.arguments.LongArgument;
 import net.minecraft.network.chat.Component;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -31,21 +34,17 @@ public class FabroliaCommand {
     }
 
     /**
-     * Region-aware /tick extension (2026-07-14): brigadier merges same-name nodes, so this adds
-     * island scopes to vanilla's /tick. The merge keeps the requirement of a node that exists and
-     * drops ours, so ours belongs to the nodes only we add. Vanilla's /tick is for level 3, and so
-     * is the island form of it.
+     * Extends vanilla's /tick via Brigadier node merging. Merging keeps the existing node's
+     * requirement and drops ours, so the level-3 requirement sits on the new {@code island} nodes.
      */
     static void registerIslandTick(CommandDispatcher<CommandSourceStack> dispatcher) {
         Predicate<CommandSourceStack> allowed = PlatformPermission.require("command.regions.toggle", 3);
         dispatcher.register(literal("tick")
                 .then(literal("rate").then(literal("island").requires(allowed).then(literal("here")
-                        .then(net.minecraft.commands.Commands.argument("tps",
-                                net.minecraft.commands.arguments.FloatArgument.floatArg(0.1f, 10000f))
+                        .then(Commands.argument("tps", FloatArgument.floatArg(0.1f, 10000f))
                                 .executes(RegionCommand::tickRateIslandHere)))))
                 .then(literal("sprint").then(literal("island").requires(allowed).then(literal("here")
-                        .then(net.minecraft.commands.Commands.argument("ticks",
-                                net.minecraft.commands.arguments.LongArgument.longArg(1, 1000000))
+                        .then(Commands.argument("ticks", LongArgument.longArg(1, 1000000))
                                 .executes(RegionCommand::tickSprintIslandHere))))));
     }
 

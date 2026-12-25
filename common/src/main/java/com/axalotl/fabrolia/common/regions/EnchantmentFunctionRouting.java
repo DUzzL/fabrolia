@@ -19,47 +19,24 @@ import java.util.List;
 import java.util.Map;
 
 /**
- * Vanilla's enchantment {@code run_function} effect ({@code RunFunction.apply};
- * tick, post_attack, location_changed, hit_block and projectile_spawned slots)
- * executes its function synchronously inside the entity tick, exactly once, at
- * that point of the tick. On an island coordinator the function body therefore
- * runs on a region worker:
- * <ul>
- *   <li>a body the active plan proves owner-local runs right here, under its
- *       partition's ownership guards (the C3 path of
- *       {@code ServerFunctionManagerMixin.fabrolia$fenceFunction});</li>
- *   <li>any other body (fake-player scores, {@code say}, {@code tellraw @a},
- *       storage, foreign entities, ...) is handed to fenced Main as one routed
- *       island body: the coordinator parks at this exact point of the entity
- *       tick, Main runs the vanilla call under the all-island fence with this
- *       island's clock bound, and the tick continues with its result applied.
- *       This is the exclusive-coordinator pattern of
- *       {@link RaidOwnership#runFenced}.</li>
- * </ul>
- * Without that route the worker branch of the function fence fail-stopped on the
- * first island tick (no save). A worker that is not its island's exclusive
- * coordinator (a parallel entity helper, a global-lane region) cannot park for
- * Main, which then runs the function after this tick ({@link IslandMainCall}).
+ * Routes vanilla enchantment {@code run_function} effects ({@code RunFunction.apply}) on workers:
+ * owner-local functions run inline under their partition's ownership guards; others park the
+ * exclusive coordinator and run on fenced Main with the island's clock bound (or defer to
+ * {@link IslandMainCall} if the worker cannot park).
  */
 public final class EnchantmentFunctionRouting {
 
     private EnchantmentFunctionRouting() {}
 
-    /**
-     * @param execute vanilla's {@code ServerFunctionManager.execute(function, source)}
-     */
     public static void execute(ServerLevel level, ServerFunctionManager manager,
                                CommandFunction<CommandSourceStack> function, Runnable execute) {
         if (!(Thread.currentThread() instanceof RegionWorkerThread)
                 || IslandFunctionScope.current() != null) {
-            // Physical Main: the function fence quiesces (or reuses a held
-            // window). Inside an owner-local pass vanilla queues the call into
-            // the pass's ExecutionContext; the fence keeps its proof check.
+            // Main fences as usual; inside an owner-local pass vanilla queues into its ExecutionContext.
             execute.run();
             return;
         }
-        // The proof and an owner-local body share one read lease: a reload
-        // cannot replace the function between them. Never park under it.
+        // Proof and owner-local run share one read lease so reload cannot swap the function; never park inside it.
         boolean ranOwnerLocal = FunctionAnalyzer.withExactOwnerLocalProof(manager, function, proven -> {
             if (proven) execute.run();
             return proven;
@@ -67,8 +44,6 @@ public final class EnchantmentFunctionRouting {
         if (ranOwnerLocal) return;
         RegionizedServer runtime = RegionScheduler.forLevel(level);
         if (runtime == null || !runtime.asyncActive) {
-            // No autonomous islands on this level: unchanged vanilla call (the
-            // fence's worker branch decides).
             execute.run();
             return;
         }
@@ -83,11 +58,7 @@ public final class EnchantmentFunctionRouting {
         });
     }
 
-    /**
-     * Every {@code run_function} effect of {@code enchantments} (registry order):
-     * function id to its "enchantment slot" sites, for {@code /fabrolia functions plan}.
-     * Walks the effect lists, their conditional wrappers and {@code all_of} groups.
-     */
+    /** Maps each {@code run_function} target to its "enchantment slot" sites for {@code /fabrolia functions plan}. */
     public static Map<Identifier, List<String>> functionSites(
             Iterable<? extends Map.Entry<Identifier, Enchantment>> enchantments) {
         LinkedHashMap<Identifier, List<String>> out = new LinkedHashMap<>();

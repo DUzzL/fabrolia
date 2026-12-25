@@ -8,13 +8,7 @@ import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
-/**
- * Census persistence flip (task #21): a name-tag/pickup marks the mob
- * persistent — vanilla's scan would stop counting it the next tick; the
- * incremental census re-evaluates its ledgered contribution at the flip.
- * Dynamic custom-persistence overrides with no vanilla seam converge at the
- * 256-gt audit.
- */
+/** Re-evaluates a mob's census contribution when marked persistent; custom overrides converge at the 256-gt audit. */
 @Mixin(Mob.class)
 public abstract class MobPersistenceCensusMixin {
 

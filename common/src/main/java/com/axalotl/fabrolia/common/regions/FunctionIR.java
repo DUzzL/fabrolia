@@ -2,6 +2,7 @@ package com.axalotl.fabrolia.common.regions;
 
 import com.mojang.brigadier.context.CommandContext;
 import com.mojang.brigadier.context.ContextChain;
+import com.mojang.brigadier.context.ParsedArgument;
 import com.mojang.brigadier.context.ParsedCommandNode;
 import com.mojang.brigadier.tree.ArgumentCommandNode;
 import net.minecraft.commands.CommandSourceStack;
@@ -12,28 +13,23 @@ import net.minecraft.commands.functions.CommandFunction;
 import net.minecraft.commands.functions.PlainTextFunction;
 import net.minecraft.resources.Identifier;
 
+import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
+import java.util.function.ObjIntConsumer;
+import java.util.stream.IntStream;
 
 /**
- * Structural view of ONE function exactly as vanilla parsed it.
- *
- * <p>Built on the reload parse thread from the {@link CommandFunction} returned
- * by {@code CommandFunction.fromLines}: every entry of a {@link PlainTextFunction}
- * is a {@link BuildContexts.Unbound} whose {@link ContextChain} is walked stage
- * by stage. Each stage keeps its node names, the exact source text of every node
- * (taken from the parsed range, so selector options are the options of THIS
- * parse) and the typed argument value. Nothing here is re-parsed later: the
- * planner classifies these records and the executor runs the very same chains.
+ * Structural view of a vanilla-parsed {@link PlainTextFunction}, built on the reload parse thread
+ * by walking each entry's {@link ContextChain} stage by stage without re-parsing.
  */
 public final class FunctionIR {
 
     private FunctionIR() {}
 
-    /** One parsed node: literal name, or argument name + its exact text/value. */
     public record Node(String name, boolean literal, String text, Object value) {}
 
-    /** One ContextChain stage (a redirect modifier stage or the executable). */
     public record Stage(List<Node> nodes, boolean forked, boolean executable) {
         /** First literal, skipping the leading {@code execute} literal of stage 0. */
         public String head() {
@@ -57,7 +53,7 @@ public final class FunctionIR {
             return false;
         }
 
-        /** Literal names in order (without the leading {@code execute}). */
+        /** Literal names in order, skipping any leading {@code execute}. */
         public List<String> literals() {
             ArrayList<String> out = new ArrayList<>(nodes.size());
             for (Node n : nodes) {
@@ -67,20 +63,15 @@ public final class FunctionIR {
         }
     }
 
-    /** One command entry: its 1-based source line, text and stages. */
     public record Line(int sourceLine, String text, List<Stage> stages) {}
 
-    /**
-     * {@code macro} functions keep no lines: they are never analyzable. Their {@code text}, one entry per command, is
-     * good for hints only; it is empty for all others.
-     */
+    /** Macro functions have empty {@code lines} and keep joined raw command {@code text} for hints only. */
     public record Function(Identifier id, boolean macro, List<Line> lines, List<String> text) {
         public Function(Identifier id, boolean macro, List<Line> lines) {
             this(id, macro, lines, List.of());
         }
     }
 
-    /** The exact parsed chain of one plain-text entry. */
     @SuppressWarnings("unchecked")
     public static ContextChain<CommandSourceStack> chainOf(UnboundEntryAction<?> entry) {
         if (!(entry instanceof BuildContexts<?> contexts)) {
@@ -110,7 +101,7 @@ public final class FunctionIR {
         return new Line(sourceLine, entry.toString(), stagesOf(chainOf(entry)));
     }
 
-    /** The stages of one parsed chain, modifier stages first, the executable stage last. */
+    /** Modifier stages first, executable stage last. */
     public static List<Stage> stagesOf(ContextChain<CommandSourceStack> chain) {
         ArrayList<Stage> stages = new ArrayList<>(4);
         ContextChain<CommandSourceStack> c = chain;
@@ -124,8 +115,7 @@ public final class FunctionIR {
         return List.copyOf(stages);
     }
 
-    /** Brigadier keeps parsed arguments in a private map; a parser may store null. */
-    private static final java.lang.reflect.Field ARGUMENTS;
+    private static final Field ARGUMENTS;
 
     static {
         try {
@@ -137,10 +127,9 @@ public final class FunctionIR {
     }
 
     @SuppressWarnings("unchecked")
-    private static java.util.Map<String, com.mojang.brigadier.context.ParsedArgument<?, ?>> arguments(
-            CommandContext<?> ctx) {
+    private static Map<String, ParsedArgument<?, ?>> arguments(CommandContext<?> ctx) {
         try {
-            return (java.util.Map<String, com.mojang.brigadier.context.ParsedArgument<?, ?>>) ARGUMENTS.get(ctx);
+            return (Map<String, ParsedArgument<?, ?>>) ARGUMENTS.get(ctx);
         } catch (IllegalAccessException e) {
             throw new IllegalStateException("brigadier CommandContext.arguments not readable", e);
         }
@@ -150,7 +139,7 @@ public final class FunctionIR {
         List<ParsedCommandNode<CommandSourceStack>> parsed = ctx.getNodes();
         ArrayList<Node> nodes = new ArrayList<>(parsed.size());
         String input = ctx.getInput();
-        java.util.Map<String, com.mojang.brigadier.context.ParsedArgument<?, ?>> args = arguments(ctx);
+        Map<String, ParsedArgument<?, ?>> args = arguments(ctx);
         for (ParsedCommandNode<CommandSourceStack> p : parsed) {
             String name = p.getNode().getName();
             String text = p.getRange().get(input);
@@ -164,19 +153,14 @@ public final class FunctionIR {
         return new Stage(List.copyOf(nodes), ctx.isForked(), executable);
     }
 
-    /** 1-based source line of each command entry. */
     static int[] entryLineNumbers(List<String> sourceLines) {
-        java.util.stream.IntStream.Builder out = java.util.stream.IntStream.builder();
+        IntStream.Builder out = IntStream.builder();
         entries(sourceLines, (line, number) -> out.add(number));
         return out.build().toArray();
     }
 
-    /**
-     * Text and 1-based source line of each command entry, mirroring
-     * {@code CommandFunction.fromLines}: blank and {@code #} lines produce no
-     * entry; a trailing backslash joins the next line into the same entry.
-     */
-    private static void entries(List<String> sourceLines, java.util.function.ObjIntConsumer<String> entry) {
+    /** Mirrors {@code CommandFunction.fromLines}: skips blank/{@code #} lines and joins trailing backslashes. */
+    private static void entries(List<String> sourceLines, ObjIntConsumer<String> entry) {
         for (int i = 0; i < sourceLines.size(); i++) {
             int lineNumber = i + 1;
             String line = sourceLines.get(i).trim();
@@ -188,7 +172,6 @@ public final class FunctionIR {
         }
     }
 
-    /** Typed selector of an argument node, or null. */
     public static EntitySelector selectorOf(Node node) {
         return node != null && node.value() instanceof EntitySelector s ? s : null;
     }

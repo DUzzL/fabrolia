@@ -5,15 +5,10 @@ import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.Level;
 
 /**
- * Spatial authority of one serial island entity pass, after its region queues
- * have joined. A unit claim alone is insufficient: before that join, member
- * helpers can still run concurrently. This scope permits inline block effects
- * throughout the claimed island, including its write halo, only while that
- * exclusive phase is executing.
- *
- * <p>Keeping the complete vanilla block callback inline is essential. Deferring
- * just its setBlock while running wasExploded immediately leaves a TNT block
- * visible to a second explosion and primes it twice.
+ * Spatial authority of one serial island entity pass after its region queues have joined.
+ * A unit claim alone is insufficient while member helpers can still run concurrently; this scope
+ * permits inline block effects across the claimed island and its write halo (deferring setBlock
+ * while running callbacks like {@code wasExploded} would let a second explosion double-prime TNT).
  */
 public final class IslandEntityPhaseScope implements AutoCloseable {
     private final RegionWorkerThread worker;
@@ -25,12 +20,11 @@ public final class IslandEntityPhaseScope implements AutoCloseable {
     private final Region previousRegion;
     private boolean closed;
     private Region selectedRegion;
-    /** The unit's mode at queue dispatch, carried over even if its tail changes workers. */
+    /** Unit's mode at queue dispatch, carried over if its tail changes workers. */
     boolean parallelCalculations;
 
     private IslandEntityPhaseScope(RegionWorkerThread worker, RegionizedServer runtime,
-                                   IslandRegistry.PIsland island,
-                                   IslandEntityPhaseScope previous) {
+                                   IslandRegistry.PIsland island, IslandEntityPhaseScope previous) {
         this.worker = worker;
         this.runtime = runtime;
         this.island = island;
@@ -41,9 +35,8 @@ public final class IslandEntityPhaseScope implements AutoCloseable {
         this.selectedRegion = previous == null ? null : previous.selectedRegion;
     }
 
-    /** Enter only after the exact queue-only dispatch completed successfully. */
-    public static IslandEntityPhaseScope enter(RegionizedServer runtime,
-                                              IslandRegistry.PIsland island) {
+    /** Enter only after the queue-only dispatch completed successfully. */
+    public static IslandEntityPhaseScope enter(RegionizedServer runtime, IslandRegistry.PIsland island) {
         if (runtime == null || island == null) throw new NullPointerException();
         if (!(Thread.currentThread() instanceof RegionWorkerThread worker)) {
             throw new IllegalStateException("exclusive island entity phase entered off its worker");

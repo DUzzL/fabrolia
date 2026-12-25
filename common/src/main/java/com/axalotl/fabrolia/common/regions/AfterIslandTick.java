@@ -10,16 +10,10 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
- * Lets the work of another thread wait until the tick in which an island is now is over.
- *
- * <p>C2ME saves an unloaded chunk and takes it apart on the server thread, without the claim of the chunk's island
- * (vanilla's way takes it, see {@code ChunkMapMixin}). A tick that starts after the chunk left the full status does
- * not find it any more. But the tick that ran at that moment can still be in the middle of a hopper's transfer, if
- * the system stops its thread for a while, and the saved chunk would hold only one half of the transfer.
- *
- * <p>Nobody may depend on this wait. The island itself can ask for the same chunk again: then its tick ends the wait
- * ({@link #whileWaitingForChunk}). And the server thread can need the chunk for work that the island waits for; for
- * this there is the limit.
+ * Lets another thread wait until an island's current tick ends. C2ME unloads and saves chunks on the
+ * server thread without taking the island claim; waiting avoids saving a half-applied hopper transfer.
+ * Best-effort only: the island ends the wait if it requests a chunk ({@link #whileWaitingForChunk}),
+ * and the timeout bounds waiting when Main needs the chunk for work the island awaits.
  */
 public final class AfterIslandTick {
 

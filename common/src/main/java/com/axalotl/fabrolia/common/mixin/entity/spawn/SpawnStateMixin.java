@@ -1,21 +1,23 @@
 package com.axalotl.fabrolia.common.mixin.entity.spawn;
 
 import com.axalotl.fabrolia.api.fastutil.AtomicMobCategoryCounts;
+import com.axalotl.fabrolia.api.spawn.FabroliaLocalCapView;
 import com.axalotl.fabrolia.api.spawn.FabroliaSpawnStateView;
 import com.axalotl.fabrolia.common.ParallelProcessor;
+import com.axalotl.fabrolia.common.parallelised.utils.LocalCapPackReservation;
 import it.unimi.dsi.fastutil.objects.Object2IntMap;
 import it.unimi.dsi.fastutil.objects.Object2IntMaps;
 import it.unimi.dsi.fastutil.objects.Object2IntOpenHashMap;
 import net.minecraft.core.BlockPos;
+import net.minecraft.world.attribute.EnvironmentAttributes;
 import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.entity.Mob;
 import net.minecraft.world.entity.MobCategory;
 import net.minecraft.world.level.ChunkPos;
+import net.minecraft.world.level.Level;
 import net.minecraft.world.level.LocalMobCapCalculator;
 import net.minecraft.world.level.NaturalSpawner;
 import net.minecraft.world.level.PotentialCalculator;
-import net.minecraft.world.attribute.EnvironmentAttributes;
-import net.minecraft.world.level.Level;
 import net.minecraft.world.level.biome.MobSpawnSettings;
 import net.minecraft.world.level.chunk.ChunkAccess;
 import org.spongepowered.asm.mixin.Final;
@@ -39,26 +41,13 @@ public abstract class SpawnStateMixin implements FabroliaSpawnStateView {
     @Mutable @Shadow @Final private Object2IntOpenHashMap<MobCategory> mobCategoryCounts;
     @Mutable @Shadow @Final private Object2IntMap<MobCategory> unmodifiableMobCategoryCounts;
 
-
     @Shadow
     private boolean canSpawnForCategoryGlobal(MobCategory mobCategory) {
         throw new AssertionError("shadow");
     }
 
-    // The two overwritten methods are public although vanilla's are private: a mod's access
-    // widener may already have opened them, and an overwrite must not narrow the target again.
-
-    // The task-#32 per-candidate LOCAL-cap recheck used to live here
-    // (@Inject at canSpawn HEAD, cancellable). It bounded the parallel
-    // overshoot but STARVED farms sitting AT the cap: after the cap filled,
-    // every further candidate was rejected individually, degrading vanilla's
-    // complete-the-pack behaviour to a trickle (wither-skeleton farm report).
-    // Replaced by atomic pack RESERVATION at chunk-pass approval —
-    // NaturalSpawnerMixin.fabrolia$approveAndReservePack — which restores the
-    // sequential visibility the recheck was faking without rejecting any
-    // candidate inside an already-approved pack. canSpawn retains vanilla's
-    // potential-energy check, with invocation-owned spawn costs instead of a
-    // shared last-candidate memo.
+    // Both overwrites stay public so they never narrow an access-widened target.
+    // Global cap is tick-entry only and local cap is reserved per pack in NaturalSpawnerMixin.
 
     /**
      * @author Fabrolia
@@ -85,8 +74,7 @@ public abstract class SpawnStateMixin implements FabroliaSpawnStateView {
     public void afterSpawn(Mob mob, ChunkAccess chunk) {
         EntityType<?> type = mob.getType();
         BlockPos pos = mob.blockPosition();
-        // Re-read at the accepted position: a prior check may belong to another
-        // region, type or biome (and its BlockPos may itself have been mutable).
+        // Re-read at the accepted position: a prior check may belong to another region/type/biome.
         MobSpawnSettings.MobSpawnCost cost = mob.level().environmentAttributes()
                 .getValue(EnvironmentAttributes.NATURAL_MOB_SPAWNS, pos)
                 .getMobSpawnCost(type);
@@ -126,30 +114,18 @@ public abstract class SpawnStateMixin implements FabroliaSpawnStateView {
 
     @Override
     public int fabrolia$tryReserveLocalPack(MobCategory cat, long packedChunkPos) {
-        return ((com.axalotl.fabrolia.api.spawn.FabroliaLocalCapView) this.localMobCapCalculator)
-                .fabrolia$tryReservePack(packedChunkPos, cat.ordinal(),
-                        com.axalotl.fabrolia.common.parallelised.utils.LocalCapPackReservation.PACK_RESERVE);
+        return ((FabroliaLocalCapView) this.localMobCapCalculator)
+                .fabrolia$tryReservePack(packedChunkPos, cat.ordinal(), LocalCapPackReservation.PACK_RESERVE);
     }
 
     @Override
     public boolean fabrolia$serialLocalCap() {
-        return ((com.axalotl.fabrolia.api.spawn.FabroliaLocalCapView) this.localMobCapCalculator)
-                .fabrolia$serialLane();
+        return ((FabroliaLocalCapView) this.localMobCapCalculator).fabrolia$serialLane();
     }
 
     @Override
     public void fabrolia$releaseLocalPack(MobCategory cat, long packedChunkPos, int token) {
-        ((com.axalotl.fabrolia.api.spawn.FabroliaLocalCapView) this.localMobCapCalculator)
+        ((FabroliaLocalCapView) this.localMobCapCalculator)
                 .fabrolia$releasePack(packedChunkPos, cat.ordinal(), token);
     }
-
-    // Deliberately NO mid-tick global-cap bail in canSpawn. Vanilla evaluates the
-    // global cap ONCE per tick (getFilteredSpawningCategories) and lets the tick
-    // overshoot the cap as counts fill — that overshoot IS the burst-refill rate
-    // cap-saturated farms are tuned around. A previous HEAD inject here re-checked
-    // canSpawnForCategoryGlobal per position against the LIVE incrementing counts
-    // and clamped spawning exactly at the cap boundary — measurably slower than
-    // vanilla whenever the cap was the binding constraint, and only then, which
-    // read as an intermittent "mobcap saturation" bug (gold-farm report,
-    // removed 2026-07-07). Global-cap semantics belong to the tick-entry filter.
 }

@@ -36,7 +36,4 @@ public class MobMixin {
             original.call(slot, itemStack);
         }
     }
-    // setBodyArmorItem removed in MC 26.2 — equipment writes now flow through
-    // equipItemIfPossible/setItemSlotAndDropWhenKilled (both wrapped above). No
-    // standalone body-armor setter to wrap.
 }

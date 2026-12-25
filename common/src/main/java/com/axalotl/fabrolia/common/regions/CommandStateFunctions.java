@@ -4,6 +4,7 @@ import net.minecraft.resources.Identifier;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -13,64 +14,34 @@ import java.util.Map;
 import java.util.function.Function;
 
 /**
- * FIX11 step 3: the command-state verdict of a datapack function.
- *
- * <p>A function is command state when every line of it, and of every function it calls, has the
- * command-state grammar of {@link CommandState#parseLine}: fake-player scores, command storage, named
- * random sequences, {@code time query gametime}, conditions on those, {@code return} and plain
- * {@code function <id>} calls of command-state functions. Such a function touches nothing an island
- * owns, so Main runs it under the command-state write lock instead of the all-island fence
- * ({@link CommandState#tryMainFunction}).
- *
- * <p>Not command state (the function keeps the fence):
- * <ul>
- *   <li>a macro function, or a macro call ({@code function <id> {…}} / {@code … with …});</li>
- *   <li>a function tag call ({@code function #tag}): its members are not resolved here;</li>
- *   <li>any line that names a block: a Main function has no island whose blocks it may touch;</li>
- *   <li>a call of an unknown function or of a function that is not command state.</li>
- * </ul>
- * Recursion is allowed: the verdict is the greatest fixed point (a cycle of command-state lines is
- * command state).
- *
- * <p>Holders are checked again at run time ({@link CommandState#holderOwnable}): a literal holder
- * that is an online player's name writes a score that player's own island writes too.
+ * Computes whether a datapack function's entire call closure is pure command state
+ * ({@link CommandState#parseLine}, no macros, function tags, blocks, or unknown/non-state callees),
+ * so Main can run it under the command-state write lock ({@link CommandState#tryMainFunction}).
+ * Recursion is allowed (greatest fixed point); literal holders are rechecked against online players at runtime.
  */
 public final class CommandStateFunctions {
     private CommandStateFunctions() {}
 
-    /**
-     * The verdict of one function and the holders and storages of its whole call closure.
-     * {@code storageLines}: how many storage lines one run executes at most (each copies the
-     * storage compounds it names in the window; the window bounds that work at entry).
-     */
+    /** Function verdict plus its transitive holders, storages, and max executed storage lines. */
     public record Verdict(boolean ok, String[] holders, String[] storages, long storageLines, String reason) {
         static Verdict reject(String reason) {
             return new Verdict(false, new String[0], new String[0], 0L, reason);
         }
     }
 
-    /** Local facts of one function (its own lines only). */
     private record Local(String reason, List<String> holders, List<String> storages, List<String> calls,
                          int storageLines) {}
 
-    /** Saturation of {@link Verdict#storageLines}. */
     static final long STORAGE_LINES_CAP = 1L << 40;
 
     /**
-     * Most distinct holders plus storages one call closure may name. A larger closure is not command
-     * state (it keeps the fence): this bounds the planner's memory, since every member keeps its
-     * closure, and the run-time holder checks.
+     * Max distinct holders + storages in one closure; larger closures stay fenced to bound memory and runtime checks.
      */
     static final int CLOSURE_CAP = 512;
 
     /**
-     * Verdicts for {@code ids}. {@code irOf} returns null for an id without a parsed body; such a
-     * function (and every caller of it) is not command state.
-     *
-     * <p>No step recurses (a call chain of any depth gets a verdict on a small stack), and the
-     * work is linear in the call edges plus the closure sizes: the fixed point is a worklist over
-     * reverse call edges, and closures, the cycle flag and the storage line counts are computed
-     * once per strongly connected component of the call graph, callees first.
+     * Non-recursive worklist + Tarjan SCC computation of command-state verdicts for {@code ids}.
+     * Null {@code irOf} rejects that function and all callers.
      */
     public static Map<Identifier, Verdict> compute(Iterable<Identifier> ids,
                                                    Function<Identifier, FunctionIR.Function> irOf) {
@@ -248,7 +219,7 @@ public final class CommandStateFunctions {
                         comp.add(w);
                     } while (!w.equals(v));
                     // Discovery order inside the component.
-                    java.util.Collections.reverse(comp);
+                    Collections.reverse(comp);
                     members.add(comp);
                 }
                 if (!frames.isEmpty()) {

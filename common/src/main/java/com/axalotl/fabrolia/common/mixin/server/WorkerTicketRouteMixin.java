@@ -20,35 +20,10 @@ import org.spongepowered.asm.mixin.Unique;
 import java.util.concurrent.CompletableFuture;
 
 /**
- * Route worker-thread ticket writes to main (2026-08-15 ender-pearl chunk
- * loading incident).
- *
- * <p><b>Incident.</b> A thrown ender pearl ticks on whatever island worker
- * currently owns its chunk; once per {@code ENDER_PEARL} timeout (and on
- * every section crossing) its tick calls
- * {@code ServerChunkCache.addTicketWithRadius} — a raw write into
- * {@code TicketStorage}'s plain {@code Long2ObjectOpenHashMap}s. Main
- * iterates and rewrites those maps every tick (purgeStaleTickets /
- * consolidation), so a worker-side add racing a rehash is silently LOST —
- * on a busy server the pearl's renewals mostly never land, the ticket
- * expires, the pearl freezes mid-flight in an unloading chunk, and "the
- * pearl loads nothing" (operator report: game server; the quiet test stand
- * wins the race often enough to look healthy). This is the same hazard
- * class {@code PortalTicketMixin} already fixed for
- * {@code Entity.placePortalTicket}; the pearl path was simply never covered.
- *
- * <p><b>Fix.</b> Arbitrary workers re-invoke the ticket add on the dedicated
- * Main-only queue (same pattern as {@code PortalTicketMixin}: re-invocation,
- * not a captured {@code Operation}, so the wrap re-enters and runs inline on
- * Main). Region workers cannot poll that lane; allowing them to poll it would
- * make the re-entered wrapper publish itself forever.
- *
- * <p>The existing ticket-storage monitor and downstream compatibility owner
- * checks remain in force.
- *
- * <p>Debug logging of each deferral was removed (2026-08-18, operator
- * request — per-renewal lines flood a live server; the incident forensics now
- * live in {@code PearlTrace}'s anomaly-only expiry/freeze lines).
+ * Routes off-Main ticket mutations to the Main-only queue so worker writes do not race Main's
+ * {@code TicketStorage} iteration/rehash. Region workers must never poll that queue: the wrapper would
+ * publish itself again forever. Re-invocation runs inline on Main; {@link TicketsOnTheWay}
+ * preserves per-ticket ordering between deferred worker operations and Main's own calls.
  */
 @Mixin(ServerChunkCache.class)
 public abstract class WorkerTicketRouteMixin {
@@ -86,10 +61,7 @@ public abstract class WorkerTicketRouteMixin {
         RegionScheduler.enqueueGlobalMainOnly(this.fabrolia$onTheWay.handOver(key, () -> self.addTicket(ticket, pos)));
     }
 
-    /**
-     * Behind the ticket that the same tick added: a removal that ran at once left that ticket for good. On Main, too,
-     * it comes after what islands did to the ticket before ({@link TicketsOnTheWay}).
-     */
+    /** Ordered behind any pending worker ops for the same ticket ({@link TicketsOnTheWay}). */
     @WrapMethod(method = "removeTicketWithRadius")
     private void fabrolia$routeWorkerRadiusRemovalToMain(TicketType type, ChunkPos pos,
                                                          int radius, Operation<Void> original) {
@@ -104,13 +76,8 @@ public abstract class WorkerTicketRouteMixin {
                 () -> self.removeTicketWithRadius(type, pos, radius)));
     }
 
-    /**
-     * The ticket together with the load it starts. Vanilla calls this on the server thread
-     * only, but mods call it from a tick (Waystones: a warp plate, a warp portal or a bound
-     * scroll whose target is not loaded). It fetches the holder its own ticket creates; with
-     * the ticket still on its way to Main there was none, and the tick failed. The whole call
-     * goes to Main; the caller gets a future that completes with the one Main got.
-     */
+    /** Routes both ticket creation and its chunk load to Main together (the load needs the holder its ticket creates),
+     *  completing the returned future from Main. */
     @WrapMethod(method = "addTicketAndLoadWithRadius")
     private CompletableFuture<?> fabrolia$routeWorkerTicketLoadToMain(
             TicketType type, ChunkPos pos, int radius, Operation<CompletableFuture<?>> original) {

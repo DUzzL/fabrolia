@@ -9,15 +9,10 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * The work that a chunk's generation leaves for the moment when the chunk starts to tick
- * ({@code LevelChunk.postProcessGeneration}): its fluids flow for the first time, blocks take the shape of their
- * neighbours, and its block entities are created. Main does it between two ticks or while it waits for some
- * chunk. The work changes this chunk and the edge of the chunks around it, where an island may be ticking, and
- * neither the counters of a section nor the block entity map of a chunk stand two threads. So it runs under the
- * claim of the chunk's island.
- *
- * <p>Vanilla does the work before the chunk ticks and is sent. Main does not wait for an island that is in a tick:
- * then the work follows as soon as the tick is over, and the clients that have the chunk already get the changes.
+ * Runs {@code LevelChunk.postProcessGeneration} under the chunk's island claim because it mutates
+ * section counters and block-entity maps in this chunk and its neighbours. Unlike vanilla (which
+ * runs it before ticking and sending), Main never blocks on a ticking island: deferred work runs
+ * once the tick ends and sets {@code UPDATE_CLIENTS} so already-sent chunks update clients.
  */
 public final class ChunkPostProcessing {
 

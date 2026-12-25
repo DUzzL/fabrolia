@@ -21,23 +21,17 @@ import java.util.function.Consumer;
 import java.util.function.Supplier;
 
 /**
- * Serialises every server-side map transaction by its exact saved map. An
- * island player's own turn runs it in place, as vanilla does, when the pixel
- * pass reads only chunks that turn owns; otherwise the complete pixel
- * transaction, never a partially mutated map, moves to fenced Main.
+ * Serialises server-side map updates per {@link MapItemSavedData}. Island player turns run in place
+ * when every sampled chunk is owned and loaded; otherwise the whole transaction moves to fenced Main.
  */
 public final class MapItemUpdates {
     private MapItemUpdates() {}
 
-    /** The pixel pass this thread's island turn proved owned, while it runs. */
     private static final ThreadLocal<OwnedPass> OWNED_PIXEL_PASS = new ThreadLocal<>();
 
     /**
-     * Chunks a held map's pixel pass reads, captured when ownership was proved.
-     * Ownership keeps them from unloading during the turn, but a FULL-status
-     * demotion may still run on Main; answering such a miss from the capture
-     * keeps the worker from waiting on Main while it holds the map monitor,
-     * which Main itself takes for global-lane holders.
+     * Captured chunks for an owned pixel pass so a Main FULL-status demotion cannot stall the worker under the map
+     * monitor.
      */
     static final class OwnedPass {
         final ServerLevel level;

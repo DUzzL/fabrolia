@@ -21,13 +21,9 @@ public abstract class FabroliaLevelChunkWriteGenMixin implements FabroliaWriteGe
     @Unique private ChunkWriteEnqueueFence fabrolia$writeFence;
 
     /**
-     * Initialize in the one canonical constructor which every 26.2 overload
-     * delegates to.  In particular, the ServerLevel/ProtoChunk overload calls
-     * {@code markUnsaved} in its own body after this constructor returns, so a
-     * generic/bare constructor selector is too late unless it also reaches this
-     * exact root.  Never replace this with a merged field initializer or lazy
-     * accessor allocation: the final full-modpack export verifies constructor
-     * dominance directly.
+     * Initialize in the canonical constructor all overloads delegate to; the ProtoChunk
+     * overload calls {@code markUnsaved} right after delegating, so a merged field
+     * initializer or lazy init would be too late.
      */
     @Inject(method = "<init>(Lnet/minecraft/world/level/Level;"
             + "Lnet/minecraft/world/level/ChunkPos;"
@@ -86,37 +82,28 @@ public abstract class FabroliaLevelChunkWriteGenMixin implements FabroliaWriteGe
     @WrapMethod(method = "setBlockState(Lnet/minecraft/core/BlockPos;"
             + "Lnet/minecraft/world/level/block/state/BlockState;I)"
             + "Lnet/minecraft/world/level/block/state/BlockState;")
-    private BlockState fabrolia$fenceSetBlockState(BlockPos pos, BlockState state,
-                                                    int flags,
-                                                    Operation<BlockState> original) {
+    private BlockState fabrolia$fenceSetBlockState(
+            BlockPos pos, BlockState state, int flags, Operation<BlockState> original) {
         ChunkWriteEnqueueFence fence = fabrolia$writeFence();
         fence.markWriteStart();
         return original.call(pos, state, flags);
     }
 
-    @WrapMethod(method = "setBlockEntity("
-            + "Lnet/minecraft/world/level/block/entity/BlockEntity;)V")
-    private void fabrolia$fenceSetBlockEntity(BlockEntity blockEntity,
-                                               Operation<Void> original) {
+    @WrapMethod(method = "setBlockEntity(Lnet/minecraft/world/level/block/entity/BlockEntity;)V")
+    private void fabrolia$fenceSetBlockEntity(BlockEntity blockEntity, Operation<Void> original) {
         ChunkWriteEnqueueFence fence = fabrolia$writeFence();
         fence.markWriteStart();
         original.call(blockEntity);
     }
 
     @WrapMethod(method = "removeBlockEntity(Lnet/minecraft/core/BlockPos;)V")
-    private void fabrolia$fenceRemoveBlockEntity(BlockPos pos,
-                                                  Operation<Void> original) {
+    private void fabrolia$fenceRemoveBlockEntity(BlockPos pos, Operation<Void> original) {
         ChunkWriteEnqueueFence fence = fabrolia$writeFence();
         fence.markWriteStart();
         original.call(pos);
     }
 
-    /**
-     * Standard block-entity data changes reach LevelChunk through
-     * BlockEntity.setChanged -> Level.blockEntityChanged -> markUnsaved before
-     * their update packet is published. Cover that non-structural NBT writer in
-     * addition to set/removeBlockEntity.
-     */
+    /** Covers non-structural block-entity NBT changes (setChanged -> blockEntityChanged -> markUnsaved). */
     @WrapMethod(method = "markUnsaved()V")
     private void fabrolia$fenceMarkUnsaved(Operation<Void> original) {
         ChunkWriteEnqueueFence fence = fabrolia$writeFence();

@@ -10,16 +10,9 @@ import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 /**
- * Timer clock fix: the double-hit window is read and written by the attacker's
- * thread, not by the stand's own tick. {@code hurtServer} compares
- * {@code getGameTime()} with {@code lastHit} and stores the new time; a player
- * ticking on Main reads W there while the stand keeps its timers in its island's
- * clock. One hit from Main then left a W stamp in an island-time field, and the
- * next island hit saw a difference below the five-tick window and broke the
- * stand (raid farm A/B, 2026-11-18: island 21 ticks behind W, difference -1).
- * Move the stand's timers to the clock this thread reads first; the stand's next
- * own tick moves them back ({@code EntityTimerClockMixin}). The attacker owns the
- * stand for the hit, as for the write vanilla does here.
+ * Moves the stand's timers to the attacker's clock before {@code hurtServer} compares and
+ * stamps {@code lastHit} (e.g. a Main attacker hitting an island stand); the stand's next
+ * tick moves them back ({@code EntityTimerClockMixin}).
  */
 @Mixin(ArmorStand.class)
 public abstract class ArmorStandHitClockMixin {

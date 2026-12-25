@@ -1,40 +1,19 @@
 package com.axalotl.fabrolia.common.utils;
 
 import com.axalotl.fabrolia.api.spawn.FabroliaLocalCapView;
-import java.util.concurrent.atomic.AtomicInteger;
+import com.axalotl.fabrolia.common.regions.FailStops;
 import net.minecraft.server.level.ServerLevel;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import com.axalotl.fabrolia.common.regions.FailStops;
+
+import java.util.Objects;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
- * Pluggable provider for the LOCAL per-player mob cap ({@code LocalMobCapCalculator} —
- * {@code canSpawn} / {@code addMob} / the {@code playersNearChunk} resolution). Rustmi
- * registers a provider backed by an off-heap Send+Sync Rust arena (built once per level tick,
- * read / atomically incremented lock-free by the parallel spawn workers — no concurrent map on
- * the hot path, so the {@code getPlayersNear} computeIfAbsent race class cannot exist).
- *
- * <p>Symbiosis, mirror of {@link SensorCandidateBridge}: Fabrolia15 alone runs its Java
- * {@code LocalMobCapCalculator} (correct via the {@code Long2ObjectConcurrentHashMap}
- * computeIfAbsent overload fix). With Rustmi present + enabled, the local cap runs on the
- * Rust arena. The GLOBAL cap always stays in vanilla Java (ServerCore's mob-cap multiplier +
- * phantom-spawning's wrap keep applying). No provider or an explicit decline uses Java;
- * an exception after provider entry propagates through the current tick.
- *
- * <p>Provider contract (vanilla-exact):
- * <ul>
- *   <li>{@link Provider#buildArena} — build this tick's arena for {@code level} (reads its own
- *       players + per-category caps) and SEED the local counts from the {@code mobCount}
- *       initial mobs (packed {@code ChunkPos} + {@code MobCategory} ordinal, parallel arrays)
- *       exactly as vanilla createState's addMob replay would — one native pass instead of a
- *       per-entry FFI addMob replay on main (that replay was 4.1% of the server thread at 51
- *       players, xMDQKeDhXO 2026-07-02). Return a handle (&gt;0) or 0 to decline — the caller
- *       then runs its own Java replay;</li>
-     *   <li>{@link Provider#canSpawn} — vanilla {@code LocalMobCapCalculator.canSpawn}: 1 allowed,
-     *       0 capped/no-near-player, -1 provider failure (the current tick fails);</li>
- *   <li>{@link Provider#addMob} — vanilla {@code addMob}: local +1 to every near player;</li>
- *   <li>{@link Provider#free} — reclaim a handle (tick end).</li>
- * </ul>
+ * Pluggable native provider (Rustmi) for the local per-player mob cap ({@code LocalMobCapCalculator});
+ * the global cap stays in Java. Absent or declining providers fall back to Java; exceptions after
+ * provider entry propagate through the tick. Return conventions: {@code buildArena} returns &gt;0 or
+ * 0 to decline; {@code canSpawn}/{@code tryReservePack} return 1 allowed, 0 capped, -1 failure.
  */
 public final class LocalCapBridge {
 
@@ -47,40 +26,27 @@ public final class LocalCapBridge {
 
         void addMob(long handle, int categoryOrdinal, int chunkX, int chunkZ);
 
-        /** May run on the final reader thread after bounded retirement defers reclamation.
-         * Entered exactly once, with no active arena readers; failures are never retried. */
+        /** Called once with no active readers (possibly on the last reader thread); never retried. */
         void free(long handle);
 
-        /** Pack-reservation capability probe. While local-cap pack reservation
-         *  is enabled (default), an arena is only BUILT when this returns true —
-         *  a reservation-blind provider keeps the (fully reservation-capable)
-         *  Java path instead of silently reopening the parallel local-cap
-         *  window. Implementations must make {@link #tryReservePack} /
-         *  {@link #releasePack} atomic against concurrent canSpawn/addMob. */
+        /** Required true to build an arena while pack reservation is enabled. */
         default boolean supportsPackReservation() {
             return false;
         }
 
-        /** Atomic fused check+reserve, the native twin of
-         *  {@code LocalCapPackReservation.tryReserve}: ∃ near player with room
-         *  (vanilla canSpawn) ⇒ reserve {@code count} slots on EVERY near
-         *  player and return 1; no room ⇒ leave counts unchanged, return 0;
-         *  -1 = provider failure after arena entry (the current tick fails).
-         *  Unsupported providers must return {@code false} from
-         *  {@link #supportsPackReservation()} before any arena is built. */
+        /** Atomic check+reserve of {@code count} slots on every near player (1 ok, 0 full, -1 error). */
         default int tryReservePack(long handle, int categoryOrdinal, int chunkX, int chunkZ, int count) {
             return -1;
         }
 
-        /** Return an unconsumed reservation made by {@link #tryReservePack}
-         *  (−{@code count} on every near player of the chunk). */
+        /** Returns an unconsumed reservation from {@link #tryReservePack}. */
         default void releasePack(long handle, int categoryOrdinal, int chunkX, int chunkZ, int count) {
         }
     }
+
     /**
-     * One allocation and its creating provider. Closing and reader admission share
-     * one CAS word, so a reader which captured this object before detach either
-     * announces itself before close or refuses entry. No per-operation lease object.
+     * One native arena and its creating provider. Close and reader admission share one CAS word
+     * so readers either register before close or refuse entry without per-call lease objects.
      */
     public static final class Arena implements FabroliaLocalCapView.NativeArena {
         private static final int CLOSED = 1 << 31;
@@ -94,7 +60,7 @@ public final class LocalCapBridge {
         private volatile Throwable retirementPrimary;
 
         public Arena(Provider creator, long handle) {
-            this.creator = java.util.Objects.requireNonNull(creator);
+            this.creator = Objects.requireNonNull(creator);
             if (handle == 0L) throw new IllegalArgumentException("absent native arena");
             this.handle = handle;
         }

@@ -35,7 +35,6 @@ final class InfoText {
                 .append(Component.literal(title).withStyle(ChatFormatting.GOLD, ChatFormatting.BOLD)));
     }
 
-    /** A blank line, then the section name. */
     InfoText section(String name) {
         out.append(Component.literal("\n\n" + name).withStyle(ChatFormatting.YELLOW));
         return this;
@@ -47,7 +46,6 @@ final class InfoText {
         return this;
     }
 
-    /** A line whose key carries its own style (e.g. a dimension colour). */
     InfoText line(Component key, Component value) {
         out.append(Component.literal("\n" + INDENT)).append(key)
                 .append(Component.literal(": ").withStyle(ChatFormatting.GRAY))
@@ -60,19 +58,16 @@ final class InfoText {
         return this;
     }
 
-    /** A row's second line, indented under its first. */
     InfoText detail(Component content) {
         out.append(Component.literal("\n" + INDENT + "   ")).append(content);
         return this;
     }
 
-    /** A dark-grey explanation line. */
     InfoText note(String text) {
         out.append(Component.literal("\n" + INDENT + text).withStyle(ChatFormatting.DARK_GRAY));
         return this;
     }
 
-    /** "More: cmd · cmd" with each command clickable into the chat input. */
     InfoText more(String... commands) {
         out.append(Component.literal("\n\n" + INDENT + "More: ").withStyle(ChatFormatting.DARK_GRAY));
         for (int i = 0; i < commands.length; i++) {
@@ -86,8 +81,6 @@ final class InfoText {
         return out;
     }
 
-    // ---- values -------------------------------------------------------
-
     static MutableComponent text(String text, ChatFormatting... style) {
         return Component.literal(text).withStyle(style);
     }
@@ -96,7 +89,6 @@ final class InfoText {
         return on ? text("on", ChatFormatting.GREEN) : text("off", ChatFormatting.RED);
     }
 
-    /** Joins value parts with a grey " · ". */
     static MutableComponent join(Component... parts) {
         MutableComponent out = Component.empty();
         for (int i = 0; i < parts.length; i++) {
@@ -106,7 +98,6 @@ final class InfoText {
         return out;
     }
 
-    /** A command suggestion: click puts it into the chat input. */
     static MutableComponent command(String command) {
         return Component.literal(command).withStyle(style -> style
                 .withColor(ChatFormatting.AQUA)
@@ -119,13 +110,11 @@ final class InfoText {
                 new HoverEvent.ShowText(Component.literal(hover))));
     }
 
-    /** "19.8 TPS" coloured against the target; "measuring…" before the first sample. */
     static MutableComponent tps(double tps, double targetTps) {
         if (Double.isNaN(tps)) return text("measuring…", ChatFormatting.GRAY);
         return text(String.format(Locale.ROOT, "%.1f TPS", tps), tpsColor(tps, targetTps));
     }
 
-    /** "12.3 ms" coloured against the tick budget. */
     static MutableComponent mspt(double mspt, double budgetMs, String suffix) {
         return text(String.format(Locale.ROOT, "%.1f ms", mspt) + suffix, msptColor(mspt, budgetMs));
     }
@@ -160,7 +149,6 @@ final class InfoText {
         return count(n) + " " + (n == 1 ? one : many);
     }
 
-    /** "Overworld", "Nether", "End", or the identifier of a modded dimension. */
     static String dimension(ResourceKey<Level> dimension) {
         if (Level.OVERWORLD.equals(dimension)) return "Overworld";
         if (Level.NETHER.equals(dimension)) return "Nether";
@@ -168,7 +156,6 @@ final class InfoText {
         return dimension.identifier().toString();
     }
 
-    /** The HUD's dimension colours: Overworld green, Nether red, End purple. */
     static ChatFormatting dimensionColor(ResourceKey<Level> dimension) {
         return TpsHud.dimColor(dimension);
     }

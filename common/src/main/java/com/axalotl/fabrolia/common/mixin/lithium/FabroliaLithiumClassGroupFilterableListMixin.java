@@ -15,6 +15,7 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 import java.util.AbstractCollection;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.List;
 
 @Mixin(value = ClassInstanceMultiMap.class, priority = 1500)
@@ -40,7 +41,7 @@ public abstract class FabroliaLithiumClassGroupFilterableListMixin<T> extends Ab
 
     @Override
     public Collection<T> lithium$getAllOfGroupType(EntityClassGroup group) {
-        if (!fabrolia$applicable()) return java.util.Collections.emptyList();
+        if (!fabrolia$applicable()) return Collections.emptyList();
         return this.fabrolia$groups.getOrCreate(group, this, this.allInstances);
     }
 

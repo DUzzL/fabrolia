@@ -11,7 +11,7 @@ import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
-/** Design 11: a removed command block (broken or unloaded) leaves its level's coupling group. */
+/** A removed command block (broken or unloaded) leaves its level's coupling group. */
 @Mixin(BlockEntity.class)
 abstract class BlockEntityCouplingMixin {
     @Shadow protected Level level;

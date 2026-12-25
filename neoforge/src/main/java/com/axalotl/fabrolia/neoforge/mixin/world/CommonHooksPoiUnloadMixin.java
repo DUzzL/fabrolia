@@ -9,14 +9,8 @@ import net.neoforged.neoforge.common.CommonHooks;
 import org.spongepowered.asm.mixin.Mixin;
 
 /**
- * NeoForge unloads a chunk's POI column ({@code ChunkMap#scheduleUnload} →
- * {@code CommonHooks#onChunkUnload}: {@code flush}, then {@code SectionStorage#remove})
- * outside Fabrolia's POI column fence. A worker unpacking or mutating the same
- * column could then publish sections without their {@code loadedChunks} entry,
- * and the next load overwrote the live state from disk (lost tickets, a bed
- * handed out twice). Route the whole unload through the fence, as the C2ME
- * unload ({@code PoiUnloadGuardMixin}) already is; a conflicting unload stays
- * pending and its body, flush included, runs again later.
+ * Routes NeoForge's {@code CommonHooks#onChunkUnload} (POI flush + section removal)
+ * through Fabrolia's POI column fence so concurrent worker unpacking/mutation cannot race it.
  */
 @Mixin(CommonHooks.class)
 public abstract class CommonHooksPoiUnloadMixin {

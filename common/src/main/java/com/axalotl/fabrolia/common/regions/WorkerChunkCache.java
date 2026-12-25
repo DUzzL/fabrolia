@@ -1,45 +1,20 @@
 package com.axalotl.fabrolia.common.regions;
 
 import net.minecraft.world.level.ChunkPos;
+import net.minecraft.world.level.chunk.status.ChunkStatus;
 
 import java.util.Arrays;
 import java.util.concurrent.atomic.AtomicLongArray;
 
 /**
- * Region-worker equivalent of vanilla's main-thread last-chunk cache for
- * {@code ServerChunkCache.getChunk(x, z, FULL, load)}.
+ * Thread-confined per-{@link RegionWorkerThread} FULL-chunk cache bypassing C2ME's {@code shortcutGetChunk}
+ * locks/allocations, cleared after every worker step.
  *
- * <p>Off Main, C2ME's {@code shortcutGetChunk} answers every ready lookup with a
- * holder-map get, a holder monitor ({@code triggerDeferredLoad}), a second
- * monitor ({@code ItemHolder.getFutureForStatus0}) and two allocations. Its
- * answer for a holder whose SERVER_ACCESSIBLE future is complete is the
- * holder's current {@code ChunkState.chunk()}, which cannot change until
- * flowsched's {@code ItemHolder.setStatus} steps the holder down out of
- * SERVER_ACCESSIBLE ({@link #demotesFullShortcut}); the holder cannot leave the
- * map (FLAG_REMOVED, the only flag {@code isOpen} reads) before that step; and
- * the only skipped side effect, the deferred-load ticket, can only become due
- * again after {@code updateDeferredStatus}. That step and that method are
- * bracketed by {@link #beginTransition}/{@link #endTransition} on a
- * per-position stripe.
- *
- * <p>Exactness is a per-stripe seqlock. {@link #arm}, before the shortcut's
- * holder reads, reads {@code finished} then {@code started} and requires them
- * equal (no transition of the stripe in flight); that {@code started} value is
- * the entry's stamp, and {@link #capture} stores the shortcut's own answer at
- * its return. A hit requires {@code started} to still equal the stamp, i.e. no
- * transition began since before the answer was read. A transition that began is
- * therefore either invisible to the hit (the hit is ordered before it) or
- * invalidates the entry. Any thrown
- * transition leaves its stripe permanently in flight: arming is refused there,
- * never a stale answer. One lookup is armed at a time: a nested getChunk inside
- * the shortcut re-arms and disarms at its own return, so the outer one stores
- * nothing.
- *
- * <p>One instance per {@link RegionWorkerThread}, thread-confined, cleared after
- * every worker step so no unloaded chunk stays referenced. Only FULL requests
- * of plain worker bodies use it: datapack function partitions keep the
- * uncached path by policy.
- * Values are opaque here; the mixin stores LevelChunks.
+ * <p>Coherence uses a per-position stripe seqlock ({@link #beginTransition}/{@link #endTransition} around
+ * C2ME status demotions out of FULL and deferred-status updates). {@link #arm} snapshots {@code finished == started};
+ * {@link #lookup} requires {@code started} unchanged. Disabled inside datapack function scopes.
+ * A transition that throws stays in flight, so arm() refuses its stripe (never a stale answer); one lookup is
+ * armed at a time and a nested getChunk disarms it.
  */
 public final class WorkerChunkCache {
     private static final int SIDE_BITS = 3;
@@ -60,7 +35,7 @@ public final class WorkerChunkCache {
     private long armedKey;
     private long armedStamp;
 
-    /** The calling worker's cache, or null when the uncached path must run. */
+    /** Calling worker's cache, or null when the uncached path must run. */
     public static WorkerChunkCache forCurrentThread() {
         if (!(Thread.currentThread() instanceof RegionWorkerThread worker)) return null;
         WorkerChunkCache cache = worker.chunkCache;
@@ -71,29 +46,19 @@ public final class WorkerChunkCache {
         return cache;
     }
 
-    /** A C2ME holder status change or deferred-status update starts at {@code chunkPos}. */
     public static void beginTransition(long chunkPos) {
         TRANSITIONS.getAndIncrement(stripe(chunkPos) << 1);
     }
 
-    /** The transition {@link #beginTransition} announced has completed. */
     public static void endTransition(long chunkPos) {
         TRANSITIONS.getAndIncrement((stripe(chunkPos) << 1) + 1);
     }
 
-    /**
-     * Whether a flowsched {@code setStatus(newStatus)} is the one demotion that
-     * can invalidate a shortcut answer. setStatus moves exactly one step; a
-     * downgrade from {@code old} resets only futures at indices {@code >= old},
-     * so the completed future C2ME's FULL shortcut reads (the status
-     * {@code NewChunkStatus.fromVanillaStatus(FULL)}) is reset only by the step
-     * down to its predecessor. Leaving the holder map requires that step too.
-     */
+    /** True iff {@code newStatus} is the single-step demotion out of C2ME's FULL status. */
     public static boolean demotesFullShortcut(Object newStatus) {
         return newStatus == C2meFullStatus.PREVIOUS;
     }
 
-    /** Resolved on the first status change, when C2ME's statuses exist. */
     private static final class C2meFullStatus {
         static final Object PREVIOUS = resolve();
 
@@ -104,15 +69,12 @@ public final class WorkerChunkCache {
                         "com.ishland.c2me.rewrites.chunksystem.common.NewChunkStatus", true, loader);
                 Class<?> itemStatus = Class.forName(
                         "com.ishland.flowsched.scheduler.ItemStatus", true, loader);
-                Object full = newStatus.getMethod("fromVanillaStatus",
-                                net.minecraft.world.level.chunk.status.ChunkStatus.class)
-                        .invoke(null, net.minecraft.world.level.chunk.status.ChunkStatus.FULL);
+                Object full = newStatus.getMethod("fromVanillaStatus", ChunkStatus.class)
+                        .invoke(null, ChunkStatus.FULL);
                 Object previous = itemStatus.getMethod("getPrev").invoke(full);
                 if (previous == null) throw new IllegalStateException("C2ME FULL status has no predecessor");
                 return previous;
             } catch (ReflectiveOperationException | RuntimeException e) {
-                // Brackets cannot be decided: fail-stop instead of letting C2ME
-                // mark every holder that changes status broken.
                 Throwable winner = RegionScheduler.publishFatalAndSelectWinner(
                         new IllegalStateException("C2ME chunk-status surface changed", e));
                 throw winner instanceof RuntimeException r ? r : new IllegalStateException(winner);
@@ -120,7 +82,6 @@ public final class WorkerChunkCache {
         }
     }
 
-    /** The cached answer for {@code (source, x, z)}, or null. */
     public Object lookup(Object source, int x, int z) {
         int slot = slot(x, z);
         Object value = values[slot];
@@ -135,7 +96,6 @@ public final class WorkerChunkCache {
         return value;
     }
 
-    /** Before an uncached lookup: remember whether its answer may be stored. */
     public void arm(Object source, int x, int z) {
         long key = ChunkPos.pack(x, z);
         int base = stripe(key) << 1;
@@ -150,16 +110,11 @@ public final class WorkerChunkCache {
         armedStamp = started;
     }
 
-    /** The C2ME shortcut armed for {@code (source, x, z)} returned; {@code value}
-     *  is its answer, or null when it declined. Always disarms. */
     public void capture(Object source, int x, int z, Object value) {
         Object armed = armedSource;
         armedSource = null;
         if (armed != source || value == null) return;
         long key = ChunkPos.pack(x, z);
-        // Exactness rests on the arm-time stamp alone (lookup compares it with
-        // the current count, which only grows); this re-read just keeps a
-        // dead entry from evicting a live one.
         if (armedKey != key || TRANSITIONS.get(stripe(key) << 1) != armedStamp) return;
         int slot = slot(x, z);
         sources[slot] = source;
@@ -169,7 +124,6 @@ public final class WorkerChunkCache {
         populated = true;
     }
 
-    /** Worker step boundary: drop every entry and any armed lookup. */
     public void clear() {
         armedSource = null;
         if (!populated) return;

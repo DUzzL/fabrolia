@@ -11,11 +11,7 @@ import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
-/**
- * Timer clock fix (2026-11-01, {@link TimerClocks}): {@code lastRingTimestamp}
- * (not saved) follows the clock of {@code updateEntities}, its only reader and
- * writer, so the 60-tick nearby-entity refresh is measured in one clock.
- */
+/** Keeps {@code lastRingTimestamp} (unsaved) on {@code updateEntities}'s clock ({@link TimerClocks}). */
 @Mixin(BellBlockEntity.class)
 public abstract class BellBlockEntityTimerClockMixin implements TimerClocks.Stamped {
 

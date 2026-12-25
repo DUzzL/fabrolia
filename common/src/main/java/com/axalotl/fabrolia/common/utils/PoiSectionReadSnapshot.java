@@ -15,19 +15,9 @@ import java.util.Objects;
 import java.util.Set;
 
 /**
- * One immutable structural view of a {@code PoiSection}.
- *
- * <p>The live vanilla indexes are copied together while holding the section's
- * mutation monitor. The resulting object is then published through one
- * volatile field and is never mutated again. Readers therefore never touch a
- * live {@code HashMap}, {@code HashSet}, or {@code Short2ObjectOpenHashMap},
- * never take the section monitor, and never run caller predicates while a
- * writer lock is held.
- *
- * <p>{@link PoiRecord} instances themselves are deliberately not cloned. Their
- * ticket count is mutable state with its own stripe discipline; every vanilla
- * POI view also exposes those exact record objects. This snapshot freezes only
- * section membership, lookup, encounter order, and validity.
+ * Immutable structural view of a {@code PoiSection}, captured under the section monitor and
+ * published via a volatile field so readers never lock. {@link PoiRecord} instances are shared
+ * (not cloned) to match vanilla views; their ticket counts are guarded by {@link PoiStripes}.
  */
 public final class PoiSectionReadSnapshot {
 

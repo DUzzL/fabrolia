@@ -5,6 +5,7 @@ import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.damagesource.DamageSource;
+import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.vehicle.boat.AbstractChestBoat;
 import net.minecraft.world.entity.vehicle.minecart.AbstractMinecartContainer;
 import org.spongepowered.asm.mixin.Mixin;
@@ -20,8 +21,7 @@ public abstract class ContainerVehiclePortalReservationMixin {
     }
 
     @WrapMethod(method = "remove")
-    private void fabrolia$guardPortalRemovalDrops(net.minecraft.world.entity.Entity.RemovalReason reason,
-                                                  Operation<Void> original) {
+    private void fabrolia$guardPortalRemovalDrops(Entity.RemovalReason reason, Operation<Void> original) {
         if (reason.shouldDestroy() && NetherPortalTransfers.isSourceMutationBlocked(this)) return;
         original.call(reason);
     }

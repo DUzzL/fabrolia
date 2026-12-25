@@ -20,53 +20,16 @@ import org.spongepowered.asm.mixin.injection.At;
 import java.util.List;
 
 /**
- * Vault state-machine timestamps must live on the CONSUMER's clock
- * (2026-08-07 trial-chambers vault stall).
- *
- * <p>Vanilla's vault state machine is clock-driven:
- * {@code VaultBlockEntity$Server.unlock} (the key click) stamps
- * {@code VaultServerData.pauseStateUpdatingUntil(level.getGameTime() + 14)}
- * and the block-entity tick gates every state transition on
- * {@code getGameTime() >= stateUpdatingResumesAt}. Under async islands the
- * click runs on MAIN (player interaction handlers are main-owned and claim
- * the target island — PlayerInteractionOwnerMixin), where the redirected
- * {@code getGameTime()} answers the WALL clock, while the vault's block
- * entity ticks on the island worker reading that island's logical clock L.
- * A lagging island (L ≪ W) then reads the stamped resume time as far in the
- * future and the vault sits in UNLOCKING until L catches up — a visible
- * delay normally, a PERMANENT stall under sustained lag. (The eject-cadence
- * stamps inside {@code VaultState.tickAndGetNext} run on the island worker
- * and are self-consistent; only the click path crosses clocks.)
- *
- * <p>Two complementary rules, both vanilla-exact for every healthy stamp:
- *
- * <ol>
- *   <li><b>Stamp on the owner's clock.</b> {@link #fabrolia$unlockStampOnOwnerClock}
- *       resolves the vault chunk's owning island and stamps its L — the same
- *       "the island IS the level from its own clock's perspective" mapping
- *       the scheduled-tick domains use. Resolution is by CHUNK, not by the
- *       caller's context, so a worker-bound interaction (regional player
- *       ticks) landing on a different island's vault is still stamped
- *       correctly. Global-lane chunks / sync mode / async-off keep the
- *       vanilla wall value bit-for-bit.</li>
- *   <li><b>Heal corrupt deadlines at the only read site.</b>
- *       {@link #fabrolia$clampCrossClockDeadline}: the largest legal pause
- *       this state machine ever stamps is 20 ticks (14 unlock, 20 eject —
- *       verified against the 26.2 bytecode constants), so a deadline more
- *       than 20 ahead of the CONSUMING clock is provably cross-clock
- *       corruption: a pre-fix wall-stamped value persisted to NBT, or an
- *       island merge/absorb handing the vault to an island with an older L.
- *       Vanilla's own bias is toward acting (a vanilla vault can never
- *       legitimately wait longer), so the deadline is treated as due. A
- *       healthy same-domain stamp is always ≤ now+20 and passes through
- *       unchanged.</li>
- * </ol>
+ * Keeps a vault's deadlines on the clock that reads them. The key click runs on Main and stamps the wall clock, but
+ * the vault's block entity compares the stamp with its island's own time: on a lagging island the vault would stay
+ * in UNLOCKING until the island catches up. The stamp therefore uses the clock of the island that owns the chunk
+ * (looked up by chunk, not by caller). A deadline further ahead than vanilla ever stamps comes from another clock
+ * (an old save, a merge into an island with an older clock) and counts as due.
  */
 @Mixin(VaultBlockEntity.Server.class)
 public abstract class VaultServerClockMixin {
 
-    /** The largest legal relative pause in the vault state machine (26.2:
-     *  14-tick unlock delay, 20-tick eject cadence). */
+    /** The longest pause vanilla stamps: 14 ticks after the unlock, 20 between two ejected items. */
     private static final long MAX_LEGAL_PAUSE = 20L;
 
     @WrapOperation(method = "unlock", at = @At(value = "INVOKE",
@@ -94,9 +57,6 @@ public abstract class VaultServerClockMixin {
                                                          VaultConfig config, VaultServerData serverData,
                                                          VaultSharedData sharedData) {
         long deadline = original.call(data);
-        // level.getGameTime() here is the CONSUMING clock (island L on the
-        // owning worker, wall on main / in sync mode) — exactly the clock the
-        // comparison below in tick() evaluates against.
         if (deadline - level.getGameTime() > MAX_LEGAL_PAUSE) {
             return level.getGameTime();
         }

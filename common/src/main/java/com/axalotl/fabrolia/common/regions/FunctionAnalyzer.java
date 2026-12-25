@@ -13,6 +13,7 @@ import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.ServerFunctionLibrary;
 import net.minecraft.server.ServerFunctionManager;
+import net.minecraft.world.item.enchantment.Enchantment;
 import net.minecraft.world.level.storage.loot.predicates.LootItemCondition;
 
 import java.util.ArrayList;
@@ -30,21 +31,11 @@ import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 
 /**
- * A8 Phase 3 source analysis and its reload transaction.
- *
- * <p>Analysis produced by a candidate {@code ServerFunctionLibrary} is never
- * published by parse threads. It is accumulated in a reload-local
- * {@link ReloadStage}, sealed to an immutable {@link Prepared} snapshot only
- * after vanilla successfully applies that library, and activated together
- * with {@link ServerFunctionManager}'s exact library replacement. A failed or
- * abandoned reload therefore cannot leak metadata into the live generation.
- *
- * <p>Each staged function carries its {@link FunctionIR} (the exact vanilla
- * parse). At activation the {@link FunctionPlanner} resolves the call-graph
- * closure against that generation's tags, predicates and advancement rewards;
- * the resulting {@link FunctionPlan} is published with the library under the
- * same write lock. The IR is planner input only: building the plan consumes
- * it, so the live generation retains analyses and the plan, not the parse.
+ * Function source analysis and reload transaction. Candidate-library analyses accumulate in a
+ * reload-local {@link ReloadStage}, seal into an immutable {@link Prepared} snapshot after vanilla
+ * applies the library, and activate with {@link FunctionPlan} under the same write lock as
+ * {@link ServerFunctionManager}'s library swap so failed reloads never leak metadata. Building the
+ * plan consumes the staged {@link FunctionIR}.
  */
 public final class FunctionAnalyzer {
 
@@ -52,44 +43,30 @@ public final class FunctionAnalyzer {
 
     public enum Kind { PURE_LOCAL_REL, PURE_LOCAL_ABS, ROUTED }
 
-    /** Result of resolving an id against the exact live function object. */
-    public enum Exactness {
-        EXACT,
-        ABSENT,
-        STALE
-    }
+    public enum Exactness { EXACT, ABSENT, STALE }
 
-    /** minX..maxZ are meaningful only for PURE_LOCAL_ABS. */
-    public record Analysis(Kind kind, int maxRelRadius,
-                           int minX, int minZ, int maxX, int maxZ) {}
+    /** {@code minX..maxZ} are meaningful only for {@code PURE_LOCAL_ABS}. */
+    public record Analysis(Kind kind, int maxRelRadius, int minX, int minZ, int maxX, int maxZ) {}
 
-    /** Callback runs while the fair live-generation read lock is held. */
+    /** Runs while the fair live-generation read lock is held. */
     @FunctionalInterface
     public interface ExactAnalysisAction<T> {
         T run(Exactness exactness, Analysis analysis);
     }
 
-    private record Staged(CommandFunction<?> function,
-                          Analysis analysis,
-                          FunctionIR.Function ir) {}
+    private record Staged(CommandFunction<?> function, Analysis analysis, FunctionIR.Function ir) {}
 
-    private record ActiveEntry(CommandFunction<CommandSourceStack> function,
-                               Analysis analysis) {}
+    private record ActiveEntry(CommandFunction<CommandSourceStack> function, Analysis analysis) {}
 
-    /** One exact candidate-library transaction; parse tasks write concurrently. */
+    /** Reload-local staging table written concurrently by parse tasks. */
     public static final class ReloadStage {
-        private final ConcurrentHashMap<Identifier, Staged> analyzed =
-                new ConcurrentHashMap<>();
+        private final ConcurrentHashMap<Identifier, Staged> analyzed = new ConcurrentHashMap<>();
         private final AtomicReference<Throwable> firstFailure = new AtomicReference<>();
 
         private ReloadStage() {}
     }
 
-    /**
-     * Immutable, allocation-complete snapshot attached to one candidate library,
-     * plus the planner input ({@link FunctionIR}) that exactly one
-     * {@link #plan(Prepared, ServerFunctionLibrary, MinecraftServer)} consumes.
-     */
+    /** Immutable snapshot attached to one candidate library, plus one-shot {@link FunctionIR} for planning. */
     public static final class Prepared {
         private final Map<Identifier, ActiveEntry> entries;
         private Map<Identifier, FunctionIR.Function> irs;
@@ -99,7 +76,6 @@ public final class FunctionAnalyzer {
             this.irs = irs;
         }
 
-        /** Hand the IR to the one plan of this generation; a second plan is a wiring bug. */
         private synchronized Map<Identifier, FunctionIR.Function> takeIrs() {
             Map<Identifier, FunctionIR.Function> taken = irs;
             if (taken == null) {
@@ -112,12 +88,10 @@ public final class FunctionAnalyzer {
 
     private static final Prepared EMPTY = new Prepared(Map.of(), Map.of());
 
-    /** Queued reload writers must not be starved by later local-function readers. */
-    private static final ReentrantReadWriteLock LIVE_GENERATION =
-            new ReentrantReadWriteLock(true);
+    /** Fair so queued reload writers are not starved by local-function readers. */
+    private static final ReentrantReadWriteLock LIVE_GENERATION = new ReentrantReadWriteLock(true);
 
-    private static final ScopedValue<ReloadStage> CURRENT_RELOAD =
-            ScopedValue.newInstance();
+    private static final ScopedValue<ReloadStage> CURRENT_RELOAD = ScopedValue.newInstance();
 
     private static volatile Prepared ACTIVE = EMPTY;
     private static volatile FunctionPlan PLAN = FunctionPlan.EMPTY;
@@ -130,35 +104,26 @@ public final class FunctionAnalyzer {
         return EMPTY;
     }
 
-    /** Structurally binds compiler registration to the exact candidate library. */
     public static <T, X extends Throwable> T withReloadStage(
             ReloadStage stage, ScopedValue.CallableOp<? extends T, X> body) throws X {
-        return ScopedValue.where(CURRENT_RELOAD, Objects.requireNonNull(stage, "stage"))
-                .call(body);
+        return ScopedValue.where(CURRENT_RELOAD, Objects.requireNonNull(stage, "stage")).call(body);
     }
 
-    /**
-     * Bind every task accepted by a reload's preparation executor to that
-     * reload's exact stage. Concurrent reloads therefore cannot exchange
-     * compiler metadata through a mutable listener field.
-     */
+    /** Binds reload preparation tasks to their exact stage so concurrent reloads stay isolated. */
     public static Executor scopedReloadExecutor(ReloadStage stage, Executor executor) {
         ReloadStage exactStage = Objects.requireNonNull(stage, "stage");
         Executor delegate = Objects.requireNonNull(executor, "executor");
-        return task -> delegate.execute(() ->
-                ScopedValue.where(CURRENT_RELOAD, exactStage).run(task));
+        return task -> delegate.execute(() -> ScopedValue.where(CURRENT_RELOAD, exactStage).run(task));
     }
 
-    /** The exact reload stage inherited by the current preparation task. */
     public static ReloadStage currentReloadStage() {
         if (!CURRENT_RELOAD.isBound()) {
-            throw new IllegalStateException(
-                    "function parse escaped its reload preparation scope");
+            throw new IllegalStateException("function parse escaped its reload preparation scope");
         }
         return CURRENT_RELOAD.get();
     }
 
-    /** Called only after vanilla {@code CommandFunction.fromLines} returned. */
+    /** Called only after vanilla {@code CommandFunction.fromLines} returns. */
     public static void analyzeInto(ReloadStage stage, Identifier id,
                                    CommandFunction<?> function, List<String> lines) {
         Objects.requireNonNull(stage, "stage");
@@ -169,26 +134,16 @@ public final class FunctionAnalyzer {
         stage.analyzed.put(id, new Staged(function, analysis, ir));
     }
 
-    /**
-     * Preserve the exact analyzer failure across vanilla's per-function load
-     * handler. The parse invocation rethrows the same object; seal() later
-     * rethrows the recorded winner at listener scope, so it cannot become a
-     * silently omitted function.
-     */
+    /** Record the first analyzer failure so {@link #seal} rethrows it instead of omitting the function. */
     public static void recordFailure(ReloadStage stage, Throwable failure) {
         Objects.requireNonNull(stage, "stage");
         Objects.requireNonNull(failure, "failure");
         stage.firstFailure.compareAndSet(null, failure);
     }
 
-    /**
-     * Seal only functions present by exact identity in vanilla's successfully
-     * applied candidate map. Parse-failure and superseded-return entries are
-     * conservatively discarded.
-     */
-    public static Prepared seal(
-            ReloadStage stage,
-            Map<Identifier, CommandFunction<CommandSourceStack>> functions) {
+    /** Seals only functions matching vanilla's applied candidate map by reference identity. */
+    public static Prepared seal(ReloadStage stage,
+                                Map<Identifier, CommandFunction<CommandSourceStack>> functions) {
         Objects.requireNonNull(stage, "stage");
         Objects.requireNonNull(functions, "functions");
         Throwable failure = stage.firstFailure.get();
@@ -208,17 +163,13 @@ public final class FunctionAnalyzer {
     }
 
     /**
-     * Resolve the per-tick plan of {@code prepared} against the generation it
-     * will be activated with: {@code library}'s tags and {@code server}'s
-     * reloadable registries/advancements (already swapped to the same reload
-     * when vanilla calls {@code replaceLibrary}). Runs before the write lock.
+     * Builds the generation's {@link FunctionPlan} against the already-swapped reloadable registries; runs before the
+     * write lock.
      */
-    public static FunctionPlan plan(Prepared prepared, ServerFunctionLibrary library,
-                                    MinecraftServer server) {
+    public static FunctionPlan plan(Prepared prepared, ServerFunctionLibrary library, MinecraftServer server) {
         return FunctionPlanner.build(new LibrarySources(prepared, prepared.takeIrs(), library, server));
     }
 
-    /** Initial-boot activation; no function body may observe a partial map. */
     public static void activateInitial(Prepared prepared, FunctionPlan plan) {
         Prepared next = Objects.requireNonNull(prepared, "prepared");
         FunctionPlan nextPlan = Objects.requireNonNull(plan, "plan");
@@ -232,13 +183,8 @@ public final class FunctionAnalyzer {
         }
     }
 
-    /**
-     * Live reload commit. All fallible allocation and analysis completed
-     * before this call. Under the write lock vanilla replaces its library
-     * exactly once, then activation is two volatile reference assignments.
-     */
-    public static void replaceAndActivate(Prepared prepared, FunctionPlan plan,
-                                          Runnable vanillaReplace) {
+    /** Live reload commit: swaps vanilla's library and publishes {@code ACTIVE}/{@code PLAN} under one write lock. */
+    public static void replaceAndActivate(Prepared prepared, FunctionPlan plan, Runnable vanillaReplace) {
         Prepared next = Objects.requireNonNull(prepared, "prepared");
         FunctionPlan nextPlan = Objects.requireNonNull(plan, "plan");
         Runnable replace = Objects.requireNonNull(vanillaReplace, "vanillaReplace");
@@ -253,12 +199,10 @@ public final class FunctionAnalyzer {
         }
     }
 
-    /** The active plan (lock-free; identity changes exactly at activation). */
     public static FunctionPlan plan() {
         return PLAN;
     }
 
-    /** Callback runs while the fair live-generation read lock is held. */
     @FunctionalInterface
     public interface ExactProofAction<T> {
         T run(boolean proven);
@@ -269,10 +213,7 @@ public final class FunctionAnalyzer {
     }
 
     /**
-     * C3: {@code function} is the manager's current object for its id and the
-     * active plan proves its whole closure owner-local. The callback (which
-     * runs the body when proven) holds the read lease, so a reload cannot swap
-     * the library between proof and execution.
+     * Checks owner-local proof and runs {@code action} under one read lease so reload cannot swap the library mid-body.
      */
     public static <T> T withExactOwnerLocalProof(ServerFunctionManager manager,
                                                  CommandFunction<CommandSourceStack> function,
@@ -288,13 +229,9 @@ public final class FunctionAnalyzer {
         }
     }
 
-    /**
-     * Resolve and consume an analysis under one read lease. A caller that uses
-     * the proof to enter a local body must do that inside the callback.
-     */
-    public static <T> T withExactCurrentAnalysis(
-            ServerFunctionManager manager, Identifier id,
-            ExactAnalysisAction<T> action) {
+    /** Resolves and consumes an analysis under one read lease; local execution must happen inside {@code action}. */
+    public static <T> T withExactCurrentAnalysis(ServerFunctionManager manager, Identifier id,
+                                                 ExactAnalysisAction<T> action) {
         Objects.requireNonNull(manager, "manager");
         Objects.requireNonNull(id, "id");
         Objects.requireNonNull(action, "action");
@@ -315,7 +252,7 @@ public final class FunctionAnalyzer {
         }
     }
 
-    /** Compatibility read; routing code must use withExactCurrentAnalysis(). */
+    /** Test/compatibility read; routing code must use {@link #withExactCurrentAnalysis}. */
     public static Analysis analysisOf(Identifier id) {
         Lock read = LIVE_GENERATION.readLock();
         read.lock();
@@ -337,7 +274,7 @@ public final class FunctionAnalyzer {
         }
     }
 
-    /** Clearing is conservative: every function returns to the fenced path. */
+    /** Conservative reset: every function falls back to the fenced path. */
     public static void clear() {
         Lock write = LIVE_GENERATION.writeLock();
         write.lock();
@@ -349,7 +286,6 @@ public final class FunctionAnalyzer {
         }
     }
 
-    /** Planner input of one exact generation (library + server registries). */
     private static final class LibrarySources implements FunctionPlanner.Sources {
         private final Prepared prepared;
         private final Map<Identifier, FunctionIR.Function> irs;
@@ -389,7 +325,6 @@ public final class FunctionAnalyzer {
         @Override
         public List<Identifier> tag(Identifier id) {
             if (!tags.contains(id)) return null;
-            // 26.4: getTag returns Optional (26.3 returned getOrDefault(id, List.of())).
             List<CommandFunction<CommandSourceStack>> members = library.getTag(id).orElse(List.of());
             ArrayList<Identifier> out = new ArrayList<>(members.size());
             for (CommandFunction<CommandSourceStack> f : members) out.add(f.id());
@@ -417,8 +352,7 @@ public final class FunctionAnalyzer {
         public Map<Identifier, List<String>> enchantmentFunctions() {
             var registry = server.registryAccess().lookup(Registries.ENCHANTMENT);
             if (registry.isEmpty()) return Map.of();
-            ArrayList<Map.Entry<Identifier, net.minecraft.world.item.enchantment.Enchantment>> entries =
-                    new ArrayList<>();
+            ArrayList<Map.Entry<Identifier, Enchantment>> entries = new ArrayList<>();
             registry.get().listElements().forEach(holder ->
                     entries.add(Map.entry(holder.key().identifier(), holder.value())));
             return EnchantmentFunctionRouting.functionSites(entries);

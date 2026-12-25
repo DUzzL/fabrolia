@@ -2,26 +2,18 @@ package com.axalotl.fabrolia.common.regions;
 
 import it.unimi.dsi.fastutil.ints.IntArrays;
 
+import java.util.Arrays;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.LongUnaryOperator;
 
 /**
- * The structural lock of one scheduled-tick lane ({@code LevelTicks}), striped by
- * region cell. Every invariant the lane lock protects concerns one chunk (or one
- * chunk in both lanes), except the island commit/collect step, which holds the
- * stripes of every chunk it touches. Islands own disjoint cells, so they no longer
- * wait for each other here.
+ * Region-cell-striped structural lock for one scheduled-tick lane ({@code LevelTicks}),
+ * folded to 32x32 stripes.
  *
- * <p>Stripe of a chunk: its region cell ({@link IslandScheduledTicks#scheduledTickCell})
- * folded to 32 x 32. Two cells share a stripe only when both coordinates differ by a
- * multiple of 32 cells; that costs contention, never correctness.
- *
- * <p>Global order: visibility lock, then the stripes of lanes in creation order
- * (a level creates its block lane before its fluid lane), ascending stripe index
- * within a lane, then slice state, then container monitors. Every acquisition that
- * is not reentrant is checked against the stripes the thread already holds; an
- * acquisition out of order throws instead of risking a deadlock.
+ * <p>Global lock order: visibility lock -> lane stripes in creation order (block before fluid),
+ * ascending stripe index -> slice state -> container monitors. Out-of-order non-reentrant
+ * acquisitions throw.
  */
 public final class TickStripes {
     public static final int SIZE = 1024;
@@ -33,9 +25,7 @@ public final class TickStripes {
     private final ReentrantLock[] locks = new ReentrantLock[SIZE];
 
     public TickStripes() {
-        for (int i = 0; i < SIZE; i++) {
-            locks[i] = new ReentrantLock();
-        }
+        for (int i = 0; i < SIZE; i++) locks[i] = new ReentrantLock();
     }
 
     public static int index(long chunkPos) {
@@ -55,7 +45,6 @@ public final class TickStripes {
         return locks[index(chunkPos)].isHeldByCurrentThread();
     }
 
-    /** Fail-stop unless the caller already holds the stripe of {@code chunkPos}. */
     public void requireHeld(long chunkPos) {
         if (!isHeldByCurrentThread(chunkPos)) {
             throw new IllegalStateException("scheduled-tick stripe " + index(chunkPos)
@@ -64,59 +53,41 @@ public final class TickStripes {
         }
     }
 
-    /** Lock the distinct stripes of {@code count} chunk positions in ascending
-     *  order. Returns the stripes to pass to {@link #unlock(int[])}. */
+    /**
+     * Locks distinct stripes of {@code count} chunk positions in ascending order; release with {@link #unlock(int[])}.
+     */
     public int[] lockSorted(int count, LongUnaryOperator chunkPosAt) {
         int[] stripes = new int[count];
-        for (int i = 0; i < count; i++) {
-            stripes[i] = index(chunkPosAt.applyAsLong(i));
-        }
+        for (int i = 0; i < count; i++) stripes[i] = index(chunkPosAt.applyAsLong(i));
         IntArrays.quickSort(stripes);
         int distinct = 0;
         for (int i = 0; i < count; i++) {
-            if (distinct == 0 || stripes[distinct - 1] != stripes[i]) {
-                stripes[distinct++] = stripes[i];
-            }
+            if (distinct == 0 || stripes[distinct - 1] != stripes[i]) stripes[distinct++] = stripes[i];
         }
-        if (distinct != count) {
-            stripes = java.util.Arrays.copyOf(stripes, distinct);
-        }
+        if (distinct != count) stripes = Arrays.copyOf(stripes, distinct);
         int locked = 0;
         try {
-            for (; locked < stripes.length; locked++) {
-                acquire(stripes[locked]);
-            }
+            for (; locked < stripes.length; locked++) acquire(stripes[locked]);
         } catch (Throwable thrown) {
-            for (int i = locked - 1; i >= 0; i--) {
-                release(stripes[i]);
-            }
+            for (int i = locked - 1; i >= 0; i--) release(stripes[i]);
             throw thrown;
         }
         return stripes;
     }
 
-    /** Release what {@link #lockSorted} or {@link #lockAll()} returned, last first. */
     public void unlock(int[] stripes) {
-        for (int i = stripes.length - 1; i >= 0; i--) {
-            release(stripes[i]);
-        }
+        for (int i = stripes.length - 1; i >= 0; i--) release(stripes[i]);
     }
 
-    /** Every stripe, for the whole-lane cuts (clear, copy, failure restore). */
+    /** Locks every stripe for whole-lane operations (clear, copy, failure restore). */
     public int[] lockAll() {
         int[] stripes = new int[SIZE];
-        for (int i = 0; i < SIZE; i++) {
-            stripes[i] = i;
-        }
+        for (int i = 0; i < SIZE; i++) stripes[i] = i;
         int locked = 0;
         try {
-            for (; locked < SIZE; locked++) {
-                acquire(locked);
-            }
+            for (; locked < SIZE; locked++) acquire(locked);
         } catch (Throwable thrown) {
-            for (int i = locked - 1; i >= 0; i--) {
-                release(i);
-            }
+            for (int i = locked - 1; i >= 0; i--) release(i);
             throw thrown;
         }
         return stripes;
@@ -152,13 +123,10 @@ public final class TickStripes {
         ReentrantLock lock = locks[stripe];
         boolean last = lock.getHoldCount() == 1;
         lock.unlock();
-        if (last) {
-            HOLDS.get().remove(this, stripe);
-        }
+        if (last) HOLDS.get().remove(this, stripe);
     }
 
-    /** Stripes the thread holds, in acquisition order. Acquisitions ascend, so the
-     *  top is the largest held stripe. */
+    /** Per-thread held stripes in ascending acquisition order. */
     private static final class Holds {
         private TickStripes[] owners = new TickStripes[8];
         private int[] stripes = new int[8];
@@ -176,8 +144,8 @@ public final class TickStripes {
 
         void push(TickStripes owner, int stripe) {
             if (size == owners.length) {
-                owners = java.util.Arrays.copyOf(owners, size * 2);
-                stripes = java.util.Arrays.copyOf(stripes, size * 2);
+                owners = Arrays.copyOf(owners, size * 2);
+                stripes = Arrays.copyOf(stripes, size * 2);
             }
             owners[size] = owner;
             stripes[size] = stripe;

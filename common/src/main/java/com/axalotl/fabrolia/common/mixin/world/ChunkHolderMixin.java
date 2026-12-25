@@ -23,17 +23,9 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 import java.util.List;
 
 /**
- * Guards the three mutator paths on a {@link ChunkHolder} that can race when random ticks
- * fire on the fabrolia pool: a block update may originate from one chunk's tick and land in a
- * neighbour chunk's holder (fire spread, water flow, falling block landing, …), so two
- * workers can hit {@code blockChanged} on the SAME holder concurrently. A per-instance
- * monitor narrows the contention to that holder — previous code used a single static
- * lock that serialised every block change across the entire server.
- *
- * <p>All three vanilla methods mutate only this-instance fields ({@code changedBlocksPerSection},
- * {@code hasChangedSections}, the two light filter {@link java.util.BitSet}s, and the
- * broadcast bookkeeping), so a per-instance lock is correctness-equivalent to the old
- * global lock while letting N workers update N different holders in parallel.
+ * Synchronizes {@code ChunkHolder}'s mutators per holder so neighbour-chunk block/light updates
+ * from concurrent workers do not race on {@code changedBlocksPerSection}, {@code hasChangedSections},
+ * or the light filter bitsets.
  */
 @Mixin(value = ChunkHolder.class, priority = 1500)
 public class ChunkHolderMixin implements MainPacketBlockCorrections.Holder {

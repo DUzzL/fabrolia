@@ -16,11 +16,8 @@ import java.util.Collection;
 import java.util.List;
 
 /**
- * FIX11 26.4 (owner question 8): NeoForge's fresh block entities go to the queue of their chunk's
- * owner, which calls {@code onLoad()} at the head of its block-entity phase ({@link FreshBlockEntities}).
- * NeoForge's own lists are drained only at the head of {@code Level.tickBlockEntities}, which Fabrolia
- * replaces, and island workers appended to them concurrently. They are used while Fabrolia does not
- * run the level; what they hold when it starts moves to the queues.
+ * Routes NeoForge's fresh block entities to their chunk owner's queue ({@link FreshBlockEntities}),
+ * draining NeoForge's own lists into the queues when Fabrolia takes over the level.
  */
 @Mixin(Level.class)
 public abstract class LevelFreshBlockEntitiesMixin implements NeoForgeFreshBlockEntities.OwnLists {

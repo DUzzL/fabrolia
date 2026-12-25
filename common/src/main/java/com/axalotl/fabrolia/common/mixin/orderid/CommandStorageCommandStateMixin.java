@@ -11,12 +11,9 @@ import org.spongepowered.asm.mixin.Mixin;
 import java.util.stream.Stream;
 
 /**
- * Design 12: command storage under {@link CommandState}. Every access takes the read side, so the
- * namespace and path maps never change under a reader. {@code get} returns the stored compound
- * itself and {@code data modify} edits it in place before {@code set}; an inline command-state
- * command (write side) therefore gets a copy, so a compound another thread already holds (an
- * owner-local function line, a loot NBT provider, an NBT text component) is never changed under
- * it. Fenced writers keep vanilla's in-place edit: no island runs then.
+ * Guards command storage under {@link CommandState}'s read side so namespace/path maps do not change
+ * under readers. Inline command-state writers receive a copy from {@code get} because {@code data modify}
+ * mutates the returned tag in place; fenced writers keep vanilla's in-place edit.
  */
 @Mixin(CommandStorage.class)
 public abstract class CommandStorageCommandStateMixin {

@@ -12,29 +12,20 @@ import net.minecraft.world.ticks.LevelChunkTicks;
 import net.minecraft.world.ticks.ScheduledTick;
 import net.minecraft.world.ticks.TickPriority;
 
+import org.slf4j.LoggerFactory;
+
 import java.util.ArrayList;
 import java.util.List;
 
 /**
- * Operator diagnostics + surgical repair for scheduled-tick state
- * (task #31 — /fabrolia regions ticks …). All operations run on main under
- * the command fence (islands quiescent), read the CANONICAL per-chunk
- * containers as the only source of truth, and never delete anything except a
- * specifically listed entry at a specifically named position after an
- * explicit confirm. Far-future entries are REPORTED, never auto-clamped —
- * modded delays may be legitimately long; the operator decides.
+ * Operator diagnostics and surgical repair for canonical per-chunk scheduled-tick state
+ * ({@code /fabrolia regions ticks ...}). Runs on main under the command fence.
  */
 public final class TickInspector {
 
     private TickInspector() {}
 
-    /** Beyond this many ticks in the future an entry is FLAGGED as a suspected
-     *  stale blocker in reports (vanilla delays top out around 600; the
-     *  corruption class measured in the field is 10^4–10^6). Reporting
-     *  threshold only — removal always names exact entries. */
-    // (report threshold only — clear-stale still names exact entries and
-    // requires confirm; vanilla delays top out ~600, so 6000 flags the
-    // corruption class while leaving modded long delays untouched)
+    /** Reporting threshold for suspected stale far-future entries; removal always requires explicit confirmation. */
     public static final long SUSPECT_FUTURE = 6_000;
 
     public record Entry(boolean block, String type, BlockPos pos, long trigger,
@@ -54,8 +45,7 @@ public final class TickInspector {
                 : "island#" + id + "g" + ((FabroliaTickDomain) (Object) c).fabrolia$domainGen();
     }
 
-    /** Every canonical entry at {@code pos} (both lanes) with tag-resolved
-     *  relative time. Loaded chunks only (unloaded = NBT, use status). */
+    /** Canonical loaded-chunk entries at {@code pos} (block and fluid lanes) with resolved relative time. */
     public static List<Entry> entriesAt(ServerLevel level, BlockPos pos) {
         long chunkKey = ChunkPos.pack(pos.getX() >> 4, pos.getZ() >> 4);
         List<Entry> out = new ArrayList<>(4);
@@ -87,9 +77,7 @@ public final class TickInspector {
           .append(" wall=").append(TickDomains.wallNow(level))
           .append(" block=").append(BuiltInRegistries.BLOCK.getKey(level.getBlockState(pos).getBlock()));
         List<Entry> es = entriesAt(level, pos);
-        if (es.isEmpty()) {
-            sb.append("\n no canonical entries at this position (loaded containers)");
-        }
+        if (es.isEmpty()) sb.append("\n no canonical entries at this position (loaded containers)");
         for (Entry e : es) {
             sb.append("\n ").append(e.block() ? "BLOCK" : "FLUID").append(' ').append(e.type())
               .append(" trigger=").append(e.trigger())
@@ -99,7 +87,6 @@ public final class TickInspector {
             if (e.rel() > SUSPECT_FUTURE) sb.append("  <== SUSPECT STALE BLOCKER (far future; dedup rejects new schedules here)");
             if (e.rel() < -SUSPECT_FUTURE) sb.append("  <== deeply overdue (will burst when tickable)");
         }
-        // dedup probe: would a fresh schedule for the current block be accepted?
         Block cur = level.getBlockState(pos).getBlock();
         boolean blocked = level.getBlockTicks().hasScheduledTick(pos, cur);
         sb.append("\n dedup: hasScheduledTick(current block)=").append(blocked)
@@ -107,10 +94,7 @@ public final class TickInspector {
         return sb.toString();
     }
 
-    /** Area sweep (task #32 follow-up tooling): list every loaded chunk in the
-     *  square radius whose containers hold SUSPECT entries — far-future
-     *  triggers (stale dedup blockers, the shutdown-corruption signature) or
-     *  deeply-overdue backlogs. Read-only; feed hits to inspect/clear-stale. */
+    /** Lists loaded chunks within {@code radius} holding suspect far-future or deeply-overdue entries. */
     public static String scan(ServerLevel level, int cx, int cz, int radius) {
         StringBuilder sb = new StringBuilder(256);
         sb.append("tick scan center=[").append(cx).append(',').append(cz).append("] r=").append(radius)
@@ -144,13 +128,10 @@ public final class TickInspector {
             }
         }
         sb.append("\n containers=").append(scanned).append(" suspectChunks=").append(hits)
-          .append(hits > 0 ? " — run ticks inspect/clear-stale/reschedule on listed chunks"
-                           : " — clean");
+          .append(hits > 0 ? " — run ticks inspect/clear-stale/reschedule on listed chunks" : " — clean");
         return sb.toString();
     }
 
-    /** Chunk-level summary: counts, earliest, overdue/future extremes, tag vs
-     *  owner agreement. */
     public static String status(ServerLevel level, int cx, int cz) {
         long chunkKey = ChunkPos.pack(cx, cz);
         StringBuilder sb = new StringBuilder(192);
@@ -177,8 +158,7 @@ public final class TickInspector {
                 if (rel > SUSPECT_FUTURE) farFuture[0]++;
                 if (rel < -32) overdue[0]++;
             });
-            sb.append("count=").append(n[0]).append(" domain=").append(domainOf(c))
-              .append(" now=").append(now);
+            sb.append("count=").append(n[0]).append(" domain=").append(domainOf(c)).append(" now=").append(now);
             if (n[0] > 0) {
                 sb.append(" earliest=").append(minT[0]).append(" (").append(minT[0] - now).append(")")
                   .append(" latest=").append(maxT[0]).append(" (").append(maxT[0] - now).append(")")
@@ -208,10 +188,7 @@ public final class TickInspector {
         return sb.toString();
     }
 
-    /** Derived-state rebuild for one chunk: rebase both containers into the
-     *  CURRENT owner's domain (tag-driven, delay-preserving, idempotent) and
-     *  refresh the runner's next-tick index from the canonical head. Never
-     *  executes or drops a tick. */
+    /** Rebases both chunk containers into the current owner's domain and refreshes the next-tick index. */
     public static String rebuild(ServerLevel level, int cx, int cz) {
         long chunkKey = ChunkPos.pack(cx, cz);
         RegionizedServer rs = RegionScheduler.forLevel(level);
@@ -227,22 +204,17 @@ public final class TickInspector {
             LevelTicksIslandAccess<?> access = (LevelTicksIslandAccess<?>)
                     (block ? level.getBlockTicks() : level.getFluidTicks());
             ScheduledTick<?> head = c.peek();
-            if (head != null) {
-                access.fabrolia$nextTickForContainer().put(chunkKey, head.triggerTick());
-            }
+            if (head != null) access.fabrolia$nextTickForContainer().put(chunkKey, head.triggerTick());
         }
         return "rebuild chunk[" + cx + "," + cz + "]: rebased " + moved
                 + " tick(s) into " + (owner == null ? "WALL" : "island#" + owner.id)
                 + "; next-tick index refreshed";
     }
 
-    /** WHOLE-CHUNK stale-blocker repair (operator fast path, 2026-07-21):
-     *  removes every suspect-stale scheduled tick (trigger > now + SUSPECT_FUTURE)
-     *  in BOTH lanes of one chunk, then refreshes the derived next-tick index
-     *  from the container heads. minecraft:fire / soul_fire entries are skipped
-     *  by default — long netherrack fire ticks are legitimate and flooded the
-     *  repair workflow with false positives. Idempotent: a repaired chunk
-     *  reports zero on re-run. Every removal is listed and logged. */
+    /**
+     * Removes suspect far-future entries in both lanes of one chunk (skipping fire by default) and refreshes the index.
+     */
+    // Fire is skipped because long netherrack fire delays are legitimate.
     public static String clearStaleChunk(ServerLevel level, int cx, int cz,
                                          boolean includeFire, boolean dryRun) {
         long chunkKey = ChunkPos.pack(cx, cz);
@@ -256,17 +228,11 @@ public final class TickInspector {
             if (c == null) continue;
             long now = TickDomains.resolveNow(level, c, chunkKey, block ? "block" : "fluid");
             final long fnow = now;
-            List<ScheduledTick<?>> stale = new java.util.ArrayList<>();
+            List<ScheduledTick<?>> stale = new ArrayList<>();
             c.getAll().forEach(t -> {
                 if (t.triggerTick() - fnow > SUSPECT_FUTURE) stale.add(t);
             });
-            // Corruption-signature discrimination (2026-07-27 audit): a
-            // clock-offset mistranslation shifts EVERY pending entry of the
-            // container by the same (W − L), so its suspects cluster within
-            // the span of ordinary short delays (≤ ~600). A legitimately long
-            // modded delay is an independent per-entry value. Annotation
-            // only — removal below still lists exact entries and the
-            // operator decides; nothing is cleared automatically anywhere.
+            // Annotate whether suspects cluster within ~600 ticks (clock-offset shift) vs diverging modded delays.
             if (!stale.isEmpty()) {
                 long minRel = Long.MAX_VALUE, maxRel = Long.MIN_VALUE;
                 for (ScheduledTick<?> t : stale) {
@@ -306,11 +272,10 @@ public final class TickInspector {
                             && x.subTickOrder() == t.subTickOrder() && x.type() == t.type());
                     if (removed == 0) continue;
                     markDirty(level, chunkKey);
-                    org.slf4j.LoggerFactory.getLogger("Fabrolia-TickDomains").warn(
+                    LoggerFactory.getLogger("Fabrolia-TickDomains").warn(
                             "[ticks clear-stale chunkhere] removed {} {} at {} trigger={} (+{}) chunk=[{},{}] {}",
                             block ? "block" : "fluid", type, t.pos().toShortString(),
-                            t.triggerTick(), t.triggerTick() - fnow, cx, cz,
-                            level.dimension().identifier());
+                            t.triggerTick(), t.triggerTick() - fnow, cx, cz, level.dimension().identifier());
                     if (block) removedBlock++; else removedFluid++;
                 } else {
                     if (block) removedBlock++; else removedFluid++;
@@ -320,11 +285,8 @@ public final class TickInspector {
                 LevelTicksIslandAccess<?> access = (LevelTicksIslandAccess<?>)
                         (block ? level.getBlockTicks() : level.getFluidTicks());
                 ScheduledTick<?> head = c.peek();
-                if (head != null) {
-                    access.fabrolia$nextTickForContainer().put(chunkKey, head.triggerTick());
-                } else {
-                    access.fabrolia$nextTickForContainer().remove(chunkKey);
-                }
+                if (head != null) access.fabrolia$nextTickForContainer().put(chunkKey, head.triggerTick());
+                else access.fabrolia$nextTickForContainer().remove(chunkKey);
             }
         }
         sb.append("\n ").append(dryRun ? "would remove" : "removed").append(": block=")
@@ -334,14 +296,11 @@ public final class TickInspector {
               .append(" fire entr").append(skippedFire == 1 ? "y" : "ies")
               .append(" — add 'fire' to include)");
         }
-        if (removedBlock + removedFluid + skippedFire == 0) {
-            sb.append(" — clean");
-        }
+        if (removedBlock + removedFluid + skippedFire == 0) sb.append(" — clean");
         return sb.toString();
     }
 
-    /** Remove ONLY the listed suspect-stale entries at one position. Dry-run
-     *  unless {@code confirm}; every removal logged with full identity. */
+    /** Removes suspect-stale entries at {@code pos}; dry-run unless {@code confirm}. */
     public static String clearStale(ServerLevel level, BlockPos pos, boolean confirm) {
         List<Entry> es = entriesAt(level, pos);
         List<Entry> stale = es.stream().filter(e -> e.rel() > SUSPECT_FUTURE).toList();
@@ -362,7 +321,7 @@ public final class TickInspector {
                             && t.subTickOrder() == e.subTick());
                     if (removed > 0) markDirty(level, chunkKey);
                 }
-                org.slf4j.LoggerFactory.getLogger("Fabrolia-TickDomains").warn(
+                LoggerFactory.getLogger("Fabrolia-TickDomains").warn(
                         "[ticks clear-stale] operator removed {} {} at {} trigger={} (+{} vs {})",
                         e.block() ? "block" : "fluid", e.type(), pos.toShortString(),
                         e.trigger(), e.rel(), e.domain());
@@ -371,10 +330,7 @@ public final class TickInspector {
         return sb.toString();
     }
 
-    /** Operator-requested reschedule of the CURRENT block+fluid at pos with a
-     *  vanilla scheduleTick (valid recovery rule: the block decides its own
-     *  behavior when its tick fires; nothing is synthesized for absent
-     *  blocks). */
+    /** Schedules a vanilla tick for the current block and/or fluid at {@code pos}. */
     public static String reschedule(ServerLevel level, BlockPos pos, int delay) {
         var state = level.getBlockState(pos);
         var fluid = level.getFluidState(pos);
@@ -399,13 +355,11 @@ public final class TickInspector {
               .append(BuiltInRegistries.FLUID.getKey(fluid.getType())).append(" +").append(delay);
         }
         if (sb.isEmpty()) sb.append("nothing to schedule (air, no fluid)");
-        org.slf4j.LoggerFactory.getLogger("Fabrolia-TickDomains").warn(
+        LoggerFactory.getLogger("Fabrolia-TickDomains").warn(
                 "[ticks reschedule] operator: {} at {}", sb, pos.toShortString());
         return sb.toString();
     }
 
-    /** A mutated tick container must reach disk: mark its FULL chunk unsaved.
-     *  A container without a FULL chunk is an invariant failure, not a no-op. */
     private static void markDirty(ServerLevel level, long chunkKey) {
         ChunkAccess chunk = level.getChunk(ChunkPos.getX(chunkKey), ChunkPos.getZ(chunkKey),
                 ChunkStatus.FULL, false);

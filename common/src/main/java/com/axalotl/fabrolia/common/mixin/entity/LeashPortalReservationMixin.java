@@ -8,10 +8,7 @@ import org.spongepowered.asm.mixin.injection.ModifyVariable;
 
 import java.util.function.Predicate;
 
-/**
- * A leashed mob that waits for its Nether side has left the level. A click on a fence or a knot could still find it
- * and tie it there, so that it arrived tied to a place in the level it had left.
- */
+/** Exclude portal-pending mobs from leash lookups so they cannot be tied to a fence in the old level. */
 @Mixin(Leashable.class)
 public interface LeashPortalReservationMixin {
     @ModifyVariable(method = "leashableInArea(Lnet/minecraft/world/level/Level;Lnet/minecraft/world/phys/Vec3;"

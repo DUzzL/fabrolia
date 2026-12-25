@@ -1,6 +1,7 @@
 package com.axalotl.fabrolia.common.mixin.entity;
 
 import com.axalotl.fabrolia.api.utils.SyncItemPickup;
+import com.axalotl.fabrolia.common.regions.RaiderLoadClaim;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import net.minecraft.server.level.ServerLevel;
@@ -8,19 +9,22 @@ import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.entity.raid.Raid;
 import net.minecraft.world.entity.raid.Raider;
 import net.minecraft.world.item.Items;
+import net.minecraft.world.level.storage.ValueInput;
 import org.spongepowered.asm.mixin.Mixin;
+
+import java.util.Optional;
+import java.util.OptionalInt;
 
 @Mixin(Raider.class)
 public class RaiderMixin {
 
-    /** Main rejoining a loaded raider to its raid holds the raid island's claim (audit D-14). */
+    /** Main rejoining a loaded raider to its raid holds the raid island's claim. */
     @WrapMethod(method = "readAdditionalSaveData")
-    private void fabrolia$loadUnderRaidOwner(net.minecraft.world.level.storage.ValueInput input,
-                                             Operation<Void> original) {
+    private void fabrolia$loadUnderRaidOwner(ValueInput input, Operation<Void> original) {
         if (((Raider) (Object) this).level() instanceof ServerLevel level) {
-            java.util.Optional<Integer> raidId = input.getInt("RaidId");
-            com.axalotl.fabrolia.common.regions.RaiderLoadClaim.runLoad(level,
-                    raidId.isPresent() ? java.util.OptionalInt.of(raidId.get()) : java.util.OptionalInt.empty(),
+            Optional<Integer> raidId = input.getInt("RaidId");
+            RaiderLoadClaim.runLoad(level,
+                    raidId.isPresent() ? OptionalInt.of(raidId.get()) : OptionalInt.empty(),
                     () -> original.call(input));
         } else {
             original.call(input);

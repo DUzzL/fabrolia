@@ -14,17 +14,10 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Supplier;
 
 /**
- * Vanilla entry points that mods call from their own threads (a chat bridge's timer, a web panel,
- * a backup scheduler) while Fabrolia's islands run. Fabrolia's wrappers of these methods take
- * island claims or the all-island fence, and those, with the routed batch their spins pump, belong
- * to the server thread: on another thread they stop the server (2026-12-12: {@code saveAll} from a
- * timer while a player rode a vehicle). Such a call runs on the server thread instead, as one of its
- * tasks, and the caller waits for it, bounded, so it returns after the work as in vanilla.
- *
- * <p>Region workers are not foreign: their own rules apply. With the islands off nothing is handed over.
- * While the server stops, its thread may not look for tasks any more. A caller that waits then runs the
- * body itself as soon as the islands are gone, as in vanilla: not before the server thread has written back
- * what they left.
+ * Offloads vanilla entry points called from third-party threads (timers, web panels, backup threads)
+ * onto the server thread while islands are active, since island claims and the global fence belong to
+ * Main. The caller waits boundedly so it observes completion; region workers are not foreign, and while
+ * the server stops, a waiting caller runs the body itself once islands are gone.
  */
 public final class ForeignThreadHandoff {
     private static final Logger LOGGER = LoggerFactory.getLogger("Fabrolia-Handoff");

@@ -6,20 +6,13 @@ import java.util.NoSuchElementException;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
- * Weakly-consistent concurrent set whose keys use stable object identity.
- *
- * <p>Minecraft {@code Entity.equals/hashCode} are based on the mutable numeric
- * entity id. Fabrolia's staged cross-dimension publication assigns the
- * destination id after {@code restoreFrom} has already restored the projectile
- * owner and registered the new pearl. A normal HashSet/ConcurrentHashMap key is
- * then stranded in the bucket for the old id; source and destination also
- * temporarily share an id despite being distinct lifecycle objects. Identity
- * is the registry contract: remove exactly the object whose onRemoval fired.
+ * Weakly-consistent concurrent set keyed by object identity. Needed for entities whose
+ * {@code equals/hashCode} depend on mutable numeric entity ids (e.g. cross-dimension pearl
+ * transfers where destination id is assigned after registration).
  */
 public final class ConcurrentIdentitySet<E> extends AbstractSet<E> {
 
-    private final ConcurrentHashMap<IdentityKey<E>, Boolean> entries =
-            new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<IdentityKey<E>, Boolean> entries = new ConcurrentHashMap<>();
 
     @Override
     public boolean add(E element) {

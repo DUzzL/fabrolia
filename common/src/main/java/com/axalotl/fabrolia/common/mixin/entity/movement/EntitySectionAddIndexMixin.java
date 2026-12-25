@@ -21,22 +21,10 @@ import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 /**
- * SpawnIndex membership choke point (task #32 cod runaway, root cause 1):
- * every path that makes an entity gameplay-visible ends in
- * {@code EntitySection.add} — vanilla {@code PESM.addEntity}, section
- * transfers in {@code Callback.onMove}, AND the c2me chunk system's
- * load/restore path. c2me attaches entities WITHOUT firing the vanilla
- * {@code startTracking} seam the index mirrors (proven for its unload side in
- * the 2026-07-18 mob-switch work; symmetric on load), so before this hook a
- * chunk unload+reload cycle left every surviving mob permanently invisible to
- * the spawn census: caps under-filled forever, natural spawning refilled the
- * "missing" population each cycle — the production 142-cod staircase.
- *
- * <p>Accessibility rule mirrors vanilla {@code getEffectiveStatus}: the
- * section's status, with {@code isAlwaysTicking} forcing accessible.
- * The RETURN hook enters the census transaction after the section collection
- * mutation completes, so a concurrent census purge cannot erase this add.
- * Removal stays event-driven (stopTracking + census purge).
+ * Ensures every entity entering an accessible (or always-ticking) {@link EntitySection}
+ * is tracked in {@link SpawnIndex} — covering vanilla adds, section moves, and chunk-system
+ * restores that bypass {@code startTracking}. Runs at {@code add} {@code RETURN} after the
+ * section mutation so a concurrent census purge cannot drop the entry.
  */
 @Mixin(value = EntitySection.class, priority = 900)
 public abstract class EntitySectionAddIndexMixin<T extends EntityAccess>

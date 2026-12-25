@@ -86,12 +86,8 @@ final class FunctionFootprints {
         private static final Key BLOCK = new Key(BLOCKS, ANY);
 
         /**
-         * Vanilla takes one condition after the other for all entities, and then runs the command for the first of
-         * them. An island that comes later must not find what a later part has changed already. A condition can change
-         * something as well: a called function, a summon. What one and the same part does for several entities hangs on
-         * their order alone.
-         *
-         * @return what stands against running the line island by island, or null
+         * Vanilla evaluates each condition across all entities before running the command.
+         * Returns why the line cannot run island-by-island without changing cross-island effects, or null.
          */
         String dependsOnItself(Set<Key> scratch) {
             // The blocks beside an entity are not those at a fixed place, and code nobody can look into says nothing.
@@ -197,14 +193,7 @@ final class FunctionFootprints {
         }
     }
 
-    // ------------------------------------------------------------------
-    // Scratch scores
-    // ------------------------------------------------------------------
-
-    /**
-     * Scores of fake players that no function takes over from an earlier one: wherever one is read, the same run has
-     * set it before. Many packs calculate with the same few of them everywhere; no order hangs on them.
-     */
+    /** Fake-player scores always written before being read within the same entry run (order-independent scratch). */
     Set<Key> scratch() {
         if (scratch != null) return scratch;
         Map<Identifier, List<Step>> functions = new HashMap<>();
@@ -457,10 +446,6 @@ final class FunctionFootprints {
         }
     }
 
-    // ------------------------------------------------------------------
-    // Commands
-    // ------------------------------------------------------------------
-
     private void command(String name, FunctionIR.Stage s, Place at, Own own) {
         FunctionFootprint f = own.touched;
         List<String> lits = s.literals();
@@ -611,7 +596,10 @@ final class FunctionFootprints {
         }
     }
 
-    /** A score of {@code holder}: a selector, every holder, or a name, which can be a fake player's, a player's or a UUID. */
+    /**
+     * A score of {@code holder}: a selector, every holder, or a name, which can be a fake player's, a player's or a
+     * UUID.
+     */
     private void score(FunctionIR.Node holder, FunctionIR.Node objective, Place at, FunctionFootprint f,
                        boolean read, boolean write) {
         String name = objective == null ? ANY : objective.text();
@@ -962,8 +950,6 @@ final class FunctionFootprints {
             for (Map.Entry<String, JsonElement> e : o.entrySet()) references(e.getValue(), out);
         }
     }
-
-    // ------------------------------------------------------------------
 
     private static String textOf(FunctionIR.Node node) {
         return node == null ? "" : node.text();

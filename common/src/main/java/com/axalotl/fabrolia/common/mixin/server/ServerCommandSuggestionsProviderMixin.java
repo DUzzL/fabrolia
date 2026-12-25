@@ -11,15 +11,8 @@ import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
 
 /**
- * 26.3 moved command-suggestion parsing out of the packet handler into
- * {@code ServerCommandSuggestionsProvider}, driven from
- * {@code ServerGamePacketListenerImpl#tick}. Under async islands that listener
- * tick runs in the player's island slot, so dispatcher parsing, {@code requires}
- * predicates and suggestion providers (player lists, permissions, mod
- * providers) would run on an island worker concurrently with Main and other
- * islands. Vanilla parses on the server thread: re-post the attempt there.
- * The request slot is an AtomicReference and the budget flag is volatile, so a
- * re-posted attempt sees the same request and budget the tick granted.
+ * Re-posts command-suggestion parsing to the server thread when driven from an island worker's
+ * listener tick, since dispatcher parsing and suggestion providers are main-thread-only.
  */
 @Mixin(ServerCommandSuggestionsProvider.class)
 public abstract class ServerCommandSuggestionsProviderMixin {

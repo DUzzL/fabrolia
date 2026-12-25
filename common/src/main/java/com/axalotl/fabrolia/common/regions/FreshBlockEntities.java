@@ -18,52 +18,19 @@ import java.util.function.Function;
 import java.util.function.Predicate;
 
 /**
- * {@code BlockEntity.onLoad()} (NeoForge, and Balm's
- * {@code OnLoadHandler} on Fabric), run by the owner of the block entity.
+ * Owner-routed {@code BlockEntity.onLoad()} queue for NeoForge and Fabric's Balm {@code OnLoadHandler}.
  *
- * <p>NeoForge collects every block entity a chunk adds ({@code LevelChunk.addAndRegisterBlockEntity}
- * when one is placed, {@code registerAllBlockEntitiesAfterLevelLoad} when a chunk loads) in
- * {@code Level.freshBlockEntities}, and calls {@code onLoad()} on each at the head of the level's next
- * {@code tickBlockEntities}, then clears the list. One added while the level ticks its block entities
- * waits in {@code pendingFreshBlockEntities} for the next tick. Fabrolia replaces
- * {@code tickBlockEntities} ({@code LevelMixin}), so before this class {@code onLoad()} never ran,
- * and island workers appended to NeoForge's plain list, which nothing cleared.
+ * <p>Because Fabrolia replaces {@code tickBlockEntities}, {@link #offer} routes fresh block entities to
+ * the owning island's queue (or the level's global queue on Main for global chunks / non-async mode).
+ * Each owner drains its queued snapshot at the head of its block-entity phase (islands before
+ * {@link IslandBlockEntityTicks#tickIslandCells}, Main at the head of {@code tickBlockEntities}); entries
+ * added mid-drain wait for the next tick. Retired islands move their queues to the orphan queue, topology
+ * rebuilds carry entries to their new owners ({@link #carryAtRebuild}), and scheduler stop returns
+ * remaining entries to the loader's own list ({@link #returnToLoader}).
  *
- * <p>Here NeoForge's {@code addFreshBlockEntities} hands each block entity to the queue of the owner
- * of its chunk at that moment (NeoForge's {@code LevelFreshBlockEntitiesMixin}): the island that owns
- * the chunk, or the level's global queue (Main) for a chunk of the global lane, and every one to the
- * global queue while islands run without their own clocks. The owner drains its queue at the head of
- * its block-entity phase: an island unit before its cell pass ({@link IslandBlockEntityTicks#tickIslandCells}),
- * Main at the head of the level's {@code tickBlockEntities} ({@code LevelMixin}). That is the point
- * NeoForge uses, on the thread that ticks that block entity. A drain takes the entries queued when it
- * starts, so an entry queued during the drain or the block-entity phase waits for the next one, as in
- * NeoForge's pending list. The queue of a retired island moves to its registry's orphan queue. A
- * topology rebuild (Main, level tick head, islands quiesced) carries every queued entry to the owner
- * that the fresh topology gives its chunk ({@link #carryAtRebuild}). The typical case is a chunk
- * loaded from disk while no island owned its cell (at startup, before islands run, or a cell the
- * rebuild adds to an island). For the overworld that rebuild runs before Main publishes the tick to
- * the islands, so the owner's unit of that tick loads the entry, as NeoForge does at that tick's
- * head. Without the carry the entry waited in the global queue until Main's block-entity phase moved
- * it, after the island's block-entity phase of that tick: one island tick later than NeoForge.
- * An entry whose chunk changed owner otherwise (between two rebuilds) moves at the next drain.
- * NeoForge's own check applies: no {@code onLoad()} for a block entity that was removed or has no
- * level.
- *
- * <p>Deviations left: a carried entry goes behind the entries already in its new queue, so the
- * {@code onLoad()} order of one tick can differ from NeoForge's for block entities that waited in
- * different queues. A level that ticks after the overworld rebuilds after the publish, so one of its
- * islands may already have run that tick's unit; a chunk such an island gains then loads (and ticks)
- * its block entities from its next unit.
- *
- * <p>Fabric has no {@code onLoad()} itself. Balm, the library under Waystones, Cooking for
- * Blockheads and others, brings one ({@code OnLoadHandler}) with the same list on the level and the
- * same call at the head of {@code tickBlockEntities}; its block entities take the same way
- * ({@code BalmFreshBlockEntities} in the Fabric module). Without a hook {@link #offer} declines and
- * the queues stay empty.
- *
- * <p>The scheduler can be switched off and on while the server runs. The stop hands what is still
- * queued back to the loader's own list ({@link #returnToLoader}); Main takes over what that list
- * holds when it drains the first time ({@link #drainMain}).
+ * <p>Deliberate timing deviations: carried entries append behind existing entries in their new queue
+ * (reordering {@code onLoad()} across queues), and non-overworld levels rebuild after tick publish so a
+ * newly gained chunk loads on its next unit.
  */
 public final class FreshBlockEntities {
     private FreshBlockEntities() {}
@@ -223,8 +190,6 @@ public final class FreshBlockEntities {
         LOADED.increment();
         if (onMain) LOADED_ON_MAIN.increment();
     }
-
-    // ---- the queue rules, free of Minecraft types (executed by FreshBlockEntitiesTest) ----
 
     /**
      * Appends {@code item} to an island's queue; when the island retired meanwhile, moves the queue

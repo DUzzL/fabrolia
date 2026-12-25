@@ -1,7 +1,10 @@
 package com.axalotl.fabrolia.common.mixin.entity;
 
 import com.axalotl.fabrolia.common.ParallelProcessor;
+import com.axalotl.fabrolia.common.regions.EntityTickListSnapshotAccess;
 import com.axalotl.fabrolia.common.regions.FlatEntityTickListAccess;
+import com.axalotl.fabrolia.common.regions.RegionScheduler;
+import com.axalotl.fabrolia.common.regions.TickListMember;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import it.unimi.dsi.fastutil.ints.Int2ObjectMap;
@@ -12,11 +15,10 @@ import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
 
-import java.util.function.Consumer;
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
-import com.axalotl.fabrolia.common.regions.RegionScheduler;
-import com.axalotl.fabrolia.common.regions.EntityTickListSnapshotAccess;
-import com.axalotl.fabrolia.common.regions.TickListMember;
+import java.util.function.Consumer;
 
 @Mixin(EntityTickList.class)
 public class EntityTickListMixin implements EntityTickListSnapshotAccess, FlatEntityTickListAccess {
@@ -28,12 +30,11 @@ public class EntityTickListMixin implements EntityTickListSnapshotAccess, FlatEn
     @Unique
     private long fabrolia$membershipVersion;
 
-    /** The last insertion number handed out (TickListMember), under this monitor. */
+    /** Last insertion number handed out (TickListMember), under this monitor. */
     @Unique
     private long fabrolia$lastSeq;
 
-    /** Writers invalidate under the membership lock. A hit reads one fully published
-     * insertion-order cut; no reader outside that lock touches the live map. */
+    /** Invalidated under this monitor; lock-free readers see a published insertion-order cut. */
     @Unique
     private volatile List<Entity> fabrolia$snapshot;
 
@@ -44,27 +45,21 @@ public class EntityTickListMixin implements EntityTickListSnapshotAccess, FlatEn
         synchronized (this) {
             cached = this.fabrolia$snapshot;
             if (cached == null) {
-                // The array never escapes its read-only wrapper. List.copyOf would
-                // copy the array returned by the fastutil values view a second time.
+                // Avoid List.copyOf's second array copy; the array does not escape.
                 Entity[] members = this.active.values().toArray(new Entity[this.active.size()]);
-                cached = java.util.Collections.unmodifiableList(java.util.Arrays.asList(members));
+                cached = Collections.unmodifiableList(Arrays.asList(members));
                 this.fabrolia$snapshot = cached;
             }
             return cached;
         }
     }
 
-    /**
-     * Preserve Mojang's exact active/passive linked-map semantics while making the
-     * state transition safe. The consumer itself must run outside this monitor: it
-     * may legitimately add/remove an entity before returning.
-     */
+    /** Preserves vanilla's active/passive swap so callers can add/remove outside this monitor during iteration. */
     @Unique
     private void fabrolia$ensureMutableActive() {
         if (this.iterated != this.active) return;
         this.passive.clear();
-        for (Int2ObjectMap.Entry<Entity> entry
-                : Int2ObjectMaps.fastIterable(this.active)) {
+        for (Int2ObjectMap.Entry<Entity> entry : Int2ObjectMaps.fastIterable(this.active)) {
             this.passive.put(entry.getIntKey(), entry.getValue());
         }
         Int2ObjectMap<Entity> previous = this.active;
@@ -80,8 +75,6 @@ public class EntityTickListMixin implements EntityTickListSnapshotAccess, FlatEn
                 this.fabrolia$snapshot = null;
             }
         }
-        // Region-owned entity index mirrors EntityTickList membership (no-op when the
-        // region scheduler is dormant).
         RegionScheduler.onEntityAdd(entity);
     }
 

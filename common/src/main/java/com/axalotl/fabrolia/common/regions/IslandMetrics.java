@@ -1,14 +1,15 @@
 package com.axalotl.fabrolia.common.regions;
 
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
 import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.world.level.ChunkPos;
+import net.minecraft.world.level.Level;
 
 /**
- * Reader-side island metrics (2026-07-14). TPS windows live entirely on the
- * READER (main-thread commands/HUD): actual TPS = Δ(unitsCompleted)/Δt using
- * a cached per-island window — the unit hot path only bumps a counter and two
- * EWMAs. Reads within one window are idempotent, so a command cannot consume
- * the HUD's sample (or make the next reader observe 0 TPS). Never clamped;
- * correct at any target rate and during sprint.
+ * Reader-side island metrics (main-thread commands/HUD). Actual TPS uses a cached per-island window
+ * over {@code unitsCompleted}, never clamped, with idempotent reads within a window.
  */
 public final class IslandMetrics {
 
@@ -20,10 +21,10 @@ public final class IslandMetrics {
         return p.tpsWindow.value();
     }
 
-    /** Human label (cached ~5s; recomputed on demand, never in the unit hot
-     *  path). Priority: real players → players+bots → bots → Spawn →
-     *  "No players @blockX,blockZ". Manual alias renders as "Alias [auto]". The
-     *  label is DISPLAY ONLY — identity stays (dimension, id, gen, handle). */
+    /**
+     * Display-only human label (cached ~5s; recomputed on demand).
+     * Priority: real players -> players+bots -> bots -> Spawn -> {@code No players @x,z}.
+     */
     public static String label(RegionizedServer rs, IslandRegistry.PIsland p) {
         long now = System.nanoTime();
         String cached = p.labelCache;
@@ -37,17 +38,14 @@ public final class IslandMetrics {
         return out;
     }
 
-    /** Online players standing on the island, real players first, then
-     *  Carpet bots. Main thread only. */
-    public static java.util.List<ServerPlayer> playersOn(RegionizedServer rs, IslandRegistry.PIsland p) {
-        java.util.ArrayList<ServerPlayer> real = new java.util.ArrayList<>(4);
-        java.util.ArrayList<ServerPlayer> bots = new java.util.ArrayList<>(4);
+    /** Online players standing on the island, real players first, then Carpet bots. Main thread only. */
+    public static List<ServerPlayer> playersOn(RegionizedServer rs, IslandRegistry.PIsland p) {
+        ArrayList<ServerPlayer> real = new ArrayList<>(4);
+        ArrayList<ServerPlayer> bots = new ArrayList<>(4);
         var server = RegionScheduler.getServer();
         if (server != null) {
             for (ServerPlayer pl : server.getPlayerList().getPlayers()) {
-                if (pl.level() != rs.level) {
-                    continue;
-                }
+                if (pl.level() != rs.level) continue;
                 if (rs.islandOwnerOfChunk(pl.chunkPosition().pack()) == p) {
                     (isBot(pl) ? bots : real).add(pl);
                 }
@@ -61,33 +59,22 @@ public final class IslandMetrics {
         return pl.getClass().getName().contains("Fake");
     }
 
-    /**
-     * Whether a readout may name {@code player} to {@code viewer}. The first half is vanilla's
-     * own rule for showing a player to another one: spectators are left out, and so is who a
-     * vanish mod hides there. An invisible player is not told apart from an absent one either.
-     */
+    /** Whether a readout may name {@code player} to {@code viewer} (hides spectators, vanished, invisible). */
     public static boolean canSee(ServerPlayer viewer, ServerPlayer player) {
         return player == viewer || viewer != null
                 && player.broadcastToPlayer(viewer) && !player.isInvisibleTo(viewer);
     }
 
-    /**
-     * The label for a reader who may not learn who is where: the given players if there are
-     * any, else no hint about the island's players or place.
-     */
-    public static String reducedLabel(RegionizedServer rs, IslandRegistry.PIsland p, java.util.List<ServerPlayer> named) {
+    /** Label for a reader who may not learn who is where: only {@code named}, else no hint about players or place. */
+    public static String reducedLabel(RegionizedServer rs, IslandRegistry.PIsland p, List<ServerPlayer> named) {
         String auto = !named.isEmpty() ? names(named) : holdsSpawn(rs, p) ? "Spawn" : "Island " + handle(rs, p);
         return p.alias != null ? p.alias + " [" + auto + "]" : auto;
     }
 
     private static String autoLabel(RegionizedServer rs, IslandRegistry.PIsland p) {
-        java.util.List<ServerPlayer> players = playersOn(rs, p);
-        if (!players.isEmpty()) {
-            return names(players);
-        }
-        if (holdsSpawn(rs, p)) {
-            return "Spawn";
-        }
+        List<ServerPlayer> players = playersOn(rs, p);
+        if (!players.isEmpty()) return names(players);
+        if (holdsSpawn(rs, p)) return "Spawn";
         var it = p.cells.iterator();
         if (it.hasNext()) {
             long cell = it.nextLong();
@@ -100,8 +87,8 @@ public final class IslandMetrics {
         return "Empty#" + p.id;
     }
 
-    /** "Alice+Bob+1 more"; the list has real players first ({@link #playersOn}). */
-    private static String names(java.util.List<ServerPlayer> players) {
+    /** "Alice+Bob+1 more"; expects real players first ({@link #playersOn}). */
+    private static String names(List<ServerPlayer> players) {
         int real = 0;
         while (real < players.size() && !isBot(players.get(real))) real++;
         int shown = Math.min(Math.min(players.size(), 3), Math.max(2, real));
@@ -116,11 +103,10 @@ public final class IslandMetrics {
         return sb.toString();
     }
 
-    /** The level's spawn chunk lies on this island. */
     private static boolean holdsSpawn(RegionizedServer rs, IslandRegistry.PIsland p) {
         var spawn = rs.level.getRespawnData();
         return spawn.dimension().equals(rs.level.dimension())
-                && rs.islandOwnerOfChunk(net.minecraft.world.level.ChunkPos.pack(spawn.pos())) == p;
+                && rs.islandOwnerOfChunk(ChunkPos.pack(spawn.pos())) == p;
     }
 
     /** Stable session handle, e.g. "ow-7g42". */
@@ -140,25 +126,17 @@ public final class IslandMetrics {
         for (var rs : RegionScheduler.allLevels()) {
             if (!rs.asyncActive) continue;
             for (var p : rs.islandRegistry.islands()) {
-                if (handle(rs, p).equals(handle)) {
-                    return new Object[]{rs, p};
-                }
+                if (handle(rs, p).equals(handle)) return new Object[]{rs, p};
             }
         }
         return null;
     }
 
-    /** Reader-side progress state of one island. */
     public enum State {
-        /** Within 10 % of its target rate. */
         HEALTHY("Healthy"),
-        /** Below 90 % of its target rate over the last seconds. */
         LAGGING("Lagging"),
-        /** A unit has held the island's claim for over 3 s. */
         STALLED("Stalled"),
-        /** The game is frozen ({@code /tick freeze}): no ticks are expected. */
         PAUSED("Paused"),
-        /** No complete one-second TPS window yet (new island). */
         MEASURING("Measuring");
 
         private final String label;
@@ -172,9 +150,7 @@ public final class IslandMetrics {
         }
     }
 
-    /** Main thread only, once per second: keeps every async island's TPS
-     *  window warm, so a reader never sees the empty window of an island
-     *  nobody looked at before. */
+    /** Main thread only, once per second: keeps every async island's TPS window warm. */
     static void sampleAll() {
         for (RegionizedServer rs : RegionScheduler.allLevels()) {
             if (!rs.asyncActive) continue;
@@ -184,14 +160,12 @@ public final class IslandMetrics {
         }
     }
 
-    /** The island's target rate (20 unless rated, sprinting or coupled). */
+    /** Island's target rate (20 unless rated, sprinting or coupled). */
     public static double targetTps(RegionizedServer rs, IslandRegistry.PIsland p) {
         return 1_000_000_000.0 / targetNanos(rs, p);
     }
 
-    /** The step the island's units actually roll by: its own target, or the
-     *  shared rate of its cross-dimension coupling (the same choice as
-     *  {@code IslandTickUnit.prepareCompletion}). */
+    /** Effective tick step: own target or the coupling's shared rate, as IslandTickUnit.prepareCompletion chooses. */
     static long targetNanos(RegionizedServer rs, IslandRegistry.PIsland p) {
         CrossDimLinks.Coupling c = p.crossDimCoupling;
         if (c != null) {
@@ -206,11 +180,7 @@ public final class IslandMetrics {
         return classify(rs, p, actualTps(p));
     }
 
-    /**
-     * Judged on the current rate only. The island clock's distance to the
-     * level's game time ({@link #ticksBehind}) is NOT a lag signal: a healthy
-     * 20 TPS island can still be running ticks an earlier stall left it.
-     */
+    /** Judged on current rate only; clock distance to game time ({@link #ticksBehind}) is not a lag signal. */
     static State classify(RegionizedServer rs, IslandRegistry.PIsland p, double tps) {
         long now = System.nanoTime();
         if (p.unitClaim.get() && p.claimSiteNanos != 0 && now - p.claimSiteNanos > 3_000_000_000L) {
@@ -229,14 +199,11 @@ public final class IslandMetrics {
         long own = TemporalControl.effectiveTargetNanos(rs, p);
         long targetNanos = targetNanos(rs, p);
         if (targetNanos == TemporalControl.globalIslandTargetNanos) return null;
-        return String.format(java.util.Locale.ROOT, "rate %.1f", 1_000_000_000.0 / targetNanos)
+        return String.format(Locale.ROOT, "rate %.1f", 1_000_000_000.0 / targetNanos)
                 + (targetNanos != own ? " (set on a portal-linked island)" : "");
     }
 
-    /** "linked with 3 islands (2 Overworld, 1 Nether); all tick at 20.0 TPS",
-     *  or null when the island is not coupled. A coupling is a connected group:
-     *  two Overworld islands above one Nether island are coupled with each
-     *  other too. Main thread only. */
+    /** Coupling summary string or null when not coupled. Main thread only. */
     public static String couplingSummary(IslandRegistry.PIsland p) {
         CrossDimLinks.Coupling c = p.crossDimCoupling;
         if (c == null) return null;
@@ -244,26 +211,24 @@ public final class IslandMetrics {
         for (int i = 0; i < c.members.size(); i++) {
             IslandRegistry.PIsland m = c.members.get(i);
             if (m == p) continue;
-            if (m.level != null && m.level.dimension() == net.minecraft.world.level.Level.NETHER) nether++;
+            if (m.level != null && m.level.dimension() == Level.NETHER) nether++;
             else overworld++;
         }
         int others = overworld + nether;
         double tps = c.sharedTargetNanos > 0 ? 1_000_000_000.0 / c.sharedTargetNanos : 20.0;
-        return String.format(java.util.Locale.ROOT,
+        return String.format(Locale.ROOT,
                 "linked with %d island%s (%d Overworld, %d Nether); all tick together at %.1f TPS",
                 others, others == 1 ? "" : "s", overworld, nether, tps);
     }
 
-    /** Ticks the island's clock is behind the level's game time. An island that keeps up again
-     *  runs or skips them ({@code MainClock.restarts}); one paced slower keeps them. Not current lag. */
+    /** Ticks the island's clock is behind the level's game time (not current lag). */
     public static long ticksBehind(RegionizedServer rs, IslandRegistry.PIsland p) {
         return rs.level.getGameTime() - p.logicalTick;
     }
 
-    /** One tpstop/list row (the `top verbose` diagnostic form). */
     public static String row(RegionizedServer rs, IslandRegistry.PIsland p, int rank) {
         long targetNanos = targetNanos(rs, p);
-        return String.format(java.util.Locale.ROOT,
+        return String.format(Locale.ROOT,
                 "#%d %s [%s] %s island#%d/gen%d cells=%d+%dh L=%d gt=%d ev=%d/%d tps=%.1f/%.1f mspt=%.2f max=%.2f lag=%dms missed=%d%s%s",
                 rank, label(rs, p), handle(rs, p), rs.level.dimension().identifier(), p.id, p.gen,
                 p.cells.size(), p.haloCells.size(), p.logicalTick,

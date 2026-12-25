@@ -2,52 +2,40 @@ package com.axalotl.fabrolia.common.platform;
 
 import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.commands.Commands;
+import net.minecraft.network.protocol.Packet;
+import net.minecraft.network.protocol.game.ClientboundLevelChunkWithLightPacket;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.permissions.Permission;
 import net.minecraft.server.permissions.PermissionCheck;
 import net.minecraft.server.permissions.PermissionLevel;
 import net.minecraft.world.entity.projectile.throwableitemprojectile.ThrownEnderpearl;
+import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.phys.HitResult;
 import net.minecraft.world.phys.Vec3;
 
 import java.util.function.Predicate;
 
 public interface MinecraftPlatform {
-    /**
-     * The requirement of a command node that needs {@code node} or {@code level}. Since 26.4
-     * vanilla accepts only a {@code PermissionProviderCheck} as a node requirement (checked when
-     * {@code Commands} converts its tree), or a check type its loader's mixins accept. The default
-     * is the vanilla level; a loader with a permission API in its command tree overrides it.
-     */
+    /** Command node requirement for {@code node} or vanilla op {@code level}. */
     default Predicate<CommandSourceStack> commandRequirement(String node, int level) {
         return Commands.hasPermission(new PermissionCheck.Require(
                 new Permission.HasCommandLevel(PermissionLevel.byId(level))));
     }
 
-    /**
-     * The loader's landing decision for a pearl whose owner teleport Fabrolia
-     * runs later on Main. {@code hitPosition} is the pearl's position when it hit,
-     * {@code previousPosition} vanilla's teleport target.
-     */
+    /** Loader's ender-pearl landing decision when deferred to Main. */
     default PearlLanding onEnderPearlLand(ServerPlayer player, ThrownEnderpearl pearl, Vec3 hitPosition,
                                           HitResult hitResult, Vec3 previousPosition) {
         return PearlLanding.vanilla(previousPosition);
     }
 
-    /**
-     * The packet a player's chunk send transmits. NeoForge's patched
-     * {@code PlayerChunkSender#sendChunk} bundles the chunk's aux light data with it.
-     * Built where the packet is sealed, under the chunk owner.
-     */
-    default net.minecraft.network.protocol.Packet<?> chunkPacket(
-            net.minecraft.world.level.chunk.LevelChunk chunk,
-            net.minecraft.network.protocol.game.ClientboundLevelChunkWithLightPacket packet) {
+    /** Chunk packet transmitted by {@code PlayerChunkSender#sendChunk} (NeoForge bundles aux light). */
+    default Packet<?> chunkPacket(LevelChunk chunk, ClientboundLevelChunkWithLightPacket packet) {
         return packet;
     }
 
     /**
-     * Whether the loader itself has code behind the packet in {@code PlayerChunkSender#sendChunk}
-     * (NeoForge's {@code ChunkWatchEvent.Sent}); vanilla (Fabric) has none.
+     * Whether the loader fires post-send work in {@code PlayerChunkSender#sendChunk} (e.g. NeoForge {@code
+     * ChunkWatchEvent.Sent}).
      */
     default boolean firesChunkSent() {
         return false;

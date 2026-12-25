@@ -5,14 +5,9 @@ import java.util.List;
 import java.util.function.BooleanSupplier;
 
 /**
- * When a save handed to {@link AsyncSaveWriter} must be on disk.
- *
- * <p>Default (no scope): before the saving call returns, exactly like vanilla's
- * synchronous write. Inside {@link #runDeferred} (autosave/plain save-all player
- * pass, reload, the world save pass) the call returns after the snapshot; the
- * {@code save-all flush} and shutdown barriers ({@link AsyncSaveWriter#awaitAll})
- * restore vanilla durability there. A {@link Batch} (one {@code PlayerList.save})
- * moves the wait to its end so it happens after the owner claim is released.
+ * Durability scope for {@link AsyncSaveWriter} submits.
+ * Default awaits immediately; {@link #runDeferred} returns after snapshotting (flushed by
+ * {@link AsyncSaveWriter#awaitAll}); {@link Batch} defers the await until the owner claim drops.
  */
 public final class SaveDurability {
 
@@ -45,7 +40,6 @@ public final class SaveDurability {
         return DEFERRED.get()[0] > 0;
     }
 
-    /** Called by every save hook right after it queued its write. */
     public static void afterSubmit(AsyncSaveWriter writer, AsyncSaveWriter.Ticket ticket) {
         Batch batch = BATCH.get();
         if (batch != null) {
@@ -56,10 +50,8 @@ public final class SaveDurability {
     }
 
     /**
-     * Opens the batch of one {@code PlayerList.save}. A {@code leaving} player's
-     * save is always durable, even when it runs nested inside a deferred saveAll
-     * (a routed /kick on a claim spin): PlayerList.remove discards the player's
-     * vehicle and pearls right after it.
+     * Opens a batch for one {@code PlayerList.save}. Leaving players stay durable even inside
+     * a deferred saveAll because {@code PlayerList.remove} discards vehicle and pearls right after.
      */
     public static Batch openBatch(boolean leaving) {
         Batch batch = new Batch(BATCH.get(), deferred() && !leaving);

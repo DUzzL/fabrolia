@@ -1,25 +1,33 @@
 package com.axalotl.fabrolia.common.parallelised.utils;
 
-import com.axalotl.fabrolia.common.ParallelProcessor;
-import com.axalotl.fabrolia.common.regions.RegionScheduler;
-import com.axalotl.fabrolia.common.regions.FailStops;
 import com.axalotl.fabrolia.api.fastutil.Long2IntConcurrentHashMap;
+import com.axalotl.fabrolia.common.ParallelProcessor;
+import com.axalotl.fabrolia.common.mixin.world.ServerLevelEntityManagerAccessor;
+import com.axalotl.fabrolia.common.regions.FailStops;
+import com.axalotl.fabrolia.common.regions.RegionGrid;
+import com.axalotl.fabrolia.common.regions.RegionScheduler;
 import it.unimi.dsi.fastutil.HashCommon;
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 import it.unimi.dsi.fastutil.longs.LongArrays;
 import it.unimi.dsi.fastutil.longs.LongList;
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import it.unimi.dsi.fastutil.objects.Object2IntOpenHashMap;
+import net.minecraft.core.registries.Registries;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.world.attribute.EnvironmentAttributes;
 import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.Mob;
 import net.minecraft.world.entity.MobCategory;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.NaturalSpawner;
+import net.minecraft.world.level.biome.MobSpawnSettings;
+import net.minecraft.world.level.chunk.LevelChunk;
 
 import java.util.Arrays;
+import java.util.HashSet;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ForkJoinPool;
@@ -29,43 +37,14 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicIntegerArray;
 import java.util.concurrent.locks.LockSupport;
 import java.util.function.BiFunction;
+import java.util.function.Consumer;
+import java.util.function.Predicate;
 
 /**
- * Incremental regional spawn census (task #21, 2026-07-22): authoritative
- * per-chunk per-category counts of census-eligible entities, maintained at the
- * SAME lifecycle seams the {@link SpawnIndex} membership mirror already rides
- * (tracking start/end, section moves) plus the two in-place eligibility flips
- * (persistence, death). {@code NaturalSpawner.createState} then reduces
- * O(occupied chunks × categories) instead of traversing every loaded entity.
- * Only occupied keys are snapshotted; live chunk queries and vector reads remain
- * serial on the caller's gameplay owner, in sorted-key order.
- *
- * <p><b>Ledger invariant (drift-proof by construction):</b> every entity
- * carries its last-applied contribution (chunk, bucket, category, mob-flag) in
- * mixin fields ({@link Ledger}). Every event — enter, leave, move, persistence
- * flip, death — first subtracts exactly the recorded contribution, re-evaluates
- * eligibility, then adds and re-records the new one, under the entity's census
- * lock. Vectors therefore always equal the sum of their ledgers; no event
- * interleaving can double-count or leak.
- *
- * <p><b>Two buckets:</b> {@code live} and {@code corpse} (dead-but-unremoved
- * living entities). The corpse bucket is counted only while its chunk is
- * entity-ticking — the vanilla-exact corpse rule from the 2026-07-21 refill
- * parity fix — and that ticking test is evaluated against the LIVE map at
- * reduce time, so no chunk-transition observer is needed at all. Likewise the
- * spawnable-chunk predicate ({@code chunkGetter.query} success — vanilla FULL,
- * with C2ME also {@link ParallelSpawnHelper#censusChunks}) is evaluated live
- * per occupied chunk during the reduce: eligibility timing is bit-equivalent
- * to the scan it replaces.
- *
- * <p><b>What stays evented:</b> only entity-membership facts (which chunk, which
- * bucket, which category). Chunk-status facts are read fresh each census.
- *
- * <p><b>Self-heal:</b> the c2me chunk system can drop entities without firing
- * the mirrored seams (task #32). The 256-gt audit reuses the established
- * two-strike purge + ground-truth reconcile on the producer owner, and corrects
- *  exclusively through per-entity {@link #update} calls — never by vector
- *  surgery — so the ledger invariant survives every correction.
+ * Incremental regional spawn census: per-chunk, per-category counts maintained via per-entity
+ * {@link Ledger} entries (live + corpse buckets) so {@code NaturalSpawner.createState} reduces
+ * O(occupied chunks × categories) while evaluating chunk spawnability and entity-ticking corpse
+ * rules live. Periodic 256-gt audits reconcile through {@link #update} to preserve the ledger invariant.
  */
 public final class SpawnCensus {
 
@@ -78,54 +57,35 @@ public final class SpawnCensus {
 
     private static final MobCategory[] CATEGORIES = MobCategory.values();
     private static final int C = CATEGORIES.length;
-    /** Fixed 8×8 grid of the per-cell occupancy words used by island censuses. */
-    static final com.axalotl.fabrolia.common.regions.RegionGrid CELL_GRID =
-            new com.axalotl.fabrolia.common.regions.RegionGrid(CellIndex.SHIFT);
+    static final RegionGrid CELL_GRID = new RegionGrid(CellIndex.SHIFT);
     static final int REDUCE_GRAIN = 512;
-
-
-    // ---- ledger (mixed into Entity) ------------------------------------
 
     /** Mixin duck on {@link Entity}: the last-applied census contribution. */
     public interface Ledger {
         Object fabrolia$censusLock();
-        /** Level that owns the tracking entry and any recorded contribution, or null. */
         ServerLevel fabrolia$censusLevel();
         void fabrolia$setCensusLevel(ServerLevel level);
         long fabrolia$censusChunk();
         void fabrolia$setCensusChunk(long chunkKey);
-        /** 0 = no contribution; else bits0-1 bucket (1 live, 2 corpse),
-         *  bit2 mob-flag, bits3+ category ordinal. */
+        /** 0 = none; else bits0-1 bucket (1 live, 2 corpse), bit2 mob-flag, bits3+ category ordinal. */
         int fabrolia$censusState();
         void fabrolia$setCensusState(int state);
     }
 
-    // ---- per-level state ----------------------------------------------
-
     static final class LevelCensus {
-        /** Reversibly mixed packed chunk key → [category counts, Mob-only counts]. */
-        // Updates (including both category/cap slots) and zero eviction share
-        // the map's per-key compute lock. Readers remain weakly consistent.
+        /** Reversibly mixed packed chunk key -> [category counts, Mob-only counts]. */
         final ConcurrentHashMap<Long, AtomicIntegerArray> live = new ConcurrentHashMap<>();
         final ConcurrentHashMap<Long, AtomicIntegerArray> corpse = new ConcurrentHashMap<>();
-        /** Key sets of {@link #live} / {@link #corpse}, partitioned by
-         *  {@link #CELL_GRID} cell, so an island lane snapshots only its own
-         *  cells instead of filtering the whole level ledger per pass. */
         final CellIndex liveCells = new CellIndex();
         final CellIndex corpseCells = new CellIndex();
         final VectorUpdate[] liveUpdates = fabrolia$vectorUpdates(liveCells);
         final VectorUpdate[] corpseUpdates = fabrolia$vectorUpdates(corpseCells);
-        /** Entities whose TYPE has a MobSpawnCost in at least one source of the
-         *  level's natural_mob_spawns attribute — the only entities that can
-         *  contribute potential charges. Usually empty outside the nether. */
         final Set<Entity> costBearing = ConcurrentHashMap.newKeySet();
-        /** Null while unbuilt; {@link #ANY_COST_TYPE} when a timeline supplies spawn settings. */
-        volatile java.util.function.Predicate<net.minecraft.world.entity.EntityType<?>> costTypes;
+        volatile Predicate<EntityType<?>> costTypes;
         volatile long costTypesBuiltAt = Long.MIN_VALUE;
     }
 
-    // Long.hashCode folds packed X and Z with XOR, putting every chunk on
-    // x == z in the same CHM tree bin. Keep the full key, but spread its hash.
+    // Spread packed X^Z hashes so chunks along x == z do not collide into one CHM bin.
     static long fabrolia$mapKey(long packedPosition) {
         return HashCommon.mix(packedPosition);
     }
@@ -134,12 +94,7 @@ public final class SpawnCensus {
         return HashCommon.invMix(mapKey);
     }
 
-    /**
-     * One 64-bit occupancy word per 8×8 cell of ONE ledger map. Writers
-     * update it under the cell's CHM remap, nested inside the owning ledger
-     * key's remap; this index never calls back into the ledger. Readers take
-     * one word without locking a bin or coordinating with other readers.
-     */
+    /** 64-bit occupancy word per 8×8 cell of one ledger map; updated inside the ledger key remap. */
     static final class CellIndex {
         private static final int SHIFT = 3;
         private static final int LOCAL_MASK = (1 << SHIFT) - 1;
@@ -332,25 +287,19 @@ public final class SpawnCensus {
         }
     }
 
-    private static final java.util.function.Predicate<net.minecraft.world.entity.EntityType<?>> ANY_COST_TYPE =
-            type -> true;
+    private static final Predicate<EntityType<?>> ANY_COST_TYPE = type -> true;
 
-    /** Types that can have a MobSpawnCost anywhere in the level: the 26.3
-     *  natural_mob_spawns attribute is the dimension type's value overlaid by
-     *  the biome's (costs are merged, so the union is exact), then by timeline
-     *  tracks. Timeline keyframes are not enumerated: a dimension whose
-     *  timelines supply the attribute makes every type a candidate (charges are
-     *  still looked up per entity at its exact position). Static per datapack
-     *  state; rebuilt lazily and refreshed at most every 6000 gt so a datapack
-     *  reload converges without a dedicated hook. */
-    private static java.util.function.Predicate<net.minecraft.world.entity.EntityType<?>> fabrolia$costTypes(
-            ServerLevel level, LevelCensus c) {
+    /**
+     * Types with a {@code MobSpawnCost} in the level's dimension type or biomes (or any type if timelines supply the
+     * attribute).
+     */
+    private static Predicate<EntityType<?>> fabrolia$costTypes(ServerLevel level, LevelCensus c) {
         var t = c.costTypes;
         long now = level.getGameTime();
         if (t != null && now - c.costTypesBuiltAt < 6000L) {
             return t;
         }
-        var attribute = net.minecraft.world.attribute.EnvironmentAttributes.NATURAL_MOB_SPAWNS;
+        var attribute = EnvironmentAttributes.NATURAL_MOB_SPAWNS;
         boolean timelineSupplied = false;
         for (var timeline : level.dimensionType().timelines()) {
             if (timeline.value().attributes().contains(attribute)) {
@@ -358,29 +307,26 @@ public final class SpawnCensus {
                 break;
             }
         }
-        java.util.function.Predicate<net.minecraft.world.entity.EntityType<?>> built;
+        Predicate<EntityType<?>> built;
         if (timelineSupplied) {
             built = ANY_COST_TYPE;
         } else {
-            Set<net.minecraft.world.entity.EntityType<?>> types = new java.util.HashSet<>(
+            Set<EntityType<?>> types = new HashSet<>(
                     level.dimensionType().attributes()
-                            .applyModifier(attribute, net.minecraft.world.level.biome.MobSpawnSettings.EMPTY)
+                            .applyModifier(attribute, MobSpawnSettings.EMPTY)
                             .allSpawnCosts().keySet());
-            for (var biome : level.registryAccess()
-                    .lookupOrThrow(net.minecraft.core.registries.Registries.BIOME)) {
+            for (var biome : level.registryAccess().lookupOrThrow(Registries.BIOME)) {
                 types.addAll(biome.getAttributes()
-                        .applyModifier(attribute, net.minecraft.world.level.biome.MobSpawnSettings.EMPTY)
+                        .applyModifier(attribute, MobSpawnSettings.EMPTY)
                         .allSpawnCosts().keySet());
             }
-            Set<net.minecraft.world.entity.EntityType<?>> frozen = Set.copyOf(types);
+            Set<EntityType<?>> frozen = Set.copyOf(types);
             built = frozen::contains;
         }
         c.costTypes = built;
         c.costTypesBuiltAt = now;
         return built;
     }
-
-    // ---- the census reduce (createState point) -------------------------
 
     public record Reduced(Object2IntOpenHashMap<MobCategory> counts,
                           Long2ObjectOpenHashMap<int[]> mobSeed,
@@ -436,25 +382,13 @@ public final class SpawnCensus {
         return (int) (((long) keyCount + batchSize - 1L) / batchSize);
     }
 
-    /**
-     * O(occupied chunks × categories). Only occupied-key membership is
-     * snapshotted. Chunk spawnability ({@code chunkGetter.query}), live/corpse
-     * vectors, and the corpse entity-ticking predicate are still read together
-     * at the exact per-key census body, never cached ahead of that query.
-     * Large key sets fan out over the shared pool (Main's level census).
-     */
+    /** O(occupied chunks × categories) reduce; fans out over the shared pool for large key sets. */
     public static Reduced reduce(ServerLevel level, NaturalSpawner.ChunkGetter chunkGetter) {
         LevelCensus c = census(level);
         return reduce(level, c, chunkGetter, false, fabrolia$snapshotKeys(c));
     }
 
-    /** Same census, strictly on the calling thread — an island coordinator's
-     *  lane census: island concurrency never authorizes foreign-executor
-     *  fan-out. Only the ledger keys inside {@code cells} (the lane's own
-     *  grid cells, cut on {@code cellShift}) are snapshotted, through the
-     *  per-cell index: O(own cells + own occupied chunks), independent of the
-     *  rest of the level ledger. {@code chunkGetter} remains the
-     *  authoritative per-key membership and spawnability rule inside the body. */
+    /** Serial reduce over {@code cells} for an island coordinator's lane census. */
     public static Reduced reduceSerialCells(ServerLevel level, NaturalSpawner.ChunkGetter chunkGetter,
                                             LongList cells, int cellShift) {
         if (cellShift != CELL_GRID.shift) {
@@ -468,8 +402,7 @@ public final class SpawnCensus {
     private static Reduced reduce(ServerLevel level, LevelCensus c, NaturalSpawner.ChunkGetter chunkGetter,
                                   boolean serial, long[] keys) {
         Long2IntConcurrentHashMap ticking = ((TickingChunksAccess)
-                ((com.axalotl.fabrolia.common.mixin.world.ServerLevelEntityManagerAccessor) level)
-                        .fabrolia$entityManager()).fabrolia$tickingChunks();
+                ((ServerLevelEntityManagerAccessor) level).fabrolia$entityManager()).fabrolia$tickingChunks();
         if (keys.length == 0) {
             Reduced[] empty = new Reduced[1];
             RegionScheduler.runSuccessBodyIfHealthy(() -> empty[0] = new Reduced(
@@ -540,8 +473,6 @@ public final class SpawnCensus {
                     for (int i = 0, n = cells.size(); i < n; i++) {
                         long cell = cells.getLong(i);
                         Long mixedCellKey = fabrolia$mapKey(cell);
-                        // Independent cuts in the original live-then-corpse
-                        // order, not an atomic snapshot of the two ledgers.
                         long mask = census.liveCells.mask(mixedCellKey) | census.corpseCells.mask(mixedCellKey);
                         if (mask == 0L) continue;
                         if (observed == cellKeys.length) {
@@ -556,15 +487,10 @@ public final class SpawnCensus {
                         snapshot[0] = LongArrays.EMPTY_ARRAY;
                         return;
                     }
-                    // At one/two keys per observed cell, sorting chunk keys
-                    // directly is cheaper than sorting cell/mask pairs and
-                    // scanning their mostly empty rows.
                     if (population <= 2L * observed && population <= it.unimi.dsi.fastutil.Arrays.MAX_ARRAY_SIZE) {
                         snapshot[0] = fabrolia$expandSparseCells(cellKeys, masks, observed, (int) population);
                         return;
                     }
-                    // Sort only the observed cells and OR repeated visits
-                    // after capturing them, without reading either ledger again.
                     LongArrays.quickSort(cellKeys, masks, 0, observed);
                     int unique = 0;
                     long keyCount = 0;
@@ -609,8 +535,7 @@ public final class SpawnCensus {
         return LongArrays.trim(keys, unique);
     }
 
-    /** Packed long sort is signed Z, then unsigned X. Walk rows in that
-     *  order, so the result needs no per-chunk sort. */
+    /** Walk rows in packed-long order (signed Z, then unsigned X) so no per-chunk sort is needed. */
     private static void fabrolia$expandCellBands(long[] cellKeys, long[] masks, int count, long[] out) {
         final int side = 1 << CellIndex.SHIFT;
         final long rowMask = (1L << side) - 1L;
@@ -648,16 +573,13 @@ public final class SpawnCensus {
             CensusPart out,
             ParallelSpawnHelper.SpawnFanoutGate gate) {
         boolean[] queryAccepted = new boolean[1];
-        java.util.function.Consumer<net.minecraft.world.level.chunk.LevelChunk> accepted =
-                chunk -> queryAccepted[0] = true;
+        Consumer<LevelChunk> accepted = chunk -> queryAccepted[0] = true;
         for (int i = out.from; i < out.to; i++) {
             if (gate != null) {
                 gate.admitNext();
             }
             long key = keys[i];
             int sortedKeysIndex = i;
-            // One key is one admitted live query + ledger read. If W wins,
-            // no later key enters; an already-entered body fails normally.
             RegionScheduler.runSuccessBodyIfHealthy(() -> {
                 queryAccepted[0] = false;
                 chunkGetter.query(key, accepted);
@@ -875,15 +797,9 @@ public final class SpawnCensus {
         }
     }
 
-
-    // ---- audit (producer owner, 256-gt cadence) ------------------------
-
-    /** Ground-truth pass reusing the established two-strike purge + reconcile:
-     *  corrections land exclusively through {@link #update}, preserving the
-     *  ledger invariant. Also sweeps zero vectors. */
+    /** Periodic 256-gt audit: two-strike purge, reconcile, and zero-vector sweep. */
     public static void audit(ServerLevel level) {
-        var em = ((com.axalotl.fabrolia.common.mixin.world.ServerLevelEntityManagerAccessor) level)
-                .fabrolia$entityManager();
+        var em = ((ServerLevelEntityManagerAccessor) level).fabrolia$entityManager();
         var storage = ((TickingChunksAccess) em).fabrolia$sectionStorage();
         for (Entity e : SpawnIndex.getEntities(level)) {
             RegionScheduler.runSuccessBodyIfHealthy(() -> SpawnIndex.auditEntry(level, storage, e));

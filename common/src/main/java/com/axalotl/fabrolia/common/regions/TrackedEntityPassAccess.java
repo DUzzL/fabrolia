@@ -3,58 +3,35 @@ package com.axalotl.fabrolia.common.regions;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.phys.Vec3;
 
+import java.util.function.Consumer;
+
 /**
- * Duck installed on {@code ChunkMap.TrackedEntity} for Fabrolia's VMP tracker tick.
- *
- * <p>The snapshot is written once per tracker tick by the position pre-pass and
- * read by the viewer passes after that pre-pass completed (fan-out join). The
- * decisions of one tick use exactly the position recorded as the next tick's
- * "previous" position, so a move after the snapshot is always seen as a move on
- * the next tick.</p>
+ * Duck on {@code ChunkMap.TrackedEntity} for Fabrolia's VMP tracker tick.
+ * The pre-pass writes each tick's position snapshot once before viewer passes read it.
  */
 public interface TrackedEntityPassAccess {
 
-    /**
-     * Records this tick's position snapshot and, as vanilla's {@code ChunkMap.tick}
-     * does, moves {@code lastSectionPos} to the entity's section and sets
-     * {@code sectionPosChanged} when the section changed (installed VMP replaces
-     * that tick; vanilla's {@code sendEntityChanges} reads both fields).
-     *
-     * @param areaChunkChanged the area-index chunk read for this tick differs from
-     *                         the indexed one (read before the snapshot position)
-     * @return true if the tracker moved since the previous snapshot
-     */
+    /** Updates position snapshot, {@code lastSectionPos}, and {@code sectionPosChanged}; returns true if moved. */
     boolean fabrolia$passSnapshot(boolean areaChunkChanged);
 
-    /** Movement flag of the current snapshot. */
     boolean fabrolia$passMoved();
 
-    /**
-     * Exact vanilla {@code updatePlayer} outcome equals the current pairing, the
-     * tracker is live and nothing is staged or committing for it. False means the
-     * real (staged) body must run.
-     */
+    /** True iff vanilla {@code updatePlayer} matches current pairing, tracker is live, and nothing is staged. */
     boolean fabrolia$passPairingCurrent(ServerPlayer viewer, Vec3 viewerPos, int viewDistance);
 
-    /** {@code removePlayer(viewer)} would change nothing: not paired, nothing staged. */
+    /** True iff {@code removePlayer(viewer)} is a no-op (unpaired and nothing staged). */
     boolean fabrolia$passAbsentAndIdle(ServerPlayer viewer);
 
-    /** Lock-free read of the tracking state (writes stay under the tracker monitor). */
     int fabrolia$islandTrackingStateRelaxed();
 
-    /**
-     * When no membership is staged or committing, feeds every current viewer to
-     * {@code viewerSink} and returns true; otherwise returns false and feeds none.
-     */
-    boolean fabrolia$passViewersSettled(java.util.function.Consumer<ServerPlayer> viewerSink);
+    /** If no membership is staged or committing, feeds every current viewer to {@code viewerSink} and returns true. */
+    boolean fabrolia$passViewersSettled(Consumer<ServerPlayer> viewerSink);
 
-    /** VMP's removeEntityTracker was entered for this tracker generation. */
     void fabrolia$markVmpRemoved();
 
     boolean fabrolia$vmpRemoved();
 
-    /** Position + 1 in the tracker index's dense area-index mirror, 0 when absent
-     *  (index lock). */
+    /** 1-based slot in the dense area-index mirror, 0 when absent (index lock). */
     int fabrolia$denseSlot();
 
     void fabrolia$setDenseSlot(int slot);

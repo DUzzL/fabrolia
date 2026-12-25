@@ -4,20 +4,10 @@ import java.util.Objects;
 import java.util.concurrent.atomic.AtomicReferenceArray;
 
 /**
- * Primitive-long map for an externally serialized writer and concurrent readers.
- *
- * <p>Every bucket has immutable topology and is published with a volatile array
- * store. Existing values are replaced with one volatile write, avoiding a node
- * allocation on the player-movement path. Readers capture one table and one
- * bucket head, then traverse final links: no lock, key boxing, allocation,
- * retry, or exposure to an in-progress structural mutation. Rehashing builds a
- * detached table and publishes it with one volatile root write, so a reader
- * observes either complete table generation.</p>
- *
- * <p>Mutation methods are deliberately not internally locked. Callers must
- * serialize every {@link #put(long, Object)} and {@link #remove(long)} operation.
- * Different writer threads are supported when an external lock establishes that
- * ordering.</p>
+ * Primitive-long map for an externally serialized writer and lock-free concurrent readers.
+ * Bucket chains are immutable and published via volatile array writes; existing values update
+ * in place via a volatile field write, and rehashes publish a detached table via one volatile
+ * root write. Callers must externally serialize {@link #put} and {@link #remove}.
  */
 public final class PublishedLong2ObjectMap<V> {
 

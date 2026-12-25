@@ -2,6 +2,7 @@ package com.axalotl.fabrolia.common.mixin.commands;
 
 import com.axalotl.fabrolia.common.regions.FunctionPartition;
 import com.axalotl.fabrolia.common.regions.FunctionPlayerSnapshot;
+import com.axalotl.fabrolia.common.regions.FunctionReadOnlyScoreAccess;
 import com.axalotl.fabrolia.common.regions.IslandFunctionScope;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.scores.Objective;
@@ -57,7 +58,7 @@ public abstract class IslandFunctionScoreboardGuardMixin {
                                             CallbackInfoReturnable<ScoreAccess> cir) {
         FunctionPartition scope = IslandFunctionScope.current();
         if (scope == null || holder instanceof Entity) return;
-        cir.setReturnValue(new com.axalotl.fabrolia.common.regions.FunctionReadOnlyScoreAccess(
+        cir.setReturnValue(new FunctionReadOnlyScoreAccess(
                 cir.getReturnValue(), scope, holder.getScoreboardName() + " / " + objective.getName()));
     }
 

@@ -4,56 +4,33 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.ReentrantLock;
 
 /**
- * Per-{@code LevelChunk} publication fence between mutable chunk writes and an
- * immutable full-chunk packet enqueue.
+ * Per-{@code LevelChunk} publication fence between chunk writes and full-chunk packet enqueues.
  *
- * <p>The generation check in {@link ChunkDelivery} is necessary but is not a
- * commit by itself: a writer can otherwise start changing the chunk after
- * Main's last check and enqueue its authoritative block correction before Main
- * enqueues the older full snapshot. The client would then apply {@code AIR}
- * first and the stale full chunk second. This gate supplies the missing
- * writer-start linearization point:
- *
- * <ul>
- *   <li>a chunk write briefly owns the gate, bumps the generation, and releases
- *       it <em>before</em> invoking any {@code LevelChunk} body or callback;</li>
- *   <li>Main never waits for a writer.  It takes the fair gate only if
- *       immediately available, rechecks the expected generation, and holds it
- *       only through a non-blocking connection event-loop task offer;</li>
- *   <li>a writer which arrives after that commit waits only until the old send
- *       task has entered the same event-loop FIFO used by later connection
- *       sends, then bumps, releases, mutates, and publishes its newer update.
- *       A writer which arrived first either makes Main's try fail or changes
- *       the generation before Main can commit.</li>
- * </ul>
- *
- * <p>No arbitrary world method runs under this gate. Nested/cross-chunk writes
- * therefore never retain fence A while acquiring fence B, and block callbacks
- * cannot create a fence-to-world reverse edge. This is deliberately not an
- * island claim and Main never blocks on it. Fair zero-time admission also
- * prevents repeated player sends from barging ahead of a queued writer.
+ * <p>Prevents a writer from mutating a chunk after Main's generation check and sending a newer block
+ * correction ahead of Main's stale full-chunk packet. Writers briefly lock the fair gate, bump
+ * {@link #generation}, and unlock before running any world body (never holding two chunk fences or
+ * calling back into world code). Main never blocks: it uses timed-zero {@code tryLock} (which
+ * respects queued writers, unlike untimed {@code tryLock()}), verifies the generation, and releases
+ * right after its non-blocking event-loop offer.
  */
 public final class ChunkWriteEnqueueFence {
 
     private final ReentrantLock gate = new ReentrantLock(true);
     private volatile long generation;
 
-    /** Generation of the newest sealed packet; only the chunk's owner touches it. */
+    /** Generation of the newest sealed packet; owner-only. */
     private long sealedGeneration = -1L;
 
-    /** Gate-owned invariant state; only Main retains the lock across two calls. */
+    /** Gate-owned invariant; only Main holds the lock across reserve/release. */
     private boolean enqueueReservation;
 
-    /** Current stable write generation. */
     public long generation() {
         return generation;
     }
 
     /**
-     * Linearizes the start of one write. Writers may wait only behind another
-     * short generation bump or Main's bounded event-loop task publication; the
-     * gate is always released before the caller invokes its mutation body.
-     * A throwing body deliberately leaves this generation invalidated.
+     * Linearizes the start of one write before the caller mutates the chunk. A throwing mutation
+     * deliberately leaves the bumped generation invalidated.
      */
     public void markWriteStart() {
         gate.lock();
@@ -71,12 +48,12 @@ public final class ChunkWriteEnqueueFence {
         }
     }
 
-    /** One generation bump for callers which do not wrap a larger mutation. */
+    /** One generation bump for callers that do not wrap a larger mutation. */
     public void bump() {
         markWriteStart();
     }
 
-    /** The generation to stamp on the packet the owner builds next. */
+    /** Generation to stamp on the packet the owner builds next. */
     public long sealGeneration() {
         long sealed = generation;
         sealedGeneration = sealed;
@@ -84,11 +61,8 @@ public final class ChunkWriteEnqueueFence {
     }
 
     /**
-     * The owner announces a change to the chunk's viewers. Block entities may do
-     * that without marking the chunk unsaved (a spawner that picks its next mob),
-     * and then only this call tells that the sealed packet is out of date. Every
-     * other write has raised the generation already, so the gate is entered once
-     * per seal at most.
+     * Marks the sealed packet out of date when an owner announces a viewer change without marking
+     * the chunk unsaved (e.g. a spawner changing mob). Enters the gate at most once per seal.
      */
     public void announceChange() {
         if (generation == sealedGeneration) {
@@ -96,10 +70,7 @@ public final class ChunkWriteEnqueueFence {
         }
     }
 
-    /**
-     * Non-blocking Main-side commit reservation.  The timed-zero form honors
-     * this fair lock's queued-writer order, unlike {@link ReentrantLock#tryLock()}.
-     */
+    /** Non-blocking Main reservation; timed-zero lock preserves fair FIFO for queued writers. */
     public boolean tryReserveEnqueue(long expectedGeneration) {
         if (generation != expectedGeneration) {
             return false;

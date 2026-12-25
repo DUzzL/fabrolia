@@ -8,13 +8,8 @@ import java.lang.reflect.Method;
 import java.util.Map;
 
 /**
- * Fail-closed predicates for tick injectors present in the production pack but not
- * available on the common compile classpath.
- *
- * <p>This is deliberately an eligibility belt, not another feature gate. Unknown
- * layout, inaccessible state, or an active mod action keeps that player on the
- * established main path. The checks do not claim arbitrary transformed-tick
- * equivalence; they only exclude the concrete known active-state hazards.
+ * Fail-closed idle probes for known external player-tick injectors (Carpet, FSit) absent from the
+ * common compile classpath; unknown or active state keeps the player on Main.
  */
 final class PlayerTickKnownModEnvelope {
 

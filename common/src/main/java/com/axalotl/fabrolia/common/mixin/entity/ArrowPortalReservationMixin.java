@@ -7,11 +7,7 @@ import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.entity.projectile.arrow.AbstractArrow;
 import org.spongepowered.asm.mixin.Mixin;
 
-/**
- * A trident with Loyalty that starts its way back inside a Nether portal has left the level. While its transfer
- * waited, the owner beside the portal picked up a copy, the trident's removal was refused, and it arrived in the
- * other dimension as well.
- */
+/** Prevents picking up a projectile (e.g. Loyalty trident) already queued for a Nether portal transfer. */
 @Mixin(AbstractArrow.class)
 public abstract class ArrowPortalReservationMixin {
     @WrapMethod(method = "playerTouch")

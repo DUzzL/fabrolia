@@ -53,8 +53,7 @@ public abstract class ThreadSafeLegacyRandomSourceMixin implements FabroliaRando
     /**
      * @author Fabrolia
      * @reason Ordinary sources retain their canonical LCG on every venue.
-     *         Only explicitly shared world entropy is striped on workers;
-     *         its previous 30-worker CAS contention cost 52% in prof19.
+     *         Only the shared world RNG is striped: one CAS for all workers halved their throughput.
      */
     @Overwrite
     public int next(int bits) {

@@ -9,11 +9,8 @@ import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.ModifyVariable;
 
 /**
- * Write landing (feature off: not applied, {@code IslandTickUnit} runs as compiled). A unit the
- * landing gate held or pulled keeps its deadline phase: its next deadline is one period after its
- * own deadline (whole periods later when it completed that far behind), not its start or end.
- * Changes the final deadline of {@code prepareCompletion}, before the plan. FIX11 c3: with the Main
- * clock ({@code MainClock}) the deadline is Main's due time of the next tick instead.
+ * Preserves deadline phase when write landing holds or pulls a unit, or follows {@code MainClock}'s
+ * tick grid when the Main clock is active.
  */
 @Mixin(value = IslandTickUnit.class, remap = false)
 abstract class IslandUnitLandingMixin {
@@ -22,7 +19,6 @@ abstract class IslandUnitLandingMixin {
     private static long fabrolia$keepLandingPhase(long next, @Local(argsOnly = true) IslandRegistry.PIsland island,
             @Local(name = "end") long end, @Local(name = "tickNanos") long tickNanos,
             @Local(name = "chain") boolean chain, @Local(name = "nextLogicalTick") long nextLogicalTick) {
-        // FIX11 c3 (A): with the Main clock the deadline follows Main's tick grid.
         return OrderIds.completionDeadline(island, nextLogicalTick, next, end, tickNanos, chain);
     }
 }

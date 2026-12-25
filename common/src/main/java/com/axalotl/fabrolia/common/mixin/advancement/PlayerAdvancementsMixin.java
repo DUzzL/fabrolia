@@ -23,10 +23,9 @@ import org.spongepowered.asm.mixin.injection.At;
 import java.util.Set;
 
 /**
- * Contract C1: award, revoke and flushDirty run synchronously on the player's owner
- * thread with vanilla's return value; another mod's call from elsewhere on the server
- * goes through {@link AdvancementOwnership#mutateOnOwner}. The listener/progress monitors
- * keep an off-owner trigger's listener snapshot consistent against the owner's mutations.
+ * Routes award, revoke and flushDirty to the player's owner thread via
+ * {@link AdvancementOwnership#mutateOnOwner}; listener/progress monitors keep off-owner
+ * snapshots consistent with owner mutations.
  */
 @Mixin(PlayerAdvancements.class)
 public abstract class PlayerAdvancementsMixin {
@@ -60,13 +59,11 @@ public abstract class PlayerAdvancementsMixin {
     }
 
     /**
-     * {@code PlayerPredicate.advancements} reads through this insert-on-miss accessor,
-     * also for another player's progress (a vehicle/passenger sub-predicate evaluated
-     * by an off-owner producer); the monitor keeps that plain-map insert exclusive.
+     * {@code PlayerPredicate.advancements} may insert on miss for another player; monitor keeps the plain map
+     * exclusive.
      */
     @WrapMethod(method = "getOrStartProgress(Lnet/minecraft/advancements/AdvancementHolder;)Lnet/minecraft/advancements/AdvancementProgress;")
-    private net.minecraft.advancements.AdvancementProgress fabrolia$lockProgressStart(
-            AdvancementHolder holder, Operation<net.minecraft.advancements.AdvancementProgress> original) {
+    private AdvancementProgress fabrolia$lockProgressStart(AdvancementHolder holder, Operation<AdvancementProgress> original) {
         synchronized (this) {
             return original.call(holder);
         }

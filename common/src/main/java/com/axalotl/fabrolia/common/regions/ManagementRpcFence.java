@@ -7,27 +7,16 @@ import java.util.concurrent.atomic.LongAdder;
 import java.util.function.Supplier;
 
 /**
- * The all-island fence for vanilla's JSON-RPC management service (dedicated server, off by default).
+ * All-island fence for vanilla's JSON-RPC management service (dedicated server).
  *
- * <p>Vanilla builds every management method {@code runOnMainThread} (the builder default; only
- * {@code rpc.discover} opts out), and {@code Connection.dispatchIncomingRequest} runs it as a Main task
- * ({@code MinecraftApi.submit -> DedicatedServer.submit}) and joins it. In vanilla that task runs
- * between ticks, while no simulation runs. In Fabrolia islands tick during Main's task drain, and
- * nothing on this path took the fence that console, RCON and player commands take
- * ({@code CommandsMixin}). So the setters (forced game mode, view and simulation distance,
- * difficulty, game rules, operators, allowlist, bans) wrote while islands ran. The fence restores
- * vanilla's between-ticks view.
- *
- * <p>Known read-only methods skip it, so a monitoring poll costs no fence. Every other method,
- * including methods that mods register, runs under the bounded fence {@code CommandsMixin} gives a
- * direct caller. A RuntimeException of the body stays ordinary: vanilla answers it with a JSON-RPC
- * error. Any other Throwable is fatal, as for a fenced command body.
+ * <p>Management tasks run on Main between ticks, where islands still tick in Fabrolia. Known
+ * read-only methods skip the fence; all others (including mod-registered methods) run under the
+ * bounded fence. Body {@link RuntimeException}s propagate as JSON-RPC errors; other Throwables are fatal.
  */
 public final class ManagementRpcFence {
-    /** The budget {@code CommandsMixin} gives a direct caller's fence. */
     private static final long FENCE_TRY_NANOS = 5_000_000_000L;
 
-    /** Paths of the read-only {@code minecraft:} methods (Minecraft 26.4 {@code IncomingRpcMethods}). */
+    /** Read-only {@code minecraft:} paths ({@code IncomingRpcMethods}). */
     static final Set<String> READ_ONLY = Set.of(
             "allowlist", "bans", "ip_bans", "operators", "players", "gamerules", "server/status",
             "serversettings/autosave", "serversettings/difficulty", "serversettings/enforce_allowlist",

@@ -9,13 +9,7 @@ import org.apache.commons.lang3.mutable.MutableLong;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
 
-/**
- * Timer clock fix ({@link TimerClocks}): the stroll-to-POI throttle lives in the
- * behaviour lambda, out of reach of a clock move. A stamp further ahead than
- * any legal one ({@link TimerClocks#STROLL_TO_POI_MAX_LEAD}) is residue of a
- * clock that was ahead: the stroll is due now, so a villager that entered an
- * island behind still walks to its meeting point and job site.
- */
+/** Heals future residue in {@code StrollToPoi}'s lambda-captured throttle ({@link TimerClocks}). */
 @Mixin(StrollToPoi.class)
 public abstract class StrollToPoiTimerClockMixin {
 

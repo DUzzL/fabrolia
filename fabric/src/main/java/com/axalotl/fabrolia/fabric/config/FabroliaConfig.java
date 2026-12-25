@@ -2,28 +2,24 @@ package com.axalotl.fabrolia.fabric.config;
 
 import com.electronwill.nightconfig.core.CommentedConfig;
 import com.electronwill.nightconfig.core.file.CommentedFileConfig;
+import com.electronwill.nightconfig.core.io.WritingMode;
 import net.fabricmc.loader.api.FabricLoader;
 
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
+import java.util.function.IntConsumer;
+import java.util.function.IntSupplier;
 import java.util.function.Supplier;
 
 import static com.axalotl.fabrolia.common.config.FabroliaConfig.*;
 
 /**
- * Fabric/TOML persistence for {@link com.axalotl.fabrolia.common.config.FabroliaConfig}.
- *
- * <p>Every key persisted here is also runtime-toggleable via {@code /fabrolia ...}
- * commands — both layers MUST stay in sync. If you add a flag in the common
- * config and wire a command, add it here too so the runtime toggle survives
- * a restart.
- *
- * <p>The save/load shape is data-driven: {@link #ENTRIES} declares every key
- * once with its section, type, and human-readable description. {@code save},
- * {@code load}, and {@code restoreComments} all walk the same table so a new
- * flag means a single new {@code ENTRIES.add(...)} call.
+ * Fabric TOML persistence for {@link com.axalotl.fabrolia.common.config.FabroliaConfig}.
+ * Keep {@link #ENTRIES} in sync with common config flags and commands.
  */
 public class FabroliaConfig {
 
@@ -32,28 +28,15 @@ public class FabroliaConfig {
                             FabricLoader.getInstance().getConfigDir().resolve("fabrolia.toml"))
                     .preserveInsertionOrder()
                     .sync()
-                    // Atomic replace: the async-preference persist happens at
-                    // command time; a crash mid-write must never leave a
-                    // truncated TOML (write temp + atomic move).
-                    .writingMode(com.electronwill.nightconfig.core.io.WritingMode.REPLACE_ATOMIC)
+                    // Atomic replace prevents truncated TOML on crash during command-time saves.
+                    .writingMode(WritingMode.REPLACE_ATOMIC)
                     .build();
 
     private static CommentedFileConfig CONFIG;
 
-    // ────────────────────────────────────────────────────────────────────
-    //  Section banner helper — a one-line title that introduces a
-    //  group of keys in the TOML file. The banner becomes the leading
-    //  comment block of the first key in each section.
-    // ────────────────────────────────────────────────────────────────────
-
     private static String banner(String title) {
         return "\n── " + title + " ──\n";
     }
-
-    // ────────────────────────────────────────────────────────────────────
-    //  Schema. Each Entry pairs a key with its getter/setter (reflection-free)
-    //  and its description. Section markers are blank entries with a banner.
-    // ────────────────────────────────────────────────────────────────────
 
     private interface Entry {
         String key();
@@ -63,8 +46,7 @@ public class FabroliaConfig {
     }
 
     private static Entry bool(String key, String section, String desc,
-                              java.util.function.BooleanSupplier get,
-                              java.util.function.Consumer<Boolean> set) {
+                              BooleanSupplier get, Consumer<Boolean> set) {
         String comment = section != null ? section + desc : desc;
         return new Entry() {
             public String key() { return key; }
@@ -75,8 +57,7 @@ public class FabroliaConfig {
     }
 
     private static Entry intEntry(String key, String section, String desc,
-                                  java.util.function.IntSupplier get,
-                                  java.util.function.IntConsumer set) {
+                                  IntSupplier get, IntConsumer set) {
         String comment = section != null ? section + desc : desc;
         return new Entry() {
             public String key() { return key; }
@@ -87,8 +68,7 @@ public class FabroliaConfig {
     }
 
     private static Entry stringList(String key, String section, String desc,
-                                    Supplier<List<String>> get,
-                                    java.util.function.Consumer<List<String>> set) {
+                                    Supplier<List<String>> get, Consumer<List<String>> set) {
         String comment = section != null ? section + desc : desc;
         return new Entry() {
             public String key() { return key; }
@@ -96,8 +76,6 @@ public class FabroliaConfig {
             public Object read() { return get.get(); }
             public void write(Object v) {
                 if (!(v instanceof List<?> l)) return;
-                // A hand-edited TOML may hold non-string items; they must not
-                // reach the String-typed config sets.
                 List<String> strings = new ArrayList<>(l.size());
                 for (Object item : l) {
                     if (item instanceof String s) strings.add(s);

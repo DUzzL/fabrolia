@@ -8,6 +8,7 @@ import net.caffeinemc.mods.lithium.common.tracking.entity.SectionedEntityMovemen
 import net.caffeinemc.mods.lithium.common.util.tuples.WorldSectionBox;
 import net.caffeinemc.mods.lithium.common.world.LithiumData;
 import net.caffeinemc.mods.lithium.mixin.util.entity_movement_tracking.PersistentEntitySectionManagerAccessor;
+import net.caffeinemc.mods.lithium.mixin.util.entity_movement_tracking.ServerLevelAccessor;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.entity.EntityAccess;
 import net.minecraft.world.level.entity.EntitySection;
@@ -62,18 +63,10 @@ public abstract class FabroliaLithiumEntityMovementTrackerMixin<E extends Entity
     private Set<SectionedEntityMovementListener> fabrolia$listeners;
 
     /**
-     * Supersedes the shadowed plain {@code maxChangeTime} (kept only as the seed).
-     * Canonical trackers are SHARED — every hopper whose pickup box lands in the
-     * same section set interns the same instance, and a hopper MINECART checks its
-     * tracker in the entity phase concurrently with item-movement emits on other
-     * region workers. The plain field allowed (a) lost updates when two checks
-     * drained sections concurrently (both read-then-wrote the max; the larger
-     * time could be overwritten) and (b) reads with no happens-before at all
-     * outside the phase-barrier chains — either way a later isUnchangedSince
-     * could answer "unchanged" over a recorded change and the hopper/cart skips
-     * its item search while items float past (autosorter unloader report,
-     * 2026-07-06). CAS-max on an AtomicLong makes the merge lossless and every
-     * read coherently ordered.
+     * Supersedes the shadowed plain {@code maxChangeTime} (used only as the initial seed).
+     * Shared interned trackers are updated and read concurrently across region workers; CAS-max
+     * prevents lost updates and missing happens-before edges that would cause hoppers/carts to
+     * skip item searches.
      */
     @Unique
     private AtomicLong fabrolia$maxChangeTime;
@@ -186,18 +179,9 @@ public abstract class FabroliaLithiumEntityMovementTrackerMixin<E extends Entity
     }
 
     /**
-     * Lifecycle under the tracker's instance monitor. Canonical trackers are SHARED
-     * (interned per section-box + class), and hoppers/hopper carts register and
-     * unregister lazily from whatever worker ticks them. Lithium's {@code register}
-     * body — plain {@code timesRegistered++}, the sortedSections/sectionVisible
-     * build, per-section listener adds — previously ran completely unsynchronized,
-     * so two concurrent registers (or a register racing the teardown below) could
-     * corrupt the shared tracker: double-built section lists, lost listener
-     * registrations, a permanently blind tracker whose hoppers then skip pickups
-     * (autosorter unloader report, 2026-07-06). Lifecycle is cold (BE create/
-     * destroy); the hot paths (isUnchangedSince / emitEntityMovement) stay
-     * lock-free. No lock cycle: the monitor is only ever nested OUTSIDE the
-     * section-storage write lock and the interner monitor, never inside either.
+     * Serializes cold lifecycle ({@code register}/{@code unRegister}) on shared interned trackers;
+     * hot paths stay lock-free. Lock order: always outside section-storage write lock and interner
+     * monitor.
      */
     @WrapMethod(method = "register")
     private void fabrolia$wrapRegister(ServerLevel world, Operation<Void> original) {
@@ -217,8 +201,7 @@ public abstract class FabroliaLithiumEntityMovementTrackerMixin<E extends Entity
             SectionedEntityMovementTracker<E> self = (SectionedEntityMovementTracker<E>) (Object) this;
 
             EntitySectionStorage<E> cache = ((PersistentEntitySectionManagerAccessor<E>)
-                    ((net.caffeinemc.mods.lithium.mixin.util.entity_movement_tracking.ServerLevelAccessor) world)
-                            .getEntityManager()).getCache();
+                    ((ServerLevelAccessor) world).getEntityManager()).getCache();
 
             ((LithiumData) world).lithium$getData().entityMovementTrackers().deleteCanonical(self);
 

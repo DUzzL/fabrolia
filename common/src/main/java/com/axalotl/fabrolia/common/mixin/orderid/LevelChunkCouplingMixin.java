@@ -13,7 +13,7 @@ import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
-/** Design 11: a command block attached to a chunk joins its level's coupling group. */
+/** A command block attached to a chunk joins its level's coupling group. */
 @Mixin(LevelChunk.class)
 abstract class LevelChunkCouplingMixin {
     @Shadow @Final private Level level;

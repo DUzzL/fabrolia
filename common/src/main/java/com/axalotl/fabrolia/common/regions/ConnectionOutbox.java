@@ -14,47 +14,33 @@ import java.lang.invoke.VarHandle;
 import java.util.ArrayList;
 import java.util.Queue;
 import java.util.concurrent.Executor;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.function.Supplier;
 
 /**
- * One connection's ordered off-loop transport FIFO in front of its Netty event loop.
+ * Per-connection ordered off-loop transport FIFO in front of its Netty event loop.
  *
- * <p>Vanilla posts one {@code EventLoop.execute} per off-loop packet; each can write the
- * loop's eventfd. Here every off-loop transport operation of the connection (send,
- * flush, Fabrolia's ordered tasks) is appended to one FIFO, and drain tasks run the
- * appended operations on the loop thread in append order. The per-connection order of
- * these operations is therefore exactly the order of the appends, whichever thread
- * made them; which drain task runs an operation never matters.
- *
- * <p>A region worker step may hold its own listener-free sends and flushes: they are
- * appended immediately (their FIFO position is fixed at the send) but the drain is
- * scheduled when the step ends, so one step costs one wakeup per connection it touched
- * instead of one per packet. This is vanilla's own shape for Main, whose tick suspends
- * flushing and releases a player's packets when the tick ends; an island step releases
- * its packets at the end of its own unit. Any other off-loop operation on that
- * connection schedules a drain immediately and so carries the held operations out with
- * it.
- *
- * <p>{@code state} only coalesces posts: once a drain is posted (or being posted) with
- * the needed wakeup, later appenders rely on it; every drain re-checks the FIFO after
- * clearing the state, so nothing appended is ever left without a drain.
+ * <p>Every off-loop send, flush, and ordered task is appended to one FIFO and drained on the loop
+ * thread in append order, avoiding per-packet eventfd wakeups. A region worker step may hold its
+ * listener-free sends/flushes (still appended immediately to fix FIFO order) and schedule one drain
+ * when the step ends; any non-holdable operation publishes them immediately. {@code state} coalesces
+ * drain posts via a Dekker pair with {@link #drain()}.
  */
 public final class ConnectionOutbox {
 
-    /** Netty's own task logger: an operation that throws behaves as a failed loop task. */
+    /** Netty's own task logger so throwing operations behave like failed loop tasks. */
     private static final InternalLogger TASK_LOGGER =
             InternalLoggerFactory.getInstance(AbstractEventExecutor.class);
 
     private static final int IDLE = 0;
-    /** A drain is posted (or being posted) without a wakeup: only {@code flush=false}
-     *  sends are waiting, like VMP's lazy execute of such a send. */
+    /** Drain posted without a wakeup (only {@code flush=false} sends, like VMP's lazy execute). */
     private static final int LAZY = 1;
-    /** A drain is posted (or being posted) with a wakeup. */
+    /** Drain posted with a wakeup. */
     private static final int EAGER = 2;
 
-    /** Queue segment size: one segment covers a busy step's packets to one player. */
+    /** Segment size covering a busy step's packets to one player. */
     private static final int OPERATION_CHUNK = 256;
-    /** The largest capacity Netty's MPSC queue accepts (its own task queues use it). */
+    /** Largest capacity Netty's MPSC queue accepts. */
     private static final int OPERATION_CAPACITY = 1 << 30;
 
     private static final VarHandle STATE;
@@ -67,7 +53,7 @@ public final class ConnectionOutbox {
         }
     }
 
-    /** Netty's own MPSC task queue: entries are Runnables or bare listener-free flushing packets. */
+    /** Netty MPSC queue: entries are Runnables or bare listener-free flushing packets. */
     private final Queue<Object> operations =
             PlatformDependent.newMpscQueue(OPERATION_CHUNK, OPERATION_CAPACITY);
     private final Runnable drain = this::drain;
@@ -81,20 +67,17 @@ public final class ConnectionOutbox {
         void send(Packet<?> packet, ChannelFutureListener listener, boolean flush);
     }
 
-    /** Outbox for Runnable operations only. */
     public ConnectionOutbox() {
         this(null);
     }
 
-    /** Binds a connection's loop-thread send method once, instead of capturing it for every packet. */
+    /** Binds a connection's loop-thread send method once instead of capturing per packet. */
     public ConnectionOutbox(PacketSender packetSender) {
         this.packetSender = packetSender;
     }
 
-    /** Appends an off-loop packet send to an outbox with a bound sender. */
     public void offerSend(Executor loop, Packet<?> packet, ChannelFutureListener listener, boolean flush) {
-        // Store the common send directly in the same FIFO. Keep Runnable packets distinguishable
-        // from tasks, and keep a null packet's failure on the loop, not in Queue.offer.
+        // Store bare sends directly; keep Runnable packets distinct and null-packet failures on the loop.
         if (listener == null && flush && packet != null && !(packet instanceof Runnable)) {
             offerOperation(loop, packet, true, true);
         } else {
@@ -103,12 +86,9 @@ public final class ConnectionOutbox {
     }
 
     /**
-     * Appends one off-loop transport operation. {@code wake} is the operation's need to
-     * wake the loop (a flush, or a send with {@code flush=true}); without it the drain is
-     * queued lazily, like VMP's lazy execute of a non-flushing send. A {@code holdable}
-     * operation issued inside a region worker step is published when the step ends.
-     * A refused post (the loop is shutting down) propagates; the refused operation stays
-     * appended and may or may not still run.
+     * Appends an off-loop transport operation. {@code wake=false} uses lazy execution; {@code holdable}
+     * defers drain scheduling to the end of a worker step. A rejected post propagates with the
+     * operation left appended.
      */
     public void offer(Executor loop, Runnable operation, boolean wake, boolean holdable) {
         offerOperation(loop, operation, wake, holdable);
@@ -124,38 +104,27 @@ public final class ConnectionOutbox {
         }
     }
 
-    /** An accepted external task owns a scheduler permit until its body or cancellation.
-     * Another producer's EAGER may mean only that it is trying to post. Its executor
-     * can still reject it, so give this task its own confirmed wakeup before returning.
-     * The shared FIFO (not the identity of the drain) still orders all operations. */
+    /**
+     * Posts a confirmed wakeup directly instead of coalescing on {@code state}, so an accepted
+     * external task holding a scheduler permit never relies on another thread's unconfirmed post.
+     */
     public void execute(Executor loop, Runnable task) {
         append(task);
         loop.execute(drain);
     }
 
     private void append(Object operation) {
-        // Like Netty's own task queue: a full queue rejects, it never drops silently.
         if (!operations.offer(operation)) {
-            throw new java.util.concurrent.RejectedExecutionException(
+            throw new RejectedExecutionException(
                     "connection outbox is full (" + OPERATION_CAPACITY + " operations)");
         }
     }
 
     /**
-     * Called right before a Channel operation that posts itself to the loop outside this
-     * FIFO (close, Connection.tick's flush): a drain is queued now, so every operation
-     * appended before this call, held ones included, runs before that operation. It queues
-     * its own drain rather than trusting {@code state}: a concurrent scheduler may have won
-     * the state but not have posted yet. The drain is queued lazily; the direct operation
-     * behind it wakes the loop (VMP may redirect the tick flush away, and then nothing here
-     * needs a wakeup).
-     *
-     * <p>An operation appended after this call may still be run by a drain queued ahead of
-     * the direct operation. That never inverts a causal pair at the two callers: after a
-     * close the Connection reports itself disconnected, so a later send, direct or from an
-     * ordered task, goes to its pending queue instead of the channel; and a flush that
-     * writes more than vanilla's flush did only puts bytes on the wire earlier. A protocol
-     * switch has no such argument and goes through {@link #offerChannelOperation} instead.
+     * Queues a lazy drain directly (bypassing {@code state}) right before an out-of-band Channel
+     * operation (close, tick flush) so all prior FIFO operations run first; the direct operation
+     * wakes the loop (or skips wakeup if a mod redirects the flush away). Protocol switches must
+     * use {@link #offerChannelOperation} instead because later packets cannot safely overtake them.
      */
     public void publishBeforeDirect(Executor loop) {
         if (operations.isEmpty()) return;
@@ -167,16 +136,8 @@ public final class ConnectionOutbox {
     }
 
     /**
-     * Appends an off-loop Channel operation that vanilla issues as its own loop task and
-     * whose place among this connection's packets matters: the pipeline task of
-     * {@code Connection.setupOutboundProtocol} / {@code setupInboundProtocol}. Since 26.4
-     * vanilla posts that write and returns without waiting for it, so a packet sent right
-     * after the switch (a command's feedback after {@code switchToConfig}) is queued behind
-     * it, and every packet sent before it is ahead of it. In this FIFO the operation keeps
-     * exactly that place: after every operation appended before this call, before every
-     * operation appended after it. Published at once with a wakeup, never held.
-     * {@code promise} completes as the operation's own future; an operation that throws
-     * fails the promise and then behaves as a failed loop task.
+     * Appends an off-loop Channel operation (e.g. protocol switch) in strict FIFO position among
+     * packets, published immediately with a wakeup, completing {@code promise} from its future.
      */
     public void offerChannelOperation(Executor loop,
                                       Supplier<? extends Future<Void>> operation,

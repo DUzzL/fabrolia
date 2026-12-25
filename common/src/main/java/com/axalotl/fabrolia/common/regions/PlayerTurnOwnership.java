@@ -1,33 +1,15 @@
 package com.axalotl.fabrolia.common.regions;
 
+import com.axalotl.fabrolia.common.ParallelProcessor;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 
 /**
- * Session-based answer to "may the current thread mutate this player's
- * per-player gameplay state (advancements, recipe book, stats) right now".
- *
- * <p>Ownership follows the A5 turn session, never geometry alone: a region
- * worker holding the player's cell does not own a player that physical Main
- * ticks through MAIN_SYNC. Exactly one venue answers {@code true} at a time:
- * <ul>
- *   <li>the player's own A5 turn (early body incl. packet replay, late body);</li>
- *   <li>an island worker of the island attached to the player's session while
- *       that session rests between turns (ISLAND_READY, EARLY_DONE) and the
- *       worker's cell neighbours the player
- *       ({@link AsyncIslandPlayerTicks#ownsLifecycleMutation}, the same authority
- *       death/ride lifecycle mutations use);</li>
- *   <li>physical Main while no island holds the session (MAIN, Main fallback,
- *       Main handoff/drain, disconnected, unsupported player type,
- *       constructor-time load), or while Main holds the global fence, every
- *       claim of the player's level, or the claim of the attached island;</li>
- *   <li>physical Main whenever no async island is live: lockstep region
- *       workers and pool threads never own a player, which ticks on Main.</li>
- * </ul>
- * Ordered cheapest first: thread-local turn markers, then volatile fence
- * state, then the session view; the worker probe takes the scheduler
- * lifecycle monitor only after every cheaper answer was negative.
+ * Session-based ownership check for mutating a player's per-player gameplay state (advancements,
+ * recipe book, stats): true for the player's active turn, an attached island worker while resting
+ * between turns with lifecycle authority, or Main when unattached or holding the fence/claim.
+ * Never by geometry alone: a worker holding the cell does not own a player Main ticks via MAIN_SYNC.
  */
 public final class PlayerTurnOwnership {
 
@@ -35,15 +17,14 @@ public final class PlayerTurnOwnership {
 
     public static boolean currentThreadOwns(ServerPlayer player) {
         if (AsyncIslandPlayerTicks.isIslandPlayerTickOf(player)) return true;
-        MinecraftServer server = com.axalotl.fabrolia.common.ParallelProcessor.getServer();
+        MinecraftServer server = ParallelProcessor.getServer();
         boolean physicalMain = server == null
                 ? isPlayerServerThread(player)
                 : RegionalPlayerEntityTicksV2.isPhysicalServerThread(server);
         boolean islandsLive = IslandCommands.requiresMainFence();
         if (physicalMain) {
             if (!islandsLive || IslandCommands.fenceWindowHeld()) return true;
-            // Constructor-time PlayerAdvancements.load (checkForAutomaticTriggers)
-            // runs before the listener exists; no island can reach the object yet.
+            // No connection yet: constructor-time advancement load, no island can reach the player.
             if (player.connection == null) return true;
             return mainOwnsAttached(player);
         }

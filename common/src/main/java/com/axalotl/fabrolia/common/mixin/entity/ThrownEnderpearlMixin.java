@@ -1,17 +1,18 @@
 package com.axalotl.fabrolia.common.mixin.entity;
 
 import com.axalotl.fabrolia.common.parallelised.utils.PearlOwnerSessionAccess;
+import com.axalotl.fabrolia.common.parallelised.utils.PlayerDimensionTransition;
 import com.axalotl.fabrolia.common.platform.PearlLanding;
 import com.axalotl.fabrolia.common.platform.PlatformUtils;
 import com.axalotl.fabrolia.common.regions.AsyncIslandPlayerTicks;
 import com.axalotl.fabrolia.common.regions.NetherPortalTransfers;
-import com.llamalad7.mixinextras.injector.v2.WrapWithCondition;
-import com.llamalad7.mixinextras.sugar.Local;
-import net.minecraft.world.phys.HitResult;
+import com.axalotl.fabrolia.common.regions.PearlLandings;
 import com.axalotl.fabrolia.common.regions.RegionScheduler;
 import com.axalotl.fabrolia.common.regions.RegionWorkerThread;
+import com.llamalad7.mixinextras.injector.v2.WrapWithCondition;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
+import com.llamalad7.mixinextras.sugar.Local;
 import net.minecraft.core.BlockPos;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
@@ -29,33 +30,24 @@ import net.minecraft.world.entity.projectile.throwableitemprojectile.ThrownEnder
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.NetherPortalBlock;
 import net.minecraft.world.level.portal.TeleportTransition;
+import net.minecraft.world.phys.HitResult;
 import net.minecraft.world.phys.Vec3;
+import org.slf4j.LoggerFactory;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 
+import java.util.IdentityHashMap;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.LongAdder;
+
 /**
- * Pearl-landing player teleports must not run on the PEARL's island worker.
+ * Routes worker-ticked ender-pearl player teleports onto Main under the all-island fence.
  *
- * <p>A thrown pearl ticks in whatever island it currently occupies; its owner
- * is usually elsewhere (main-owned today). Vanilla {@code onHit} runs the FULL
- * player teleport inline — {@code ServerPlayer.teleport} → view recenter →
- * {@code ChunkMap} tracking update → mass {@code dropChunk} /
- * {@code markChunkPendingToSend} — which under async islands executed on the
- * pearl worker and structurally mutated per-player delivery/tracking maps
- * concurrently with main's {@code sendNextChunks} copy (production fastutil
- * iterator NPE at ChunkDelivery:614, 2026-07-20). VMP's area watching maps and
- * vanilla's {@code pendingChunks} were equally exposed.
- *
- * <p>When the pearl ticks on a region worker and its owner is a live player,
- * the vanilla teleport branch is short-circuited at the
- * {@code isAcceptingMessages} admission check and the remainder of the vanilla
- * player branch (endermite roll, portal cooldown, teleport, damage, sound) is
- * re-run as a continuation on physical Main under the all-island fence. The
- * continuation re-validates the owner's listener and lifecycle before acting and
- * drops itself, as vanilla would, when they changed. The owner's logout runs an open
- * one first ({@link com.axalotl.fabrolia.common.regions.PearlLandings}). Flight and stasis ticks retain
- * their existing island venue.
+ * <p>On a region worker, {@code onHit} short-circuits at {@code isAcceptingMessages} and
+ * re-runs the player branch (landing hook, endermite, portal cooldown, teleport, damage, sound)
+ * on Main after re-validating owner lifecycle; logout drains open landings first
+ * ({@link PearlLandings}). Flight and stasis stay on the pearl's island.
  */
 @Mixin(ThrownEnderpearl.class)
 public abstract class ThrownEnderpearlMixin implements NetherPortalTransfers.ResumingPearl {
@@ -80,10 +72,8 @@ public abstract class ThrownEnderpearlMixin implements NetherPortalTransfers.Res
         this.fabrolia$sourceCooldown = sourceCooldown;
     }
 
-    // The saved motion already includes the step that crossed the portal. Resume
-    // before gravity and movement, after vanilla's owner-death check. Keep the
-    // contact on refused admission; the normal ticket renewal still runs.
-    // Both sides call super.tick(); javac emits the client branch first in 26.4.
+    // Resume before gravity/movement and after vanilla's owner-death check; keep contact on
+    // refused admission so ticket renewal still runs. Both sides call super.tick().
     @WrapWithCondition(method = "tick", at = @At(value = "INVOKE",
             target = "Lnet/minecraft/world/entity/projectile/throwableitemprojectile/ThrowableItemProjectile;tick()V"),
             require = 2, allow = 2)
@@ -91,35 +81,25 @@ public abstract class ThrownEnderpearlMixin implements NetherPortalTransfers.Res
         BlockPos entry = this.fabrolia$netherEntry;
         if (entry == null || !(pearl.level() instanceof ServerLevel level)) return true;
         if (NetherPortalTransfers.submit(pearl, (NetherPortalBlock) Blocks.NETHER_PORTAL, entry, level)) {
-            // Synchronous vanilla path. A queued transfer consumes it only at execution.
+            // Synchronous vanilla path; a queued transfer consumes it at execution.
             this.fabrolia$netherEntry = null;
             pearl.portalProcess = null;
         }
         return false;
     }
 
-    @org.spongepowered.asm.mixin.Unique
-    private static final java.util.concurrent.atomic.AtomicLong fabrolia$ownerAliveLogNanos =
-            new java.util.concurrent.atomic.AtomicLong();
+    @Unique
+    private static final AtomicLong fabrolia$ownerAliveLogNanos = new AtomicLong();
 
-    @org.spongepowered.asm.mixin.Unique
-    private static final java.util.concurrent.atomic.LongAdder fabrolia$ownerAlivePrevented =
-            new java.util.concurrent.atomic.LongAdder();
+    @Unique
+    private static final LongAdder fabrolia$ownerAlivePrevented = new LongAdder();
 
     /**
-     * The owner-is-dead branch in {@code tick} calls Entity.isAlive.  During a
-     * cross-dimension teleport a live ServerPlayer is temporarily marked
-     * CHANGED_DIMENSION between removePlayerImmediately and unsetRemoved.
-     * Vanilla cannot tick a pearl inside that interval; region workers can,
-     * and a whole owner batch then mistakes the transient removal for death
-     * and discards every pearl.  The teleport wrapper publishes that exact
-     * interval through a concurrent identity marker, providing a real
-     * happens-before edge instead of guessing from the player's plain removal
-     * fields. Real death, logout and the main path remain vanilla.
+     * Prevents region workers from mistaking a transient cross-dimension removal or live
+     * session replacement for owner death during {@code tick}; real death and logout stay vanilla.
      */
     @WrapOperation(method = "tick",
-            at = @At(value = "INVOKE",
-                    target = "Lnet/minecraft/world/entity/Entity;isAlive()Z"))
+            at = @At(value = "INVOKE", target = "Lnet/minecraft/world/entity/Entity;isAlive()Z"))
     private boolean fabrolia$ownerRemovalIsNotDeath(Entity owner, Operation<Boolean> original) {
         boolean vanillaAlive = original.call(owner);
         if (vanillaAlive
@@ -128,20 +108,15 @@ public abstract class ThrownEnderpearlMixin implements NetherPortalTransfers.Res
             return vanillaAlive;
         }
 
-        boolean dimensionTransition =
-                com.axalotl.fabrolia.common.parallelised.utils.PlayerDimensionTransition
-                        .contains(player)
-                        && !player.isDeadOrDying();
+        boolean dimensionTransition = PlayerDimensionTransition.contains(player) && !player.isDeadOrDying();
         ServerPlayer successor = null;
         ServerPlayer cursor = player;
         boolean liveSuccessorChain = true;
-        java.util.IdentityHashMap<ServerPlayer, Boolean> seen = new java.util.IdentityHashMap<>();
+        IdentityHashMap<ServerPlayer, Boolean> seen = new IdentityHashMap<>();
         seen.put(player, Boolean.TRUE);
-        // A pearl tick can retain session A while main replaces A -> B -> C.
-        // Bound the chase defensively; normal login/shadow is exactly one hop.
+        // Bound the session chain defensively (normal login/shadow is one hop).
         for (int hop = 0; !dimensionTransition && hop < 8; hop++) {
-            var access =
-                    (com.axalotl.fabrolia.common.parallelised.utils.PearlOwnerSessionAccess) cursor;
+            var access = (PearlOwnerSessionAccess) cursor;
             ServerPlayer next = access.fabrolia$pearlSessionSuccessor();
             if (next == null) break;
             if (next == cursor || seen.put(next, Boolean.TRUE) != null) {
@@ -156,8 +131,7 @@ public abstract class ThrownEnderpearlMixin implements NetherPortalTransfers.Res
         boolean liveReplacement = liveSuccessorChain
                 && successor != null
                 && ((successor.isAlive() && !successor.isDeadOrDying())
-                    || (com.axalotl.fabrolia.common.parallelised.utils.PlayerDimensionTransition
-                            .contains(successor) && !successor.isDeadOrDying()));
+                    || (PlayerDimensionTransition.contains(successor) && !successor.isDeadOrDying()));
         if (!dimensionTransition && !liveReplacement) {
             return vanillaAlive;
         }
@@ -165,9 +139,8 @@ public abstract class ThrownEnderpearlMixin implements NetherPortalTransfers.Res
         fabrolia$ownerAlivePrevented.increment();
         long now = System.nanoTime();
         long last = fabrolia$ownerAliveLogNanos.get();
-        if (now - last > 1_000_000_000L
-                && fabrolia$ownerAliveLogNanos.compareAndSet(last, now)) {
-            org.slf4j.LoggerFactory.getLogger("Fabrolia-Pearl").warn(
+        if (now - last > 1_000_000_000L && fabrolia$ownerAliveLogNanos.compareAndSet(last, now)) {
+            LoggerFactory.getLogger("Fabrolia-Pearl").warn(
                     "[pearl] prevented owner-wide false-death cleanup for live player {} ({}) "
                             + "removal={} changingDimension={} health={} successor={} thread={} total={}",
                     player.getName().getString(), player.getUUID(), player.getRemovalReason(),
@@ -180,19 +153,8 @@ public abstract class ThrownEnderpearlMixin implements NetherPortalTransfers.Res
     }
 
     /**
-     * Renewal cadence under region threading (2026-08-19 margin race; prod
-     * probe: island behind=2-5, simLevel=31, holder ticking — the pearl
-     * cycled hold→heal every ~20s forever). Vanilla renews every 39 pearl
-     * ticks ({@code timeout-1}) vs expiry after 41 purges — margin TWO,
-     * safe only because vanilla renews inline on the same thread that
-     * purges. A worker-ticked pearl's renewal is deferred to main (slip up
-     * to ~2 main ticks) and its island may run a hair behind main — the
-     * margin goes negative and the ticket burns to zero every cycle
-     * (PearlTicketHold catches it, but the cycle is log noise one unlucky
-     * flap from a wedge). Renew at &le;30 pearl ticks while regions are
-     * active: margin becomes ~9 purge passes, the slip can no longer reach
-     * expiry, and the hold stays as the wedge-only net. Regions off =
-     * vanilla 39 (inline renewal is exact there).
+     * Renew pearl tickets at &le;30 ticks while regions are active so deferred main-thread
+     * renewal and slight island lag do not burn through vanilla's 2-tick margin.
      */
     @WrapOperation(method = "tick",
             at = @At(value = "INVOKE",
@@ -200,8 +162,7 @@ public abstract class ThrownEnderpearlMixin implements NetherPortalTransfers.Res
     private long fabrolia$tightenPearlRenewal(ServerPlayer owner, ThrownEnderpearl pearl,
                                               Operation<Long> original) {
         long timer = original.call(owner, pearl);
-        return RegionScheduler.isActive()
-                ? Math.min(timer, 30L) : timer;
+        return RegionScheduler.isActive() ? Math.min(timer, 30L) : timer;
     }
 
     @WrapOperation(method = "onHit",
@@ -215,40 +176,28 @@ public abstract class ThrownEnderpearlMixin implements NetherPortalTransfers.Res
         }
 
         ThrownEnderpearl self = (ThrownEnderpearl) (Object) this;
-        if (!(self.level() instanceof ServerLevel level)
-                || !(self.getOwner() instanceof ServerPlayer player)) {
+        if (!(self.level() instanceof ServerLevel level) || !(self.getOwner() instanceof ServerPlayer player)) {
             return original.call(connection);
         }
 
-        if (!original.call(connection)) {
-            return false;
-        }
-        if (!fabrolia$ownerTeleportAllowed(player, level)) {
-            return false;
-        }
+        if (!original.call(connection)) return false;
+        if (!fabrolia$ownerTeleportAllowed(player, level)) return false;
 
         Vec3 teleportPos = self.oldPosition();
         Vec3 hitPosition = self.position();
         boolean portalCooldown = self.isOnPortalCooldown();
         float endermiteRoll = self.getRandom().nextFloat();
-        // The whole remainder runs under the all-island fence: the endermite
-        // spawn writes the landing chunk, which an island may own.
+        // Run under the all-island fence: endermite spawn writes the landing chunk.
         Runnable mainContinuation = () -> AsyncIslandPlayerTicks.runFencedMainMutation(
                 "pearl landing teleport", () -> {
-            // Vanilla checks the owner and teleports in the same onHit call. The
-            // owner kept ticking while this turn was queued; if it died, slept
-            // or left meanwhile, there is nobody to teleport. A connection that
-            // closed after the hit does not count: the logout still saves the
-            // player, and vanilla would have moved it already.
+            // Drop if the owner died, slept, or was removed while queued; a closed connection
+            // still lands so logout saves the player at the destination, matching vanilla.
             if (player.connection != connection
                     || player.isRemoved()
                     || !fabrolia$ownerTeleportAllowed(player, level)) {
                 return;
             }
-            // The loader's landing hook at its vanilla position, before the
-            // endermite: NeoForge's EntityTeleportEvent.EnderPearl may cancel,
-            // retarget or change the damage. Its pearl argument is already
-            // discarded here (vanilla discards it right after onHit).
+            // Loader landing hook before the endermite (the pearl is already discarded here).
             PearlLanding landing = PlatformUtils.onEnderPearlLand(
                     player, self, hitPosition, hitResult, teleportPos);
             if (landing.canceled()) {
@@ -272,8 +221,7 @@ public abstract class ThrownEnderpearlMixin implements NetherPortalTransfers.Res
 
             ServerPlayer newOwner = player.teleport(new TeleportTransition(
                     level, landing.target(), Vec3.ZERO, 0.0F, 0.0F,
-                    Relative.ROTATION,
-                    TeleportTransition.DO_NOTHING));
+                    Relative.ROTATION, TeleportTransition.DO_NOTHING));
             if (newOwner != null) {
                 newOwner.resetFallDistance();
                 newOwner.resetCurrentImpulseContext();

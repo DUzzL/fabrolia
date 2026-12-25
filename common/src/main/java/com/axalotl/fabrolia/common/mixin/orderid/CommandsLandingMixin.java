@@ -19,7 +19,6 @@ abstract class CommandsLandingMixin {
         LandingGate.clearMark();
     }
 
-    // 26.4: performCommand is static (CommandSourceStack, ParseBox.Result, String).
     @Inject(method = "performCommand(Lnet/minecraft/commands/CommandSourceStack;"
             + "Lnet/minecraft/commands/ParseBox$Result;Ljava/lang/String;)V",
             at = @At("RETURN"), require = 1)

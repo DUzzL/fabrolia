@@ -6,55 +6,31 @@ import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.Level;
 
 /**
- * Cross-region effect containment (closes the one gap the color gate leaves open).
+ * Cross-region effect containment closing the distance-2 gap left by {@link ColorGate}.
  *
- * <p>The color gate guarantees a region's 8 immediate neighbours are quiescent while
- * it ticks (they are different colours, serialized by the done-epoch DAG). So a worker's
- * neighbour-update cascade may freely READ its own region and those neighbours — all
- * distance ≤1, all quiescent. The danger is purely distance-2: a SAME-COLOUR region two
- * cells away ticks concurrently, and a cascade reaches it only by first propagating a
- * state change INTO an intervening neighbour region and letting a block there read across
- * the far boundary. So if a worker never WRITES (or dispatches a neighbour update) outside
- * its own claimed region, the inline cascade stays confined to that region — it can never
- * reach the concurrent distance-2 region, and every read it does is distance ≤1 and safe.
- *
- * <p>This class is that fence: {@link #crossRegionTargetOrNull} selects deferral when a
- * worker is about to touch a block outside its spatial authority. Ordinary region helpers
- * own just their claimed region. After an island's queue-only entity dispatch has joined,
- * {@link IslandEntityPhaseScope} authenticates its coordinator's serial entity pass and
- * permits complete vanilla callbacks throughout that island's core and write halo. Other
- * islands and dimensions remain protected. Keeping the block removal and its explosion
- * callback inline together prevents a second explosion from igniting the same TNT twice.
- *
- * <p>Replay: deferred effects of island timelines are replayed by the owning unit's
- * coordinator (or, at a topology rebuild, by Main while it holds every island claim);
- * only the global timeline's queue is replayed on Main after the phase barrier. The
- * "every region is quiescent" premise holds for that Main replay in sync mode only.
- *
- * <p>Cost: in-region effects (≈99.95% — the detector's live figure) are never deferred and
- * run exactly as before; only boundary crossings pay a queue add + a one-sub-phase delay
- * within the same tick. Island scheduled/BE ticks run with no claimed region (currentRegion
- * == null) and are already island-isolated, so they are never deferred.
+ * <p>The color gate keeps a region's 8 immediate neighbours quiescent, so inline reads up to
+ * distance 1 are safe, but writing into a neighbour region could cascade into a concurrently
+ * ticking same-colour region at distance 2. Workers therefore defer block writes outside their
+ * spatial authority (the claimed region, or the island core/halo authenticated by
+ * {@link IslandEntityPhaseScope} during an exclusive serial entity pass). Island deferrals replay
+ * on the owning coordinator (or fenced Main at rebuild); global deferrals replay on Main after the
+ * barrier. Unclaimed island slices (scheduled/BE ticks) are already island-isolated and run inline.
  */
 public final class CrossRegionGuard {
 
-    /** Witness for the last setBlock on this thread: true = the write was
-     *  DEFERRED (optimistic-true) rather than applied inline. Lets callers
-     *  with vanilla failure fallbacks (falling-block landings) verify the
-     *  replayed outcome and conserve matter (2026-07-15 duper source loss). */
+    /**
+     * Set when the last {@code setBlock} on this thread was deferred (optimistic {@code true}),
+     * letting callers with failure fallbacks (e.g. falling-block landings) verify the replay.
+     */
     public static final ThreadLocal<Boolean> LAST_SETBLOCK_DEFERRED =
             ThreadLocal.withInitial(() -> false);
-
 
     private CrossRegionGuard() {}
 
     /**
-     * Fast, allocation-free check: would the CURRENT region worker act on a block outside
-     * its current spatial authority? Returns the level's {@link RegionizedServer} (so the caller can
-     * snapshot {@code pos}, build the replay op and {@link RegionizedServer#deferCrossRegion}
-     * it, then cancel the inline action) — or {@code null} for the in-region / not-a-worker
-     * common path, which must run inline. Reads only {@code pos.getX()/getZ()}, so a reused
-     * {@code MutableBlockPos} is fine; the caller snapshots only on the rare deferral path.
+     * Allocation-free check: returns the target level's {@link RegionizedServer} when the current
+     * region worker is about to mutate outside its spatial authority, or {@code null} to run inline.
+     * Reads only {@code pos.getX()/getZ()} so reused {@code MutableBlockPos} instances are safe.
      */
     public static RegionizedServer crossRegionTargetOrNull(Level level, BlockPos pos) {
         if (FabroliaConfig.disabled
@@ -64,35 +40,28 @@ public final class CrossRegionGuard {
             return null;
         }
         if (!(Thread.currentThread() instanceof RegionWorkerThread w)) {
-            return null;    // main / pool / IO — the serialization point, run inline
+            return null;
         }
         IslandEntityPhaseScope exclusive = w.exclusiveEntityPhase;
         if (exclusive != null) {
             if (exclusive.ownsTarget(level, pos)) {
-                return null; // source core/halo or an exact borrowed owner for this serial pass
+                return null;
             }
-            // An exclusive phase is spatially bounded. In particular, do not
-            // let its null currentRegion stamp open writes to another island.
+            // Do not let an exclusive phase's null currentRegion open writes to another island.
             return level instanceof ServerLevel sl ? RegionScheduler.forLevel(sl) : null;
         }
         Region claimed = w.currentRegion;
         if (claimed == null) {
-            return null;    // island slice or unclaimed help batch — already isolated
+            return null;
         }
         RegionGrid grid = RegionScheduler.grid();
         if (grid == null) {
             return null;
         }
-        // Hot path: compare grid keys via the shared grid only — no per-level map lookup.
-        // 99.95% of worker writes are in-region (the detector's live figure), so the lookup
-        // below is reached only on the rare boundary crossing.
         long targetKey = grid.keyFor(pos.getX() >> 4, pos.getZ() >> 4);
+        // Grid keys do not encode the level, so verify both key and level.
         if (targetKey == claimed.gridKey && level == claimed.level) {
-            // (2026-07-15) grid keys do not encode the LEVEL: an Overworld
-            // worker whose claimed key numerically equals an End target's key
-            // wrote End blocks inline mid-End-phase. Same-key different-level
-            // now falls through to the cross-region defer path.
-            return null;    // in-region — untouched
+            return null;
         }
         if (!(level instanceof ServerLevel sl)) {
             return null;

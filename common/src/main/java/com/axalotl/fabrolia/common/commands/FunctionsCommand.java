@@ -10,15 +10,12 @@ import net.minecraft.network.chat.Component;
 import org.slf4j.LoggerFactory;
 
 import java.util.List;
+import java.util.Locale;
 
 import static com.axalotl.fabrolia.common.commands.FabroliaCommand.prefix;
 import static net.minecraft.commands.Commands.literal;
 
-/**
- * {@code /fabrolia functions plan} — each per-tick root's verdict (partitioned
- * across island heads or Main-resident) with every line's class and the exact
- * blocking line + reason.
- */
+/** {@code /fabrolia functions plan}: prints each per-tick root's partition verdict and blocking line. */
 public final class FunctionsCommand {
 
     private FunctionsCommand() {}
@@ -37,7 +34,7 @@ public final class FunctionsCommand {
     }
 
     private static void print(CommandContext<CommandSourceStack> ctx, String title, List<String> lines) {
-        LoggerFactory.getLogger("fabrolia").info("{}\n{}", title.toUpperCase(java.util.Locale.ROOT),
+        LoggerFactory.getLogger("fabrolia").info("{}\n{}", title.toUpperCase(Locale.ROOT),
                 String.join("\n", lines));
         ctx.getSource().sendSystemMessage(prefix.copy()
                 .append(Component.literal(title).withStyle(ChatFormatting.WHITE)));

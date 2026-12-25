@@ -9,14 +9,17 @@ import com.axalotl.fabrolia.neoforge.world.NeoForgeFreshBlockEntities;
 import com.mojang.brigadier.CommandDispatcher;
 import com.mojang.logging.LogUtils;
 import net.minecraft.commands.CommandSourceStack;
+import net.minecraft.server.level.ServerLevel;
+import net.minecraft.world.level.chunk.LevelChunk;
 import net.neoforged.bus.api.SubscribeEvent;
 import net.neoforged.fml.common.Mod;
 import net.neoforged.fml.config.ModConfig;
 import net.neoforged.fml.javafmlmod.FMLModContainer;
 import net.neoforged.neoforge.common.NeoForge;
 import net.neoforged.neoforge.event.RegisterCommandsEvent;
-import net.neoforged.neoforge.event.server.ServerAboutToStartEvent;
+import net.neoforged.neoforge.event.level.ChunkEvent;
 import net.neoforged.neoforge.event.level.LevelEvent;
+import net.neoforged.neoforge.event.server.ServerAboutToStartEvent;
 import org.slf4j.Logger;
 
 import static com.axalotl.fabrolia.common.config.FabroliaConfig.getParallelism;
@@ -31,26 +34,18 @@ public class FabroliaNeoForge extends FabroliaCommon {
 
     public FabroliaNeoForge(FMLModContainer container) {
         LOGGER.info("Initializing Fabrolia...");
-        // The loader platform is loaded here, as Fabric loads it in onInitialize: since 26.4 the command
-        // requirements are built when the commands register (RegisterCommandsEvent, during the data pack
-        // load), and that comes before ServerAboutToStartEvent.
+        // Initialize platform here: command requirements are built during RegisterCommandsEvent,
+        // before ServerAboutToStartEvent.
         this.initialize();
-        // FIX11 26.4 (owner question 8): the owner of a fresh block entity calls its onLoad.
         FreshBlockEntities.install(new NeoForgeFreshBlockEntities());
         NeoForge.EVENT_BUS.register(this);
         LOGGER.info("Initializing Fabrolia Config...");
-        // FML 12 (NeoForge 26.3) renamed COMMON to LOCAL: both sides, not synced.
+        // ModConfig.Type.LOCAL is both sides, not synced.
         container.registerConfig(ModConfig.Type.LOCAL, SPEC, FILE_NAME);
         LOGGER.info("Fabrolia Initialized Successfully!");
     }
 
-    /**
-     * ServerAboutToStartEvent precedes loadLevel (DedicatedServer#initServer), as
-     * Fabric's SERVER_STARTING precedes createLevels. ServerStartingEvent came after
-     * loadLevel and the first save, so world loading ran on the compiled defaults
-     * instead of fabrolia.toml (audit D-17). Each level's runtime is created on
-     * LevelEvent.Load, before that level loads chunks.
-     */
+    /** Runs before loadLevel so world loading uses fabrolia.toml; level runtimes follow in LevelEvent.Load. */
     @SubscribeEvent
     public void onServerAboutToStart(ServerAboutToStartEvent event) {
         LOGGER.info("Fabrolia Setting up thread-pool...");
@@ -66,42 +61,31 @@ public class FabroliaNeoForge extends FabroliaCommon {
         FabroliaCommand.register(dispatcher);
     }
 
-    /** Event-driven FULL-chunk tracking, loader parity (audit #10): Fabric
-     *  wires ServerChunkEvents.CHUNK_LOAD/UNLOAD because the vanilla
-     *  updateChunkScheduling seam is c2me-bypassed — without these the
-     *  NeoForge side ran on the single mixin seam and region population
-     *  drifted (islands stuck merged / eviction reclaiming nothing). */
+    /** Event-driven FULL-chunk tracking (the vanilla updateChunkScheduling seam can be bypassed by C2ME). */
     @SubscribeEvent
-    public void onChunkLoad(net.neoforged.neoforge.event.level.ChunkEvent.Load event) {
-        if (event.getLevel() instanceof net.minecraft.server.level.ServerLevel sl
-                && event.getChunk() instanceof net.minecraft.world.level.chunk.LevelChunk lc) {
-            com.axalotl.fabrolia.common.regions.RegionScheduler.onChunkFullChange(
-                    sl, lc.getPos().pack(), true, lc);
+    public void onChunkLoad(ChunkEvent.Load event) {
+        if (event.getLevel() instanceof ServerLevel sl && event.getChunk() instanceof LevelChunk lc) {
+            RegionScheduler.onChunkFullChange(sl, lc.getPos().pack(), true, lc);
         }
     }
 
     @SubscribeEvent
-    public void onChunkUnload(net.neoforged.neoforge.event.level.ChunkEvent.Unload event) {
-        if (event.getLevel() instanceof net.minecraft.server.level.ServerLevel sl
-                && event.getChunk() instanceof net.minecraft.world.level.chunk.LevelChunk lc) {
-            com.axalotl.fabrolia.common.regions.RegionScheduler.onChunkFullChange(
-                    sl, lc.getPos().pack(), false, lc);
+    public void onChunkUnload(ChunkEvent.Unload event) {
+        if (event.getLevel() instanceof ServerLevel sl && event.getChunk() instanceof LevelChunk lc) {
+            RegionScheduler.onChunkFullChange(sl, lc.getPos().pack(), false, lc);
         }
     }
 
-    /** Per-level teardown parity with the Fabric loader (2026-07-17 audit:
-     *  NeoForge wired nothing — precompute slot, spawn index, and the native
-     *  cap arena retained unloaded ServerLevels forever). */
     @SubscribeEvent
     public void onLevelLoad(LevelEvent.Load event) {
-        if (event.getLevel() instanceof net.minecraft.server.level.ServerLevel sl) {
+        if (event.getLevel() instanceof ServerLevel sl) {
             RegionScheduler.forLevel(sl);
         }
     }
 
     @SubscribeEvent
     public void onLevelUnload(LevelEvent.Unload event) {
-        if (event.getLevel() instanceof net.minecraft.server.level.ServerLevel sl) {
+        if (event.getLevel() instanceof ServerLevel sl) {
             RegionScheduler.onLevelUnload(sl);
         }
     }

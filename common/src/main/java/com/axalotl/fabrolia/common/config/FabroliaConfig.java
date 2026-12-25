@@ -1,5 +1,6 @@
 package com.axalotl.fabrolia.common.config;
 
+import com.axalotl.fabrolia.common.regions.RegionScheduler;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.resources.Identifier;
 import org.slf4j.Logger;
@@ -21,94 +22,37 @@ public class FabroliaConfig {
     public static boolean enableFabroliaDespawn = true;
     public static volatile boolean enableRegionThreading = true;
     /**
-     * Persisted operator preference for island player ticks (A5).
-     *
-     * <p>This is deliberately separate from the runtime safety gate in
-     * {@code RegionalPlayerEntityTicksV2}: the preference survives scheduler stops and
-     * server restarts, while the runtime gate may still fail closed when region
-     * threading or another prerequisite is unavailable. With async islands enabled
-     * the preference selects the autonomous per-island player owner. Synchronous
-     * region threading ignores it and always ticks players on physical main. On by
-     * default since 3.1.11 (the production setting); a saved {@code false} is kept.
+     * Persisted operator preference for autonomous per-island player ticks.
+     * Separate from the runtime gate in {@code RegionalPlayerEntityTicksV2}, which still fails
+     * closed when prerequisites are unavailable; synchronous region threading ignores it.
      */
     public static volatile boolean enablePlayerTickActor = true;
-    /** Cross-region effect containment. The color gate proves cross-border effects
-     *  safe up to ONE region wide (neighbours never tick concurrently); a single-tick
-     *  cascade reaching a SAME-COLOR region two cells away (which DOES tick
-     *  concurrently) — a long dust line or a contraption straddling boundaries
-     *  triggered from the entity/random-tick phase — would otherwise race it. With
-     *  this on, a region worker that would write a block state or dispatch a neighbour
-     *  update OUTSIDE its claimed region defers that op to the main thread, run after
-     *  the phase barrier when every region is quiescent. In-region redstone (the
-     *  99.95% case) is untouched; only boundary-crossing effects defer, one sub-phase
-     *  later in the same tick. Off = vanilla color-gate-only behaviour. */
+    /**
+     * Defers block-state writes and neighbor updates that cross out of a worker's claimed region
+     * to main after the phase barrier, preventing cascades reaching same-color regions from racing.
+     */
     public static boolean fabroliaRedstoneCrossRegionGuard = true;
-    // R4 stage B "optimistic flip" (ColorGate-off + post-barrier serial border pass) was
-    // REMOVED 2026-06-30: its serial main border pass (~44% of scattered entities) was a net
-    // 2× regression vs ColorGate's all-parallel 4-wave (user-confirmed). Its border
-    // metric was removed 2026-10-28.
-    // F1 (fabroliaIslandScheduledTicks, island-partitioned scheduled ticks in
-    // synchronous mode) was removed 2026-10-11: its entry point returned early
-    // unless async islands were active, where slotPartitionedAsync always takes
-    // the lane first, so the partitioned body could never run.
-    // The LOCAL per-player mob cap can be driven by a registered LocalCapBridge provider
-    // (the external Rustmi mod's off-heap arena). Ownership + toggle live in that mod;
-    // Fabrolia only exposes the seam. No provider → Java LocalMobCapCalculator (correct
-    // via the Long2ObjectConcurrentHashMap computeIfAbsent overload fix). Global cap stays Java.
 
     public static int regionWorkerCount = -1;
-    // R5 event-driven entity scheduler: regions are the tasks; ColorGate.markDone pushes
-    // each dependent region the moment its last lower-color blocker completes, and the
-    // barrier is a counter — no group containers, no continuation polling (the legacy
-    // group path burned ~a core in 20µs park slices at low load and added a poll-slice
-    // of latency per DAG level; 2026-07-01 profile). Identical semantics: same color DAG,
-    // same per-region [spawn][random][entities] FIFO and serial entity order. false = legacy
-    // group dispatch (rollback lever).
+    /** Event-driven region scheduler (false restores legacy group dispatch). */
     public static boolean regionEventScheduler = true;
-    /** Split dense entity calculations on the shared workers. Both modes commit in
-     *  EntityTickList order. Sampled once per island unit, before its queue join. */
+    /** Split dense entity calculations across shared workers; sampled once per island unit. */
     public static volatile boolean islandEntityParallel = true;
-    /** Task #43 — cross-dimension deadline-anchor cadence coupling: linked
-     *  Overworld↔Nether islands (populated-cell projections intersect, per
-     *  CrossDimProjection) share one deadline anchor and one lower-TPS-wins
-     *  rate, removing the phase drift that breaks portal farms straddling the
-     *  boundary. Observation + scheduling only — no clock writes, no new
-     *  claim topology, transfer lane untouched. Runtime:
-     *  /fabrolia regions crossdim on|off. */
+    /** Couples linked Overworld/Nether islands to one deadline anchor and lower-TPS-wins cadence. */
     public static volatile boolean fabroliaCrossDimCoupling = true;
-
-    // (task #40 history) fabroliaSpawnProximitySnapshot / fabroliaSpawnProximityInlineWave
-    // were removed 2026-08-02 together with the completed-wave proximity snapshot:
-    // the wave drop (the load-bearing fix) is now unconditional in
-    // DistanceManagerMixin, and the three spawn-proximity readers read the live
-    // concurrent tracker map — no copy, no staleness, nothing left to toggle.
-
     /**
-     * Atomic pack RESERVATION at chunk-pass approval for the LOCAL per-player
-     * mob cap (task #32 endgame — replaces the per-candidate recheck, which
-     * bounded the parallel overshoot but starved farms sitting AT the cap).
-     * Approval reserves the pack's worth of slots in the same per-player
-     * counts it consulted, so concurrent chunk passes immediately see them
-     * taken; inside the pack spawning is exactly vanilla (no candidate gate),
-     * and the unconsumed reservation is returned at pack end. Overshoot bound:
-     * ≈ cap + one pack per player — vanilla's own sequential class.
-     *
-     * <p>Kill switch, because this sits directly under the mob cap: OFF
-     * restores vanilla's plain once-per-pass approval (pack completion intact,
-     * parallel overshoot window back — measured 2-7x the local cap, the cod
-     * runaway) and lets a reservation-blind native local-cap arena attach
-     * again. /fabrolia regions localcapreserve on|off.
+     * Reserves a pack's slots in local per-player mob caps at chunk-pass approval and returns
+     * unconsumed slots at pack end. Off restores plain vanilla approval and lets a reservation-blind
+     * native local-cap arena attach.
      */
     public static volatile boolean fabroliaSpawnLocalCapReservation = true;
 
-    // Session-only forensic latch. A real violation sets it before fail-stop;
-    // debugTrip uses it to exercise the old mode-collapse drill.
+    // Session-only forensic latch set before fail-stop (or by debugTrip).
     public static volatile boolean asyncFailClosedTripped = false;
 
     public static Set<String> synchronizedEntities = getDefaultSynchronizedEntities();
 
-    // A publication is a complete policy generation. In-flight readers may
-    // finish against the old policy, but cannot repopulate the new one's cache.
+    // Immutable per-generation policy so in-flight readers cannot repopulate a new policy's cache.
     private static volatile SynchronizationPolicy synchronizationPolicy =
             new SynchronizationPolicy(Set.of(), Set.of());
 
@@ -152,31 +96,15 @@ public class FabroliaConfig {
 
     public static int getRegionWorkerCount() {
         int cores = Runtime.getRuntime().availableProcessors();
-        // Explicit override is NOT clamped to core count (cf. fabrolia-mod-defaults:
-        // workers idle-park when unneeded; modest oversubscription keeps the pool
-        // chewing while some workers block on chunk waits inside the window).
+        // Explicit override is not clamped to core count (modest oversubscription hides chunk waits).
         if (regionWorkerCount > 0) return Math.min(64, regionWorkerCount);
-        // Default: cores-2 (headroom for server thread + network). Measured 2026-06-09
-        // (50 bots, ~10.8k entities, 32 cores): 8 workers multiplexing ~50-100 hot
-        // regions made the entity barrier ceil(regions/workers)*avg ≈ sum/8 — Server
-        // thread parked 9.73% at the barrier vs 1.09% on the old FJ path. At 30
-        // workers the barrier collapsed to 0.70% and batch wall beat the FJ path
-        // (10.3ms vs 11.6ms). Workers idle-park when unneeded (~90% park observed),
-        // so over-provisioning costs nothing; capping below hot-region count is what
-        // hurts. Do NOT reintroduce a hard cap (cf. fabrolia-mod-defaults feedback).
+        // Leave 2 cores for main + network; avoid hard caps below hot-region count (workers idle-park).
         return Math.max(1, cores - 2);
     }
 
-    /**
-     * The color gate is a correctness invariant of region threading: it stays on
-     * while the scheduler is still active. {@code /fabrolia regions off} persists
-     * {@code enableRegionThreading=false} before {@code RegionScheduler.stop()}
-     * drains the running units; those units must keep neighbours exclusive and
-     * re-arm dependents until the pool is gone.
-     */
+    /** Stays true while the scheduler drains after {@code enableRegionThreading} is turned off. */
     public static boolean useRegionColorGate() {
-        return enableRegionThreading
-                || com.axalotl.fabrolia.common.regions.RegionScheduler.isActive();
+        return enableRegionThreading || RegionScheduler.isActive();
     }
 
     public static boolean isNamespaceWildcard(String input) {

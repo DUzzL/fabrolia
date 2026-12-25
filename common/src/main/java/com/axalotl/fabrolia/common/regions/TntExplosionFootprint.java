@@ -28,14 +28,10 @@ public final class TntExplosionFootprint {
     }
 
     /**
-     * The other entities whose own tick can explode (TNT minecart: fuse, wall hit
-     * or fall; creeper while swelling; large fireball on impact), and primed TNT
-     * riding in the tree: their passengers tick inside the root's tick. NBT and
-     * commands raise their power far past the halo (cart base and speed factor
-     * 0..128 each, creeper radius and fireball power up to a byte); vanilla
-     * strengths from a core cell never leave the island. The root primed TNT
-     * keeps {@link #requiresGlobalFence}.
+     * Checks non-root TNT and other self-exploding entities (cart, swelling creeper, fireball) across the passenger
+     * tree.
      */
+    // NBT or commands can raise their power past the halo; vanilla strengths from a core cell never leave the island.
     static boolean explosiveTreeLeavesIsland(RegionizedServer runtime, Region region, Entity root) {
         if (region.domain == null || region.domain.owner == null) return false;
         return treeLeavesIsland(runtime, region.domain.owner, root, true);
@@ -58,10 +54,8 @@ public final class TntExplosionFootprint {
             power = ((PrimedTntExplosionAccessor) tnt).fabrolia$explosionPower();
         } else if (entity instanceof MinecartTNT cart) {
             MinecartTntExplosionAccessor explosion = (MinecartTntExplosionAccessor) cart;
-            // MinecartTNT#explode: base + factor * random * 1.5 * min(speed, 5).
             power = explosion.fabrolia$explosionPowerBase() + explosion.fabrolia$explosionSpeedFactor() * 7.5F;
         } else if (entity instanceof Creeper creeper) {
-            // Only a swelling creeper reaches maxSwell in this tick's own body.
             if (!creeper.isIgnited() && creeper.getSwellDir() <= 0) return false;
             power = ((CreeperExplosionAccessor) creeper).fabrolia$explosionRadius() * (creeper.isPowered() ? 2.0F : 1.0F);
         } else if (entity instanceof LargeFireball fireball) {
@@ -73,7 +67,6 @@ public final class TntExplosionFootprint {
         return !ownsFootprint(runtime, owner, entity.getX(), entity.getZ(), motion.x, motion.z, power);
     }
 
-    /** Whether the explosion that the running region worker is about to start reaches beyond its island. */
     public static boolean leavesRunningIsland(ServerLevel level, double x, double z, float radius) {
         if (!IslandMainCall.inIslandTick()) return false;
         IslandRegistry.PIsland island = IslandMainCall.runningIsland();
@@ -81,11 +74,7 @@ public final class TntExplosionFootprint {
                 || !ownsFootprint(RegionScheduler.forLevel(level), island, x, z, 0, 0, radius));
     }
 
-    /**
-     * 26.3 clamps serialized power to 0..128. Entity queries reach 2r+1;
-     * air-only block rays reach less than 1.74r. The additional margin covers
-     * entity width, discretization and the pre-explosion movement/contact slot.
-     */
+    /** Power is clamped to 0..128; reach {@code 2r + 4} covers entity queries, rays, and pre-blast movement. */
     static boolean ownsFootprint(RegionizedServer runtime, IslandRegistry.PIsland owner,
                                  double x, double z, double vx, double vz, float power) {
         if (owner == null || owner.retired || !Double.isFinite(x) || !Double.isFinite(z)

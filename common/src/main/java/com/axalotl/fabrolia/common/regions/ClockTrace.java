@@ -1,17 +1,20 @@
 package com.axalotl.fabrolia.common.regions;
 
+import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.server.level.TicketType;
+import net.minecraft.world.level.ChunkPos;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
- * Diagnostic: a per-tick trace of island clocks against Main ({@code -Dfabrolia.debug.clockTrace=N}, the
- * number of lines to log; off by default). One line per island birth, island unit completion, level-tick
- * head and all-island fence edge, each with {@code System.nanoTime()} in microseconds, so the log shows
- * when an island's L leaves Main's W and why (a held unit, a fence, a birth label).
+ * Diagnostic per-tick trace of island clocks against Main ({@code -Dfabrolia.debug.clockTrace=N},
+ * max lines; off by default). Logs microsecond {@code System.nanoTime()} stamps at island births,
+ * unit completions, level heads, and fence edges.
  */
 public final class ClockTrace {
     private static final Logger LOGGER = LoggerFactory.getLogger("Fabrolia-ClockTrace");
@@ -55,8 +58,7 @@ public final class ClockTrace {
                 w, us(oldDeadline), us(newDeadline), missed, us(island.lagNanos));
     }
 
-    /** An island unit that held at {@code l}: on its open halo frontier for Main's pending rebuild, or in the
-     *  scheduled-tick preflight. */
+    /** Unit held at {@code l} on its open halo frontier for Main's rebuild or scheduled-tick preflight. */
     static void held(IslandRegistry.PIsland island, long l, boolean frontier) {
         if (!take()) return;
         ServerLevel level = island.level;
@@ -64,15 +66,15 @@ public final class ClockTrace {
                 level == null ? "?" : level.dimension().identifier(), island.id, l, frontier);
     }
 
-    /** Main runs a routed island body (a routed command, plain or leased) bound to its island's L. */
+    /** Main runs a routed island body bound to its island's L. */
     static void routed(long ownerTime, long island, String command) {
         if (!take()) return;
         LOGGER.info("CT routed t={} L={} island={} mainTick={} cmd={}", us(System.nanoTime()), ownerTime, island,
                 MainClock.tick(), command);
     }
 
-    /** A player's entity body ({@code E}: ServerPlayer.tick) or its {@code doTick} ({@code D}). */
-    public static void playerBody(char kind, net.minecraft.server.level.ServerPlayer player) {
+    /** Player entity body ({@code E}: ServerPlayer.tick) or {@code doTick} ({@code D}). */
+    public static void playerBody(char kind, ServerPlayer player) {
         if (!take()) return;
         Thread thread = Thread.currentThread();
         long l = thread instanceof RegionWorkerThread ? IslandClock.contextTime() : Long.MIN_VALUE;
@@ -82,17 +84,17 @@ public final class ClockTrace {
                 server == null ? -1 : server.getTickCount(), player.isDeadOrDying());
     }
 
-    /** A purge pass kept a ticket whose chunk still loads ({@code IslandTicketSteps.waitsForLoad}). */
-    public static void ticketAwaitsLoad(ServerLevel level, net.minecraft.server.level.TicketType type, long chunkPos) {
+    /** Purge pass kept a ticket whose chunk still loads ({@code IslandTicketSteps.waitsForLoad}). */
+    public static void ticketAwaitsLoad(ServerLevel level, TicketType type, long chunkPos) {
         if (!take()) return;
         MinecraftServer server = RegionScheduler.getServer();
         LOGGER.info("CT ticket-load t={} dim={} type={} chunk={},{} G={}", us(System.nanoTime()),
-                level.dimension().identifier(), net.minecraft.core.registries.BuiltInRegistries.TICKET_TYPE.getKey(type),
-                net.minecraft.world.level.ChunkPos.getX(chunkPos), net.minecraft.world.level.ChunkPos.getZ(chunkPos),
+                level.dimension().identifier(), BuiltInRegistries.TICKET_TYPE.getKey(type),
+                ChunkPos.getX(chunkPos), ChunkPos.getZ(chunkPos),
                 server == null ? -1 : server.getTickCount());
     }
 
-    /** A Main edge: the {@code #tick} head, the connection tick, a publish. */
+    /** Main edge: {@code #tick} head, connection tick, or publish. */
     public static void mainEdge(String edge) {
         if (!take()) return;
         MinecraftServer server = RegionScheduler.getServer();
@@ -100,7 +102,7 @@ public final class ClockTrace {
                 server == null ? -1 : server.getTickCount());
     }
 
-    /** A Main edge with a duration in µs: the end of the lead wait, or a call nested in it. */
+    /** Main edge with a duration in µs: end of the lead wait or a nested call. */
     static void mainSpan(String edge, long nanos) {
         if (!take()) return;
         MinecraftServer server = RegionScheduler.getServer();
@@ -108,17 +110,16 @@ public final class ClockTrace {
                 MainClock.tick(), server == null ? -1 : server.getTickCount());
     }
 
-    /** A lifecycle mutation of an A5 player on Main (routed tp, kill, dimension change). */
-    static void lifecycle(net.minecraft.server.level.ServerPlayer player, String kind, String phase,
-                          long lastTurnL, boolean owes) {
+    /** Lifecycle mutation of an A5 player on Main (routed tp, kill, dimension change). */
+    static void lifecycle(ServerPlayer player, String kind, String phase, long lastTurnL, boolean owes) {
         if (!take()) return;
         LOGGER.info("CT lifecycle t={} p={} kind={} phase={} lastTurnL={} mainTick={} owes={} th={}",
                 us(System.nanoTime()), player.getScoreboardName(), kind, phase, lastTurnL, MainClock.tick(), owes,
                 Thread.currentThread().getName());
     }
 
-    /** Main's listener-tick decision for an A5 player at its connection tick (or a replay). */
-    static void listener(net.minecraft.server.level.ServerPlayer player, String decision, String phase) {
+    /** Main's listener-tick decision for an A5 player at its connection tick or replay. */
+    static void listener(ServerPlayer player, String decision, String phase) {
         if (!take()) return;
         MinecraftServer server = RegionScheduler.getServer();
         LOGGER.info("CT listener t={} p={} d={} phase={} mainTick={} G={}", us(System.nanoTime()),
@@ -126,8 +127,8 @@ public final class ClockTrace {
                 server == null ? -1 : server.getTickCount());
     }
 
-    /** Main drains an A5 player's Main ingress (its queued entity ordinals, listener ticks, packets). */
-    static void ingress(net.minecraft.server.level.ServerPlayer player, int size) {
+    /** Main drains an A5 player's Main ingress. */
+    static void ingress(ServerPlayer player, int size) {
         if (!take()) return;
         MinecraftServer server = RegionScheduler.getServer();
         LOGGER.info("CT ingress t={} p={} n={} mainTick={} G={}", us(System.nanoTime()),
@@ -135,10 +136,8 @@ public final class ClockTrace {
                 server == null ? -1 : server.getTickCount());
     }
 
-    /** An A5 Main handoff continuation finished (the player is Main's). */
-    /** Diagnostic: an A5 Main handoff is published (its call site, thread, packet and owed ticks). */
-    static void handoffPublished(net.minecraft.server.level.ServerPlayer player,
-                                 AsyncIslandPlayerTicks.PlayerState state, boolean entity) {
+    /** A5 Main handoff published (call site, thread, packet, and owed ticks). */
+    static void handoffPublished(ServerPlayer player, AsyncIslandPlayerTicks.PlayerState state, boolean entity) {
         if (!take()) return;
         StackTraceElement[] st = new Throwable().getStackTrace();
         StringBuilder site = new StringBuilder();
@@ -154,13 +153,14 @@ public final class ClockTrace {
                 Thread.currentThread().getName());
     }
 
-    static void handoffDone(net.minecraft.server.level.ServerPlayer player) {
+    /** A5 Main handoff continuation finished (player is Main's). */
+    static void handoffDone(ServerPlayer player) {
         if (!take()) return;
         LOGGER.info("CT handoff t={} p={} mainTick={}", us(System.nanoTime()), player.getScoreboardName(),
                 MainClock.tick());
     }
 
-    /** An A5 player's late turn (listener tick, doTick: criteria writes) on its island at L. */
+    /** A5 player's late turn (listener tick / doTick) on its island at L. */
     static void playerLate(IslandRegistry.PIsland island) {
         if (!take()) return;
         ServerLevel level = island.level;
@@ -168,7 +168,7 @@ public final class ClockTrace {
                 level == null ? "?" : level.dimension().identifier(), island.id, IslandClock.contextTime());
     }
 
-    /** A level-order wait that ran out its bound: who waited for whom, and how far the other was. */
+    /** Level-order wait that exceeded its bound. */
     static void orderTimeout(IslandRegistry.PIsland island, long l, IslandRegistry.PIsland other, long waitedNanos,
                              long stallNanos, String kind) {
         if (!take()) return;
@@ -177,24 +177,21 @@ public final class ClockTrace {
                 us(waitedNanos), us(stallNanos), kind);
     }
 
-    /**
-     * FIX11 26.4 (item 2): an island coordinator queued a routed body for Main (worker side), so the
-     * trace separates "Main held a queued body" from "the island had not routed it yet".
-     */
+    /** Island coordinator queued a routed body for Main. */
     static void routedQueued(long ownerTime, long island, String command) {
         if (!take()) return;
         LOGGER.info("CT rq t={} L={} island={} mainTick={} th={} cmd={}", us(System.nanoTime()), ownerTime, island,
                 MainClock.tick(), Thread.currentThread().getName(), command);
     }
 
-    /** FIX11 26.4 (item 2): Main left an observing routed body queued behind the players (a deferral began). */
+    /** Main deferred an observing routed body behind players. */
     static void routedDeferred(long ownerTime, long island, String command) {
         if (!take()) return;
         LOGGER.info("CT rdefer t={} L={} island={} mainTick={} cmd={}", us(System.nanoTime()), ownerTime, island,
                 MainClock.tick(), command);
     }
 
-    /** FIX11 26.4 (item 2): a player park ran out its bound; the times in microseconds. */
+    /** Player park exceeded its bound (times in microseconds). */
     static void parkTimeout(IslandRegistry.PIsland island, long l, long wallNanos, long frameNanos, long stallNanos,
                             boolean capped, String record) {
         if (!take()) return;
@@ -202,10 +199,7 @@ public final class ClockTrace {
                 us(System.nanoTime()), island.id, l, us(wallNanos), us(frameNanos), us(stallNanos), capped, record);
     }
 
-    /**
-     * FIX11 26.4 (item 2): the Server thread's stack (top frames) while a player park waits, so the
-     * trace names what Main was doing. Reads another thread's stack: diagnostic only.
-     */
+    /** Samples the Server thread's top stack frames while a player park waits (diagnostic only). */
     static void mainStack(String label, IslandRegistry.PIsland island, long l) {
         if (!take()) return;
         MinecraftServer server = RegionScheduler.getServer();

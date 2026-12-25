@@ -9,13 +9,8 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Consumer;
 
 /**
- * The entities that selectors find although nobody ticks them: those of loaded chunks outside the simulation
- * distance, among them the ring around it and around forced chunks ({@code Visibility.TRACKED}). Vanilla runs the
- * per-tick functions for them as for any other entity. No tick set holds them, so they are filed here by region
- * cell, and the function head of the island that owns the cell takes them from here ({@link FunctionPartition}).
- *
- * <p>Fed by the callbacks of the level's entity manager. Those of one entity never overlap: its island runs them,
- * or Main under the island's claim.
+ * Loaded, non-ticking entities ({@code Visibility.TRACKED}) that selectors still find.
+ * Indexed by region cell for {@link FunctionPartition}; callbacks for a given entity never overlap.
  */
 public final class RestingEntities {
 
@@ -23,25 +18,21 @@ public final class RestingEntities {
 
     private static final Map<ServerLevel, Map<Long, Set<Entity>>> LEVELS = new ConcurrentHashMap<>();
 
-    /** Where an entity is filed. */
     public record Spot(Map<Long, Set<Entity>> cells, long cell) {}
 
-    /** Every entity: its spot, null while it ticks or no selector finds it. */
+    /** Entity duck: null while ticking or untrackable. */
     public interface Rests {
         Spot fabrolia$restingSpot();
 
         void fabrolia$restingSpot(Spot spot);
     }
 
-    /** The level's entity manager. */
     public interface Manager {
-        /** A resting entity came into another section with the same status. */
         void fabrolia$restingEntityMoved(Entity entity);
     }
 
     private RestingEntities() {}
 
-    /** File {@code entity} in the cell it stands in, or take it out. */
     public static void update(ServerLevel level, Entity entity, boolean rests) {
         Rests member = (Rests) entity;
         Spot before = member.fabrolia$restingSpot();

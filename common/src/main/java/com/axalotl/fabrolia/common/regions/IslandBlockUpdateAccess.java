@@ -8,6 +8,5 @@ package com.axalotl.fabrolia.common.regions;
  */
 public interface IslandBlockUpdateAccess {
 
-    void fabrolia$flushIslandBlockUpdates(RegionizedServer runtime,
-                                          IslandRegistry.PIsland island);
+    void fabrolia$flushIslandBlockUpdates(RegionizedServer runtime, IslandRegistry.PIsland island);
 }

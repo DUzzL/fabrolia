@@ -1,31 +1,18 @@
 package com.axalotl.fabrolia.common.regions;
 
 import it.unimi.dsi.fastutil.longs.Long2LongOpenHashMap;
+import java.util.function.LongPredicate;
 
-/**
- * Admission policy for queued island-unit work.
- *
- * <p>A deadline drive submits work for one exact logical-tick frontier. The
- * task may wait behind the unit that made the deadline look due; if that unit
- * advances the frontier before the queued task acquires the claim, the task is
- * stale and must be discarded. Fresh self-chains (local sprint/coherence) are
- * captured after completion and therefore still match.
- */
+/** Admission policy for queued island-unit work and bounded entity-unload retry fairness. */
 public final class IslandUnitAdmission {
 
     private static final long ENTITY_UNLOAD_STARVATION_NANOS = 1_000_000_000L;
     private static final long ENTITY_UNLOAD_RETRY_COOLDOWN_NANOS = 1_000_000_000L;
     private static final int ENTITY_UNLOAD_FORCED_PER_PASS = 8;
 
-    /**
-     * The exact {@code processChunkUnload} call currently invoking
-     * {@code storeChunkSections}.  A ThreadLocal makes the starvation lease
-     * incapable of authorising an autosave, another dimension's manager, or
-     * even another chunk reached by a nested call.
-     */
+    /** Active {@code processChunkUnload} call; scoped per thread so the lease cannot leak across managers or chunks. */
     private static final ThreadLocal<EntityUnloadAttempt> ENTITY_UNLOAD_ATTEMPT =
             new ThreadLocal<>();
-    /** Classification of vanilla's full-save retry loop, never ownership authority. */
     private static final ThreadLocal<Object> ENTITY_FULL_SAVE = new ThreadLocal<>();
 
     private IslandUnitAdmission() {}
@@ -42,20 +29,12 @@ public final class IslandUnitAdmission {
         return submittedDeadlineNanos == currentDeadlineNanos;
     }
 
-    /**
-     * Opportunistic main-side saves must yield to an already queued unit.
-     * Full save/topology fences use a different, blocking protocol and do not
-     * consult this policy.
-     */
+    /** Opportunistic main-side saves yield to an already queued unit. */
     public static boolean opportunisticSaveMayClaim(boolean unitQueued) {
         return !unitQueued;
     }
 
-    /**
-     * Start the exact unload attempt which may carry one bounded starvation
-     * lease.  The returned token must be closed in a {@code finally} around
-     * the one vanilla {@code processChunkUnload} body invocation.
-     */
+    /** Starts a scoped entity-unload attempt; caller must close it in {@code finally}. */
     public static EntityUnloadAttempt beginEntityUnloadAttempt(
             Object manager, long chunkPos, boolean forceQueuedClaim) {
         EntityUnloadAttempt attempt = new EntityUnloadAttempt(
@@ -64,12 +43,7 @@ public final class IslandUnitAdmission {
         return attempt;
     }
 
-    /**
-     * Entity unload normally obeys the same queue-to-claim priority as every
-     * opportunistic save.  Only the exact aged retry selected by the outer
-     * unload loop may contend with a queued unit.  It still has to win
-     * {@code unitClaim}; this method never grants ownership by itself.
-     */
+    /** Allows only the selected aged unload retry to contend with a queued unit for {@code unitClaim}. */
     public static boolean entityUnloadSaveMayClaim(
             Object manager, long chunkPos, boolean unitQueued) {
         if (!unitQueued) return true;
@@ -100,8 +74,6 @@ public final class IslandUnitAdmission {
         return ENTITY_FULL_SAVE.get() == manager;
     }
 
-    /** Record that the exact unload returned false before its vanilla body
-     * because the island claim/queue was unavailable. */
     public static void noteEntityUnloadOwnershipYield(Object manager, long chunkPos) {
         EntityUnloadAttempt attempt = ENTITY_UNLOAD_ATTEMPT.get();
         if (attempt != null
@@ -115,8 +87,6 @@ public final class IslandUnitAdmission {
         return attempt.ownershipYielded;
     }
 
-    /** No-throw mandatory cleanup: restoring the prior token cannot replace
-     * a Throwable from the vanilla unload body. */
     public static void endEntityUnloadAttempt(EntityUnloadAttempt attempt) {
         if (attempt.previous == null) {
             ENTITY_UNLOAD_ATTEMPT.remove();
@@ -142,12 +112,8 @@ public final class IslandUnitAdmission {
         }
     }
 
-    /**
-     * Per-manager bounded fairness for C2ME's deferred entity-unload retries.
-     * Only ownership-caused false results age.  A forced attempt is cooled
-     * down even when it loses the claim, so the first permanently busy chunks
-     * cannot consume every pass's quota and starve the rest of the set.
-     */
+    /** Per-manager bounded fairness for deferred entity-unload retries; only ownership yields age. A forced attempt
+     *  cools down even when it loses the claim, so busy chunks cannot use up every pass's quota. */
     public static final class EntityUnloadRetryFairness {
         private final Long2LongOpenHashMap eligibleAtNanos =
                 new Long2LongOpenHashMap();
@@ -177,7 +143,7 @@ public final class IslandUnitAdmission {
             forcedThisPass = 0;
         }
 
-        /** Reserve, but do not itself acquire, one queued-claim contention. */
+        /** Reserves one queued-claim contention slot and cools the chunk down. */
         public synchronized boolean tryGrant(long chunkPos, long nowNanos) {
             if (forcedThisPass >= forcedPerPass
                     || !eligibleAtNanos.containsKey(chunkPos)) {
@@ -192,11 +158,7 @@ public final class IslandUnitAdmission {
             return true;
         }
 
-        /**
-         * Keep/age only an ownership yield.  Every path that reached the
-         * vanilla body (true or false) clears the starvation state because it
-         * was not denied by the queued island.
-         */
+        /** Any result of the vanilla body, true or false, clears the starvation state. */
         public synchronized void recordResult(
                 long chunkPos, boolean ownershipYielded, long nowNanos) {
             if (!ownershipYielded) {
@@ -217,17 +179,8 @@ public final class IslandUnitAdmission {
         }
     }
 
-    /**
-     * Age of every deferred entity unload that is still pending a retry, for
-     * diagnostics only. A false store is routine and vanilla retries it every
-     * tick; one that keeps failing for a long time is a stranded section.
-     *
-     * <p>One pass: {@link #beginPass}, {@link #retried} for every key restored
-     * after a false result, then {@link #endPass}. A key the pass did not reach
-     * (C2ME's pop loop is bounded) keeps its age while it is still queued; a
-     * stored or re-promoted key drops out. The caller serializes passes (the
-     * {@code chunksToUnload} monitor); the two maps are swapped, not reallocated.
-     */
+    /** Diagnostic age tracker for pending entity-unload retries; caller serializes passes. A key that a pass did not
+     *  reach (C2ME's pop loop is bounded) keeps its age while it is still queued. */
     public static final class EntityUnloadRetryAges {
         private Long2LongOpenHashMap since = new Long2LongOpenHashMap();
         private Long2LongOpenHashMap next = new Long2LongOpenHashMap();
@@ -239,12 +192,11 @@ public final class IslandUnitAdmission {
             next.clear();
         }
 
-        /** {@code chunkPos} failed again and was re-queued in this pass. */
         public void retried(long chunkPos, long nowNanos) {
             next.put(chunkPos, since.containsKey(chunkPos) ? since.get(chunkPos) : nowNanos);
         }
 
-        public void endPass(java.util.function.LongPredicate stillQueued) {
+        public void endPass(LongPredicate stillQueued) {
             var carried = since.long2LongEntrySet().fastIterator();
             while (carried.hasNext()) {
                 var entry = carried.next();

@@ -17,36 +17,12 @@ import org.spongepowered.asm.mixin.Unique;
 import java.util.List;
 
 /**
- * Close the REMAINING ticket-storage race (2026-08-18, ender-pearl incident
- * continued). {@code WorkerTicketRouteMixin} routed worker-thread pearl/portal
- * ticket ADDS to main, and {@code ChunkMapMixin#fabrolia$syncPlayerMove}
- * serialises worker player membership transitions on the ChunkMap monitor — but main's
- * own ticket work runs lock-free: {@code purgeStaleTickets} (fastIterator over
- * {@code tickets} every tick), the deferred pearl renewal drained from the
- * main-safe queue, forceload, view-distance changes. A worker's
- * {@code DistanceManager.addPlayer/removePlayer → TicketStorage.addTicket/
- * removeTicket} (plain {@code Long2ObjectOpenHashMap<List<Ticket>>} +
- * {@code ObjectArrayList} grow) racing any of those is the same hazard class
- * the pearl route fixed — a renewal silently lost under a rehash. Window
- * frequency scales with moving-player and worker ticket activity, which is why the
- * stand looked healthy and production did not.
- *
- * <p><b>Fix.</b> EVERY public entry point that touches the ticket maps takes
- * the owning ChunkMap's monitor (bound at {@code ServerChunkCache} init via
- * {@link TicketLockBind}). Worker move-writes already hold it, so the whole
- * ticket system — storage maps, per-chunk ticket lists, {@code Ticket.ticksLeft},
- * and the tracker-queue feeds inside the change listeners — is again mutated
- * under one global lock, exactly vanilla's single-thread invariant. Reentrancy
- * covers the internal self-calls ({@code updateChunkForced} → {@code addTicket},
- * {@code purgeStaleTickets} → {@code removeTicketIf}, consolidation reads under
- * {@code runDistanceManagerUpdates}). No new lock order: every path that holds
- * both ChunkMap and ticket state acquires ChunkMap first; purge/consolidation
- * under the monitor are bounded and never park, matching the existing
- * {@code fabrolia$serializeDistanceUpdatesWithPlayerMove} argument.
- *
- * <p>Unconditional (not gated on regions): an uncontended monitor on rare
- * ticket ops is noise, and worker pearl/portal and compatibility writers remain
- * possible independently of player-tick dispatch.
+ * Runs every public entry point that touches the ticket maps under the owning ChunkMap's monitor, bound when
+ * {@code ServerChunkCache} is built ({@link TicketLockBind}). Workers write tickets through
+ * {@code DistanceManager.addPlayer/removePlayer} and already hold that monitor, while Main's own work (purge, pearl
+ * renewals, forced chunks) would run without a lock: a rehash could lose a ticket. Lock order: ChunkMap before any
+ * ticket state; purge and consolidation are bounded and never park under it. Not tied to regions being on, because
+ * worker tickets are possible without them.
  */
 @Mixin(TicketStorage.class)
 public abstract class TicketStorageSyncMixin implements TicketLockBind {
@@ -272,8 +248,7 @@ public abstract class TicketStorageSyncMixin implements TicketLockBind {
         }
     }
 
-    /** Autosave path: {@code packTickets} iterates both maps on main while worker
-     *  moves keep writing — same race, rarer window. */
+    /** The autosave reads both maps on Main while workers write. */
     @WrapMethod(method = "packTickets")
     private List<com.mojang.datafixers.util.Pair<ChunkPos, Ticket>> fabrolia$syncPack(
             Operation<List<com.mojang.datafixers.util.Pair<ChunkPos, Ticket>>> original) {

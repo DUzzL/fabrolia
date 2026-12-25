@@ -4,21 +4,23 @@ import com.axalotl.fabrolia.common.parallelised.utils.ConcurrentIdentitySet;
 import com.axalotl.fabrolia.common.regions.IslandEntityTracking;
 import com.axalotl.fabrolia.common.regions.IslandPairingQueue;
 import com.axalotl.fabrolia.common.regions.IslandPendingPairing;
+import com.axalotl.fabrolia.common.regions.IslandRegistry;
 import com.axalotl.fabrolia.common.regions.IslandTrackedEntityAccess;
 import com.axalotl.fabrolia.common.regions.RegionScheduler;
 import com.axalotl.fabrolia.common.regions.ServerEntityTrackerAccess;
 import com.axalotl.fabrolia.common.regions.TrackedEntityPassAccess;
+import com.axalotl.fabrolia.common.regions.TrackingViewerPass;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
+import net.minecraft.core.BlockPos;
+import net.minecraft.core.SectionPos;
+import net.minecraft.network.protocol.game.ClientboundRemoveEntitiesPacket;
 import net.minecraft.server.level.ChunkMap;
 import net.minecraft.server.level.ServerEntity;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.network.ServerGamePacketListenerImpl;
-import net.minecraft.network.protocol.game.ClientboundRemoveEntitiesPacket;
-import net.minecraft.core.BlockPos;
-import net.minecraft.core.SectionPos;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.phys.Vec3;
 import org.spongepowered.asm.mixin.Final;
@@ -30,115 +32,66 @@ import org.spongepowered.asm.mixin.injection.Coerce;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Consumer;
 
 @Mixin(value = ChunkMap.TrackedEntity.class)
 public abstract class ChunkMapTrackedEntityMixin
         implements IslandTrackedEntityAccess, TrackedEntityPassAccess, ConcurrentIdentitySet.Keyed {
 
-    @Unique
-    private ConcurrentIdentitySet.IdentityKey<?> fabrolia$identityKey;
+    @Unique private ConcurrentIdentitySet.IdentityKey<?> fabrolia$identityKey;
 
     @Override
     public ConcurrentIdentitySet.IdentityKey<?> fabrolia$identityKey() {
         return this.fabrolia$identityKey;
     }
 
-    /**
-     * Written under the tracker monitor, only from ACTIVE to RETIRED; volatile for
-     * the lock-free reads of the tracker tick and Main's range-read check.
-     */
-    @Unique
-    private volatile int fabrolia$islandTrackingState;
+    /** Written under tracker monitor (ACTIVE -> RETIRED); volatile for lock-free tracker tick and range checks. */
+    @Unique private volatile int fabrolia$islandTrackingState;
 
-    /** Written under the tracker monitor; volatile for reads outside it. */
-    @Unique
-    private volatile com.axalotl.fabrolia.common.regions.IslandRegistry.PIsland
-            fabrolia$islandTrackingOwner;
+    /** Written under tracker monitor; volatile for lock-free reads. */
+    @Unique private volatile IslandRegistry.PIsland fabrolia$islandTrackingOwner;
 
-    /** The lock-free tracker pass needs only the idle/busy edge. An entered
-     * commit remains busy even after detaching its last queued viewer. */
-    @Unique
-    private volatile boolean fabrolia$stagedMembershipWork;
+    /** True while bulk refresh, pending pairings, or an in-flight commit can still change seenBy. */
+    @Unique private volatile boolean fabrolia$stagedMembershipWork;
 
-    @Unique
-    private int fabrolia$membershipCommitDepth;
+    @Unique private int fabrolia$membershipCommitDepth;
 
     /** Tracker-tick snapshot; written by the pre-pass, read after its join. */
-    @Unique
-    private Vec3 fabrolia$passPreviousPos;
+    @Unique private Vec3 fabrolia$passPreviousPos;
+    @Unique private Vec3 fabrolia$passPos;
+    @Unique private boolean fabrolia$passMoved;
+    @Unique private int fabrolia$passRange;
 
-    @Unique
-    private Vec3 fabrolia$passPos;
+    /** Position + 1 in the VMP tracker's dense area-index mirror (0 = absent); guarded by the tracker index lock. */
+    @Unique private int fabrolia$denseSlot;
 
-    @Unique
-    private boolean fabrolia$passMoved;
+    /** Set on entering VMP's removeEntityTracker so a concurrent/queued insert cannot resurrect this tracker. */
+    @Unique private volatile boolean fabrolia$vmpRemoved;
 
-    @Unique
-    private int fabrolia$passRange;
+    @Unique private boolean fabrolia$mainTrackingScheduled;
+    @Unique private long fabrolia$mainTrackingScheduleSequence;
+    @Unique private long fabrolia$mainTrackingScheduleToken;
+    @Unique private boolean fabrolia$pendingBulkPairingRefresh;
+    @Unique private int fabrolia$lastMainTrackingServerTick;
+    @Unique private long fabrolia$islandTrackingPublicationGeneration;
 
-    /** Position + 1 in the VMP tracker's dense area-index mirror; 0 = absent.
-     *  Guarded by the tracker index lock. */
-    @Unique
-    private int fabrolia$denseSlot;
-
-    /**
-     * Set when VMP's removeEntityTracker is entered for this generation, before
-     * the removal is queued or applied: a concurrent (or queued) insertion into
-     * the area index observed after it must not resurrect the tracker.
-     */
-    @Unique
-    private volatile boolean fabrolia$vmpRemoved;
-
-    @Unique
-    private boolean fabrolia$mainTrackingScheduled;
-
-    @Unique
-    private long fabrolia$mainTrackingScheduleSequence;
-
-    @Unique
-    private long fabrolia$mainTrackingScheduleToken;
-
-    @Unique
-    private boolean fabrolia$pendingBulkPairingRefresh;
-
-    @Unique
-    private int fabrolia$lastMainTrackingServerTick;
-
-    @Unique
-    private long fabrolia$islandTrackingPublicationGeneration;
-
-    /**
-     * Insertion-ordered FIFO of at most one staged obligation per viewer
-     * identity (never by Entity.equals: a respawned ServerPlayer keeps its id).
-     * Membership is coalesced per identity, so viewer removal must be O(1);
-     * one player in a dense mob crowd removes from thousands of trackers.
-     */
-    @Unique
-    private IslandPairingQueue<ServerPlayer,
-            com.axalotl.fabrolia.common.regions.IslandPendingPairing>
-            fabrolia$pendingIslandPairings;
+    /** Insertion-ordered FIFO coalesced by viewer identity (not Entity.equals: respawn keeps id) with O(1) removal. */
+    @Unique private IslandPairingQueue<ServerPlayer, IslandPendingPairing> fabrolia$pendingIslandPairings;
 
     @Shadow
-    private final Set<ServerGamePacketListenerImpl> seenBy = java.util.concurrent.ConcurrentHashMap.newKeySet();
+    private final Set<ServerGamePacketListenerImpl> seenBy = ConcurrentHashMap.newKeySet();
 
-    @Shadow
-    @Final
-    public Entity entity;
-
+    @Shadow @Final public Entity entity;
     @Shadow @Final private ServerEntity serverEntity;
-
     @Shadow public abstract void updatePlayer(ServerPlayer player);
-
     @Shadow public abstract void removePlayer(ServerPlayer player);
-
     @Shadow public abstract void updatePlayers(List<ServerPlayer> players);
-
     @Shadow @Final private int range;
-
     @Shadow private SectionPos lastSectionPos;
-
     @Shadow private boolean sectionPosChanged;
 
     @Shadow
@@ -151,22 +104,14 @@ public abstract class ChunkMapTrackedEntityMixin
         throw new AssertionError("shadow");
     }
 
-    /**
-     * Mixin's default initialiser mode merges the initializer of a {@code @Shadow}
-     * field into the target constructor (that is how {@code seenBy} above replaces
-     * vanilla's set), but not the initializer of a {@code @Unique} field.
-     * Initialise every non-default {@code @Unique} tracker value from an exact
-     * target-constructor injection so a freshly created tracker can stage its
-     * first login before any publication path observes it.
-     */
+    /** Mixin does not merge {@code @Unique} field initializers into the target ctor, so initialize them here. */
     @Inject(
             method = "<init>(Lnet/minecraft/server/level/ChunkMap;"
                     + "Lnet/minecraft/world/entity/Entity;ILnet/minecraft/world/entity/UpdateInterval;Z)V",
             at = @At("RETURN"),
             require = 1)
     private void fabrolia$initializeIslandTrackingState(CallbackInfo ci) {
-        this.fabrolia$islandTrackingState =
-                IslandTrackedEntityAccess.TRACKING_ACTIVE;
+        this.fabrolia$islandTrackingState = IslandTrackedEntityAccess.TRACKING_ACTIVE;
         this.fabrolia$lastMainTrackingServerTick = Integer.MIN_VALUE;
         this.fabrolia$pendingIslandPairings = new IslandPairingQueue<>(2);
         this.fabrolia$identityKey = new ConcurrentIdentitySet.IdentityKey<>(this);
@@ -199,16 +144,13 @@ public abstract class ChunkMapTrackedEntityMixin
 
     @Override
     public synchronized boolean fabrolia$hasPendingIslandPairings() {
-        return this.fabrolia$pendingBulkPairingRefresh
-                || !this.fabrolia$pendingIslandPairings.isEmpty();
+        return this.fabrolia$pendingBulkPairingRefresh || !this.fabrolia$pendingIslandPairings.isEmpty();
     }
 
     @Override
     public synchronized boolean fabrolia$queueIslandBulkPairingRefresh() {
-        if (this.fabrolia$islandTrackingState
-                == IslandTrackedEntityAccess.TRACKING_RETIRED) return false;
-        // The refresh commits before the records and passes over a viewer still in seenBy. A removal
-        // staged so far is older than this refresh, which looks at its viewer again.
+        if (this.fabrolia$islandTrackingState == IslandTrackedEntityAccess.TRACKING_RETIRED) return false;
+        // Bulk refresh commits before queued records and skips viewers still in seenBy, so upgrade older REMOVEs.
         for (var entry : this.fabrolia$pendingIslandPairings.entrySet()) {
             if (entry.getValue().intent() == IslandPendingPairing.Intent.REMOVE) {
                 entry.setValue(entry.getValue().withIntent(IslandPendingPairing.Intent.RENEW));
@@ -223,24 +165,16 @@ public abstract class ChunkMapTrackedEntityMixin
 
     @Override
     public synchronized boolean fabrolia$queueIslandPairing(ServerPlayer player) {
-        if (this.fabrolia$islandTrackingState
-                == IslandTrackedEntityAccess.TRACKING_RETIRED
-                || player == null || player == this.entity
-                || player.connection == null) return false;
+        if (this.fabrolia$islandTrackingState == IslandTrackedEntityAccess.TRACKING_RETIRED
+                || player == null || player == this.entity || player.connection == null) return false;
         var present = IslandPendingPairing.present(player);
         var staged = this.fabrolia$pendingIslandPairings.putIfAbsent(player, present);
         if (staged == null) {
             if (this.fabrolia$pendingIslandPairings.size() == 1) this.fabrolia$publishStagedMembershipWork();
         } else if (!staged.matchesExactly(player)) {
-            // Defensive only: vanilla assigns ServerPlayer.connection once per
-            // instance and every stager authenticates connection.player, so a
-            // record of another session for this identity is not reachable
-            // from vanilla. Should a mod rebind the listener in place, the
-            // stale record would be dropped at commit anyway; the fresh
-            // session takes the tail like any new obligation.
+            // If a mod rebound player.connection in place, move the fresh session to the tail.
             this.fabrolia$pendingIslandPairings.putAndMoveToLast(player, present);
         } else if (staged.intent() == IslandPendingPairing.Intent.REMOVE) {
-            // Same queue position: the session's obligation was already ordered.
             this.fabrolia$pendingIslandPairings.put(player, staged.withIntent(IslandPendingPairing.Intent.RENEW));
         }
         return true;
@@ -248,15 +182,12 @@ public abstract class ChunkMapTrackedEntityMixin
 
     @Override
     public synchronized boolean fabrolia$queueIslandRemoval(ServerPlayer player) {
-        if (this.fabrolia$islandTrackingState
-                == IslandTrackedEntityAccess.TRACKING_RETIRED
+        if (this.fabrolia$islandTrackingState == IslandTrackedEntityAccess.TRACKING_RETIRED
                 || player == null || player.connection == null) return false;
         this.fabrolia$pendingIslandPairings.remove(player);
         if (this.seenBy.contains(player.connection)) {
             this.fabrolia$pendingIslandPairings.put(player,
-                    new com.axalotl.fabrolia.common.regions.IslandPendingPairing(
-                            player, player.connection,
-                            com.axalotl.fabrolia.common.regions.IslandPendingPairing.Intent.REMOVE));
+                    new IslandPendingPairing(player, player.connection, IslandPendingPairing.Intent.REMOVE));
         }
         this.fabrolia$publishStagedMembershipWork();
         return true;
@@ -270,9 +201,7 @@ public abstract class ChunkMapTrackedEntityMixin
 
     @Override
     public void fabrolia$commitStagedPairingNow(ServerPlayer viewer) {
-        // Called for every tracker of every level by a departure on physical Main under the
-        // all-island fence: nothing writes the queue meanwhile, and the flag is published under
-        // this monitor whenever it changes. Without staged work there is nothing to apply.
+        // Called on Main under the all-island fence: skip locking when nothing is staged.
         if (!this.fabrolia$stagedMembershipWork) return;
         synchronized (this) {
             this.fabrolia$commitStagedPairingNowLocked(viewer);
@@ -282,25 +211,23 @@ public abstract class ChunkMapTrackedEntityMixin
     @Unique
     private void fabrolia$commitStagedPairingNowLocked(ServerPlayer viewer) {
         if (this.fabrolia$pendingIslandPairings.isEmpty()) return;
-        // Every record for this client, in queue order: the viewer's own, and a predecessor's
-        // that a respawn or the End exit left keyed by the old player object on the same listener.
-        net.minecraft.server.network.ServerGamePacketListenerImpl client = viewer.connection;
-        java.util.ArrayList<ServerPlayer> matched = null;
+        // Include records keyed by a predecessor player sharing the same listener (respawn / End exit).
+        ServerGamePacketListenerImpl client = viewer.connection;
+        ArrayList<ServerPlayer> matched = null;
         for (var entry : this.fabrolia$pendingIslandPairings.entrySet()) {
-            com.axalotl.fabrolia.common.regions.IslandPendingPairing pending = entry.getValue();
+            IslandPendingPairing pending = entry.getValue();
             if (entry.getKey() == viewer || client != null && pending.listener() == client) {
-                if (matched == null) matched = new java.util.ArrayList<>(2);
+                if (matched == null) matched = new ArrayList<>(2);
                 matched.add(entry.getKey());
             }
         }
         if (matched == null) return;
-        java.util.ArrayList<com.axalotl.fabrolia.common.regions.IslandPendingPairing> records =
-                new java.util.ArrayList<>(matched.size());
+        ArrayList<IslandPendingPairing> records = new ArrayList<>(matched.size());
         for (ServerPlayer key : matched) records.add(this.fabrolia$pendingIslandPairings.remove(key));
         this.fabrolia$publishStagedMembershipWork();
-        for (com.axalotl.fabrolia.common.regions.IslandPendingPairing pending : records) {
-            // A staged add is dropped: the client leaves before it was ever shown the entity.
-            if (pending.intent() != com.axalotl.fabrolia.common.regions.IslandPendingPairing.Intent.PRESENT
+        for (IslandPendingPairing pending : records) {
+            // Drop staged adds: client is leaving before ever seeing the entity.
+            if (pending.intent() != IslandPendingPairing.Intent.PRESENT
                     && pending.matchesRemovalPlayer(pending.player())) {
                 this.fabrolia$removeCapturedPairing(pending);
             }
@@ -309,65 +236,39 @@ public abstract class ChunkMapTrackedEntityMixin
 
     @Override
     public synchronized void fabrolia$commitIslandPairings() {
-        // Nothing staged: provably a no-op. Do not publish an in-flight commit,
-        // which would make every tail publication defeat the tracker tick's filter.
-        if (!this.fabrolia$pendingBulkPairingRefresh
-                && this.fabrolia$pendingIslandPairings.isEmpty()) return;
-        // The lock-free tracker tick may skip a no-op updatePlayer only while no
-        // commit can still change seenBy; an in-flight commit counts as staged work.
+        // No commit mark without work: it would defeat the lock-free tracker tick's filter.
+        if (!this.fabrolia$pendingBulkPairingRefresh && this.fabrolia$pendingIslandPairings.isEmpty()) return;
         this.fabrolia$membershipCommitDepth++;
         this.fabrolia$publishStagedMembershipWork();
         try {
-            if (this.fabrolia$islandTrackingState
-                    == IslandTrackedEntityAccess.TRACKING_RETIRED) {
+            if (this.fabrolia$islandTrackingState == IslandTrackedEntityAccess.TRACKING_RETIRED) {
                 this.fabrolia$pendingBulkPairingRefresh = false;
                 this.fabrolia$pendingIslandPairings.clear();
                 return;
             }
-            if (this.fabrolia$pendingBulkPairingRefresh
-                    && this.entity.level() instanceof ServerLevel level) {
-                // Keep the bit published until the exact transformed bulk method
-                // finishes. Success consumes it after expanding the current
-                // SnapshotList under owner/tracker authority. Failure escapes
-                // immediately; this method neither catches it nor runs/requeues a
-                // recovery body. The pre-existing bit is consumed only on success.
-                IslandEntityTracking.commitBulkPairingRefresh(this,
-                        () -> this.updatePlayers(level.players()));
+            if (this.fabrolia$pendingBulkPairingRefresh && this.entity.level() instanceof ServerLevel level) {
+                // Keep bit set until bulk refresh succeeds so failure leaves it armed.
+                IslandEntityTracking.commitBulkPairingRefresh(this, () -> this.updatePlayers(level.players()));
                 this.fabrolia$pendingBulkPairingRefresh = false;
             }
-            // Try each identity at most once per publication generation. A normal
-            // exact-range ADD decline is terminal: installed VMP's staging window
-            // calls updatePlayers for every coarse candidate again, and retaining
-            // every decline would turn 12k trackers x 100 players into a permanent
-            // pending-record/Main-task storm. A transformed body failure escapes
-            // immediately and therefore never advances to another pending identity.
+            // Try each queued identity at most once per publication; out-of-range ADD declines are terminal, since VMP
+            // offers every candidate again and kept declines would pile up.
             int attempts = this.fabrolia$pendingIslandPairings.beginDrain();
             for (int attempt = 0; attempt < attempts; attempt++) {
                 boolean consumed = RegionScheduler.callSuccessBooleanIfHealthy(() -> {
                     if (this.fabrolia$pendingIslandPairings.isEmpty()) return false;
-                    // Detach, validate and enter the exact transformed body under
-                    // one admission. commitPairingInAdmittedBody deliberately has
-                    // no nested W gate which could refuse this already-owned item.
-                    com.axalotl.fabrolia.common.regions.IslandPendingPairing pending =
-                            this.fabrolia$pendingIslandPairings.removeFirst();
+                    // Detach and commit under this one admission: a nested health gate could refuse the detached item.
+                    IslandPendingPairing pending = this.fabrolia$pendingIslandPairings.removeFirst();
                     if (pending.intent() != IslandPendingPairing.Intent.PRESENT) {
-                        // Desired-ABSENT remains valid after disconnect, respawn or a
-                        // dimension move. Those lifecycle edges are exactly when VMP
-                        // invokes removePlayer and the old listener can still be in
-                        // seenBy. Only the captured player/listener identity matters.
+                        // REMOVE stays valid across disconnect, respawn, or dimension change while listener is in
+                        // seenBy.
                         if (!pending.matchesRemovalPlayer(pending.player())) return true;
-                        IslandPendingPairing removal =
-                                pending.withIntent(IslandPendingPairing.Intent.REMOVE);
+                        IslandPendingPairing removal = pending.withIntent(IslandPendingPairing.Intent.REMOVE);
                         IslandEntityTracking.commitPairingInAdmittedBody(
-                                this, removal,
-                                () -> this.fabrolia$removeCapturedPairing(removal));
+                                this, removal, () -> this.fabrolia$removeCapturedPairing(removal));
                         if (fabrolia$mustRetry(removal)
-                                && this.fabrolia$islandTrackingState
-                                != IslandTrackedEntityAccess.TRACKING_RETIRED) {
-                            // This is a post-body successor, not cleanup. A peer W
-                            // selected while the transformed body ran forbids re-arm.
-                            RegionScheduler.runSuccessBodyIfHealthy(
-                                    () -> this.fabrolia$restagePairing(pending));
+                                && this.fabrolia$islandTrackingState != IslandTrackedEntityAccess.TRACKING_RETIRED) {
+                            RegionScheduler.runSuccessBodyIfHealthy(() -> this.fabrolia$restagePairing(pending));
                             return true;
                         }
                         if (pending.intent() == IslandPendingPairing.Intent.REMOVE) return true;
@@ -379,11 +280,8 @@ public abstract class ChunkMapTrackedEntityMixin
                             || pending.player().level() != this.entity.level()) {
                         return true;
                     }
-                    // Re-enter the exact transformed vanilla/VMP updatePlayer only at
-                    // the owner tail. It revalidates range, visibility and chunk
-                    // tracking, then preserves seenBy -> bundle -> callback -> debug
-                    // order. The commit scope suppresses VMP's redundant pre-add
-                    // tickAlways because the cache refresh just completed above.
+                    // Commit scope suppresses VMP's redundant pre-add tickAlways while preserving vanilla updatePlayer
+                    // order.
                     IslandEntityTracking.commitPairingInAdmittedBody(
                             this, pending, () -> this.updatePlayer(pending.player()));
                     return true;
@@ -396,36 +294,23 @@ public abstract class ChunkMapTrackedEntityMixin
         }
     }
 
-    /**
-     * Re-arms a detached REMOVE or RENEW at the tail. Every stager validates that the
-     * viewer's session is current, and a staged ADD never re-enters seenBy, so
-     * a second record for the retried identity is a broken invariant.
-     */
+    /** Re-arms a detached REMOVE or RENEW at the tail; a duplicate identity violates the coalescing invariant. */
     @Unique
-    private void fabrolia$restagePairing(
-            com.axalotl.fabrolia.common.regions.IslandPendingPairing pending) {
-        if (this.fabrolia$pendingIslandPairings.putIfAbsent(
-                pending.player(), pending) != null) {
+    private void fabrolia$restagePairing(IslandPendingPairing pending) {
+        if (this.fabrolia$pendingIslandPairings.putIfAbsent(pending.player(), pending) != null) {
             throw new IllegalStateException(
                     "island pairing retry found a second record for its viewer identity");
         }
     }
 
     @Unique
-    private boolean fabrolia$mustRetry(
-            com.axalotl.fabrolia.common.regions.IslandPendingPairing removal) {
+    private boolean fabrolia$mustRetry(IslandPendingPairing removal) {
         return this.seenBy.contains(removal.listener());
     }
 
-    /**
-     * Uses vanilla's transformed removePlayer while the captured listener is
-     * still current. If a respawn already rebound the player, remove exactly
-     * the old listener instead of accidentally removing/sending to the new
-     * session.
-     */
+    /** Uses vanilla removePlayer if the listener is still bound, otherwise removes the old listener directly. */
     @Unique
-    private void fabrolia$removeCapturedPairing(
-            com.axalotl.fabrolia.common.regions.IslandPendingPairing pending) {
+    private void fabrolia$removeCapturedPairing(IslandPendingPairing pending) {
         if (pending.player().connection == pending.listener()) {
             this.removePlayer(pending.player());
             return;
@@ -434,29 +319,23 @@ public abstract class ChunkMapTrackedEntityMixin
     }
 
     @Unique
-    private void fabrolia$removeCapturedPairingDirect(
-            com.axalotl.fabrolia.common.regions.IslandPendingPairing pending) {
+    private void fabrolia$removeCapturedPairingDirect(IslandPendingPairing pending) {
         if (!this.seenBy.remove(pending.listener())) return;
-        // Preserve the transformed vanilla order and failure boundary exactly.
-        // If a callback throws, packet/debug publication after that callback did
-        // not happen in vanilla either and must not be invented as recovery work.
+        // Vanilla's order: if the callback throws, no packet follows.
         this.entity.stopSeenByPlayer(pending.player());
-        pending.listener().send(new ClientboundRemoveEntitiesPacket(
-                this.entity.getId()));
+        pending.listener().send(new ClientboundRemoveEntitiesPacket(this.entity.getId()));
         if (this.seenBy.isEmpty() && this.entity.level() instanceof ServerLevel level) {
             level.debugSynchronizers().dropEntity(this.entity);
         }
     }
 
     @Override
-    public synchronized com.axalotl.fabrolia.common.regions.IslandRegistry.PIsland
-    fabrolia$islandTrackingOwner() {
+    public synchronized IslandRegistry.PIsland fabrolia$islandTrackingOwner() {
         return this.fabrolia$islandTrackingOwner;
     }
 
     @Override
-    public synchronized void fabrolia$setIslandTrackingOwner(
-            com.axalotl.fabrolia.common.regions.IslandRegistry.PIsland island) {
+    public synchronized void fabrolia$setIslandTrackingOwner(IslandRegistry.PIsland island) {
         this.fabrolia$islandTrackingOwner = island;
     }
 
@@ -472,8 +351,7 @@ public abstract class ChunkMapTrackedEntityMixin
 
     @Override
     public synchronized long fabrolia$tryScheduleMainTracking() {
-        if (this.fabrolia$islandTrackingState
-                == IslandTrackedEntityAccess.TRACKING_RETIRED
+        if (this.fabrolia$islandTrackingState == IslandTrackedEntityAccess.TRACKING_RETIRED
                 || this.fabrolia$mainTrackingScheduled) return 0L;
         long token = ++this.fabrolia$mainTrackingScheduleSequence;
         if (token == 0L) token = ++this.fabrolia$mainTrackingScheduleSequence;
@@ -490,8 +368,7 @@ public abstract class ChunkMapTrackedEntityMixin
     }
 
     @Override
-    public synchronized boolean fabrolia$tryBeginMainTrackingPublication(
-            int serverTick) {
+    public synchronized boolean fabrolia$tryBeginMainTrackingPublication(int serverTick) {
         if (this.fabrolia$lastMainTrackingServerTick == serverTick) return false;
         this.fabrolia$lastMainTrackingServerTick = serverTick;
         return true;
@@ -508,53 +385,36 @@ public abstract class ChunkMapTrackedEntityMixin
     }
 
     /**
-     * Vanilla's per-tick publication pass reads the entity-ticking range only
-     * when neither {@code sectionPosChanged} nor {@code needsSync} is set. For a
-     * tracker an island publishes, answer false before the range lookup: the
-     * skipped body would only have reached {@link #fabrolia$skipIslandPublishedTracker}
-     * and cleared the already clear {@code sectionPosChanged}. Both reads are
-     * side-effect free, so the pass leaves exactly the state it left before.
-     * The check takes no monitor: it reads the owner field once, then the state
-     * ({@link IslandEntityTracking#ownerPublishesForMainPass}). A tracker without
-     * an island owner keeps vanilla's read; an island that attaches it meanwhile
-     * is still asked by the routed-call wrapper below.
+     * Lock-free fast-path before vanilla's range lookup: reads owner then state and returns
+     * false when an island publishes this tracker. Trackers attached concurrently are still
+     * filtered by {@link #fabrolia$skipIslandPublishedTracker}.
      */
     @WrapOperation(method = "sendChanges()V",
             at = @At(value = "INVOKE",
                     target = "Lnet/minecraft/server/level/ChunkMap$DistanceManager;inEntityTickingRange(J)Z"),
             require = 1)
     private boolean fabrolia$islandPublishedBeforeRangeRead(@Coerce Object distanceManager,
-                                                           long chunk,
-                                                           Operation<Boolean> original) {
-        com.axalotl.fabrolia.common.regions.IslandRegistry.PIsland owner =
-                this.fabrolia$islandTrackingOwner;
+                                                           long chunk, Operation<Boolean> original) {
+        IslandRegistry.PIsland owner = this.fabrolia$islandTrackingOwner;
         if (owner != null && IslandEntityTracking.ownerPublishesForMainPass(
                 owner, this.fabrolia$islandTrackingState, this.entity)) return false;
         return original.call(distanceManager, chunk);
     }
 
-    /**
-     * Vanilla's per-tick publication pass calls the routed
-     * {@code ServerEntity.sendChanges} for every tracker in entity-ticking range
-     * and for every tracker with {@code sectionPosChanged} or {@code needsSync}.
-     * Skip that call when the route would only re-attach the tracker to the
-     * island that already publishes it; vanilla's {@code sectionPosChanged = false}
-     * still runs.
-     */
+    /** Skips Main's {@code ServerEntity.sendChanges} when an island owns publication while still letting
+     *  {@code sectionPosChanged} clear. */
     @WrapOperation(method = "sendChanges()V",
             at = @At(value = "INVOKE",
                     target = "Lnet/minecraft/server/level/ServerEntity;sendChanges()V"),
             require = 1)
-    private void fabrolia$skipIslandPublishedTracker(ServerEntity serverEntity,
-                                                     Operation<Void> original) {
+    private void fabrolia$skipIslandPublishedTracker(ServerEntity serverEntity, Operation<Void> original) {
         if (IslandEntityTracking.islandPublishesForMainPass(this, this.entity)) return;
         original.call(serverEntity);
     }
 
     @Override
     public synchronized boolean fabrolia$sendIslandChanges() {
-        if (this.fabrolia$islandTrackingState
-                == IslandTrackedEntityAccess.TRACKING_RETIRED) return false;
+        if (this.fabrolia$islandTrackingState == IslandTrackedEntityAccess.TRACKING_RETIRED) return false;
         long before = this.fabrolia$islandTrackingPublicationGeneration;
         this.serverEntity.sendChanges();
         return this.fabrolia$islandTrackingPublicationGeneration != before;
@@ -565,15 +425,12 @@ public abstract class ChunkMapTrackedEntityMixin
         Entity tracked = this.entity;
         Vec3 pos = tracked.position();
         Vec3 previous = this.fabrolia$passPreviousPos;
-        // The area chunk was read before this position: a re-indexed tracker
-        // counts as moved even if the snapshot position already matches.
+        // Re-indexed trackers count as moved even if pos matches because area chunk was read earlier.
         boolean moved = areaChunkChanged || previous == null || pos.x != previous.x
                 || pos.y != previous.y || pos.z != previous.z;
         this.fabrolia$passPreviousPos = pos;
         this.fabrolia$passPos = pos;
         this.fabrolia$passMoved = moved;
-        // Vanilla updatePlayer's range for this tick (installed VMP caches the
-        // same getEffectiveRange value per server tick).
         this.fabrolia$passRange = tracked.getPassengers().isEmpty()
                 ? this.scaledRange(this.range) : this.getEffectiveRange();
         BlockPos block = tracked.blockPosition();
@@ -581,8 +438,7 @@ public abstract class ChunkMapTrackedEntityMixin
         int sectionY = SectionPos.blockToSectionCoord(block.getY());
         int sectionZ = SectionPos.blockToSectionCoord(block.getZ());
         SectionPos last = this.lastSectionPos;
-        if (last == null || last.x() != sectionX || last.y() != sectionY
-                || last.z() != sectionZ) {
+        if (last == null || last.x() != sectionX || last.y() != sectionY || last.z() != sectionZ) {
             this.lastSectionPos = SectionPos.of(sectionX, sectionY, sectionZ);
             this.sectionPosChanged = true;
         }
@@ -594,14 +450,10 @@ public abstract class ChunkMapTrackedEntityMixin
         return this.fabrolia$passMoved;
     }
 
-    /**
-     * Exact vanilla visibility (installed VMP redirects isChunkTracked to true)
-     * on this tick's snapshots. Any later move of either side is a move on the
-     * next tick, which re-evaluates the pair.
-     */
+    /** Vanilla visibility check on this tick's snapshots (VMP redirects isChunkTracked to true). A later move of
+     *  either side counts as a move next tick. */
     @Override
-    public boolean fabrolia$passPairingCurrent(ServerPlayer viewer, Vec3 viewerPos,
-                                               int viewDistance) {
+    public boolean fabrolia$passPairingCurrent(ServerPlayer viewer, Vec3 viewerPos, int viewDistance) {
         if (this.fabrolia$islandTrackingState != IslandTrackedEntityAccess.TRACKING_ACTIVE
                 || this.fabrolia$stagedMembershipWork) return false;
         Entity tracked = this.entity;
@@ -611,7 +463,7 @@ public abstract class ChunkMapTrackedEntityMixin
         if (pos == null || connection == null || connection.player != viewer
                 || tracked.isRemoved() || viewer.isRemoved() || viewer.hasDisconnected()
                 || viewer.level() != tracked.level()) return false;
-        boolean inRange = com.axalotl.fabrolia.common.regions.TrackingViewerPass.inVanillaRange(
+        boolean inRange = TrackingViewerPass.inVanillaRange(
                 viewerPos.x - pos.x, viewerPos.z - pos.z, this.fabrolia$passRange, viewDistance);
         boolean seen = this.seenBy.contains(connection);
         if (!inRange) return !seen;
@@ -631,8 +483,7 @@ public abstract class ChunkMapTrackedEntityMixin
     }
 
     @Override
-    public boolean fabrolia$passViewersSettled(
-            java.util.function.Consumer<ServerPlayer> viewerSink) {
+    public boolean fabrolia$passViewersSettled(Consumer<ServerPlayer> viewerSink) {
         if (this.fabrolia$stagedMembershipWork) return false;
         for (ServerGamePacketListenerImpl connection : this.seenBy) {
             ServerPlayer viewer = connection.getPlayer();
@@ -664,19 +515,14 @@ public abstract class ChunkMapTrackedEntityMixin
     @WrapMethod(method = "updatePlayer(Lnet/minecraft/server/level/ServerPlayer;)V")
     private void updatePlayer(ServerPlayer player, Operation<Void> original) {
         synchronized (this) {
-            // A stale VMP operation may outlive broadcastRemoved even though
-            // the entity itself remains loaded. RETIRED is authoritative: the
-            // old tracker generation can never pair again. Invalid/rebound
-            // viewers likewise fail closed here; falling through would bypass
-            // staging and run addPairing directly on a VMP worker.
-            if (this.fabrolia$islandTrackingState
-                    == IslandTrackedEntityAccess.TRACKING_RETIRED
+            // Retired tracker or rebound viewer from a late VMP operation: falling through would pair on its worker.
+            if (this.fabrolia$islandTrackingState == IslandTrackedEntityAccess.TRACKING_RETIRED
                     || player == null || player == this.entity
                     || this.entity.isRemoved() || player.isRemoved()
                     || player.hasDisconnected() || player.connection == null
                     || player.connection.player != player
                     || player.level() != this.entity.level()) return;
-            // Bulk and exact pairing commits must not expose a new viewer before Respawn.
+            // Do not expose a new viewer before Respawn.
             if (IslandEntityTracking.deferArrivalPairing(this, player)) return;
             if (IslandEntityTracking.isBulkPairingCommit(this)) {
                 original.call(player);
@@ -692,11 +538,9 @@ public abstract class ChunkMapTrackedEntityMixin
     }
 
     @WrapMethod(method = "updatePlayers(Ljava/util/List;)V")
-    private void fabrolia$stageBulkUpdatePlayers(
-            List<ServerPlayer> players, Operation<Void> original) {
+    private void fabrolia$stageBulkUpdatePlayers(List<ServerPlayer> players, Operation<Void> original) {
         synchronized (this) {
-            if (this.fabrolia$islandTrackingState
-                    == IslandTrackedEntityAccess.TRACKING_RETIRED) return;
+            if (this.fabrolia$islandTrackingState == IslandTrackedEntityAccess.TRACKING_RETIRED) return;
             if (IslandEntityTracking.isBulkPairingCommit(this)) {
                 original.call(players);
                 return;
@@ -706,23 +550,14 @@ public abstract class ChunkMapTrackedEntityMixin
         }
     }
 
-    /**
-     * VMP may remove a pairing from one tracking worker while another worker is
-     * inside {@link #updatePlayer}.  Use the exact same per-tracker intrinsic
-     * monitor for both directions of the seenBy/serverEntity transition; the
-     * concurrent seenBy set alone cannot make the multi-step pairing protocol
-     * atomic.
-     */
+    /** Shares the per-tracker monitor with {@link #updatePlayer} so multi-step seenBy/serverEntity transitions stay
+     *  atomic. */
     @WrapMethod(method = "removePlayer(Lnet/minecraft/server/level/ServerPlayer;)V")
-    private void fabrolia$removePlayer(ServerPlayer player,
-                                       Operation<Void> original) {
+    private void fabrolia$removePlayer(ServerPlayer player, Operation<Void> original) {
         synchronized (this) {
-            if (this.fabrolia$islandTrackingState
-                    == IslandTrackedEntityAccess.TRACKING_RETIRED) {
-                // broadcastRemoved already sent this viewer its removal (vanilla
-                // leaves seenBy intact). A late VMP cleanup must not send a second
-                // remove packet: it would hide a successor tracker of the same
-                // entity id (respawned player, reloaded chunk) on that client.
+            if (this.fabrolia$islandTrackingState == IslandTrackedEntityAccess.TRACKING_RETIRED) {
+                // broadcastRemoved already sent removals; never re-send or it could hide a successor tracker of the
+                // same id.
                 if (player.connection != null) this.seenBy.remove(player.connection);
                 return;
             }
@@ -737,16 +572,11 @@ public abstract class ChunkMapTrackedEntityMixin
         }
     }
 
-    /** Serialises teardown of every pairing against update/remove on this tracker. */
+    /** Serializes teardown against update/remove and retires this generation once so duplicate calls do not re-send
+     *  removals. */
     @WrapMethod(method = "broadcastRemoved()V")
     private synchronized void fabrolia$broadcastRemoved(Operation<Void> original) {
-        // One teardown per generation: VMP's staged removal and ChunkMap's own
-        // removal both call this; the second call must not re-send removals.
-        if (this.fabrolia$islandTrackingState
-                == IslandTrackedEntityAccess.TRACKING_RETIRED) return;
-        // Chunk visibility can stop tracking without setting Entity.removalReason.
-        // Retire this exact tracker generation before any remove packet is sent;
-        // a later tracking start creates a different TrackedEntity instance.
+        if (this.fabrolia$islandTrackingState == IslandTrackedEntityAccess.TRACKING_RETIRED) return;
         this.fabrolia$deactivateIslandTracking();
         IslandEntityTracking.retire(this);
         original.call();

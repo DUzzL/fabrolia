@@ -13,14 +13,8 @@ import org.spongepowered.asm.mixin.Mixin;
 public abstract class HopperBlockEntityMixin {
 
     /**
-     * Hopper item-entity intake under the item's stable identity monitor. Hopper BLOCKS tick in their
-     * island's block-entity phase on a region worker and hopper MINECARTS suck via
-     * the same static — both consume an ItemEntity that, with region-owned ticking, may
-     * be mid-tick (moving, merging) on its region worker. Without this gate that is the
-     * exact dupe vector that kept items sync-blacklisted in the pool model: hopper reads
-     * the stack, the item's own tick merges/shrinks it concurrently, hopper inserts a
-     * stale copy. Same-item monitor + isRemoved guard: a consumed item returns false
-     * ("not absorbed"), matching vanilla's serial outcome when another consumer got it first.
+     * Serializes hopper block and hopper minecart item intake under the item's identity monitor
+     * ({@link SyncItemPickup}) so intake cannot race with concurrent item movement/merging.
      */
     @WrapMethod(method = "addItem(Lnet/minecraft/world/Container;Lnet/minecraft/world/entity/item/ItemEntity;)Z")
     private static boolean fabrolia$syncItemIntake(Container container, ItemEntity item, Operation<Boolean> original) {

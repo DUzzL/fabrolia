@@ -1,5 +1,6 @@
 package com.axalotl.fabrolia.common.regions;
 
+import com.axalotl.fabrolia.common.mixin.world.ServerLevelEntityManagerAccessor;
 import net.minecraft.core.BlockPos;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.ListTag;
@@ -10,12 +11,15 @@ import net.minecraft.util.ProblemReporter;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EntityProcessor;
 import net.minecraft.world.entity.EntitySpawnReason;
+import net.minecraft.world.entity.EntitySpawnRequest;
 import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.entity.PersistentEntitySectionManager;
+import net.minecraft.world.level.levelgen.feature.EndPlatformFeature;
 import net.minecraft.world.level.saveddata.SavedData;
 import net.minecraft.world.level.saveddata.SavedDataType;
 import net.minecraft.world.level.storage.TagValueOutput;
+import org.slf4j.LoggerFactory;
 
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -24,15 +28,9 @@ import java.util.UUID;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
- * Snapshot of gate-held End arrivals and their airborne predecessors. Saved
- * under destination ownership BEFORE vanilla collects its SavedData. Queued
- * entities are not inserted just to make them saveable: their typed operations
- * and NBT survive alongside the normal world snapshot instead.
- *
- * Main owns this storage/lifecycle adapter. The handoff tracker itself remains
- * synchronized and usable by island workers. A scheduler stop hands pending
- * work to a Main fallback lane, so disabling/restarting the scheduler neither
- * loses it nor bypasses its landing gate.
+ * Snapshot of gate-held End arrivals and airborne predecessors, saved under destination ownership
+ * before vanilla SavedData collection. Main owns this adapter; a scheduler stop hands pending work
+ * to a Main fallback lane so restarts neither lose arrivals nor bypass the landing gate.
  */
 public final class EndArrivalSavedData extends SavedData {
     static final SavedDataType<EndArrivalSavedData> TYPE = new SavedDataType<>(
@@ -78,9 +76,8 @@ public final class EndArrivalSavedData extends SavedData {
 
     @SuppressWarnings("unchecked")
     private static PersistentEntitySectionManager<Entity> manager(ServerLevel level) {
-        return (PersistentEntitySectionManager<Entity>)
-                ((com.axalotl.fabrolia.common.mixin.world.ServerLevelEntityManagerAccessor) level)
-                        .fabrolia$entityManager();
+        return (PersistentEntitySectionManager<Entity>) ((ServerLevelEntityManagerAccessor) level)
+                .fabrolia$entityManager();
     }
 
     private static Entity lookup(ServerLevel level, UUID uuid) {
@@ -97,12 +94,10 @@ public final class EndArrivalSavedData extends SavedData {
         RestoredLanding restored = (RestoredLanding) handle;
         Entity entity = restored.resolved;
         if (entity != null) return entity.isRemoved();
-        // Entity loading is asynchronous. A missing lookup before LOADED is
-        // not a landing; otherwise a restart would immediately open the gate.
+        // Wait for async entity loading before treating absence as landed.
         if (!level.areEntitiesLoaded(restored.entityChunk)) return false;
         entity = lookup(level, restored.uuid);
-        // The getter exposes accessible entities only. A loaded UUID can still
-        // be hidden while its ticket/status transition is pending: keep waiting.
+        // Getter exposes accessible entities only; keep waiting while UUID is loaded but hidden.
         if (entity == null) return !manager(level).isLoaded(restored.uuid);
         restored.resolved = entity;
         return entity.isRemoved();
@@ -119,7 +114,7 @@ public final class EndArrivalSavedData extends SavedData {
             rs.platformHandoff.track(landing.chunkKey(), landing.handle());
         }
         CrossDimArrivals.appendGlobalLane(rs.globalArrivals, rs.globalArrivalsLock, state.pending);
-        if (!state.pending.isEmpty()) org.slf4j.LoggerFactory.getLogger("Fabrolia-XDim").info(
+        if (!state.pending.isEmpty()) LoggerFactory.getLogger("Fabrolia-XDim").info(
                 "Restored {} gate-held End arrival operations for {}", state.pending.size(),
                 rs.level.dimension().identifier());
     }
@@ -177,7 +172,7 @@ public final class EndArrivalSavedData extends SavedData {
         store(rs.level, pending, rs.platformHandoff);
         EndArrivalSavedData data = rs.level.getDataStorage().get(TYPE);
         data.fallback = new Fallback(pending, rs.platformHandoff);
-        if (!pending.isEmpty()) org.slf4j.LoggerFactory.getLogger("Fabrolia-XDim").info(
+        if (!pending.isEmpty()) LoggerFactory.getLogger("Fabrolia-XDim").info(
                 "Retained {} gate-held End arrival operations on Main for {}", pending.size(),
                 rs.level.dimension().identifier());
         for (var island : rs.islandRegistry.islands()) {
@@ -192,7 +187,7 @@ public final class EndArrivalSavedData extends SavedData {
 
     public static boolean hasFallback(ServerLevel level) {
         if (RegionScheduler.forLevel(level) != null) return false;
-        // A fallback lane is Main-owned, never an off-owner substitute.
+        // Fallback lane is Main-owned, never an off-owner substitute.
         if (!level.getServer().isSameThread()) return false;
         EndArrivalSavedData data = level.getDataStorage().get(TYPE);
         if (data == null) return false;
@@ -206,8 +201,7 @@ public final class EndArrivalSavedData extends SavedData {
         if (!hasFallback(level)) return false;
         EndArrivalSavedData data = level.getDataStorage().get(TYPE);
         data.fallback.pending.add(new CrossDimArrivals.StagedOp(level, chunk, body, kind,
-                IslandClock.wallTime(level), data.fallback.domain, entity,
-                null, pos, drops));
+                IslandClock.wallTime(level), data.fallback.domain, entity, null, pos, drops));
         return true;
     }
 
@@ -253,8 +247,7 @@ public final class EndArrivalSavedData extends SavedData {
                 output.putString("id", EntityType.getKey(entity.getType()).toString());
                 entity.saveWithoutId(output);
                 CompoundTag nbt = output.buildResult();
-                // Every arrival has its own insertion op. Serialize passengers
-                // once each, then restore the links across those same UUIDs.
+                // Serialize each passenger once via its own op, then re-link by UUID.
                 nbt.remove("Passengers");
                 entry.put("entity", nbt);
                 if (entity.isRemoved()) entry.putString("removed", entity.getRemovalReason().name());
@@ -313,11 +306,10 @@ public final class EndArrivalSavedData extends SavedData {
             if ("regen".equals(kind)) {
                 pos = BlockPos.of(entry.getLong("pos").orElseThrow());
                 BlockPos captured = pos;
-                body = () -> net.minecraft.world.level.levelgen.feature.EndPlatformFeature
-                        .createEndPlatform(level, captured, drops);
+                body = () -> EndPlatformFeature.createEndPlatform(level, captured, drops);
             } else if ("entity".equals(kind)) {
                 entity = EntityType.loadEntityRecursive(entry.getCompound("entity").orElseThrow(),
-                        level, new net.minecraft.world.entity.EntitySpawnRequest(EntitySpawnReason.LOAD, false),
+                        level, new EntitySpawnRequest(EntitySpawnReason.LOAD, false),
                         EntityProcessor.NOP);
                 if (entity == null || entities.putIfAbsent(entity.getUUID(), entity) != null) {
                     throw new IllegalStateException("Invalid/duplicate saved End arrival entity");

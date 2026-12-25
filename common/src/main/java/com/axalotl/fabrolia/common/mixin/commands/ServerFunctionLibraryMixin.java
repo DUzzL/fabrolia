@@ -24,12 +24,8 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
 
 /**
- * Candidate-local function-analysis transaction.
- *
- * <p>The exact library object owns its stage and prepared snapshot. Nothing is
- * globally visible until ServerFunctionManager installs this library. A failed
- * reload simply never reaches that install edge, so abort is structural rather
- * than a catch-and-continue branch.
+ * Candidate-local function-analysis transaction: this library owns its reload stage and prepared
+ * snapshot, which becomes visible only when {@code ServerFunctionManager} installs it.
  */
 @Mixin(value = ServerFunctionLibrary.class, priority = 900)
 public abstract class ServerFunctionLibraryMixin
@@ -74,12 +70,9 @@ public abstract class ServerFunctionLibraryMixin
     }
 
     /**
-     * The caller seam sees the final object returned by every mixin/compiler
-     * inside CommandFunction.fromLines. Vanilla parse failures bypass this
-     * success tail. 26.4 compiles through the library's CommandParser.Provider
-     * instead of a dispatcher plus a compilation source. Analyzer failures are recorded and rethrown exactly here;
-     * seal() promotes the same failure above vanilla's per-function omission
-     * handler and fails the candidate reload.
+     * Analyzes the final compiled function returned by {@code CommandFunction.fromLines}.
+     * Analyzer failures are recorded and rethrown so {@code seal()} fails the candidate reload
+     * instead of letting vanilla omit the function.
      */
     @WrapOperation(
             method = "lambda$reload$3(Ljava/util/Map$Entry;"

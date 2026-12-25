@@ -15,22 +15,9 @@ import java.util.List;
 import java.util.Set;
 
 /**
- * Component-local guard for vanilla's player membership map.
- *
- * <p>In 26.3 {@link PlayerMap} stores membership and the ignored bit in one plain
- * fastutil {@code Object2BooleanOpenHashMap}. Player movement can update it from an
- * island worker while block/light publication and spawning read it from other workers.
- * Protect every map operation with the PlayerMap instance monitor and detach the sole
- * live-view API, {@link PlayerMap#getAllPlayers()}, before releasing that monitor. The
- * detached set preserves player identity and the source iteration order; {@code Set.copyOf}
- * does not promise either property.</p>
- *
- * <p>This deliberately does <strong>not</strong> use ChunkMap's monitor. A C2ME distance
- * update owns ChunkMap and then enters a chunk-holder monitor, while a holder broadcast
- * calls the viewer provider while already owning the holder. Making that viewer read
- * enter ChunkMap creates the opposite holder-to-ChunkMap edge and deadlocks. VMP replaces
- * this vanilla lookup path with its area watching manager, which has its own equivalent
- * writer guards and detached reader snapshots.</p>
+ * Component-local guard for vanilla's {@link PlayerMap}. Synchronizes every operation on the
+ * PlayerMap monitor (not ChunkMap's, which would invert the C2ME ChunkMap -> holder lock order
+ * and deadlock) and detaches {@link PlayerMap#getAllPlayers()} preserving identity and order.
  */
 @Mixin(value = PlayerMap.class, priority = 1500)
 public abstract class PlayerMapMixin {

@@ -1,33 +1,12 @@
 package com.axalotl.fabrolia.common.utils;
 
 /**
- * Read-write lock whose whole state is two fields of the guarded object and
- * whose wait queue is that object's own monitor: no lock objects per
- * instance. Built for {@code PalettedContainer} (≈2 per chunk section, a
- * million on a large server), where a {@code ReentrantReadWriteLock} cost
- * ~120 bytes each and contention is rare.
- *
- * <p>Semantics, as the callers rely on them:
- * <ul>
- *   <li>readers share, a writer is exclusive;</li>
- *   <li>reads are reentrant, also while a writer waits: a reader never waits
- *       for a WAITING writer, only for a HOLDING one, so a thread that
- *       already reads can always read again (chunk-packet serialization
- *       read-locks every section, then each section's {@code write} and
- *       {@code getSerializedSize} read-lock again);</li>
- *   <li>the write lock is reentrant, and its holder may read-lock — both just
- *       deepen its exclusive hold, which ends when the last of them is
- *       released;</li>
- *   <li>read→write upgrade deadlocks, as with {@code ReentrantReadWriteLock};</li>
- *   <li>acquisition is uninterruptible; an interrupt that arrives while
- *       waiting is restored on return.</li>
- * </ul>
- * Readers are preferred: a writer waits until no reader holds the object, so
- * back-to-back overlapping reads of one container (packet builds, saves) can
- * delay a write; read holds are short. Without per-thread read accounting a
- * read unlock cannot tell whose hold it releases; it fails only when no hold
- * is left. The monitor is held only for the state transition, never while the
- * caller runs its locked body.
+ * Embedded read-write lock using two fields on the guarded object and its own monitor
+ * (avoids per-instance {@code ReentrantReadWriteLock} allocation on {@code PalettedContainer}).
+ * Readers share and re-enter even while a writer waits (needed for nested chunk-packet reads);
+ * write locks re-enter and allow read-locking; read-to-write upgrade deadlocks.
+ * Uninterruptible (restores interrupt on return), reader-preferred; monitor is held only for
+ * state transitions.
  */
 public final class EmbeddedReadWriteLock {
 

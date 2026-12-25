@@ -34,12 +34,10 @@ public final class ThreadFields {
     private ThreadFields() {
     }
 
-    /** Reads {@code field} of {@code owner} for this thread; {@code null} if it was not set. */
     public static Object get(Object owner, String field) {
         return values(field).get(owner);
     }
 
-    /** Sets {@code field} of {@code owner} for this thread. */
     public static void set(Object owner, Object value, String field) {
         if (value == null) {
             values(field).remove(owner);
@@ -48,22 +46,18 @@ public final class ThreadFields {
         }
     }
 
-    /** Reads the number {@code field} of {@code owner} for this thread; 0 if it was not set. */
     public static long getLong(Object owner, String field) {
         return get(owner, field) instanceof Long value ? value : 0L;
     }
 
-    /** Sets the number {@code field} of {@code owner} for this thread. */
     public static void setLong(Object owner, long value, String field) {
         set(owner, value, field);
     }
 
-    /** Reads the static flag {@code flag} for this thread; {@code false} if it was not set. */
     public static boolean getFlag(String flag) {
         return FLAGS.get().contains(flag);
     }
 
-    /** Sets the static flag {@code flag} for this thread. */
     public static void setFlag(boolean value, String flag) {
         if (value) {
             FLAGS.get().add(flag);
@@ -72,20 +66,15 @@ public final class ThreadFields {
         }
     }
 
-    /** This thread's deque in place of the static {@code field}. */
     public static ArrayDeque<?> deque(String field) {
         return DEQUES.computeIfAbsent(field, name -> ThreadLocal.withInitial(ArrayDeque::new)).get();
     }
 
-    /** This thread's weak map in place of the static {@code field}. */
     public static WeakHashMap<?, ?> weakMap(String field) {
         return WEAK_MAPS.computeIfAbsent(field, name -> ThreadLocal.withInitial(WeakHashMap::new)).get();
     }
 
-    /**
-     * This thread's object of the class of {@code shared}, which {@code owner} has in a field and which holds the
-     * data of a running call.
-     */
+    /** Returns this thread's copy of {@code shared}, constructed from {@code owner}. */
     public static Object copy(Object owner, Object shared) {
         return shared == null ? null : COPIES.get().computeIfAbsent(shared, field -> newCopy(owner, field));
     }

@@ -11,17 +11,10 @@ import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
 
 /**
- * A8 — the single choke point of physical command execution
- * (CommandBlockEntity impulse/chain/repeat AND command-block minecarts both
- * funnel through {@link BaseCommandBlock#performCommand}).
- *
- * <p>Island coordinator context: route per invocation — proven island-local
- * commands run INLINE (owner thread, island cadence, island clock);
- * everything else executes exactly once on the fenced server thread while
- * this island's chain blocks for the vanilla boolean result (conditional
- * chains, success counts and comparator outputs keep exact values). Main
- * context (minecarts on the sync lane, console-triggered): the vanilla body
- * runs here and the nested dispatch is fenced by CommandsMixin.
+ * Routes {@link BaseCommandBlock#performCommand} (command blocks and command-block minecarts):
+ * in island context, proven-local commands run inline on the island owner thread and others run
+ * once on fenced Main while the chain waits for the vanilla boolean result; on Main, vanilla
+ * runs and {@code CommandsMixin} fences the nested dispatch.
  */
 @Mixin(BaseCommandBlock.class)
 public abstract class BaseCommandBlockMixin {
@@ -32,15 +25,9 @@ public abstract class BaseCommandBlockMixin {
     }
 
     /**
-     * Vanilla's once-per-tick guard ({@code getGameTime() == lastExecution})
-     * and its {@code lastExecution} update are per tick of the block's own
-     * world. A routed island block executes on Main, where getGameTime is W;
-     * Main drains several island ticks of one block within one W tick
-     * (island sprint/rate, Main jitter), and the W-keyed guard silently
-     * skipped them. Inside a routed island body both reads use the routing
-     * island's clock bound by {@code IslandClock.callWithRoutedOwnerTime}
-     * (the value an inline execution of the same tick reads); everywhere else
-     * they are vanilla.
+     * Routed island blocks run on Main, which may drain several island ticks within one Main tick.
+     * Read the routing island's clock bound by {@code IslandClock.callWithRoutedOwnerTime} so
+     * vanilla's once-per-tick guard ({@code getGameTime() == lastExecution}) does not skip them.
      */
     @WrapOperation(method = "performCommand",
             at = @At(value = "INVOKE",

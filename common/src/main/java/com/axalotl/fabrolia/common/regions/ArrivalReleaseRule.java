@@ -1,54 +1,19 @@
 package com.axalotl.fabrolia.common.regions;
 
 /**
- * Decides how much of a destination island's queued arrival backlog is released
- * at its unit head. Extracted from {@code CrossDimArrivals} so the rule is
- * unit-testable without a running server.
+ * Decides how much of a destination island's queued arrival backlog to release at its unit head.
  *
- * <h2>Why the rule is causal (End-portal falling-block scatter)</h2>
- *
- * A cohort is one COMPLETED source pass: {@code seal()} runs at the source
- * island unit's phase end, and {@code route()} appends only sealed batches. Its
- * internal order is {@code [createEndPlatform, add falling blocks, …]} and that
- * is already atomic, because both ops are staged inside one source entity tick
- * and therefore share a {@code sourceTick}.
- *
- * <p>A rate rule keyed on the destination's own clock (at most one cohort per
- * destination epoch) was field-falsified: when the source produces cohorts
- * faster than the destination advances epochs — from a rate difference OR from
- * pure phase drift at identical rates — cohorts back up. Each destination epoch
- * released one, while the destination entity phase ticked the already-published
- * falling blocks, which landed and placed blocks on the End platform. The next
- * epoch then released the next cohort, whose
- * {@code createEndPlatform(dropResources=true)} destroyed those just-placed
- * blocks and dropped them as items: "the sand becomes a block and some of it
- * scatters".
- *
- * <p>Vanilla cannot reach that state. Levels tick sequentially on one thread, so
- * every regen and add from a source pass is applied to the destination level
- * BEFORE the destination's own entity pass runs. There is never a backlog of
- * unapplied arrivals while destination entities tick.
- *
- * <h2>The causal-prefix rule</h2>
- *
- * Everything present in {@code pendingArrivals} when the destination unit head
- * runs was sealed by a source pass that has ALREADY COMPLETED, so all of it is
- * causally prior to the entity phase about to run and all of it must be applied
- * first. That prefix is released in one go, preserving order within each cohort
- * and between cohorts.
- *
- * <p>This is a PREFIX, not unrestricted draining: the boundary is the snapshot
- * taken at the head (the caller holds the queue monitor while deciding). Ops
- * appended DURING the phase by a source worker are genuinely concurrent — not
- * causally prior — and are left for the next head, which is exactly where the
- * task #20/#23 separation still comes from: a cohort routed during phase N is
- * delivered at head N+1, one destination epoch later.
+ * <p>Releases the entire prefix present under the queue monitor: every queued cohort was sealed by a
+ * completed source pass and is causally prior to the destination's upcoming entity phase. Rate-limiting
+ * to one cohort per destination tick lets falling blocks land on the End platform before the next
+ * cohort's {@code createEndPlatform(dropResources=true)} destroys them. Ops appended during the phase
+ * remain for the next unit head.
  */
 public final class ArrivalReleaseRule {
 
     private ArrivalReleaseRule() {}
 
-    /** Index-addressable view of the queued ops, so the rule needs no MC types. */
+    /** Index-addressable view of the queued ops. */
     public interface Queue {
         int size();
         /** Clock domain the op's source epoch was read from; 0 = wall. */
@@ -57,10 +22,7 @@ public final class ArrivalReleaseRule {
         long sourceTick(int i);
     }
 
-    /**
-     * @param ops queued arrivals in FIFO order, as captured under the queue monitor
-     * @return how many leading ops to release now (the whole causal prefix)
-     */
+    /** Returns how many leading ops from the captured snapshot to release now (the whole causal prefix). */
     public static int prefix(Queue ops) {
         return ops.size();
     }

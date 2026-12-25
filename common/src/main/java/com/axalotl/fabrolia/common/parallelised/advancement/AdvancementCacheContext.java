@@ -7,25 +7,11 @@ import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.entity.Entity;
 
 /**
- * Scope of one trigger call's evaluation phase: the matcher and {@code player:}
- * conditions of its listeners, which vanilla runs before the first award.
- * Nothing mutates a player between two listeners of that phase, so a player's
- * {@code saveWithoutId} tag is computed once per scope and reused; awards and
- * reward functions run outside the scope and therefore always see fresh NBT.
- *
- * <p>A fire-time scope runs on the player's owner (or an off-owner producer)
- * while other islands tick. Full player serialization walks the player's ender
- * pearls, which may live on any island or level. Inside a fire-time scope that
- * part is omitted: {@code NbtUtils.compareNbt} is a subset match, so a compare
- * whose expected tag has no top-level {@code ender_pearls} key cannot observe
- * it. A compare that does reference it raises {@link RouteSignal} before any
- * serialization and the evaluation returns {@link #ROUTE}; the caller routes the
- * call to the fenced Main lane, where a quiescent scope serializes vanilla's
- * complete tag.
- *
- * <p>The scope is one mutable per-thread frame, saved and restored by each
- * evaluation; the player-tag cache is allocated only by a scope that compares
- * player NBT.
+ * Per-trigger evaluation scope that caches a player's {@code saveWithoutId} tag across all
+ * listeners before any award runs (awards run outside the scope and see fresh NBT).
+ * In fire-time mode, {@code ender_pearls} is omitted (safe for {@code NbtUtils.compareNbt} subset
+ * matching); predicates touching {@code ender_pearls} or an unowned player raise {@link RouteSignal}
+ * so the caller routes to the fenced Main lane for full serialization.
  */
 public final class AdvancementCacheContext {
     private static final int NONE = 0;
@@ -34,7 +20,6 @@ public final class AdvancementCacheContext {
 
     private static final String ENDER_PEARLS = "ender_pearls";
 
-    /** Returned by {@link #evaluateAtFireTime} when the evaluation needs the fenced Main lane. */
     static final Object ROUTE = new Object();
 
     private static final class Frame {
@@ -45,19 +30,15 @@ public final class AdvancementCacheContext {
 
     private static final ThreadLocal<Frame> FRAME = ThreadLocal.withInitial(Frame::new);
 
-    private AdvancementCacheContext() {
-    }
+    private AdvancementCacheContext() {}
 
-    /** Non-capturing evaluation body; callers pass static method references. */
     @FunctionalInterface
     interface Evaluation<A, B, C> {
         Object evaluate(A a, B b, C c);
     }
 
     /**
-     * Raised inside a fire-time scope by a compare that needs foreign state.
-     * Preallocated, stackless and suppression-free: vanilla's try-with-resources
-     * around entity serialization may call addSuppressed on it.
+     * Preallocated, stackless, suppression-free (try-with-resources in entity serialization may call addSuppressed).
      */
     static final class RouteSignal extends RuntimeException {
         static final RouteSignal INSTANCE = new RouteSignal();
@@ -67,11 +48,6 @@ public final class AdvancementCacheContext {
         }
     }
 
-    /**
-     * Evaluates one trigger call's listeners at fire time.
-     * @return the body's result, or {@link #ROUTE} when the evaluation needs foreign
-     *         state and must be repeated under the fence
-     */
     static <A, B, C> Object evaluateAtFireTime(Evaluation<A, B, C> body, A a, B b, C c) {
         Frame frame = FRAME.get();
         int mode = frame.mode;
@@ -82,8 +58,7 @@ public final class AdvancementCacheContext {
         frame.cache = null;
         try {
             Object result = body.evaluate(a, b, c);
-            // A predicate implementation that swallowed the signal still cannot
-            // turn its foreign compare into a fire-time result.
+            // Guard against predicates that catch and swallow RouteSignal.
             return frame.routeRequested ? ROUTE : result;
         } catch (RouteSignal signal) {
             return ROUTE;
@@ -94,11 +69,7 @@ public final class AdvancementCacheContext {
         }
     }
 
-    /**
-     * Evaluates with vanilla's complete player serialization. Callers have just
-     * established quiescent ownership ({@link AdvancementOwnership#quiescentContext}):
-     * a held fence or no live island.
-     */
+    /** Evaluates with complete player serialization under quiescent ownership. */
     static <A, B, C> Object evaluateQuiescent(Evaluation<A, B, C> body, A a, B b, C c) {
         Frame frame = FRAME.get();
         int mode = frame.mode;
@@ -116,13 +87,7 @@ public final class AdvancementCacheContext {
         }
     }
 
-    /**
-     * Called by the NBT predicate wraps before {@code getEntityTagToCompare}.
-     * Throws {@link RouteSignal} when a fire-time compare of a player's tag
-     * references its ender pearls, or when the player is not owned by this
-     * thread: an off-owner producer (an arrow of P killing a mob on another
-     * island) would serialize P while P's owner mutates it (audit D-24).
-     */
+    /** Routes fire-time player NBT compares that inspect ender pearls or an unowned player. */
     public static void checkFireTimeCompare(Entity entity, CompoundTag expected) {
         if (!(entity instanceof ServerPlayer player)) return;
         Frame frame = FRAME.get();
@@ -133,7 +98,6 @@ public final class AdvancementCacheContext {
         }
     }
 
-    /** True while a fire-time scope serializes a player: omit its ender pearls. */
     public static boolean excludesEnderPearls() {
         return FRAME.get().mode == FIRE_TIME;
     }

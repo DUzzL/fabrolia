@@ -12,12 +12,8 @@ import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
 
 /**
- * Timer clock fix (2026-11-01, {@link TimerClocks}): the home-search throttle
- * and its bed cache live in the behaviour lambda, out of reach of a clock move.
- * A throttle stamp further ahead than any legal one
- * ({@link TimerClocks#HOME_SEARCH_MAX_LEAD}) is residue of a clock that was
- * ahead: the search is due now and cache entries beyond their legal lead are
- * dropped, so villagers still walk home at night.
+ * Heals future residue in {@code SetClosestHomeAsWalkTarget}'s lambda-captured throttle and
+ * bed cache ({@link TimerClocks#HOME_SEARCH_MAX_LEAD}) so villagers still walk home at night.
  */
 @Mixin(SetClosestHomeAsWalkTarget.class)
 public abstract class SetClosestHomeAsWalkTargetTimerClockMixin {

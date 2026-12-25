@@ -9,14 +9,13 @@ import net.minecraft.world.level.storage.ValueInput;
 import net.minecraft.world.level.storage.ValueOutput;
 import org.spongepowered.asm.mixin.Mixin;
 
-/**
- * Timer clock fix (2026-11-01, {@link TimerClocks}): the spawner's timers are
- * written in W, then restored; the owner (or a claim holder) saves.
- */
+/** Loads and saves trial spawner timers in W ({@link TimerClocks}). */
 @Mixin(TrialSpawnerBlockEntity.class)
 public abstract class TrialSpawnerBlockEntityTimerClockMixin {
 
-    /** A spawner already in its level is loaded again by a {@code /data} write; chunk loads set the level afterwards. */
+    /**
+     * A spawner already in its level is loaded again by a {@code /data} write; chunk loads set the level afterwards.
+     */
     @WrapMethod(method = "loadAdditional")
     private void fabrolia$loadTimersInWall(ValueInput input, Operation<Void> original) {
         TrialSpawnerBlockEntity self = (TrialSpawnerBlockEntity) (Object) this;

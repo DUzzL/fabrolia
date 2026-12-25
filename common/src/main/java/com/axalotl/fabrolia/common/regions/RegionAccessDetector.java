@@ -13,31 +13,22 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
- * Catches block writes that land outside the writing worker's claimed region or domain.
- *
- * <p>Active whenever async islands are live. In vanilla a mod may write anywhere from any event of a
- * tick, so Main makes a mod's write beyond the running island ({@link IslandMainCall}). Without a mod on
- * the stack such a write is a defect of our own topology or admission: it logs its origin and fails the
- * generation at the write site.
+ * Catches block writes outside the writing worker's claimed region or domain while async islands are
+ * live: mod writes are handed to Main ({@link IslandMainCall}); pure vanilla/Fabrolia cross-domain
+ * writes fail-close the generation.
  */
 public final class RegionAccessDetector {
 
     private static final Logger LOGGER = LoggerFactory.getLogger("Fabrolia-RegionAccess");
 
-    /** A7 islands mode: writes that left the writer's TIMELINE — landed in a
-     *  region whose domain differs from the execution context's — without a mod
-     *  on the stack. With async islands on, every such hit is a violation of the
-     *  separation invariant by our topology/admission and must stop the
-     *  generation before this write. */
     private static final AtomicLong CROSS_DOMAIN = new AtomicLong();
     private static final AtomicLong LOGGED = new AtomicLong();
     private static final int MAX_STACK_LOGS = 8;
 
     private RegionAccessDetector() {}
 
-    /** @return true when Main has to make this write, because a mod writes beyond the running island */
+    /** @return true when Main must perform this write because a mod writes beyond the running island */
     public static boolean onBlockWrite(Level level, BlockPos pos) {
-        // The detector is live whenever async islands run (fail-closed depends on it).
         if (!RegionScheduler.asyncLive()) {
             return false;
         }
@@ -51,8 +42,7 @@ public final class RegionAccessDetector {
         }
         Region r = w.currentRegion;
         if (r == null) {
-            // Coordinator-context write (island task / BE phase / deferral
-            // replay — currentDomain set, no claim): classify by domain.
+            // Coordinator context (island task, BE phase, deferral replay): classify by domain.
             EpochDomain mine = w.currentDomain;
             if (mine == null || mine.owner == null) {
                 return false;
@@ -77,8 +67,6 @@ public final class RegionAccessDetector {
         Region target = rs.regionizer().peekByGridKey(writeKey);
         Thread holder = target != null ? target.currentWorker() : null;
         boolean unsafeCross = holder != null && holder != t;
-        // A7 islands mode: timeline escape (async only). Writer context domain
-        // vs target region domain — package-private reads, worker thread.
         RegionizedServer home = level == r.level ? rs : RegionScheduler.forLevel(r.level);
         if (home != null && home.asyncActive) {
             EpochDomain mine = r.domain != null ? r.domain : w.currentDomain;
@@ -87,8 +75,7 @@ public final class RegionAccessDetector {
                 return true;
             }
         }
-        // Stack-log only the UNSAFE class: a cross write into an idle
-        // neighbor is legal vanilla behavior under the color discipline.
+        // A write into an idle neighbour is legal vanilla behaviour under the color discipline.
         if (unsafeCross && LOGGED.get() < MAX_STACK_LOGS && LOGGED.incrementAndGet() <= MAX_STACK_LOGS) {
             LOGGER.warn("[region-access] UNSAFE cross-region write @ {} from region {} on {} (target running on {})",
                     pos.toShortString(), Long.toHexString(r.gridKey), t.getName(), holder.getName(),
@@ -97,19 +84,16 @@ public final class RegionAccessDetector {
         return false;
     }
 
-    /**
-     * A write to a cell that is not of the writer's domain: true hands it to Main, false lets it go on.
-     * An existing cell of another domain without a mod on the stack stops the generation.
-     */
+    /** True hands the write to Main, false lets it go on; without a mod on the stack it stops the generation. */
     private static boolean leavesTimeline(RegionizedServer runtime, long cell, BlockPos pos, RegionWorkerThread w,
                                           Region claimed, Region target, EpochDomain mine) {
         ServerLevel home = claimed != null ? claimed.level : mine.owner.domainLevel();
         if (home != runtime.level) {
-            return true;    // no island reaches into another dimension
+            return true;
         }
         EpochDomain theirs = target != null ? target.domain : null;
         if (theirs == null && mine.owner != null && runtime.islandOwnerOfCell(cell) == mine.owner) {
-            return false;   // the island's own halo, where no region exists yet
+            return false; // unmaterialized cell in the island's own halo
         }
         Throwable origin = new Throwable("write origin");
         CrossDomainOrigin cls = classify(origin.getStackTrace(), mine, theirs, new StringBuilder());
@@ -122,10 +106,6 @@ public final class RegionAccessDetector {
         return false;
     }
 
-    /** Origin classes for a cross-domain write (2026-07-14: the old message
-     *  blamed "a mod" unconditionally — the production trip was pure vanilla
-     *  fluid spread routed by OUR topology; operators must not be told to
-     *  remove mods for Fabrolia's own defects). Main makes the write of a mod. */
     public enum CrossDomainOrigin {
         MOD_CROSS_DOMAIN_WRITE,
         TOPOLOGY_FRONTIER_VIOLATION,
@@ -134,23 +114,12 @@ public final class RegionAccessDetector {
         UNKNOWN
     }
 
-    /**
-     * Mixin's names for members it adds to a class: {@code handler$abc000$MODID$name} for an
-     * injector of any kind, {@code md1a2b3c$MODID$name$0} for a renamed helper. Other names with
-     * dollar signs say nothing about their mod: {@code lambda$name$0}, a member somebody named
-     * {@code prefix$name}, or {@code name$mixinextras$wrapped$385}, which is vanilla's own body
-     * below a wrapper.
-     */
+    /** Matches Mixin-grafted members ({@code handler$abc000$MODID$name}, {@code md1a2b3c$MODID$name$0}). Names like
+     *  {@code name$mixinextras$wrapped$385} say nothing about a mod: that is vanilla's own body below a wrapper. */
     private static final Pattern GRAFTED_MEMBER = Pattern.compile(
             "(?:\\w+\\$[a-z]{3,}[0-9a-f]{3,}|md[0-9a-f]{6})\\$([^$]+)\\$.+");
     private static final Set<String> OWN_GRAFTS = Set.of("fabrolia", "minecraft", "lambda");
 
-    /** Classify by the actual write stack: any non-(vanilla|fabrolia|jdk)
-     *  frame, or a foreign mixin handler grafted into vanilla (method names
-     *  like {@code handler$abc000$MODID$name}), implicates that mod. A pure
-     *  vanilla+fabrolia stack is OUR routing/topology defect: target in the
-     *  global domain → frontier violation; executing island retired → stale
-     *  context; island→island → scheduler bug. */
     static CrossDomainOrigin classify(StackTraceElement[] stack, EpochDomain mine,
                                       EpochDomain theirs, StringBuilder culprit) {
         for (StackTraceElement f : stack) {
@@ -183,10 +152,6 @@ public final class RegionAccessDetector {
         return CrossDomainOrigin.UNKNOWN;
     }
 
-    /** Full-context cross-domain report. {@code claimed} null = coordinator/
-     *  lane context (no region claim — the 2026-07-13 reroute bug's signature);
-     *  the logged stack carries the mutation source (random tick vs neighbor
-     *  update vs mod, and whether lithium selected the block). */
     private static void recordCrossDomain(BlockPos pos, RegionWorkerThread w,
                                           Region claimed, Region target,
                                           EpochDomain mine, EpochDomain theirs,
@@ -225,9 +190,7 @@ public final class RegionAccessDetector {
                                 : "island#" + w.currentDomain.owner.id),
                     cls, origin);
         }
-        // This setBlock has not entered its native body. Its enclosing producer
-        // may already have performed other effects, so neither a later replay
-        // nor an async-to-sync retry can repair the ownership violation.
+        // The enclosing producer may already have had other effects: neither a replay nor a sync retry can repair this.
         FabroliaConfig.asyncFailClosedTripped = true;
         String detail = switch (cls) {
             case TOPOLOGY_FRONTIER_VIOLATION, STALE_OWNERSHIP_CONTEXT,

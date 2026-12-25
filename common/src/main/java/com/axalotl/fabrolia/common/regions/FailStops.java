@@ -1,12 +1,9 @@
 package com.axalotl.fabrolia.common.regions;
 
 /**
- * Shared Throwable plumbing for the fail-stop paths (AGENTS.md §9).
- *
- * <p>These helpers never decide which failure wins a generation: that stays
- * {@link RegionScheduler#publishFatalAndSelectWinner}. They only keep a local
- * primary failure, attach cleanup failures to it as diagnostics, and rethrow a
- * selected Throwable unchanged.
+ * Shared Throwable plumbing for fail-stop paths. Keeps a local primary failure, attaches cleanup
+ * failures as suppressed diagnostics, and rethrows unchanged; generation winner selection stays in
+ * {@link RegionScheduler#publishFatalAndSelectWinner}.
  */
 public final class FailStops {
 

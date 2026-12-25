@@ -9,13 +9,8 @@ import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
 
 /**
- * Loot tables, fishing, piglin barter and trades draw from one server-wide
- * sequence per table ({@code RandomSequences#get} wraps the shared
- * {@code RandomSequence.random()} in a fresh {@code DirtyMarkingRandomSource}).
- * Islands drew concurrently: two workers could read the same Xoroshiro state
- * (duplicate rolls, the stream advancing once) or tear it (audit C-04). Every
- * draw now holds the shared source's monitor; wrappers of one sequence share it.
- * Which island draws first stays scheduling-dependent.
+ * Serializes draws from each shared server-wide {@code RandomSequence} on the underlying
+ * {@code random} monitor so concurrent islands cannot read duplicate or torn Xoroshiro state.
  */
 @Mixin(targets = "net.minecraft.world.RandomSequences$DirtyMarkingRandomSource")
 public abstract class RandomSequenceDrawMixin {

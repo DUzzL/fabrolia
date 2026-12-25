@@ -18,32 +18,21 @@ import net.minecraft.world.level.timers.TimerQueue;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
+import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
+import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 import java.util.Queue;
 
 /**
- * Grants the unbounded function-fence capability only at vanilla's exact
- * scheduled FunctionCallback/FunctionTagCallback dispatch edge. Custom timer
- * callbacks keep the bounded unknown-caller path even if they invoke a
- * function while holding a mod monitor.
- *
- * <p>A tick with two or more due Main-resident function callbacks takes ONE
- * global fence around the whole {@code tick} instead of one per callback: the
- * nested per-function fence sees the held window and runs inline. A single due
- * callback keeps its own per-function fence, so nothing changes below the
- * point where a merge saves a quiesce.
- *
- * <p>A due callback of a partitioned 1t self-rearming loop never executes the
- * function here: {@link IslandFunctionHead#dispatchLoopCallback} re-arms it
- * through its exact vanilla {@code schedule} line, arms it for the island
- * heads and runs Main's remainder partition. Such callbacks do not count
- * towards the shared fence. A remainder that needs the fence (a member in an
- * async level) takes it once and keeps it until the end of this queue tick, so
- * later loops and callbacks of the tick run inline under it instead of each
- * quiescing every island again. Island function bodies never touch the queue
- * (guarded). In a whole tick ({@link IslandFunctionHead#beginTickFunctions}) a
- * loop is a callback like any other.
+ * Grants the unbounded function-fence capability only at vanilla's {@code FunctionCallback}/
+ * {@code FunctionTagCallback} dispatch edge; custom callbacks keep the bounded fence.
+ * Coalesces two or more due Main-resident callbacks into one fence around {@code tick}.
+ * Partitioned 1t self-rearming loops dispatch via {@link IslandFunctionHead#dispatchLoopCallback}
+ * (re-arming and running only Main's remainder; a remainder that takes the fence keeps it until
+ * tick end). Island function bodies are forbidden from touching the server queue.
  */
 @Mixin(TimerQueue.class)
 public abstract class TimerQueueMixin<T> implements IslandFunctionHead.Timers {
@@ -70,15 +59,14 @@ public abstract class TimerQueueMixin<T> implements IslandFunctionHead.Timers {
             failure = FailStops.mergeFailure(failure, cleanup);
         }
         if (opened && IslandFunctionHead.closeTimerTickFence()) {
-            // A remainder pass kept the fence for the rest of this queue tick:
-            // release it once, behind the exact primary.
+            // Release a remainder pass's held fence once, behind any primary failure.
             IslandCommands.releaseAllExceptAndPropagate(
                     failure == null ? null : RegionScheduler.publishFatalAndSelectWinner(failure));
         }
         if (failure != null) FailStops.<RuntimeException>rethrow(failure);
     }
 
-    @org.spongepowered.asm.mixin.Unique
+    @Unique
     private void fabrolia$tickServerQueue(MinecraftServer server, T context, long currentTick,
                                           Operation<Void> original) {
         if (!IslandCommands.requiresMainFence()
@@ -87,13 +75,9 @@ public abstract class TimerQueueMixin<T> implements IslandFunctionHead.Timers {
             original.call(context, currentTick);
             return;
         }
-        // Same clean Main root as each callback's own unbounded fence; the
-        // release is mandatory cleanup behind the exact vanilla primary.
         boolean took = IslandCommands.quiesceAllExcept(null);
         if (!took) {
-            // No-claims return is legitimate when the last async level went
-            // inactive between the gate above and the acquisition; each
-            // callback then keeps its own (now unfenced) vanilla path.
+            // Legitimate when the last async level went inactive between the check and quiesce.
             if (IslandCommands.requiresMainFence() && !IslandCommands.fenceWindowHeld()) {
                 IslandCommands.publishAndPropagate(new IllegalStateException(
                         "could not fence the scheduled-function dispatch at game time " + currentTick));
@@ -113,10 +97,8 @@ public abstract class TimerQueueMixin<T> implements IslandFunctionHead.Timers {
         IslandCommands.releaseAllExceptAndPropagate(failure);
     }
 
-    /** Due Main-resident function callbacks (island loops excluded). Due events
-     *  are the heap prefix; the heap itself is unordered, so count all once the
-     *  head is due. */
-    @org.spongepowered.asm.mixin.Unique
+    /** Counts due Main-resident function callbacks (capped at 2; heap is unordered). */
+    @Unique
     private int fabrolia$dueFunctionCallbacks(MinecraftServer server, long currentTick) {
         TimerQueue.Event<T> head = this.queue.peek();
         if (head == null || head.triggerTime() > currentTick) return 0;
@@ -147,10 +129,8 @@ public abstract class TimerQueueMixin<T> implements IslandFunctionHead.Timers {
         return false;
     }
 
-    /** Island function bodies never touch the server timer queue. */
-    @org.spongepowered.asm.mixin.injection.Inject(method = "schedule", at = @At("HEAD"))
-    private void fabrolia$guardSchedule(String id, long time, TimerCallback<T> callback,
-                                        org.spongepowered.asm.mixin.injection.callback.CallbackInfo ci) {
+    @Inject(method = "schedule", at = @At("HEAD"))
+    private void fabrolia$guardSchedule(String id, long time, TimerCallback<T> callback, CallbackInfo ci) {
         IslandFunctionScope.forbid("TimerQueue.schedule(" + id + ")");
         Object self = this;
         if (self instanceof TimerQueue<?> q && fabrolia$serverQueue(q)) {
@@ -158,9 +138,8 @@ public abstract class TimerQueueMixin<T> implements IslandFunctionHead.Timers {
         }
     }
 
-    @org.spongepowered.asm.mixin.injection.Inject(method = "remove", at = @At("HEAD"))
-    private void fabrolia$guardRemove(String id,
-                                      org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable<Integer> cir) {
+    @Inject(method = "remove", at = @At("HEAD"))
+    private void fabrolia$guardRemove(String id, CallbackInfoReturnable<Integer> cir) {
         IslandFunctionScope.forbid("TimerQueue.remove(" + id + ")");
         Object self = this;
         if (self instanceof TimerQueue<?> q && fabrolia$serverQueue(q)) {
@@ -168,7 +147,7 @@ public abstract class TimerQueueMixin<T> implements IslandFunctionHead.Timers {
         }
     }
 
-    @org.spongepowered.asm.mixin.Unique
+    @Unique
     private static boolean fabrolia$serverQueue(TimerQueue<?> q) {
         var server = RegionScheduler.getServer();
         return server != null && server.getScheduledEvents() == q

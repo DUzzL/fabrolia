@@ -8,33 +8,11 @@ import java.util.function.LongPredicate;
 import java.util.function.Supplier;
 
 /**
- * Per-chunk completion handshake for {@code SectionStorage.unpackChunk} (task
- * #38, review defect D4).
- *
- * <p>Vanilla's loser path is broken under concurrency: the thread that loses
- * the {@code loadedChunks.add(chunkKey)} race returns from inside the first
- * {@code loadLock} block while the winner is still parked in the disk
- * {@code future.join()} — long before any section reaches {@code storage}. The
- * loser then does {@code get(sectionPos)} → {@code null} →
- * {@code IllegalStateException} in {@code getOrLoad}, or (Lithium path)
- * {@code Objects.requireNonNull(columns.get(pos))} → NPE
- * {@code "Failed to load POI section data!"}. Holding a lock around the unpack
- * fan-out does nothing for this window — the loser has already returned.
- *
- * <p>The fix: the winner registers a per-chunk {@link CompletableFuture} BEFORE
- * running the vanilla body and completes it only AFTER the fan-out has fully
- * populated {@code storage}; losers join that future instead of returning
- * early. Nothing inside the fan-out touches chunk futures, region claims or
- * {@code pumpUntilDone} (verified in the review: the unpacker constructs fresh
- * sections; {@code setDirty}/{@code onSectionLoad} are a dirty-set add plus a
- * deferred tracker enqueue plus a storage read; the disk IO runs on
- * {@code Util.backgroundExecutor}) — so a joining loser, main thread included,
- * cannot deadlock.
- *
- * <p>All map accesses run under the CALLER's monitor — the storage's own
- * {@code loadLock} — which is what makes the in-flight check composable with
- * vanilla's {@code pendingLoads}/{@code loadedChunks} bookkeeping and with
- * C2ME's {@code c2me$unloadPoi} guard (both also under {@code loadLock}).
+ * Per-chunk completion handshake and reader pin for {@code SectionStorage.unpackChunk}.
+ * Under concurrency, a loser of {@code loadedChunks.add} would return before the winner's
+ * disk join and fan-out populate {@code storage}; here losers join the winner's future outside
+ * {@code loadLock}. All maps are guarded by the storage's {@code loadLock}, composing with
+ * vanilla {@code pendingLoads}/{@code loadedChunks} and C2ME's {@code c2me$unloadPoi}.
  */
 public final class PoiChunkLoadFence {
 
@@ -44,10 +22,8 @@ public final class PoiChunkLoadFence {
     private final Long2ObjectOpenHashMap<Runnable> deferredUnloads = new Long2ObjectOpenHashMap<>();
 
     /**
-     * Pin a column until its result has been acquired, not merely unpacked.
-     * No monitor or storage read lock is held through the body or disk join.
-     * A hot lookup must also join an existing unpack: its first section can
-     * become visible before the rest of the column has been published.
+     * Pins a column until its result is acquired without holding locks across the body or disk join.
+     * Also joins any in-flight unpack so callers never observe a half-published column.
      */
     public <T> T acquire(Object loadLock, long chunkKey, Supplier<T> body) {
         LoadAttempt loading;
@@ -133,37 +109,15 @@ public final class PoiChunkLoadFence {
         private volatile Throwable failure;
     }
 
-    /**
-     * Is a winner currently between "claimed the chunk" and "fan-out complete"?
-     * MUST be called while holding {@code loadLock}.
-     */
+    /** Caller must hold {@code loadLock}. */
     public boolean isInFlight(long chunkKey) {
         return this.inFlight.containsKey(chunkKey);
     }
 
     /**
-     * The whole handshake:
-     * <ol>
-     *   <li>under {@code loadLock}: if a winner is in flight, become a loser
-     *       and (outside the lock) join its completion future;</li>
-     *   <li>else if the chunk is already fully unpacked, return — nothing to
-     *       do;</li>
-     *   <li>else become the winner: register the completion future, run
-     *       {@code original} (the vanilla unpack: loadLock-gated bookkeeping,
-     *       disk join OUTSIDE any lock we hold, fan-out), then — even on
-     *       exception — complete the future so losers never hang.</li>
-     * </ol>
-     *
-     * <p>This is storage, not simulation: it runs whatever state the worker pool
-     * is in. Refused after a failure in some tick, the chunk the column belongs to
-     * would count as unreadable, vanilla would go on with an empty one, and the
-     * save at the end of the server could put that over the good one on disk.
-     *
-     * <p>A failed attempt remains as a poisoned terminal entry. Every waiter and
-     * later caller rethrows its failure; nobody retries a vanilla body which has
-     * already been entered and failed.
-     *
-     * @return {@code true} if this thread was the winner and ran {@code original}.
+     * Runs {@code original} exclusively for {@code chunkKey} while losers join its completion
+     * future outside {@code loadLock}. A failed attempt remains poisoned so later callers rethrow
+     * instead of retrying or overwriting disk data with an empty column.
      */
     public boolean runExclusively(Object loadLock, long chunkKey, LongPredicate alreadyLoaded, Runnable original) {
         LoadAttempt waitFor;
@@ -179,10 +133,7 @@ public final class PoiChunkLoadFence {
             }
         }
         if (waitFor != null) {
-            // Loser: park until the winner's fan-out has fully populated
-            // storage. Deliberately join() and not a timed wait — the winner
-            // completes in any case, and a timeout would just re-open the ISE
-            // window.
+            // Untimed join: winner always completes, and a timeout would reopen the ISE window.
             awaitCompletion(waitFor);
             return false;
         }

@@ -12,7 +12,6 @@ public interface ServerCommonPacketListenerAccessor {
     @Accessor("server")
     MinecraftServer fabrolia$getServer();
 
-    /** FIX11 26.4 (owner question 13): the connection's own open check, as the connection loop reads it. */
     @Accessor("connection")
     Connection fabrolia$getConnection();
 }

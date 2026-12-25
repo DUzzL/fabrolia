@@ -1,25 +1,12 @@
 package com.axalotl.fabrolia.common.regions;
 
 /**
- * Explicit clock-domain tag carried by every {@code LevelChunkTicks} container
- * (2026-07-21 scheduled-tick architecture rework, task #31).
+ * Explicit clock-domain tag carried by every {@code LevelChunkTicks} container.
  *
- * <p>THE invariant: every trigger time inside a container is expressed in the
- * clock domain named by the container's tag — WALL (the real gameTime counter,
- * vanilla semantics, id = -1) or an island's logical clock (id/gen). All
- * domain transitions rebase the container's triggers by (targetNow − tagNow)
- * and retag in the same operation ({@link TickDomains#rebaseTo}); consumers
- * (save serialization, due selection, diagnostics) RESOLVE the tag — nothing
- * ever guesses a clock from current ownership again. Guessing was the
- * production farm killer: shutdown stopped the scheduler before the final
- * save, the save's ownership guess fell back to wall, and island-L triggers
- * (sprint-inflated by tens of thousands of ticks) were packed as huge future
- * delays — a permanently-parked tick whose pos+type dedup entry then rejected
- * every replacement schedule at that position across restarts.
- *
- * <p>Vanilla-constructed containers (world load, proto chunks) default to
- * WALL — exactly correct, because vanilla anchors loaded ticks against the
- * real gameTime at container registration.
+ * <p>Every trigger time in a container is expressed in its tagged clock domain: {@link #WALL}
+ * (real {@code gameTime}, id = -1) or an island's logical clock (id/gen). Domain transitions
+ * rebase triggers and retag atomically ({@link TickDomains#rebaseTo}); consumers always resolve
+ * the tag rather than guessing from ownership. Vanilla-constructed containers default to {@link #WALL}.
  */
 public interface FabroliaTickDomain {
 

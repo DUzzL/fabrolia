@@ -5,6 +5,7 @@ import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.Level;
 
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.WeakHashMap;
 import java.util.function.Predicate;
@@ -68,7 +69,7 @@ public final class RedstoneTorchHistory {
     }
 
     /** Workers are quiescent; retain remaining local age before runtime lookup goes dark. */
-    static void collapseAllToWall(java.util.List<RegionizedServer> levels) {
+    static void collapseAllToWall(List<RegionizedServer> levels) {
         for (RegionizedServer rs : levels) {
             History history;
             synchronized (RedstoneTorchHistory.class) {

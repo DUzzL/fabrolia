@@ -8,18 +8,12 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Supplier;
 
 /**
- * The items of a player whom another island ticks, in the hands of another mod's code: a machine that fills or charges
- * the inventory of its owner wherever they are, a mob that rewards everybody online.
+ * Mod access to a distant player's inventory from another island.
  *
- * <p>Such code looks at a slot, computes and writes the slot. In vanilla nothing happens in between. Here the player
- * picks up, moves or drops the very stack in that moment, and the write brings an old count back, so that items are
- * lost, or puts back a stack that lies in another slot by now, so that it exists twice. A wait for Main between the
- * look and the write makes this worse. So the look already asks for Main's hold of all islands, and the write follows
- * under the same hold ({@link IslandMainCall#look}). What the code changes in place meanwhile, such as the charge of
- * the stack it got, is covered as well.
- *
- * <p>Most code only looks, and a hold for it would let all islands wait for nothing. So a write into a slot of a
- * player earns the next {@link #LOOKS_PER_WRITE} looks at them the hold. The first write itself runs at once.
+ * <p>A read-compute-write sequence can race with the player moving or dropping the stack, duplicating or
+ * losing items. A slot write therefore grants the next {@link #LOOKS_PER_WRITE} reads of that player
+ * Main's global hold ({@link IslandMainCall#look}) so the read and following write share one hold; the
+ * first write runs immediately.
  */
 public final class DistantItems {
 

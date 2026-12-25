@@ -29,23 +29,10 @@ import java.util.function.Predicate;
 import java.util.stream.Stream;
 
 /**
- * Defence-in-depth: PoiSection's records ({@code Short2ObjectOpenHashMap})
- * and byType ({@code HashMap}) are vanilla non-thread-safe collections. The
- * {@link com.axalotl.fabrolia.common.mixin.entity.movement.PoiManagerMixin}
- * stripe lock covers the public {@code PoiManager} entry points
- * (add/remove/take/release/checkConsistency); this mixin adds a per-section
- * monitor on the matching {@code PoiSection} writers so ANY caller (a
- * chunk-system mod that bypassed PoiManager, a future internal call site,
- * a Lithium mixin we didn't notice) still serialises mutations against the
- * same section's records. Each completed structural mutation publishes one
- * immutable copy-on-write read view before its vanilla dirty notification.
- *
- * <p>Sync is on the {@code this} reference — each {@code PoiSection} is a
- * separate monitor. Different sections never serialise against each other.
- * Reads are lock-free volatile snapshot reads. In particular, {@code pack}
- * must never take this monitor: storage save/unload paths may hold locks that
- * section mutation reaches through {@code setDirty}. Lazy streams traverse
- * immutable lists and evaluate all caller predicates after publication.
+ * Serializes {@link PoiSection} writers on {@code this} (complementing {@link PoiManagerMixin}'s
+ * column stripes) and publishes an immutable volatile {@link PoiSectionReadSnapshot} before each
+ * dirty callback. Readers (including {@code pack}) consume the snapshot lock-free so save/unload
+ * paths never contend with writer monitors.
  */
 @Mixin(value = PoiSection.class, priority = 1500)
 public abstract class PoiSectionMixin implements FabroliaPoiSectionReadAccess {

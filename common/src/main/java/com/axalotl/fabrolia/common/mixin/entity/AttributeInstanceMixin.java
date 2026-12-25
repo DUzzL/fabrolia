@@ -6,32 +6,28 @@ import net.minecraft.resources.Identifier;
 import net.minecraft.world.entity.ai.attributes.AttributeInstance;
 import net.minecraft.world.entity.ai.attributes.AttributeModifier;
 import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Shadow;
+import org.spongepowered.asm.mixin.Unique;
 
 import java.util.Map;
 import java.util.Set;
 
 /**
- * Vanilla's modifier maps (EnumMap of Object2ObjectOpenHashMap per operation,
- * Object2ObjectArrayMap by id) are kept, so iteration order — and with it
- * calculateValue's floating-point summation order — is exactly vanilla's.
- * Every method that reads or writes those maps runs under the instance
- * monitor instead. A dirty getValue recomputes and clears {@code dirty} under
- * the monitor too, so a concurrent modifier change cannot be overwritten by a
- * stale recompute; the clean path (cached value) takes no lock.
- * The monitor is a leaf apart from the instance's own onDirty callback,
- * which only records the instance in its AttributeMap's concurrent sets.
+ * Keeps vanilla's modifier maps so calculateValue's floating-point summation order matches vanilla,
+ * synchronizing map access and dirty recomputation on the instance monitor (cached getValue stays lock-free).
+ * Leaf lock except for onDirty recording into AttributeMap's concurrent sets.
  */
 @Mixin(AttributeInstance.class)
 public class AttributeInstanceMixin {
 
-    @org.spongepowered.asm.mixin.Shadow
+    @Shadow
     private boolean dirty;
 
-    @org.spongepowered.asm.mixin.Shadow
+    @Shadow
     private double cachedValue;
 
-    /** Equal identity hashes of two instances: one global order for replaceFrom. */
-    @org.spongepowered.asm.mixin.Unique
+    /** Tie-breaker monitor for replaceFrom when two instances share an identity hash. */
+    @Unique
     private static final Object fabrolia$REPLACE_TIE = new Object();
 
     @WrapMethod(method = "getValue")

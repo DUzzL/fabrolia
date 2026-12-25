@@ -11,7 +11,7 @@ import net.minecraft.world.level.gamerules.GameRules;
 /**
  * Vanilla's custom spawners tick on Main. On the tick their countdown reaches
  * zero they pick players, read blocks around them and add mobs, in chunks that
- * a running island may own (audit C-02). That one tick runs under the global
+ * a running island may own. That one tick runs under the global
  * fence; every other tick only counts down and keeps its vanilla place.
  * Another mod's spawner runs like its other work on Main ({@link ForeignMainWork}).
  */

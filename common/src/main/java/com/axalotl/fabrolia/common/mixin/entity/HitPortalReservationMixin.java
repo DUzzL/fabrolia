@@ -10,10 +10,7 @@ import net.minecraft.world.entity.boss.enderdragon.EndCrystal;
 import net.minecraft.world.entity.projectile.ShulkerBullet;
 import org.spongepowered.asm.mixin.Mixin;
 
-/**
- * An entity that waits for its Nether side has left the level. The removal that a hit asks for was refused, but its
- * effect came all the same: an End crystal exploded beside the portal and arrived in the Nether unharmed.
- */
+/** Reject hits on portal-pending entities before side effects (e.g. EndCrystal explosion) run. */
 @Mixin({EndCrystal.class, ExperienceOrb.class, ShulkerBullet.class})
 public abstract class HitPortalReservationMixin {
     @WrapMethod(method = "hurtServer")

@@ -4,14 +4,7 @@ import jdk.incubator.vector.DoubleVector;
 import jdk.incubator.vector.VectorOperators;
 import jdk.incubator.vector.VectorSpecies;
 
-/**
- * SIMD batch kernels for entity hot paths.
- * <p>
- * <b>Do not reference this class directly.</b> Always gate calls through
- * {@link VectorOpsBootstrap#AVAILABLE}. Loading this class when the
- * {@code jdk.incubator.vector} module is not resolved triggers
- * {@link NoClassDefFoundError} at link time.
- */
+/** SIMD batch kernels; gate every reference through {@link VectorOpsBootstrap#AVAILABLE}. */
 public final class VectorOps {
 
     private static final VectorSpecies<Double> SP  = DoubleVector.SPECIES_PREFERRED;
@@ -20,16 +13,7 @@ public final class VectorOps {
     private VectorOps() {}
 
     /**
-     * For each lane {@code i}, compute {@code (ex[i]-tx)^2 + (ey[i]-ty)^2 + (ez[i]-tz)^2}
-     * and store the canonical IEEE-754 bit pattern of the double result in
-     * {@code outBits[i]}. Ordering of the resulting longs matches ordering
-     * of the squared distances for non-negative inputs (with NaNs canonicalized
-     * to {@code 0x7ff8000000000000L}, sorting after {@code +Infinity}), which
-     * is all that {@link FastBitRadixSort} requires.
-     * <p>
-     * The tail past {@code SP.loopBound(n)} is processed with a scalar loop
-     * that is bit-for-bit identical to the non-vector path, keeping sort
-     * results deterministic regardless of which implementation runs.
+     * Canonical IEEE-754 bits of squared distances to (tx, ty, tz), matching scalar {@code Double.doubleToLongBits}.
      */
     public static void batchDistanceSquaredBits(
             double[] ex, double[] ey, double[] ez,

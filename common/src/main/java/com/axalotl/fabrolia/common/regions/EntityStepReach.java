@@ -19,13 +19,9 @@ import net.minecraft.world.phys.Vec3;
 import org.jspecify.annotations.Nullable;
 
 /**
- * Whole-tick admission for an entity that reaches a foreign place within its next tick. The
- * other checks before an entity's tick only know where it is now. A projectile moves, goes
- * through a portal and hits in one vanilla tick: an ender pearl thrown into a new End gateway
- * builds the exit gateway 1000 blocks away in the tick in which it touches the portal. And a
- * strong push (TNT) moves anything over several islands at once, where it breaks or presses
- * the blocks it hits. A rocket and a fishing hook jump to the entity they are attached to, which
- * can have teleported away. Such a tick runs on Main under the global fence.
+ * Whole-tick global-fence admission for an entity that can reach a foreign region within its next tick:
+ * high-speed pushes (e.g. TNT), rockets/fishing hooks attached to a remote entity, or projectiles/falling
+ * blocks entering an End portal or gateway.
  */
 final class EntityStepReach {
 

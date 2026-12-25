@@ -1,6 +1,7 @@
 package com.axalotl.fabrolia.common.mixin.commands;
 
 import com.axalotl.fabrolia.common.ParallelProcessor;
+import com.axalotl.fabrolia.common.regions.CommandState;
 import com.axalotl.fabrolia.common.regions.ConsoleCommandFenceScope;
 import com.axalotl.fabrolia.common.regions.IslandCommands;
 import com.axalotl.fabrolia.common.regions.IslandMainCall;
@@ -22,47 +23,26 @@ import net.minecraft.commands.ParseBox;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.TickTask;
 import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Unique;
 
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.locks.LockSupport;
 
 /**
- * A8 — the main-context command fence. With async islands live, a console /
- * player / RCON / minecart command dispatched on the server thread could
- * write into an in-flight island; quiesce every island for the duration of
- * the ONE dispatch (localized in time — never an ongoing barrier). Island
- * coordinator dispatches (the proven-local inline path) skip — they already
- * own their state; a command that another mod runs there goes to Main when it
- * can reach beyond the island ({@link IslandModCommands}). Nested dispatches (execute, functions) skip via the
- * fenceWindowHeld reentrancy check.
- *
- * <p><b>Bounded fence (2026-07-17 deadlock redesign):</b> same discipline as
- * the function fence — main may hold vanilla monitors at any dispatch site,
- * so past the budget the fence looks for a unit that waits for one of them. If
- * there is one, ownership can never be acquired,
- * the exact invocation cannot be preserved and the physical Main fails-stop;
- * it is never acknowledged and replayed later after its caller continued.
- * The unbounded cases are identity-bound one-shot receipts for the exact
- * monitor-free dedicated-console edge and for an authenticated vanilla RCON
- * task executing at depth one in the top-level server wait drain. Players,
- * direct/mod calls, nested commands, and RCON tasks pumped by a nested
- * managedBlock remain bounded. Unauthenticated player/direct calls remain
- * bounded too; a parsed player command gains an unbounded window only through
- * the identity-bound one-shot receipt rooted in A5's exact tagged Main task.
- *
- * <p>An exception that leaves the vanilla body (a command listener or argument type of another mod;
- * the body itself reports a failing command) goes to the dispatcher's caller as in vanilla
- * ({@link VanillaOutcome}): a player's command is logged, a command block stops the server.
+ * Main-context command fence: quiesces async islands for the duration of a single dispatch.
+ * Island workers skip for proven-local commands (mod commands that can reach beyond the island
+ * route to Main via {@link IslandModCommands}); nested dispatches skip via {@code fenceWindowHeld}.
+ * Only identity-bound one-shot receipts (dedicated console, depth-1 RCON, tagged player command)
+ * wait unboundedly; all other Main callers use a bounded fence and fail-stop if a unit waits on a
+ * monitor Main holds. Exceptions from the vanilla body propagate via {@link VanillaOutcome}.
  */
 @Mixin(Commands.class)
 public abstract class CommandsMixin {
 
-    // Not a limit for the unit (one of 6 s stopped the server): only when a unit takes
-    // longer does the fence look for a real deadlock against a monitor Main holds, which
-    // still ends in the fail-stop, well before the vanilla watchdog. The quiesce pumps
-    // Main's chunk services while it waits, as mainClaim does.
-    @org.spongepowered.asm.mixin.Unique
+    // Past this budget the fence checks for a deadlock against a monitor Main holds and fails-stop
+    // before the vanilla watchdog; quiesce pumps Main's chunk services while waiting.
+    @Unique
     private static final long FENCE_TRY_NANOS = 5_000_000_000L;
 
     @WrapMethod(
@@ -78,9 +58,7 @@ public abstract class CommandsMixin {
                     () -> ((Commands) (Object) this).performPrefixedCommand(source, command));
             return;
         }
-        // Both one-shot ledgers are consumed independently before every fast
-        // path. Bitwise combination below is deliberate: a short-circuit must
-        // never leave the other same-thread capability live for a callback.
+        // Consume both one-shot ledgers before any fast path; bitwise OR avoids short-circuiting.
         boolean cleanConsoleRoot =
                 ConsoleCommandFenceScope.claimDedicatedConsolePrefixedCommand(
                         (Commands) (Object) this, source, command);
@@ -100,21 +78,15 @@ public abstract class CommandsMixin {
             return;
         }
         if (IslandCommands.lentBroadcastDispatch(command)) {
-            // Fence B1: the plain broadcast Main runs under its island's lent claim.
             VanillaOutcome.runIfHealthy(() -> original.call(source, command));
             return;
         }
         if (IslandCommands.fenceWindowHeld()) {
-            // Nested dispatch inside a held window (for example a fenced
-            // function running commands) is already quiescent.
             VanillaOutcome.runIfHealthy(() -> original.call(source, command));
             return;
         }
-        if (com.axalotl.fabrolia.common.regions.CommandState.mainWindowHeld()) {
-            // Inside a command-state window this thread holds the write lock
-            // and the command islands' claims: only a command-state command
-            // may run here; anything else would need the fence (fail-stop).
-            if (!com.axalotl.fabrolia.common.regions.CommandState.nestedAllowed(command)) {
+        if (CommandState.mainWindowHeld()) {
+            if (!CommandState.nestedAllowed(command)) {
                 IslandCommands.publishAndPropagate(new IllegalStateException(
                         "command dispatched inside a command-state window is not command state: " + command));
                 return;
@@ -139,8 +111,7 @@ public abstract class CommandsMixin {
             RegionScheduler.runSuccessBodyIfHealthy(
                     () -> outcome.run(() -> original.call(source, command)));
         } catch (Throwable thrown) {
-            // The vanilla command body has entered. Close the shared start
-            // gate before releasing even the first global-fence claim.
+            // Close the shared start gate before releasing any global-fence claim.
             failure = RegionScheduler.publishFatalAndSelectWinner(thrown);
         }
         IslandCommands.releaseAllExceptAndPropagate(failure);
@@ -148,15 +119,8 @@ public abstract class CommandsMixin {
     }
 
     /**
-     * Minecraft 26.2's play listener parses unsigned/signed chat commands itself
-     * and invokes this lower-level overload directly.  Fencing only
-     * performPrefixedCommand therefore left every player command outside A8's
-     * global ownership window.  Keep this exact descriptor independently pinned;
-     * the prefixed path re-enters here with fenceWindowHeld and does not reacquire.
-     *
-     * <p>26.4: the overload is static, {@code (CommandSourceStack, ParseBox.Result,
-     * String)}; the source is an explicit argument instead of the parse context's
-     * source, and the play listener's capability edge is keyed by that source.
+     * Play listener parses chat commands itself and calls this lower-level overload directly;
+     * the prefixed path re-enters here with {@code fenceWindowHeld} and does not reacquire.
      */
     @WrapMethod(
             method = "performCommand(Lnet/minecraft/commands/CommandSourceStack;"
@@ -186,7 +150,6 @@ public abstract class CommandsMixin {
             return;
         }
         if (IslandCommands.lentBroadcastDispatch(command)) {
-            // Fence B1: the plain broadcast Main runs under its island's lent claim.
             VanillaOutcome.runIfHealthy(() -> original.call(source, parsed, command));
             return;
         }
@@ -194,8 +157,8 @@ public abstract class CommandsMixin {
             VanillaOutcome.runIfHealthy(() -> original.call(source, parsed, command));
             return;
         }
-        if (com.axalotl.fabrolia.common.regions.CommandState.mainWindowHeld()) {
-            if (!com.axalotl.fabrolia.common.regions.CommandState.nestedAllowed(command)) {
+        if (CommandState.mainWindowHeld()) {
+            if (!CommandState.nestedAllowed(command)) {
                 IslandCommands.publishAndPropagate(new IllegalStateException(
                         "command dispatched inside a command-state window is not command state: " + command));
                 return;
@@ -220,8 +183,6 @@ public abstract class CommandsMixin {
             RegionScheduler.runSuccessBodyIfHealthy(
                     () -> outcome.run(() -> original.call(source, parsed, command)));
         } catch (Throwable thrown) {
-            // The parsed vanilla command body has entered. Cleanup may only
-            // add context behind the generation's authoritative first failure.
             failure = RegionScheduler.publishFatalAndSelectWinner(thrown);
         }
         IslandCommands.releaseAllExceptAndPropagate(failure);
@@ -229,13 +190,10 @@ public abstract class CommandsMixin {
     }
 
     /**
-     * Thread ownership, not the current async setting, selects the API venue.
-     * inRoutedBatch is Main-confined state and cannot authenticate a foreign
-     * caller. Once the runtimes of a stopping server are gone the command stays
-     * on its thread as in vanilla: Main may wait for exactly that thread (a mod's
-     * stop listener) and does not look for tasks.
+     * Thread ownership selects the API venue; once a stopping server's runtimes have ended,
+     * the command stays on its caller thread (Main may be waiting on that stop listener).
      */
-    @org.spongepowered.asm.mixin.Unique
+    @Unique
     private static boolean fabrolia$isForeignCommand(MinecraftServer server) {
         return server != null
                 && !(Thread.currentThread() instanceof RegionWorkerThread)
@@ -244,14 +202,11 @@ public abstract class CommandsMixin {
     }
 
     /**
-     * Synchronous handoff before any command capability, claim or causal permit
-     * is acquired. Reenter the same public overload on Main: invoking the raw
-     * original here would bypass its fence. The ordinary vanilla queue retains
-     * its existing drain boundaries; no region pump gains arbitrary commands.
-     * A command that Main has not begun when the runtimes of a stopping server
-     * are gone returns to the caller's thread.
+     * Synchronously hands off to physical Main before any claim/capability is taken, re-entering
+     * the public overload so its fence applies. Falls back to the caller thread if runtimes end
+     * before Main starts the task.
      */
-    @org.spongepowered.asm.mixin.Unique
+    @Unique
     private static void fabrolia$runForeignCommand(MinecraftServer server, Runnable reentry) {
         RegionMainBlockingWaitGuard.failIfCurrentThreadParticipates("foreign command Main handoff");
         RegionScheduler.throwWorkerFailureIfAny();

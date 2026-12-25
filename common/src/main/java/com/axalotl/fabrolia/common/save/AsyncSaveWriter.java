@@ -1,5 +1,9 @@
 package com.axalotl.fabrolia.common.save;
 
+import com.axalotl.fabrolia.common.regions.RegionScheduler;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
 import java.nio.file.Path;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -16,25 +20,10 @@ import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
 
 /**
- * Background writer for save files whose consistent snapshot was already taken by
- * the owning thread. Jobs for one file run strictly in submission order and never
- * concurrently; different files are written in parallel.
- *
- * <p>A waiter never queues behind unrelated files: {@link #await(Ticket)} and
- * {@link #awaitFile(Path)} run the pending jobs of their own file inline when no
- * thread is currently writing it, so a logout or a re-read costs at most what
- * vanilla's synchronous write costs.
- *
- * <p>Bounded per file: a submit for a file that still has an unstarted job first
- * writes (or waits for) that job, so at most one write per file is queued and
- * memory stays proportional to the number of files. A stuck disk therefore
- * blocks the saving thread exactly like vanilla's synchronous write, and is
- * logged loudly while it does.
- *
- * <p>Jobs reproduce vanilla's own exception handling for the IO failures vanilla
- * tolerates (log and continue). Anything that escapes a job is a bug that vanilla
- * would have thrown on the saving thread: it is always published as fatal and is
- * rethrown by awaits whose own (or last) ticket it is.
+ * Background writer for detached save snapshots. Jobs for one file run in submission order
+ * without overlap, bounded to one queued job per file; different files run in parallel.
+ * Waiters drain their own file inline when idle instead of queueing behind unrelated files.
+ * Escaping exceptions are published as fatal and rethrown to waiters of that ticket.
  */
 public final class AsyncSaveWriter {
 
@@ -44,7 +33,7 @@ public final class AsyncSaveWriter {
         void run() throws Exception;
     }
 
-    /** Completion of one submitted job. */
+    /** Completion handle for one submitted job. */
     public static final class Ticket {
         private final FileQueue file;
         private boolean done;
@@ -82,7 +71,7 @@ public final class AsyncSaveWriter {
     }
 
     private static final long STUCK_LOG_NANOS = TimeUnit.SECONDS.toNanos(10);
-    private static final org.slf4j.Logger LOGGER = org.slf4j.LoggerFactory.getLogger("Fabrolia-Save");
+    private static final Logger LOGGER = LoggerFactory.getLogger("Fabrolia-Save");
 
     public static final AsyncSaveWriter INSTANCE = new AsyncSaveWriter(
             defaultThreads(), AsyncSaveWriter::publishFatal, null);
@@ -106,8 +95,7 @@ public final class AsyncSaveWriter {
     }
 
     private static void publishFatal(Throwable failure) {
-        Throwable winner = com.axalotl.fabrolia.common.regions.RegionScheduler
-                .publishFatalAndSelectWinner(failure);
+        Throwable winner = RegionScheduler.publishFatalAndSelectWinner(failure);
         LOGGER.error("Async save job failed; vanilla would have thrown on the saving thread", winner);
     }
 

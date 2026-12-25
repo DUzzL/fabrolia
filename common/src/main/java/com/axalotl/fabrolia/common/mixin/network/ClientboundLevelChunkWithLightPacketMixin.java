@@ -21,32 +21,12 @@ import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 
 /**
- * Coherent chunk-packet construction (2026-07-13 production race):
- * {@code ClientboundLevelChunkPacketData}'s constructor is the snapshot — it
- * serializes sections AND iterates the chunk's LIVE block-entity map and
- * heightmaps at construction time. Under async islands those structures are
- * mutated by the owner island's unit (a moving piston creates/removes B36
- * block entities every stroke), and packet builds run on main's connections
- * phase or the prebuild pool — concurrently with units. Result in production:
- * FastUtil {@code Object2ObjectOpenHashMap$MapIterator} NPE ("wrapped is
- * null") on Fabrolia-Tick-Pool during login sends near active machines, and —
- * worse — silently torn packets when the race didn't throw.
- *
- * <p>Fix: construct the packet data UNDER THE OWNER ISLAND CLAIM. With the
- * claim held, no unit phase runs: block states, block entities, and
- * heightmaps are one coherent logical instant (the user-facing snapshot
- * requirement), and the constructor's full serialization IS the immutable
- * snapshot — afterwards the packet carries only its own buffers. On main the
- * claim uses the fence-aware {@code mainClaimScoped} spin (drains chunk
- * services — cycle-free); on a pool thread it is a BOUNDED try (~200µs spin)
- * that signals {@link OwnerBusyException} so the caller falls back to the
- * main-thread build instead of ever blocking a pool worker on a busy island.
- * The section read-locks below stay as the palette-level belt for sync mode
- * (no islands, no claims) and for gap-cell chunks with no owner.
- *
- * <p>26.3 made the packet a record: the chunk data is now built in the
- * delegating constructor's {@code this(...)} argument list, before the
- * instance exists, so the handler is static.
+ * Builds {@code ClientboundLevelChunkPacketData} under the owner island's claim so
+ * section data, block-entity map, and heightmaps form a coherent snapshot without racing
+ * island-unit mutations. Main acquires via {@code mainClaimScoped}; pool threads spin up
+ * to 200µs and throw {@link OwnerBusyException} so the caller falls back to Main. Section
+ * read-locks remain for sync mode and unowned gap cells. Static because the record's
+ * delegating constructor evaluates arguments before {@code this} exists.
  */
 @Mixin(ClientboundLevelChunkWithLightPacket.class)
 public abstract class ClientboundLevelChunkWithLightPacketMixin {
@@ -55,8 +35,8 @@ public abstract class ClientboundLevelChunkWithLightPacketMixin {
             method = "<init>(Lnet/minecraft/world/level/chunk/LevelChunk;Lnet/minecraft/world/level/lighting/LevelLightEngine;Ljava/util/BitSet;Ljava/util/BitSet;)V",
             at = @At(value = "NEW", target = "(Lnet/minecraft/world/level/chunk/LevelChunk;)Lnet/minecraft/network/protocol/game/ClientboundLevelChunkPacketData;")
     )
-    private static ClientboundLevelChunkPacketData fabrolia$stableChunkData(LevelChunk chunk,
-                                                                 Operation<ClientboundLevelChunkPacketData> original) {
+    private static ClientboundLevelChunkPacketData fabrolia$stableChunkData(
+            LevelChunk chunk, Operation<ClientboundLevelChunkPacketData> original) {
         IslandRegistry.PIsland owner = null;
         boolean mainClaimed = false;
         boolean poolClaimed = false;
@@ -65,19 +45,15 @@ public abstract class ClientboundLevelChunkWithLightPacketMixin {
         try {
             if (chunk.getLevel() instanceof ServerLevel sl) {
                 RegionizedServer rs = RegionScheduler.forLevel(sl);
-                if (rs != null && rs.asyncActive
-                        && !rs.currentThreadHoldsAllClaims()) {
+                if (rs != null && rs.asyncActive && !rs.currentThreadHoldsAllClaims()) {
                     owner = rs.islandOwnerOfChunk(chunk.getPos().pack());
                     if (owner != null && RegionScheduler.isOwningCoordinator(owner)) {
-                        // The OWNING unit itself is building (ChunkPacketSnapshots
-                        // end-of-unit drain): already exclusive, no claim needed.
+                        // Owning unit itself is building: already exclusive.
                         owner = null;
                     }
                     if (owner != null) {
                         MinecraftServer srv = sl.getServer();
-                        if (srv != null
-                                && RegionalPlayerEntityTicksV2
-                                        .isPhysicalServerThread(srv)) {
+                        if (srv != null && RegionalPlayerEntityTicksV2.isPhysicalServerThread(srv)) {
                             mainClaimed = IslandCommands.mainClaimScoped(owner);
                         } else {
                             long spinUntil = System.nanoTime() + 200_000L;
@@ -87,24 +63,19 @@ public abstract class ClientboundLevelChunkWithLightPacketMixin {
                                 }
                                 Thread.onSpinWait();
                             }
-                            // poolClaimed is already true before this first
-                            // fallible post-CAS operation, so the outer failure
-                            // envelope owns and releases the exact accepted claim.
+                            // poolClaimed is set before any fallible call so cleanup releases it.
                             owner.noteClaim("pktPool");
                         }
                     }
                 }
             }
-            // Allocation belongs to the accepted-claim envelope too: an OOME
-            // here must select W and release, never strand pktPool ownership.
-            ClientboundLevelChunkPacketData[] admittedResult =
-                    new ClientboundLevelChunkPacketData[1];
+            // Keep allocation inside the claim envelope so OOME selects W and releases pktPool.
+            ClientboundLevelChunkPacketData[] admittedResult = new ClientboundLevelChunkPacketData[1];
             result = admittedResult;
             LevelChunkSection[] sections = chunk.getSections();
             int locked = fabrolia$readLockSections(sections);
             try {
-                RegionScheduler.runSuccessBodyIfHealthy(
-                        () -> admittedResult[0] = original.call(chunk));
+                RegionScheduler.runSuccessBodyIfHealthy(() -> admittedResult[0] = original.call(chunk));
             } catch (Throwable bodyFailure) {
                 failure = RegionScheduler.publishFatalAndSelectWinner(bodyFailure);
             }
@@ -114,8 +85,7 @@ public abstract class ClientboundLevelChunkWithLightPacketMixin {
                 failure = FailStops.publishMergedFailure(failure, cleanupFailure);
             }
         } catch (OwnerBusyException refusal) {
-            // A bounded pool refusal owns no claim and is the documented
-            // caller-visible signal to retry construction on Main.
+            // Bounded pool refusal owns no claim; caller retries on Main.
             if (!mainClaimed && !poolClaimed) {
                 throw refusal;
             }
@@ -143,8 +113,7 @@ public abstract class ClientboundLevelChunkWithLightPacketMixin {
         }
         if (failure == null) {
             try {
-                // A peer may select W during mandatory unlock/claim release;
-                // that generation has no legal packet-snapshot success return.
+                // Re-check health in case a peer selected W during unlock/claim release.
                 RegionScheduler.commitSuccessIfHealthy(() -> {});
             } catch (Throwable peerFailure) {
                 failure = RegionScheduler.publishFatalAndSelectWinner(peerFailure);
@@ -181,8 +150,7 @@ public abstract class ClientboundLevelChunkWithLightPacketMixin {
         Throwable failure = null;
         for (int i = locked - 1; i >= 0; i--) {
             try {
-                ((FabroliaPalettedContainerLock) (Object) sections[i].getStates())
-                        .fabrolia$readUnlock();
+                ((FabroliaPalettedContainerLock) (Object) sections[i].getStates()).fabrolia$readUnlock();
             } catch (Throwable cleanupFailure) {
                 failure = FailStops.publishMergedFailure(failure, cleanupFailure);
             }

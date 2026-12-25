@@ -11,10 +11,10 @@ public interface IslandTrackedEntityAccess {
 
     Entity fabrolia$trackedEntity();
 
-    /** Guarded by the exact TrackedEntity intrinsic monitor. */
+    /** Guarded by the TrackedEntity intrinsic monitor. */
     int fabrolia$islandTrackingState();
 
-    /** Exact current pairing set, read under the tracker monitor. */
+    /** Current pairing set, read under the tracker monitor. */
     boolean fabrolia$hasIslandTrackingViewers();
 
     /** Viewers accepted by tracking but not visible until their spawn bundle. */
@@ -23,7 +23,7 @@ public interface IslandTrackedEntityAccess {
     /** Deduplicates VMP tickStaging's updatePlayers(all players) burst. */
     boolean fabrolia$queueIslandBulkPairingRefresh();
 
-    /** Identity-deduplicated; caller owns the exact tracker monitor. */
+    /** Identity-deduplicated; caller owns the tracker monitor. */
     boolean fabrolia$queueIslandPairing(ServerPlayer player);
 
     /** Stages desired-ABSENT membership after cancelling an unseen add. */
@@ -33,14 +33,12 @@ public interface IslandTrackedEntityAccess {
     void fabrolia$cancelIslandPairing(ServerPlayer player);
 
     /**
-     * Applies every staged record for {@code viewer}'s client at once instead of at the owner's
-     * tail, in queue order: the viewer's own and one a respawn's predecessor left on the same
-     * listener. A REMOVE runs the transformed vanilla removePlayer now, a PRESENT is dropped. Only
-     * for a viewer leaving for the configuration phase, on physical Main inside its all-island fence.
+     * Applies all staged records for {@code viewer}'s listener now (Main under all-island fence, config-phase
+     * departure).
      */
     void fabrolia$commitStagedPairingNow(ServerPlayer viewer);
 
-    /** Refresh cache first, then atomically expose viewer and send its bundle. */
+    /** Refreshes cache first, then exposes viewer and sends its spawn bundle. */
     void fabrolia$commitIslandPairings();
 
     IslandRegistry.PIsland fabrolia$islandTrackingOwner();
@@ -50,23 +48,19 @@ public interface IslandTrackedEntityAccess {
     /** Marks this tracker generation dead before vanilla pairing teardown. */
     void fabrolia$deactivateIslandTracking();
 
-    /**
-     * Deduplicates the non-blocking worker -> physical-Main fallback task and
-     * returns its exact generation token; zero means another generation owns it.
-     */
+    /** Deduplicates the worker -> Main fallback task; returns its generation token or 0 if already scheduled. */
     long fabrolia$tryScheduleMainTracking();
 
-    /** Compare-and-clear only the exact scheduling generation owned by the caller. */
     void fabrolia$finishMainTrackingSchedule(long token);
 
     /** At most one persistent Main-owned ServerEntity clock step per server tick. */
     boolean fabrolia$tryBeginMainTrackingPublication(int serverTick);
 
-    /** Monotonic proof that the wrapped ServerEntity original actually ran. */
+    /** Monotonic proof that the wrapped ServerEntity original ran. */
     long fabrolia$islandTrackingPublicationGeneration();
 
     void fabrolia$markIslandTrackingPublished();
 
-    /** @return false when this tracker was retired before publication. */
+    /** Returns {@code false} when retired before publication. */
     boolean fabrolia$sendIslandChanges();
 }

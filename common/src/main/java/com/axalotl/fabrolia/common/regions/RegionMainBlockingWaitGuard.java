@@ -1,23 +1,9 @@
 package com.axalotl.fabrolia.common.regions;
 
-/**
- * Refuses a causal region participant before it can synchronously wait for a
- * task on physical Main.
- *
- * <p>A worker which owns or helps an island can otherwise enqueue behind a
- * Main task which is waiting to acquire that same island.  Neither side can
- * make progress.  There is no semantics-preserving queue pump at this edge:
- * entering the blocking call is therefore a generation-fatal invariant
- * violation, and the original blocking body must remain unentered.</p>
- */
+/** Fails generation-fatally before a live causal region participant can block waiting on physical Main. */
 public final class RegionMainBlockingWaitGuard {
     private RegionMainBlockingWaitGuard() {}
 
-    /**
-     * Publish and throw the scheduler generation's exact first failure when the
-     * calling thread is a live causal region participant.  The caller names the
-     * concrete blocking edge for crash diagnostics.
-     */
     public static void failIfCurrentThreadParticipates(String operation) {
         if (!RegionScheduler.isActive() || !currentThreadParticipates()) return;
 

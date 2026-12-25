@@ -8,13 +8,8 @@ import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 /**
- * Fabric's SERVER_STOPPING fires at the head of {@code stopServer} on the normal
- * and on the crash path. NeoForge's ServerStoppingEvent fires only after a normal
- * loop end, so after a tick crash the islands kept ticking through
- * {@code stopServer} (player removal, the fenced chunk save, level close) and the
- * advancement shutdown drain never ran (audit D-17). Stop the runtime at the same
- * point Fabric does, and after a normal end ahead of that event: what a mod changes
- * there must not meet an island that still runs its last tick.
+ * Stops the Fabrolia runtime before NeoForge fires ServerStoppingEvent on normal shutdown,
+ * and at the head of {@code stopServer} so crash shutdowns also quiesce islands first.
  */
 @Mixin(MinecraftServer.class)
 public abstract class ServerStopRuntimeMixin {

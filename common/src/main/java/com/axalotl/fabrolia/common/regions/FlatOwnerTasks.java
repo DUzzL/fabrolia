@@ -1,5 +1,6 @@
 package com.axalotl.fabrolia.common.regions;
 
+import com.axalotl.fabrolia.common.ParallelProcessor;
 import com.axalotl.fabrolia.common.parallelised.advancement.AdvancementBatchScope;
 import it.unimi.dsi.fastutil.objects.ReferenceLinkedOpenHashSet;
 import net.minecraft.server.MinecraftServer;
@@ -118,7 +119,7 @@ public final class FlatOwnerTasks {
     static boolean ownsFinalCallback(ServerLevel level) {
         FlatOwnerTasks generation = live;
         if (generation == null || !generation.inAcceptedBody || generation.server != level.getServer()) return false;
-        var helpers = com.axalotl.fabrolia.common.ParallelProcessor.executor;
+        var helpers = ParallelProcessor.executor;
         return (helpers == null || helpers.isTerminated()) && generation.server.getLevel(level.dimension()) == level;
     }
 
@@ -151,7 +152,7 @@ public final class FlatOwnerTasks {
         FlatOwnerTasks generation = live;
         if (generation == null || generation.server != server) return;
         synchronized (generation.pending) {
-            if (generation.closed || com.axalotl.fabrolia.common.ParallelProcessor.serverStopping(server)
+            if (generation.closed || ParallelProcessor.serverStopping(server)
                     || generation.firstShared == null) return;
         }
         RegionScheduler.runSharedClockTurn(generation::deliverSharedCut);
@@ -173,7 +174,7 @@ public final class FlatOwnerTasks {
         Delivery next;
         synchronized (pending) {
             callbackCutWaiting = false;
-            if ((closed || com.axalotl.fabrolia.common.ParallelProcessor.serverStopping(server))
+            if ((closed || ParallelProcessor.serverStopping(server))
                     && failure == null) return null; // whole-server stop settles after both joins
             next = firstShared;
             firstShared = lastShared = null;

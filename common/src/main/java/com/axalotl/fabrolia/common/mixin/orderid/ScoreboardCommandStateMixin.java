@@ -21,12 +21,8 @@ import java.util.List;
 import java.util.function.Consumer;
 
 /**
- * Design 12: every access to a holder's score map takes the read side of {@link CommandState}, so
- * an inline command-state command (write side) never changes a map another thread is reading or
- * writing. This covers every caller, Fabrolia's and vanilla's alike: criteria writes of players,
- * owner-local function reads, loot score providers and conditions, score text components (signs,
- * books), the join scoreboard sync. Readers share; the per-holder maps they write are disjoint
- * (criteria writers write their own player's holder, which inline commands never name).
+ * Takes the read side of {@link CommandState} on holder score-map accesses so inline command-state
+ * writes do not race with readers or disjoint per-player criteria writes.
  */
 @Mixin(Scoreboard.class)
 public abstract class ScoreboardCommandStateMixin {

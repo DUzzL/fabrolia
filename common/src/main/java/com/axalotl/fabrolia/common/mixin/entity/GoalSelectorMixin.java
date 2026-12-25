@@ -14,13 +14,8 @@ import java.util.Set;
 import java.util.concurrent.CopyOnWriteArraySet;
 
 /**
- * Preserve insertion order: equal-priority goals compete in that order, and
- * each {@code canUse} call can draw from the mob's random.
- *
- * <p>Without regions, {@code PathfinderMob.isPanicking} can traverse a peer's
- * goals while their owner edits membership. Use the same ordered snapshot set
- * for the selector's lifetime, since runtime toggles can take an existing mob
- * into flat parallel ticking.
+ * CopyOnWriteArraySet preserves insertion order (equal-priority goals draw from RNG in that order)
+ * while allowing cross-thread reads (e.g. {@code PathfinderMob.isPanicking}) under flat parallel ticking.
  */
 @Mixin(GoalSelector.class)
 public class GoalSelectorMixin {

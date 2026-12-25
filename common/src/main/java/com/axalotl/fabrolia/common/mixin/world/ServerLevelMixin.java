@@ -1,12 +1,41 @@
 package com.axalotl.fabrolia.common.mixin.world;
 
-import com.axalotl.fabrolia.common.ParallelProcessor;
-import com.axalotl.fabrolia.common.config.FabroliaConfig;
-import com.axalotl.fabrolia.common.parallelised.utils.FabroliaNavigationBatch;
-import com.axalotl.fabrolia.common.parallelised.utils.SpawnIndex;
-import com.axalotl.fabrolia.common.regions.RegionScheduler;
 import com.axalotl.fabrolia.api.utils.ConcurrentCollections;
 import com.axalotl.fabrolia.api.utils.SnapshotList;
+import com.axalotl.fabrolia.common.ParallelProcessor;
+import com.axalotl.fabrolia.common.config.FabroliaConfig;
+import com.axalotl.fabrolia.common.mixin.server.DistanceManagerAccessor;
+import com.axalotl.fabrolia.common.parallelised.utils.FabroliaNavigationBatch;
+import com.axalotl.fabrolia.common.parallelised.utils.FabroliaSafeNavigation;
+import com.axalotl.fabrolia.common.parallelised.utils.SpawnIndex;
+import com.axalotl.fabrolia.common.regions.AsyncIslandPlayerTicks;
+import com.axalotl.fabrolia.common.regions.BlockEventQueueAccess;
+import com.axalotl.fabrolia.common.regions.BlockTickingPassAccess;
+import com.axalotl.fabrolia.common.regions.CompletedChunkLevels;
+import com.axalotl.fabrolia.common.regions.CompletedSimulationView;
+import com.axalotl.fabrolia.common.regions.CrossDimArrivals;
+import com.axalotl.fabrolia.common.regions.DebugSynchronizersAccess;
+import com.axalotl.fabrolia.common.regions.EndArrivalSavedData;
+import com.axalotl.fabrolia.common.regions.FabroliaLocks;
+import com.axalotl.fabrolia.common.regions.FailStops;
+import com.axalotl.fabrolia.common.regions.FlatEntityTickListAccess;
+import com.axalotl.fabrolia.common.regions.ForeignMainWork;
+import com.axalotl.fabrolia.common.regions.ForeignThreadHandoff;
+import com.axalotl.fabrolia.common.regions.FunctionPassMark;
+import com.axalotl.fabrolia.common.regions.IslandBlockEvents;
+import com.axalotl.fabrolia.common.regions.IslandClock;
+import com.axalotl.fabrolia.common.regions.IslandCommands;
+import com.axalotl.fabrolia.common.regions.IslandFunctionHead;
+import com.axalotl.fabrolia.common.regions.IslandMainCall;
+import com.axalotl.fabrolia.common.regions.IslandScheduledTicks;
+import com.axalotl.fabrolia.common.regions.NavRecompute;
+import com.axalotl.fabrolia.common.regions.NetherPortalTransfers;
+import com.axalotl.fabrolia.common.regions.RegionScheduler;
+import com.axalotl.fabrolia.common.regions.RegionTickingAccess;
+import com.axalotl.fabrolia.common.regions.RegionizedServer;
+import com.axalotl.fabrolia.common.regions.TntExplosionFootprint;
+import com.axalotl.fabrolia.common.regions.VanillaOutcome;
+import com.axalotl.fabrolia.common.utils.SpawnFutureTaker;
 import com.llamalad7.mixinextras.injector.ModifyExpressionValue;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
@@ -16,26 +45,46 @@ import com.llamalad7.mixinextras.sugar.ref.LocalRef;
 import it.unimi.dsi.fastutil.ints.Int2ObjectMap;
 import it.unimi.dsi.fastutil.ints.Int2ObjectMaps;
 import it.unimi.dsi.fastutil.objects.ObjectLinkedOpenHashSet;
+import net.minecraft.core.BlockPos;
 import net.minecraft.core.Holder;
 import net.minecraft.core.RegistryAccess;
 import net.minecraft.core.particles.ExplosionParticleInfo;
 import net.minecraft.core.particles.ParticleOptions;
 import net.minecraft.resources.ResourceKey;
+import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.level.ChunkLevel;
+import net.minecraft.server.level.ChunkMap;
+import net.minecraft.server.level.DistanceManager;
 import net.minecraft.server.level.ServerChunkCache;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.sounds.SoundEvent;
+import net.minecraft.util.ProgressListener;
+import net.minecraft.util.debug.LevelDebugSynchronizers;
+import net.minecraft.util.debug.ServerDebugSubscribers;
+import net.minecraft.util.profiling.Profiler;
+import net.minecraft.util.profiling.ProfilerFiller;
 import net.minecraft.util.random.WeightedList;
+import net.minecraft.world.TickRateManager;
+import net.minecraft.world.attribute.EnvironmentAttributeSystem;
 import net.minecraft.world.damagesource.DamageSource;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.Mob;
+import net.minecraft.world.entity.ai.navigation.PathNavigation;
 import net.minecraft.world.entity.boss.enderdragon.EnderDragonPart;
-import net.minecraft.world.level.*;
+import net.minecraft.world.entity.raid.Raids;
+import net.minecraft.world.level.BlockEventData;
+import net.minecraft.world.level.ExplosionDamageCalculator;
+import net.minecraft.world.level.Level;
+import net.minecraft.world.level.WorldGenLevel;
+import net.minecraft.world.level.border.WorldBorder;
 import net.minecraft.world.level.dimension.DimensionType;
 import net.minecraft.world.level.dimension.end.EnderDragonFight;
 import net.minecraft.world.level.entity.EntityTickList;
 import net.minecraft.world.level.entity.PersistentEntitySectionManager;
+import net.minecraft.world.level.redstone.CollectingNeighborUpdater;
 import net.minecraft.world.level.storage.WritableLevelData;
+import net.minecraft.world.ticks.LevelTicks;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 import org.objectweb.asm.Opcodes;
@@ -48,46 +97,38 @@ import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.Redirect;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
+import java.util.Objects;
 import java.util.Set;
-import java.util.concurrent.*;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.LockSupport;
+import java.util.function.BiConsumer;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
+import java.util.function.LongPredicate;
 import java.util.function.Predicate;
-import net.minecraft.server.MinecraftServer;
-import net.minecraft.server.level.DistanceManager;
-import net.minecraft.util.profiling.Profiler;
-import net.minecraft.util.profiling.ProfilerFiller;
-import net.minecraft.world.TickRateManager;
-import com.axalotl.fabrolia.common.utils.SpawnFutureTaker;
-import com.axalotl.fabrolia.common.regions.FabroliaLocks;
-import com.axalotl.fabrolia.common.regions.FailStops;
-import com.axalotl.fabrolia.common.regions.FlatEntityTickListAccess;
-import com.axalotl.fabrolia.common.regions.ForeignMainWork;
-import com.axalotl.fabrolia.common.regions.IslandMainCall;
-import com.axalotl.fabrolia.common.regions.RegionizedServer;
-import com.axalotl.fabrolia.common.regions.TntExplosionFootprint;
 
 @SuppressWarnings("all")
 @Mixin(value = ServerLevel.class, priority = 1500)
 public abstract class ServerLevelMixin extends Level implements WorldGenLevel,
-        com.axalotl.fabrolia.common.regions.BlockEventQueueAccess,
-        com.axalotl.fabrolia.common.regions.BlockTickingPassAccess {
+        BlockEventQueueAccess, BlockTickingPassAccess {
 
-    @org.spongepowered.asm.mixin.injection.Inject(method = "isHandlingTick", at = @At("HEAD"), cancellable = true)
-    private void fabrolia$contextHandlingTick(
-            org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable<Boolean> cir) {
-        Boolean ctx = com.axalotl.fabrolia.common.regions.IslandClock.workerHandlingTick(
-                (net.minecraft.server.level.ServerLevel) (Object) this);
+    @Inject(method = "isHandlingTick", at = @At("HEAD"), cancellable = true)
+    private void fabrolia$contextHandlingTick(CallbackInfoReturnable<Boolean> cir) {
+        Boolean ctx = IslandClock.workerHandlingTick((ServerLevel) (Object) this);
         if (ctx != null) {
             cir.setReturnValue(ctx);
         }
     }
-
 
     @Shadow @Final public EntityTickList entityTickList;
     @Shadow @Final private ServerChunkCache chunkSource;
@@ -97,41 +138,31 @@ public abstract class ServerLevelMixin extends Level implements WorldGenLevel,
 
     @Shadow public abstract @NotNull ServerLevel getLevel();
 
-    /** {@code shouldTickBlocksAt(long)} = {@code inBlockTickingRange} = the completed
-     *  simulation level (DistanceManagerMixin), read from one captured snapshot. */
+    /** Captures one completed simulation-level snapshot for {@code shouldTickBlocksAt(long)}. */
     @Override
-    public java.util.function.LongPredicate fabrolia$blockTickingPass() {
-        var tracker = ((com.axalotl.fabrolia.common.mixin.server.DistanceManagerAccessor)
-                this.chunkSource.chunkMap.getDistanceManager()).fabrolia$simulationChunkTracker();
-        com.axalotl.fabrolia.common.regions.CompletedChunkLevels.Reader levels =
-                ((com.axalotl.fabrolia.common.regions.CompletedSimulationView) tracker)
-                        .fabrolia$completedLevels().reader();
-        return chunkKey -> net.minecraft.server.level.ChunkLevel.isBlockTicking(levels.get(chunkKey));
+    public LongPredicate fabrolia$blockTickingPass() {
+        var tracker = ((DistanceManagerAccessor) this.chunkSource.chunkMap.getDistanceManager())
+                .fabrolia$simulationChunkTracker();
+        CompletedChunkLevels.Reader levels = ((CompletedSimulationView) tracker).fabrolia$completedLevels().reader();
+        return chunkKey -> ChunkLevel.isBlockTicking(levels.get(chunkKey));
     }
 
     @Unique
     private final Object fabrolia$explosionLock = new Object();
 
     @Inject(method = "tick(Ljava/util/function/BooleanSupplier;)V", at = @At("HEAD"))
-    private void fabrolia$continueSavedEndArrivals(java.util.function.BooleanSupplier hasTime, CallbackInfo ci) {
+    private void fabrolia$continueSavedEndArrivals(BooleanSupplier hasTime, CallbackInfo ci) {
         if (RegionScheduler.forLevel(this.getLevel()) == null) {
-            RegionScheduler.runSuccessBodyIfHealthy(() ->
-                    com.axalotl.fabrolia.common.regions.EndArrivalSavedData.tickFallback(this.getLevel()));
+            RegionScheduler.runSuccessBodyIfHealthy(() -> EndArrivalSavedData.tickFallback(this.getLevel()));
         }
     }
 
-    /** Guards the vanilla {@code blockEvents} ObjectLinkedOpenHashSet so region workers can queue
-     *  block events concurrently with each other and the main drain. Vanilla's SET semantics
-     *  (dedup — a piston re-triggered several times in a tick queues ONE event — AND insertion
-     *  order) MUST be preserved: the old ConcurrentLinkedQueue replacement lost the dedup, so a
-     *  duplicate block event fired the piston twice → flying machines broke on themselves. */
+    /** Guards {@code blockEvents} so concurrent workers preserve vanilla's deduplicating ordered-set semantics. */
     @Unique
     final Object fabrolia$blockEventLock = new Object();
-    /** Canonical dedup spans shared, stashed and captured queues until an
-     * event is individually dequeued, as vanilla's single ordered set does. */
+    /** Canonical dedup spans shared, stashed, and captured queues until individual dequeue. */
     @Unique
-    final ObjectLinkedOpenHashSet<BlockEventData> fabrolia$pendingBlockEventIdentities =
-            new ObjectLinkedOpenHashSet<>();
+    final ObjectLinkedOpenHashSet<BlockEventData> fabrolia$pendingBlockEventIdentities = new ObjectLinkedOpenHashSet<>();
     @Unique
     private int fabrolia$lastBatchSize = 256;
     @Unique
@@ -154,18 +185,13 @@ public abstract class ServerLevelMixin extends Level implements WorldGenLevel,
     @Inject(method = "<init>", at = @At("RETURN"))
     private void init(CallbackInfo ci) {
         navigatingMobs = ConcurrentCollections.newHashSet();
-        // SnapshotList: login/logout = rare write rebuilding snapshot; broadcast =
-        // very hot lock-free iteration over the volatile snapshot array.
+        // Rare login/logout writes rebuild the snapshot; broadcasts iterate lock-free.
         players = new SnapshotList<>();
-        // Entity-target packets may resolve an EnderDragonPart on physical Main
-        // while an owning island publishes dragon teardown. Keep the exact
-        // vanilla id index linearizable; the default synchronized wrapper uses
-        // itself as the mutex for get/put/remove and its collection views.
+        // Keep the dragon-part id index linearizable across Main target packets and island teardown.
         fabrolia$dragonPartsBacking = dragonParts;
         dragonParts = Int2ObjectMaps.synchronize(dragonParts);
-        // FIX11 26.4 (owner question 11): the entity manager stamps chunks whose entities become loaded.
         ((com.axalotl.fabrolia.common.regions.NewlyTickingChunks.EntitySink)
-                ((com.axalotl.fabrolia.common.mixin.world.ServerLevelEntityManagerAccessor) this).fabrolia$entityManager())
+                ((ServerLevelEntityManagerAccessor) this).fabrolia$entityManager())
                 .fabrolia$setNewlyTickingChunks(com.axalotl.fabrolia.common.regions.NewlyTickingChunks.of(this.getLevel()));
     }
 
@@ -175,7 +201,7 @@ public abstract class ServerLevelMixin extends Level implements WorldGenLevel,
         if (this.getLevel().getServer().isSameThread()) RegionScheduler.onLevelUnload(this.getLevel());
     }
 
-    /** The loop asks for the list at every step, and a player can leave the level from another island meanwhile. */
+    /** Pin the player list once per call so concurrent cross-island departures cannot shift loop indices. */
     @ModifyExpressionValue(method = "sendParticles(Lnet/minecraft/core/particles/ParticleOptions;ZZDDDIDDDDDD"
             + "Lnet/minecraft/network/protocol/game/ClientboundLevelParticlesPacket$RandomizationType;)I",
             at = @At(value = "FIELD", opcode = Opcodes.GETFIELD,
@@ -186,49 +212,35 @@ public abstract class ServerLevelMixin extends Level implements WorldGenLevel,
         return first.get();
     }
 
-    /** The map the synchronized {@link #dragonParts} wrapper guards; read without its monitor only for emptiness. */
+    /** Backing map of synchronized {@link #dragonParts}; read unsynchronized only for the empty fast path. */
     @Unique
     private Int2ObjectMap<?> fabrolia$dragonPartsBacking;
 
     /**
-     * Lithium's entity collision query reads this collection for every moving entity, and a level almost never
-     * holds a part. An empty backing map answers the same empty list without the monitor all workers share. The
-     * size read is racy: a part added by another thread at the same instant may be missed, exactly as by a
-     * snapshot taken just before that add; any add ordered before this call is seen.
+     * Fast-path empty check avoids contending on the {@code dragonParts} monitor during collision queries
+     * when no dragon parts exist; concurrent adds still satisfy happens-before for ordered writes.
      */
     @WrapMethod(method = "dragonParts")
-    private Collection<EnderDragonPart> fabrolia$snapshotDragonParts(
-            Operation<Collection<EnderDragonPart>> original) {
+    private Collection<EnderDragonPart> fabrolia$snapshotDragonParts(Operation<Collection<EnderDragonPart>> original) {
         if (this.fabrolia$dragonPartsBacking.isEmpty()) return List.of();
         synchronized (dragonParts) {
             return List.copyOf(original.call());
         }
     }
 
-    /**
-     * Autonomous islands own their scheduled lanes; Main services only the
-     * residual native complement. Without async islands (regions off or
-     * synchronous region threading) the original scheduler runs under global
-     * authority. Both block and fluid call sites use this boundary.
-     */
-    @com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation(
+    /** Routes block and fluid scheduled ticks to async island lanes when active, else runs vanilla. */
+    @WrapOperation(
             method = "tick(Ljava/util/function/BooleanSupplier;)V",
             at = @At(value = "INVOKE",
                     target = "Lnet/minecraft/world/ticks/LevelTicks;"
                             + "tick(JILjava/util/function/BiConsumer;)V"),
             require = 2,
             allow = 2)
-    private <T> void fabrolia$islandScheduledTicks(net.minecraft.world.ticks.LevelTicks<T> instance,
-                                                long gameTime, int maxTicks,
-                                                java.util.function.BiConsumer<net.minecraft.core.BlockPos, T> ticker,
-                                                Operation<Void> original) {
-        // FIX11 26.4 step 6: Main's scheduled-tick slot of this level starts; later input changes are visible to
-        // the scheduled ticks from the next tick (NewlyTickingChunks).
+    private <T> void fabrolia$islandScheduledTicks(LevelTicks<T> instance, long gameTime, int maxTicks,
+                                                   BiConsumer<BlockPos, T> ticker, Operation<Void> original) {
         com.axalotl.fabrolia.common.regions.NewlyTickingChunks.atSchedSlot(this.getLevel());
         RegionScheduler.runSuccessBodyIfHealthy(() -> {
-            if (com.axalotl.fabrolia.common.regions.IslandScheduledTicks
-                    .slotPartitionedAsync(
-                            instance, this.getLevel(), gameTime, maxTicks, ticker)) {
+            if (IslandScheduledTicks.slotPartitionedAsync(instance, this.getLevel(), gameTime, maxTicks, ticker)) {
                 return;
             }
             original.call(instance, gameTime, maxTicks, ticker);
@@ -379,11 +391,10 @@ public abstract class ServerLevelMixin extends Level implements WorldGenLevel,
         // Vanilla's pre-body isRemoved gate would otherwise dismount a rider
         // hidden by this same source frame's temporary departure visibility.
         if (vehicle.getRemovalReason() == null && entity.getRemovalReason() == null
-                && (com.axalotl.fabrolia.common.regions.NetherPortalTransfers.isSourceMutationBlocked(vehicle)
-                || com.axalotl.fabrolia.common.regions.NetherPortalTransfers.isSourceMutationBlocked(entity))) return;
+                && (NetherPortalTransfers.isSourceMutationBlocked(vehicle)
+                || NetherPortalTransfers.isSourceMutationBlocked(entity))) return;
         if (RegionScheduler.deferUnclaimedCopperPassenger(vehicle, entity)) return;
-        // A subtree with a player this region worker does not own (attached by the
-        // vehicle's own tick after the root visit chose this lane) ticks on Main.
+        // Subtree carrying a player not owned by this worker ticks on Main.
         if (RegionScheduler.deferForeignPlayerPassenger(vehicle, entity)) return;
         ParallelProcessor.TickGuard guard = (ParallelProcessor.TickGuard) entity;
         if (!guard.fabrolia$tryBeginTick()) return;
@@ -405,10 +416,8 @@ public abstract class ServerLevelMixin extends Level implements WorldGenLevel,
     }
 
     /**
-     * tickPassenger has removal/vehicle gates before its actual body. Stamp only at the
-     * exact commonTick invoke (26.3's tick head: invulnerability, old pos/rot, tickCount),
-     * not at wrapper HEAD, or an early return would suppress a later legitimate
-     * standalone consumer in the same global phase.
+     * tickPassenger has removal/vehicle gates before its actual body; stamp only at {@code commonTick}
+     * so early returns do not suppress a later standalone consumer in the same phase.
      */
     @WrapOperation(
             method = "tickPassenger(Lnet/minecraft/world/entity/Entity;Lnet/minecraft/world/entity/Entity;)V",
@@ -416,21 +425,14 @@ public abstract class ServerLevelMixin extends Level implements WorldGenLevel,
                     target = "Lnet/minecraft/world/entity/Entity;commonTick()V"),
             require = 1)
     private void fabrolia$stampPassengerBody(Entity entity, Operation<Void> original) {
-        // The passenger's real tick: re-open its per-tick function pass here,
-        // after vanilla's removed/vehicle/tick-list gates.
-        com.axalotl.fabrolia.common.regions.IslandFunctionHead.entityTicked(
-                (com.axalotl.fabrolia.common.regions.FunctionPassMark) entity);
+        IslandFunctionHead.entityTicked((FunctionPassMark) entity);
         if (entity instanceof ServerPlayer player) {
-            com.axalotl.fabrolia.common.regions.AsyncIslandPlayerTicks.noteMainEntityBody(player);
+            AsyncIslandPlayerTicks.noteMainEntityBody(player);
         }
         original.call(entity);
     }
 
-    /**
-     * Exact vanilla ordinal seam of the canonical EntityTickList pass. Every lambda
-     * gate, checkDespawn call, profiler section and vehicle decision has already run
-     * on physical main.
-     */
+    /** Admits each canonical EntityTickList guardEntityTick body against a peer fatal. */
     @WrapOperation(
             method = "lambda$tick$0(Lnet/minecraft/world/TickRateManager;"
                     + "Lnet/minecraft/util/profiling/ProfilerFiller;"
@@ -442,192 +444,125 @@ public abstract class ServerLevelMixin extends Level implements WorldGenLevel,
                     ordinal = 0),
             require = 1,
             allow = 1)
-    private void fabrolia$exactOrdinalPlayerBody(
-            ServerLevel level, Consumer<Entity> ticker, Entity entity,
-            Operation<Void> original) {
-        // A fresh body permit prevents a peer W from being followed by this
-        // vanilla guard body at its canonical ordinal.
-        RegionScheduler.runSuccessBodyIfHealthy(
-                () -> original.call(level, ticker, entity));
+    private void fabrolia$exactOrdinalPlayerBody(ServerLevel level, Consumer<Entity> ticker, Entity entity,
+                                                 Operation<Void> original) {
+        RegionScheduler.runSuccessBodyIfHealthy(() -> original.call(level, ticker, entity));
     }
 
     @WrapOperation(method = "tick(Ljava/util/function/BooleanSupplier;)V",
             at = @At(value = "INVOKE",
-                    target = "Lnet/minecraft/world/attribute/EnvironmentAttributeSystem;"
-                            + "invalidateTickCache()V"),
-            require = 1,
-            allow = 1)
-    private void fabrolia$admitEnvironmentTickCacheInvalidation(
-            net.minecraft.world.attribute.EnvironmentAttributeSystem instance,
-            Operation<Void> original) {
+                    target = "Lnet/minecraft/world/attribute/EnvironmentAttributeSystem;invalidateTickCache()V"),
+            require = 1, allow = 1)
+    private void fabrolia$admitEnvironmentTickCacheInvalidation(EnvironmentAttributeSystem instance,
+                                                                Operation<Void> original) {
+        RegionScheduler.runSuccessBodyIfHealthy(() -> original.call(instance));
+    }
+
+    @WrapOperation(method = "tick(Ljava/util/function/BooleanSupplier;)V",
+            at = @At(value = "INVOKE", target = "Lnet/minecraft/world/level/border/WorldBorder;tick()V"),
+            require = 1, allow = 1)
+    private void fabrolia$admitWorldBorderTick(WorldBorder instance, Operation<Void> original) {
+        RegionScheduler.runSuccessBodyIfHealthy(() -> original.call(instance));
+    }
+
+    @WrapOperation(method = "tick(Ljava/util/function/BooleanSupplier;)V",
+            at = @At(value = "INVOKE", target = "Lnet/minecraft/server/level/ServerLevel;advanceWeatherCycle()V"),
+            require = 1, allow = 1)
+    private void fabrolia$admitWeatherTick(ServerLevel instance, Operation<Void> original) {
+        RegionScheduler.runSuccessBodyIfHealthy(() -> original.call(instance));
+    }
+
+    // Sleep clock advance is admitted by the platform modules' ServerLevelSleepClockMixin (NeoForge patches it out of
+    // tick).
+
+    @WrapOperation(method = "tick(Ljava/util/function/BooleanSupplier;)V",
+            at = @At(value = "INVOKE", target = "Lnet/minecraft/server/level/ServerLevel;wakeUpAllPlayers()V"),
+            require = 1, allow = 1)
+    private void fabrolia$admitWakePlayers(ServerLevel instance, Operation<Void> original) {
+        RegionScheduler.runSuccessBodyIfHealthy(() -> original.call(instance));
+    }
+
+    @WrapOperation(method = "tick(Ljava/util/function/BooleanSupplier;)V",
+            at = @At(value = "INVOKE", target = "Lnet/minecraft/server/level/ServerLevel;resetWeatherCycle()V"),
+            require = 1, allow = 1)
+    private void fabrolia$admitWeatherReset(ServerLevel instance, Operation<Void> original) {
+        RegionScheduler.runSuccessBodyIfHealthy(() -> original.call(instance));
+    }
+
+    @WrapOperation(method = "tick(Ljava/util/function/BooleanSupplier;)V",
+            at = @At(value = "INVOKE", target = "Lnet/minecraft/server/level/ServerLevel;updateSkyBrightness()V"),
+            require = 1, allow = 1)
+    private void fabrolia$admitSkyBrightnessUpdate(ServerLevel instance, Operation<Void> original) {
+        RegionScheduler.runSuccessBodyIfHealthy(() -> original.call(instance));
+    }
+
+    @WrapOperation(method = "tick(Ljava/util/function/BooleanSupplier;)V",
+            at = @At(value = "INVOKE", target = "Lnet/minecraft/server/level/ServerLevel;tickTime()V"),
+            require = 1, allow = 1)
+    private void fabrolia$admitLevelTimeTick(ServerLevel instance, Operation<Void> original) {
         RegionScheduler.runSuccessBodyIfHealthy(() -> original.call(instance));
     }
 
     @WrapOperation(method = "tick(Ljava/util/function/BooleanSupplier;)V",
             at = @At(value = "INVOKE",
-                    target = "Lnet/minecraft/world/level/border/WorldBorder;tick()V"),
-            require = 1,
-            allow = 1)
-    private void fabrolia$admitWorldBorderTick(
-            net.minecraft.world.level.border.WorldBorder instance,
-            Operation<Void> original) {
+                    target = "Lnet/minecraft/world/entity/raid/Raids;tick(Lnet/minecraft/server/level/ServerLevel;)V"),
+            require = 1, allow = 1)
+    private void fabrolia$admitRaidCollectionTick(Raids instance, ServerLevel level, Operation<Void> original) {
+        RegionScheduler.runSuccessBodyIfHealthy(() -> original.call(instance, level));
+    }
+
+    @WrapOperation(method = "tick(Ljava/util/function/BooleanSupplier;)V",
+            at = @At(value = "INVOKE",
+                    target = "Lnet/minecraft/server/level/ServerChunkCache;tick(Ljava/util/function/BooleanSupplier;Z)V"),
+            require = 1, allow = 1)
+    private void fabrolia$admitChunkSourceTick(ServerChunkCache instance, BooleanSupplier haveTime,
+                                               boolean tickChunks, Operation<Void> original) {
+        RegionScheduler.runSuccessBodyIfHealthy(() -> original.call(instance, haveTime, tickChunks));
+    }
+
+    @WrapOperation(method = "tick(Ljava/util/function/BooleanSupplier;)V",
+            at = @At(value = "INVOKE", target = "Lnet/minecraft/server/level/ServerLevel;resetEmptyTime()V"),
+            require = 1, allow = 1)
+    private void fabrolia$admitEmptyTimeReset(ServerLevel instance, Operation<Void> original) {
         RegionScheduler.runSuccessBodyIfHealthy(() -> original.call(instance));
     }
 
     @WrapOperation(method = "tick(Ljava/util/function/BooleanSupplier;)V",
-            at = @At(value = "INVOKE",
-                    target = "Lnet/minecraft/server/level/ServerLevel;advanceWeatherCycle()V"),
-            require = 1,
-            allow = 1)
-    private void fabrolia$admitWeatherTick(
-            ServerLevel instance, Operation<Void> original) {
-        RegionScheduler.runSuccessBodyIfHealthy(() -> original.call(instance));
-    }
-
-    // The sleep clock advance (vanilla moveToTimeMarker; NeoForge's
-    // ClockAdjustment.apply) is admitted by the platform modules'
-    // ServerLevelSleepClockMixin: NeoForge patches that call out of tick.
-
-    @WrapOperation(method = "tick(Ljava/util/function/BooleanSupplier;)V",
-            at = @At(value = "INVOKE",
-                    target = "Lnet/minecraft/server/level/ServerLevel;wakeUpAllPlayers()V"),
-            require = 1,
-            allow = 1)
-    private void fabrolia$admitWakePlayers(
-            ServerLevel instance, Operation<Void> original) {
-        RegionScheduler.runSuccessBodyIfHealthy(() -> original.call(instance));
-    }
-
-    @WrapOperation(method = "tick(Ljava/util/function/BooleanSupplier;)V",
-            at = @At(value = "INVOKE",
-                    target = "Lnet/minecraft/server/level/ServerLevel;resetWeatherCycle()V"),
-            require = 1,
-            allow = 1)
-    private void fabrolia$admitWeatherReset(
-            ServerLevel instance, Operation<Void> original) {
-        RegionScheduler.runSuccessBodyIfHealthy(() -> original.call(instance));
-    }
-
-    @WrapOperation(method = "tick(Ljava/util/function/BooleanSupplier;)V",
-            at = @At(value = "INVOKE",
-                    target = "Lnet/minecraft/server/level/ServerLevel;updateSkyBrightness()V"),
-            require = 1,
-            allow = 1)
-    private void fabrolia$admitSkyBrightnessUpdate(
-            ServerLevel instance, Operation<Void> original) {
-        RegionScheduler.runSuccessBodyIfHealthy(() -> original.call(instance));
-    }
-
-    @WrapOperation(method = "tick(Ljava/util/function/BooleanSupplier;)V",
-            at = @At(value = "INVOKE",
-                    target = "Lnet/minecraft/server/level/ServerLevel;tickTime()V"),
-            require = 1,
-            allow = 1)
-    private void fabrolia$admitLevelTimeTick(
-            ServerLevel instance, Operation<Void> original) {
-        RegionScheduler.runSuccessBodyIfHealthy(() -> original.call(instance));
-    }
-
-    @WrapOperation(method = "tick(Ljava/util/function/BooleanSupplier;)V",
-            at = @At(value = "INVOKE",
-                    target = "Lnet/minecraft/world/entity/raid/Raids;"
-                            + "tick(Lnet/minecraft/server/level/ServerLevel;)V"),
-            require = 1,
-            allow = 1)
-    private void fabrolia$admitRaidCollectionTick(
-            net.minecraft.world.entity.raid.Raids instance, ServerLevel level,
-            Operation<Void> original) {
-        RegionScheduler.runSuccessBodyIfHealthy(
-                () -> original.call(instance, level));
-    }
-
-    @WrapOperation(method = "tick(Ljava/util/function/BooleanSupplier;)V",
-            at = @At(value = "INVOKE",
-                    target = "Lnet/minecraft/server/level/ServerChunkCache;"
-                            + "tick(Ljava/util/function/BooleanSupplier;Z)V"),
-            require = 1,
-            allow = 1)
-    private void fabrolia$admitChunkSourceTick(
-            ServerChunkCache instance, java.util.function.BooleanSupplier haveTime,
-            boolean tickChunks, Operation<Void> original) {
-        RegionScheduler.runSuccessBodyIfHealthy(
-                () -> original.call(instance, haveTime, tickChunks));
-    }
-
-    @WrapOperation(method = "tick(Ljava/util/function/BooleanSupplier;)V",
-            at = @At(value = "INVOKE",
-                    target = "Lnet/minecraft/server/level/ServerLevel;resetEmptyTime()V"),
-            require = 1,
-            allow = 1)
-    private void fabrolia$admitEmptyTimeReset(
-            ServerLevel instance, Operation<Void> original) {
-        RegionScheduler.runSuccessBodyIfHealthy(() -> original.call(instance));
-    }
-
-    @WrapOperation(method = "tick(Ljava/util/function/BooleanSupplier;)V",
-            at = @At(value = "FIELD",
-                    target = "Lnet/minecraft/server/level/ServerLevel;emptyTime:I",
+            at = @At(value = "FIELD", target = "Lnet/minecraft/server/level/ServerLevel;emptyTime:I",
                     opcode = Opcodes.PUTFIELD),
-            require = 1,
-            allow = 1)
-    private void fabrolia$admitEmptyTimeIncrement(
-            ServerLevel instance, int value, Operation<Void> original) {
-        // Vanilla has already calculated old emptyTime + 1, but no state was
-        // changed yet. Linearize the sole PUTFIELD against W instead of
-        // retaining a permit across the level's later exact-pause boundary.
-        RegionScheduler.runSuccessBodyIfHealthy(
-                () -> original.call(instance, value));
+            require = 1, allow = 1)
+    private void fabrolia$admitEmptyTimeIncrement(ServerLevel instance, int value, Operation<Void> original) {
+        // Linearize the sole PUTFIELD against W rather than holding a permit across the later pause boundary.
+        RegionScheduler.runSuccessBodyIfHealthy(() -> original.call(instance, value));
     }
 
     @WrapOperation(method = "tick(Ljava/util/function/BooleanSupplier;)V",
-            at = @At(value = "INVOKE",
-                    target = "Lnet/minecraft/world/level/dimension/end/"
-                            + "EnderDragonFight;tick()V"),
-            require = 1,
-            allow = 1)
-    private void fabrolia$admitEnderDragonFightTick(
-            EnderDragonFight instance, Operation<Void> original) {
+            at = @At(value = "INVOKE", target = "Lnet/minecraft/world/level/dimension/end/EnderDragonFight;tick()V"),
+            require = 1, allow = 1)
+    private void fabrolia$admitEnderDragonFightTick(EnderDragonFight instance, Operation<Void> original) {
+        RegionScheduler.runSuccessBodyIfHealthy(() -> original.call(instance));
+    }
+
+    @WrapOperation(method = "tick(Ljava/util/function/BooleanSupplier;)V",
+            at = @At(value = "INVOKE", target = "Lnet/minecraft/server/level/ServerLevel;tickBlockEntities()V"),
+            require = 1, allow = 1)
+    private void fabrolia$admitBlockEntityTick(ServerLevel instance, Operation<Void> original) {
         RegionScheduler.runSuccessBodyIfHealthy(() -> original.call(instance));
     }
 
     @WrapOperation(method = "tick(Ljava/util/function/BooleanSupplier;)V",
             at = @At(value = "INVOKE",
-                    target = "Lnet/minecraft/server/level/ServerLevel;tickBlockEntities()V"),
-            require = 1,
-            allow = 1)
-    private void fabrolia$admitBlockEntityTick(
-            ServerLevel instance, Operation<Void> original) {
+                    target = "Lnet/minecraft/world/level/entity/PersistentEntitySectionManager;tick()V"),
+            require = 1, allow = 1)
+    private void fabrolia$admitEntityManagerTick(PersistentEntitySectionManager<?> instance, Operation<Void> original) {
         RegionScheduler.runSuccessBodyIfHealthy(() -> original.call(instance));
     }
 
+    /** Admits level-tail entity tracking sends and flushes frozen island trackers first when server is frozen. */
     @WrapOperation(method = "tick(Ljava/util/function/BooleanSupplier;)V",
-            at = @At(value = "INVOKE",
-                    target = "Lnet/minecraft/world/level/entity/"
-                            + "PersistentEntitySectionManager;tick()V"),
-            require = 1,
-            allow = 1)
-    private void fabrolia$admitEntityManagerTick(
-            net.minecraft.world.level.entity.PersistentEntitySectionManager<?> instance,
-            Operation<Void> original) {
-        RegionScheduler.runSuccessBodyIfHealthy(() -> original.call(instance));
-    }
-
-    /**
-     * 26.4 moved {@code ServerEntity.sendChanges} out of {@code ChunkMap.tick}
-     * (admitted with the chunk-source tick, {@code ServerChunkCacheMixin
-     * .fabrolia$trackerOnMain}) into this level-tail call after entity
-     * management. Admit it like every other level stage: no Main entity
-     * publication after a fatal has won. Routing per tracker is unchanged
-     * ({@code ServerEntityIslandTrackingMixin}). On a frozen server Main first
-     * runs the tail flush of the islands, whose units run no body.
-     */
-    @WrapOperation(method = "tick(Ljava/util/function/BooleanSupplier;)V",
-            at = @At(value = "INVOKE",
-                    target = "Lnet/minecraft/server/level/ChunkMap;sendEntityChanges()V"),
-            require = 1,
-            allow = 1)
-    private void fabrolia$admitEntityTrackingSend(
-            net.minecraft.server.level.ChunkMap instance, Operation<Void> original) {
+            at = @At(value = "INVOKE", target = "Lnet/minecraft/server/level/ChunkMap;sendEntityChanges()V"),
+            require = 1, allow = 1)
+    private void fabrolia$admitEntityTrackingSend(ChunkMap instance, Operation<Void> original) {
         RegionScheduler.runSuccessBodyIfHealthy(() -> {
             RegionizedServer runtime = RegionScheduler.forLevel((ServerLevel) (Object) this);
             if (runtime != null) runtime.publishFrozenIslandTracking();
@@ -637,48 +572,36 @@ public abstract class ServerLevelMixin extends Level implements WorldGenLevel,
 
     @WrapOperation(method = "tick(Ljava/util/function/BooleanSupplier;)V",
             at = @At(value = "INVOKE",
-                    target = "Lnet/minecraft/world/level/redstone/"
-                            + "CollectingNeighborUpdater;"
+                    target = "Lnet/minecraft/world/level/redstone/CollectingNeighborUpdater;"
                             + "setDebugListener(Ljava/util/function/Consumer;)V"),
-            require = 2,
-            allow = 2)
-    private void fabrolia$admitNeighborDebugListener(
-            net.minecraft.world.level.redstone.CollectingNeighborUpdater instance,
-            java.util.function.Consumer<?> listener, Operation<Void> original) {
-        RegionScheduler.runSuccessBodyIfHealthy(
-                () -> original.call(instance, listener));
+            require = 2, allow = 2)
+    private void fabrolia$admitNeighborDebugListener(CollectingNeighborUpdater instance, Consumer<?> listener,
+                                                     Operation<Void> original) {
+        RegionScheduler.runSuccessBodyIfHealthy(() -> original.call(instance, listener));
     }
 
     @WrapOperation(method = "tick(Ljava/util/function/BooleanSupplier;)V",
             at = @At(value = "INVOKE",
                     target = "Lnet/minecraft/util/debug/LevelDebugSynchronizers;"
                             + "tick(Lnet/minecraft/util/debug/ServerDebugSubscribers;)V"),
-            require = 1,
-            allow = 1)
-    private void fabrolia$admitLevelDebugSynchronizersTick(
-            net.minecraft.util.debug.LevelDebugSynchronizers instance,
-            net.minecraft.util.debug.ServerDebugSubscribers subscribers,
-            Operation<Void> original) {
-        if (((com.axalotl.fabrolia.common.regions.DebugSynchronizersAccess) instance)
-                .fabrolia$readsWorldNext(subscribers)) {
-            // An operator looks at mobs or blocks through a debug renderer: one fence per tick of this level.
-            com.axalotl.fabrolia.common.regions.AsyncIslandPlayerTicks.runFencedMainMutation(
+            require = 1, allow = 1)
+    private void fabrolia$admitLevelDebugSynchronizersTick(LevelDebugSynchronizers instance,
+                                                           ServerDebugSubscribers subscribers,
+                                                           Operation<Void> original) {
+        if (((DebugSynchronizersAccess) instance).fabrolia$readsWorldNext(subscribers)) {
+            AsyncIslandPlayerTicks.runFencedMainMutation(
                     "debug renderers", () -> original.call(instance, subscribers));
             return;
         }
-        RegionScheduler.runSuccessBodyIfHealthy(
-                () -> original.call(instance, subscribers));
+        RegionScheduler.runSuccessBodyIfHealthy(() -> original.call(instance, subscribers));
     }
 
     /** Whole-level W-vs-entry cut around vanilla's ServerLevel.tick. */
     @WrapMethod(method = "tick(Ljava/util/function/BooleanSupplier;)V")
-    private void fabrolia$exactPlayerLevelTurn(java.util.function.BooleanSupplier hasTimeLeft,
-                                               Operation<Void> original) {
+    private void fabrolia$exactPlayerLevelTurn(BooleanSupplier hasTimeLeft, Operation<Void> original) {
         Throwable failure = null;
         try {
-            // Logical entry is selected under the global W lock, but no external
-            // permit survives this cut: the level body later requests pool fixed
-            // points and must never wait on its own level body.
+            // Check W without retaining an external permit across the body (the body awaits pool fixed points).
             RegionScheduler.commitSuccessIfHealthy(() -> {});
             original.call(hasTimeLeft);
         } catch (Throwable thrown) {
@@ -695,7 +618,6 @@ public abstract class ServerLevelMixin extends Level implements WorldGenLevel,
         if (failure != null) FailStops.<RuntimeException>rethrow(failure);
     }
 
-
     @WrapOperation(method = "tick(Ljava/util/function/BooleanSupplier;)V",
             at = @At(value = "INVOKE",
                     target = "Lnet/minecraft/world/level/entity/EntityTickList;forEach(Ljava/util/function/Consumer;)V",
@@ -708,72 +630,34 @@ public abstract class ServerLevelMixin extends Level implements WorldGenLevel,
         ServerLevel self = this.getLevel();
         long batchStart = System.nanoTime();
 
-
-        // Join deferred global chunk work before the canonical Main entity
-        // snapshot. Island coordinators perform their own queue join and
-        // finite linked-list entity pass. The existing per-entity worker gates
-        // and Main compatibility lane remain part of each island pass.
         if (!FabroliaConfig.disabled && FabroliaConfig.enableRegionThreading && RegionScheduler.isActive()) {
-            // Entity tasks land in each region's queue AFTER its spawn and random-tick
-            // tasks (chunk phase submitted them first) — per-region FIFO gives every
-            // area vanilla's spawn → random ticks → entities order; this single barrier
-            // covers all three phases at once.
-            // Dispatch arms deferred global spawn/random work before its queue cut;
-            // join the group AND those chunk receipts before the vanilla entity list.
+            // Per-region FIFO preserves vanilla's spawn -> random ticks -> entities order; join global pre-entity work
+            // first.
             var rsLease = RegionScheduler.forLevel(self);
             if (rsLease != null) {
-                com.axalotl.fabrolia.common.regions.CrossDimArrivals.rearmPendingLeases(rsLease);
+                CrossDimArrivals.rearmPendingLeases(rsLease);
             }
-            java.util.concurrent.atomic.AtomicReference<CompletableFuture<Void>> regionAllRef =
-                    new java.util.concurrent.atomic.AtomicReference<>();
+            AtomicReference<CompletableFuture<Void>> regionAllRef = new AtomicReference<>();
             RegionScheduler.runSuccessBodyIfHealthy(() -> regionAllRef.set(
                     RegionScheduler.dispatchPreEntityWork(self)));
-            CompletableFuture<Void> regionAll = java.util.Objects.requireNonNull(
+            CompletableFuture<Void> regionAll = Objects.requireNonNull(
                     regionAllRef.get(), "region dispatch did not publish its barrier");
             rsLease.joinGlobalPreEntityWork(regionAll);
-            // Ordinary region producers are now quiescent. In async mode islands
-            // chain ahead of Main and keep publishing: Main services the islands
-            // that are idle now and leaves the rest queued for its next barrier
-            // pump instead of parking behind a unit that ends anyway.
+            // Service idle islands' MAIN_SYNC work without parking behind running async units.
             RegionScheduler.drainReadyMainSyncTicks();
-            // Older accepted Main bodies have settled before this finite
-            // Vanilla snapshot; island coordinators consume their own cuts.
             rsLease.tickGlobalEntitiesInVanillaOrder(consumer);
-            // Cross-region effects the workers deferred (writes / neighbour updates that
-            // left their claimed region) — in sync mode every region is quiescent
-            // here, so the replay on main completes boundary-crossing redstone within
-            // this tick, single-threaded and safe (CrossRegionGuard). In async mode
-            // only the global timeline's queue is drained here; island queues are
-            // replayed by their unit coordinators or, at a topology rebuild, by
-            // RegionizedServer#replayIslandOpsUnderQuiesce while Main holds all claims.
             var rsDefer = RegionScheduler.forLevel(self);
             if (rsDefer != null) {
-                // A2 async islands: island-domain deferrals were already replayed
-                // inside each unit (coordinator, post-barrier); this drains only
-                // the GLOBAL timeline's queue — identical to pre-A2 in sync mode.
+                // Replay global-timeline cross-region deferrals (island deferrals run inside their own units).
                 RegionScheduler.runSuccessBodyIfHealthy(rsDefer::drainDeferredCrossRegion);
-                // A8: same-tick completion window for routed commands — units
-                // that reached their command quickly get their result THIS
-                // tick (bounded fence attempt; head batch next tick is the
-                // fallback), so a routed repeating block costs ~1ms of unit
-                // time instead of a whole tick.
-                if (rsDefer.asyncActive
-                        && com.axalotl.fabrolia.common.regions.IslandCommands.hasRoutedPending()) {
-                    RegionScheduler.runSuccessBodyIfHealthy(
-                            () -> com.axalotl.fabrolia.common.regions.IslandCommands
-                                    .drainRoutedBatch());
+                // Bounded same-tick drain window for routed island commands.
+                if (rsDefer.asyncActive && IslandCommands.hasRoutedPending()) {
+                    RegionScheduler.runSuccessBodyIfHealthy(() -> IslandCommands.drainRoutedBatch());
                 }
             }
-            // Tail entries queued just before the last region task completed.
-            // Main holds no claim and the global lane is done. MAIN_SYNC work of
-            // busy islands does not wait here: it raises a service request and is
-            // served at the next safe point (post-tick boundary, level head).
-            // Only overdue tracker publications may wait, bounded by the island's
-            // running unit; the rest waits for the next pump.
             RegionScheduler.drainOverdueMainSyncTicks();
             RegionScheduler.drainOverdueMainTracking();
-            RegionScheduler.runSuccessBodyIfHealthy(
-                    () -> ParallelProcessor.onEntityTickBatchEnd(batchStart));
+            RegionScheduler.runSuccessBodyIfHealthy(() -> ParallelProcessor.onEntityTickBatchEnd(batchStart));
             return;
         }
 
@@ -1031,33 +915,19 @@ public abstract class ServerLevelMixin extends Level implements WorldGenLevel,
         return fabrolia$pendingBlockEventIdentities;
     }
 
-    /**
-     * A2 increment 3 — with async islands live, the block-event slot processes
-     * only GLOBAL-domain events here; island-owned events are stashed (in
-     * queue order, under the same lock) and executed by their island's unit
-     * coordinator before its entity phase — vanilla's island-relative order.
-     * Async off: vanilla body (with the lock redirects below) runs unchanged.
-     */
+    /** With async islands live, processes only GLOBAL events here; island-owned
+     * events are stashed in queue order for their island coordinator. */
     @WrapMethod(method = "runBlockEvents")
     private void fabrolia$islandBlockEvents(Operation<Void> original) {
-        if (!com.axalotl.fabrolia.common.regions.IslandBlockEvents
-                .runPartitioned(this.getLevel())) {
+        if (!IslandBlockEvents.runPartitioned(this.getLevel())) {
             RegionScheduler.runSuccessBodyIfHealthy(() -> original.call());
         }
     }
 
-    /**
-     * SavedData encode quiesce (2026-08-13, island raid ticks): vanilla's
-     * save path runs {@code saveLevelData} (SavedDataStorage encode of Raids
-     * & co) BEFORE {@code chunkSource.save} — i.e. before the
-     * ServerChunkCacheMixin quiesce. With island-dispatched raid ticks a
-     * worker may be mutating {@code Raid} state exactly while the encode
-     * reads it. Quiesce this level's islands around the WHOLE save; the
-     * nested chunk-save quiesce then no-ops through mainHoldsAllClaims.
-     * No-op when async is off (claims always free).
-     */
+    /** Quiesce this level's islands around the whole save: saveLevelData encodes
+     * SavedData (Raids etc.) before chunkSource.save runs its own quiesce. */
     @WrapMethod(method = "save")
-    private void fabrolia$quiesceIslandsForLevelSave(net.minecraft.util.ProgressListener listener,
+    private void fabrolia$quiesceIslandsForLevelSave(ProgressListener listener,
                                                      boolean flush, boolean skipSave,
                                                      Operation<Void> original) {
         if (IslandMainCall.inIslandTick()) {
@@ -1065,30 +935,21 @@ public abstract class ServerLevelMixin extends Level implements WorldGenLevel,
                     () -> this.fabrolia$quiesceIslandsForLevelSave(listener, flush, skipSave, original));
             return;
         }
-        net.minecraft.server.level.ServerLevel selfLevel = (net.minecraft.server.level.ServerLevel) (Object) this;
-        if (com.axalotl.fabrolia.common.regions.ForeignThreadHandoff.isForeign(selfLevel.getServer())) {
-            // A mod's own thread: the level quiesce and its routed-batch pump are the server thread's.
-            com.axalotl.fabrolia.common.regions.ForeignThreadHandoff.runOnMain(selfLevel.getServer(),
+        ServerLevel selfLevel = (ServerLevel) (Object) this;
+        if (ForeignThreadHandoff.isForeign(selfLevel.getServer())) {
+            ForeignThreadHandoff.runOnMain(selfLevel.getServer(),
                     "ServerLevel.save", () -> selfLevel.save(listener, flush, skipSave));
             return;
         }
         // A save listener of another mod may throw: /save-all reports that as a failed command.
-        com.axalotl.fabrolia.common.regions.VanillaOutcome<Void> outcome =
-                new com.axalotl.fabrolia.common.regions.VanillaOutcome<>();
-        com.axalotl.fabrolia.common.regions.RegionizedServer rsq =
-                com.axalotl.fabrolia.common.regions.RegionScheduler.forLevel(this.getLevel());
-        if (rsq == null || !rsq.asyncActive
-                || rsq.currentThreadHoldsAllClaims()) {
-            // This is still the real vanilla save body. Another level may own
-            // the live worker generation even when this level has no claims to
-            // take, so bypassing the quiesce must not bypass W-vs-body entry.
+        VanillaOutcome<Void> outcome = new VanillaOutcome<>();
+        RegionizedServer rsq = RegionScheduler.forLevel(this.getLevel());
+        if (rsq == null || !rsq.asyncActive || rsq.currentThreadHoldsAllClaims()) {
+            // Bypassing the quiesce must still take the W-vs-body cut for another level's generation.
             RegionScheduler.runSuccessBodyIfHealthy(() -> {
-                com.axalotl.fabrolia.common.regions.RegionTickingAccess chunkMap =
-                        (com.axalotl.fabrolia.common.regions.RegionTickingAccess)
-                                (Object) this.chunkSource.chunkMap;
+                RegionTickingAccess chunkMap = (RegionTickingAccess) (Object) this.chunkSource.chunkMap;
                 chunkMap.fabrolia$flushDeferredOwnerUnloads();
-                if (!skipSave) com.axalotl.fabrolia.common.regions.EndArrivalSavedData
-                        .beforeLevelSave(this.getLevel());
+                if (!skipSave) EndArrivalSavedData.beforeLevelSave(this.getLevel());
                 outcome.run(() -> original.call(listener, flush, skipSave));
                 chunkMap.fabrolia$flushDeferredOwnerUnloads();
             });
@@ -1098,22 +959,14 @@ public abstract class ServerLevelMixin extends Level implements WorldGenLevel,
         boolean took = rsq.quiesceAllIslands();
         Throwable failure = null;
         try {
-            // Claims cover both accepted unload continuations and the vanilla
-            // level save. Flush before the save, then close work whose save
-            // futures became ready inside the successful vanilla body.
             RegionScheduler.runSuccessBodyIfHealthy(() -> {
-                com.axalotl.fabrolia.common.regions.RegionTickingAccess chunkMap =
-                        (com.axalotl.fabrolia.common.regions.RegionTickingAccess)
-                                (Object) this.chunkSource.chunkMap;
+                RegionTickingAccess chunkMap = (RegionTickingAccess) (Object) this.chunkSource.chunkMap;
                 chunkMap.fabrolia$flushDeferredOwnerUnloads();
-                if (!skipSave) com.axalotl.fabrolia.common.regions.EndArrivalSavedData
-                        .beforeLevelSave(this.getLevel());
+                if (!skipSave) EndArrivalSavedData.beforeLevelSave(this.getLevel());
                 outcome.run(() -> original.call(listener, flush, skipSave));
                 chunkMap.fabrolia$flushDeferredOwnerUnloads();
             });
         } catch (Throwable primary) {
-            // Select the exact generation W before mandatory claim release.
-            // Cleanup may add diagnostics, but can never replace this winner.
             failure = RegionScheduler.publishFatalAndSelectWinner(primary);
         }
         if (took) {
@@ -1122,32 +975,26 @@ public abstract class ServerLevelMixin extends Level implements WorldGenLevel,
         if (failure == null) {
             try {
                 // Claim release is cleanup, not permission to report success.
-                // A peer W selected during it forbids the normal return.
                 RegionScheduler.commitSuccessIfHealthy(() -> {});
             } catch (Throwable peerFailure) {
                 failure = RegionScheduler.publishFatalAndSelectWinner(peerFailure);
             }
         }
         if (failure != null) {
-            FailStops.<RuntimeException>rethrow(
-                    RegionScheduler.publishFatalAndSelectWinner(failure));
+            FailStops.<RuntimeException>rethrow(RegionScheduler.publishFatalAndSelectWinner(failure));
         }
         outcome.get();
     }
 
-    // Native and island drains share one admitted-identity set. A queue
-    // transfer retains identity; only one-event dequeue releases it. Callback
-    // bodies run outside the short queue lock, preserving vanilla recursion.
+    // Native and island drains share one admitted-identity set; callbacks run outside the lock.
     @Redirect(method = "blockEvent", at = @At(value = "INVOKE", target = "Lit/unimi/dsi/fastutil/objects/ObjectLinkedOpenHashSet;add(Ljava/lang/Object;)Z", remap = false))
     private boolean overwriteQueueAdd(ObjectLinkedOpenHashSet<BlockEventData> set, Object object) {
-        return com.axalotl.fabrolia.common.regions.IslandBlockEvents.enqueue(
-                this.getLevel(), (BlockEventData) object);
+        return IslandBlockEvents.enqueue(this.getLevel(), (BlockEventData) object);
     }
 
     @Redirect(method = "clearBlockEvents", at = @At(value = "INVOKE", target = "Lit/unimi/dsi/fastutil/objects/ObjectLinkedOpenHashSet;removeIf(Ljava/util/function/Predicate;)Z", remap = false))
     private boolean overwriteQueueRemoveIf(ObjectLinkedOpenHashSet<BlockEventData> set, Predicate<BlockEventData> filter) {
-        return com.axalotl.fabrolia.common.regions.IslandBlockEvents.clearBlockEvents(
-                this.getLevel(), filter);
+        return IslandBlockEvents.clearBlockEvents(this.getLevel(), filter);
     }
 
     @Redirect(method = "runBlockEvents", at = @At(value = "INVOKE", target = "Lit/unimi/dsi/fastutil/objects/ObjectLinkedOpenHashSet;isEmpty()Z", remap = false))
@@ -1159,53 +1006,35 @@ public abstract class ServerLevelMixin extends Level implements WorldGenLevel,
 
     @Redirect(method = "runBlockEvents", at = @At(value = "INVOKE", target = "Lit/unimi/dsi/fastutil/objects/ObjectLinkedOpenHashSet;removeFirst()Ljava/lang/Object;", remap = false))
     private Object overwriteQueueRemoveFirst(ObjectLinkedOpenHashSet<BlockEventData> set) {
-        return com.axalotl.fabrolia.common.regions.IslandBlockEvents.pollShared(this.getLevel());
+        return IslandBlockEvents.pollShared(this.getLevel());
     }
 
     @Redirect(method = "runBlockEvents", at = @At(value = "INVOKE", target = "Lit/unimi/dsi/fastutil/objects/ObjectLinkedOpenHashSet;addAll(Ljava/util/Collection;)Z", remap = false))
     private boolean overwriteQueueAddAll(ObjectLinkedOpenHashSet<BlockEventData> set, Collection<? extends BlockEventData> c) {
-        return com.axalotl.fabrolia.common.regions.IslandBlockEvents.requeueShared(
-                this.getLevel(), c);
+        return IslandBlockEvents.requeueShared(this.getLevel(), c);
     }
 
     @Redirect(method = "sendBlockUpdated", at = @At(value = "FIELD", target = "Lnet/minecraft/server/level/ServerLevel;isUpdatingNavigations:Z", opcode = Opcodes.PUTFIELD))
     private void skipSendBlockUpdatedCheck(ServerLevel instance, boolean value) {
     }
 
-    /**
-     * Task #32 — the vanilla navigatingMobs scan calls the synchronized
-     * {@code shouldRecomputePath}: a BLOCKING monitor entry on a nav whose
-     * owner worker may be parked in the getGroundY→getChunk main bridge while
-     * holding it (with Lithium this loop iterates Lithium's internal set —
-     * empty under our LithiumServerLevel overrides — but without Lithium it
-     * is the live scan). Route through the monitor-free snapshot check
-     * instead; identical decision logic, stale-tolerant by design.
-     */
+    /** Monitor-free snapshot check avoids blocking on a nav monitor held by a worker parked on main. */
     @Redirect(method = "sendBlockUpdated", at = @At(value = "INVOKE",
             target = "Lnet/minecraft/world/entity/ai/navigation/PathNavigation;shouldRecomputePath(Lnet/minecraft/core/BlockPos;)Z"))
-    private boolean fabrolia$monitorFreeScan(net.minecraft.world.entity.ai.navigation.PathNavigation nav,
-                                             net.minecraft.core.BlockPos pos) {
-        if (nav instanceof com.axalotl.fabrolia.common.parallelised.utils.FabroliaSafeNavigation safe) {
+    private boolean fabrolia$monitorFreeScan(PathNavigation nav, BlockPos pos) {
+        if (nav instanceof FabroliaSafeNavigation safe) {
             Mob m = safe.fabrolia$navMob();
-            if (m == null || m.isRemoved()) return false; // leaked entry (task #24)
+            if (m == null || m.isRemoved()) return false;
             return safe.fabrolia$shouldRecomputePathSafe(pos);
         }
         return nav.shouldRecomputePath(pos);
     }
 
-    /**
-     * Task #32 (the 2026-07-28 production watchdog deadlock) — vanilla runs
-     * {@code recomputePath()} (full pathfinding, synchronized) on whatever
-     * thread changed the block. Cross-owner that was BOTH the deadlock edge
-     * (main parked on a nav monitor held by a worker that was itself parked
-     * on main's chunk service) and an ownership violation. NavRecompute runs
-     * it inline only in the mob's own execution context and defers to the
-     * owner island's lane otherwise.
-     */
+    /** Runs recomputePath inline only in the mob's owner context, deferring otherwise to avoid deadlock. */
     @Redirect(method = "sendBlockUpdated", at = @At(value = "INVOKE",
             target = "Lnet/minecraft/world/entity/ai/navigation/PathNavigation;recomputePath()V"))
-    private void fabrolia$ownerRoutedRecompute(net.minecraft.world.entity.ai.navigation.PathNavigation nav) {
-        com.axalotl.fabrolia.common.regions.NavRecompute.recomputeOwnerSafe(this.getLevel(), nav);
+    private void fabrolia$ownerRoutedRecompute(PathNavigation nav) {
+        NavRecompute.recomputeOwnerSafe(this.getLevel(), nav);
     }
 
     @WrapMethod(method = "explode")
@@ -1224,7 +1053,6 @@ public abstract class ServerLevelMixin extends Level implements WorldGenLevel,
             Operation<Void> original
     ) {
         if (TntExplosionFootprint.leavesRunningIsland(this.getLevel(), x, z, radius)) {
-            // A mod's explosion at a linked block or player, or a very large one.
             IslandMainCall.run("an explosion", () -> this.createExplosion(source, damageSource, damageCalculator,
                     x, y, z, radius, fire, explosionInteraction, smallExplosionParticles, largeExplosionParticles,
                     particleInfo, explosionSound, original));
@@ -1237,12 +1065,10 @@ public abstract class ServerLevelMixin extends Level implements WorldGenLevel,
                     ? batch : null;
             final boolean[] restoreRequired = {false};
             // An explosion in a packet or command: vanilla's caller outlives another mod's exception.
-            com.axalotl.fabrolia.common.regions.VanillaOutcome<Void> outcome =
-                    new com.axalotl.fabrolia.common.regions.VanillaOutcome<>();
+            VanillaOutcome<Void> outcome = new VanillaOutcome<>();
             Throwable failure = null;
             try {
                 RegionScheduler.runSuccessBodyIfHealthy(() -> {
-                    // Only an admitted, successfully entered optional batch owns cleanup.
                     if (navigationState != null) {
                         navigationState.fabrolia$beginNavigationBatch();
                         restoreRequired[0] = true;
@@ -1258,13 +1084,10 @@ public abstract class ServerLevelMixin extends Level implements WorldGenLevel,
                     ));
                 });
             } catch (Throwable bodyFailure) {
-                // Select the exact vanilla/Fabric W before making the suppression
-                // cleanup visible. A cleanup Throwable must never replace it.
                 failure = RegionScheduler.publishFatalAndSelectWinner(bodyFailure);
             }
 
-            // Balance only this entered batch; nested/overlapping explosions
-            // retain their own suppression. Cleanup never dispatches navigation.
+            // Cleanup never dispatches navigation; nested explosions keep their own suppression.
             if (restoreRequired[0]) {
                 try {
                     navigationState.fabrolia$endNavigationBatch();
@@ -1276,10 +1099,8 @@ public abstract class ServerLevelMixin extends Level implements WorldGenLevel,
 
             if (failure == null && restoreRequired[0]) {
                 try {
-                    // Recomputing paths mutates simulation state; it is a success
-                    // tail, not resource cleanup. Give it a fresh global W cut.
-                    RegionScheduler.runSuccessBodyIfHealthy(
-                            navigationState::fabrolia$drainNavigationBatch);
+                    // Path recomputation mutates state, so give it a fresh global W cut.
+                    RegionScheduler.runSuccessBodyIfHealthy(navigationState::fabrolia$drainNavigationBatch);
                 } catch (Throwable tailFailure) {
                     failure = RegionScheduler.publishFatalAndSelectWinner(tailFailure);
                 }

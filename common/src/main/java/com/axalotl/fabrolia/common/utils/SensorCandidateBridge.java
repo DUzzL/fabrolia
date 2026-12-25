@@ -8,35 +8,17 @@ import org.slf4j.LoggerFactory;
 import java.util.List;
 
 /**
- * Pluggable provider for the nearest-living-entities sensor query — the
- * expensive {@code level.getEntitiesOfClass(LivingEntity.class, box, ...)}
- * section walk that {@code NearestLivingEntitiesSensorMixin} performs for
- * every sensing mob. Rustmi registers a region-batch-backed provider
- * (candidate superset from the region snapshot, re-checked live); without one
- * — or when the provider declines — the mixin runs the vanilla query.
- *
- * <p>Provider contract:
- * <ul>
- *   <li>return EXACTLY the set the vanilla query would return
- *       ({@code e != body && e.isAlive()}, live box intersection) in ANY
- *       order — the caller sorts;</li>
- *   <li>return {@code null} to decline (body not batched, sensor box exceeds
- *       coverage, candidate overflow) — the caller falls back to vanilla;</li>
- *   <li>a provider failure propagates through the vanilla entity-tick crash
- *       boundary; only an explicit {@code null} is a supported vanilla fallback.</li>
- *   <li>register during bootstrap; last registration wins.</li>
- * </ul>
+ * Pluggable provider (Rustmi) for the nearest-living-entities sensor query in
+ * {@code NearestLivingEntitiesSensorMixin}. Must return the same entity set as vanilla
+ * ({@code e != body && e.isAlive()}, live box check) in any order, or {@code null} to decline
+ * and fall back to vanilla. Exceptions propagate without falling back.
  */
 public final class SensorCandidateBridge {
 
     private static final Logger LOGGER = LoggerFactory.getLogger(SensorCandidateBridge.class);
 
     public interface Provider {
-        /**
-         * Living entities the vanilla sensor query would return for
-         * {@code body} with the given follow range, or {@code null} to
-         * decline (caller runs the vanilla query).
-         */
+        /** Living entities matching vanilla's sensor query, or {@code null} to decline. */
         List<LivingEntity> nearestLiving(ServerLevel level, LivingEntity body, double followRange);
     }
 
@@ -50,11 +32,7 @@ public final class SensorCandidateBridge {
         LOGGER.info("Sensor candidate provider registered: {}", p.getClass().getName());
     }
 
-    /**
-     * Query the provider, or return {@code null} when absent/declining. A thrown
-     * provider failure is not converted into a successful vanilla fallback because
-     * the partially entered provider may already have observed or mutated state.
-     */
+    /** Queries the provider, returning {@code null} only when absent or explicitly declined. */
     public static List<LivingEntity> tryNearestLiving(ServerLevel level, LivingEntity body, double followRange) {
         Provider p = provider;
         if (p == null) return null;

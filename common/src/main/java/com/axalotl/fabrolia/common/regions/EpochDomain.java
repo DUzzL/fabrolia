@@ -1,133 +1,80 @@
 package com.axalotl.fabrolia.common.regions;
 
+import java.util.List;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicIntegerFieldUpdater;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.LockSupport;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
 
 /**
- * A2 — one color-DAG scheduling timeline: an epoch counter plus the
- * entity-phase barrier armed against it.
+ * One color-DAG scheduling timeline: an epoch counter plus its entity-phase barrier.
+ * Every {@link Region} belongs to one domain ({@link Region#domain}): {@code RegionizedServer.globalDomain}
+ * in sync mode and for unpopulated gap regions, or {@link IslandRegistry.PIsland#domain} in async mode.
  *
- * <p>Every {@link Region} belongs to exactly one domain ({@link Region#domain});
- * ALL eligibility, completion and barrier bookkeeping compare the region's
- * epoch stamps against ITS domain — never a global counter. Sync state
- * (no async latch, e.g. regions off or between transitions): a single instance per level
- * ({@code RegionizedServer.globalDomain}) — field-for-field the state that
- * used to live directly on RegionizedServer, so behavior is identical.
- * Async mode: each persistent island ({@link IslandRegistry.PIsland#domain})
- * advances its own epoch once per island tick unit, so two islands ticking
- * at different rates never share a barrier, an eligibility horizon, or an
- * entity tick token. Unpopulated gap regions stay on the global domain.
+ * <p>Reassigning {@link Region#domain} must reset all six region epoch stamps through
+ * {@code RegionizedServer.rebaseDomainEpochAtSafePoint} at a safe point with no unit or dispatch in flight.
  *
- * <p>The island separation invariant (≥2 unpopulated cells between islands,
- * radius-2 connectivity) guarantees a region's radius-1 ColorGate neighbors
- * are either same-domain or gap regions; cross-domain neighbors are excluded
- * from the gate (see ColorGate) because no same-tick causal chain crosses
- * the gap.
- *
- * <p>Stamp discipline: a region's sealedDoneEpoch/doneEpoch/entityEpoch/
- * groupedEpoch and the CAS gates (entityEnqueuedEpoch/entityBarrierEpoch) are
- * meaningful only in the timeline of the domain that stamped them. Whoever
- * reassigns {@link Region#domain} MUST reset all six through
- * RegionizedServer.rebaseDomainEpochAtSafePoint, and may only do so at a safe
- * point (no unit/dispatch in flight for either domain).
+ * <p>Two islands are at least two unpopulated cells apart, so no same-tick effect chain links them: ColorGate
+ * ignores cross-domain neighbours.
  */
 final class EpochDomain {
 
     private static final long TICK_TOKEN_EPOCH_MASK = (1L << 48) - 1L;
-    /** Distinct prefix per domain: an entity's dedup token can never collide
-     *  across domains even when two timelines pass through equal epoch values
-     *  (e.g. after a merge/split reassignment). Starts at 1L<<48 so token 0
-     *  (the unmarked state) is never produced. */
+    /** Distinct prefix per domain, so tokens of two timelines never collide at equal epochs. Starts at
+     *  {@code 1L << 48} so token 0 (unmarked) is never produced. */
     private static final AtomicLong NEXT_TICK_TOKEN_PREFIX = new AtomicLong(1L << 48);
 
-    /** Color-DAG epoch — bumped once per drive (level tick in sync mode,
-     *  island tick unit in async mode), read by the eligibility gate and
-     *  completion marks of THIS domain's regions. */
+    /** Bumped once per drive (level tick in sync mode, island tick unit in async mode). */
     volatile long epoch;
 
-    /** Epoch whose entity dispatch has run (groupedEpochs stamped, sweep done).
-     *  Done-publication is FORBIDDEN before this matches {@link #epoch}: until
-     *  dispatch decides who owes an entity phase, "complete" is undecidable —
-     *  the early-done window was the certified crossUNSAFE leak (2026-06-12). */
+    /** Epoch whose entity dispatch has run. Done-publication is forbidden until this matches {@link #epoch}:
+     *  before dispatch decides who owes an entity phase, "complete" is undecidable. */
     volatile long dispatchedEpoch;
 
     /**
-     * Epoch whose region-map membership was closed for entity dispatch.
-     * Region creation for a cell of this domain holds {@link #regionCreationGate}
-     * READ; dispatch records its finite member snapshot and this cut while
-     * holding the matching WRITE (the global domain's cut holds the level-wide
-     * topology WRITE instead, which excludes every creator). A creator admitted
-     * before the cut is captured and starts at E-1. One admitted after it was
-     * not counted in the barrier and starts at E.
+     * Epoch whose region-map membership was closed for entity dispatch. Creators hold
+     * {@link #regionCreationGate} READ (global domain uses the level topology WRITE lock); dispatch writes
+     * this cut under WRITE. Creators before the cut start at {@code E - 1}; after it, at {@code E}.
      */
     volatile long entityDispatchCutEpoch = Long.MIN_VALUE;
 
     /**
-     * Per-domain shard of the region-creation cut. Island units of different
-     * domains close their membership concurrently: a creator for a cell of
-     * domain X can never become a member of domain Y's cut, so excluding it
-     * there was pure serialization (2026-10-03 production: 27 s of workers
-     * parked on the one level-wide fair WRITE lock). Lock order: level
-     * topology READ, then this READ; the WRITE side never takes the level lock.
-     * Fair for the same reason as the level gate: continuous creation must not
-     * starve a cut.
+     * Per-domain region-creation gate (fair so continuous creation cannot starve a cut).
+     * Lock order: level topology READ, then this READ; WRITE never takes the level lock.
      */
-    final java.util.concurrent.locks.ReentrantReadWriteLock regionCreationGate =
-            new java.util.concurrent.locks.ReentrantReadWriteLock(true);
+    final ReentrantReadWriteLock regionCreationGate = new ReentrantReadWriteLock(true);
 
-    /** Queue-only decision and exact join which admit an island's serial entity pass. */
+    /** Queue-only decision and join admitting an island's serial entity pass. */
     volatile long queueOnlyEntityEpoch = Long.MIN_VALUE;
     volatile long islandEntityQueueEpoch = Long.MIN_VALUE;
     volatile CompletableFuture<Void> islandEntityQueueBarrier;
 
-    /**
-     * Member list of the dispatch that armed {@link #dispatchedEpoch}
-     * (participants and swept non-participants), published with that
-     * dispatch and never mutated afterwards: the dirty set of Main's heal
-     * backstop for this domain ({@code RegionScheduler.healDomainScope}).
-     */
-    volatile java.util.List<Region> healScope = java.util.List.of();
+    /** Immutable member list of the dispatch that armed {@link #dispatchedEpoch}; Main's heal scope. */
+    volatile List<Region> healScope = List.of();
 
-    /**
-     * Publication receipt for the current entity-dispatch generation. Ready
-     * entries may be visible before every group/region has been offered, but a
-     * consumer cannot claim one until the dispatcher accepts the whole plan.
-     */
-    volatile EntityDispatchPublication entityDispatchPublication =
-            EntityDispatchPublication.ACCEPTED_PUBLICATION;
+    /** Publication receipt for the current entity dispatch; consumers cannot claim until accepted. */
+    volatile EntityDispatchPublication entityDispatchPublication = EntityDispatchPublication.ACCEPTED_PUBLICATION;
 
     static final class EntityDispatchPublication {
-        private static final java.util.concurrent.atomic.AtomicIntegerFieldUpdater<EntityDispatchPublication>
-                GROUP_RECEIPTS = java.util.concurrent.atomic.AtomicIntegerFieldUpdater.newUpdater(
-                        EntityDispatchPublication.class, "groupReceipts");
+        private static final AtomicIntegerFieldUpdater<EntityDispatchPublication> GROUP_RECEIPTS =
+                AtomicIntegerFieldUpdater.newUpdater(EntityDispatchPublication.class, "groupReceipts");
         private static final int OFFERING = 0;
         private static final int ACCEPTED = 1;
         private static final int CANCELLED = 2;
         private static final EntityDispatchPublication ACCEPTED_PUBLICATION =
                 new EntityDispatchPublication(ACCEPTED);
 
-        private final java.util.concurrent.atomic.AtomicInteger state;
-        /**
-         * Exact ready-lane receipts belonging to this publication object, not
-         * merely to its domain. Benign duplicate ready entries may outlive the
-         * barrier they helped complete; keeping the counter generation-local
-         * lets those old entries close harmlessly after the next dispatch has
-         * installed a different publication.
-         */
-        private final java.util.concurrent.atomic.AtomicInteger readyReceipts =
-                new java.util.concurrent.atomic.AtomicInteger();
-        /** Exact legacy group roots, including queued successors of an executing group. */
+        private final AtomicInteger state;
+        /** Generation-local ready-lane receipts so late duplicate entries close safely after the next dispatch. */
+        private final AtomicInteger readyReceipts = new AtomicInteger();
+        /** Active legacy group roots, including queued successors. */
         private volatile int groupReceipts;
-
-        /**
-         * Consumers parked in {@link #awaitAccepted}: a Treiber stack drained by
-         * the decision. Parking used to be a 1 us timed poll, which Linux timer
-         * slack turns into ~50 us per round — every ready consumer that popped
-         * an entry before the dispatcher finished its sweep started that much
-         * late (2026-10-03 production: 15 s parked here over 3 min).
-         */
-        private final java.util.concurrent.atomic.AtomicReference<Waiter> waiters =
-                new java.util.concurrent.atomic.AtomicReference<>();
+        /** Treiber stack of consumers parked in {@link #awaitAccepted}, drained on decision. */
+        private final AtomicReference<Waiter> waiters = new AtomicReference<>();
 
         private static final class Waiter {
             final Thread thread;
@@ -143,7 +90,7 @@ final class EpochDomain {
         }
 
         private EntityDispatchPublication(int initial) {
-            state = new java.util.concurrent.atomic.AtomicInteger(initial);
+            state = new AtomicInteger(initial);
         }
 
         void accept() {
@@ -156,14 +103,15 @@ final class EpochDomain {
         void cancel() {
             if (state.compareAndSet(OFFERING, CANCELLED)) wakeWaiters();
         }
+
         boolean isAccepted() {
             return state.get() == ACCEPTED;
         }
 
-        /** After the decision write: a waiter pushed later re-reads the decided state before parking. */
+        /** Called after the decision write; a waiter pushed later re-reads state before parking. */
         private void wakeWaiters() {
             for (Waiter w = waiters.getAndSet(null); w != null; w = w.next) {
-                java.util.concurrent.locks.LockSupport.unpark(w.thread);
+                LockSupport.unpark(w.thread);
             }
         }
 
@@ -175,8 +123,7 @@ final class EpochDomain {
                 if (spins-- > 0) {
                     Thread.onSpinWait();
                 } else if (self == null) {
-                    // Register, then re-check the state before the first park:
-                    // the decision writes state before draining the stack.
+                    // Register, then re-check state before parking; decision writes state before draining.
                     self = new Waiter(Thread.currentThread());
                     Waiter head;
                     do {
@@ -184,11 +131,8 @@ final class EpochDomain {
                         self.next = head;
                     } while (!waiters.compareAndSet(head, self));
                 } else {
-                    // This receipt can only become ACCEPTED/CANCELLED; parking is
-                    // not a timeout or refusal. The decision unparks every
-                    // registered consumer; the bound only covers a spurious
-                    // or consumed permit.
-                    java.util.concurrent.locks.LockSupport.parkNanos(this, 100_000L);
+                    // Decision unparks registered waiters; bound covers spurious or consumed permits.
+                    LockSupport.parkNanos(this, 100_000L);
                 }
             }
             return observed == ACCEPTED;
@@ -198,8 +142,7 @@ final class EpochDomain {
         void openReadyReceipt() {
             int outstanding = readyReceipts.incrementAndGet();
             if (outstanding <= 0) {
-                throw new IllegalStateException(
-                        "entity-ready receipt counter overflow");
+                throw new IllegalStateException("entity-ready receipt counter overflow");
             }
         }
 
@@ -207,8 +150,7 @@ final class EpochDomain {
         void closeReadyReceipt() {
             int outstanding = readyReceipts.decrementAndGet();
             if (outstanding < 0) {
-                throw new IllegalStateException(
-                        "entity-ready receipt counter underflow");
+                throw new IllegalStateException("entity-ready receipt counter underflow");
             }
         }
 
@@ -233,86 +175,47 @@ final class EpochDomain {
         }
     }
 
-    /** Vanilla ServerLevel.handlingTick equivalent for THIS timeline
-     *  (2026-07-15 piston D1 fix): true while the unit runs its scheduled-
-     *  tick + block-event segments (vanilla phases 0-6), false during the
-     *  entity/BE segments (vanilla 7-10). PistonBaseBlock.checkIfExtend's
-     *  retract-code disambiguation (b0=1 pull-back vs b0=2 TRIGGER_DROP)
-     *  reads isHandlingTick — un-redirected, island workers read MAIN's
-     *  flag at an arbitrary point of MAIN's own tick: a per-cycle coin flip
-     *  that yanked duper sand back instead of dropping it (source loss in
-     *  ~5 cycles on the production machine). */
+    /**
+     * Per-timeline {@code ServerLevel.handlingTick}: true during scheduled-tick and block-event phases,
+     * false during entity/BE phases so {@code PistonBaseBlock.checkIfExtend} sees this island's phase.
+     */
     volatile boolean handlingTickPhase;
 
-    /** Cross-dimension arrival staging (2026-07-15 cohort atomicity): the
-     *  destination-side halves of teleports executed during THIS domain's
-     *  phases, sealed into one cohort batch at phase end. */
-    final java.util.concurrent.ConcurrentLinkedQueue<CrossDimArrivals.StagedOp> crossDimStage =
-            new java.util.concurrent.ConcurrentLinkedQueue<>();
+    /** Destination halves of cross-dimension teleports staged during this domain's phases. */
+    final ConcurrentLinkedQueue<CrossDimArrivals.StagedOp> crossDimStage = new ConcurrentLinkedQueue<>();
 
-    /** Cross-region effects deferred INTO this timeline (CrossRegionGuard,
-     *  routed by target position). Global domain: replayed by main after the
-     *  phase pump (the pre-A2 behavior, unchanged in sync mode). Island
-     *  domains: replayed by the island's unit coordinator between its entity
-     *  barrier and its BE phase — same island-internal ordering the main
-     *  replay gave ([entities → replay → BEs]), all member regions quiescent,
-     *  and no other island reachable by construction. MPSC-ish: workers offer
-     *  during phases, exactly one drainer per domain per tick. */
-    final java.util.concurrent.ConcurrentLinkedQueue<Runnable> deferredOps =
-            new java.util.concurrent.ConcurrentLinkedQueue<>();
+    /**
+     * Cross-region effects deferred into this timeline (MPSC: workers offer, one drainer per tick).
+     * Global domain drains on Main after the phase pump; island domains drain between entity barrier and BEs.
+     */
+    final ConcurrentLinkedQueue<Runnable> deferredOps = new ConcurrentLinkedQueue<>();
 
-    /** A2 L-clock: the island-local game time presented to getGameTime readers
-     *  executing under this domain (set to L+1 at unit dispatch — the tick
-     *  being executed, matching vanilla's increment-at-head convention; stays
-     *  put between units, where it equals the completed-ticks count, exactly
-     *  what vanilla getGameTime reads between ticks). 0 = no unit has ever run
-     *  (global timeline / sync mode) → readers fall through to the level's
-     *  real game time. */
+    /**
+     * Island-local game time for {@code getGameTime} readers: set to {@code L + 1} at unit dispatch and
+     * held between units (matching vanilla). {@code 0} (global domain) falls through to the level clock.
+     */
     volatile long unitGameTime;
 
-    /** The {@link #unitGameTime} of the entity phase that {@link #tickToken()} stands for. */
+    /** The {@link #unitGameTime} of the entity phase represented by {@link #tickToken()}. */
     volatile long entityPhaseTime;
 
-    /** The island this timeline belongs to (null = the global domain). Lets
-     *  registration-time seams route by execution context (e.g. mid-unit BE
-     *  registrations into the island's same-tick pending list).
-     *  audit13: volatile — written once at island construction, but READ from
-     *  arbitrary threads with no other happens-before edge (vibration emitters
-     *  via VibrationDomains and cross-dim route()'s owner resolution). A
-     *  reader reaching the domain through a non-volatile path could observe
-     *  null and mis-resolve ownership (wall-clock stamp / global-lane detour)
-     *  for that read; every sibling field consumed cross-thread here is
-     *  already volatile. */
+    /** Owning island, or {@code null} for the global domain. Volatile for lockless cross-thread readers. */
     volatile IslandRegistry.PIsland owner;
 
     private volatile long tickTokenPrefix = NEXT_TICK_TOKEN_PREFIX.getAndAdd(1L << 48);
 
     /**
-     * audit10 — adopt {@code pred}'s CURRENT tick identity, so a mark stamped before
-     * an island transition still compares as already-ticked immediately after it.
-     *
-     * <p>Both halves are required. {@link #tickToken()} is
-     * {@code tickTokenPrefix | (epoch & MASK)}: inheriting the prefix alone leaves
-     * the epochs free to differ, and the token would still not match.
-     *
-     * <p>This CANNOT freeze an entity. The token embeds the epoch, so the
-     * successor's very next {@code epoch++} yields a different token and every
-     * entity is eligible again. An inherited mark can therefore suppress at most
-     * the single unit that was already accounted for under the predecessor — never
-     * a later one.
-     *
-     * <p>Called at a safe point during rebuild/split, before the successor is
-     * dispatched, so no worker is reading these fields concurrently.
+     * Adopts {@code pred}'s prefix, epoch and entityPhaseTime at a rebuild/split safe point so entities
+     * already ticked under {@code pred} stay marked until this domain's next {@code epoch++}.
      */
     void adoptTickIdentityFrom(EpochDomain pred) {
         if (pred == null || pred == this) return;
-        this.tickTokenPrefix = pred.tickTokenPrefix;
-        this.epoch = pred.epoch;
-        this.entityPhaseTime = pred.entityPhaseTime;
+        tickTokenPrefix = pred.tickTokenPrefix;
+        epoch = pred.epoch;
+        entityPhaseTime = pred.entityPhaseTime;
     }
 
-    /** Per-entity dedup token for the current epoch (an entity migrating
-     *  between two regions ticking in the same epoch runs exactly once). */
+    /** Per-entity dedup token for the current epoch. */
     long tickToken() {
         return tickTokenPrefix | (epoch & TICK_TOKEN_EPOCH_MASK);
     }
@@ -322,15 +225,14 @@ final class EpochDomain {
         return tickTokenPrefix | (epoch + 1L & TICK_TOKEN_EPOCH_MASK);
     }
 
-    /** The unit reaches its entity phase. */
     void beginEntityPhase() {
         entityPhaseTime = unitGameTime;
         epoch++;
     }
 
     /**
-     * While no island runs: the mark for an entity that comes from {@code from} and has had the tick of its last
-     * entity phase. An island that has yet to come to that tick leaves the entity out up to there.
+     * While no island runs: mark for an entity arriving from {@code from} that already ticked at
+     * {@code from.entityPhaseTime}; an island behind that tick skips it until caught up.
      */
     long tokenAfter(EpochDomain from) {
         IslandRegistry.PIsland island = owner;

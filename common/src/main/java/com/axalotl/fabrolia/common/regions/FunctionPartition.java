@@ -9,42 +9,35 @@ import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.entity.Entity;
+import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.concurrent.atomic.LongAdder;
 import java.util.function.Predicate;
 
 /**
- * The entities one per-tick function pass may fan out over.
- *
- * <p>Membership candidates are the exact tick-ownership sets: an island
- * partition is the {@link Region#entities} tick sets of the regions carrying
- * the island's domain; the Main remainder is the global-domain regions of
- * async levels plus every entity of non-async levels. The entities that rest in
- * their chunks ({@link RestingEntities}) come on top, as far as a line can ask
- * for them. Entities in transfer (arrival-pending, portal-pending) belong to
- * nobody. A {@link Pass} is opened
- * once per head: it keeps exactly the candidates whose {@link FunctionPassMark}
- * it wins, so no entity is passed twice between two of its ticks whatever
- * partition it belongs to. What a line brings into the world joins the pass for the
- * lines after it. Order: entities as vanilla's {@code @e} without a place finds
- * them ({@link #inVanillaOrder}), players by their PlayerList position.
+ * Entity partition for one per-tick function pass: an island's {@link Region#entities} plus
+ * applicable {@link RestingEntities}, or the Main remainder (global-domain and non-async levels).
+ * Entities in transfer (arrival/portal pending) belong to no partition. Opening a {@link Pass}
+ * claims each candidate via {@link FunctionPassMark} in vanilla relative order ({@link #inVanillaOrder}
+ * for entities, PlayerList order for players) and adopts newly spawned entities for later lines.
  */
 public abstract class FunctionPartition {
 
-    private static final org.slf4j.Logger LOGGER = org.slf4j.LoggerFactory.getLogger("Fabrolia-Functions");
+    private static final Logger LOGGER = LoggerFactory.getLogger("Fabrolia-Functions");
 
-    /** Candidate entities (players included), level by level in the server's order, inside a level in any. */
+    /** Candidate entities (players included), grouped by server level order. */
     protected abstract List<Entity> candidates();
 
-    /** Whether {@code entity} belongs to this partition (guards). */
     public abstract boolean owns(Entity entity);
 
-    /** Whether chunk {@code (cx,cz)} of {@code level} belongs to this partition (guards). */
     public abstract boolean ownsChunk(ServerLevel level, int cx, int cz);
 
     public abstract String describe();
@@ -56,41 +49,39 @@ public abstract class FunctionPartition {
                 ? mark.fabrolia$claimRestingPass(passId) : mark.fabrolia$claimFunctionPass(passId);
     }
 
-    /** What the lines of its open pass bring into the world, null without a pass. Its running thread's own. */
+    /** Entities spawned during the open pass (thread-confined to the pass runner). */
     private ArrayList<Entity> born;
     private boolean owesRewards;
 
-    /** A line of it runs on this thread, and an entity became visible. */
     final void bornHere(Entity entity) {
         if (born != null) born.add(entity);
     }
 
-    /** The running line has granted a reward that only Main can give. Main gives it before the next line. */
+    /** Line granted an advancement reward only Main can run; flushed before the next line. */
     public void oweRewards() {
         owesRewards = true;
     }
 
-    /** Whether a line did so since the last call. */
     public final boolean takeOwedRewards() {
         boolean owed = owesRewards;
         owesRewards = false;
         return owed;
     }
 
-    /** Whether it holds a player that is in no level: only {@code @a} without a place finds one. */
+    /** True if holding a removed player (no level), which only world-unbounded {@code @a} selects. */
     boolean holdsRemoved() {
         return false;
     }
 
-    /** The claimed members of one head pass, in vanilla relative order. */
+    /** Claimed members of one head pass, in vanilla relative order. */
     public static final class Pass {
         final FunctionPartition partition;
         final long id;
         final List<Entity> entities;
         final List<ServerPlayer> players;
-        /** Lines of it ran under the fence: they may have moved members away and brought new ones. */
+        /** Lines ran under the fence and may have moved or spawned members. */
         boolean fenced;
-        /** Opened in a tick that runs already, where vanilla has run the tick functions before it. */
+        /** Opened inside a running tick after vanilla would have run tick functions. */
         boolean late;
 
         Pass(FunctionPartition partition, long id, List<Entity> entities, List<ServerPlayer> players) {
@@ -100,7 +91,6 @@ public abstract class FunctionPartition {
             this.players = players;
         }
 
-        /** What a line of this pass has brought into the world: vanilla's next line finds it, after all others. */
         void adopt(List<Entity> born) {
             for (Entity e : born) {
                 if (!e.isRemoved() && !(e instanceof ServerPlayer)
@@ -110,14 +100,13 @@ public abstract class FunctionPartition {
             }
         }
 
-        /** {@link #adopt} for a line that ran in place. */
         void adoptBorn() {
             if (partition.born.isEmpty()) return;
             adopt(partition.born);
             partition.born.clear();
         }
 
-        /** The members of the function before this one that are no longer where this partition looks for its own. */
+        /** Re-attach members moved out of this partition by a previous fenced function in the same pass. */
         void rejoin(Pass before) {
             if (before.id != id || !before.fenced) return;
             fenced = true;
@@ -134,20 +123,12 @@ public abstract class FunctionPartition {
         }
 
         /**
-         * A member is selected only while its partition still owns it. The pass is opened before
-         * the Main remainder takes its fence, and a dimension change or an index move between the
-         * opening and the line can hand the entity to another owner; the owner-local guard would
-         * then stop the server for it ("score access ... on non-owned entity", 2026-12-12, a player
-         * who had thrown an ender pearl through a nether portal). Such a member misses this one
-         * pass (counted, reported); its owner passes it from its next tick on. Under the fence
-         * nobody else can touch it, and a member that a line has just teleported stays one.
+         * Recheck ownership before selecting: a dimension change or chunk move between pass open
+         * and line execution can transfer ownership; skipping avoids triggering owner-local guards.
          */
         private boolean stillOwned(Entity e) {
             if (IslandCommands.fenceWindowHeld()) return true;
-            // The entity's own chunk too: its region key moves only with its own tick, so after a
-            // push, a knockback or a teleport its position can already lie in another owner's chunk,
-            // and a line reading blocks around it (a location predicate, positioned ~ ~ ~) would
-            // reach that chunk.
+            // Also check the entity's current chunk: its region key updates only on its tick.
             if (partition.owns(e) && (!(e.level() instanceof ServerLevel level)
                     || partition.ownsChunk(level, e.chunkPosition().x(), e.chunkPosition().z()))) {
                 return true;
@@ -160,12 +141,7 @@ public abstract class FunctionPartition {
             return false;
         }
 
-        /**
-         * Vanilla {@code EntitySelector.findEntities} restricted to this pass:
-         * the selector's own predicate (options, type, aabb, distance, feature
-         * flags), world limit and permission check, over the claimed members in
-         * vanilla relative order. Only limit/sort-free selectors reach here.
-         */
+        /** Vanilla {@code EntitySelector.findEntities} restricted to this pass (limit/sort-free selectors). */
         public List<Entity> select(EntitySelector selector, CommandSourceStack source)
                 throws CommandSyntaxException {
             selector.checkPermissions(source);
@@ -244,16 +220,12 @@ public abstract class FunctionPartition {
         return ((FunctionPassMark) entity).fabrolia$visibleOrder();
     }
 
-    // ------------------------------------------------------------------
-    // Island partition (coordinator at the unit head, or Main while parked)
-    // ------------------------------------------------------------------
-
-    /** For its guards only: it finds no entity that rests. */
+    /** For guards only: excludes resting entities. */
     static FunctionPartition island(RegionizedServer rs, IslandRegistry.PIsland island) {
         return new IslandPartition(rs, island, null);
     }
 
-    /** {@code resting}: which of the entities that rest its lines can ask for, null for none. */
+    /** {@code resting}: predicate for resting entities its lines may ask for, or null for none. */
     static FunctionPartition island(RegionizedServer rs, IslandRegistry.PIsland island, Predicate<Entity> resting) {
         return new IslandPartition(rs, island, resting);
     }
@@ -277,7 +249,7 @@ public abstract class FunctionPartition {
             for (LongIterator it = island.cells.iterator(); it.hasNext(); ) {
                 long cell = it.nextLong();
                 addRegion(out, regionizer.peekByGridKey(cell), d, rs.level);
-                // A chunk whose entities can be found is a FULL chunk, so its cell is one of these.
+                // Chunks with selectable entities are FULL, so their cell is in island.cells.
                 if (resting != null) {
                     RestingEntities.forEach(rs.level, cell, e -> {
                         if (live(e) && resting.test(e) && owns(e)) out.add(e);
@@ -309,8 +281,7 @@ public abstract class FunctionPartition {
 
         @Override
         public boolean ownsChunk(ServerLevel level, int cx, int cz) {
-            return level == rs.level
-                    && rs.islandOwnerOfChunk(net.minecraft.world.level.ChunkPos.pack(cx, cz)) == island;
+            return level == rs.level && rs.islandOwnerOfChunk(ChunkPos.pack(cx, cz)) == island;
         }
 
         @Override
@@ -318,10 +289,6 @@ public abstract class FunctionPartition {
             return "island#" + island.id + "/g" + island.gen;
         }
     }
-
-    // ------------------------------------------------------------------
-    // Main remainder partition (physical Main)
-    // ------------------------------------------------------------------
 
     static MainPartition main(MinecraftServer server) {
         return new MainPartition(server, null, null);
@@ -331,10 +298,7 @@ public abstract class FunctionPartition {
         return new MainPartition(server, null, resting);
     }
 
-    /**
-     * Main remainder restricted to one level (async OFF catch-up). Those that rest are left out: nothing says
-     * whether their island has run this tick's pass for them.
-     */
+    /** Main remainder restricted to one level (async OFF catch-up); excludes resting entities. */
     static MainPartition mainLevel(MinecraftServer server, ServerLevel level) {
         return new MainPartition(server, level, null);
     }
@@ -354,11 +318,7 @@ public abstract class FunctionPartition {
             return rs != null && IslandCommands.requiresMainFence(rs);
         }
 
-        /**
-         * Some claimed member lives in a level whose islands may be ticking
-         * (async, arrival owners or a still-entered unit): its body must not
-         * overlap an island tick.
-         */
+        /** True if any claimed member lives in a level whose islands may be ticking. */
         boolean hasAsyncLevelMember(Pass pass) {
             for (Entity e : pass.entities) {
                 if (e.level() instanceof ServerLevel level && partitioned(RegionScheduler.forLevel(level))) {
@@ -387,10 +347,7 @@ public abstract class FunctionPartition {
                         });
                     }
                 } else {
-                    // Copy-free walk; an empty region (exact entityCount) is
-                    // skipped before a skip-list iterator is built. The Main
-                    // remainder of an async level is almost always empty, and
-                    // this runs once per partitioned root/loop callback.
+                    // Copy-free walk; empty regions are skipped via exact entityCount.
                     EpochDomain global = rs.globalDomain;
                     rs.regionizer().forEachRegion(r -> {
                         if (r.domain != global || r.entityCount.get() == 0L) return;
@@ -419,8 +376,7 @@ public abstract class FunctionPartition {
         public boolean ownsChunk(ServerLevel level, int cx, int cz) {
             if (only != null) return level == only;
             RegionizedServer rs = RegionScheduler.forLevel(level);
-            return !partitioned(rs)
-                    || rs.islandOwnerOfChunk(net.minecraft.world.level.ChunkPos.pack(cx, cz)) == null;
+            return !partitioned(rs) || rs.islandOwnerOfChunk(ChunkPos.pack(cx, cz)) == null;
         }
 
         @Override
@@ -430,35 +386,24 @@ public abstract class FunctionPartition {
     }
 
     /**
-     * Island head membership: only entities whose tick this coordinator owns. A
-     * player Main owns (A5 MAIN phase, fallbacks, MAIN_SYNC lane) is never run
-     * on the island — strict C1 would reject its award/revoke — and is served
-     * by its Main-sync body instead (IslandFunctionHead.runMainSyncEntityPass).
+     * Island head membership: excludes players owned by Main (served by {@link
+     * IslandFunctionHead#runMainSyncEntityPass}
+     * so owner-local guards do not reject their state changes).
      */
     public static boolean tickOwnedByCurrentThread(Entity e) {
-        return !(e instanceof net.minecraft.server.level.ServerPlayer p)
-                || PlayerTurnOwnership.currentThreadOwns(p);
+        return !(e instanceof ServerPlayer p) || PlayerTurnOwnership.currentThreadOwns(p);
     }
 
     /** Pass members their partition no longer owned when a line selected them ({@link Pass#select}). */
-    public static final java.util.concurrent.atomic.LongAdder LOST_MEMBERS =
-            new java.util.concurrent.atomic.LongAdder();
+    public static final LongAdder LOST_MEMBERS = new LongAdder();
 
     /** Listings that were not membership ({@link #listedHere}); shown by the throttled warning. */
-    public static final java.util.concurrent.atomic.LongAdder FOREIGN_LISTINGS =
-            new java.util.concurrent.atomic.LongAdder();
+    public static final LongAdder FOREIGN_LISTINGS = new LongAdder();
 
     /**
-     * Whether the listing of {@code e} in {@code listed} (a region of {@code level}; null: the
-     * level's tick list) is membership: the entity is of that level and its own region key names
-     * that region, which is what {@link #owns} reads.
-     *
-     * <p>A listing can outlive that for a moment. A player keeps its object through a dimension
-     * change, and a reserved portal source stays listed until its transfer is settled; an
-     * entity's key moves with its own tick. Taking such a listing as membership let a pass claim
-     * an entity its partition does not own, and the owner-local guard then stopped the server
-     * ("score access ... on non-owned entity", 2026-12-12, a player that had just come through
-     * a Nether portal in a vehicle). The entity is passed by the owner of its next tick instead.
+     * Verifies {@code e} belongs to {@code level} and (when {@code listed != null}) its region key matches
+     * {@code listed.gridKey}. A listing can briefly outlive ownership during dimension changes or portal transfers,
+     * which would cause owner-local guards to fail if claimed here.
      */
     private static boolean listedHere(Entity e, ServerLevel level, Region listed) {
         if (e.level() == level
@@ -483,20 +428,13 @@ public abstract class FunctionPartition {
         return !guard.fabrolia$tickLease().isArrivalPending() && !guard.fabrolia$isPortalPending();
     }
 
-    // ------------------------------------------------------------------
-    // One Main-sync entity tree (physical Main, inside its MAIN_SYNC body)
-    // ------------------------------------------------------------------
-
     static FunctionPartition mainSyncTree(Entity root, IslandRegistry.PIsland heldIsland) {
         return new MainSyncTreePartition(root, heldIsland);
     }
 
     /**
-     * The entity tree (root and its passengers) whose tick body physical Main
-     * is about to run under the claim of {@code heldIsland} (null: the global
-     * lane). A ridden vehicle's MAIN_SYNC body ticks its player passengers, so
-     * the tree is the pass. Chunks are owned under a held global fence or all
-     * claims of their level, or while they belong to {@code heldIsland}.
+     * Entity tree (root and passengers) whose MAIN_SYNC body physical Main is about to run under
+     * {@code heldIsland}'s claim (null: global lane).
      */
     static class MainSyncTreePartition extends FunctionPartition {
         final Entity root;
@@ -518,8 +456,7 @@ public abstract class FunctionPartition {
 
         @Override
         public boolean owns(Entity e) {
-            // root's passenger subtree; root itself rides a vehicle when it is a
-            // passenger subtree handed over by a region worker
+            // root's passenger subtree; root may itself ride a vehicle when handed over by a region worker.
             for (Entity v = e; v != null; v = v.getVehicle()) {
                 if (v == root) return true;
             }
@@ -531,8 +468,7 @@ public abstract class FunctionPartition {
             if (IslandCommands.fenceWindowHeld()) return true;
             RegionizedServer rs = RegionScheduler.forLevel(level);
             if (rs == null || rs.currentThreadHoldsAllClaims()) return true;
-            IslandRegistry.PIsland owner =
-                    rs.islandOwnerOfChunk(net.minecraft.world.level.ChunkPos.pack(cx, cz));
+            IslandRegistry.PIsland owner = rs.islandOwnerOfChunk(ChunkPos.pack(cx, cz));
             return owner == heldIsland && (owner == null || IslandCommands.mainHolds(owner));
         }
 
@@ -543,9 +479,8 @@ public abstract class FunctionPartition {
     }
 
     /**
-     * A player of the player list whose entity is in no level any more: the death screen once the body is gone, the
-     * credits after the End. Vanilla's {@code @a} still finds it. Main runs its lines before its listener tick,
-     * under the claim of the island it was last in.
+     * Removed player still in the player list (death screen or End credits): vanilla {@code @a} still
+     * finds it, so Main runs its lines before its listener tick under its last island's claim.
      */
     static FunctionPartition removedPlayer(ServerPlayer player, IslandRegistry.PIsland heldIsland) {
         return new MainSyncTreePartition(player, heldIsland) {

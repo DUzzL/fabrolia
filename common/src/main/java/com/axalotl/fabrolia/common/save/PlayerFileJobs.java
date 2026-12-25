@@ -41,10 +41,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * Detached snapshots and the background halves of vanilla's player-file and
- * level.dat saves. The snapshot is taken by the saving thread exactly where
- * vanilla reads the live state; the job produces the bytes vanilla's
- * synchronous code would have written and keeps vanilla's failure handling.
+ * Detached snapshots and background write jobs for vanilla player-file and level.dat saves.
  */
 public final class PlayerFileJobs {
 
@@ -57,12 +54,8 @@ public final class PlayerFileJobs {
     private PlayerFileJobs() {}
 
     /**
-     * The uncompressed stream {@code NbtIo.writeCompressed} feeds its gzip
-     * stream, serialized now in the tag's current iteration order so later
-     * mutation of live (possibly shared) sub-tags cannot reach the file. Deflate
-     * output depends on how its input is chunked, so the chunks that vanilla's
-     * {@code DataOutputStream(BufferedOutputStream(gzip))} hands to the gzip
-     * stream are recorded as well and replayed by {@link #gzip}.
+     * Serializes {@code tag} uncompressed now and records write chunk lengths so {@link #gzip}
+     * replays the same deflate chunk boundaries as {@code NbtIo.writeCompressed}.
      */
     public static NbtSnapshot nbtBytes(CompoundTag tag) {
         ChunkRecorder recorder = new ChunkRecorder();
@@ -105,11 +98,7 @@ public final class PlayerFileJobs {
         }
     }
 
-    /**
-     * {@code NbtIo.writeCompressed(tag, tmpFile)} + {@code Util.safeReplaceFile},
-     * as in PlayerDataStorage.save and LevelStorageAccess.saveLevelData: the same
-     * gzip stream, written with vanilla's synchronous open options in one write.
-     */
+    /** {@code NbtIo.writeCompressed} + {@code Util.safeReplaceFile} with vanilla sync open options. */
     public static AsyncSaveWriter.Job nbtFile(Path tmpFile, NbtSnapshot nbt, Path target, Path backup,
                                               Consumer<Exception> onFailure) {
         return () -> {
@@ -158,11 +147,8 @@ public final class PlayerFileJobs {
     }
 
     /**
-     * Copy of {@code StatsCounter.stats} in the order {@code toJson()} reads it.
-     * The codec groups {@code stats.entrySet().stream()} into hash maps whose
-     * colliding keys keep that encounter order, and a fastutil hash map streams
-     * in a different order than it iterates, so the copy follows the stream.
-     * The map is {@code Object2IntMaps.synchronize}d: traversal holds its monitor.
+     * Copies synchronized {@code StatsCounter.stats} in stream order (fastutil hash maps stream
+     * differently than they iterate, affecting codec hash-collision order).
      */
     public static Map<Stat<?>, Integer> snapshotStats(Map<Stat<?>, Integer> stats) {
         Map<Stat<?>, Integer> copy = new LinkedHashMap<>();
@@ -172,13 +158,7 @@ public final class PlayerFileJobs {
         return copy;
     }
 
-    /**
-     * Copy of {@code asData()}'s result that no later award/revoke can reach.
-     * The advancement map keeps its iteration order (the map codec iterates it);
-     * each progress gets fresh criteria in the live map's stream order (the
-     * criteria codec streams them, keeping the obtained ones, into a hash map) and
-     * the live requirements ({@code done}); an empty map stays empty (omitted).
-     */
+    /** Detaches {@code asData()} preserving map iteration order and criteria stream order. */
     public static PlayerAdvancements.Data detach(PlayerAdvancements.Data live) {
         Map<Identifier, AdvancementProgress> map = new LinkedHashMap<>();
         for (Map.Entry<Identifier, AdvancementProgress> entry : live.map().entrySet()) {
@@ -197,12 +177,8 @@ public final class PlayerFileJobs {
     }
 
     /**
-     * Vanilla's JSON save ({@code createDirectoriesSafe}, then
-     * {@code gson.toJson(json, gson.newJsonWriter(...))} through a strict UTF-8
-     * writer, IOException/JsonIOException logged). The same bytes go to a
-     * sibling temp file that atomically replaces the target, so a process kill
-     * during a background write leaves the previous file instead of a truncated
-     * one that the next login would fail to parse.
+     * Strict UTF-8 JSON write via a sibling temp file and atomic replace so a kill mid-write
+     * never truncates the target (deliberate safety improvement over vanilla's in-place write).
      */
     static void writeJson(Path file, JsonElement json, Gson gson, String failureMessage) {
         Path tmp = null;
@@ -213,8 +189,7 @@ public final class PlayerFileJobs {
             ByteBuffer encoded = StandardCharsets.UTF_8.newEncoder().encode(CharBuffer.wrap(text.getBuffer()));
             byte[] bytes = new byte[encoded.remaining()];
             encoded.get(bytes);
-            // Jobs of one file never overlap, so a fixed sibling is private to
-            // this write; Files.write creates it with umask permissions like vanilla.
+            // Per-file jobs never overlap; Files.write uses umask permissions like vanilla.
             tmp = file.resolveSibling(file.getFileName() + ".tmp");
             Files.write(tmp, bytes);
             try {

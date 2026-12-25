@@ -25,34 +25,12 @@ import java.util.concurrent.locks.StampedLock;
 import java.util.function.Predicate;
 
 /**
- * Task #38 — guards for the state Lithium's {@code ai.poi.SectionStorageMixin}
- * merges onto {@code SectionStorage}: the {@code columns}
- * {@code Long2ObjectOpenHashMap<BitSet>} sidecar and the storage reads its
- * consumers do. Cancelled by {@code MixinCanceller} when Lithium is absent
- * (the merged methods would not exist and every injector here would hard-fail,
- * which is exactly the loud behaviour we want when Lithium IS present and a
- * target string rots).
- *
- * <p>Priority 2000: must apply after Lithium (default 1000) so the merged
- * {@code lithium$*} methods exist at apply time. Verified against the merged
- * runtime bytecode in {@code .mixin.out} — the methods and the raw
- * {@code columns} field are present on {@code SectionStorage} with these exact
- * names, and both {@code columns.get} call sites in
- * {@code lithium$getNonEmptyPOISections} are
- * {@code invokevirtual Long2ObjectOpenHashMap.get(J)}.
- *
- * <h3>Why this shape and not a lock around the whole method (review D1)</h3>
- * {@code lithium$getNonEmptyPOISections} on a {@code columns} miss calls
- * {@code unpackChunk} → {@code storage.put} → the storage WRITE lock, and
- * takes {@code loadLock}. Any read-hold across the method therefore
- * self-deadlocks (StampedLock cannot upgrade) or builds
- * {@code storageRW → loadLock}, an AB-BA against main's
- * {@code loadLock → storageRW} in {@code unpackPendingLoads}. So the lock is
- * taken ONLY around each {@code columns.get} probe and the BitSet is cloned
- * before unlocking. A separate per-column acquisition lease spans unpack and
- * the second probe, and also the synchronous mapper or eager iterable capture.
- * C2ME unload is deferred rather than waiting for that lease, so a mapper can
- * call Main without a lock inversion. No lease escapes in a lazy iterable.
+ * Guards Lithium's {@code columns} sidecar and POI column readers on {@link SectionStorage}.
+ * Priority 2000 (after Lithium's 1000); cancelled by {@code MixinCanceller} without Lithium.
+ * Only each {@code columns.get} probe takes the storage read lock and clones the {@code BitSet}
+ * (holding the read lock across {@code unpackChunk} would self-deadlock {@code StampedLock} or
+ * invert {@code loadLock -> storageRW}); a per-column lease spans unpack and synchronous reads,
+ * while C2ME unload defers rather than waiting on the lease.
  */
 @Mixin(value = SectionStorage.class, priority = 2000)
 public abstract class FabroliaLithiumPoiStorageMixin<R> {
@@ -95,13 +73,8 @@ public abstract class FabroliaLithiumPoiStorageMixin<R> {
     }
 
     /**
-     * Both {@code columns.get} probes (initial hit-check and the
-     * post-unpack {@code requireNonNull} re-probe): read-locked against the
-     * storage write lock — inside which Lithium's listeners mutate
-     * {@code columns} — and cloned before the lock is released. Between the
-     * two probes the method runs {@code unpackChunk} with NO lock held.
-     * {@code require = 2} pins both call sites; a Lithium update that changes
-     * the shape fails loudly instead of leaving one probe bare.
+     * Read-locks and clones both {@code columns.get} probes ({@code require = 2}); {@code unpackChunk} runs unlocked
+     * between them.
      */
     @WrapOperation(
             method = "lithium$getNonEmptyPOISections",
@@ -121,18 +94,10 @@ public abstract class FabroliaLithiumPoiStorageMixin<R> {
                 lock.unlockRead(stamp);
             }
         }
-        // Wrapper defeated — already screamed about by the one-shot startup
-        // assert in SectionStorageMixin; degrade to stock Lithium behaviour.
         return original.call(columns, key);
     }
 
-    /**
-     * NearbyPointOfInterestStream keeps a cloned BitSet after its acquisition
-     * lease ends. Its individual probes are weakly consistent and explicitly
-     * test Optional.isPresent. Missing sections must therefore be represented
-     * as empty, never null. The first-in-range mapper instead runs inside the
-     * column acquisition lease above; it cannot safely accept a missing section.
-     */
+    /** Weakly-consistent stream probes after lease release expect {@link Optional#empty()}, never null. */
     @WrapOperation(
             method = "lithium$getElementAt",
             at = @At(value = "INVOKE",

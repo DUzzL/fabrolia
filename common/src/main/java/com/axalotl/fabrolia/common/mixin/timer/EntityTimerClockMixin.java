@@ -18,10 +18,8 @@ import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 /**
- * Timer clock fix (2026-11-01) — the defect write-up is on {@link TimerClocks}.
- * An entity's absolute timers are in the clock of its basis: the clock of the
- * thread that created it, W after a load, and the clock of each tick
- * ({@code commonTick} opens every entity tick). Saves write them in W.
+ * Tracks each entity's timer clock basis ({@link TimerClocks}): creator's clock, W after
+ * load, and each tick's clock in {@code commonTick}; saves write W.
  */
 @Mixin(Entity.class)
 public abstract class EntityTimerClockMixin implements TimerClocks.Stamped {

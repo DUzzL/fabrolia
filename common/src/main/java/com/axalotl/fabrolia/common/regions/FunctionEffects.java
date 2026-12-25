@@ -4,31 +4,16 @@ import java.util.LinkedHashSet;
 import java.util.Set;
 
 /**
- * Effect summary of a command line (and its call-graph closure) executed with
- * {@code @s} bound to one partition-owned entity.
- *
- * <p>{@link #globalReason} non-null means the body is NOT owner-local: it may
- * touch state outside the executing entity's partition (fake-player writes,
- * storage writes, team changes, unbounded selectors, macros, unknown commands,
- * ...). Read/write keys feed the Main-resident conflict rule:
- * {@code score:<objective>}, {@code tag:<name>}, {@code team}, {@code adv},
- * {@code inventory}, {@code entitydata}, {@code effects}, {@code xp},
- * {@code attribute}, {@code storage:<id>}, {@code fake:<holder>:<objective>}.
+ * Effect summary of a command line (and its call closure) with {@code @s} bound to one
+ * partition-owned entity. Non-null {@link #globalReason} means not owner-local; read/write keys
+ * feed Main-resident conflict checks.
  */
 final class FunctionEffects {
 
-    /** One fake-player (name-only holder) score read by a body. */
     record FakeScore(String holder, String objective) {}
 
     String globalReason;
-    /**
-     * Non-null when the closure writes the server TimerQueue ({@code schedule}).
-     * Vanilla keys that queue on the world tick and dedupes {@code (id, time)},
-     * which assumes the writing line runs once per world tick. An island head
-     * runs its root once per ISLAND tick and Main drains those escalations in
-     * bursts, so a per-tick root holding such a line cannot be partitioned
-     * (FunctionPlanner.classifyRootLine keeps it Main-resident).
-     */
+    /** Non-null on {@code schedule} writes; TimerQueue dedupes by world tick so roots stay Main-resident. */
     String timerReason;
     final Set<String> reads = new LinkedHashSet<>();
     final Set<String> writes = new LinkedHashSet<>();

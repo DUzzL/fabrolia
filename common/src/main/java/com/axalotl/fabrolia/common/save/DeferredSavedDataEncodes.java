@@ -1,5 +1,6 @@
 package com.axalotl.fabrolia.common.save;
 
+import com.axalotl.fabrolia.common.regions.RegionScheduler;
 import com.google.common.collect.MapMaker;
 import java.util.Map;
 import java.util.function.Consumer;
@@ -8,26 +9,17 @@ import net.minecraft.nbt.CompoundTag;
 import net.minecraft.world.level.saveddata.SavedData;
 import net.minecraft.world.scores.ScoreboardSaveData;
 import org.jspecify.annotations.Nullable;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
- * Per-{@code SavedDataStorage} table of SavedData encodes moved from the
- * collecting thread to the storage's write task.
- *
- * <p>Only {@link ScoreboardSaveData} qualifies: it holds nothing but an
- * immutable {@code Packed} snapshot that {@code ServerScoreboard} swaps in
- * under the all-island quiesce, so encoding the captured snapshot later gives
- * the bytes an encode at collect time would have. Every other SavedData
- * encodes live mutable state and is encoded immediately.
- *
- * <p>The collector receives an empty placeholder tag that stands for the
- * deferred encode; {@link #resolve} on the writing thread swaps the real tag in.
- * Placeholders are weak identity keys: {@link CompoundTag} equality is by
- * content (every placeholder is empty), and a placeholder whose write task is
- * dropped (an earlier write in the storage's chain failed) frees its snapshot
- * with it.
+ * Per-{@code SavedDataStorage} table of encodes deferred from the collecting thread to the write task.
+ * Only {@link ScoreboardSaveData} qualifies because it wraps an immutable {@code Packed} snapshot.
+ * Empty placeholder tags act as weak identity keys (since {@link CompoundTag#equals} compares content
+ * and dropped write tasks must free their snapshots).
  */
 public final class DeferredSavedDataEncodes {
-    private static final org.slf4j.Logger LOGGER = org.slf4j.LoggerFactory.getLogger("Fabrolia-Save");
+    private static final Logger LOGGER = LoggerFactory.getLogger("Fabrolia-Save");
 
     private final Map<CompoundTag, Encode> pending = new MapMaker().weakKeys().makeMap();
     private final Consumer<Throwable> fatalSink;
@@ -52,13 +44,9 @@ public final class DeferredSavedDataEncodes {
     }
 
     /**
-     * The tag to write for {@code tag}: the deferred encode it stands for, or
-     * {@code tag} itself; {@code null} means write nothing. An encode that
-     * throws leaves the file as it is and is published fatal; the live
-     * SavedData is marked dirty again, as vanilla leaves it when its encode
-     * throws at collect time, so the stop's flushing save encodes it again.
-     * Not rethrown: that would break the storage's write chain for every other
-     * server SavedData.
+     * Resolves a placeholder to its encoded tag, returns {@code tag} unchanged if not deferred,
+     * or returns {@code null} on failure (re-marking dirty and publishing fatal without breaking
+     * the storage's write chain).
      */
     public @Nullable CompoundTag resolve(CompoundTag tag) {
         Encode encode = pending.remove(tag);
@@ -75,8 +63,7 @@ public final class DeferredSavedDataEncodes {
     }
 
     private static void publishFatal(Throwable failure) {
-        Throwable winner = com.axalotl.fabrolia.common.regions.RegionScheduler
-                .publishFatalAndSelectWinner(failure);
+        Throwable winner = RegionScheduler.publishFatalAndSelectWinner(failure);
         LOGGER.error("Deferred SavedData encode failed; vanilla would have thrown on the saving thread", winner);
     }
 

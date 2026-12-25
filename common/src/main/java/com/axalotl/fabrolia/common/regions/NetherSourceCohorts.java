@@ -11,11 +11,7 @@ import java.util.function.BiConsumer;
 
 /** Source-owned staging and ordered, retryable transport; acquiring a cohort never waits. */
 public final class NetherSourceCohorts<T> {
-    /**
-     * Observes the transported queue becoming non-empty / empty. Invoked while
-     * holding this source's monitor, so one source's notifications are totally
-     * ordered and always match {@code queued}; implementations must not block.
-     */
+    /** Called as the queue becomes non-empty or empty, under this source's monitor: must not block. */
     public interface Activity {
         Activity NONE = nonEmpty -> { };
 
@@ -39,19 +35,14 @@ public final class NetherSourceCohorts<T> {
     private List<T> stage = new ArrayList<>();
     private final Prepared<T> empty = new Prepared<>(this, List.of());
     /**
-     * {@code queue.size()}, republished under the monitor after every change.
-     * Every idle region worker may poll a source between units; with the
-     * queue almost always empty, monitor traffic there was pure contention.
-     * A read racing a concurrent prepare() may miss it once: the next pass sees it.
+     * {@code queue.size()}, republished under the monitor after every change, so idle workers poll without
+     * the monitor. A read racing {@code prepare()} may miss it once; the next pass sees it.
      */
     private volatile int queued;
     /**
-     * Single-attempt gate (0 free, 1 taken). Only the head can ever be handed
-     * out and only to one attempt at a time; deciding that BEFORE the monitor
-     * lets every other poller back out with one failed CAS instead of
-     * convoying on the monitor (2026-10-03 production: 35 s blocked). Taken
-     * only by {@link #tryAcquireHead}, released exactly once by the winning
-     * call's own refusal or by its cohort's first {@code complete/close}.
+     * Single-attempt gate (0 free, 1 taken), tested before the monitor so that other pollers back out
+     * instead of queueing on it. Taken by {@link #tryAcquireHead}, released once: by that call's own
+     * refusal or by its cohort's first {@code complete} or {@code close}.
      */
     private volatile int attempt;
 
@@ -71,19 +62,19 @@ public final class NetherSourceCohorts<T> {
         }
     }
 
-    /** True while at least one detached cohort (offering, accepted or cancelled) is queued. */
+    /** Whether a detached cohort (offered, accepted or cancelled) is queued. */
     public boolean hasQueued() {
         return queued != 0;
     }
 
-    /** Nothing staged and nothing queued (no offered, accepted or acquired cohort). */
+    /** Nothing staged and nothing queued. */
     public boolean isIdle() {
         synchronized (monitor) {
             return stage.isEmpty() && queue.isEmpty();
         }
     }
 
-    /** Detaches the stage after the source phase has closed its writers, without accepting it. */
+    /** Detaches the stage after the source phase closed its writers, without accepting it. */
     public Prepared<T> prepare() {
         Prepared<T> prepared;
         Throwable failure = null;
@@ -116,7 +107,7 @@ public final class NetherSourceCohorts<T> {
     }
 
     public Cohort<T> tryAcquireHead() {
-        // Read before CAS: losers back out without taking the line exclusive.
+        // Read before the CAS: losers back out without taking the cache line exclusive.
         if (queued == 0 || attempt != 0 || !ATTEMPT.compareAndSet(this, 0, 1)) return null;
         boolean handedOut = false;
         try {
@@ -136,10 +127,7 @@ public final class NetherSourceCohorts<T> {
         }
     }
 
-    /**
-     * The accepted head's items without acquiring it: empty while nothing is queued or the head is
-     * still being offered. An acquired head stays queued until it completes, so it is listed too.
-     */
+    /** The accepted head's items without acquiring it; an acquired head is listed until it completes. */
     public List<T> acceptedHead() {
         if (queued == 0) return List.of();
         synchronized (monitor) {
@@ -148,7 +136,7 @@ public final class NetherSourceCohorts<T> {
         }
     }
 
-    /** Called only while holding the monitor; cancellation callbacks already belong to the receipt. */
+    /** Under the monitor. The cancellation callbacks belong to the receipt. */
     private Prepared<T> headAfterCancelled() {
         Prepared<T> head;
         boolean removed = false;
@@ -160,7 +148,7 @@ public final class NetherSourceCohorts<T> {
         return head;
     }
 
-    /** Called only while holding the monitor, after every queue mutation. */
+    /** Under the monitor, after every queue change. */
     private void publishQueuedSize() {
         int before = queued;
         int after = queue.size();
@@ -202,14 +190,14 @@ public final class NetherSourceCohorts<T> {
             return items.isEmpty();
         }
 
-        /** The sole success cut: after commit, source failure cannot retract accepted transport. */
+        /** After this a failure of the source cannot retract the cohort any more. */
         public void commit() {
             synchronized (owner.monitor) {
                 if (state == State.OFFERING) state = State.ACCEPTED;
             }
         }
 
-        /** Cancels an uncommitted offer once, including an offer whose publisher subsequently threw. */
+        /** Cancels an uncommitted offer once, also one whose publisher threw. */
         public Throwable cancel(Throwable failure) {
             Objects.requireNonNull(failure);
             synchronized (owner.monitor) {
@@ -232,7 +220,7 @@ public final class NetherSourceCohorts<T> {
             return prepared.items;
         }
 
-        /** Consumes exactly this acquired head; a previously released attempt cannot consume a retry. */
+        /** Consumes the acquired head; an attempt already released cannot consume a retry. */
         public void complete() {
             NetherSourceCohorts<T> owner = prepared.owner;
             synchronized (owner.monitor) {

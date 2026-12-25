@@ -12,9 +12,8 @@ import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
 
 /**
- * Contract C2's single routing point ({@link AdvancementRewardRouting}): every reward
- * grant — award completions and {@code checkForAutomaticTriggers}' direct grant —
- * passes here before any reward runs.
+ * Single routing point ({@link AdvancementRewardRouting}) for all reward grants,
+ * including {@code checkForAutomaticTriggers}.
  */
 @Mixin(AdvancementRewards.class)
 public abstract class AdvancementRewardsMixin {
@@ -26,7 +25,6 @@ public abstract class AdvancementRewardsMixin {
         }
     }
 
-    // 26.4: execute is static and the reward lambda no longer captures the server.
     @WrapOperation(
             method = "lambda$grant$1(Lnet/minecraft/server/level/ServerPlayer;"
                     + "Lnet/minecraft/commands/functions/CommandFunction;)V",

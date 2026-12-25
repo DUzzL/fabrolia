@@ -17,14 +17,9 @@ import java.util.Set;
 import java.util.function.Function;
 
 /**
- * Raiders of one raid tick in different regions (up to 112 blocks from the
- * centre; potentially on separate islands) and Main loads raiders from disk,
- * so the raid's shared state (wave sets, leaders, heroes, total health, boss
- * bar) is mutated from several threads. One monitor per raid serialises those
- * mutators (audit D-15: the former region tick lock differed per region). They
- * are leaves: nothing under this monitor takes a region lock or waits for Main.
- * {@code Raid#tick} itself runs in the owner island's raid slot, never beside
- * that island's own entity phase.
+ * Raiders can tick in different regions (up to 112 blocks from center) while main loads raiders from disk.
+ * One leaf monitor per raid serializes shared state mutations (nothing inside takes a region lock or waits on main);
+ * {@code Raid#tick} runs in the owner island's raid slot, never concurrently with that island's entity phase.
  */
 @Mixin(Raid.class)
 public class RaidMixin {

@@ -32,53 +32,21 @@ import java.util.function.Function;
 import java.util.function.LongPredicate;
 
 /**
- * A command-block command whose only world access is a bounded set of non-living entities in the
- * core cells of its own island runs inline on the island coordinator, like {@code setblock} and
- * {@code summon} ({@link IslandCommands#isIslandLocal}), instead of on Main under the all-island
- * fence. The block's envelope (once-per-tick guard, success count, comparator, chain) is the same
- * vanilla body either way; the world effects read the island's L instead of W, as for every inline
- * root.
- *
- * <p>Static proof, on vanilla's own parse ({@link Commands#parseBox()}, the parse
- * {@code performPrefixedCommand} runs): {@code kill <targets>} or {@code tp|teleport <targets>
- * <location> [<rotation>]}, alone or after an {@code execute} chain of {@code positioned <pos>} and
- * {@code if|unless block <pos> <predicate>} ending in {@code run}; the selector is
- * {@code @e} or {@code @n} with exactly one positive {@code type} from {@link #TYPES}, a bounding box
- * ({@code distance=..r} or {@code dx/dy/dz}), no name, UUID or self target, and only the options of
- * {@link #OPTIONS}. The parse is cached per command text and parse box (a reload replaces the box).
- *
- * <p>Per execution, before vanilla's dispatch (whose exception handler would turn a later abort into
- * a failed command with partial effects): the chain's positions are applied as vanilla applies them;
- * every tested block and the teleport destination lie in a core cell of the island (the destination
- * with {@link #DESTINATION_REACH}); every chunk column of the selector's absolute box,
- * widened by vanilla's section search margin, lies in a core cell of the island; the selector is
- * resolved once and every member of each selected entity's riding tree is of a type from
- * {@link #TYPES} (no player, whose tick runs elsewhere, and no other type whose ride, removal or move
- * overrides were not audited: {@code kill} dismounts riders, {@code tp} carries them) and stands in
- * core cells. Vanilla resolves the selector again in the body; the island owns the whole
- * read set, so both resolutions see the same entities. Anything else routes as before.
- *
- * <p>The feedback text names the target with its team format ({@code Entity.getDisplayName}); the
- * team map is a concurrent map ({@code ScoreboardMixin}) and {@code team} changes run on Main under
- * the fence, as for every island entity that reads its team.
+ * Runs command-block {@code kill} and {@code tp|teleport <targets> <location> [<rotation>]}
+ * commands (optionally prefixed by {@code execute positioned / if|unless block ... run}) inline
+ * on the island coordinator when statically proven via vanilla's {@link Commands#parseBox()} to
+ * target a bounded {@code @e}/{@code @n} selector of one audited non-living type ({@link #TYPES})
+ * using only {@link #OPTIONS}. Per execution, checks that all tested blocks, the widened search
+ * box, every selected riding tree, and every teleport landing stay within the island's core cells.
  */
 final class EntityCommandProof {
 
     private EntityCommandProof() {}
 
-    /** Command-block commands run inline by this proof. */
     static final LongAdder INLINE = new LongAdder();
-    /** Proven commands routed because a tested block, the destination or the selection left the core
-     *  cells, or a selected riding tree held a type outside {@link #TYPES}. */
     static final LongAdder SELECTION_ROUTED = new LongAdder();
 
-    /**
-     * Non-living types whose {@code kill} is {@code Entity.kill}: {@code remove(KILLED)} plus one
-     * {@code ENTITY_DIE} game event, no death handling, loot or level-global state; and whose
-     * teleport is {@code Entity}'s (the item merges with neighbouring items afterwards, the display
-     * updates its culling box). Living types reach raids, POI, gossip, boss bars and kill credit on
-     * death; each needs its own audit.
-     */
+    /** Non-living types whose {@code kill}/{@code teleport} stay local without death/POI/raid/boss-bar state. */
     static final Set<Identifier> TYPES = Set.of(
             Identifier.withDefaultNamespace("marker"),
             Identifier.withDefaultNamespace("item"),
@@ -89,38 +57,24 @@ final class EntityCommandProof {
             Identifier.withDefaultNamespace("interaction"),
             Identifier.withDefaultNamespace("area_effect_cloud"));
 
-    /**
-     * Selector options that read only the candidate entity, its position or the result order.
-     * {@code scores}, {@code team}, {@code predicate}, {@code nbt}, {@code advancements},
-     * {@code level} and {@code gamemode} read other state; {@code sort=random} draws a shuffle
-     * that differs between the check and the body.
-     */
+    /** Selector options reading only candidate entity/position/order (no scores/team/nbt/sort=random). */
     static final Set<String> OPTIONS = Set.of("type", "tag", "name", "distance", "x", "y", "z",
             "dx", "dy", "dz", "limit", "sort", "x_rotation", "y_rotation");
 
-    /** {@code EntitySectionStorage.forEachAccessibleNonEmptySection} widens the box by 2 blocks in x and z. */
+    /** {@code EntitySectionStorage.forEachAccessibleNonEmptySection} widens x/z by 2 blocks. */
     static final double SEARCH_MARGIN = 2.0;
 
     private static final int CACHE_LIMIT = 4096;
-    /**
-     * Blocks around a teleport landing that the move reaches besides the search margin: an item
-     * merges with items within half its width plus 0.5 ({@code ItemEntity.mergeWithNeighbours}, a
-     * search that adds {@link #SEARCH_MARGIN}). Each passenger has its own landing
-     * ({@link #landsInCore}).
-     */
+    /** Extra margin around a teleport landing (e.g. {@code ItemEntity.mergeWithNeighbours}). */
     static final double DESTINATION_REACH = 1.0;
 
-    /** Chunk columns per axis beyond which the box check gives up (four 8-chunk cells). */
+    /** Chunk-column span cap per axis (4 eight-chunk cells) to avoid walking unbounded boxes. */
     static final int MAX_COLUMN_SPAN = 32;
     private static final Object UNPROVABLE = new Object();
 
-    /**
-     * The proven form: the {@code execute} steps in order, the targets, and the teleport location
-     * ({@code null} for {@code kill}).
-     */
     record Shape(List<Step> steps, EntitySelector targets, Coordinates destination) {}
 
-    /** One {@code execute} step: {@code positioned <pos>} ({@code moves}) or {@code if|unless block <pos>}. */
+    /** {@code moves=true}: {@code positioned <pos>}; {@code false}: {@code if|unless block <pos>}. */
     record Step(boolean moves, Coordinates pos) {}
 
     private record Cache(ParseBox box, ConcurrentHashMap<String, Object> shapes) {}
@@ -154,17 +108,14 @@ final class EntityCommandProof {
         return f;
     }
 
-    /** Cheap text filter before any parse: a proven root and an {@code @e[}/{@code @n[} selector (the box needs options). */
+    /** Fast text filter before parsing: proven root plus an {@code @e[}/{@code @n[} selector. */
     static boolean mayMatch(String command) {
         String t = Commands.trimOptionalPrefix(command);
         return (t.contains("@e[") || t.contains("@n[")) && (t.startsWith("kill ") || t.startsWith("tp ")
                 || t.startsWith("teleport ") || t.startsWith("execute "));
     }
 
-    /**
-     * On the island coordinator, from {@link IslandCommands#routeCommandBlock}: runs the envelope
-     * inline and returns its result when the command is proven local, else null (route).
-     */
+    /** Coordinator: runs {@code original} inline when proven local, or returns null to route. */
     static Boolean tryInline(String command, CommandSourceStack source, ServerLevel level,
                              RegionizedServer rs, IslandRegistry.PIsland owner, BooleanSupplier original) {
         if (!mayMatch(command)) return null;

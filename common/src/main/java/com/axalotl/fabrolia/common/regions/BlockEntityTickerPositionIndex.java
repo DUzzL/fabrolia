@@ -6,23 +6,10 @@ import java.util.WeakHashMap;
 
 /**
  * Registration-time position fallback for rebindable block-entity tickers.
- *
- * <p>Lithium puts a fully sleeping block entity behind a shared no-op ticker
- * whose {@code getPos()} returns {@code null}. The outer vanilla rebindable
- * wrapper is still the same object, however, and its position was observable
- * when {@code Level.addBlockEntityTicker} registered it. Keeping that stable
- * value lets a later cold index rebuild route the sleeping wrapper to its
- * owning cell instead of mistaking it for a truly positionless main-lane
- * ticker.
- *
- * <p>The index is active even while region threading is disabled, because a
- * runtime {@code regions on} is precisely when already-sleeping wrappers need
- * the fallback. Weak keys keep that dormant-mode bookkeeping bounded by the
- * vanilla ticker list's own lifetime. The synchronized view covers c2me chunk
- * registration racing a main-thread bulk rebuild; both operations are rare.
- *
- * <p>Pure Java by design so the sleep/rebuild policy is unit-testable without
- * Minecraft objects.
+ * Lithium replaces sleeping block entities with a shared no-op ticker returning {@code null} from
+ * {@code getPos()}; keeping the position seen at registration lets cold rebuilds (including after
+ * runtime {@code regions on}) route them to their owning cell. Weak keys bound dormant retention,
+ * and synchronization covers C2ME registration racing a main-thread rebuild.
  */
 final class BlockEntityTickerPositionIndex<K, P> {
 

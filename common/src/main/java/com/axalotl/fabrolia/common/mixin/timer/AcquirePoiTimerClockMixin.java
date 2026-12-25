@@ -11,11 +11,8 @@ import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
 
 /**
- * Timer clock fix (2026-11-01, {@link TimerClocks}): AcquirePoi keeps its start
- * throttle in a {@code MutableLong} captured by the behaviour lambda, out of
- * reach of a clock move. A stamp further ahead than any legal one
- * ({@link TimerClocks#ACQUIRE_POI_MAX_LEAD}) is residue of a clock that was
- * ahead; it is due now, so villagers still claim beds and job sites.
+ * Heals future residue in {@code AcquirePoi}'s lambda-captured start throttle beyond
+ * {@link TimerClocks#ACQUIRE_POI_MAX_LEAD} so villagers still claim beds and job sites.
  */
 @Mixin(AcquirePoi.class)
 public abstract class AcquirePoiTimerClockMixin {

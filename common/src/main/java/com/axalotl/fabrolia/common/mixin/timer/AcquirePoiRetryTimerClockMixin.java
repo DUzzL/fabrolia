@@ -8,9 +8,8 @@ import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 /**
- * Timer clock fix (2026-11-01, {@link TimerClocks}): the per-POI retry cache of
- * AcquirePoi lives in a captured lambda map. An attempt stamped in the future
- * cannot come from this clock: the entry is stale (dropped) and due.
+ * Per-POI retry cache lives in a captured lambda map: stamps in the future relative to the
+ * current clock are stale and due ({@link TimerClocks}).
  */
 @Mixin(targets = "net.minecraft.world.entity.ai.behavior.AcquirePoi$JitteredLinearRetry")
 public abstract class AcquirePoiRetryTimerClockMixin {

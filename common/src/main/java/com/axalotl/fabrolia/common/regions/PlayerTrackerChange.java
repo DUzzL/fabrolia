@@ -3,16 +3,9 @@ package com.axalotl.fabrolia.common.regions;
 import net.minecraft.server.level.ServerPlayer;
 
 /**
- * {@code ServerChunkCache.removeEntity} and {@code addEntity} of a player.
- *
- * <p>Vanilla makes these calls when a player joins, leaves, respawns or changes dimension, always under a
- * lifecycle lease of Fabrolia. A call without one is another mod's: it takes a player out of the chunk
- * tracker and puts them back to show them anew, after a change of skin or of visibility.
- *
- * <p>The call ends the player's own tracker, from which their island sends after the second half of their
- * turn, and changes the player's chunk view, which is Main's. So it is treated as a change of dimension:
- * Main makes it while all islands rest, the rest of a turn that has begun is Main's, and an island admits
- * the player again with the new tracker.
+ * Routes external {@code ServerChunkCache.removeEntity}/{@code addEntity} calls on a player
+ * (outside a portal transfer or held hard-lifecycle fence) through Main under a HARD_EXIT lease.
+ * Treated like a dimension change: the call ends the player's tracker and changes Main's chunk view.
  */
 public final class PlayerTrackerChange {
 

@@ -34,20 +34,14 @@ public abstract class FabroliaPathNavigationMixin implements FabroliaSafeNavigat
     protected Level level;
 
     @Override
-    public net.minecraft.world.entity.Mob fabrolia$navMob() {
+    public Mob fabrolia$navMob() {
         return this.mob;
     }
 
     /**
-     * Task #40: owner-routed {@code stop()}. The method is EXEMPTED from the
-     * blanket monitor (SynchronisePlugin — both "stop" and this handler's
-     * mangled name), so this guard runs WITHOUT entering the nav monitor; a
-     * cross-context caller (TeleportCommand / PiglinAi.stopWalking /
-     * randomTeleport — all reach here from MAIN) is deferred to the owner's
-     * island lane instead of blocking on a monitor the owner worker may hold
-     * across an unbounded ChunkBridgeWait (the task-#32 cycle) or racing the
-     * owner's synchronized tick with an unguarded {@code path = null}. Owner
-     * context falls through to the vanilla body.
+     * Exempt from the blanket nav monitor ({@code SynchronisePlugin}): defers cross-context
+     * {@code stop()} calls to the owner's island lane rather than blocking on the owner's monitor
+     * or racing its tick. Owner-context calls run vanilla.
      */
     @Inject(method = "stop", at = @At("HEAD"), cancellable = true)
     private void fabrolia$routedStop(CallbackInfo ci) {
@@ -59,16 +53,9 @@ public abstract class FabroliaPathNavigationMixin implements FabroliaSafeNavigat
     }
 
     /**
-     * MONITOR-FREE by contract (SynchronisePlugin exclusion, task #32): callers
-     * are the sendBlockUpdated nav scan on main and on region workers — they
-     * must never block on the nav monitor the owner holds across its whole
-     * synchronized tick() (which may park on the getGroundY→getChunk
-     * main-thread bridge). All reads are snapshot-local and stale-tolerant;
-     * the one racy structural mutation the owner can make in place is
-     * {@code Path.truncateNodes} (trimPath), which can shrink {@code nodes}
-     * between our size read and {@code getEndNode()}'s get — caught below and
-     * answered {@code false} (the owner is mid-repath already; a request
-     * would be redundant, matching vanilla's delayed-recompute tolerance).
+     * Monitor-free ({@code SynchronisePlugin} exclusion) recompute check for {@code sendBlockUpdated}
+     * callers. Reads are stale-tolerant; a concurrent {@code Path.truncateNodes} racing
+     * {@code getEndNode()} returns {@code false} since the owner is already repathing.
      */
     @Override
     public boolean fabrolia$shouldRecomputePathSafe(BlockPos pos) {

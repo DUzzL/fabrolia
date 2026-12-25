@@ -17,10 +17,8 @@ import org.spongepowered.asm.mixin.injection.At;
 import java.util.Queue;
 
 /**
- * Marks Minecraft 26.2's exact top-level dedicated-console dispatch and the
- * separately proven vanilla RCON chain. Player commands, direct/mod calls,
- * nested commands, and RCON tasks pumped from a nested managedBlock retain the
- * bounded unknown-caller path.
+ * Marks top-level dedicated-console dispatch and the vanilla RCON chain. Player commands,
+ * direct/mod calls, nested commands, and RCON tasks pumped from a nested managedBlock stay bounded.
  */
 @Mixin(DedicatedServer.class)
 public abstract class DedicatedServerConsoleCommandMixin {

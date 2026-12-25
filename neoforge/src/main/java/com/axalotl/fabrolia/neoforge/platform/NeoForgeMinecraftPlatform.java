@@ -2,8 +2,11 @@ package com.axalotl.fabrolia.neoforge.platform;
 
 import com.axalotl.fabrolia.common.platform.MinecraftPlatform;
 import com.axalotl.fabrolia.common.platform.PearlLanding;
+import net.minecraft.network.protocol.Packet;
+import net.minecraft.network.protocol.game.ClientboundLevelChunkWithLightPacket;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.entity.projectile.throwableitemprojectile.ThrownEnderpearl;
+import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.phys.HitResult;
 import net.minecraft.world.phys.Vec3;
 import net.neoforged.neoforge.event.EventHooks;
@@ -21,9 +24,7 @@ public class NeoForgeMinecraftPlatform implements MinecraftPlatform {
 
     /** NeoForge's sendChunk bundles the chunk's aux light data with the chunk packet. */
     @Override
-    public net.minecraft.network.protocol.Packet<?> chunkPacket(
-            net.minecraft.world.level.chunk.LevelChunk chunk,
-            net.minecraft.network.protocol.game.ClientboundLevelChunkWithLightPacket packet) {
+    public Packet<?> chunkPacket(LevelChunk chunk, ClientboundLevelChunkWithLightPacket packet) {
         return chunk.getAuxLightManager(chunk.getPos()).sendLightDataTo(packet);
     }
 

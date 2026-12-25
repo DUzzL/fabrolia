@@ -2,17 +2,11 @@ package com.axalotl.fabrolia.common.regions;
 
 import net.minecraft.core.SectionPos;
 
+import java.util.Arrays;
+
 /**
- * Per-thread replay of the four values which decide whether {@code ChunkMap.move}
- * reaches its player-membership writer suffix.
- *
- * <p>The common same-section path deliberately runs without the global ChunkMap
- * monitor.  Its admission check and vanilla's later branch must nevertheless observe
- * one decision: a concurrent player-status or spectator-policy change may otherwise
- * turn an admitted reader into a writer after the check.  The mixin records the exact
- * admitted values here and substitutes them at vanilla's four branch reads.  Nested
- * move calls are represented by a small reusable stack; a transition call pushes a
- * live sentinel so it cannot inherit an outer fast-path snapshot.</p>
+ * Per-thread stack replaying the four {@code ChunkMap.move} branch inputs so the lock-free
+ * same-section path cannot turn into a writer mid-call; transition calls push a live sentinel.
  */
 public final class PlayerMoveReadSnapshot {
 
@@ -91,11 +85,11 @@ public final class PlayerMoveReadSnapshot {
             if (required <= stable.length) return;
             int capacity = stable.length << 1;
             while (capacity < required) capacity <<= 1;
-            lastSection = java.util.Arrays.copyOf(lastSection, capacity);
-            currentSection = java.util.Arrays.copyOf(currentSection, capacity);
-            ignored = java.util.Arrays.copyOf(ignored, capacity);
-            skip = java.util.Arrays.copyOf(skip, capacity);
-            stable = java.util.Arrays.copyOf(stable, capacity);
+            lastSection = Arrays.copyOf(lastSection, capacity);
+            currentSection = Arrays.copyOf(currentSection, capacity);
+            ignored = Arrays.copyOf(ignored, capacity);
+            skip = Arrays.copyOf(skip, capacity);
+            stable = Arrays.copyOf(stable, capacity);
         }
     }
 }

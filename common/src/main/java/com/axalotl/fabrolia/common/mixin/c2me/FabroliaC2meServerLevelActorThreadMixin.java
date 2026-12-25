@@ -8,15 +8,9 @@ import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
 
 /**
- * Replacement for C2ME 0.4.2-alpha.0.41's
- * {@code fixes.worldgen.threading_issues...MixinServerWorld}.
- *
- * <p>The upstream mixin has one hook: its wrapper calls
- * {@link ServerChunkCache#hasEntityWithId(int)} only on the physical
- * {@code Level.thread}, returning {@code false} for every other caller.
- * {@code MixinCanceller} removes exactly that one upstream mixin; this wrapper
- * reproduces its physical-thread branch.  C2ME-absent runs cancel this paired
- * accessor and wrapper, so vanilla-only behaviour remains untouched.</p>
+ * Replaces C2ME's {@code fixes.worldgen.threading_issues...MixinServerWorld} (cancelled by
+ * {@code MixinCanceller}), invoking {@link ServerChunkCache#hasEntityWithId(int)} only on the
+ * physical {@code Level.thread}. Both this wrapper and its accessor are cancelled without C2ME.
  */
 @Mixin(ServerLevel.class)
 public abstract class FabroliaC2meServerLevelActorThreadMixin {

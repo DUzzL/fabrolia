@@ -20,33 +20,13 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 
 /**
- * Carpet {@code /log tps} with the player's island. For a subscriber standing on an
- * async island, Carpet's single tab-footer line ({@code TPS: … MSPT: …}) becomes
+ * Extends Carpet's {@code /log tps} tab footer for players on async islands into aligned
+ * {@code Main} and {@code Local} lines (Main uses measured overworld TPS from {@link TpsHud} rather
+ * than Carpet's {@code 1000 / max(mspt, 50)} estimate; Local uses {@link IslandMetrics}).
  *
- * <pre>
- * Main  │ TPS: 20.0  MSPT: 12.3
- * Local │ TPS: 19.7  MSPT:  3.4
- * </pre>
- *
- * in Carpet's own style (grey labels, heat-coloured values). Main TPS is measured
- * (overworld game ticks per real second, {@link TpsHud}) instead of Carpet's
- * {@code 1000 / max(mspt, 50)} estimate, which reads 20.0 whenever MSPT stays under
- * 50 ms even if ticks are being lost. Local is the island's completed units per real
- * second and its unit time ({@link IslandMetrics}). Players on Main's lane (no island
- * owner, or async islands off) keep Carpet's line unchanged.
- *
- * <p>The tab list centres every footer line on its own, so the two lines line up only
- * when each column has the same pixel width in both. Columns are padded to a common
- * width in vanilla's default font: labels left-aligned, values right-aligned. The font
- * has two blank advances, a space (4 px) and a bold space (5 px), so a column grows
- * to the narrowest width every line can reach with them. A value column is also sized
- * for every shorter decimal of the same digit count, so it holds still while the
- * values change and moves only when a value gains a digit. A client resource pack
- * that replaces the default font can still misalign the lines.
- *
- * <p>Carpet is not a compile dependency: the hook is Carpet's public HUD extension
- * point ({@code HUDController.register}), which runs on Main once per second after
- * Carpet's loggers filled {@code player_huds} and before the footers are sent.
+ * <p>Because the tab list centres each footer line independently, columns are padded to equal pixel
+ * widths in vanilla's default font using 4 px plain and 5 px bold spaces (and sized across shorter
+ * decimals so columns do not jitter). Hooked reflectively via {@code HUDController.register} on Main.
  */
 public final class CarpetTpsLines {
     private static final Logger LOGGER = LoggerFactory.getLogger("Fabrolia");
@@ -182,7 +162,10 @@ public final class CarpetTpsLines {
         return out;
     }
 
-    /** Text widths of a value column plus every plain decimal ({@code d.d}, {@code dd.d}, ...) up to its widest digit count. */
+    /**
+     * Text widths of a value column plus every plain decimal ({@code d.d}, {@code dd.d}, ...) up to its widest digit
+     * count.
+     */
     private static int[] decimalColumnWidths(String[] values) {
         int digits = 0;
         for (String v : values) {

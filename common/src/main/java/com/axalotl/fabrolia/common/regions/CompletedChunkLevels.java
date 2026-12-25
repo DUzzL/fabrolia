@@ -1,5 +1,6 @@
 package com.axalotl.fabrolia.common.regions;
 
+import it.unimi.dsi.fastutil.longs.Long2ByteMap;
 import it.unimi.dsi.fastutil.longs.Long2ObjectMap;
 import it.unimi.dsi.fastutil.longs.Long2ObjectMaps;
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
@@ -12,16 +13,9 @@ import java.util.Arrays;
 import java.util.function.IntPredicate;
 
 /**
- * Immutable snapshot of per-chunk levels as of one completed propagation wave,
- * stored as 32x32-chunk pages. A lookup is one small-map get plus an array
- * index: no allocation, and pages untouched by a wave are SHARED with the
- * previous snapshot, so they stay warm in worker caches across ticks. The flat
- * predecessor re-copied every entry into a fresh map on every changed wave,
- * which left every worker's per-chunk gate reading a cold table (2026-10-03
- * production: 44 s of worker time in the block-ticking gate over 3 min).
- *
- * <p>Keys are vanilla packed chunk positions ({@code ChunkPos.pack}: x in the
- * low 32 bits, z in the high 32 bits). Absent chunks read the default level.
+ * Immutable snapshot of per-chunk levels from one completed propagation wave, stored as copy-on-write
+ * 32x32-chunk pages so untouched pages stay shared and cache-warm across ticks. Keys are packed chunk
+ * positions ({@code ChunkPos.pack}); absent chunks return {@link #defaultLevel}.
  */
 public final class CompletedChunkLevels {
     static final int PAGE_SHIFT = 5;
@@ -41,17 +35,16 @@ public final class CompletedChunkLevels {
         return new CompletedChunkLevels(new Long2ObjectOpenHashMap<>(), defaultLevel);
     }
 
-    /** The level of a chunk without one. */
     public int defaultLevel() {
         return defaultLevel;
     }
 
-    /** Whether the chunk has a level of its own: whether vanilla's level map contains it. */
+    /** Whether the chunk has a non-default level (present in vanilla's level map). */
     public boolean holds(long chunkPos) {
         return get(chunkPos) != defaultLevel;
     }
 
-    /** On a region worker the last page lookup is memoized per thread: a published snapshot never changes. */
+    /** Memoizes the last page lookup per region worker thread since published snapshots are immutable. */
     public int get(long chunkPos) {
         int x = (int) chunkPos;
         int z = (int) (chunkPos >>> 32);
@@ -72,16 +65,11 @@ public final class CompletedChunkLevels {
         return page == null ? defaultLevel : page[slot(x, z)];
     }
 
-    /** A single-thread cursor over this snapshot (see {@link Reader}). */
     public Reader reader() {
         return new Reader(this);
     }
 
-    /**
-     * Reads one snapshot for one pass on one thread. The last resolved page is
-     * kept, so a run of lookups inside the same 32×32 page — the common shape
-     * of a pass over one island's chunks — skips the page-table probe.
-     */
+    /** Single-thread cursor that caches the last resolved 32x32 page across lookups. */
     public static final class Reader {
         private final CompletedChunkLevels levels;
         private boolean resolved;
@@ -100,8 +88,8 @@ public final class CompletedChunkLevels {
         }
 
         /**
-         * One aligned 8x8 cell fits in a single 32x32 page. Keep predicate calls
-         * interleaved with visits on the caller, including when a page is absent.
+         * One aligned 8x8 cell fits in a single 32x32 page. Keeps predicate calls interleaved with
+         * visits, including when a page is absent.
          */
         void forEachInCell(long cellKey, IntPredicate include, java.util.function.LongConsumer visit) {
             final int shift = RegionGrid.DEFAULT_SHIFT;
@@ -129,7 +117,7 @@ public final class CompletedChunkLevels {
         }
     }
 
-    /** Every present (non-default) chunk whose level matches, page by page. */
+    /** Visits every non-default chunk whose level matches {@code levelFilter}, page by page. */
     public void forEach(IntPredicate levelFilter, LongConsumer consumer) {
         for (Long2ObjectMap.Entry<byte[]> entry : Long2ObjectMaps.fastIterable(pages)) {
             long pageKey = entry.getLongKey();
@@ -157,11 +145,7 @@ public final class CompletedChunkLevels {
         return (x & 0xFFFFFFFFL) | ((z & 0xFFFFFFFFL) << 32);
     }
 
-    /**
-     * Single-writer live mirror of the tracker's level map. {@link #set} follows
-     * every mutation; {@link #publish} returns a snapshot sharing every page no
-     * write touched since the previous publication.
-     */
+    /** Single-writer live mirror producing snapshots that share untouched pages. */
     public static final class Builder {
         private final byte defaultLevel;
         private final Long2ObjectOpenHashMap<Page> live = new Long2ObjectOpenHashMap<>();
@@ -171,20 +155,19 @@ public final class CompletedChunkLevels {
 
         public Builder(byte defaultLevel) {
             this.defaultLevel = defaultLevel;
-            this.published = empty(defaultLevel);
+            published = empty(defaultLevel);
         }
 
-        /** Non-default chunks in the live mirror (comparable with the mirrored map's size). */
         public int size() {
             return present;
         }
 
         /** Rebuilds the mirror from {@code source}; the next publish rewrites every affected page. */
-        public void resetFrom(it.unimi.dsi.fastutil.longs.Long2ByteMap source) {
+        public void resetFrom(Long2ByteMap source) {
             for (LongIterator it = live.keySet().iterator(); it.hasNext(); ) dirty.add(it.nextLong());
             live.clear();
             present = 0;
-            for (it.unimi.dsi.fastutil.longs.Long2ByteMap.Entry e : source.long2ByteEntrySet()) {
+            for (Long2ByteMap.Entry e : source.long2ByteEntrySet()) {
                 set(e.getLongKey(), e.getByteValue());
             }
         }
@@ -220,15 +203,13 @@ public final class CompletedChunkLevels {
             dirty.add(key);
         }
 
-        /** Publishes the mirror's current state; unchanged pages keep their identity. */
         public CompletedChunkLevels publish() {
             return publish(null, null);
         }
 
         /**
-         * As {@link #publish()}, and reports to {@code entered} every chunk whose level matches {@code entering}
-         * in the new snapshot but not in the previous one, before the new snapshot is returned (FIX11 26.4,
-         * owner question 11: {@link NewlyTickingChunks} stamps a chunk before workers can see it ticking).
+         * Publishes the mirror and notifies {@code entered} of chunks newly matching {@code entering}
+         * before returning the snapshot, so {@link NewlyTickingChunks} stamps chunks before workers see them.
          */
         public CompletedChunkLevels publish(IntPredicate entering, LongConsumer entered) {
             if (dirty.isEmpty()) return published;

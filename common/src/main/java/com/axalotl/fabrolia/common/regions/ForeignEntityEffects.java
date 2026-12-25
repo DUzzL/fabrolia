@@ -11,14 +11,9 @@ import net.minecraft.world.level.entity.EntityInLevelCallback;
 import java.util.function.BooleanSupplier;
 
 /**
- * An effect that one island's tick has on an entity of another island. Vanilla finds the shooter
- * of a projectile wherever it is, so Thorns, a datapack's {@code post_attack} effect or a mod's
- * answer to a hit can reach a player who left by {@code /home}, a pearl or a portal while the
- * arrow was in the air. Run here, it would write a player whom another worker ticks, and a lethal
- * hit stopped the server (a death is a lifecycle change of its owner).
- *
- * <p>Main has the effect at this point of the island's tick ({@link IslandMainCall}), so that the order
- * and the result are vanilla's.
+ * Cross-island entity effects (e.g. Thorns, datapack {@code post_attack}, or mod hit callbacks
+ * reaching a shooter who moved to another island). Routed to Main at this point in the island's
+ * tick via {@link IslandMainCall} to preserve vanilla order and lifecycle ownership.
  */
 public final class ForeignEntityEffects {
 

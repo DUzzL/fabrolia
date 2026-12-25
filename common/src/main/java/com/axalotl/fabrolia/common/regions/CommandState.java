@@ -8,12 +8,16 @@ import net.minecraft.nbt.ListTag;
 import net.minecraft.nbt.Tag;
 import net.minecraft.resources.Identifier;
 import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.level.ServerLevel;
+import net.minecraft.world.level.block.state.BlockState;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.concurrent.locks.LockSupport;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
@@ -21,112 +25,49 @@ import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
 
 /**
- * Design 12: commands whose whole footprint is command state run without the all-island fence.
- *
- * <p>Command state is the server-wide state that only commands write: fake-player scores, command
- * storage and custom random sequences, plus blocks of the executing island itself. A command block
- * whose command touches nothing else runs inline on its island's thread (no routing to Main, no
- * park, no fence). A Main command (console, RCON, player) of the same shape runs on Main without
- * quiescing the islands. With coupling groups ({@link CouplingGroups}) all command blocks of a
- * level form one island, so they keep vanilla's order among themselves.
- *
- * <p>Exclusion is a fair read/write lock instead of the fence:
- * <ul>
- *   <li>write: every inline command-state command (island or Main). Writers exclude each other.</li>
- *   <li>read: every other thread that touches command state while islands run: owner-local
- *   function bodies and their fake-score pre-check (they read fake scores and storage, and keep
- *   the live storage compound while a line runs), criteria score writes of players (they write
- *   their own holder's score map, which a fake-holder writer could share by name), and the
- *   scoreboard sync of a joining player on Main. Readers do not exclude each other.</li>
- *   <li>everything else that touches command state runs under the all-island fence (routed bodies,
- *   fenced Main commands and functions, saves), so no island runs, including no lock holder.</li>
- * </ul>
- *
- * <p>Bounded wait: a writer tries the lock for {@link #ISLAND_WAIT_NANOS} (island) or
- * {@link #MAIN_WAIT_NANOS} (Main). On timeout the command takes its previous path (island: routed
- * to Main under the fence; Main: the fence). Readers never hold the lock across a wait for Main
- * or another island, except a reader that parks inside an owner-local body for a fenced
- * escalation; a writer then times out and falls back.
- *
- * <p>FIX11 adds the Main window ({@link #runMainWindow}): datapack functions whose whole call
- * closure is command state ({@link CommandStateFunctions}) and, when switched on, Main commands of
- * that shape run under the write lock instead of the all-island fence. The window first lands a
- * head or tail write on a common island boundary (FIX10 {@link LandingGate}, without the fence),
- * then claims every island that can run command-state commands inline (each level's command
- * island and every island that ran one in the last second), so the write falls between two units
- * of each of them, as under the fence; other islands only read command state, under the read side.
- * It also bounds the storage an inline command may copy ({@link #STORAGE_MAX_TAGS})
- * and orders inline commands of different levels ({@link CommandLevelOrder}).
- *
- * <p>Feature off ({@code -Dfabrolia.orderIds=false}, {@code -Dfabrolia.coupling=false} or
- * {@code -Dfabrolia.d12.inline=false}): {@link #ENABLED} is a constant false; no lock is taken.
+ * Runs commands whose whole footprint is command state (fake-player scores, command storage,
+ * custom random sequences, and local island blocks) without the all-island fence.
+ * A fair RW lock separates inline writers (command blocks on their coupling island, or Main
+ * functions via {@link #runMainWindow}) from concurrent readers (owner-local function bodies,
+ * player criteria writes, joining-player scoreboard sync). Everything else runs under the full
+ * fence. Writers wait up to {@link #ISLAND_WAIT_NANOS}/{@link #MAIN_WAIT_NANOS} before falling
+ * back to routing/fencing; cross-level order uses {@link CommandLevelOrder}.
  */
 public final class CommandState {
     public static final boolean ENABLED = CouplingGroups.ENABLED
             && Boolean.parseBoolean(System.getProperty("fabrolia.d12.inline", "true"));
 
-    /**
-     * FIX11 step 3: a datapack function whose whole call closure is command state runs in the Main
-     * window instead of the all-island function fence; the same for {@code /schedule} of it.
-     */
+    /** Run pure command-state datapack functions (and their {@code /schedule}) in the Main window. */
     public static final boolean FUNCTIONS_ENABLED = ENABLED
             && Boolean.parseBoolean(System.getProperty("fabrolia.d12.functions", "true"));
 
     static final long ISLAND_WAIT_NANOS = 2_000_000L;
     static final long MAIN_WAIT_NANOS = 20_000_000L;
-    /** Main window: total time to take the claims of the command-state islands. */
+    /** Main window budget to claim all command-state islands. */
     static final long CLAIM_WAIT_NANOS = 20_000_000L;
-    /** An island that ran an inline command-state command this recently is claimed by the window. */
+    /** Islands with an inline command within this window are claimed by {@link #runMainWindow}. */
     static final long RECENT_INLINE_NANOS = 1_000_000_000L;
     /**
-     * FIX11 step 8: an inline command copies each storage compound it reads ({@code get} under the
-     * write side, see {@code CommandStorageCommandStateMixin}). Above this many tags in one
-     * compound the command takes the old path (route or fence) instead. Negative: no bound.
-     *
-     * <p>Choice of 4096: copying a tag costs roughly 50–100 ns (one object, plus a map entry for a
-     * compound member), so a copy of 4096 tags costs about 0.2–0.4 ms, a fifth of the island
-     * writer's 2 ms lock bound; readers of other islands wait for at most that much more. The size
-     * check walks at most this many tags (no copy), a few µs.
+     * Max tag weight per inline storage copy ({@code CommandStorageCommandStateMixin}); larger
+     * compounds fall back to route/fence. Negative disables the bound.
      */
     static final int STORAGE_MAX_TAGS = 4096;
 
     /**
-     * FIX11 c2 (review B1): one island run is atomic against other command-state writers, as in
-     * vanilla, where nothing runs between two blocks of one chain. A run is one
-     * {@code CommandBlock.tick} on a region worker: the impulse or repeat head and the chain blocks
-     * it executes in that tick ({@link #islandRun}). Its first inline command-state command takes
-     * the write side as before (order token, {@link #ISLAND_WAIT_NANOS} bound, routed fallback);
-     * the run keeps it until it ends. It releases it earlier only before its island parks for
-     * Main (a routed command of the chain): Main's fenced body reads command state, and readers of
-     * other islands blocked on the write side would never let Main's fence complete. The run's
-     * later commands take it again (counted as a split; the chain is then atomic per segment
-     * between routed commands, as Main runs the routed command under the fence at that point).
-     *
-     * <p>Waits on a held run: a writer of another island waits at most {@link #ISLAND_WAIT_NANOS}
-     * and routes (Main runs it under the fence, after the run); Main's window writer waits at most
-     * {@code MAIN_WAIT_NANOS} and takes the fence; a reader waits for the rest of the run, which
-     * vanilla runs whole in its tick too (one chain, at most {@code maxCommandChainLength}
-     * blocks), with {@link #READ_FAIL_NANOS} as the fail-stop bound. Island function head passes
-     * hold the read side for the whole pass in the same way ({@code IslandFunctionHead.runIslandHead}).
-     * Switch: {@code -Dfabrolia.d12.runHold=false} (per command, the c1 behaviour).
+     * Keep the write lock across one command-block tick ({@link #islandRun}, head plus chain) so
+     * chains stay atomic against other command-state writers; released before parking for Main.
+     * Switch: {@code -Dfabrolia.d12.runHold=false}.
      */
     static volatile boolean RUN_HOLD = Boolean.parseBoolean(System.getProperty("fabrolia.d12.runHold", "true"));
-    /**
-     * A reader that has not got the read side after this long fails the server (fail-stop instead
-     * of a hang). Every writer holds the write side for one command, one run (one chain, which a
-     * vanilla tick runs whole) or one Main window (one function, which a
-     * vanilla tick would run whole), so only a stuck writer reaches it; 60 s is the vanilla
-     * watchdog's tick limit.
-     */
+    /** Reader fail-stop bound (vanilla watchdog tick limit) in case a writer hangs. */
     static final long READ_FAIL_NANOS = 60_000_000_000L;
-    /** Main's waits for the lock are sliced so it keeps servicing chunk executors (review M7). */
+    /** Main lock wait slice so Main keeps servicing chunk executors. */
     static final long MAIN_SLICE_NANOS = 250_000L;
 
     private CommandState() {}
 
     private static final ReentrantReadWriteLock LOCK = new ReentrantReadWriteLock(true);
 
-    // Diagnostics (read by the orderids debug line).
     static final LongAdder ISLAND_INLINE = new LongAdder();
     static final LongAdder NOT_STATE = new LongAdder();
     static final LongAdder HOLDER_ROUTED = new LongAdder();
@@ -137,7 +78,7 @@ public final class CommandState {
     static final LongAdder READ_WAIT_NANOS = new LongAdder();
     static final LongAdder FUNCTION_INLINE = new LongAdder();
     static final LongAdder STORAGE_ROUTED = new LongAdder();
-    /** Functions that took the fence because an island had left Main work that precedes them. */
+    /** Functions/commands routed because an island left preceding Main work (e.g. advancement rewards). */
     static final LongAdder HANDED_OVER_ROUTED = new LongAdder();
     static final LongAdder CLAIMS = new LongAdder();
     static final LongAdder CLAIM_CONTENDED = new LongAdder();
@@ -147,28 +88,21 @@ public final class CommandState {
     static final LongAdder WINDOW_LANDINGS = new LongAdder();
     static final LongAdder FUNCTION_NOT_STATE = new LongAdder();
     static final LongAdder WINDOW_HOLD_NANOS = new LongAdder();
-    static final java.util.concurrent.atomic.AtomicLong WINDOW_HOLD_MAX_NANOS = new java.util.concurrent.atomic.AtomicLong();
-    /** FIX11 c2 (B1): island runs that held the write side, their hold time, splits and yields. */
+    static final AtomicLong WINDOW_HOLD_MAX_NANOS = new AtomicLong();
     static final LongAdder RUNS = new LongAdder();
     static final LongAdder RUN_REUSED = new LongAdder();
     static final LongAdder RUN_HOLD_NANOS = new LongAdder();
-    static final java.util.concurrent.atomic.AtomicLong RUN_HOLD_MAX_NANOS = new java.util.concurrent.atomic.AtomicLong();
+    static final AtomicLong RUN_HOLD_MAX_NANOS = new AtomicLong();
     static final LongAdder RUN_SPLITS = new LongAdder();
-    static final java.util.concurrent.atomic.AtomicLong READ_WAIT_MAX_NANOS = new java.util.concurrent.atomic.AtomicLong();
-    static final java.util.concurrent.atomic.AtomicLong WRITE_WAIT_MAX_NANOS = new java.util.concurrent.atomic.AtomicLong();
-    /** Island function head passes that held the read side, and the longest such hold. */
+    static final AtomicLong READ_WAIT_MAX_NANOS = new AtomicLong();
+    static final AtomicLong WRITE_WAIT_MAX_NANOS = new AtomicLong();
     static final LongAdder PASS_HOLDS = new LongAdder();
-    static final java.util.concurrent.atomic.AtomicLong PASS_HOLD_MAX_NANOS = new java.util.concurrent.atomic.AtomicLong();
-    /** Commands that keep the routed/fenced path, by reason (root or rule), for the frequency table. */
+    static final AtomicLong PASS_HOLD_MAX_NANOS = new AtomicLong();
     static final ConcurrentHashMap<String, LongAdder> ROUTED_REASONS = new ConcurrentHashMap<>();
-    /** A reason can contain a word of the command, so their number has no other bound. */
+    /** Cap on distinct reason keys since a reason can include a command token. */
     static final int MAX_ROUTED_REASONS = 256;
 
-    /**
-     * A parsed command: whether its shape is command state only, and what to check per run.
-     * {@code storages}: command storage ids it reads or writes; {@code calls}: functions it calls
-     * (function lines only, {@link #parseLine}).
-     */
+    /** Parsed command-state check; {@code calls} is populated only by {@link #parseLine}. */
     record Plan(boolean ok, String[] holders, String[] blockCoords, String[] storages, String[] calls,
                 String reason) {
         static Plan reject(String reason) {
@@ -178,12 +112,9 @@ public final class CommandState {
 
     private static final ConcurrentHashMap<String, Plan> PLANS = new ConcurrentHashMap<>();
 
-    // ------------------------------------------------------------------ writers
-
     /**
-     * Region worker, inside the unit of the island that owns {@code d}, for a command block of that
-     * island. Runs {@code body} inline when the command is command-state only and the lock is
-     * taken within the bound; returns null when the command must take the routed path.
+     * Worker: runs a command block inline when its footprint is command state only and the write
+     * lock is acquired in time; returns null to fall back to the routed path.
      */
     static Boolean tryIslandInline(String command, BlockPos src, RegionizedServer rs, EpochDomain d,
                                    BooleanSupplier body) {
@@ -200,9 +131,7 @@ public final class CommandState {
                 return null;
             }
         }
-        // One island per level runs command-state commands: the one that holds every
-        // command-block cell of its level (the coupling group). A command block in another island
-        // (placed before the next coupling rebuild, or a minecart outside the group) routes.
+        // Only the level's coupling command island runs inline; uncoupled blocks/minecarts route.
         IslandRegistry.PIsland island = d.owner;
         if (island == null || !CouplingGroups.holdsAllCommandCells(island)) {
             reject("not-coupled");
@@ -210,7 +139,7 @@ public final class CommandState {
         }
         long l = d.unitGameTime;
         if (AdvancementBuffer.hasPreceding(from -> from.precedes(l, island))) {
-            // A reward function of the last tick can write the same score. Main applies it before the routed command.
+            // A preceding tick's reward function can write the same score; Main applies it before routing.
             HANDED_OVER_ROUTED.increment();
             reject("handed-over");
             return null;
@@ -219,14 +148,12 @@ public final class CommandState {
         boolean inRun = w.commandStateRunDepth > 0;
         boolean reused = w.commandStateRunHeld;
         if (!reused) {
-            // FIX11 step 7: vanilla's level order against the command islands of other levels.
             CommandLevelOrder.beforeInline(island, l);
             if (!lockWrite(ISLAND_WAIT_NANOS)) return null;
         }
         boolean entered = false;
         try {
-            // FIX11 step 8: checked before the inline flag is set, so the size walk reads the
-            // live compounds (no copy).
+            // Checked before setting commandStateInline so the size walk reads live compounds without copying.
             if (!storagesWithinBound(rs.level.getServer(), plan.storages(), 1L)) {
                 STORAGE_ROUTED.increment();
                 reject("storage-size");
@@ -237,7 +164,6 @@ public final class CommandState {
             // A run's hold stays (the routed path releases it before it parks).
             if (!entered && !reused) LOCK.writeLock().unlock();
         }
-        // This command's own hold (released below), unless a run keeps it.
         boolean perCommand = !reused && !(inRun && RUN_HOLD);
         if (reused) {
             RUN_REUSED.increment();
@@ -259,30 +185,19 @@ public final class CommandState {
         }
     }
 
-    /**
-     * FIX11 c2 (B1): runs one island command-block tick (head plus chain) as one run: the write
-     * side its first inline command takes is kept until the run ends (see {@link #RUN_HOLD}).
-     * Anything else (feature off, Main, a worker outside an island) runs {@code body} as is.
-     */
+    /** Runs one island command-block tick (head + chain) keeping the write lock across inline commands. */
     public static void islandRun(Runnable body) {
         islandRun(body, null, null, null);
     }
 
-    /**
-     * {@link #islandRun(Runnable)} for the command block at {@code pos} ({@code state} its block
-     * state). Null arguments: the run counts as one that can observe a player.
-     */
-    public static void islandRun(Runnable body, net.minecraft.server.level.ServerLevel level, BlockPos pos,
-                                 net.minecraft.world.level.block.state.BlockState state) {
+    /** {@link #islandRun(Runnable)} for {@code pos}; null arguments treat the run as player-observing. */
+    public static void islandRun(Runnable body, ServerLevel level, BlockPos pos, BlockState state) {
         if (!ENABLED || !(Thread.currentThread() instanceof RegionWorkerThread w)) {
             body.run();
             return;
         }
         if (w.commandStateRunDepth++ == 0 && PlayerTickOrder.ENABLED) {
-            // FIX11 c4 (C): a run that can observe a player (its command or its chain's) makes this
-            // island an observer (PlayerTickOrder) before its observing command first routes: the
-            // players of that tick must already wait for it (marking only on an observing routed
-            // body let a round's first conditional read come after the player's tick).
+            // Mark observer before any observing command routes so players of this tick already wait for it.
             EpochDomain d = w.currentRegion != null && w.currentRegion.domain != null
                     ? w.currentRegion.domain : w.currentDomain;
             int scan = d == null ? 0 : PlayerTickOrder.commandBlockScan(level, pos, state);
@@ -297,11 +212,7 @@ public final class CommandState {
         }
     }
 
-    /**
-     * FIX11 c2 (B1): an island coordinator is about to park for Main (a routed command or function
-     * line). A run's write hold ends here: Main's fenced body reads command state, and an island
-     * reader blocked on the write side would never let the fence complete.
-     */
+    /** Release a run's write hold before parking for Main so readers on other islands don't stall Main's fence. */
     static void beforeIslandPark() {
         if (Thread.currentThread() instanceof RegionWorkerThread w && w.commandStateRunHeld) {
             endRunHold(w);
@@ -318,21 +229,17 @@ public final class CommandState {
         LOCK.writeLock().unlock();
     }
 
-    /** FIX11 c2 (B1): an island function head pass held the read side for {@code nanos}. */
     static void notePassHold(long nanos) {
         PASS_HOLDS.increment();
         PASS_HOLD_MAX_NANOS.accumulateAndGet(nanos, Math::max);
     }
 
     /**
-     * Physical Main, outside any fence, for a function the active plan judged command state
-     * ({@code verdict}, null for none): true when it ran in the Main window instead of the
-     * all-island function fence. False: nothing ran, the caller takes the fence.
+     * Physical Main, outside any fence: runs a command-state function in the Main window, or returns false to fence.
      */
     public static boolean tryMainFunction(CommandStateFunctions.Verdict verdict, Runnable body) {
         if (!FUNCTIONS_ENABLED) return false;
         if (verdict == null || !verdict.ok()) {
-            // Not command state: the fence, as before (counted apart from the command reasons).
             FUNCTION_NOT_STATE.increment();
             return false;
         }
@@ -345,29 +252,9 @@ public final class CommandState {
     }
 
     /**
-     * The Main window: land, claim the command-state islands, take the write side, check the
-     * storage bound, run {@code body}. Every step is bounded and counted; a step that fails
-     * releases what was taken and returns false before {@code body} is entered.
-     *
-     * <ol>
-     *   <li>Landing ({@link LandingGate#commandStateLandingBegins}): a head write (scheduled
-     *   function) or tail write (marked Main command) lands on a common island boundary as in
-     *   FIX10 (W2 sync, at most {@link LandingGate#SYNC_NANOS}); a Main-resident {@code #tick}
-     *   root lands as a head write without W2 (FIX11 c2 B, {@link LandingGate}).</li>
-     *   <li>Claims: every island that can run command-state commands inline, i.e. each level's
-     *   command island ({@link CouplingGroups#isCommandIsland}) and every island that ran one in
-     *   the last second. Bounded by {@link #CLAIM_WAIT_NANOS} in total; an island that waits for a
-     *   routed command waits for Main, so the window gives up at once.</li>
-     *   <li>Write side, bounded by {@link #MAIN_WAIT_NANOS}.</li>
-     *   <li>Storage bound ({@link #STORAGE_MAX_TAGS}).</li>
-     *   <li>No statistic, advancement or reward function of an island's last tick waits for Main:
-     *   vanilla ran it inside that tick, before this function. The fence applies it first
-     *   ({@link IslandCommands#settleHandedOver}).</li>
-     * </ol>
-     *
-     * A landing whose body did not run stays in force: the fence the caller takes next completes
-     * it (its {@code land} returns at once, its release ends it); without a fence the next Main
-     * frame ends it as abandoned.
+     * Main window: land on a common island boundary, claim all command-state writer islands, take
+     * the write lock, check storage bounds and deferred rewards, then run {@code body}. On failure
+     * before entry, releases taken resources (any landing stays in force for the fallback fence).
      */
     private static boolean runMainWindow(String kind, String[] holders, String[] storages, long storageLines,
                                          Runnable body) {
@@ -466,8 +353,7 @@ public final class CommandState {
                     return false;
                 }
                 if (island.playerOrderPark() != null) {
-                    // FIX11 c4: it waits for other islands' routed commands (the player order):
-                    // the fence path runs them and finds it parked at its frame.
+                    // Parked for player order; the fence path drains routed bodies and finds it parked.
                     CLAIM_PLAYER_PARKED.increment();
                     return false;
                 }
@@ -489,12 +375,7 @@ public final class CommandState {
 
     private static final ThreadLocal<Boolean> MAIN_WINDOW = new ThreadLocal<>();
 
-    /**
-     * Physical Main, inside the Main window: whether a nested Main command dispatch may run in
-     * place. Only a command-state command without blocks or calls may; anything else would need
-     * the fence, which cannot be taken while this thread holds the write side (an island reader
-     * blocked on it would never let its unit end).
-     */
+    /** Main window: allow nested dispatch only for pure command-state commands (no fence while write-locked). */
     public static boolean nestedAllowed(String command) {
         if (command == null) return false;
         Plan plan = plan(command);
@@ -505,10 +386,7 @@ public final class CommandState {
         return true;
     }
 
-    /**
-     * Fail-stop for a fence or a blocking claim inside the Main window: islands blocked on the
-     * read side cannot end their units while this thread holds the write side.
-     */
+    /** Fail-stop if Main attempts a fence or blocking claim while holding the write lock. */
     public static void forbidInMainWindow(String what) {
         if (ENABLED && MAIN_WINDOW.get() != null) {
             IslandCommands.publishAndPropagate(new IllegalStateException(
@@ -516,7 +394,6 @@ public final class CommandState {
         }
     }
 
-    /** The current thread runs an inline command-state command (it holds the write side). */
     public static boolean inlineWriterOnThisThread() {
         if (!ENABLED) return false;
         Thread t = Thread.currentThread();
@@ -524,17 +401,14 @@ public final class CommandState {
         return MAIN_WINDOW.get() != null;
     }
 
-    /** Tests and assertions: the current thread runs a command under the write lock. */
     static boolean writeHeldByCurrentThread() {
         return LOCK.isWriteLockedByCurrentThread();
     }
 
-    /** Tests: a thread waits for the lock. */
     static boolean lockQueued() {
         return LOCK.hasQueuedThreads();
     }
 
-    /** True inside the Main window (a command or a function): nested dispatch must not fence. */
     public static boolean mainWindowHeld() {
         return ENABLED && MAIN_WINDOW.get() != null;
     }
@@ -553,7 +427,7 @@ public final class CommandState {
     private static boolean lockWrite(long waitNanos) {
         ReentrantReadWriteLock.WriteLock wl = LOCK.writeLock();
         if (wl.tryLock()) return true;
-        // A thread that holds the read lock cannot upgrade; its command keeps the old path.
+        // Read lock cannot upgrade; fall back to the routed/fenced path.
         if (LOCK.getReadHoldCount() > 0) {
             reject("read-held");
             return false;
@@ -565,8 +439,7 @@ public final class CommandState {
             if (Thread.currentThread() instanceof RegionWorkerThread) {
                 got = wl.tryLock(waitNanos, TimeUnit.NANOSECONDS);
             } else {
-                // Review M7: Main keeps servicing chunk executors while it waits (an island reader
-                // may wait for a chunk service; IslandCommands lock order). A no-op off Main.
+                // Main slices its wait to keep servicing chunk executors (IslandCommands lock order).
                 long deadline = t0 + waitNanos;
                 while (true) {
                     long left = deadline - System.nanoTime();
@@ -593,16 +466,9 @@ public final class CommandState {
     }
 
     /**
-     * Writer, holding the write side, before the inline flag is set: true when the copies the
-     * body may make stay within {@link #STORAGE_MAX_TAGS}, i.e. {@code storageLines} (storage lines
-     * it runs, 1 for one command) times the largest compound it names.
-     *
-     * <p>Review M5 (documented limit, performance only): the bound counts storage lines, not storage
-     * reads. The inline copy-on-read copies on every {@code CommandStorage.get}, and one line can read
-     * several storages or one storage twice, so the copies a body makes can exceed the bound by that
-     * factor. The result of the body does not change; only its copy cost can be larger than the
-     * bound suggests. A per-line count of storage references in {@code CommandStateFunctions} would
-     * make it exact.
+     * Writer, write-locked before setting {@code commandStateInline}: checks {@code storageLines}
+     * times each named compound's weight against {@link #STORAGE_MAX_TAGS}.
+     * Performance-only limit: counts storage lines rather than per-line {@code get} calls.
      */
     static boolean storagesWithinBound(MinecraftServer server, String[] storages, long storageLines) {
         if (storages.length == 0 || STORAGE_MAX_TAGS < 0 || server == null) return true;
@@ -618,10 +484,7 @@ public final class CommandState {
         return true;
     }
 
-    /**
-     * Copy weight of {@code root}: one per tag, plus one per 32 elements of a primitive array.
-     * Stops as soon as the weight exceeds {@code limit} (so the walk itself is bounded).
-     */
+    /** Copy weight (1 per tag + 1 per 32 primitive-array elements), stopping once &gt; {@code limit}. */
     static int weight(Tag root, int limit) {
         if (root == null) return 0;
         ArrayDeque<Tag> stack = new ArrayDeque<>();
@@ -657,13 +520,10 @@ public final class CommandState {
         count.increment();
     }
 
-    // ------------------------------------------------------------------ readers
-
     static boolean readByCurrentThread() {
         return LOCK.getReadHoldCount() > 0;
     }
 
-    /** Runs {@code body} holding the read side (no-op when the feature is off). */
     public static void read(Runnable body) {
         if (!ENABLED) {
             body.run();
@@ -690,17 +550,14 @@ public final class CommandState {
     private static void lockRead() {
         ReentrantReadWriteLock.ReadLock rl = LOCK.readLock();
         try {
-            // tryLock(0) honours fairness: it does not barge past a queued writer.
+            // tryLock(0) honours fairness and does not barge past a queued writer.
             if (rl.tryLock(0L, TimeUnit.NANOSECONDS)) return;
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         }
         READ_CONTENDED.increment();
         long t0 = System.nanoTime();
-        // Bounded (FIX11 c2): a writer holds the lock for one command, one island run or one Main
-        // window, each bounded; a reader still waiting after READ_FAIL_NANOS found a stuck writer
-        // and fails the server instead of hanging it. Main waits in slices and keeps servicing
-        // chunk executors meanwhile (review M7).
+        // Fail-stop after READ_FAIL_NANOS on a stuck writer; Main slices waits to pump chunk services.
         boolean main = !(Thread.currentThread() instanceof RegionWorkerThread);
         long deadline = t0 + READ_FAIL_NANOS;
         boolean got = false;
@@ -713,7 +570,7 @@ public final class CommandState {
             }
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
-            // Keep the read semantics: an interrupted reader still needs the lock.
+            // Interrupted reader still requires the lock for its body.
             rl.lock();
             got = true;
         }
@@ -727,14 +584,7 @@ public final class CommandState {
         }
     }
 
-    // ------------------------------------------------------------------ holders
-
-    /**
-     * Holders other threads can write outside the fence are excluded: selectors and wildcards
-     * (they reach entities), UUID holders (a non-player entity's removal resets them on its island)
-     * and online players (their own island writes criteria scores and the holder is also their
-     * team member name).
-     */
+    /** Excludes holders other threads can write outside the fence: selectors, wildcards, UUIDs, online players. */
     static boolean holderOwnable(String h) {
         if (h.isEmpty() || h.charAt(0) == '@' || h.equals("*")) return false;
         if (looksLikeUuid(h)) return false;
@@ -742,10 +592,7 @@ public final class CommandState {
     }
 
     /**
-     * Exactly the names vanilla's {@code ScoreHolderArgument} resolves as an entity UUID: it tries
-     * {@link java.util.UUID#fromString} on every name (review I3; a signed group such as
-     * {@code +1-2-3-4-5} parses). {@code fromString} accepts only strings of at most 36 chars with
-     * exactly four dashes, so the cheap pre-check keeps the exception off the common path.
+     * Matches vanilla {@code ScoreHolderArgument} ({@link UUID#fromString}, incl. signed groups) with a fast pre-check.
      */
     static boolean looksLikeUuid(String h) {
         if (h.length() > 36) return false;
@@ -755,14 +602,12 @@ public final class CommandState {
         }
         if (dashes != 4) return false;
         try {
-            java.util.UUID.fromString(h);
+            UUID.fromString(h);
             return true;
         } catch (IllegalArgumentException e) {
             return false;
         }
     }
-
-    // ------------------------------------------------------------------ grammar
 
     static Plan plan(String command) {
         Plan p = PLANS.get(command);
@@ -773,16 +618,12 @@ public final class CommandState {
         return p;
     }
 
-    /** A single command (command block, console, RCON, player): no {@code function}, no {@code return}. */
+    /** Single command: no {@code function} or {@code return}. */
     static Plan parse(String command) {
         return parse(command, false);
     }
 
-    /**
-     * FIX11: one line of a datapack function. As {@link #parse}, plus plain {@code function <id>}
-     * calls (recorded in {@link Plan#calls}; a tag, macro arguments or {@code with} are not command
-     * state) and {@code return <int>|fail|run <command>}.
-     */
+    /** Function line: also allows plain {@code function <id>} (no tags/macros) and {@code return}. */
     static Plan parseLine(String text) {
         return parse(text, true);
     }

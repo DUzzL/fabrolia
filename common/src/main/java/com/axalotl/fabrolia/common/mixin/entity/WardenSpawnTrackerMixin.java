@@ -13,25 +13,9 @@ import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
 
 /**
- * Warden switch fix (2026-11-01) — the defect write-up is on
- * {@link WardenWarningClock}.
- *
- * <ol>
- *   <li><b>Arming clock.</b> {@code tryWarn} runs in the shrieker's venue and
- *       may warn a player who ticks on another island (the owner of a
- *       projectile that reached the shrieker). The wrap reads the shrieker's
- *       clock once; an arm inside that warning records it, and
- *       {@code onCooldown} measures the cooldown in it for every reader.
- *       Outside a warning, or with async islands off, the record is cleared
- *       and the vanilla counter decides.</li>
- *   <li><b>Cross-island access.</b> That warning writes the foreign player's
- *       tracker while the player's own island ticks it. Each tracker operation
- *       is atomic under the tracker's monitor; {@code copyData} takes only the
- *       target's monitor (no nested locks), so a copy can read a source that
- *       its owner ticks at the same moment, one tick apart at most. Routing
- *       the write to the owner instead would delay the answer the shrieker
- *       needs in this tick.</li>
- * </ol>
+ * Records the shrieker's island clock when {@code tryWarn} arms the cooldown
+ * ({@link WardenWarningClock}) and synchronizes tracker operations under the tracker's monitor
+ * ({@code copyData} locks only the target to avoid nested locks).
  */
 @Mixin(WardenSpawnTracker.class)
 public abstract class WardenSpawnTrackerMixin implements WardenWarningClock.Tracked {

@@ -5,12 +5,8 @@ import com.axalotl.fabrolia.common.regions.RegionScheduler;
 import net.minecraft.world.entity.animal.Animal;
 
 /**
- * One birth per pair while every entity ticks as its own pool task ({@code enableRegionThreading = false}). There both
- * partners can find the other in love at the same time.
- *
- * <p>Regions tick a pair one after the other, as vanilla does. Vanilla's own checks are enough there, and which of the
- * two animals has the young must not be decided here: often only one of them can. The partner of a sitting cat has no
- * goal of its own, and {@code AnimalMakeLove} runs in the animal that began it.
+ * Serialises pair breeding only in flat mode ({@code enableRegionThreading = false}),
+ * where both partners can tick concurrently. Region mode ticks them sequentially like vanilla.
  */
 public final class FlatBreeding {
 

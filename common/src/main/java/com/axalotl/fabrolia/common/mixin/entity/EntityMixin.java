@@ -2,20 +2,35 @@ package com.axalotl.fabrolia.common.mixin.entity;
 
 import com.axalotl.fabrolia.common.ParallelProcessor;
 import com.axalotl.fabrolia.common.parallelised.utils.FabroliaTrackingDirtyFlag;
+import com.axalotl.fabrolia.common.parallelised.utils.SpawnCensus;
 import com.axalotl.fabrolia.common.regions.EntityTickLease;
 import com.axalotl.fabrolia.common.regions.FabroliaLocks;
+import com.axalotl.fabrolia.common.regions.FailStops;
 import com.axalotl.fabrolia.common.regions.ForeignEntityEffects;
 import com.axalotl.fabrolia.common.regions.ForeignMainWork;
 import com.axalotl.fabrolia.common.regions.IslandMainCall;
+import com.axalotl.fabrolia.common.regions.NetherPortalPlayerAccess;
+import com.axalotl.fabrolia.common.regions.NetherPortalTransfers;
+import com.axalotl.fabrolia.common.regions.RegionKeyed;
 import com.axalotl.fabrolia.common.regions.RegionScheduler;
+import com.axalotl.fabrolia.common.regions.RegionalPlayerEntityTicksV2;
+import com.axalotl.fabrolia.common.regions.RegionalPlayerEntityTicksV2.LifecycleLeaseScope;
+import com.axalotl.fabrolia.common.regions.RegionalPlayerEntityTicksV2.LifecycleMutationKind;
+import com.axalotl.fabrolia.common.regions.TickListMember;
+import com.axalotl.fabrolia.common.regions.VanillaOutcome;
 import com.llamalad7.mixinextras.injector.ModifyExpressionValue;
+import com.llamalad7.mixinextras.injector.v2.WrapWithCondition;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
-import net.minecraft.world.entity.Entity;
+import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.PositionMoveRotation;
+import net.minecraft.world.entity.Relative;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.entity.EntityInLevelCallback;
+import net.minecraft.world.level.portal.TeleportTransition;
 import org.objectweb.asm.Opcodes;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
@@ -24,14 +39,14 @@ import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
-import com.axalotl.fabrolia.common.regions.RegionKeyed;
-import com.axalotl.fabrolia.common.regions.FailStops;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Supplier;
 
 @Mixin(Entity.class)
 public abstract class EntityMixin implements ParallelProcessor.TickGuard, RegionKeyed,
-        com.axalotl.fabrolia.common.regions.TickListMember,
-        com.axalotl.fabrolia.common.parallelised.utils.SpawnCensus.Ledger {
+        TickListMember, SpawnCensus.Ledger {
 
     private final Object fabrolia$censusLock = new Object();
     private ServerLevel fabrolia$censusLevel;
@@ -73,8 +88,7 @@ public abstract class EntityMixin implements ParallelProcessor.TickGuard, Region
         fabrolia$censusState = state;
     }
 
-
-    @org.spongepowered.asm.mixin.Unique
+    @Unique
     private volatile boolean fabrolia$portalPending;
 
     @Override
@@ -84,17 +98,15 @@ public abstract class EntityMixin implements ParallelProcessor.TickGuard, Region
 
     @Override
     public void fabrolia$setPortalPending(boolean pending) {
-        // Transaction visibility only. The eventual ServerPlayer.teleport wrapper
-        // owns the real lifecycle mutation after the source island claim retires.
+        // Visibility marker only; main's teleport resolver owns the actual lifecycle mutation.
         fabrolia$portalPending = pending;
     }
 
     /**
-     * True from before CAPTURED.put until after CAPTURED.remove, both written
-     * under CAMERAS by NetherPortalPlayerAccess; the volatile read orders a
-     * false answer after the remove that made it false.
+     * Set before CAPTURED.put and cleared after CAPTURED.remove under CAMERAS in NetherPortalPlayerAccess;
+     * the volatile read orders a false result after the remove.
      */
-    @org.spongepowered.asm.mixin.Unique
+    @Unique
     private volatile boolean fabrolia$portalCaptured;
 
     @Override
@@ -109,16 +121,14 @@ public abstract class EntityMixin implements ParallelProcessor.TickGuard, Region
 
     @Override
     public boolean fabrolia$isPortalResolutionOwner() {
-        return com.axalotl.fabrolia.common.regions.NetherPortalTransfers.isResolvingSource(this);
+        return NetherPortalTransfers.isResolvingSource(this);
     }
 
     @Unique
-    private final java.util.concurrent.atomic.AtomicReference<com.axalotl.fabrolia.common.regions.TickListMember.Place>
-            fabrolia$tickListPlace = new java.util.concurrent.atomic.AtomicReference<>();
+    private final AtomicReference<TickListMember.Place> fabrolia$tickListPlace = new AtomicReference<>();
 
     @Override
-    public java.util.concurrent.atomic.AtomicReference<com.axalotl.fabrolia.common.regions.TickListMember.Place>
-            fabrolia$tickListPlace() {
+    public AtomicReference<TickListMember.Place> fabrolia$tickListPlace() {
         return fabrolia$tickListPlace;
     }
 
@@ -138,9 +148,7 @@ public abstract class EntityMixin implements ParallelProcessor.TickGuard, Region
 
     @Override
     public boolean fabrolia$carryRegionTickMark(long expectedFrom, long newToken) {
-        // Pure CAS: succeeds only when the mark is EXACTLY the predecessor's current
-        // token, so an entity that never ticked under `expectedFrom` (any other
-        // value, including the initial one) is left untouched and stays eligible.
+        // CAS only from expectedFrom so an entity that never ticked under that predecessor stays eligible.
         if (expectedFrom == newToken) return false;
         return fabrolia$lastRegionTickToken.compareAndSet(expectedFrom, newToken);
     }
@@ -157,29 +165,12 @@ public abstract class EntityMixin implements ParallelProcessor.TickGuard, Region
         return true;
     }
 
-
-    @Shadow
-    public abstract Level level();
-
+    @Shadow public abstract Level level();
     @Shadow public abstract double getX();
     @Shadow public abstract double getY();
     @Shadow public abstract double getZ();
 
-
-    /**
-     * Bumps the tracking dirty flag whenever this entity's position actually changes.
-     * Used by {@code NearbyEntityTrackingMixin.fabrolia$idle} to decide whether VMP's
-     * {@code tick0} can be skipped: if no entity moved (and no player moved sub-section) since
-     * the last tick0, all of VMP's tracking iteration is unnecessary.
-     *
-     * <p>Cost: ~3 double compares + one atomic increment when the entity actually moved.
-     * For 1000 moving entities ≈ 20k atomic ops/sec (negligible). For stationary bots →
-     * setPos called with current coords (or not at all) → flag never bumps → tick0 skips.
-     *
-     * <p>Without this hook we'd miss in-section entity moves (mobs roaming within a chunk,
-     * items spinning) and the skip would be observably non-vanilla — nearby players would see
-     * those entities freeze until something else bumped the flag.
-     */
+    /** Marks tracking dirty on position change so VMP's {@code tick0} idle skip still observes in-section moves. */
     @Inject(method = "setPos(DDD)V", at = @At("HEAD"))
     private void fabrolia$markMovedIfChanged(double x, double y, double z, CallbackInfo ci) {
         if (this.getX() != x || this.getY() != y || this.getZ() != z) {
@@ -200,34 +191,26 @@ public abstract class EntityMixin implements ParallelProcessor.TickGuard, Region
 
     @Unique
     private <T> T fabrolia$withPlayerLifecycleLease(
-            com.axalotl.fabrolia.common.regions.RegionalPlayerEntityTicksV2.LifecycleMutationKind
-                    kind,
-            Entity[] participants, java.util.function.Supplier<T> body) {
+            LifecycleMutationKind kind, Entity[] participants, Supplier<T> body) {
         if (fabrolia$isUnpublishedRide(participants)) return body.get();
-        com.axalotl.fabrolia.common.regions.RegionalPlayerEntityTicksV2.LifecycleLeaseScope scope =
-                com.axalotl.fabrolia.common.regions.RegionalPlayerEntityTicksV2
-                        .beginLifecycleMutation(kind, participants);
+        LifecycleLeaseScope scope = RegionalPlayerEntityTicksV2.beginLifecycleMutation(kind, participants);
         if (scope.belongsToMain()) {
             return IslandMainCall.call("a change of a player",
                     () -> fabrolia$withPlayerLifecycleLease(kind, participants, body), () -> null);
         }
         // Vanilla's callers (packets, commands) outlive another mod's exception.
-        var outcome = new com.axalotl.fabrolia.common.regions.VanillaOutcome<T>();
+        var outcome = new VanillaOutcome<T>();
         Throwable failure = null;
         try {
             RegionScheduler.runSuccessBodyIfHealthy(() -> outcome.run(
-                    () -> com.axalotl.fabrolia.common.regions.NetherPortalPlayerAccess
-                            .withRidePublication(participants, body)));
+                    () -> NetherPortalPlayerAccess.withRidePublication(participants, body)));
         } catch (Throwable thrown) {
-            // A vanilla/Fabric lifecycle mutation has entered. Close the
-            // shared start gate before releasing any participant lease.
+            // Close the shared start gate before releasing any participant lease.
             failure = RegionScheduler.publishFatalAndSelectWinner(thrown);
         }
         try {
             failure = scope.finish(failure);
         } catch (Throwable cleanup) {
-            // LifecycleLeaseScope normally exhausts its own release ledger;
-            // this is only its terminal cleanup escape backstop.
             failure = fabrolia$mergeLifecycleFailure(failure, cleanup);
         }
         if (failure == null) {
@@ -238,8 +221,7 @@ public abstract class EntityMixin implements ParallelProcessor.TickGuard, Region
             }
         }
         if (failure != null) {
-            // finish() can also discover a cleanup-only failure. Re-select the
-            // generation winner so this wrapper never re-prefers a later one.
+            // Re-select the generation winner in case finish() surfaced a cleanup-only failure.
             failure = RegionScheduler.publishFatalAndSelectWinner(failure);
         }
         if (failure != null) FailStops.<RuntimeException>rethrow(failure);
@@ -247,13 +229,8 @@ public abstract class EntityMixin implements ParallelProcessor.TickGuard, Region
     }
 
     /**
-     * Worldgen-private ride assembly: structure pieces, spawn finalizers and
-     * entity deserialization mount entities no level has published yet (no
-     * PESM callback, no region index, no lease, no tracker) from threads the
-     * pool never admits, e.g. C2ME's worldgen workers. Such a component has
-     * nothing for the lifecycle fence to protect, so the body runs directly.
-     * One published participant or a ServerPlayer anywhere in the ride
-     * component restores the fenced path.
+     * Worldgen and deserialization (e.g. C2ME workers) can mount unpublished entities with no PESM callback
+     * or region key; bypass the lifecycle fence unless any participant in the ride tree is published or a player.
      */
     @Unique
     private static boolean fabrolia$isUnpublishedRide(Entity[] participants) {
@@ -279,8 +256,7 @@ public abstract class EntityMixin implements ParallelProcessor.TickGuard, Region
     }
 
     @Unique
-    private static Throwable fabrolia$mergeLifecycleFailure(
-            Throwable primary, Throwable cleanup) {
+    private static Throwable fabrolia$mergeLifecycleFailure(Throwable primary, Throwable cleanup) {
         if (primary == null) return cleanup;
         if (cleanup != null && cleanup != primary) primary.addSuppressed(cleanup);
         return primary;
@@ -296,20 +272,13 @@ public abstract class EntityMixin implements ParallelProcessor.TickGuard, Region
     public void fabrolia$setSyncCache(byte v) { fabrolia$syncCache = v; }
 
     /**
-     * Preserve vanilla departure visibility through the submitting claim.
-     * Players end this view with their own tick before late/listener work.
-     *
-     * <p>The shared {@code portalPending} reservation deliberately does not
-     * make {@code isRemoved()} globally true: save/index/pearl registries use
-     * that predicate to destructively cull entities. External mutation paths
-     * instead reject a pending source explicitly, while the exact Main resolver
-     * is authenticated by identity and thread.
+     * Spoof {@code isRemoved()} only for the submitting claim; keeping it globally false avoids
+     * save/index/pearl registries destructively culling a portal-pending source before main resolves it.
      */
     @WrapMethod(method = "isRemoved")
     private boolean fabrolia$removedWhileDeparted(Operation<Boolean> original) {
         if (original.call()) return true;
-        return fabrolia$portalPending
-                && com.axalotl.fabrolia.common.regions.NetherPortalTransfers.hasDepartedThisTick(this);
+        return fabrolia$portalPending && NetherPortalTransfers.hasDepartedThisTick(this);
     }
 
     @WrapMethod(method = "setRemoved(Lnet/minecraft/world/entity/Entity$RemovalReason;)V")
@@ -317,24 +286,16 @@ public abstract class EntityMixin implements ParallelProcessor.TickGuard, Region
         Entity self = (Entity) (Object) this;
         ForeignMainWork.changes(self);
         if (fabrolia$portalPending && !(self instanceof ServerPlayer)
-                && !com.axalotl.fabrolia.common.regions.NetherPortalTransfers.isResolvingSource(self)) {
-            // Once vanilla's portal transfer wins the serial order, later
-            // gameplay kill/discard attempts cannot consume the old source.
-            // Destructive gameplay entry points must reject the reservation
-            // before damage, inventory and drop effects. This final removal gate
-            // also protects direct kill/discard calls.
-            if (reason == Entity.RemovalReason.KILLED
-                    || reason == Entity.RemovalReason.DISCARDED) {
+                && !NetherPortalTransfers.isResolvingSource(self)) {
+            // Portal transfer won serial order; block direct kill/discard calls on the old source.
+            if (reason == Entity.RemovalReason.KILLED || reason == Entity.RemovalReason.DISCARDED) {
                 return;
             }
-            // Logout saves the pearl before removing it; a teleport by somebody else has copied
-            // the entity. A cancelled attempt can still pin the source while its worker unwinds;
-            // only these removals may proceed.
+            // Only unload/dimension-change removals may cancel a pending transfer and proceed.
             boolean leaving = reason == Entity.RemovalReason.UNLOADED_WITH_PLAYER
                     || reason == Entity.RemovalReason.UNLOADED_TO_CHUNK
                     || reason == Entity.RemovalReason.CHANGED_DIMENSION;
-            boolean cancelled = leaving
-                    && com.axalotl.fabrolia.common.regions.NetherPortalTransfers.cancelForUnload(self);
+            boolean cancelled = leaving && NetherPortalTransfers.cancelForUnload(self);
             if (!cancelled && fabrolia$portalPending) {
                 throw new IllegalStateException(
                         "portal-pending source received non-resolver removal: entity="
@@ -352,10 +313,7 @@ public abstract class EntityMixin implements ParallelProcessor.TickGuard, Region
 
     @Unique
     private void fabrolia$removeUnderLease(Entity self, Entity.RemovalReason reason, Operation<Void> original) {
-        fabrolia$withPlayerLifecycleLease(
-                com.axalotl.fabrolia.common.regions.RegionalPlayerEntityTicksV2
-                        .LifecycleMutationKind.HARD_EXIT,
-                new Entity[]{self}, () -> {
+        fabrolia$withPlayerLifecycleLease(LifecycleMutationKind.HARD_EXIT, new Entity[]{self}, () -> {
             synchronized (FabroliaLocks.entityLock(fabrolia$lock)) {
                 original.call(reason);
             }
@@ -363,20 +321,14 @@ public abstract class EntityMixin implements ParallelProcessor.TickGuard, Region
         });
     }
 
-    /**
-     * A queued portal source is no longer a collision participant in vanilla.
-     * Its independently indexed passengers also reach this generic push path.
-     * Exclude both endpoints' reserved roots without reserving the passengers
-     * themselves; the exact resolver remains permitted to complete the transfer.
-     */
+    /** Exclude pending portal sources and their independently indexed passengers from entity pushing. */
     @WrapMethod(method = "push(Lnet/minecraft/world/entity/Entity;)V")
-    private void fabrolia$skipPortalReservedPush(
-            Entity other, Operation<Void> original) {
+    private void fabrolia$skipPortalReservedPush(Entity other, Operation<Void> original) {
         Entity self = (Entity) (Object) this;
-        if (com.axalotl.fabrolia.common.regions.NetherPortalTransfers.isSourceMutationBlocked(self)
-                || com.axalotl.fabrolia.common.regions.NetherPortalTransfers.isSourceMutationBlocked(other)
-                || com.axalotl.fabrolia.common.regions.NetherPortalTransfers.isSourceMutationBlocked(self.getRootVehicle())
-                || com.axalotl.fabrolia.common.regions.NetherPortalTransfers.isSourceMutationBlocked(other.getRootVehicle())) {
+        if (NetherPortalTransfers.isSourceMutationBlocked(self)
+                || NetherPortalTransfers.isSourceMutationBlocked(other)
+                || NetherPortalTransfers.isSourceMutationBlocked(self.getRootVehicle())
+                || NetherPortalTransfers.isSourceMutationBlocked(other.getRootVehicle())) {
             return;
         }
         original.call(other);
@@ -386,10 +338,7 @@ public abstract class EntityMixin implements ParallelProcessor.TickGuard, Region
     private void addPassenger(Entity passenger, Operation<Void> original) {
         Entity self = (Entity) (Object) this;
         Entity[] participants = new Entity[]{self, passenger};
-        fabrolia$withPlayerLifecycleLease(
-                com.axalotl.fabrolia.common.regions.RegionalPlayerEntityTicksV2
-                        .LifecycleMutationKind.SOFT_HANDOFF,
-                participants, () -> {
+        fabrolia$withPlayerLifecycleLease(LifecycleMutationKind.SOFT_HANDOFF, participants, () -> {
             synchronized (FabroliaLocks.entityLock(fabrolia$lock)) {
                 original.call(passenger);
             }
@@ -401,10 +350,7 @@ public abstract class EntityMixin implements ParallelProcessor.TickGuard, Region
     private void removePassenger(Entity passenger, Operation<Void> original) {
         Entity self = (Entity) (Object) this;
         Entity[] participants = new Entity[]{self, passenger};
-        fabrolia$withPlayerLifecycleLease(
-                com.axalotl.fabrolia.common.regions.RegionalPlayerEntityTicksV2
-                        .LifecycleMutationKind.SOFT_HANDOFF,
-                participants, () -> {
+        fabrolia$withPlayerLifecycleLease(LifecycleMutationKind.SOFT_HANDOFF, participants, () -> {
             synchronized (FabroliaLocks.entityLock(fabrolia$lock)) {
                 original.call(passenger);
             }
@@ -415,10 +361,7 @@ public abstract class EntityMixin implements ParallelProcessor.TickGuard, Region
     @WrapMethod(method = "ejectPassengers()V")
     private void ejectPassengers(Operation<Void> original) {
         Entity self = (Entity) (Object) this;
-        fabrolia$withPlayerLifecycleLease(
-                com.axalotl.fabrolia.common.regions.RegionalPlayerEntityTicksV2
-                        .LifecycleMutationKind.SOFT_HANDOFF,
-                new Entity[]{self}, () -> {
+        fabrolia$withPlayerLifecycleLease(LifecycleMutationKind.SOFT_HANDOFF, new Entity[]{self}, () -> {
             synchronized (FabroliaLocks.entityLock(fabrolia$lock)) {
                 original.call();
             }
@@ -442,9 +385,7 @@ public abstract class EntityMixin implements ParallelProcessor.TickGuard, Region
         Entity[] participants = new Entity[]{self, entityToRide};
         // No answer yet when Main makes the change after this island's tick.
         return Boolean.TRUE.equals(fabrolia$withPlayerLifecycleLease(
-                com.axalotl.fabrolia.common.regions.RegionalPlayerEntityTicksV2
-                        .LifecycleMutationKind.SOFT_HANDOFF,
-                participants, () -> {
+                LifecycleMutationKind.SOFT_HANDOFF, participants, () -> {
             synchronized (FabroliaLocks.entityLock(fabrolia$lock)) {
                 return original.call(entityToRide, force, sendEventAndTriggers);
             }
@@ -452,13 +393,12 @@ public abstract class EntityMixin implements ParallelProcessor.TickGuard, Region
     }
 
     /**
-     * An entity of another island is moved by Main. So is a vehicle that leaves the dimension with a
-     * player aboard: its passengers go first, each in a teleport of its own, and mount the copy there.
+     * Foreign entities and cross-dimension vehicles carrying a player teleport on main so
+     * passengers teleport individually and remount the copy there.
      */
     @WrapMethod(method = "teleport(Lnet/minecraft/world/level/portal/TeleportTransition;)"
             + "Lnet/minecraft/world/entity/Entity;")
-    private Entity fabrolia$teleportOnMain(net.minecraft.world.level.portal.TeleportTransition transition,
-                                           Operation<Entity> original) {
+    private Entity fabrolia$teleportOnMain(TeleportTransition transition, Operation<Entity> original) {
         Entity self = (Entity) (Object) this;
         if (IslandMainCall.inIslandTick() && (ForeignEntityEffects.isForeign(self)
                 || transition.newLevel() != self.level() && ForeignEntityEffects.carriesPlayer(self))) {
@@ -467,15 +407,11 @@ public abstract class EntityMixin implements ParallelProcessor.TickGuard, Region
         return fabrolia$teleport(transition, original);
     }
 
-    /**
-     * A crossing that still waits for its Nether side gives way to a teleport by a command or a mod: in vanilla the
-     * entity has crossed within its tick, and the later teleport decides where it is. The crossing's own is exempt.
-     */
+    /** A command or mod teleport cancels a pending portal crossing (the crossing's own teleport is exempt). */
     @Unique
-    private Entity fabrolia$teleport(net.minecraft.world.level.portal.TeleportTransition transition,
-                                     Operation<Entity> original) {
+    private Entity fabrolia$teleport(TeleportTransition transition, Operation<Entity> original) {
         if (fabrolia$portalPending) {
-            com.axalotl.fabrolia.common.regions.NetherPortalTransfers.cancelForTeleport((Entity) (Object) this);
+            NetherPortalTransfers.cancelForTeleport((Entity) (Object) this);
         }
         return original.call(transition);
     }
@@ -484,8 +420,8 @@ public abstract class EntityMixin implements ParallelProcessor.TickGuard, Region
     @ModifyExpressionValue(method = "saveWithoutId", at = @At(value = "FIELD",
             target = "Lnet/minecraft/world/entity/Entity;portalCooldown:I", opcode = Opcodes.GETFIELD))
     private int fabrolia$saveCooldownOfWaitingEntity(int cooldown) {
-        return fabrolia$portalPending ? com.axalotl.fabrolia.common.regions.NetherPortalTransfers
-                .cooldownBeforeCrossing((Entity) (Object) this, cooldown) : cooldown;
+        return fabrolia$portalPending
+                ? NetherPortalTransfers.cooldownBeforeCrossing((Entity) (Object) this, cooldown) : cooldown;
     }
 
     @WrapMethod(method = "teleportTo(DDD)V")
@@ -498,23 +434,12 @@ public abstract class EntityMixin implements ParallelProcessor.TickGuard, Region
     }
 
     /**
-     * VEHICLE-SPOOF GUARD (2026-08-06 minecart-passenger separation fix):
-     * vanilla {@code Entity.baseTick} dismounts a passenger whose vehicle
-     * {@code isRemoved()}. Under the deferred portal transfer the source
-     * vehicle only LOOKS removed on the submitting worker (the
-     * {@link #fabrolia$removedWhileDeparted} spoof) while main is still
-     * carrying its riders through the teleport — and vanilla itself removes
-     * the source vehicle only AFTER the passenger recursion. Reading the
-     * spoof as real removal dismounted the passenger mid-handoff: the cart
-     * arrived alone, the mob stayed behind (or followed on its own slow
-     * portal timer), and it lost {@code requiresCustomPersistence}'s
-     * isPassenger protection on arrival. Report the real removal state for
-     * this check: a spoofed reading has no {@code RemovalReason}; a genuine
-     * removal always carries one.
+     * {@code baseTick} dismounts passengers when their vehicle is removed; ignore the
+     * {@link #fabrolia$removedWhileDeparted} spoof (no {@code RemovalReason}) so riders stay mounted
+     * until main completes the portal handoff.
      */
-    @com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation(method = "baseTick",
-            at = @At(value = "INVOKE",
-                    target = "Lnet/minecraft/world/entity/Entity;isRemoved()Z"))
+    @WrapOperation(method = "baseTick",
+            at = @At(value = "INVOKE", target = "Lnet/minecraft/world/entity/Entity;isRemoved()Z"))
     private boolean fabrolia$baseTickVehicleRealRemoval(Entity vehicle, Operation<Boolean> original) {
         boolean removed = original.call(vehicle);
         if (removed && vehicle.getRemovalReason() == null
@@ -525,37 +450,26 @@ public abstract class EntityMixin implements ParallelProcessor.TickGuard, Region
         return removed;
     }
 
-    /**
-     * The end of the tick in which a leashed mob enters a Nether portal. In vanilla the mob has left with its leash by
-     * then, and the leash holds again if the player follows within five seconds. Here it still has it while its
-     * transfer waits, and it counts as removed: the leash broke, and the lead fell into the portal.
-     */
-    @com.llamalad7.mixinextras.injector.v2.WrapWithCondition(method = "baseTick",
+    /** Do not tick/break leashes on a portal-pending mob before main moves it across dimensions. */
+    @WrapWithCondition(method = "baseTick",
             at = @At(value = "INVOKE", target = "Lnet/minecraft/world/entity/Leashable;tickLeash("
                     + "Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/world/entity/Entity;)V"))
     private boolean fabrolia$departedMobTakesItsLeashAlong(ServerLevel level, Entity mob) {
         return !fabrolia$portalPending;
     }
 
-    /**
-     * The fire of an entity that has just entered a Nether portal goes on at its copy, with the ticks it had at the
-     * portal as in vanilla. The entity itself can no longer be hurt, so a hit due in this tick would be lost.
-     */
-    @com.llamalad7.mixinextras.injector.v2.WrapWithCondition(method = "baseTick",
+    /** Keep remaining fire ticks for the portal copy instead of ticking them down on the unhurtable source. */
+    @WrapWithCondition(method = "baseTick",
             at = @At(value = "INVOKE", target = "Lnet/minecraft/world/entity/Entity;setRemainingFireTicks(I)V"))
     private boolean fabrolia$departedEntityTakesItsFireAlong(Entity self, int ticks) {
         return !fabrolia$portalPending || self instanceof ServerPlayer;
     }
 
-    /**
-     * The air of an entity that has just entered a Nether portal goes on at its copy, too. A fish, squid, axolotl or
-     * nautilus gets its full air back in every tick in which it does not count as alive, and this one counts as
-     * removed. It could live on land for ever by going through a portal now and then.
-     */
+    /** Prevent aquatic mobs from refilling air while spoofed as removed after submitting a portal transfer. */
     @WrapMethod(method = "setAirSupply")
     private void fabrolia$departedEntityTakesItsAirAlong(int supply, Operation<Void> original) {
         if (fabrolia$portalPending && !((Object) this instanceof ServerPlayer)
-                && com.axalotl.fabrolia.common.regions.NetherPortalTransfers.hasDepartedThisTick(this)) return;
+                && NetherPortalTransfers.hasDepartedThisTick(this)) return;
         original.call(supply);
     }
 
@@ -563,10 +477,7 @@ public abstract class EntityMixin implements ParallelProcessor.TickGuard, Region
     private void removeVehicle(Operation<Void> original) {
         Entity self = (Entity) (Object) this;
         Entity[] participants = new Entity[]{self};
-        fabrolia$withPlayerLifecycleLease(
-                com.axalotl.fabrolia.common.regions.RegionalPlayerEntityTicksV2
-                        .LifecycleMutationKind.SOFT_HANDOFF,
-                participants, () -> {
+        fabrolia$withPlayerLifecycleLease(LifecycleMutationKind.SOFT_HANDOFF, participants, () -> {
             synchronized (FabroliaLocks.entityLock(fabrolia$lock)) {
                 original.call();
             }
@@ -574,15 +485,12 @@ public abstract class EntityMixin implements ParallelProcessor.TickGuard, Region
         });
     }
 
-    /** Same-level teleport under all island claims: re-key the region index at
-     *  once (RegionScheduler.reindexTeleportedTree). */
+    /** Same-level teleport under all island claims: re-key the region index immediately. */
     @Inject(method = "teleportSetPosition(Lnet/minecraft/world/entity/PositionMoveRotation;"
             + "Lnet/minecraft/world/entity/PositionMoveRotation;Ljava/util/Set;)V",
             at = @At("TAIL"), require = 1)
-    private void fabrolia$reindexTeleported(net.minecraft.world.entity.PositionMoveRotation from,
-                                            net.minecraft.world.entity.PositionMoveRotation to,
-                                            java.util.Set<net.minecraft.world.entity.Relative> relatives,
-                                            CallbackInfo ci) {
+    private void fabrolia$reindexTeleported(PositionMoveRotation from, PositionMoveRotation to,
+                                            Set<Relative> relatives, CallbackInfo ci) {
         RegionScheduler.reindexTeleportedTree((Entity) (Object) this);
     }
 }

@@ -3,12 +3,8 @@ package com.axalotl.fabrolia.common.regions;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
- * Design 12 p3: the single hand-off slot of a routed-command fence lease.
- *
- * <p>States: empty, one posted item, closed. The lessee posts by compare-and-set from empty, so
- * a closed slot refuses every later submit (the command then takes the ordinary routed path).
- * The lease owner (Main) closes only from empty, so a posted item is always served before the
- * lease can end. Closed is terminal.
+ * Single hand-off slot of a routed-command fence lease (empty -> posted -> closed; closed is terminal).
+ * Lessee posts by CAS from empty; owner closes only from empty so posted items are always served first.
  */
 final class LeaseSlot<T> {
     private static final Object CLOSED = new Object();

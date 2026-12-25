@@ -17,21 +17,10 @@ import java.util.function.Function;
 import java.util.function.IntFunction;
 
 /**
- * Small thread-safe {@link Int2ObjectMap} for per-object tables that hold a
- * handful of entries and are read far more often than written (the per-chunk
- * game-event listener registries: at most one entry per section; level raids).
- *
- * <p>Reads, including a {@code computeIfAbsent} that finds its key, are
- * lock-free on an immutable snapshot published through a volatile field.
- * Every mutation, including every compound one ({@code computeIfAbsent},
- * {@code compute}, {@code merge}, … in both the primitive and the boxed
- * {@link Map} form), runs under this map's monitor and publishes a fresh copy,
- * so a compound operation is atomic against every other mutation. Iteration
- * walks one snapshot through immutable entries. A default-constructed empty map costs one object
- * and one shared empty table — the segmented concurrent map it replaces
- * allocated ~38 KB per chunk.
- * Table clones retain native fastutil encounter order; copying through a map
- * constructor would rehash and change equal-distance raid selection.
+ * Small thread-safe {@link Int2ObjectMap} for read-heavy per-object tables (chunk game-event
+ * listeners, level raids). Reads are lock-free on a volatile snapshot; mutations synchronize
+ * on this map and publish a cloned table, preserving fastutil encounter order for raid ties.
+ * Default-constructed empty maps share one empty table.
  */
 public final class CopyOnWriteInt2ObjectMap<V> extends AbstractInt2ObjectMap<V> {
 
@@ -81,22 +70,16 @@ public final class CopyOnWriteInt2ObjectMap<V> extends AbstractInt2ObjectMap<V> 
         return snapshot.isEmpty();
     }
 
-    /** Read-only values from exactly one published table, in its native order. */
+    /** Read-only values from one published table, in native order. */
     @Override
     public ObjectCollection<V> values() {
         return ObjectCollections.unmodifiable(snapshot.values());
     }
 
     /**
-     * A private native cursor for an owner's lifecycle phase. Removals publish
-     * clones of its working table, preserving even fastutil's wrapped-key
-     * iterator cleanup across several removals in the same phase. No map lock
-     * is held while the caller runs a value's callbacks.
-     *
-     * <p>Another island may register/remove a different value between steps.
-     * In that case this cursor retains its admitted snapshot and removes only
-     * the matching identity from the current table, without overwriting the
-     * other island's changes. Independent island phases have no global order.
+     * Snapshot cursor whose {@code remove()} publishes cloned updates without holding the map
+     * lock during caller callbacks, falling back to identity removal if another island mutated
+     * the map concurrently.
      */
     public Iterator<V> mutableValuesIterator() {
         return mutableValuesIterator(this);

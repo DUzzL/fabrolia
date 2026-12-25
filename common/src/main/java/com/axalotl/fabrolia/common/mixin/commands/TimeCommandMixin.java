@@ -9,15 +9,10 @@ import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
 
 /**
- * {@code time query gametime} inside a routed island body (a command block or
- * an escalated function line that executes on Main for an island) answers the
- * routing island's clock L, as the same command does when it runs inline on
- * the island: consecutive executions of one block differ by exactly one island
- * tick, like vanilla's per-tick delta. A {@code #minecraft:tick} function, which
- * vanilla runs before it advances the game time, answers the tick before.
- * Outside a routed island body the read is vanilla (Main: W; island worker: L
- * via the getGameTime redirect). {@code schedule} counts from the same tick
- * ({@link ScheduleCommandMixin}).
+ * Inside a routed island body on Main, {@code time query gametime} returns the routing island's
+ * clock so consecutive executions of one block differ by one island tick (and {@code #tick}
+ * functions see the tick before). Outside a routed body, reads vanilla ({@link ScheduleCommandMixin}
+ * uses the same clock).
  */
 @Mixin(TimeCommand.class)
 public abstract class TimeCommandMixin {

@@ -8,15 +8,11 @@ import java.util.function.LongConsumer;
 import java.util.function.LongToIntFunction;
 
 /**
- * Completed-wave filter for "chunk left ENTITY_TICKING" (the pearl-freeze trace).
+ * Completed-wave filter for chunks leaving {@code ENTITY_TICKING}.
  *
- * <p>{@code SimulationChunkTracker.setLevel} also sees the intermediate states of
- * a propagation wave: on a level increase the fixed-point propagation first lifts
- * a node to the maximum and then relaxes it back. A chunk whose ticket set merely
- * changed passes through "not entity-ticking" without ever leaving it. So each
- * crossing only records a candidate; the verdict compares the previous completed
- * wave with the relaxed result. Single-threaded: the caller serializes both
- * sides (the chunk-map monitor).
+ * <p>{@code SimulationChunkTracker.setLevel} observes transient non-entity-ticking states while a
+ * level-increase wave lifts and relaxes nodes. Each crossing records a candidate; {@link #judge}
+ * compares the previous completed wave against the relaxed result. Caller-serialized (chunk-map monitor).
  */
 public final class EntityTickingLossTrace {
     private final LongOpenHashSet candidates = new LongOpenHashSet();

@@ -41,9 +41,8 @@ public final class DetectorOrderClock {
      */
     void publishMainFrame(long wallSlot, long frameSlot, long mainWorldTime, Sample inputs) {
         if (LandingGate.DETECTORS) {
-            // Design study 10: Main's writes of a tick land before the island units of that tick,
-            // so the boundary is the slot of Main's frame with world time divisible by 20, and
-            // its sample is the input of that frame. Islands wait for it at the landing ceiling.
+            // Main's writes land before the island units of that tick, so the boundary is Main's
+            // frame with world time divisible by 20, and islands wait for it at the landing ceiling.
             publish(wallSlot, frameSlot, mainWorldTime, inputs, Math.floorMod(mainWorldTime, 20L) == 0);
             return;
         }

@@ -12,18 +12,9 @@ import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.injection.At;
 
 /**
- * Removes vanilla's O(spawn candidates x all players) physical-Main scan while
- * retaining the exact installed player predicate.
- *
- * <p>26.2 {@link ChunkMap#collectSpawningChunks} calls its private full-player
- * fallback directly for every candidate. VMP already maintains a 128-block
- * general-area index, but that call site bypasses it. We consume VMP's detached
- * area snapshot and invoke the original per-player predicate until the first
- * success. This deliberately does not use the public TriState shortcut: Vanish
- * wraps {@code playerIsCloseEnoughForSpawning}, and a definite tracker TRUE
- * would otherwise skip Vanish's mob-spawning exclusion for an interior chunk.
- * Calling the target predicate for every local candidate keeps that hook, the
- * VMP candidate order, short-circuiting, and thrown failures intact.</p>
+ * Uses VMP's detached general-area snapshot in {@link ChunkMap#collectSpawningChunks} instead of
+ * scanning every player, while still invoking {@code playerIsCloseEnoughForSpawning} per local
+ * candidate so hooks such as Vanish's mob-spawning exclusion still run.
  */
 @Pseudo
 @Mixin(value = ChunkMap.class, priority = 1600)

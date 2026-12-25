@@ -36,31 +36,16 @@ import java.util.BitSet;
 import java.util.List;
 
 /**
- * 2026-07-14 delivery rewrite: this mixin is now a THIN adapter between the
- * vanilla sender surface (which VMP also drives — it has no sender mixins of
- * its own, audited) and {@link ChunkDelivery}, the single authoritative
- * pipeline. Removed from the old version: async collect filtering with
- * pendingChunks reinsertion, take-once snapshot consumption, the batch
- * exception belt, and the 30s ack-liveness reset — the transactional batch
- * in ChunkDelivery makes leaked acknowledgement obligations impossible, so
- * recovery-as-control-flow is gone (a liveness WARN remains, report-only).
- *
- * <p>Vanilla's plain {@code pendingChunks} mirror is bypassed completely.
- * Fabrolia cancels its two mutators, replaces sendNextChunks, and routes
- * isPending to ChunkDelivery, so one concurrent lifecycle owns selection and
- * publication. dropChunk's old {@code pendingChunks.remove == false} heuristic
- * is replaced by the exact record's "full EventLoop task was accepted" result.
- *
- * <p>The vanilla bodies of sendNextChunks, sendChunk and dropChunk still run where the
- * loader or a mod has code in them ({@link VanillaChunkSends}). The wraps marked
- * {@code require = 0} answer their vanilla parts; they do without a call that a mod's
- * overwrite removed, and {@link ChunkSendHooks} then leaves the bodies alone.
+ * Adapter between {@code PlayerChunkSender} and {@link ChunkDelivery}. Bypasses vanilla's
+ * non-concurrent {@code pendingChunks} mirror so one concurrent lifecycle owns selection,
+ * pending queries, drops, and publication. Vanilla {@code sendNextChunks}/{@code sendChunk}/
+ * {@code dropChunk} bodies still run when loader/mod hooks exist ({@link VanillaChunkSends}),
+ * with {@code require = 0} wraps servicing their vanilla calls.
  */
 @Mixin(PlayerChunkSender.class)
 public abstract class FabroliaPlayerChunkSenderMixin implements FabroliaSenderPlayer {
 
-    /** Exact 26.2 post-first-ack batch window. Also bounds hostile surplus
-     *  ACK work and is sufficient to retire every possible live obligation. */
+    /** Vanilla post-first-ack batch window; caps surplus ACKs while still retiring all live obligations. */
     @Unique private static final int FABROLIA_MAX_PENDING_ACKS = 10;
 
     @Shadow @Final private boolean memoryConnection;
@@ -72,13 +57,11 @@ public abstract class FabroliaPlayerChunkSenderMixin implements FabroliaSenderPl
     @Unique private volatile ServerPlayer fabrolia$player;
     @Unique private final NetherPortalPlayerAccess.ChunkSendScope fabrolia$sendScope =
             new NetherPortalPlayerAccess.ChunkSendScope();
-    /** Guarded only by this PlayerChunkSender's intrinsic monitor. */
+    /** ACK mailbox fields, guarded only by this PlayerChunkSender's monitor (primitives only). */
     @Unique private int fabrolia$pendingAckCount;
-    /** Raw float bits; guarded by the same monitor. */
     @Unique private int fabrolia$latestAckDesiredBits;
-    /** Terminal connection fence; guarded by the same monitor. */
     @Unique private boolean fabrolia$ackMailboxClosed;
-    /** Main only: set while vanilla's sendNextChunks runs, with the quota this pass really has. */
+    /** Main only: active while vanilla's sendNextChunks runs, with this pass's real quota. */
     @Unique private ChunkSendBody fabrolia$sendBody;
     @Unique private float fabrolia$bodyQuota;
 
@@ -92,14 +75,7 @@ public abstract class FabroliaPlayerChunkSenderMixin implements FabroliaSenderPl
         return fabrolia$player;
     }
 
-    /**
-     * External ACK publication (island or Main). The monitor section contains
-     * bounded primitive operations only: no world, connection, delivery-ledger or other monitor
-     * call can form a sender-lock edge. Once the count reaches vanilla's exact
-     * maximum outstanding window, further surplus ACKs only replace the latest
-     * desired-rate bits; ten replays already reduce every legal Main-owned
-     * counter to zero and retire every legal outstanding batch.
-     */
+    /** External ACK entry (island or Main); keeps monitor section primitive-only to avoid lock edges. */
     @Override
     public synchronized void fabrolia$enqueueChunkBatchAckBits(int desiredChunksPerTickBits) {
         if (fabrolia$ackMailboxClosed) {
@@ -111,21 +87,18 @@ public abstract class FabroliaPlayerChunkSenderMixin implements FabroliaSenderPl
         }
     }
 
-    /** Atomically transfers monitor-owned intent to Main as
-     *  {@code [count:32 | desiredRawBits:32]}. Primitive operations only. */
+    /** Atomically drains mailbox as {@code [count:32 | desiredRawBits:32]} (primitives only). */
     @Unique
     private synchronized long fabrolia$takeChunkBatchAcks() {
         int count = fabrolia$pendingAckCount;
         if (count == 0) {
             return 0L;
         }
-        long snapshot = ((long) count << 32)
-                | (fabrolia$latestAckDesiredBits & 0xffff_ffffL);
+        long snapshot = ((long) count << 32) | (fabrolia$latestAckDesiredBits & 0xffff_ffffL);
         fabrolia$pendingAckCount = 0;
         return snapshot;
     }
 
-    /** Teardown is another primitive-only monitor transaction. */
     @Override
     public synchronized void fabrolia$discardChunkBatchAcks() {
         fabrolia$pendingAckCount = 0;
@@ -133,35 +106,23 @@ public abstract class FabroliaPlayerChunkSenderMixin implements FabroliaSenderPl
     }
 
     /**
-     * Exact venue split around the vanilla 26.2 ACK method. Every external call
-     * (island or Main) enters the same mailbox, preserving FIFO across a sticky
-     * lane hand-off. Only ChunkBatchAckReplay's exact-sender, physical-Main
-     * one-shot permit invokes the complete transformed original (including
-     * C2ME's TAIL) and then retires exactly one delivery obligation.
+     * Routes external ACKs into the mailbox; only {@link ChunkBatchAckReplay}'s Main replay
+     * permit runs the original (including C2ME's TAIL) and retires one delivery obligation.
      */
     @WrapMethod(method = "onChunkBatchReceivedByClient")
-    private void fabrolia$routeChunkBatchAck(float desiredChunksPerTick,
-                                              Operation<Void> original) {
+    private void fabrolia$routeChunkBatchAck(float desiredChunksPerTick, Operation<Void> original) {
         PlayerChunkSender sender = (PlayerChunkSender) (Object) this;
         if (ChunkBatchAckReplay.consume(sender)) {
             original.call(desiredChunksPerTick);
-            // Vanilla/C2ME ACK handling is one entered body.  Its Fabrolia
-            // ledger tail is a separate success-only stage and therefore gets
-            // a fresh atomic entry cut; a peer W selected by the time the
-            // transformed original returns forbids that successor entirely.
-            RegionScheduler.runSuccessBodyIfHealthy(
-                    () -> ChunkDelivery.onAck(fabrolia$player));
+            RegionScheduler.runSuccessBodyIfHealthy(() -> ChunkDelivery.onAck(fabrolia$player));
             return;
         }
         fabrolia$enqueueChunkBatchAckBits(Float.floatToRawIntBits(desiredChunksPerTick));
     }
 
     /**
-     * Main-only drain. Replaying the latest desired value N times is exactly
-     * equivalent to replaying all N values for 26.2: every call decrements the
-     * unacknowledged counter with a zero floor and sets max-unacked to ten;
-     * only the final desired value survives; and quota becomes one iff the
-     * counter reaches zero. C2ME's audited TAIL merely scales that final value.
+     * Main-only drain: replaying the latest desired value N times matches replaying all N
+     * (only the final value survives, and C2ME's TAIL scales only that value).
      */
     @Unique
     private void fabrolia$replayChunkBatchAcksOnMain(long snapshot) {
@@ -171,26 +132,12 @@ public abstract class FabroliaPlayerChunkSenderMixin implements FabroliaSenderPl
         }
         float latestDesired = Float.intBitsToFloat((int) snapshot);
         PlayerChunkSender sender = (PlayerChunkSender) (Object) this;
-        // The exact installed replay body is bounded scalar math + C2ME's
-        // scalar TAIL, followed by ChunkDelivery's non-throwing FIFO retire.
-        // ChunkBatchAckOwnershipTest pins that surface: clearing the compact
-        // snapshot before replay is therefore a commit, not a lossy try-loop.
+        // The mailbox is already cleared: a replay is scalar math plus a non-throwing ledger retire, so no ACK is lost.
         for (int i = 0; i < count; i++) {
-            // Arms a one-shot exact-sender permit, then re-enters the target
-            // wrapper: transformed vanilla body, then exactly one ledger ACK.
-            // Every replay is its own causal body admission. A peer W between
-            // two ACKs prevents the next transformed vanilla body from entering.
-            RegionScheduler.runSuccessBodyIfHealthy(
-                    () -> ChunkBatchAckReplay.replay(sender, latestDesired));
+            RegionScheduler.runSuccessBodyIfHealthy(() -> ChunkBatchAckReplay.replay(sender, latestDesired));
         }
     }
 
-    /**
-     * Main success sequence. Fixed pacing writes use the lifecycle cut, while
-     * every transformed vanilla ACK receives its own outside-monitor body
-     * admission. This prevents a peer W between two ACKs from becoming a
-     * catch-and-continue permission for the later replay.
-     */
     @Unique
     private void fabrolia$applyCompletedAndReplay(int completed, long ackSnapshot) {
         if (completed > 0) {
@@ -212,33 +159,20 @@ public abstract class FabroliaPlayerChunkSenderMixin implements FabroliaSenderPl
     private void fabrolia$track(LevelChunk chunk, CallbackInfo ci) {
         ServerPlayer p = fabrolia$player;
         if (p == null) {
-            throw new IllegalStateException(
-                    "chunk sender used before listener bound its owning player");
+            throw new IllegalStateException("chunk sender used before listener bound its owning player");
         }
         ChunkDelivery.track(p, chunk);
         ci.cancel();
     }
 
-    /**
-     * Island-side incremental block publication may query this gate while
-     * Main is mutating vanilla's plain LongOpenHashSet. ChunkDelivery already
-     * owns the same lifecycle in a concurrent per-player map, so use that
-     * authoritative view instead of touching pendingChunks off-main.
-     */
+    /** Reads ChunkDelivery's concurrent map instead of vanilla's Main-only pendingChunks set. */
     @WrapMethod(method = "isPending")
-    private boolean fabrolia$isPendingConcurrent(long chunkKey,
-                                                  Operation<Boolean> original) {
+    private boolean fabrolia$isPendingConcurrent(long chunkKey, Operation<Boolean> original) {
         ServerPlayer player = this.fabrolia$player;
-        return player != null
-                ? ChunkDelivery.isPending(player, chunkKey)
-                : original.call(chunkKey);
+        return player != null ? ChunkDelivery.isPending(player, chunkKey) : original.call(chunkKey);
     }
 
-    /**
-     * Never rebinds the sender: only the listener constructor, beginTrackingLevel
-     * and sendNextChunks name the listener's current player. ChunkDelivery rejects
-     * a drop for a respawned player's predecessor.
-     */
+    /** Does not rebind {@code fabrolia$player} so ChunkDelivery can reject drops for a respawned predecessor. */
     @WrapMethod(method = "dropChunk")
     private void fabrolia$untrack(ServerPlayer player, ChunkPos pos, Operation<Void> original) {
         if (ChunkSendHooks.followDrops()) {
@@ -256,12 +190,7 @@ public abstract class FabroliaPlayerChunkSenderMixin implements FabroliaSenderPl
         return !ChunkDelivery.untrackInVanillaDrop(player, chunkKey);
     }
 
-    /**
-     * Full replacement of the batch construction. Vanilla's pacing fields
-     * remain authoritative. The prior EventLoop transaction's completion
-     * intent is applied first, so quota and unacknowledged state cannot advance
-     * before Start, every real full send, and Finished all succeeded.
-     */
+    /** Applies prior EventLoop batch completion and queued ACKs first, then sends the next batch. */
     @WrapMethod(method = "sendNextChunks")
     private void fabrolia$send(ServerPlayer player, Operation<Void> original) {
         if (fabrolia$sendBody != null) {
@@ -269,14 +198,10 @@ public abstract class FabroliaPlayerChunkSenderMixin implements FabroliaSenderPl
             return;
         }
         RegionScheduler.throwWorkerFailureIfAny();
-        // A Nether worker may already have changed player.level while Respawn
-        // remains in its Main metadata outbox. Exclude the whole sender pass
-        // against capture, not just a racy level comparison before selection.
+        // Exclude the whole pass against a Nether transfer whose Respawn is still in the Main outbox.
         if (!fabrolia$sendScope.tryEnter(player)) return;
         try (var ignored = fabrolia$sendScope) {
             fabrolia$player = player;
-            // Completion and ACK skeletons survive the transition unchanged.
-            // Previously offered EventLoop tasks precede its Respawn in FIFO.
             long ackSnapshot = fabrolia$takeChunkBatchAcks();
             int completed = ChunkDelivery.applyCompletedChunkBatch(player);
             fabrolia$applyCompletedAndReplay(completed, ackSnapshot);
@@ -288,7 +213,7 @@ public abstract class FabroliaPlayerChunkSenderMixin implements FabroliaSenderPl
                 if (ChunkSendHooks.changeBatches()) {
                     VanillaChunkSends.sendBatch(player, level, batch -> fabrolia$runBody(player, batch));
                 } else {
-                    // A receipt offer is not success; a later pass commits completion.
+                    // An offered batch is not yet a success; a later pass commits its completion.
                     ChunkDelivery.sendNextChunks(player, level, (int) fabrolia$batchSize());
                 }
             }

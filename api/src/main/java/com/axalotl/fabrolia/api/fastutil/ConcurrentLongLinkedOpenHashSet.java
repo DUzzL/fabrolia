@@ -3,9 +3,11 @@ package com.axalotl.fabrolia.api.fastutil;
 import it.unimi.dsi.fastutil.HashCommon;
 import it.unimi.dsi.fastutil.longs.*;
 
+import java.lang.reflect.Array;
+import java.util.Arrays;
 import java.util.Collection;
-import java.util.Objects;
 import java.util.NoSuchElementException;
+import java.util.Objects;
 import java.util.concurrent.locks.StampedLock;
 
 /**
@@ -46,7 +48,7 @@ public final class ConcurrentLongLinkedOpenHashSet extends LongLinkedOpenHashSet
         long[] arr = new long[super.size()];
         int i = 0;
         while (it.hasNext()) arr[i++] = it.nextLong();
-        return i == arr.length ? arr : java.util.Arrays.copyOf(arr, i);
+        return i == arr.length ? arr : Arrays.copyOf(arr, i);
     }
 
     @Override public int size() {
@@ -237,7 +239,7 @@ public final class ConcurrentLongLinkedOpenHashSet extends LongLinkedOpenHashSet
             long[] snap = snapshotUnlocked();
             @SuppressWarnings("unchecked")
             T[] out = a.length >= snap.length ? a :
-                    (T[]) java.lang.reflect.Array.newInstance(a.getClass().getComponentType(), snap.length);
+                    (T[]) Array.newInstance(a.getClass().getComponentType(), snap.length);
             for (int i = 0; i < snap.length; i++) {
                 @SuppressWarnings("unchecked") T val = (T) Long.valueOf(snap[i]);
                 out[i] = val;

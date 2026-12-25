@@ -5,14 +5,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.LongAdder;
 import org.slf4j.Logger;
 
-/**
- * Failure-log throttle for per-tick hot paths (2026-07-18 production
- * hardening, audit #7): a permanently-failing entity/BE/unit printed a full
- * stack 20x/s per region indefinitely. Policy per SITE: the first message
- * prints; identical ones (same caller-supplied signature) are suppressed and
- * counted; a periodic re-print (10 s cooldown) carries the suppressed count;
- * a CHANGED signature prints immediately — distinct failures are never hidden.
- */
+/** Per-site log throttle: changed signatures print immediately; repeats wait 10 s and report suppressed counts. */
 public final class ThrottledLog {
 
     private static final long COOLDOWN_NANOS = 10_000_000_000L;
@@ -27,10 +20,6 @@ public final class ThrottledLog {
 
     private ThrottledLog() {}
 
-    /** Throwable-free WARN throttle (2026-07-27, save-time delay-overflow
-     *  observability): the caller-supplied {@code sig} is the failure
-     *  signature — a CHANGED sig prints immediately, identical sigs inside
-     *  the cooldown are suppressed and counted. */
     public static void warn(Logger log, String siteKey, String sig, String fmt, Object... args) {
         Site site = SITES.computeIfAbsent(siteKey, k -> new Site());
         long now = System.nanoTime();

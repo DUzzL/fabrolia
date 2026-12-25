@@ -3,14 +3,16 @@ package com.axalotl.fabrolia.common.mixin.entity.spawn;
 import com.axalotl.fabrolia.api.spawn.FabroliaSpawnStateView;
 import com.axalotl.fabrolia.common.ParallelProcessor;
 import com.axalotl.fabrolia.common.config.FabroliaConfig;
+import com.axalotl.fabrolia.common.parallelised.utils.LocalCapPackReservation;
 import com.axalotl.fabrolia.common.parallelised.utils.ParallelSpawnHelper;
-import com.axalotl.fabrolia.common.regions.RegionScheduler;
 import com.axalotl.fabrolia.common.regions.FailStops;
+import com.axalotl.fabrolia.common.regions.RegionScheduler;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import com.llamalad7.mixinextras.sugar.Local;
 import com.llamalad7.mixinextras.sugar.Share;
 import com.llamalad7.mixinextras.sugar.ref.LocalIntRef;
+import net.minecraft.SharedConstants;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.entity.MobCategory;
 import net.minecraft.world.level.ChunkPos;
@@ -21,7 +23,6 @@ import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
-
 
 @Mixin(value = NaturalSpawner.class, priority = 1100)
 public abstract class NaturalSpawnerMixin {
@@ -34,33 +35,9 @@ public abstract class NaturalSpawnerMixin {
     }
 
     /**
-     * LOCAL-cap chunk-pass approval as an atomic pack RESERVATION (task #32
-     * endgame). Vanilla checks the local cap once here and then completes a
-     * pack of up to four without re-checking — sequential chunk passes make
-     * that safe (overshoot ≈ one pack). Fabrolia's parallel chunk passes all
-     * read the count in the same open window, so approval and visibility must
-     * be one atomic step: the fused check+reserve takes the pack's worth of
-     * slots on every near player the moment the pass is approved, and a
-     * concurrent pass's own fused read already sees them. Inside the pack:
-     * exactly vanilla, no candidate gate (the farm-starve fix). The paired
-     * wrap below returns the unconsumed reservation at pack end.
-     *
-     * <p>Algorithm + "cap + one pack" bound argument:
-     * {@link com.axalotl.fabrolia.common.parallelised.utils.LocalCapPackReservation}.
-     *
-     * <p>Rejection is final (no original re-check): the fused read is
-     * vanilla's own ∃-room predicate over counts + in-flight reservations, so
-     * re-consulting the raw counts would reopen the window in exactly the
-     * contended case. Vanilla's DEBUG_IGNORE_LOCAL_MOB_CAP escape is
-     * replicated. While the gate is ON, a mod overwrite of
-     * canSpawnForCategoryLocal is bypassed (as the removed per-candidate
-     * recheck effectively did); the vanilla path (gate off / no executor)
-     * calls through unchanged.
-     *
-     * <p>An island lane's cookie ({@link FabroliaSpawnStateView#fabrolia$serialLocalCap})
-     * is consumed by one sequential chunk pass, where the fused step reduces
-     * to vanilla's plain check: it takes the vanilla call, with no
-     * reservation to take or return.
+     * Fuses parallel chunk-pass local-cap approval with an atomic pack reservation
+     * ({@link LocalCapPackReservation}) so concurrent passes see in-flight packs without
+     * rejecting candidates inside an approved pack. Serial island lanes take the vanilla check.
      */
     @WrapOperation(method = "spawnForChunk",
             at = @At(value = "INVOKE",
@@ -77,16 +54,13 @@ public abstract class NaturalSpawnerMixin {
         }
         int token = ((FabroliaSpawnStateView) state).fabrolia$tryReserveLocalPack(category, pos.pack());
         reservation.set(token);
-        return token != 0 || net.minecraft.SharedConstants.DEBUG_IGNORE_LOCAL_MOB_CAP;
+        return token != 0 || SharedConstants.DEBUG_IGNORE_LOCAL_MOB_CAP;
     }
 
-    /** Pack end: hand back the unconsumed reservation. The pack's actual
-     *  spawns arrived through vanilla afterSpawn → addMob (+1 each), so the
-     *  counts settle at exactly the spawned number — vanilla-identical final
-     *  accounting, the reservation only existed for concurrent visibility
-     *  while the pack was in flight. Token is captured per approval (never
-     *  re-derived from config), so a mid-tick toggle flip can neither leak
-     *  nor double-release. */
+    /**
+     * Returns the per-approval reservation token after the pack completes (actual spawns already incremented via {@code
+     * addMob}).
+     */
     @WrapOperation(method = "spawnForChunk",
             at = @At(value = "INVOKE",
                     target = "Lnet/minecraft/world/level/NaturalSpawner;spawnCategoryForChunk(Lnet/minecraft/world/entity/MobCategory;Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/world/level/chunk/LevelChunk;Lnet/minecraft/world/level/NaturalSpawner$SpawnPredicate;Lnet/minecraft/world/level/NaturalSpawner$AfterSpawnCallback;)V"))
@@ -107,13 +81,9 @@ public abstract class NaturalSpawnerMixin {
             RegionScheduler.runSuccessBodyIfHealthy(
                     () -> original.call(category, level, chunk, extraTest, spawnCallback));
         } catch (Throwable thrown) {
-            // Whether marker clear, admission, or the vanilla pack failed,
-            // select W before returning the reservation so no later pack can
-            // enter through the gap.
+            // Select W before returning the reservation so no later pack enters through the gap.
             failure = RegionScheduler.publishFatalAndSelectWinner(thrown);
         }
-        // Reservation return is mandatory cleanup even when the pack was
-        // refused before body entry or threw after partial vanilla effects.
         try {
             ((FabroliaSpawnStateView) state).fabrolia$releaseLocalPack(category, chunk.getPos().pack(), token);
         } catch (Throwable cleanup) {
@@ -122,8 +92,7 @@ public abstract class NaturalSpawnerMixin {
         }
         if (failure == null) {
             try {
-                // Cleanup completion is not a success edge. Refuse a normal
-                // return if peer W won while the reservation was released.
+                // Refuse a normal return if peer W won while the reservation was released.
                 RegionScheduler.commitSuccessIfHealthy(() -> {});
             } catch (Throwable peerFailure) {
                 failure = RegionScheduler.publishFatalAndSelectWinner(peerFailure);
@@ -133,15 +102,4 @@ public abstract class NaturalSpawnerMixin {
             FailStops.<RuntimeException>rethrow(failure);
         }
     }
-
-    // Deliberately NO getMobForSpawn cap bail and NO spawnForChunk state binding.
-    // A previous pair of injects here cancelled mob CREATION (returned null) once
-    // the global count crossed the cap mid-tick — and a null from getMobForSpawn
-    // makes vanilla abort the chunk's ENTIRE spawn attempt (all three pack
-    // groups), not just one mob. Vanilla's global cap is a tick-entry filter
-    // (getFilteredSpawningCategories) and the within-tick overshoot it allows is
-    // the burst-refill rate cap-saturated farms depend on; clamping it read as an
-    // intermittent "mobcap saturation" slowdown, binding only under cap pressure
-    // (gold-farm report, removed 2026-07-07 together with the canSpawn bail in
-    // SpawnStateMixin and the SPAWN_STATE ScopedValue that only served this).
 }

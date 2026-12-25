@@ -1,18 +1,19 @@
 package com.axalotl.fabrolia.common.mixin.entity;
 
 import com.axalotl.fabrolia.api.utils.SyncItemPickup;
-import com.axalotl.fabrolia.common.utils.EffectMap;
 import com.axalotl.fabrolia.common.regions.DistantItems;
 import com.axalotl.fabrolia.common.regions.FabroliaLocks;
 import com.axalotl.fabrolia.common.regions.ForeignEntityEffects;
 import com.axalotl.fabrolia.common.regions.ForeignMainWork;
 import com.axalotl.fabrolia.common.regions.IslandMainCall;
 import com.axalotl.fabrolia.common.regions.RaidOwnership;
-import net.minecraft.server.level.ServerPlayer;
+import com.axalotl.fabrolia.common.utils.EffectMap;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import net.minecraft.core.Holder;
+import net.minecraft.network.syncher.EntityDataAccessor;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.damagesource.DamageSource;
 import net.minecraft.world.effect.MobEffect;
 import net.minecraft.world.effect.MobEffectInstance;
@@ -24,51 +25,42 @@ import net.minecraft.world.entity.ai.attributes.AttributeInstance;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.Level;
+import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.Redirect;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 import java.util.*;
 
 @Mixin(value = LivingEntity.class)
 public abstract class LivingEntityMixin extends Entity {
 
-    // Owned iteration keeps vanilla's HashMap contract: when an effect's tick
-    // adds or removes another effect, remove()/next() throw, tickEffects' catch
-    // ends the turn and the current effect stays (Bad Omen survives its Raid
-    // Omen conversion; raid farms rely on it).
-    // Keep remote reads nonblocking: a callback can query an entity whose own
-    // tick holds its mutation monitor on another region worker.
+    // Keeps vanilla HashMap fail-fast iteration during tickEffects (Bad Omen survives its Raid Omen conversion)
+    // while allowing nonblocking remote reads when another region holds the mutation monitor.
     @Shadow
-    final private Map<Holder<MobEffect>, MobEffectInstance> activeEffects =
-            new EffectMap<>();
+    final private Map<Holder<MobEffect>, MobEffectInstance> activeEffects = new EffectMap<>();
 
     // Share the map mutex so raw Map.remove/clear cannot bypass an entered tick.
     @Unique
     private final Object fabrolia$lock = this.activeEffects;
 
-    /** isAlive() = !removed && getHealth()>0, and getHealth() is a SynchedEntityData
-     *  map/array read — 5.2 core-ms/tick on the 2026-07-11 worker profiles, mostly
-     *  from pushability checks (isPushable -> isAlive per neighbor pair). Health
-     *  writes all funnel through SynchedEntityData.set -> onSyncedDataUpdated, so a
-     *  plain cached sign bit maintained there is observably identical at every read
-     *  point. Volatile: read from region workers, written wherever health changes. */
+    /** Cached {@code getHealth() > 0} for hot {@code isAlive()}; updated via {@code onSyncedDataUpdated}. */
     @Unique
     private volatile boolean fabrolia$healthPositive = true;
 
     @Shadow
-    @org.spongepowered.asm.mixin.Final
-    private static net.minecraft.network.syncher.EntityDataAccessor<Float> DATA_HEALTH_ID;
+    @Final
+    private static EntityDataAccessor<Float> DATA_HEALTH_ID;
 
     @Shadow
     public abstract float getHealth();
 
     @Inject(method = "onSyncedDataUpdated", at = @At("HEAD"))
-    private void fabrolia$trackHealthSign(net.minecraft.network.syncher.EntityDataAccessor<?> accessor,
-                                          org.spongepowered.asm.mixin.injection.callback.CallbackInfo ci) {
+    private void fabrolia$trackHealthSign(EntityDataAccessor<?> accessor, CallbackInfo ci) {
         if (DATA_HEALTH_ID.equals(accessor)) {
             fabrolia$healthPositive = this.getHealth() > 0.0F;
         }
@@ -78,7 +70,6 @@ public abstract class LivingEntityMixin extends Entity {
     private boolean fabrolia$isAliveCached(Operation<Boolean> original) {
         return !this.isRemoved() && fabrolia$healthPositive;
     }
-
 
     public LivingEntityMixin(EntityType<?> type, Level world) {
         super(type, world);
@@ -131,8 +122,7 @@ public abstract class LivingEntityMixin extends Entity {
 
     @WrapMethod(method = "tickEffects")
     private void tickStatusEffects(Operation<Void> original) {
-        // A mob that has just entered a Nether portal takes its effects along as they are, as in vanilla. It can no
-        // longer be hurt here, so a hit of poison that is due in this tick would be lost.
+        // Keep status effects intact for the portal copy instead of ticking them on the unhurtable source.
         if ((Object) this instanceof SyncItemPickup.PortalReservation mob && mob.fabrolia$isPortalPending()
                 && !(mob instanceof ServerPlayer)) return;
         // Acquire both player and village authority before an effect callback owns the map mutex.
@@ -149,7 +139,6 @@ public abstract class LivingEntityMixin extends Entity {
             original.call();
         }
     }
-
 
     @WrapMethod(method = "addEffect(Lnet/minecraft/world/effect/MobEffectInstance;Lnet/minecraft/world/entity/Entity;)Z")
     private boolean addEffect(MobEffectInstance newEffect, Entity source, Operation<Boolean> original) {

@@ -9,9 +9,8 @@ import net.minecraft.server.players.PlayerList;
 import org.spongepowered.asm.mixin.Mixin;
 
 /**
- * Design 12: a joining player's scoreboard sync runs on Main without a fence and lists every
- * holder's score of each displayed objective. It takes the read side of {@link CommandState} so an
- * inline command-state command does not change a holder's score map under the iteration.
+ * Takes the read side of {@link CommandState} during unfenced join scoreboard sync so inline
+ * command-state writes cannot mutate a holder's score map during iteration.
  */
 @Mixin(PlayerList.class)
 public abstract class PlayerListScoreboardCommandStateMixin {

@@ -15,16 +15,8 @@ import net.minecraft.world.level.ChunkPos;
 import java.util.function.LongPredicate;
 
 /**
- * Vanilla's natural-spawn chunk set, expressed per lane.
- *
- * <p>{@code DistanceManager.naturalSpawnChunkCounter} is a
- * {@code FixedPlayerDistanceChunkTracker(8)}: a chunk is a spawn candidate
- * (and counts toward {@code getNaturalSpawnChunkCount}, the global-cap
- * denominator) iff it lies within Chebyshev distance {@link #RADIUS} of the
- * chunk of a counted player — loaded or not. Islands are separated by at
- * least two empty grid cells (16 chunks), so the squares of players on
- * different islands never overlap: the per-lane sets partition vanilla's
- * level-wide set exactly, and their sizes add up to vanilla's count.
+ * Per-lane natural-spawn candidate chunks (Chebyshev radius {@link #RADIUS}).
+ * Islands are separated by at least 16 chunks, so per-lane squares partition vanilla's set exactly.
  */
 public final class NaturalSpawnChunks {
 
@@ -34,7 +26,6 @@ public final class NaturalSpawnChunks {
 
     private NaturalSpawnChunks() {}
 
-    /** Main needs only the denominator, not the encounter order used by the island chunk pass. */
     public static int count(LongList playerChunkKeys) {
         return switch (playerChunkKeys.size()) {
             case 0 -> 0;
@@ -43,9 +34,7 @@ public final class NaturalSpawnChunks {
         };
     }
 
-    // Re-inserting an existing square cannot insert a new key or trigger a rehash.
-    // Preserve FIRST occurrence order: iteration order of the resulting table feeds
-    // the shuffle. Keep every player in the separate live eligibility / local-cap pass.
+    // Preserve first-occurrence order: table iteration order feeds the shuffle.
     private static LongList centers(LongList players) {
         if (players.size() <= Memo.MAX_RETAINED_CENTERS) return players;
         LongLinkedOpenHashSet distinct = new LongLinkedOpenHashSet();
@@ -72,17 +61,9 @@ public final class NaturalSpawnChunks {
         return out;
     }
 
-    /**
-     * One island's last pure candidate geometry, confined to its unit claim.
-     * The key preserves the order of the first insertion of each center.
-     * Player positions, live ownership, chunk readiness and spawning
-     * predicates are deliberately not part of this memo.
-     */
+    /** Per-island memo of pure candidate geometry (keyed by first-occurrence center order). */
     public static final class Memo {
-        // The builder starts below this power of two and only inserts. At
-        // maxFill it still has not grown past this table (the next add grows
-        // it). The retained payload is at most 16,385 table longs plus 128
-        // player keys, independently of the size of an uncached pass.
+        // Caps retained table to at most 16,385 longs plus 128 center keys.
         private static final int MAX_TABLE_SLOTS = 1 << 14;
         private static final int MAX_RETAINED_CANDIDATES =
                 HashCommon.maxFill(MAX_TABLE_SLOTS, Hash.DEFAULT_LOAD_FACTOR);
@@ -119,9 +100,8 @@ public final class NaturalSpawnChunks {
         }
 
         /**
-         * Preserve the core-then-halo encounter order of the current owner scan.
-         * A live Region can be healed without a topology publication, so only
-         * the exact filtered sequence proves a hit, not a topology token.
+         * Preserves core-then-halo encounter order; compares exact filtered sequence since healing skips topology
+         * publish.
          */
         public OwnedCells resolveCells(LongIterator cells, int capacity, LongPredicate owner) {
             OwnedCells prior = ownedCells;
@@ -148,11 +128,7 @@ public final class NaturalSpawnChunks {
         }
     }
 
-    /**
-     * The original Fastutil table, privately owned and never mutated after
-     * construction. The read-only iterator preserves its exact encounter
-     * order without copying all candidates on a miss.
-     */
+    /** Immutable candidate set preserving fastutil encounter order without copying. */
     public static final class Sequence {
         private static final Sequence EMPTY = new Sequence(new LongOpenHashSet(0));
         private final LongOpenHashSet chunks;
@@ -170,7 +146,7 @@ public final class NaturalSpawnChunks {
         }
     }
 
-    /** One immutable pass-entry ownership cut used by census, candidates and random ticks. */
+    /** Immutable pass-entry ownership cut for census, candidates, and random ticks. */
     public static final class OwnedCells {
         private static final OwnedCells EMPTY = new OwnedCells(LongImmutableList.of());
         private final LongImmutableList ordered;

@@ -23,36 +23,10 @@ import java.util.function.Predicate;
 import java.util.function.UnaryOperator;
 
 /**
- * State other mods keep once per server, made safe for islands that tick on several
- * threads.
- *
- * <p>In vanilla every tick runs on the server thread, so a mod may keep a plain map or a
- * "currently inside this call" field without a lock. With Fabrolia two islands, or an
- * island and Main, use such state at the same time: a map breaks (server stop or lost
- * entries), a call sees the value of another call. The table names each such place that was
- * found and reproduced, and the smallest change that restores what the mod relies on:
- *
- * <ul>
- * <li>{@link #monitor}: the methods that use the state run one at a time. Only for bodies
- * that never wait for another thread.</li>
- * <li>{@link #turn}: the same for bodies that can wait for Main or for a chunk ({@link SharedTurn}).</li>
- * <li>{@link #shared}: the collection stored in the field is replaced by a concurrent one.</li>
- * <li>{@link #copyOnWrite}, {@link #handOff}: for lists that are run through while others change them.</li>
- * <li>{@link #perThread}, {@link #perThreadFlag}, {@link #perThreadCollection}: every thread
- * has its own value. For state that belongs to the running call; a lock would keep the value
- * of the wrong call.</li>
- * <li>{@link #perThreadCopy}: every thread has its own helper object.</li>
- * <li>{@link #perIslandMap}: every island has its own map. For objects a call borrows and that remember the
- * last call.</li>
- * <li>{@link #inServerTick}: code that asks whether it runs on the server thread hears "yes" in
- * an island's tick, as in vanilla.</li>
- * <li>{@link #refused}: a method that cannot work with islands ends with an error of the mod.</li>
- * </ul>
- *
- * <p>The changes are made to the finished class ({@code ModSharedStateMixin}, applied by
- * {@code SynchronisePlugin}), so members another mod merges into a vanilla class can be
- * named too. A mod update that no longer has what an entry names is logged once and left
- * alone: it may have fixed the state itself, or needs a new look.
+ * Protects singleton state in other mods against concurrent island ticks. Changes are applied
+ * to the finished class via {@code ModSharedStateMixin}/{@code SynchronisePlugin}, so members
+ * merged by other mods into vanilla classes can be targeted too. Missing members in newer mod
+ * versions are logged once and skipped.
  */
 public final class ModSharedState {
 
@@ -112,10 +86,8 @@ public final class ModSharedState {
             entry("neoforge", "net.neoforged.neoforge.common.world.chunk.ForcedChunkManager$TicketTracker",
                     monitor("add", "remove", "inheritDeactivated", "activateAllDeactivatedSources",
                             "deactivateTicketsOnClosing")),
-            // The entity whose loot is dropping (a stack) and the item entities added since then.
-            // The mod means the items the running dropAllDeathLoot call adds; that call and its
-            // adds run on one thread. A lock would stop the crash (2026-11-13) and still file
-            // another island's items under this entity.
+            // Per-call stack of entities dropping loot and their captured drops; a lock would still
+            // misattribute another island's items to this entity.
             new Entry(List.of("collective", FABRIC),
                     List.of("com.serilum.collective.fabric.events.CollectiveFabricEvents",
                             "com.natamus.collective.fabric.events.CollectiveFabricEvents"),
@@ -305,6 +277,7 @@ public final class ModSharedState {
     }
 
     /** The named methods run one at a time (static methods: for the class, others: per object). */
+    // Only for bodies that never wait for another thread; otherwise use turn().
     static Change monitor(String... methods) {
         return (owner, missing) -> {
             for (String name : methods) {

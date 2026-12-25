@@ -12,6 +12,10 @@ import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 
+import java.lang.ref.WeakReference;
+import java.util.Queue;
+import java.util.concurrent.ConcurrentLinkedQueue;
+
 /** See {@link FabroliaThreadNeighborUpdaters}. */
 @Mixin(Level.class)
 public abstract class LevelThreadNeighborUpdaterMixin implements FabroliaThreadNeighborUpdaters {
@@ -27,16 +31,11 @@ public abstract class LevelThreadNeighborUpdaterMixin implements FabroliaThreadN
     private CollectingNeighborUpdater fabrolia$ownerThreadUpdater;
 
     @Unique
-    private final ThreadLocal<FabroliaThreadNeighborUpdaters.Slot> fabrolia$otherThreadSlots = new ThreadLocal<>();
+    private final ThreadLocal<Slot> fabrolia$otherThreadSlots = new ThreadLocal<>();
 
-    /**
-     * Weak: a slot is strongly reachable only from its live thread's
-     * ThreadLocalMap, so a retired pool worker's slot (and updater) is
-     * collected with the thread instead of accumulating until level unload.
-     */
+    /** Weak references let retired pool workers' slots and updaters be collected before level unload. */
     @Unique
-    private final java.util.Queue<java.lang.ref.WeakReference<FabroliaThreadNeighborUpdaters.Slot>>
-            fabrolia$allOtherThreadSlots = new java.util.concurrent.ConcurrentLinkedQueue<>();
+    private final Queue<WeakReference<Slot>> fabrolia$allOtherThreadSlots = new ConcurrentLinkedQueue<>();
 
     @Unique
     private volatile boolean fabrolia$threadUpdatersReleased;
@@ -51,12 +50,12 @@ public abstract class LevelThreadNeighborUpdaterMixin implements FabroliaThreadN
             }
             return own;
         }
-        FabroliaThreadNeighborUpdaters.Slot slot = this.fabrolia$otherThreadSlots.get();
+        Slot slot = this.fabrolia$otherThreadSlots.get();
         if (slot == null) {
-            slot = new FabroliaThreadNeighborUpdaters.Slot();
+            slot = new Slot();
             this.fabrolia$otherThreadSlots.set(slot);
             this.fabrolia$allOtherThreadSlots.removeIf(ref -> ref.refersTo(null));
-            this.fabrolia$allOtherThreadSlots.add(new java.lang.ref.WeakReference<>(slot));
+            this.fabrolia$allOtherThreadSlots.add(new WeakReference<>(slot));
         }
         CollectingNeighborUpdater updater = slot.updater;
         if (updater == null) {
@@ -69,12 +68,10 @@ public abstract class LevelThreadNeighborUpdaterMixin implements FabroliaThreadN
 
     @Override
     public void fabrolia$releaseThreadNeighborUpdaters() {
-        // The slots themselves stay in the workers' ThreadLocalMaps until those
-        // expunge them, but no longer reach this level.
+        // Detach the level from worker ThreadLocal slots; the slots themselves clear when threads expunge them.
         this.fabrolia$threadUpdatersReleased = true;
-        for (java.lang.ref.WeakReference<FabroliaThreadNeighborUpdaters.Slot> ref
-                : this.fabrolia$allOtherThreadSlots) {
-            FabroliaThreadNeighborUpdaters.Slot slot = ref.get();
+        for (WeakReference<Slot> ref : this.fabrolia$allOtherThreadSlots) {
+            Slot slot = ref.get();
             if (slot != null) slot.updater = null;
         }
     }

@@ -6,6 +6,7 @@ import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Iterator;
+import java.util.List;
 import java.util.NoSuchElementException;
 import java.util.Objects;
 import java.util.RandomAccess;
@@ -50,7 +51,7 @@ public final class SnapshotList<E> extends AbstractList<E> {
 
     /** For a loop that asks for the size and for each element in turn: another thread can shorten the
      * list in between. {@code list} itself when it is not shared. */
-    public static <E> java.util.List<E> pinned(java.util.List<E> list) {
+    public static <E> List<E> pinned(List<E> list) {
         return list instanceof SnapshotList<E> shared ? shared.pin() : list;
     }
 
@@ -62,7 +63,7 @@ public final class SnapshotList<E> extends AbstractList<E> {
         }
 
         /** One volatile read is the membership cut, including same-size replacements. */
-        public boolean isCurrent(java.util.List<?> source) {
+        public boolean isCurrent(List<?> source) {
             return source instanceof SnapshotList<?> live && live.snapshot == members;
         }
 

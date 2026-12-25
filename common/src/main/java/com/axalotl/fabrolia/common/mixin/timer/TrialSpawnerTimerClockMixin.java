@@ -13,10 +13,8 @@ import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 /**
- * Timer clock fix (2026-11-01, {@link TimerClocks}): {@code cooldown_ends_at}
- * and {@code next_mob_spawns_at} follow the clock the spawner ticks in; saves
- * write W ({@code TrialSpawnerBlockEntityTimerClockMixin}). {@code tickServer} is
- * the only reader.
+ * Keeps {@code cooldown_ends_at} and {@code next_mob_spawns_at} on the ticking clock
+ * ({@link TimerClocks}); saves write W ({@code TrialSpawnerBlockEntityTimerClockMixin}).
  */
 @Mixin(TrialSpawner.class)
 public abstract class TrialSpawnerTimerClockMixin implements TimerClocks.Stamped {

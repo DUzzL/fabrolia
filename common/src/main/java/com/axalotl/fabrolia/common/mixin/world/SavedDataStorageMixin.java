@@ -13,18 +13,9 @@ import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
- * Island workers look up saved data concurrently: map items held by island
- * players and framed maps on island trackers call {@code MapItem.getSavedData},
- * and a new map allocates its id through {@code computeIfAbsent(MapIndex)}.
- * Vanilla's cache is a plain HashMap written on a miss.
- *
- * <p>Hits stay lock-free on a concurrent map — for {@code get} and for
- * {@code computeIfAbsent}, whose vanilla hit path is exactly "return the cached
- * value" (island spawn checks read the world border through it per candidate).
- * A miss (disk read), {@code set} and a creating {@code computeIfAbsent} run
- * under the storage monitor, so one type is loaded or created exactly once and
- * a disk miss can never overwrite a newer {@code set}. The save pass iterates
- * the concurrent map (weakly consistent, as vanilla's own single-threaded order is).
+ * Makes {@code cache} concurrent so hit paths in {@code get} and {@code computeIfAbsent} stay lock-free,
+ * while misses (disk reads), {@code set}, and creating {@code computeIfAbsent} serialize on this monitor
+ * so each type is loaded or created once and a miss cannot overwrite a newer {@code set}.
  */
 @Mixin(SavedDataStorage.class)
 public abstract class SavedDataStorageMixin {

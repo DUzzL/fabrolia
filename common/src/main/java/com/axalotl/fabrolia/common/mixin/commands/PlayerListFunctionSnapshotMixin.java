@@ -29,17 +29,13 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 import java.util.List;
 import java.util.function.Function;
+import java.util.function.Supplier;
 
 /**
- * {@code PlayerList.players} is a plain ArrayList that Main mutates at login,
- * logout and respawn, a login without a fence. Main republishes an immutable copy
- * after each of those mutations ({@link FunctionPlayerSnapshot}); region workers
- * iterate that copy: every worker call of {@code getPlayers()} returns it (owner-local
- * function bodies, vanilla's default particle viewers, and the operator feedback of a
- * command block running inline on its island, {@code CommandSourceStack.broadcastToAdmins}),
- * and worker-side broadcasts (scoreboard updates of island-owned holders) send through
- * it instead of racing the live list. Global chat broadcasts are Main-only for
- * owner-local bodies.
+ * Publishes an immutable copy of {@code PlayerList.players} on login, logout and respawn
+ * ({@link FunctionPlayerSnapshot}) so region workers never race Main's unfenced ArrayList
+ * mutations on {@code getPlayers()} or worker broadcasts. Global chat broadcasts remain Main-only
+ * for owner-local function bodies.
  */
 @Mixin(PlayerList.class)
 public abstract class PlayerListFunctionSnapshotMixin {
@@ -121,18 +117,15 @@ public abstract class PlayerListFunctionSnapshotMixin {
     }
 
     /**
-     * Positional sounds and level events ({@code ServerLevel#playSeededSound},
-     * {@code #levelEvent}), a worker-side death message and its team lookups
-     * iterate the player list on the island worker, while Main adds and removes
-     * Main-lane players without a fence. On a worker each of these methods reads
-     * one published copy, pinned for the whole call: their index loops read the
-     * field once per iteration, and a republish in between must not shrink it.
+     * Pins one published snapshot per worker call across methods whose index loops read
+     * {@code players} each iteration (sounds, level events, death messages), so a concurrent
+     * Main republish cannot shrink the list mid-loop.
      */
     @Unique
     private static final ThreadLocal<List<ServerPlayer>> fabrolia$pinnedPlayers = new ThreadLocal<>();
 
     @Unique
-    private static <T> T fabrolia$withPinnedPlayers(java.util.function.Supplier<T> body) {
+    private static <T> T fabrolia$withPinnedPlayers(Supplier<T> body) {
         if (!(Thread.currentThread() instanceof RegionWorkerThread)) return body.get();
         List<ServerPlayer> previous = fabrolia$pinnedPlayers.get();
         fabrolia$pinnedPlayers.set(previous != null ? previous : FunctionPlayerSnapshot.players());

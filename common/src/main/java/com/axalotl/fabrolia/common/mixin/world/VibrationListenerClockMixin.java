@@ -13,22 +13,8 @@ import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
 
 /**
- * Sculk deafness fix (2026-07-27, operator field report) — see the defect
- * write-up on {@link VibrationDomains}.
- *
- * <p>Vanilla stamps a vibration candidate with the EMITTING thread's
- * {@code getGameTime()}; under async islands that can be a foreign clock
- * (main's wall counter into an island sensor being the player case), which
- * both defers the candidate past the listener clock's reach and suppresses
- * every later candidate carrying a different stamp. The wrap replaces the
- * stamp with the LISTENER's own domain time, resolved from the listener
- * position ({@code dest}) — a strict no-op whenever emitter and listener
- * share a clock (same island, main→global-lane, async off), and a
- * boundary translation (route, never drop) when they don't.
- *
- * <p>{@code scheduleVibration} is the single choke point: both
- * {@code Listener.handleGameEvent} (in-range dispatch) and
- * {@code forceScheduleVibration} funnel through it.
+ * Stamps a vibration candidate with the listener's own clock instead of the emitting thread's (see
+ * {@link VibrationDomains}). Both ways to schedule a vibration pass through {@code scheduleVibration}.
  */
 @Mixin(VibrationSystem.Listener.class)
 public abstract class VibrationListenerClockMixin {

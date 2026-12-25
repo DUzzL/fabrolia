@@ -1,11 +1,8 @@
 package com.axalotl.fabrolia.common.regions;
 
 /**
- * An A5 listener-lane entry that is never decoded from a client: Main/command/chat
- * continuations and routed player mutations. They model server-executor work or
- * owed mutations with their own lifetime rules, so vanilla's PacketProcessor gates
- * for decoded packets ({@code shouldHandleMessage}, the shutdown close) do not
- * apply to them.
+ * Listener-lane entry not decoded from a client (Main/command/chat continuations and routed player mutations),
+ * exempt from vanilla's decoded-packet {@code PacketProcessor} gates ({@code shouldHandleMessage}, shutdown close).
  */
 interface InProcessListenerPacket {
 }

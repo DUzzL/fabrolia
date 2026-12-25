@@ -1,9 +1,12 @@
 package com.axalotl.fabrolia.api.fastutil;
 
 import it.unimi.dsi.fastutil.longs.AbstractLong2LongMap;
+import it.unimi.dsi.fastutil.longs.AbstractLongCollection;
+import it.unimi.dsi.fastutil.longs.AbstractLongSet;
 import it.unimi.dsi.fastutil.longs.Long2LongMap;
 import it.unimi.dsi.fastutil.longs.LongArrayList;
 import it.unimi.dsi.fastutil.longs.LongCollection;
+import it.unimi.dsi.fastutil.longs.LongIterator;
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import it.unimi.dsi.fastutil.longs.LongSet;
 import it.unimi.dsi.fastutil.objects.ObjectIterator;
@@ -13,6 +16,7 @@ import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
@@ -525,14 +529,14 @@ public final class Long2LongConcurrentHashMap extends AbstractLong2LongMap {
     }
 
     @Override public LongSet keySet() {
-        return new it.unimi.dsi.fastutil.longs.AbstractLongSet() {
+        return new AbstractLongSet() {
             @Override public int size() { return Long2LongConcurrentHashMap.this.size(); }
             @Override public boolean contains(long key) { return containsKey(key); }
             @Override public boolean remove(long key) { return removeExistingKey(key); }
             @Override public void clear() { Long2LongConcurrentHashMap.this.clear(); }
-            @Override public it.unimi.dsi.fastutil.longs.LongIterator iterator() {
+            @Override public LongIterator iterator() {
                 ObjectIterator<Entry> entries = long2LongEntrySet().iterator();
-                return new it.unimi.dsi.fastutil.longs.LongIterator() {
+                return new LongIterator() {
                     @Override public boolean hasNext() { return entries.hasNext(); }
                     @Override public long nextLong() { return entries.next().getLongKey(); }
                     @Override public void remove() { entries.remove(); }
@@ -542,13 +546,13 @@ public final class Long2LongConcurrentHashMap extends AbstractLong2LongMap {
     }
 
     @Override public LongCollection values() {
-        return new it.unimi.dsi.fastutil.longs.AbstractLongCollection() {
+        return new AbstractLongCollection() {
             @Override public int size() { return Long2LongConcurrentHashMap.this.size(); }
             @Override public boolean contains(long value) { return containsValue(value); }
             @Override public void clear() { Long2LongConcurrentHashMap.this.clear(); }
-            @Override public it.unimi.dsi.fastutil.longs.LongIterator iterator() {
+            @Override public LongIterator iterator() {
                 ObjectIterator<Entry> entries = long2LongEntrySet().iterator();
-                return new it.unimi.dsi.fastutil.longs.LongIterator() {
+                return new LongIterator() {
                     @Override public boolean hasNext() { return entries.hasNext(); }
                     @Override public long nextLong() { return entries.next().getLongValue(); }
                     @Override public void remove() { entries.remove(); }
@@ -674,10 +678,10 @@ public final class Long2LongConcurrentHashMap extends AbstractLong2LongMap {
             @Override public void clear() { Long2LongConcurrentHashMap.this.clear(); }
             @Override public Object[] toArray() { return snap.toArray(); }
             @Override public <T> T[] toArray(T[] a) { return snap.toArray(a); }
-            @Override public boolean containsAll(java.util.Collection<?> c) { for (Object o : c) if (!contains(o)) return false; return true; }
-            @Override public boolean addAll(java.util.Collection<? extends Long2LongMap.Entry> c) { boolean m = false; for (Long2LongMap.Entry e : c) m |= add(e); return m; }
-            @Override public boolean removeAll(java.util.Collection<?> c) { boolean m = false; for (Object o : c) m |= remove(o); return m; }
-            @Override public boolean retainAll(java.util.Collection<?> c) { throw new UnsupportedOperationException(); }
+            @Override public boolean containsAll(Collection<?> c) { for (Object o : c) if (!contains(o)) return false; return true; }
+            @Override public boolean addAll(Collection<? extends Long2LongMap.Entry> c) { boolean m = false; for (Long2LongMap.Entry e : c) m |= add(e); return m; }
+            @Override public boolean removeAll(Collection<?> c) { boolean m = false; for (Object o : c) m |= remove(o); return m; }
+            @Override public boolean retainAll(Collection<?> c) { throw new UnsupportedOperationException(); }
         };
     }
 }

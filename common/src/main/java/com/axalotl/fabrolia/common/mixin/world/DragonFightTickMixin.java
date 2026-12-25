@@ -10,6 +10,7 @@ import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import net.minecraft.core.BlockPos;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.world.damagesource.DamageSource;
 import net.minecraft.world.entity.boss.enderdragon.EndCrystal;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.dimension.end.DragonRespawnStage;
@@ -21,10 +22,10 @@ import org.spongepowered.asm.mixin.Shadow;
 
 import java.util.List;
 
-/** Production audit — same class as RaidTickMixin: the dragon fight ticks on
- *  MAIN and mutates the dragon/crystals/portal owned by the End's central
- *  island. Claim that island for the fight tick (W cadence for the fight
- *  island — vanilla semantics; the rest of the End stays independent). */
+/**
+ * Claims the End's central island for {@code EnderDragonFight.tick} on Main so dragon/crystal/portal
+ * mutations stay owner-safe while the rest of the End ticks independently.
+ */
 @Mixin(EnderDragonFight.class)
 public abstract class DragonFightTickMixin {
 
@@ -60,8 +61,7 @@ public abstract class DragonFightTickMixin {
         }
         if (failure == null) {
             try {
-                // Claim release is mandatory cleanup, not a success edge.
-                // Linearize the normal return against a peer generation W.
+                // Claim release is cleanup; linearize normal return against a peer fatal W.
                 RegionScheduler.commitSuccessIfHealthy(() -> {});
             } catch (Throwable peerFailure) {
                 failure = RegionScheduler.publishFatalAndSelectWinner(peerFailure);
@@ -72,11 +72,9 @@ public abstract class DragonFightTickMixin {
         }
     }
 
-    /** A crystal destroyed outside the central island: see DragonCrystalRouting (audit D-13). */
+    /** Routes crystals destroyed outside the central island through {@link DragonCrystalRouting}. */
     @WrapMethod(method = "onCrystalDestroyed")
-    private void fabrolia$crystalOnCentralOwner(EndCrystal crystal,
-                                                net.minecraft.world.damagesource.DamageSource source,
-                                                Operation<Void> original) {
+    private void fabrolia$crystalOnCentralOwner(EndCrystal crystal, DamageSource source, Operation<Void> original) {
         DragonCrystalRouting.onCrystalDestroyed(this.level, () -> original.call(crystal, source));
     }
 

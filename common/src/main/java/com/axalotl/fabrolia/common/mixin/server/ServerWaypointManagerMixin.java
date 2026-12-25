@@ -9,18 +9,8 @@ import net.minecraft.world.waypoints.WaypointTransmitter;
 import org.spongepowered.asm.mixin.Mixin;
 
 /**
- * Thread-safety for the 26.1 locator-bar waypoint manager. One instance per
- * ServerLevel; internally plain HashSets + a guava Table of player↔transmitter
- * connections. Vanilla only ever touches it from the server thread. The removed
- * worker-player prototype demonstrated the failure mode (confirmed live 2026-06-09:
- * concurrent movement updates produced a HashIterator CME). The monitor remains a
- * defensive guard for mod/compat off-main callers; it is not a player-tick router.
- *
- * <p>Instance monitor, NOT {@code FabroliaLocks.tickLockOr}: the manager is a
- * level-wide shared structure — players in different regions share it, so a
- * per-region lock is unsound here (the exact cross-region-shared-state case the
- * tickLockOr javadoc excludes). Uncontended monitor cost ~20ns per movement tick
- * per player is noise.
+ * Synchronizes the level-wide waypoint manager with its instance monitor (cross-region shared state,
+ * so a per-region tick lock is unsound) and defers metadata updates during portal handoffs.
  */
 @Mixin(ServerWaypointManager.class)
 public abstract class ServerWaypointManagerMixin {

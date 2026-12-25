@@ -9,10 +9,8 @@ import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 /**
- * Routed advancement work of a leaving player is applied before vanilla
- * {@code PlayerList.remove} saves its advancements and drops the
- * PlayerAdvancements object. The HEAD runs inside Fabrolia's removal wrapper
- * ({@code PlayerListMixin}), which holds the global fence while islands are live.
+ * Applies routed advancements before {@code PlayerList.remove} saves and drops
+ * {@code PlayerAdvancements}. Runs under {@code PlayerListMixin}'s global fence.
  */
 @Mixin(PlayerList.class)
 public abstract class PlayerListAdvancementMixin {

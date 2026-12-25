@@ -3,27 +3,15 @@ package com.axalotl.fabrolia.common.regions;
 import net.minecraft.world.level.block.entity.TickingBlockEntity;
 
 /**
- * Lithium 0.27 compatibility: the tick time of a block-entity ticker wrapper.
+ * Lithium 0.27 sleeping-block-entity compatibility.
  *
- * <p>Lithium 0.27 ({@code world.block_entity_ticking.sleeping}) keeps {@code lastTickTime} on
- * {@code LevelChunk$RebindableTickingBlockEntityWrapper}. Its {@code LevelMixin} writes it inside
- * {@code Level.tickBlockEntities}: the level's {@code getGameTime()} read at the head of the pass,
- * stored on each wrapper right before its {@code tick()} call, sleeping or not. Its hopper mixin
- * copies it into a receiving hopper's {@code tickedGameTime} in {@code ejectItems}, which
- * decides the receiver's cooldown ({@code 8 - k}, vanilla {@code tryMoveInItem}).
- *
- * <p>Fabrolia's partitioned and island block-entity passes call {@code tick()} directly, so that
- * hook never runs and the value stays 0: a sleeping receiver that ticks before its sender got
- * cooldown 8 instead of 7 (fixture {@code lith_hopper}, LITHIUM-264.md). {@link #stamp} mirrors the
- * write at the same point of the pass with the pass's game time, read once per pass on the thread
- * that ticks it: the island's clock on an island unit, Main's game time on Main. That is the clock
- * the pass's hoppers stamp their own {@code tickedGameTime} with, which {@code k} compares.
- *
- * <p>Without Lithium (or with its sleeping option off) the interface is absent or not applied, and
- * {@link #stamp} does nothing.
+ * <p>Lithium's {@code LevelMixin} stamps {@code lastTickTime} on each block-entity wrapper in
+ * {@code Level.tickBlockEntities} so sleeping hoppers compute cooldown {@code 8 - k} in
+ * {@code ejectItems}. Because Fabrolia's block-entity passes invoke {@code tick()} directly,
+ * {@link #stamp} mirrors that write with the pass's clock; no-op when Lithium is absent.
  */
 public final class LithiumBlockEntityTickTime {
-    /** "No pass time": the gate was built without one (tests); nothing is stamped. */
+    /** Sentinel meaning no pass time (tests); nothing is stamped. */
     public static final long NONE = Long.MIN_VALUE;
     static final boolean PRESENT = present();
 

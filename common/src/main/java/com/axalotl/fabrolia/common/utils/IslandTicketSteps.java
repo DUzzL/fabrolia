@@ -32,23 +32,10 @@ public final class IslandTicketSteps {
     }
 
     /**
-     * Whether a ticket must wait for its chunk to load before it ages, given that vanilla's
-     * {@code canTicketExpire} said it may. Vanilla never ages such a ticket mid-load: its holder adds
-     * the full-chunk future and each generation task as save dependencies, so it is not ready for
-     * saving until the chunk is loaded. C2ME reports its holder ready between two status steps; a
-     * one-tick {@code SPAWN_SEARCH} ticket then expired after two purges of a catch-up burst while its
-     * chunk still loaded, and the joining player was dropped. The test is a no-op under vanilla's chunk
-     * system (a pending full-chunk future means vanilla already said no).
-     * <p>
-     * Only a loading ticket waits: it holds its chunk at full level, so the load it waits for always
-     * runs to its end (C2ME drives a holder at full level or below without a request, unlike its
-     * deferred border levels). A ticket that only simulates would wait on a load nobody asked for.
-     *
-     * @param doesLoad            the ticket type loads its chunk ({@code TicketType.doesLoad})
-     * @param canExpireIfUnloaded the ticket type may expire while its chunk is not loaded
-     * @param ticketLevel         the ticket's level
-     * @param fullChunkLevel      the level of a full chunk ({@code ChunkLevel.byStatus(FullChunkStatus.FULL)})
-     * @return true if the ticket asks for a full chunk and so waits while that chunk loads
+     * Whether a loading ticket must wait for its full chunk to load before aging.
+     * No-op on vanilla (its holder stays non-saveable while loading), but C2ME reports
+     * ready between status steps, which would otherwise expire short tickets mid-load.
+     * Non-loading tickets do not wait because they do not drive the chunk to full.
      */
     public static boolean waitsForLoad(boolean doesLoad, boolean canExpireIfUnloaded, int ticketLevel,
                                        int fullChunkLevel) {

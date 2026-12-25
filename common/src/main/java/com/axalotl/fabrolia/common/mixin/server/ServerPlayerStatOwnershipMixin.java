@@ -8,13 +8,7 @@ import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.stats.Stat;
 import org.spongepowered.asm.mixin.Mixin;
 
-/**
- * Stats are owner-local player state. A foreign thread awarding one (an animal
- * bred on another island naming the player as love cause, kill credit, the raid
- * victory of a hero ticking elsewhere) raced the owner's own increments on the
- * non-atomic counter, its dirty set and the stat scoreboard objectives (audit
- * D-12). Off the owner the change is routed into the player's FIFO.
- */
+/** Routes off-owner stat mutations into the player's FIFO to avoid racing the owner's stat map and scoreboard. */
 @Mixin(ServerPlayer.class)
 public abstract class ServerPlayerStatOwnershipMixin {
 

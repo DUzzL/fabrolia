@@ -9,10 +9,8 @@ import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
 
 /**
- * FIX11 26.4 (owner question 13, the logout tick): the connection loop's open check. A connection
- * whose listener tick of this tick ran outside the loop (on its island) on
- * a channel still open after it stays until the next tick, as in vanilla when the channel closes
- * after the loop ({@link AsyncIslandPlayerTicks#connectedForConnectionTick}).
+ * Keeps a connection in the tick loop until the next tick if its listener tick already ran
+ * on its island while the channel was still open ({@link AsyncIslandPlayerTicks#connectedForConnectionTick}).
  */
 @Mixin(ServerConnectionListener.class)
 public abstract class ServerConnectionListenerMixin {

@@ -11,10 +11,8 @@ import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.injection.At;
 
 /**
- * Timer clock fix (2026-11-01, {@link TimerClocks}): a raider remembers banners
- * it could not reach until "now + 600" in a goal field. An entry further ahead
- * than that is residue of a clock that was ahead and no longer blocks the
- * banner, so raid captains are still replaced.
+ * Ignores unreachable-banner cache entries beyond {@link TimerClocks#BANNER_RETRY_MAX_LEAD}
+ * (residue from a clock that was ahead) so raid captains are still replaced.
  */
 @Mixin(targets = "net.minecraft.world.entity.raid.Raider$ObtainRaidLeaderBannerGoal")
 public abstract class RaiderBannerGoalTimerClockMixin {

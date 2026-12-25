@@ -13,16 +13,9 @@ import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
 
 /**
- * An entity's fluid trackers are read by other entities' ticks. Vanilla
- * {@code TargetingConditions#test} runs the selector before the range check, so a
- * Drowned's {@code okTarget} calls {@code isInWater()} on every player of the level,
- * including far players whose own island tick rebuilds this list at the same time
- * ({@code removeIf} + {@code add} in {@code update}). On an ArrayList that read
- * throws ConcurrentModificationException or sees a null slot (owner crashes
- * 2026-12-17 to 2026-12-19, 3.3.0). A copy-on-write list gives every reader a
- * consistent array. The owner thread's results, order and iteration are unchanged;
- * a copy is made only when a tracker is added or removed (entering or leaving a
- * fluid). Vanilla and NeoForge use only iterator(), removeIf, add and isEmpty on it.
+ * Cross-island readers (e.g. Drowned targeting via {@code isInWater()}) iterate {@code fluidTrackers}
+ * while the owner's tick updates it ({@code removeIf}/{@code add}). CopyOnWriteArrayList prevents
+ * concurrent modification and torn reads while preserving vanilla's iteration order.
  */
 @Mixin(EntityFluidInteraction.class)
 public abstract class EntityFluidInteractionMixin {

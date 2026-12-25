@@ -11,14 +11,9 @@ import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 /**
- * Exact optional adapter for fabric-carpet {@code 26.4+v261209}'s ATTACK action.
- *
- * <p>The target is Carpet's anonymous {@code ActionType.ATTACK} implementation.  Its
- * entity-hit arm reads {@code Action.isContinuous} immediately before choosing whether
- * to call the ordinary {@code Player.attack} path.  Intercepting that one field read
- * lets piercing weapons use the canonical STAB gate in once, interval and continuous
- * modes, while every non-piercing and non-entity branch remains byte-for-byte Carpet.
- * Cancelling also bypasses Carpet's unconditional attack-ticker reset on rejected stabs.
+ * Adapter for Carpet's anonymous {@code ActionType.ATTACK}. Intercepts its {@code isContinuous}
+ * read so piercing weapons use the canonical STAB gate (and bypass Carpet's unconditional
+ * attack-ticker reset on rejected stabs), leaving non-piercing and non-entity paths unchanged.
  */
 @Pseudo
 @Mixin(targets = "carpet.helpers.EntityPlayerActionPack$ActionType$2", remap = false)

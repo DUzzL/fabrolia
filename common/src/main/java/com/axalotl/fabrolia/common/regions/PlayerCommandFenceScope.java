@@ -1,34 +1,19 @@
 package com.axalotl.fabrolia.common.regions;
 
 /**
- * Exact one-shot provenance for a player chat command which reached its parsed
- * {@code Commands.performCommand} edge from A5's listener FIFO.
- *
- * <p>The root is opened only while A5's exact tagged Main task consumes its own
- * command packet in a proven depth-one, monitor-free task drain. The listener
- * method entry and the final invoke are framed separately, so a recursive/mod
- * command cannot borrow the outer command's unbounded fence. Server, listener,
- * packet, and parsed-command identities are compared by reference. Since 26.4
- * ({@code Commands.performCommand} is static) the edge is keyed by the
- * command source argument instead of the {@code Commands} receiver.</p>
- *
- * <p>Failure handling below only retires ThreadLocal provenance and rethrows the
- * exact primary. It never acknowledges, retries, skips, or replays a command
- * body.</p>
- *
- * <p>A receipt nobody used is retired without an error: another mod may stop or
- * replace the command before it is dispatched, which vanilla allows.</p>
+ * One-shot, reference-bound provenance for a player chat command reaching {@code Commands.performCommand}
+ * from a depth-one, monitor-free Main listener-FIFO task drain. Listener entry and parsed dispatch are
+ * framed separately so recursive/mod commands cannot borrow the outer unbounded fence. Unused receipts
+ * retire cleanly; failures retire ThreadLocal state and rethrow the primary exception.
  */
 public final class PlayerCommandFenceScope {
 
-    private static final ThreadLocal<Frame> LOCAL =
-            ThreadLocal.withInitial(Frame::new);
+    private static final ThreadLocal<Frame> LOCAL = ThreadLocal.withInitial(Frame::new);
 
     private PlayerCommandFenceScope() {}
 
-    /** Package-private: only the authenticated exact A5 Main task may open it. */
-    static void runCleanMainTask(
-            Object server, Object listener, Object packet, Runnable body) {
+    /** Package-private: only the authenticated exact player-command Main task may open it. */
+    static void runCleanMainTask(Object server, Object listener, Object packet, Runnable body) {
         if (body == null) throw new NullPointerException("body");
         requirePhysicalMain("A5 player-command Main task");
         Frame frame = LOCAL.get();
@@ -80,8 +65,7 @@ public final class PlayerCommandFenceScope {
         }
         Throwable cleanup = null;
         if (frame.entryDepth != enteredDepth || (exact && frame.edgeActive)) {
-            cleanup = new IllegalStateException(
-                    "A5 player-command entry frame was not closed cleanly");
+            cleanup = new IllegalStateException("A5 player-command entry frame was not closed cleanly");
         }
         frame.entryDepth = enteredDepth - 1;
         if (exact) frame.exactEntryDepth = 0;
@@ -90,8 +74,7 @@ public final class PlayerCommandFenceScope {
 
     /** Exact private-method callsite immediately around parsed command dispatch. */
     public static void runParsedCommandEdge(
-            Object listener, Object source, Object parsed, Object command,
-            Runnable body) {
+            Object listener, Object source, Object parsed, Object command, Runnable body) {
         if (body == null) throw new NullPointerException("body");
         Frame frame = LOCAL.get();
         if (!inExactEntry(frame, listener) || frame.edgeActive) {
@@ -112,25 +95,19 @@ public final class PlayerCommandFenceScope {
             failure = thrown;
         }
         Throwable cleanup = null;
-        if (!frame.edgeActive
-                || frame.edgeSource != source
-                || frame.edgeParsed != parsed
+        if (!frame.edgeActive || frame.edgeSource != source || frame.edgeParsed != parsed
                 || frame.edgeCommand != command) {
-            cleanup = new IllegalStateException(
-                    "A5 player parsed-command capability frame was replaced");
+            cleanup = new IllegalStateException("A5 player parsed-command capability frame was replaced");
         }
         clearEdge(frame);
         finishAndRethrow(failure, cleanup);
     }
 
     /** First operation of the parsed CommandsMixin wrapper. */
-    public static boolean claimParsedCommand(
-            Object source, Object parsed, Object command) {
+    public static boolean claimParsedCommand(Object source, Object parsed, Object command) {
         Frame frame = LOCAL.get();
-        if (!frame.edgeActive || frame.edgeClaimed
-                || frame.edgeSource != source
-                || frame.edgeParsed != parsed
-                || frame.edgeCommand != command) {
+        if (!frame.edgeActive || frame.edgeClaimed || frame.edgeSource != source
+                || frame.edgeParsed != parsed || frame.edgeCommand != command) {
             return false;
         }
         frame.edgeClaimed = true;
@@ -139,30 +116,20 @@ public final class PlayerCommandFenceScope {
 
     static boolean cleanRootActive(Object listener, Object packet) {
         Frame frame = LOCAL.get();
-        return frame.rootActive
-                && frame.rootListener == listener
-                && frame.rootPacket == packet;
+        return frame.rootActive && frame.rootListener == listener && frame.rootPacket == packet;
     }
 
     private static boolean inExactEntry(Frame frame, Object listener) {
-        return frame.rootActive
-                && frame.rootListener == listener
-                && frame.exactEntryDepth != 0
-                && frame.entryDepth == frame.exactEntryDepth;
+        return frame.rootActive && frame.rootListener == listener
+                && frame.exactEntryDepth != 0 && frame.entryDepth == frame.exactEntryDepth;
     }
 
-    private static Throwable closeRoot(
-            Frame frame, Object server, Object listener, Object packet) {
+    private static Throwable closeRoot(Frame frame, Object server, Object listener, Object packet) {
         Throwable cleanup = null;
-        if (!frame.rootActive
-                || frame.rootServer != server
-                || frame.rootListener != listener
-                || frame.rootPacket != packet
-                || frame.entryDepth != 0
-                || frame.exactEntryDepth != 0
-                || frame.edgeActive) {
-            cleanup = new IllegalStateException(
-                    "exact A5 player-command Main task was not closed cleanly");
+        if (!frame.rootActive || frame.rootServer != server || frame.rootListener != listener
+                || frame.rootPacket != packet || frame.entryDepth != 0
+                || frame.exactEntryDepth != 0 || frame.edgeActive) {
+            cleanup = new IllegalStateException("exact A5 player-command Main task was not closed cleanly");
         }
         frame.rootActive = false;
         frame.rootServer = null;
@@ -185,8 +152,7 @@ public final class PlayerCommandFenceScope {
 
     private static void requirePhysicalMain(String operation) {
         var server = RegionScheduler.getServer();
-        if (server != null
-                && !RegionalPlayerEntityTicksV2.isPhysicalServerThread(server)) {
+        if (server != null && !RegionalPlayerEntityTicksV2.isPhysicalServerThread(server)) {
             throw new IllegalStateException(operation + " entered off physical Main");
         }
     }

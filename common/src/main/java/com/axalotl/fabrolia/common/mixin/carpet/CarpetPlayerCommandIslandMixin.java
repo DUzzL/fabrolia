@@ -13,19 +13,9 @@ import org.spongepowered.asm.mixin.injection.At;
 import java.util.function.Consumer;
 
 /**
- * Exact optional adapter for fabric-carpet {@code 26.4+v261209}'s
- * {@code /player} mutation hub.
- *
- * <p>Every action-pack command in this Carpet artifact converges on the one
- * {@code Consumer.accept(actionPack)} call in {@code PlayerCommand.manipulate}; wrapping
- * that call covers start/stop use and attack, movement, look/turn, sneak/sprint,
- * mount/dismount, drop and slot selection.  Kill is a separate callsite and is routed
- * too because the fake override calls {@code shakeOff()} synchronously before scheduling
- * its Main-thread disconnect.
- *
- * <p>The full method descriptors and {@code require=1} intentionally make an un-audited
- * Carpet bytecode change fail during mixin application instead of silently restoring a
- * Main/island race.
+ * Routes Carpet {@code /player} mutations ({@code PlayerCommand.manipulate} action-pack hub and
+ * {@code kill}, which calls {@code shakeOff()} synchronously before scheduling disconnect) onto
+ * the player's owning island. Full descriptors and {@code require=1} fail fast on Carpet changes.
  */
 @Pseudo
 @Mixin(targets = "carpet.commands.PlayerCommand", remap = false)

@@ -49,14 +49,11 @@ public abstract class LevelChunkMixin implements ChunkRegionKeyed, EndPortalChun
     @Final
     private LevelChunkTicks<Block> blockTicks;
 
-    /** Lazily cached region-grid key (position is immutable for the chunk's
-     *  lifetime). Plain fields: the grouping loop runs one-at-a-time per
-     *  level, and a racy first-compute on another thread just recomputes the
-     *  same pure function. */
+    /** Lazily cached region-grid key; plain fields suffice as grouping is single-threaded and recomputation is pure. */
     @Unique private long fabrolia$regionKey;
     @Unique private int fabrolia$regionShift = -1;
 
-    /** Never taken back while the chunk is loaded. No initialiser: the constructor adds block entities. */
+    /** Never cleared while the chunk is loaded; no initializer because the constructor adds block entities. */
     @Unique private volatile boolean fabrolia$heldEndPortal;
 
     @Override
@@ -64,34 +61,21 @@ public abstract class LevelChunkMixin implements ChunkRegionKeyed, EndPortalChun
         return fabrolia$heldEndPortal;
     }
 
-    /** Every way of a block entity into the chunk: placed, generated, or read from the save. */
+    /** Covers every entry path for block entities: placed, generated, or loaded from disk. */
     @Inject(method = "setBlockEntity", at = @At("HEAD"))
     private void fabrolia$noteEndPortal(BlockEntity blockEntity, CallbackInfo ci) {
         if (blockEntity instanceof TheEndPortalBlockEntity) fabrolia$heldEndPortal = true;
     }
 
-    /** Vanilla's plain map is read and filled by {@code getListenerRegistry}
-     *  (computeIfAbsent) and emptied by {@code removeGameEventListenerRegistry}
-     *  from whichever thread registers or unregisters a listener. The
-     *  copy-on-write map makes each operation atomic and the reads lock-free;
-     *  it holds at most one entry per section. */
+    /** Copy-on-write section map keeps listener registry reads lock-free and updates atomic across threads. */
     @Inject(method = "<init>*", at = @At("RETURN"))
     private void init(CallbackInfo ci) {
         gameEventListenerRegistrySections = new CopyOnWriteInt2ObjectMap<>();
     }
 
     /**
-     * Lithium's game-event dispatch replaces the section map with {@code null} once
-     * a removal leaves it empty (and drops the chunk from its dispatcher storage),
-     * and re-creates it on the next {@code getListenerRegistry}. That empty check
-     * and the null store run after the removal, so a concurrent
-     * {@code getListenerRegistry} could put a new section registry into the map
-     * being discarded: its listeners would never be dispatched until the chunk
-     * reloads. Both operations take this chunk's monitor, so the remove, Lithium's
-     * empty check and swap, and the get-or-create are one step each. Lock order:
-     * section registry (unregister → onEmpty → remove) → chunk → Lithium storage;
-     * nothing takes a registry monitor under this one. Dispatch reads Lithium's
-     * storage and never enters these methods.
+     * Serializes registry get/remove against Lithium's null-on-empty map swap so a concurrent get
+     * cannot populate a discarded map. Lock order: section registry -> chunk -> Lithium storage.
      */
     @WrapMethod(method = "getListenerRegistry")
     private GameEventListenerRegistry fabrolia$serializeRegistryGet(int section, Operation<GameEventListenerRegistry> original) {
@@ -108,26 +92,9 @@ public abstract class LevelChunkMixin implements ChunkRegionKeyed, EndPortalChun
     }
 
     /**
-     * UNPACK-ANCHOR FIX (2026-07-27 scheduled-tick lifecycle audit): the
-     * relative pending delays loaded from disk must be anchored against the
-     * container's TAGGED clock domain, not against whatever clock the
-     * promoting thread happens to read. Vanilla passes
-     * {@code ServerLevel.getGameTime()} from {@code startTickingChunk} —
-     * main's WALL clock — but registration (which runs at the earlier FULL
-     * transition) has already tagged the container to its owner island, whose
-     * L clock can trail or lead wall by an arbitrary, unbounded offset (rate
-     * sessions, {@code /tick sprint}, sustained lag). Anchoring W-values into
-     * an L-tagged container future-dated every loaded tick by (W − L) island
-     * epochs — the "machine frozen for hours after a sprint" field bug — and
-     * no consumer heal could fire because tag == consuming lane. See
-     * {@link TickDomains#unpackBasis}.
-     *
-     * <p>Runs under the owning lane's structural stripe for this chunk (the
-     * same stripe every schedule/rebase/retag takes): the basis resolution and the queue
-     * population are one atomic step, so a concurrent consumer-lane retag
-     * cannot interleave between them, and the vanilla PriorityQueue/HashSet
-     * mutations inside {@code unpack} cannot race a worker-side
-     * {@code scheduleTick} into the same (already registered) container.
+     * Anchors loaded pending delays against the container's tagged clock domain ({@link TickDomains#unpackBasis})
+     * under the lane's structural stripe, keeping basis resolution and queue population atomic against retags and
+     * schedules.
      */
     @WrapOperation(method = "unpackTicks",
             at = @At(value = "INVOKE",
@@ -149,7 +116,7 @@ public abstract class LevelChunkMixin implements ChunkRegionKeyed, EndPortalChun
         }
     }
 
-    /** Light changes between two ticks of the island, as in vanilla ({@link OwedLight}). */
+    /** Defers light updates to between island ticks, matching vanilla ({@link OwedLight}). */
     @WrapOperation(method = "setBlockState", at = @At(value = "INVOKE",
             target = "Lnet/minecraft/world/level/lighting/LevelLightEngine;checkBlock(Lnet/minecraft/core/BlockPos;)V"))
     private void fabrolia$checkLightAfterTheTick(LevelLightEngine engine, BlockPos pos, Operation<Void> original) {
@@ -188,14 +155,10 @@ public abstract class LevelChunkMixin implements ChunkRegionKeyed, EndPortalChun
         return fabrolia$regionKey;
     }
 
-    /**
-     * FIX11 26.4 (owner question 11): vanilla's block-entity tick gate, read after its own inputs. On an island, a
-     * chunk that just started ticking ticks its block entities from the tick whose block-entity phase would see
-     * it in vanilla ({@code NewlyTickingChunks}), not from the island's first pass after Main changed the inputs.
-     */
+    /** Gates newly ticking chunks so block entities start on the same tick phase vanilla would observe. */
     @com.llamalad7.mixinextras.injector.ModifyReturnValue(method = "isTicking(Lnet/minecraft/core/BlockPos;)Z",
             at = @At("RETURN"))
-    private boolean fabrolia$tickFromVanillaPhase(boolean ticking, net.minecraft.core.BlockPos pos) {
+    private boolean fabrolia$tickFromVanillaPhase(boolean ticking, BlockPos pos) {
         if (!ticking || !(this.level instanceof ServerLevel serverLevel)) return ticking;
         return com.axalotl.fabrolia.common.regions.NewlyTickingChunks.ticksAt(serverLevel, ChunkPos.pack(pos));
     }

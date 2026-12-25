@@ -7,6 +7,7 @@ import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import net.minecraft.advancements.triggers.CriterionTrigger;
 import net.minecraft.advancements.triggers.SimpleCriterionTrigger;
 import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.world.entity.Entity;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Unique;
 
@@ -16,46 +17,17 @@ import java.lang.invoke.MethodType;
 import java.util.function.Predicate;
 
 /**
- * Runs {@code SimpleCriterionTrigger.trigger(ServerPlayer, Predicate)} through
- * {@link AdvancementBuffer#trigger}: vanilla's evaluation and awards on the player's
- * owner thread at fire time, with only the work the owner may not do routed to the
- * fenced Main lane.
- *
- * <p>26.2 model: Mojang removed {@code SimpleCriterionTrigger.players} (the
- * {@code Map<PlayerAdvancements, Set<Listener>>} we used to {@code @Shadow}) and moved the
- * listener-set onto each {@link PlayerAdvancements} ({@link PlayerAdvancements#getTriggerMapForType
- * getTriggerMapForType} → {@code Map<TriggerInstanceKey, SimpleInstance>}). Grants go
- * through {@link PlayerAdvancements#award(net.minecraft.advancements.AdvancementHolder, String)
- * award}.
- *
- * <p><b>Vanish integration:</b> when the Vanish mod is present, its
- * {@code me.drex.vanish.mixin.interaction.SimpleCriterionTriggerMixin} adds a second
- * {@code @WrapMethod} layer on this same vanilla method to skip advancement progress for
- * vanished/spectator players. That extra mixin layer was profiled at ~6.9% of main-thread
- * time on a 26-player live event (mixinextras {@code Operation.call} dispatch + varargs
- * array per trigger × ~25k trigger calls per tick). We absorb the check into this single
- * wrap and cancel Vanish's mixin via {@code MixinCanceller}, saving one layer of
- * wrap-operation overhead per trigger.
- *
- * <p>Soft dependency: VanishAPI is resolved via MethodHandle at class-init. When Vanish is
- * absent, the lookup falls back to a no-op constant; the JIT inlines the volatile field
- * check as a single load. When present, {@code isVanished} runs as a direct MH invoke —
- * cheaper than {@code Class.forName + reflective Method.invoke} on each call.
+ * Routes {@code SimpleCriterionTrigger.trigger} through {@link AdvancementBuffer#trigger}.
+ * Also inlines Vanish's skip-check via class-init {@link MethodHandle}s so Vanish's own
+ * {@code @WrapMethod} mixin can be cancelled via {@code MixinCanceller}, avoiding a second
+ * wrap layer on this hot path.
  */
 @Mixin(SimpleCriterionTrigger.class)
 public abstract class SimpleCriterionTriggerMixin {
 
-    /** Resolved at class-load. Null only when Vanish is absent. */
-    @Unique
-    private static final MethodHandle fabrolia$VANISH_IS_VANISHED;
-
-    /** Mirrors {@code VanishConfig.interaction.advancementProgress} read once per call. */
-    @Unique
-    private static final MethodHandle fabrolia$VANISH_CONFIG_ADV_FLAG;
-
-    /** Mirrors {@code VanishConfig.interaction.spectatorAdvancementProgress}. */
-    @Unique
-    private static final MethodHandle fabrolia$VANISH_CONFIG_SPEC_FLAG;
+    @Unique private static final MethodHandle fabrolia$VANISH_IS_VANISHED;
+    @Unique private static final MethodHandle fabrolia$VANISH_CONFIG_ADV_FLAG;
+    @Unique private static final MethodHandle fabrolia$VANISH_CONFIG_SPEC_FLAG;
 
     static {
         MethodHandle isVan = null, advFlag = null, specFlag = null;
@@ -63,32 +35,25 @@ public abstract class SimpleCriterionTriggerMixin {
         try {
             api = Class.forName("me.drex.vanish.api.VanishAPI");
         } catch (ClassNotFoundException absent) {
-            // Optional dependency is not installed.  This is the only supported fallback.
+            // Optional mod not installed.
         }
         if (api != null) {
             try {
                 isVan = MethodHandles.lookup().findStatic(
-                        api, "isVanished",
-                        MethodType.methodType(boolean.class, net.minecraft.world.entity.Entity.class));
-                // Config is fetched via static ConfigManager.vanish() → VanishConfig instance.
-                // We inline as two MH chains so each call is a single MH.invokeExact returning bool.
+                        api, "isVanished", MethodType.methodType(boolean.class, Entity.class));
                 Class<?> mgr = Class.forName("me.drex.vanish.config.ConfigManager");
                 Class<?> cfg = Class.forName("me.drex.vanish.config.VanishConfig");
                 Class<?> inter = Class.forName("me.drex.vanish.config.VanishConfig$Interaction");
-                MethodHandle vanishCall = MethodHandles.lookup().findStatic(
-                        mgr, "vanish", MethodType.methodType(cfg));
+                MethodHandle vanishCall = MethodHandles.lookup().findStatic(mgr, "vanish", MethodType.methodType(cfg));
                 MethodHandle interactionGetter = MethodHandles.lookup().findGetter(cfg, "interaction", inter);
                 MethodHandle advGetter = MethodHandles.lookup().findGetter(inter, "advancementProgress", boolean.class);
                 MethodHandle specGetter = MethodHandles.lookup().findGetter(inter, "spectatorAdvancementProgress", boolean.class);
-                // Compose: () -> bool  via filterReturnValue chains.
                 advFlag = MethodHandles.filterReturnValue(
                         MethodHandles.filterReturnValue(vanishCall, interactionGetter), advGetter);
                 specFlag = MethodHandles.filterReturnValue(
                         MethodHandles.filterReturnValue(vanishCall, interactionGetter), specGetter);
             } catch (Throwable linkageFailure) {
-                // Vanish's own trigger mixin is cancelled when this bridge is selected.
-                // An installed-but-incompatible API therefore has no semantics-preserving
-                // fallback: fail class initialisation with the exact linkage Throwable.
+                // Vanish's own mixin is cancelled; an incompatible API has no fallback.
                 FailStops.<RuntimeException>rethrow(linkageFailure);
             }
         }
@@ -99,21 +64,17 @@ public abstract class SimpleCriterionTriggerMixin {
 
     @WrapMethod(method = "trigger(Lnet/minecraft/server/level/ServerPlayer;Ljava/util/function/Predicate;)V")
     private void fabrolia$triggerOnOwner(ServerPlayer player, Predicate<?> predicate, Operation<Void> original) {
-        // Vanish skip-check (inlined from me.drex.vanish.mixin.interaction.SimpleCriterionTriggerMixin —
-        // their mixin is disabled via MixinCanceller when we ship). Same semantics: skip when player
-        // is vanished AND the config flag is on, or spectator AND the spectator flag is on.
         if (fabrolia$VANISH_IS_VANISHED != null) {
             try {
                 if ((boolean) fabrolia$VANISH_CONFIG_ADV_FLAG.invokeExact()
-                        && (boolean) fabrolia$VANISH_IS_VANISHED.invokeExact((net.minecraft.world.entity.Entity) player)) {
+                        && (boolean) fabrolia$VANISH_IS_VANISHED.invokeExact((Entity) player)) {
                     return;
                 }
                 if ((boolean) fabrolia$VANISH_CONFIG_SPEC_FLAG.invokeExact() && player.isSpectator()) {
                     return;
                 }
             } catch (Throwable failure) {
-                // MethodHandle invocation requires a checked Throwable boundary.  It is
-                // propagation-only: never turn a failed Vanish decision into an award.
+                // Never turn a failed Vanish check into an award.
                 FailStops.<RuntimeException>rethrow(failure);
             }
         }

@@ -10,6 +10,7 @@ import com.axalotl.fabrolia.common.regions.RegionTaskFanIn;
 import com.axalotl.fabrolia.common.regions.TrackedEntityPassAccess;
 import com.axalotl.fabrolia.common.regions.TrackerIndexChanges;
 import com.axalotl.fabrolia.common.regions.TrackingViewerPass;
+import com.axalotl.fabrolia.common.regions.VmpTrackerIndexApply;
 import com.axalotl.fabrolia.common.regions.VmpTrackingFanoutGate;
 import com.axalotl.fabrolia.common.regions.FailStops;
 import com.ishland.vmp.common.maps.AreaMap;
@@ -35,7 +36,9 @@ import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 
+import java.lang.reflect.Field;
 import java.util.Arrays;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
@@ -45,106 +48,46 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.LockSupport;
 import java.util.concurrent.locks.ReentrantLock;
-
+import java.util.function.Consumer;
 
 /**
- * Fabrolia's tick for VMP's nearby-entity tracker.
- *
- * <p>The tick is a discovery pass: it decides which (viewer, tracker) pairs must
- * be re-evaluated and hands every pairing mutation to the tracker's owner (the
- * staged {@code updatePlayer/removePlayer} protocol; the island tail commits).
- * One consistent position snapshot per tracker per tick feeds both the decisions
- * and the next tick's movement test; pairs whose exact vanilla outcome equals
- * the current pairing are not re-staged. The tick publishes no entity state:
- * vanilla 26.4 publishes every tracker once per tick in
- * {@code ChunkMap.sendEntityChanges}, after the entity ticks, and the snapshot
- * keeps the section fields that pass reads exactly as vanilla's
- * {@code ChunkMap.tick} would. The viewer passes are spread over the
- * tick pool and the calling thread. Non-player tracker add/remove never waits for
- * the tick: the structural change is queued and applied by the off-tick applier
- * session on the tick pool, or at the latest at the next tick head (the immediate
- * all-player pairing still happens at add, as the owner-tail bulk bit), so island
- * workers no longer convoy behind the tracker lock and the tick head no longer
- * pays the AreaMap insert/remove squares serially.</p>
+ * Fabrolia's tick for VMP's nearby-entity tracker: runs parallel position snapshots and viewer
+ * discovery passes that hand pairing mutations to each tracker's owner via staged updates, while
+ * non-player tracker adds/removes queue without taking the tracker lock and apply off-Main or
+ * at the next tick head.
  */
 @Pseudo
 @Mixin(targets = "com.ishland.vmp.common.playerwatching.NearbyEntityTracking", remap = false)
 public abstract class NearbyEntityTrackingMixin
-        implements TrackerIndexChanges.Index<ChunkMap.TrackedEntity, ServerPlayer>,
-        com.axalotl.fabrolia.common.regions.VmpTrackerIndexApply {
+        implements TrackerIndexChanges.Index<ChunkMap.TrackedEntity, ServerPlayer>, VmpTrackerIndexApply {
 
-    @Shadow @Final
-    private AreaMap<ChunkMap.TrackedEntity> areaMap;
+    @Shadow @Final private AreaMap<ChunkMap.TrackedEntity> areaMap;
+    @Shadow @Final private Reference2ReferenceLinkedOpenHashMap<ServerPlayer, ReferenceLinkedOpenHashSet<ChunkMap.TrackedEntity>> playerTrackers;
+    @Shadow @Final private Reference2LongOpenHashMap<ChunkMap.TrackedEntity> tracker2ChunkPos;
+    @Shadow private ChunkMap.DistanceManager ticketManager;
 
-    @Shadow @Final
-    private Reference2ReferenceLinkedOpenHashMap<ServerPlayer, ReferenceLinkedOpenHashSet<ChunkMap.TrackedEntity>> playerTrackers;
-
-    @Shadow @Final
-    private Reference2LongOpenHashMap<ChunkMap.TrackedEntity> tracker2ChunkPos;
-
-    @Shadow
-    private ChunkMap.DistanceManager ticketManager;
-
-    /** Serializes VMP's structures: the tick, player membership, locked add/remove,
-     *  and the off-tick applier of queued index changes. */
-    @Unique
-    private final ReentrantLock fabrolia$lock = new ReentrantLock();
-
-    /**
-     * Non-player tracker add/remove published without the lock and applied at
-     * the next lock holder, plus the fresh trackers whose bulk pairing has not
-     * yet reached the viewers' tracked sets (see {@link TrackerIndexChanges}).
-     */
-    @Unique
-    private final TrackerIndexChanges<ChunkMap.TrackedEntity, ServerPlayer> fabrolia$indexChanges =
+    /** Serializes VMP's structures: tick, player membership, locked add/remove, and off-tick applier. */
+    @Unique private final ReentrantLock fabrolia$lock = new ReentrantLock();
+    @Unique private final TrackerIndexChanges<ChunkMap.TrackedEntity, ServerPlayer> fabrolia$indexChanges =
             new TrackerIndexChanges<>();
-
-    /** Set only by the lock holder while it applies a queued removal. */
-    @Unique
-    private boolean fabrolia$applyingStructuralChange;
-
-    /** Last value of the dirty counter seen by a running tick (idle-skip predicate). */
-    @Unique
-    private long fabrolia$lastSeenDirty = -1;
-
-    /** Position each viewer's previous pass decided with; guarded by the lock (map), per viewer (value). */
-    @Unique
-    private final Reference2ObjectOpenHashMap<ServerPlayer, ViewerCursor> fabrolia$viewerCursors =
+    @Unique private boolean fabrolia$applyingStructuralChange;
+    @Unique private long fabrolia$lastSeenDirty = -1;
+    @Unique private final Reference2ObjectOpenHashMap<ServerPlayer, ViewerCursor> fabrolia$viewerCursors =
             new Reference2ObjectOpenHashMap<>();
 
-    /**
-     * Dense mirror of {@code tracker2ChunkPos} (tracker + its indexed area chunk),
-     * maintained at the only two places VMP changes that map's membership
-     * ({@code addEntityTrackerAreaMap}, {@code removeEntityTracker}) and at the
-     * snapshot's area update. Lets the per-tick position pre-pass run straight
-     * over arrays in parallel batches instead of copying the hash map on the
-     * calling thread every tick. Guarded by the lock.
-     */
-    @Unique
-    private ChunkMap.TrackedEntity[] fabrolia$dense = new ChunkMap.TrackedEntity[256];
+    /** Dense mirror of {@code tracker2ChunkPos} for parallel snapshot batches; guarded by the lock. */
+    @Unique private ChunkMap.TrackedEntity[] fabrolia$dense = new ChunkMap.TrackedEntity[256];
+    @Unique private long[] fabrolia$denseChunks = new long[256];
+    @Unique private int fabrolia$denseSize;
 
-    @Unique
-    private long[] fabrolia$denseChunks = new long[256];
+    /** Per-tick scratch: snapshot chunk per dense slot and moved slot indices per batch. */
+    @Unique private long[] fabrolia$snapshotChunks = new long[0];
+    @Unique private int[] fabrolia$snapshotMoved = new int[0];
 
-    @Unique
-    private int fabrolia$denseSize;
+    @Unique private final AtomicBoolean fabrolia$applierLive = new AtomicBoolean();
 
-    /** Per-tick scratch: snapshot chunk per dense slot, moved slots per batch. */
-    @Unique
-    private long[] fabrolia$snapshotChunks = new long[0];
-
-    @Unique
-    private int[] fabrolia$snapshotMoved = new int[0];
-
-    /** One off-Main index application is published or running (see {@link #fabrolia$runApplier}). */
-    @Unique
-    private final AtomicBoolean fabrolia$applierLive = new AtomicBoolean();
-
-    @Shadow
-    protected abstract void tickStaging();
-
-    @Shadow
-    public abstract void removeEntityTracker(ChunkMap.TrackedEntity tracker);
+    @Shadow protected abstract void tickStaging();
+    @Shadow public abstract void removeEntityTracker(ChunkMap.TrackedEntity tracker);
 
     @Shadow
     private void addEntityTrackerAreaMap(ChunkMap.TrackedEntity tracker) {
@@ -164,9 +107,8 @@ public abstract class NearbyEntityTrackingMixin
     @WrapOperation(method = "tickStaging",
             at = @At(value = "INVOKE",
                     target = "Lnet/minecraft/server/level/ChunkMap$TrackedEntity;updatePlayers(Ljava/util/List;)V"))
-    private void fabrolia$captureStagedUpdate(ChunkMap.TrackedEntity tracker,
-                                           java.util.List<ServerPlayer> players,
-                                           Operation<Void> original) {
+    private void fabrolia$captureStagedUpdate(ChunkMap.TrackedEntity tracker, List<ServerPlayer> players,
+                                              Operation<Void> original) {
         if (tracker instanceof IslandTrackedEntityAccess access
                 && IslandEntityTracking.stageBulkPairingRefreshIfOwned(access)) {
             return;
@@ -174,30 +116,21 @@ public abstract class NearbyEntityTrackingMixin
         RegionScheduler.runSuccessBodyIfHealthy(() -> original.call(tracker, players));
     }
 
-    /** VMP's addEntityTracker loops over every player one-by-one. Collapse the
-     *  whole initial burst into the same one-bit owner-tail bulk refresh. */
+    /** Collapse VMP's per-player initial burst in addEntityTracker into one owner-tail bulk refresh. */
     @WrapOperation(method = "addEntityTracker",
             at = @At(value = "INVOKE",
                     target = "Lnet/minecraft/server/level/ChunkMap$TrackedEntity;updatePlayer("
                             + "Lnet/minecraft/server/level/ServerPlayer;)V"))
     private void fabrolia$captureInitialTrackerPlayers(
-            ChunkMap.TrackedEntity tracker, ServerPlayer player,
-            Operation<Void> original) {
+            ChunkMap.TrackedEntity tracker, ServerPlayer player, Operation<Void> original) {
         if (tracker instanceof IslandTrackedEntityAccess access
                 && IslandEntityTracking.stageBulkPairingRefreshIfOwned(access)) {
             return;
         }
-        RegionScheduler.runSuccessBodyIfHealthy(
-                () -> original.call(tracker, player));
+        RegionScheduler.runSuccessBodyIfHealthy(() -> original.call(tracker, player));
     }
 
-    /**
-     * A non-player tracker joins without the tracker lock: its immediate pairing
-     * with every player is the owner-tail bulk bit (exactly what VMP's staging
-     * loop collapses to), and its area-index insertion is queued for the next
-     * tick head. Players, and trackers whose bulk pairing cannot be staged,
-     * keep VMP's synchronous body under the lock.
-     */
+    /** Queues non-player trackers without the lock; players and unstageable trackers stay locked. */
     @WrapMethod(method = "addEntityTracker")
     private void fabrolia$lockAdd(ChunkMap.TrackedEntity tracker, Operation<Void> original) {
         RegionScheduler.runSuccessBodyIfHealthy(() -> {
@@ -215,14 +148,7 @@ public abstract class NearbyEntityTrackingMixin
         });
     }
 
-    /**
-     * A non-player tracker leaves without the tracker lock. ChunkMap.removeEntity
-     * calls {@code broadcastRemoved} right after this method, which retires the
-     * tracker generation and removes every viewer; the area index forgets it at
-     * the next tick head, where a retired tracker can no longer pair. The
-     * tombstone is set first, so an add racing ahead of or queued behind this
-     * removal can never index the generation.
-     */
+    /** Tombstones first, then queues non-player removals without taking the tracker lock. */
     @WrapMethod(method = "removeEntityTracker")
     private void fabrolia$lockRemove(ChunkMap.TrackedEntity tracker, Operation<Void> original) {
         RegionScheduler.runSuccessBodyIfHealthy(() -> {
@@ -248,12 +174,9 @@ public abstract class NearbyEntityTrackingMixin
         });
     }
 
-    /** Every insertion (queued add, VMP staging expiry, VMP direct add) honours the
-     *  tombstone, and a real insertion enters the dense mirror. All callers hold
-     *  the lock (queued apply, VMP staging inside tick0, locked VMP direct add). */
+    /** Every locked area-map insertion honours the tombstone and updates the dense mirror. */
     @WrapMethod(method = "addEntityTrackerAreaMap")
-    private void fabrolia$skipRemovedIndexInsertion(ChunkMap.TrackedEntity tracker,
-                                                    Operation<Void> original) {
+    private void fabrolia$skipRemovedIndexInsertion(ChunkMap.TrackedEntity tracker, Operation<Void> original) {
         TrackedEntityPassAccess pass = (TrackedEntityPassAccess) tracker;
         if (pass.fabrolia$vmpRemoved() || pass.fabrolia$islandTrackingStateRelaxed()
                 == IslandTrackedEntityAccess.TRACKING_RETIRED) return;
@@ -271,7 +194,6 @@ public abstract class NearbyEntityTrackingMixin
         TrackedEntityPassAccess pass = (TrackedEntityPassAccess) tracker;
         int slot = pass.fabrolia$denseSlot();
         if (slot != 0) {
-            // Re-insertion of an indexed tracker: VMP re-centred it.
             this.fabrolia$denseChunks[slot - 1] = chunk;
             return;
         }
@@ -308,28 +230,16 @@ public abstract class NearbyEntityTrackingMixin
         pass.fabrolia$setDenseSlot(0);
     }
 
-    /**
-     * VMP refreshes the whole tracker after a player tracker leaves. Fabrolia's
-     * tick needs no such refresh (the leaving player's tracker is retired by
-     * broadcastRemoved, and viewer passes drop retired trackers silently), and
-     * running a full fanned-out tick on the removing thread - an island worker
-     * during an A5 respawn - could wait on monitors that thread holds.
-     */
+    /** Skip VMP's full refresh on player removal: Fabrolia's passes drop retired trackers and avoid nested fan-out. */
     @WrapOperation(method = "removeEntityTracker",
             at = @At(value = "INVOKE",
                     target = "Lcom/ishland/vmp/common/playerwatching/NearbyEntityTracking;tick0()V"))
-    private void fabrolia$skipPlayerRemovalRefresh(
-            NearbyEntityTracking self, Operation<Void> original) {
+    private void fabrolia$skipPlayerRemovalRefresh(NearbyEntityTracking self, Operation<Void> original) {
         if (fabrolia$enabled()) return;
         original.call(self);
     }
 
-    /**
-     * The bulk bit and the queued insertion are published in one tracker
-     * transaction: the owner tail commits the bulk pairing under the same
-     * monitor, so no viewer can see this tracker before a lifecycle removal is
-     * able to find it through the queue.
-     */
+    /** Publish bulk-pairing bit and queued insertion under the tracker monitor so removals always find it. */
     @Unique
     private boolean fabrolia$queueAdd(ChunkMap.TrackedEntity tracker) {
         if (!fabrolia$enabled() || tracker.entity instanceof ServerPlayer
@@ -369,8 +279,7 @@ public abstract class NearbyEntityTrackingMixin
     }
 
     @Override
-    public boolean fabrolia$viewersSettled(ChunkMap.TrackedEntity tracker,
-                                           java.util.function.Consumer<ServerPlayer> viewerSink) {
+    public boolean fabrolia$viewersSettled(ChunkMap.TrackedEntity tracker, Consumer<ServerPlayer> viewerSink) {
         return ((TrackedEntityPassAccess) tracker).fabrolia$passViewersSettled(viewerSink);
     }
 
@@ -389,23 +298,12 @@ public abstract class NearbyEntityTrackingMixin
         tracker.removePlayer(viewer);
     }
 
-    /**
-     * Forces {@code vmpTracking$isPositionUpdated()} to return true on the next tick0 by
-     * resetting the cached prev coords to NaN (NaN != anything, including itself). Called
-     * on every {@code NET.addPlayer} so a player who lands in a new dim — including at the
-     * same XYZ they had in the old dim — gets picked up by every stationary tracker in
-     * range on their first post-teleport tick instead of being blind to non-moving
-     * entities until they nudge sub-section. Fabrolia's own tick drops the viewer cursor
-     * for the same reason.
-     */
-    @Unique
-    private static final java.lang.reflect.Field fabrolia$VMP_PREV_X;
-    @Unique
-    private static final java.lang.reflect.Field fabrolia$VMP_PREV_Y;
-    @Unique
-    private static final java.lang.reflect.Field fabrolia$VMP_PREV_Z;
+    /** Resets VMP's cached prev XYZ to NaN on addPlayer so post-teleport players pair with stationary entities. */
+    @Unique private static final Field fabrolia$VMP_PREV_X;
+    @Unique private static final Field fabrolia$VMP_PREV_Y;
+    @Unique private static final Field fabrolia$VMP_PREV_Z;
     static {
-        java.lang.reflect.Field x = null, y = null, z = null;
+        Field x = null, y = null, z = null;
         try {
             Class<?> cls = ServerPlayer.class;
             x = cls.getDeclaredField("vmpTracking$prevX");
@@ -415,7 +313,6 @@ public abstract class NearbyEntityTrackingMixin
             y.setAccessible(true);
             z.setAccessible(true);
         } catch (NoSuchFieldException | SecurityException ignored) {
-            // VMP missing or field names changed — fabrolia$resetVmpPositionCache becomes a no-op.
             x = y = z = null;
         }
         fabrolia$VMP_PREV_X = x;
@@ -450,14 +347,7 @@ public abstract class NearbyEntityTrackingMixin
         });
     }
 
-    /**
-     * Lifecycle removal (disconnect, respawn, dimension change). VMP visits the
-     * staged trackers and the player's tracked set; a tracker paired by its
-     * immediate bulk refresh may be in neither yet, so queued adds are indexed
-     * first and the fresh set is visited too. A respawned player keeps its
-     * connection: a missed removal would leave that connection in seenBy and the
-     * successor would never receive the spawn.
-     */
+    /** Apply queued adds before removal and sweep fresh trackers so a respawned connection leaves seenBy cleanly. */
     @WrapMethod(method = "removePlayer")
     private void fabrolia$lockRemovePlayer(ServerPlayer player, Operation<Void> original) {
         RegionScheduler.runSuccessBodyIfHealthy(() -> {
@@ -474,7 +364,6 @@ public abstract class NearbyEntityTrackingMixin
         });
     }
 
-    /** The lock protects native tracker iteration; it does not confer gameplay authority. */
     @WrapMethod(method = "tick")
     private void fabrolia$lockTick(ChunkMap.DistanceManager ticketManager, Operation<Void> original) {
         fabrolia$lock.lock();
@@ -483,27 +372,13 @@ public abstract class NearbyEntityTrackingMixin
         } finally {
             fabrolia$lock.unlock();
         }
-        // Published after the unlock: the applier only tryLocks, so a task taken
-        // while this tick still held the lock would exit without applying.
+        // Schedule after unlock: the applier uses tryLock and exits if the lock is still held.
         RegionScheduler.runSuccessBodyIfHealthy(this::fabrolia$scheduleIndexApply);
     }
 
     /**
-     * Main only (healthy body): publish one off-Main application of the queued
-     * add/remove changes when any are waiting. Queued changes used to wait for
-     * the next tracker tick head and were applied there by Main — AreaMap
-     * insertion/removal touches every chunk set of the tracker's view square,
-     * the single largest serial cost of the tracker tick. Main publishes this at
-     * the level tick head (the changes of the whole inter-tick interval, applied
-     * while Main runs time/raids/chunk work) and at the end of the tracker tick.
-     * The task never waits for the lock: when another holder has it, the task
-     * exits and the queue stays for the holder or the next application point —
-     * the tracker tick (tick0) and removePlayer apply it first under the lock,
-     * and a direct add/remove/addPlayer holder is followed by the next
-     * publication or tick0, so a change is deferred, never lost. Its tracked
-     * obligation still exists from publication until exit (exact-turn pause and
-     * pool stop wait for it while it is queued in the pool), but it is bounded
-     * by one application and never parks a pool worker behind the tracker tick.
+     * Publishes one non-blocking off-Main application of queued add/remove changes; if another
+     * holder has the lock the task exits and the next tick0/removePlayer applies the queue.
      */
     @Override
     public void fabrolia$scheduleIndexApply() {
@@ -520,14 +395,12 @@ public abstract class NearbyEntityTrackingMixin
         }
     }
 
-    /** One off-Main application of the queued changes; a failure is a tracked-body failure. */
     @Unique
     private void fabrolia$runApplier() {
         try {
             if (!this.fabrolia$lock.tryLock()) return;
             try {
-                RegionScheduler.runSuccessBodyIfHealthy(
-                        () -> this.fabrolia$indexChanges.apply(this));
+                RegionScheduler.runSuccessBodyIfHealthy(() -> this.fabrolia$indexChanges.apply(this));
             } finally {
                 this.fabrolia$lock.unlock();
             }
@@ -536,10 +409,6 @@ public abstract class NearbyEntityTrackingMixin
         }
     }
 
-    /**
-     * Every tick0 entry (the tick, and VMP's player-removal refresh) holds the
-     * lock. Queued structural changes are applied first in every mode.
-     */
     @WrapMethod(method = "tick0")
     private void fabrolia$tick0(Operation<Void> original) {
         if (!fabrolia$lock.isHeldByCurrentThread()) {
@@ -551,11 +420,9 @@ public abstract class NearbyEntityTrackingMixin
                 this.fabrolia$tickTrackers();
             } else {
                 original.call();
-                // VMP's own tick moves area chunks in tracker2ChunkPos; keep the
-                // dense mirror's chunk values exact for the next Fabrolia tick.
+                // Keep dense mirror chunk values aligned after VMP's own tick moves entries.
                 for (int k = 0, n = this.fabrolia$denseSize; k < n; k++) {
-                    this.fabrolia$denseChunks[k] =
-                            this.tracker2ChunkPos.getLong(this.fabrolia$dense[k]);
+                    this.fabrolia$denseChunks[k] = this.tracker2ChunkPos.getLong(this.fabrolia$dense[k]);
                 }
             }
             this.fabrolia$indexChanges.graduate(this);
@@ -602,10 +469,7 @@ public abstract class NearbyEntityTrackingMixin
                 (gate, batch) -> gate.runNext(() -> fabrolia$passViewer(jobs[batch], context)));
     }
 
-    /**
-     * Idle skip: nothing moved anywhere (dirty counter) and no viewer moved since
-     * its previous pass. Queued structural changes bump the counter.
-     */
+    /** Idle when nothing moved (dirty counter) and no viewer changed position. */
     @Unique
     private boolean fabrolia$idle() {
         long counter = FabroliaTrackingDirtyFlag.current();
@@ -620,11 +484,7 @@ public abstract class NearbyEntityTrackingMixin
         return true;
     }
 
-    /**
-     * One position snapshot per indexed tracker over the dense mirror (parallel
-     * batches when large; each batch also collects its trackers whose area chunk
-     * changed), then the serial area-index update for exactly those trackers.
-     */
+    /** Snapshots indexed trackers over the dense mirror (parallel when large), then updates moved area-map entries. */
     @Unique
     private void fabrolia$snapshotTrackers(ExecutorService executor) {
         int count = this.fabrolia$denseSize;
@@ -676,10 +536,7 @@ public abstract class NearbyEntityTrackingMixin
         }
     }
 
-    /**
-     * Snapshots dense slots {@code [from, to)}; records the slots whose area chunk
-     * changed in {@code moved[from..]} and returns their count.
-     */
+    /** Snapshots dense slots {@code [from, to)}; records area-chunk changes in {@code moved[from..]}. */
     @Unique
     private static int fabrolia$snapshotRange(ChunkMap.TrackedEntity[] trackers,
                                               long[] indexedChunks, long[] chunks,
@@ -716,7 +573,6 @@ public abstract class NearbyEntityTrackingMixin
                 || position.y != previous.y || position.z != previous.z;
     }
 
-    /** Effects of one viewer pass; see {@link TrackingViewerPass}. */
     @Unique
     private static final class ViewerTrackers
             implements TrackingViewerPass.Trackers<ChunkMap.TrackedEntity> {
@@ -791,18 +647,12 @@ public abstract class NearbyEntityTrackingMixin
         }
     }
 
-    /** Position the viewer's previous pass decided with. */
     @Unique
     private static final class ViewerCursor {
         private Vec3 previous;
     }
 
-    /**
-     * Runs {@code batchCount} batches on the tick pool and on the calling thread:
-     * helpers and the caller claim batch indices from one counter, so the caller
-     * works instead of parking, and helpers that never started are cancelled once
-     * every batch is claimed.
-     */
+    /** Runs {@code batchCount} batches across pool helpers and the caller via a shared counter. */
     @Unique
     private static void fabrolia$runFanout(ExecutorService executor, int batchCount, GatedBatch body) {
         if (batchCount <= 0) return;
@@ -892,7 +742,6 @@ public abstract class NearbyEntityTrackingMixin
         return !FabroliaConfig.disabled && FabroliaConfig.enableFabroliaVmpTracking;
     }
 
-    /** The tick pool when fan-out is allowed, else null (serial on the caller). */
     @Unique
     private static ExecutorService fabrolia$dispatchExecutor() {
         ExecutorService executor = ParallelProcessor.executor;
@@ -913,10 +762,8 @@ public abstract class NearbyEntityTrackingMixin
         private final VmpTrackingFanoutGate gate;
         private final GatedBatch body;
         private final int batchIndex;
-        private final java.util.concurrent.atomic.AtomicInteger state =
-                new java.util.concurrent.atomic.AtomicInteger(QUEUED);
-        private final java.util.concurrent.atomic.AtomicInteger publication =
-                new java.util.concurrent.atomic.AtomicInteger(OFFERING);
+        private final AtomicInteger state = new AtomicInteger(QUEUED);
+        private final AtomicInteger publication = new AtomicInteger(OFFERING);
         private final Thread publisher = Thread.currentThread();
         private final CompletableFuture<Void> done = new CompletableFuture<>();
         private Runnable acceptedBody;
@@ -971,11 +818,7 @@ public abstract class NearbyEntityTrackingMixin
             }
         }
 
-        /**
-         * Every batch is already claimed: a helper that has not started has no
-         * work left. Close its accepted permit without a failure so the caller
-         * does not wait for a pool thread merely to observe an empty counter.
-         */
+        /** Closes an unstarted helper's permit once all batches are claimed. */
         void cancelUnstarted() {
             if (this.publication.get() != ACCEPTED
                     || !this.state.compareAndSet(QUEUED, CANCELLED)) return;

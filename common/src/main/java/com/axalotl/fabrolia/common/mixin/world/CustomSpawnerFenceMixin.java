@@ -8,7 +8,7 @@ import net.minecraft.world.level.CustomSpawner;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
 
-/** Vanilla custom spawners do their world work under the global fence: see CustomSpawnerFence (audit C-02). */
+/** Vanilla custom spawners do their world work under the global fence; see {@link CustomSpawnerFence}. */
 @Mixin(ServerLevel.class)
 public abstract class CustomSpawnerFenceMixin {
 

@@ -5,18 +5,16 @@ import com.llamalad7.mixinextras.injector.ModifyExpressionValue;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import net.minecraft.server.level.ServerPlayer;
+import org.objectweb.asm.Opcodes;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Pseudo;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Coerce;
 
 /**
- * Exact adapter for Carpet 26.2's combined fake-player tick.
- *
- * <p>EntityPlayerMPFake.tick invokes {@code ServerPlayer.tick()} and then
- * {@code doTick()} itself.  The A5 owner therefore treats that one entity consumer as both
- * halves and never schedules a real-player listener tail.  Its ten-tick maintenance clock
- * is translated to island L so a stalled Main does not bunch repeated move() calls.
+ * Adapter for Carpet's combined fake-player tick ({@code EntityPlayerMPFake.tick} invokes both
+ * {@code ServerPlayer.tick()} and {@code doTick()}). Translates its ten-tick maintenance clock to
+ * island time and translates swallowed NPEs so island failures are not hidden.
  */
 @Pseudo
 @Mixin(targets = "carpet.patches.EntityPlayerMPFake", remap = false)
@@ -38,7 +36,7 @@ public abstract class CarpetFakePlayerIslandMixin {
             method = "tick()V",
             at = @At(value = "INVOKE",
                     target = "Lnet/minecraft/server/level/ServerPlayer;tick()V",
-                    opcode = org.objectweb.asm.Opcodes.INVOKESPECIAL,
+                    opcode = Opcodes.INVOKESPECIAL,
                     ordinal = 0,
                     remap = true),
             require = 1)

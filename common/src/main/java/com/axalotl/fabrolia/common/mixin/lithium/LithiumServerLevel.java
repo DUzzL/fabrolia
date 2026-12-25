@@ -1,9 +1,12 @@
 package com.axalotl.fabrolia.common.mixin.lithium;
 
+import com.axalotl.fabrolia.common.parallelised.utils.FabroliaNavAudit;
+import com.axalotl.fabrolia.common.parallelised.utils.FabroliaNavigationBatch;
 import com.axalotl.fabrolia.common.parallelised.utils.FabroliaPushableEntityQuery;
 import com.axalotl.fabrolia.common.parallelised.utils.FabroliaSafeNavigation;
-import com.axalotl.fabrolia.common.parallelised.utils.FabroliaNavigationBatch;
+import com.axalotl.fabrolia.common.parallelised.utils.NavAuditSupport;
 import com.axalotl.fabrolia.common.parallelised.utils.NavigationBatchState;
+import com.axalotl.fabrolia.common.regions.NavRecompute;
 import com.llamalad7.mixinextras.sugar.Local;
 import net.caffeinemc.mods.lithium.common.entity.NavigatingEntity;
 import net.caffeinemc.mods.lithium.common.entity.pushable.PushableEntityClassGroup;
@@ -14,15 +17,15 @@ import net.minecraft.core.Holder;
 import net.minecraft.core.RegistryAccess;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.Mob;
 import net.minecraft.world.entity.ai.navigation.PathNavigation;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.WorldGenLevel;
-import net.minecraft.world.entity.Entity;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.dimension.DimensionType;
-import net.minecraft.world.phys.AABB;
 import net.minecraft.world.level.storage.WritableLevelData;
+import net.minecraft.world.phys.AABB;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
@@ -31,11 +34,11 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.function.Predicate;
 
 @Mixin(value = ServerLevel.class, priority = 1500)
 public abstract class LithiumServerLevel extends Level implements WorldGenLevel, ServerWorldExtended,
-        FabroliaPushableEntityQuery, FabroliaNavigationBatch,
-        com.axalotl.fabrolia.common.parallelised.utils.FabroliaNavAudit {
+        FabroliaPushableEntityQuery, FabroliaNavigationBatch, FabroliaNavAudit {
 
     @Unique
     private final NavigationBatchState<PathNavigation> fabrolia$navigationState = new NavigationBatchState<>();
@@ -45,15 +48,12 @@ public abstract class LithiumServerLevel extends Level implements WorldGenLevel,
     }
 
     /**
-     * Lithium's adaptive push cache uses a mutable ReferenceMaskedList. The
-     * Fabrolia class-group duck instead exposes an insertion-ordered
-     * copy-on-write MAYBE_PUSHABLE snapshot: retain the caller's exact
-     * per-instance predicate and vanilla's section/insertion order while
-     * avoiding one full ClassInstanceMultiMap snapshot per living-entity push.
+     * Queries Fabrolia's copy-on-write MAYBE_PUSHABLE class-group snapshot (preserving insertion
+     * order and the caller's selector) instead of snapshotting the full ClassInstanceMultiMap.
      */
     @Override
     public List<Entity> fabrolia$getPushableEntitiesOrNull(
-            Entity pusher, AABB boundingBox, java.util.function.Predicate<? super Entity> selector) {
+            Entity pusher, AABB boundingBox, Predicate<? super Entity> selector) {
         if (WorldHelper.CUSTOM_TYPE_FILTERABLE_LIST_DISABLED) {
             return null; // Lithium's option chunk.entity_class_groups is off: there is no class-group index
         }
@@ -81,8 +81,7 @@ public abstract class LithiumServerLevel extends Level implements WorldGenLevel,
             if (mob == null || mob.isRemoved()) continue;
             if (((FabroliaSafeNavigation) nav).fabrolia$shouldRecomputePathSafe(pos)
                     && !fabrolia$navigationState.defer(nav)) {
-                // A batch may have closed while the safe predicate ran. Its
-                // notification still reaches the normal owner-routed list.
+                // A batch may have closed while the safe predicate ran; falls through to owner-routed list.
                 list.add(nav);
             }
         }
@@ -100,22 +99,17 @@ public abstract class LithiumServerLevel extends Level implements WorldGenLevel,
         if (nav != null) fabrolia$navigationState.deactivate(nav);
     }
 
-    /** Leak sweep (task #24 watchdog wedges): the lithium-compat active set
-     *  only shrinks via the stop-navigation seam, which the c2me chunk system
-     *  skips on unload (same class as the census phantom purges) — leaked
-     *  navigations with never-done paths accumulate for the whole session and
-     *  every setBlock scans them (production: sendBlockUpdated wedged past the
-     *  60s watchdog on main AND inside worker units holding claims). Drop
-     *  entries whose mob is removed or level-mismatched; runs every 256 gt
-     *  from the batch-end hook — bounded leak window, vanilla-equivalent
-     *  membership (vanilla's set only ever holds currently-ticking mobs). */
+    /**
+     * Periodically drops leaked active navigations whose mob was unloaded/removed without
+     * hitting the stop-navigation seam (called every 256 gt).
+     */
     @Override
     public void fabrolia$sweepNavLeaks() {
         List<PathNavigation> leaks = new ArrayList<>();
-        net.minecraft.server.level.ServerLevel self = (net.minecraft.server.level.ServerLevel) (Object) this;
+        ServerLevel self = (ServerLevel) (Object) this;
         for (PathNavigation nav : fabrolia$navigationState.activeSnapshot()) {
             Mob mob = ((FabroliaSafeNavigation) nav).fabrolia$navMob();
-            if (com.axalotl.fabrolia.common.parallelised.utils.NavAuditSupport.gone(self, mob)) {
+            if (NavAuditSupport.gone(self, mob)) {
                 leaks.add(nav);
             }
         }
@@ -133,15 +127,11 @@ public abstract class LithiumServerLevel extends Level implements WorldGenLevel,
         fabrolia$navigationState.endBatch();
     }
 
-    /** Task #32: the explosion drain runs on the exploding thread (owner of
-     *  the blast region), but the collected navs may belong to OTHER islands
-     *  whose workers hold their nav monitors — route each recompute through
-     *  the owner instead of entering the monitor cross-thread. */
+    /** Routes batched recomputes through each nav's owning island to avoid cross-thread monitor entry. */
     @Override
     public void fabrolia$drainNavigationBatch() {
         for (PathNavigation nav : fabrolia$navigationState.detachReady()) {
-            com.axalotl.fabrolia.common.regions.NavRecompute.recomputeOwnerSafe(
-                    (net.minecraft.server.level.ServerLevel) (Object) this, nav);
+            NavRecompute.recomputeOwnerSafe((ServerLevel) (Object) this, nav);
         }
     }
 }

@@ -11,22 +11,13 @@ import java.util.concurrent.atomic.LongAdder;
 import java.util.function.Supplier;
 
 /**
- * Work that the code of another mod starts inside an island's tick and that the island may not do
- * itself: a player's teleport to another dimension or a respawn, a change of a player, mob or block of
- * another island, a command or function that can reach everywhere, a save of the whole server.
+ * Routes cross-island or server-wide mod calls made inside an island tick (dimension teleports,
+ * respawns, foreign entity/block writes, commands, server saves) onto Main under the all-island fence.
  *
- * <p>In vanilla every event handler and mixin of a mod runs on the server thread, which owns the whole
- * world. Here it runs on the worker that ticks its island. The island's coordinator parks inside the
- * mod's call, Main runs the vanilla method under the all-island fence, and the mod goes on with its
- * result or exception at the same point of the tick, as in vanilla.
- *
- * <p>A thread that a mod starts itself, such as the callback of a web request, waits for Main in the same
- * way while islands run ({@link ForeignThreadHandoff}).
- *
- * <p>A worker that cannot park leaves the work to Main, which does it after this island tick, and gets
- * the answer that the caller names for this case: a parallel entity helper, a function that runs under a
- * shared lease, or a coordinator that holds a lock which Main or another island waits for
- * ({@link LockCircle}). This is a deviation from vanilla's order.
+ * <p>The coordinator parks so the mod receives the result or exception at the same point of the tick;
+ * mod-owned threads wait via {@link ForeignThreadHandoff}. Workers that cannot park (parallel helpers,
+ * shared-lease holders, or threads in a {@link LockCircle}) defer the call to Main after the tick and
+ * return a fallback — a deliberate deviation from vanilla order.
  */
 public final class IslandMainCall {
 
@@ -42,18 +33,17 @@ public final class IslandMainCall {
 
     private IslandMainCall() {}
 
-    /** True on a region worker beside live islands. A Nether transfer owns both of its sides already. */
+    /** True on a region worker beside live islands (Nether transfers already own both sides). */
     public static boolean inIslandTick() {
         return Thread.currentThread() instanceof RegionWorkerThread && RegionScheduler.asyncLive()
                 && NetherPortalTransfers.currentTransfer() == null;
     }
 
-    /** {@link #inIslandTick}, or a thread of another mod beside the running islands. */
+    /** {@link #inIslandTick}, or a mod-owned thread beside running islands. */
     public static boolean besideMain() {
         return inIslandTick() || ForeignThreadHandoff.isForeign(ParallelProcessor.getServer());
     }
 
-    /** The island whose tick runs on this region worker; null for a worker of the global domain. */
     static IslandRegistry.PIsland runningIsland() {
         if (!(Thread.currentThread() instanceof RegionWorkerThread worker)) return null;
         EpochDomain domain = worker.currentDomain;
@@ -61,11 +51,7 @@ public final class IslandMainCall {
         return domain == null ? null : domain.owner;
     }
 
-    /**
-     * Runs {@code vanillaCall} on Main and returns its result or throws its exception.
-     *
-     * @param unanswered the result where the call has to wait until this island tick is over
-     */
+    /** Runs {@code vanillaCall} on Main (or defers it and returns {@code unanswered} if this thread cannot park). */
     public static <T> T call(String label, Supplier<T> vanillaCall, Supplier<T> unanswered) {
         if (!(Thread.currentThread() instanceof RegionWorkerThread worker)) {
             MinecraftServer server = ParallelProcessor.getServer();
@@ -80,7 +66,6 @@ public final class IslandMainCall {
         return unanswered.get();
     }
 
-    /** {@link #call} for a method without a result. */
     public static void run(String label, Runnable vanillaCall) {
         call(label, () -> {
             vanillaCall.run();
@@ -88,10 +73,7 @@ public final class IslandMainCall {
         }, () -> null);
     }
 
-    /**
-     * {@link #call} for a change that the caller relies on at once, such as the removal of an item that it
-     * took. A thread that cannot park makes the change itself.
-     */
+    /** {@link #call} for immediate changes; runs inline if this thread cannot park. */
     public static <T> T callNow(String label, Supplier<T> vanillaCall) {
         if (!(Thread.currentThread() instanceof RegionWorkerThread worker)) return vanillaCall.get();
         report(label);
@@ -99,7 +81,6 @@ public final class IslandMainCall {
         return outcome == null ? vanillaCall.get() : outcome.get();
     }
 
-    /** {@link #callNow} for a method without a result. */
     public static void runNow(String label, Runnable vanillaCall) {
         callNow(label, () -> {
             vanillaCall.run();
@@ -107,22 +88,17 @@ public final class IslandMainCall {
         });
     }
 
-    /** Whether Main still holds all islands since the last {@link #look}. Then this look is under the same hold. */
     static boolean lookGoesOn() {
         return IslandCommands.looksOn(runningIsland());
     }
 
-    /**
-     * The tick is about to look at something that another island ticks, such as the items of a distant player, and
-     * may change it by what it sees. In vanilla nothing happens between the two. From here Main holds all islands,
-     * until the tick has made its change ({@link #changeSeen}) or goes on with something else.
-     */
+    /** Holds all islands on Main across a foreign read followed by a conditional {@link #changeSeen}. */
     static void look(String label) {
         if (!IslandCommands.LEASE_ENABLED || !(Thread.currentThread() instanceof RegionWorkerThread worker)
                 || holdsSharedLease(worker) || lookGoesOn()) return;
         IslandRegistry.PIsland island = runningIsland();
         report(label);
-        // Main cannot hold in the middle of a claim or a function of its own; the next try is outside of it.
+        // Main cannot hold in the middle of a claim or function of its own; the second try catches the gap.
         for (int tries = 0; tries < 2; tries++) {
             if (parkedNow(worker, label, () -> null, IslandCommands.ModCall.LOOK) == null) break;
             if (IslandCommands.looksOn(island)) {
@@ -134,8 +110,7 @@ public final class IslandMainCall {
     }
 
     /**
-     * {@link #callNow} for a change that relies on what the tick saw after {@link #look}. Where Main no longer holds,
-     * this thread makes the change at once: a wait for Main would only give the other island time to go on.
+     * Runs the write after {@link #look}; runs inline if Main's hold ended so the foreign island cannot advance first.
      */
     static <T> T changeSeen(String label, Supplier<T> vanillaCall) {
         if (!(Thread.currentThread() instanceof RegionWorkerThread worker)) return vanillaCall.get();
@@ -144,21 +119,13 @@ public final class IslandMainCall {
         return outcome == null ? vanillaCall.get() : outcome.get();
     }
 
-    /**
-     * Lets Main run {@code body} at this point of the island's tick. A caller that has another place for the work
-     * uses this instead of {@link #run}.
-     *
-     * @return false when this thread cannot wait for Main; {@code body} did not run then
-     */
+    /** Runs {@code body} on Main at this point of the island tick; returns {@code false} if this thread cannot park. */
     public static boolean runHere(String label, Runnable body) {
         return Thread.currentThread() instanceof RegionWorkerThread worker && !holdsSharedLease(worker)
                 && runParked(worker, label, body);
     }
 
-    /**
-     * {@link #runHere} inside a line of a function pass, for work that changes no command state. The pass keeps its
-     * read side of {@link CommandState} meanwhile; a writer gives up after its bound and takes the fence.
-     */
+    /** {@link #runHere} inside a function pass for non-command-state work; keeps {@link CommandState}'s read lease. */
     public static boolean runInPass(String label, Runnable body) {
         return Thread.currentThread() instanceof RegionWorkerThread worker && !worker.commandStateInline
                 && !FunctionAnalyzer.leasedByCurrentThread() && runParked(worker, label, body);
@@ -174,7 +141,6 @@ public final class IslandMainCall {
         return true;
     }
 
-    /** The finished call, or null when this thread could not wait for Main. */
     private static <T> VanillaOutcome<T> parked(RegionWorkerThread worker, String label, Supplier<T> vanillaCall) {
         return holdsSharedLease(worker) ? null : parkedNow(worker, label, vanillaCall);
     }

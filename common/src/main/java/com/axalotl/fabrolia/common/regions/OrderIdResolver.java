@@ -211,7 +211,6 @@ final class OrderIdResolver {
         }
     }
 
-    /** An island's identity across slots: the level's registration index and the island id. */
     private record IslandId(int dimension, long island) {
         IslandId(Unit unit) {
             this(unit.dimension, unit.island);
@@ -219,31 +218,23 @@ final class OrderIdResolver {
     }
 
     /**
-     * Main-only order state of one island. The carry keeps the vanilla phase step between an
-     * island's consecutive items across slot boundaries. One global tick loop puts every record
-     * of the island's tail slot before every record of its next slot, in rank order inside each
-     * slot. The vanilla step from the tail T to the next group's first record N is therefore the
-     * native step corrected by the records of both slots whose side of T and N differs between
-     * rank order and native order: records of T's slot ranked after T or allocated after N, and
-     * records of N's slot ranked before N or allocated before T. The carry holds T's published
-     * shift with T's part of that correction; the next group adds N's part and prefers the
-     * resulting offset. Records of other slots keep their native width, as inside one slot. It
-     * chains only through consecutive ranked units: a failed or missing unit, a slot that ranks
-     * out of order or {@link #ISLAND_ORDER_RETENTION} slots without a ranked unit restart it at
-     * the native phase.
+     * Main-only per-island carry keeping vanilla phase steps across slot boundaries.
+     * The vanilla step from previous tail T to next group's first record N adjusts the native step
+     * by records of both slots whose side of T/N differs between rank and native order. Carry stores
+     * T's published shift minus T's rank-order part; the next group adds N's part. Chains only
+     * through consecutive ranked units (failed/missing units, out-of-order ranking, or
+     * {@link #ISLAND_ORDER_RETENTION} idle slots restart at native phase).
      */
     private static final class IslandOrder {
         final ArrayList<Record> group = new ArrayList<>();
-        // The island's latest ranked unit and its carry after its tail record: the tail's
-        // published shift less the rank-order part of the correction, its real ID and the
-        // native IDs of its slot (shared by every island ranked in that slot).
+        // Latest ranked unit and carry after its tail (tail shift minus rank correction, real ID, slot IDs).
         long sequence = -1;
         int deviation;
         boolean hasDeviation;
         int tailReal;
         int[] tailSlotIds;
         long seen;
-        // Per slot while it ranks.
+        // Per slot while ranking.
         boolean carries;
         int carry;
         long last;
@@ -251,7 +242,7 @@ final class OrderIdResolver {
         boolean lastFailed;
 
         void enter(long first, long now) {
-            // Checked at use: an entry the periodic sweep has not removed yet is still expired.
+            // Checked at use: an unswept stale entry is still expired.
             boolean fresh = now - seen <= ISLAND_ORDER_RETENTION;
             seen = now;
             behind = sequence >= first;
@@ -261,13 +252,12 @@ final class OrderIdResolver {
         }
 
         void include(long unitSequence, boolean failed) {
-            // A failed unit, or a sequence that left no unit in this slot, breaks the chain.
             if (failed || unitSequence != last + 1) carries = false;
             last = unitSequence;
             lastFailed = failed;
         }
 
-        /** Passes the carry through a ranked unit without eligible records. */
+        /** Passes carry through a ranked unit with no eligible records. */
         void pass() {
             if (behind) return; // A later slot of this island ranked first.
             sequence = last;
@@ -284,7 +274,6 @@ final class OrderIdResolver {
             tailSlotIds = hasDeviation ? slotIds : null;
         }
 
-        /** The offset that keeps the vanilla step from the carried tail to {@code first}. */
         int preferredOffset(Record first, int[] slotIds) {
             if (!carries) return 0;
             int correction = first.slotIndex - first.nativeIndex
@@ -300,13 +289,11 @@ final class OrderIdResolver {
         return ids;
     }
 
-    /** Number of {@code ids} allocated after {@code id}. */
     static int countAfter(int[] ids, int id) {
         if (ids == null || ids.length == 0) return 0;
         return ids.length - firstAbove(ids, id - ids[0], true);
     }
 
-    /** Number of {@code ids} allocated before {@code id}. */
     static int countBefore(int[] ids, int id) {
         if (ids == null || ids.length == 0) return 0;
         return firstAbove(ids, id - ids[0], false);
@@ -324,11 +311,7 @@ final class OrderIdResolver {
         return low;
     }
 
-    /**
-     * Within each unit use modular real-ID chronology (a half-counter window) and keep the
-     * phase key monotonic in that chronology. Units of one island in one slot are separate
-     * rank rounds (see {@link #ORDER}), so a key never carries from one unit into the next.
-     */
+    /** Modular real-ID chronology per unit with monotonic phase keys; keys do not cross units. */
     static void normalize(ArrayList<Record> records) {
         int origin = records.getFirst().realId;
         records.sort(Comparator.comparingLong((Record record) -> record.unit.sequence)
@@ -348,11 +331,9 @@ final class OrderIdResolver {
     }
 
     /**
-     * Rank order within one closed slot: the first unit of every island (round 0) interleaves by
-     * phase key, a second unit of the same area in the same slot (round 1) follows all of
-     * round 0, and so on. A new island, a split fragment or a merge survivor is no exception:
-     * its round alone places it, and a topology successor in its predecessors' slot is stamped
-     * with the round after theirs. Island order is therefore never inverted by phase keys.
+     * Rank order within a closed slot: round 0 of all islands interleaves by phase key,
+     * then round 1, etc. Topology successors in predecessors' slot take the next round,
+     * so island order is never inverted by phase keys.
      */
     private static final Comparator<Record> ORDER = Comparator.comparingInt((Record record) -> record.unit.dimension)
             .thenComparingLong(record -> record.unit.repeat)
@@ -568,10 +549,7 @@ final class OrderIdResolver {
         stagedEntries++;
     }
 
-    /**
-     * A full slot fails the island with the most staged records in it, once, and compacts the
-     * slot. Peers of that slot keep their entries. Returns whether room was made.
-     */
+    /** Fails the heaviest island in a full slot once and compacts; returns whether room was made. */
     private boolean shed(Slot slot) {
         if (slot.shed) return false;
         slot.shed = true;
@@ -603,7 +581,7 @@ final class OrderIdResolver {
         return slot.size() < MAX_DRAIN;
     }
 
-    /** Whether a unit still holds its slot open: admitted, unsealed, pending and its island exists. */
+    /** True if unit is admitted, unsealed, pending, and its island still exists. */
     private boolean holdsSlot(Unit unit) {
         if (unit.rejected || unit.sealedCut < cut || unit.state() != State.PENDING) return false;
         if (unit.abandoned()) {
@@ -615,10 +593,8 @@ final class OrderIdResolver {
     }
 
     /**
-     * Ranks closed slots. A slot with an open unit younger than MAX_AGE waits; no other slot
-     * waits for it. Order IDs are anchored at native IDs per island group plus the island's
-     * carry, so a later slot that ranks before an earlier one only restarts the carry of the
-     * islands in both at their native phase. A slot is never ranked in part.
+     * Ranks closed slots without partial ranking. A slot with an open unit younger than MAX_AGE
+     * waits while later slots proceed (out-of-order ranking only resets overlapping islands' carry).
      */
     private boolean rankClosedSlots(long wallSlot) {
         int rankBudget = MAX_DRAIN;
@@ -681,9 +657,7 @@ final class OrderIdResolver {
                 ready.add(record);
             }
         }
-        // Index eligible allocations in native chronology and in reconstructed order. The
-        // difference of these distances replaces only eligible allocations. Real gaps left
-        // by Main, loads, detached work, other slots and failures keep their original width.
+        // Index native vs. rank order so only eligible allocations move and native gaps keep their width.
         int[] slotIds = null;
         if (!ready.isEmpty()) {
             int origin = ready.getFirst().realId;
@@ -711,8 +685,7 @@ final class OrderIdResolver {
                         - (record.nativeIndex - first.nativeIndex);
                 if (record.item != null) rotations &= record.item.compatibleRotations(record.orderId);
             }
-            // Prefer the carried deviation. An item that read its gate before ranking can rule it
-            // out; the group then takes the first rotation its observed decisions allow.
+            // Prefer carried deviation; fall back to first rotation compatible with pre-ranking reads.
             int offset = rotations == 0 ? 0
                     : (rotations & 1 << preferred) != 0 ? preferred : Integer.numberOfTrailingZeros(rotations);
             if (rotations != 0 && offset != preferred) phaseAlignedUnits++;
@@ -725,9 +698,7 @@ final class OrderIdResolver {
                 if (published != record.realId) movedRecords++;
             }
             if (conflict) phaseConflicts++;
-            // The last movement operand the island actually published: its last item, else its
-            // last record. Its rank-order correction counts the records of this slot ranked
-            // after it less those allocated after it.
+            // Carry from the last published item (or last record if none) with its rank-order correction.
             Record tail = group.getLast();
             for (int i = group.size() - 1; i >= 0; i--) {
                 if (group.get(i).item != null) {
@@ -751,11 +722,9 @@ final class OrderIdResolver {
     }
 
     private boolean trim() {
-        // The completed cut captured every successful admission through this
-        // floor. No new unit in those rejected slots can subsequently rank.
+        // Completed cut saw all admissions through closedAdmissions; rejected slots below it need no guard.
         if (!rejectedSlots.isEmpty()) rejectedSlots.headSet(closedAdmissions, true).clear();
         if (cutWall >= nextIslandSweep) {
-            // Retired islands: drop order state that no unit used for the retention window.
             nextIslandSweep = cutWall + ISLAND_ORDER_RETENTION;
             islands.values().removeIf(order -> order.seen < cutWall - ISLAND_ORDER_RETENTION);
         }

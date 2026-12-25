@@ -35,80 +35,100 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicIntegerArray;
 import java.util.concurrent.atomic.AtomicReferenceArray;
 import java.util.concurrent.locks.LockSupport;
 import java.util.function.Consumer;
-import java.util.HashMap;
-import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
+import java.util.function.LongFunction;
+import java.util.function.LongPredicate;
 import it.unimi.dsi.fastutil.longs.Long2ObjectMaps;
-import com.axalotl.fabrolia.common.utils.SpawnFutureTaker;
-import com.axalotl.fabrolia.common.regions.BlockTickPositions;
-import com.axalotl.fabrolia.common.regions.ChunkRegionKeyed;
+import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
+import it.unimi.dsi.fastutil.longs.LongArrayList;
+import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
+import net.minecraft.core.BlockPos;
+import net.minecraft.world.level.TicketStorage;
+import net.minecraft.world.level.border.WorldBorder;
+import net.minecraft.world.level.gamerules.GameRules;
+import com.axalotl.fabrolia.api.spawn.FabroliaLocalCapView;
+import com.axalotl.fabrolia.api.spawn.FabroliaSpawnStateView;
+import com.axalotl.fabrolia.common.mixin.world.ServerLevelEntityManagerAccessor;
+import com.axalotl.fabrolia.common.parallelised.utils.MapItemUpdates;
+import com.axalotl.fabrolia.common.parallelised.utils.ParallelSpawnHelper;
+import com.axalotl.fabrolia.common.parallelised.utils.TickingChunksAccess;
 import com.axalotl.fabrolia.common.regions.AsyncIslandPlayerTicks;
+import com.axalotl.fabrolia.common.regions.BlockTickPositions;
+import com.axalotl.fabrolia.common.regions.C2meStrandHeal;
+import com.axalotl.fabrolia.common.regions.ChunkBridgeWait;
+import com.axalotl.fabrolia.common.regions.ChunkRegionKeyed;
+import com.axalotl.fabrolia.common.regions.CompletedSimulationView;
+import com.axalotl.fabrolia.common.regions.CrossDimArrivals;
 import com.axalotl.fabrolia.common.regions.FabroliaWriteGen;
+import com.axalotl.fabrolia.common.regions.FailStops;
+import com.axalotl.fabrolia.common.regions.ForeignThreadHandoff;
 import com.axalotl.fabrolia.common.regions.GlobalBlockUpdateDrain;
 import com.axalotl.fabrolia.common.regions.IslandBlockUpdateAccess;
-import com.axalotl.fabrolia.common.regions.IslandRegistry;
-import com.axalotl.fabrolia.common.regions.RegionizedServer;
-import com.axalotl.fabrolia.common.regions.RegionScheduler;
-import com.axalotl.fabrolia.common.regions.RegionGrid;
-import com.axalotl.fabrolia.common.regions.Region;
 import com.axalotl.fabrolia.common.regions.IslandChunkPassAccess;
+import com.axalotl.fabrolia.common.regions.IslandClock;
+import com.axalotl.fabrolia.common.regions.IslandFunctionScope;
 import com.axalotl.fabrolia.common.regions.IslandMainCall;
+import com.axalotl.fabrolia.common.regions.IslandRegistry;
+import com.axalotl.fabrolia.common.regions.MainPacketBlockCorrections;
 import com.axalotl.fabrolia.common.regions.NaturalSpawnChunks;
 import com.axalotl.fabrolia.common.regions.PlayerTrackerChange;
+import com.axalotl.fabrolia.common.regions.Region;
+import com.axalotl.fabrolia.common.regions.RegionGrid;
+import com.axalotl.fabrolia.common.regions.RegionScheduler;
+import com.axalotl.fabrolia.common.regions.RegionTickingAccess;
 import com.axalotl.fabrolia.common.regions.RegionalHolderLookup;
+import com.axalotl.fabrolia.common.regions.RegionalTickingCells;
+import com.axalotl.fabrolia.common.regions.RegionizedServer;
 import com.axalotl.fabrolia.common.regions.SpawnCapLanes;
-import com.axalotl.fabrolia.common.parallelised.utils.ParallelSpawnHelper;
-import com.axalotl.fabrolia.common.regions.FailStops;
-import com.axalotl.fabrolia.api.spawn.FabroliaSpawnStateView;
-import java.util.concurrent.atomic.AtomicIntegerArray;
+import com.axalotl.fabrolia.common.regions.TicketLockBind;
+import com.axalotl.fabrolia.common.regions.VanillaOutcome;
+import com.axalotl.fabrolia.common.utils.SpawnFutureTaker;
 
 @Mixin(value = ServerChunkCache.class, priority = 1500)
 public abstract class ServerChunkCacheMixin extends ChunkSource implements SpawnFutureTaker,
         IslandBlockUpdateAccess, IslandChunkPassAccess {
 
     @Shadow @Final public ChunkMap chunkMap;
-    @Shadow @Final
-    private Thread mainThread;
+    @Shadow @Final private Thread mainThread;
     @Shadow @Final public ServerChunkCache.MainThreadExecutor mainThreadProcessor;
     @Shadow @Final private DistanceManager distanceManager;
-    @Shadow @Final private net.minecraft.world.level.TicketStorage ticketStorage;
+    @Shadow @Final private TicketStorage ticketStorage;
     @Shadow @Final private ServerLevel level;
     @Shadow private boolean spawnEnemies;
     @Shadow @Final @Mutable private Set<ChunkHolder> chunkHoldersToBroadcast;
-    @Shadow @Final private List<LevelChunk> spawningChunks; // ServerCore кеширует этот список
+    @Shadow @Final private List<LevelChunk> spawningChunks;
 
     @Shadow public abstract @Nullable ChunkHolder getVisibleChunkIfPresent(long key);
     @Shadow protected abstract CompletableFuture<ChunkResult<ChunkAccess>> getChunkFutureMainThread(int x, int z, ChunkStatus targetStatus, boolean loadOrGenerate);
     @Shadow protected abstract void getFullChunk(long chunkKey, Consumer<LevelChunk> output);
 
-
     @Inject(method = "<init>", at = @At("TAIL"))
     private void fabrolia$replaceWithConcurrentSet(CallbackInfo ci) {
         this.chunkHoldersToBroadcast = ConcurrentHashMap.newKeySet();
-        // Hand the ticket storage its serialization monitor (the ChunkMap instance)
-        // — see TicketStorageSyncMixin for the race this closes.
-        ((com.axalotl.fabrolia.common.regions.TicketLockBind) this.ticketStorage)
-                .fabrolia$setTicketLock(this.chunkMap);
+        // Ticket storage shares the ChunkMap monitor (TicketStorageSyncMixin).
+        ((TicketLockBind) this.ticketStorage).fabrolia$setTicketLock(this.chunkMap);
     }
 
-    /**
-     * For the light engine a chunk out of sight is full of bedrock, and lamps in it are dark. In vanilla the light of a
-     * chunk's last tick is done before it goes: whatever the server thread changes there holds the chunk for a
-     * tick. An island's change does not, and the unload waits for its light instead.
-     */
+    /** Expose chunks held for pending light until unload completes (light engine treats missing chunks as bedrock). */
     @ModifyExpressionValue(method = "getChunkForLighting", at = @At(value = "INVOKE",
             target = "Lnet/minecraft/server/level/ServerChunkCache;getVisibleChunkIfPresent(J)Lnet/minecraft/server/level/ChunkHolder;"))
     private ChunkHolder fabrolia$lightUntilTheUnload(ChunkHolder visible, int x, int z) {
-        return visible != null ? visible : ((com.axalotl.fabrolia.common.regions.RegionTickingAccess) this.chunkMap)
+        return visible != null ? visible : ((RegionTickingAccess) this.chunkMap)
                 .fabrolia$unloading(ChunkPos.pack(x, z));
     }
 
@@ -130,25 +150,13 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
         }
     }
 
-    /**
-     * Remember the owning island as well as vanilla's global broadcast set.
-     * The island publishes this holder at its next chunk slot; the global slot
-     * remains a fallback for gap chunks, topology handoff, and an island that
-     * is not running units.
-     */
+    /** Record predicted-block corrections (the actor needs them before its ACK) and queue the dirty holder on the
+     *  owning island. The global set stays the fallback for gap chunks, handoffs and idle islands. */
     @Inject(method = "blockChanged", at = @At("TAIL"))
-    private void fabrolia$queueIslandBlockUpdate(net.minecraft.core.BlockPos pos,
-                                                  CallbackInfo ci,
-                                                  @Local ChunkHolder holder) {
-        // A successful prediction-bearing packet mutation needs an exact
-        // actor correction before the listener sends its sequence ACK.  The
-        // holder publication below updates every watcher; this per-listener
-        // journal also covers cross-island targets and VMP viewer filtering.
+    private void fabrolia$queueIslandBlockUpdate(BlockPos pos, CallbackInfo ci, @Local ChunkHolder holder) {
         AsyncIslandPlayerTicks.recordPredictedBlockChange(pos);
-        // The same correction for a packet body Main runs under an island's claim.
-        com.axalotl.fabrolia.common.regions.MainPacketBlockCorrections.record(this.level, pos);
-        if (holder != null && holder.getChunkIfPresent(ChunkStatus.FULL)
-                instanceof FabroliaWriteGen writes) {
+        MainPacketBlockCorrections.record(this.level, pos);
+        if (holder != null && holder.getChunkIfPresent(ChunkStatus.FULL) instanceof FabroliaWriteGen writes) {
             writes.fabrolia$announceChange();
         }
 
@@ -162,32 +170,22 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
             return;
         }
         if (holder != null) {
-            // A stale entry is harmless: the drain arbitrates through the
-            // global set under the holder monitor. Missing an entry is not.
+            // A stale entry is harmless, a missing one is not: the drain decides under the holder monitor.
             island.pendingBlockUpdates.add(holder);
         }
     }
 
     /**
-     * Vanilla iterates {@code chunkHoldersToBroadcast} and then calls
-     * {@code clear()}. Once block changes can arrive concurrently, that clear
-     * can erase a holder inserted after the iterator passed it. Claim each
-     * holder with remove-under-holder-lock instead; a concurrent producer is
-     * either included in this broadcast or re-adds the holder for a later one.
-     * A holder a live island may write is published only under that island's
-     * claim, or handed to the island ({@link GlobalBlockUpdateDrain}).
+     * Replaces vanilla's iterate-then-clear drain with bounded snapshot + remove-under-holder-lock
+     * via {@link GlobalBlockUpdateDrain} so concurrent block updates cannot be lost.
      */
     @WrapMethod(method = "broadcastChangedChunks")
-    private void fabrolia$losslessGlobalBlockUpdateDrain(ProfilerFiller profiler,
-                                                          Operation<Void> original) {
+    private void fabrolia$losslessGlobalBlockUpdateDrain(ProfilerFiller profiler, Operation<Void> original) {
         boolean pushed = false;
         Throwable failure = null;
         try {
             profiler.push("broadcast");
             pushed = true;
-            // Bound this Main slice. A producer which adds/re-adds after the
-            // snapshot remains published for the next pass; it cannot keep a
-            // weakly-consistent CHM iterator alive indefinitely.
             GlobalBlockUpdateDrain.drainLevel(RegionScheduler.forLevel(this.level),
                     new ArrayList<>(this.chunkHoldersToBroadcast),
                     holder -> RegionScheduler.runSuccessBodyIfHealthy(
@@ -206,9 +204,6 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
         }
         if (failure == null) {
             try {
-                // Even an empty snapshot has a success terminal. A peer W
-                // selected after the final holder may not be hidden by a
-                // normal return from this transformed vanilla phase.
                 RegionScheduler.commitSuccessIfHealthy(() -> {});
             } catch (Throwable terminalFailure) {
                 failure = fabrolia$publishFatalAndSelectWinner(terminalFailure);
@@ -221,25 +216,16 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
 
     /** Publish pending holders owned by {@code island}: its chunk slot, or Main under its claim. */
     @Override
-    public void fabrolia$flushIslandBlockUpdates(RegionizedServer runtime,
-                                                  IslandRegistry.PIsland island) {
-        // Bound one publication slice. A residual generation re-added below is
-        // always work for the next island unit, never another pass through the
-        // same weakly-consistent CHM iterator.
+    public void fabrolia$flushIslandBlockUpdates(RegionizedServer runtime, IslandRegistry.PIsland island) {
         for (ChunkHolder holder : new ArrayList<>(island.pendingBlockUpdates)) {
-            // Ownership revalidation, hint detachment and the actual vanilla
-            // broadcast are one body admission.  No peer W can land between
-            // removing the hint and entering holder.broadcastChanges().
             RegionScheduler.runSuccessBodyIfHealthy(
-                    () -> fabrolia$flushOneIslandBlockUpdate(
-                            runtime, island, holder));
+                    () -> fabrolia$flushOneIslandBlockUpdate(runtime, island, holder));
         }
     }
 
     @Unique
     private void fabrolia$flushOneIslandBlockUpdate(
-            RegionizedServer runtime, IslandRegistry.PIsland island,
-            ChunkHolder holder) {
+            RegionizedServer runtime, IslandRegistry.PIsland island, ChunkHolder holder) {
         long chunkKey = holder.getPos().pack();
         IslandRegistry.PIsland current = runtime.islandOwnerOfChunk(chunkKey);
         if (current != island || island.retired) {
@@ -249,13 +235,8 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
             }
             return;
         }
-        // Removing the island hint first is safe: any new blockChanged call
-        // re-adds it at TAIL, after its holder mutation is visible.
-        if (island.pendingBlockUpdates.remove(holder)
-                && !fabrolia$publishChangedHolder(holder)) {
-            // A new dirty generation appeared while the admitted snapshot was
-            // being published. Keep one bounded island hint, but never hold the
-            // actor prediction ACK hostage: runLate owns its direct correction.
+        // Remove first: a new blockChanged adds the hint again after its holder change is visible.
+        if (island.pendingBlockUpdates.remove(holder) && !fabrolia$publishChangedHolder(holder)) {
             island.pendingBlockUpdates.add(holder);
         }
     }
@@ -263,40 +244,19 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
     @Unique
     private boolean fabrolia$publishChangedHolder(ChunkHolder holder) {
         synchronized (holder) {
-            // The monitor covers BOTH claiming and publication. If Main won
-            // just before an island drain, the island waits here until the
-            // update packet has actually been queued; it cannot race ahead
-            // and send the prediction ACK first.
+            // The monitor covers claim and send: an island that lost to Main waits, so its ACK cannot overtake it.
             boolean claimedGlobalToken = this.chunkHoldersToBroadcast.remove(holder);
             if (!holder.hasChangesToBroadcast()) {
-                // Either another publisher completed this exact generation or
-                // this was a harmless stale hint.  Consuming a stale global
-                // token here prevents it from living forever.
                 return true;
             }
             LevelChunk chunk = holder.getTickingChunk();
-            // C2ME's no-tick view distance shows players full chunks that do not tick: there blockChanged
-            // records changes too, and getChunkToSend answers with the full chunk. In vanilla it is null.
+            // C2ME no-tick view distance shows full chunks via getChunkToSend even when not ticking.
             if (chunk == null) chunk = holder.getChunkToSend();
             if (chunk == null) {
-                // Exact 26.2 lifecycle: ChunkHolder.blockChanged itself first
-                // requires getTickingChunk(), so this dirty generation was
-                // admitted while BLOCK_TICKING and the holder was demoted before
-                // publication. Vanilla skips it and clears the global token;
-                // promotion/full-chunk delivery owns later observers. For a
-                // prediction-bearing island packet, runLate's direct actor
-                // correction remains the hard update-before-ACK authority.
-                // Retrying this retired generation would otherwise fail every
-                // island unit forever during ordinary load/unload churn.
+                // Demoted before publication: vanilla skips it too, and a retry would never end.
                 return true;
             }
-            // Once vanilla publication is entered, its state/packet effects may
-            // be partial. The exact Throwable must escape without re-enqueuing
-            // this generation for a second broadcast attempt.
             holder.broadcastChanges(chunk);
-            // Keep this local for bytecode/test visibility: both a claimed
-            // token and a recovered orphan-dirty generation use the same
-            // publication path above.
             if (!claimedGlobalToken && holder.hasChangesToBroadcast()) {
                 this.chunkHoldersToBroadcast.add(holder);
                 return false;
@@ -306,50 +266,13 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
     }
 
     /**
-     * Ticket-consolidation read-side lock. {@code runDistanceManagerUpdates} drains the
-     * Simulation/Loading {@code ChunkTracker} fixpoint and reads {@link
-     * net.minecraft.world.level.TicketStorage} ({@code getTicketLevelAt → getLowestTicket})
-     * — a plain {@code Long2ObjectOpenHashMap<List<Ticket>>} that vanilla only ever touches
-     * on the server thread.
-     *
-     * <p>The rejected player-tick experiment was removed after the exact-26.2 audit. A
-     * mounted player can nevertheless inherit a worker-owned root vehicle's
-     * recursive passenger venue, and mod callbacks may also reach
-     * {@code ServerPlayer.tick → ServerChunkCache.move → ChunkMap.move} off-main.
-     * That path WRITES the same machinery: {@code DistanceManager.addPlayer/
-     * removePlayer → TicketStorage.addTicket/removeTicket} (grows/shrinks the per-chunk
-     * {@code List<Ticket>} and feeds {@code ChunkTracker.update}). {@link
-     * com.axalotl.fabrolia.common.mixin.server.ChunkMapMixin#fabrolia$syncPlayerMove} already
-     * serialises the section/ignored transition which performs those writes on the
-     * {@code ChunkMap} instance monitor, but the consolidation
-     * READ ran lock-free — a worker's {@code List.add} grow racing main's {@code
-     * getLowestTicket} iteration surfaced a transient null element ("Cannot invoke
-     * Ticket.getType() because ticket is null", crash 2026-06-25), and the tracker's pending
-     * {@code DynamicGraphMinFixedPoint} queue raced {@code update} vs {@code runUpdates}.
-     *
-     * <p>Take the SAME {@code ChunkMap} monitor here so move-writes and consolidation-reads
-     * are mutually exclusive — restoring vanilla's single-thread invariant for the whole
-     * ticket/tracker cycle without changing its semantics. Conservatively engage while
-     * regions are active; there is no longer a player-tick feature gate.
-     * <p>Lock-order boundary (2026-08-25 production deadlock): C2ME consolidation may
-     * enter a {@code NewChunkHolderVanillaInterface} monitor while this ChunkMap monitor
-     * is held. Therefore no holder-owned path may enter ChunkMap in the opposite order.
-     * In particular, ChunkHolder block/light publication now reads detached viewer
-     * snapshots through PlayerMap/VMP component-local monitors; ChunkMap's getPlayers
-     * and getPlayersCloseForSpawning wrappers are deliberately monitor-free. Keep this
-     * outer ticket/write guard, but never reuse it as a viewer-read lock.
+     * Ticket-consolidation read-side lock: serializes {@code runDistanceManagerUpdates} with
+     * off-main player moves on the {@code ChunkMap} monitor (lock order: ChunkMap -> holder;
+     * never invert from viewer-read paths) and refuses off-main callers while regions are active: every
+     * vanilla caller accepts "no updates ran", and Main's own pumps run them within the tick.
      */
     @WrapMethod(method = "runDistanceManagerUpdates")
     private boolean fabrolia$serializeDistanceUpdatesWithPlayerMove(Operation<Boolean> original) {
-        // TICKET-SAFETY GUARD (2026-07-13, production CME kick): distance-
-        // manager updates TICK TICKETS — server-thread-only state in vanilla
-        // (unsynchronized fastutil maps); VMP enforces it with a guard whose
-        // ConcurrentModificationException surfaced in packet handling and
-        // kicked the player ("Attempted to tick tickets asynchronously").
-        // While regions are active, an off-main call is REFUSED outright:
-        // "no updates ran" is legal at every vanilla call site (opportunistic
-        // loops), main's own pumps run the updates within the tick, and the
-        // one-shot stack below names the illegal caller in production logs.
         if (!FabroliaConfig.disabled && FabroliaConfig.enableRegionThreading
                 && RegionScheduler.isActive()
                 && Thread.currentThread() != this.mainThread) {
@@ -371,34 +294,17 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
         }
     }
 
-    @Unique private static final java.util.concurrent.atomic.AtomicBoolean
-            FABROLIA$OFF_MAIN_DISTANCE_LOGGED = new java.util.concurrent.atomic.AtomicBoolean();
-
+    @Unique private static final AtomicBoolean FABROLIA$OFF_MAIN_DISTANCE_LOGGED = new AtomicBoolean();
     @Unique private static final Logger LOGGER = LoggerFactory.getLogger("Fabrolia-ChunkTick");
 
     @Unique private volatile CompletableFuture<Void> fabrolia$spawnFuture;
     @Unique private volatile CompletableFuture<Void> fabrolia$blockTicksFuture;
     @Unique private boolean fabrolia$spawnLaunchedThisTick;
     /** The level's border, resolved on Main every chunk phase for off-main gates. */
-    @Unique private volatile net.minecraft.world.level.border.WorldBorder fabrolia$worldBorder;
+    @Unique private volatile WorldBorder fabrolia$worldBorder;
 
-
-    /**
-     * Region mode: deferred per-region submission of the spawn / random-tick chunk work.
-     * The chunk phase only COLLECTS (chunk lists, spawn gate, positions — all main-thread
-     * reads); the actual region-queue submit runs at the START of the entity phase via
-     * {@link #fabrolia$armDeferredChunkWork()} — i.e. AFTER main's runBlockEvents.
-     * Why: piston block events (runBlockEvents → moveBlocks) mutate chunk sections,
-     * heightmaps and the block-entity map on main. With immediate arming, region workers
-     * ran random ticks / precipitation / thunder — WRITERS — into those same chunks
-     * concurrently (entity-ticking chunks exist only around players, which is exactly
-     * where the "flying machine breaks only in the alt's chunk" reports pointed). Two
-     * unsynchronized writers on one LevelChunk tear palette/heightmap/BE-map state.
-     * Deferring the arm serializes ALL region chunk work after blockEvents while keeping
-     * the ColorGate invariant (every region's work submitted BEFORE entity dispatch) and
-     * per-region FIFO (spawn → random ticks → entities). Costs only the runBlockEvents
-     * span of worker overlap (sub-ms on typical ticks).
-     */
+    /** Deferred region-mode arms run at entity-phase start (after Main's runBlockEvents, whose pistons write the
+     *  same sections, heightmaps and block-entity maps as random ticks). */
     @Unique private Runnable fabrolia$deferredSpawnArm;
     @Unique private Runnable fabrolia$deferredBlockTicksArm;
 
@@ -429,11 +335,9 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
         return new FabroliaFlatSubmission(gate.completion, gate.failureOrNull());
     }
 
-    /** Dense live chunk work stays on its claim-holding coordinator. Independent
-     * islands may overlap; a helper cannot borrow another island's claim. */
+    /** Dense live chunk work stays on its claim-holding coordinator. */
     @Unique
-    private static void fabrolia$runChunksSerial(ArrayList<LevelChunk> list,
-                                                 Consumer<LevelChunk> rawAction) {
+    private static void fabrolia$runChunksSerial(ArrayList<LevelChunk> list, Consumer<LevelChunk> rawAction) {
         for (int i = 0, n = list.size(); i < n; i++) {
             fabrolia$runChunkIfHealthy(list.get(i), rawAction);
         }
@@ -441,60 +345,35 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
 
     /** One chunk predicate + mutation body, atomically admitted against generation W. */
     @Unique
-    private static void fabrolia$runChunkIfHealthy(
-            LevelChunk chunk, Consumer<LevelChunk> rawAction) {
+    private static void fabrolia$runChunkIfHealthy(LevelChunk chunk, Consumer<LevelChunk> rawAction) {
         RegionScheduler.runSuccessBodyIfHealthy(() -> {
-            if (((ServerLevel) chunk.getLevel())
-                    .shouldTickBlocksAt(chunk.getPos().pack())) {
-                com.axalotl.fabrolia.common.regions.IslandClock.runHandlingTick(
-                        (ServerLevel) chunk.getLevel(), chunk, rawAction);
+            if (((ServerLevel) chunk.getLevel()).shouldTickBlocksAt(chunk.getPos().pack())) {
+                IslandClock.runHandlingTick((ServerLevel) chunk.getLevel(), chunk, rawAction);
             }
         });
     }
 
     @Unique
-    private CompletableFuture<Void> fabrolia$submitPerRegion(List<LevelChunk> chunks,
-                                                          Consumer<LevelChunk> action) {
+    private CompletableFuture<Void> fabrolia$submitPerRegion(List<LevelChunk> chunks, Consumer<LevelChunk> action) {
         RegionizedServer rs = RegionScheduler.forLevel(this.level);
         if (rs == null) return null;
         return fabrolia$groupAndSubmit(rs, new ArrayList<>(chunks), action);
     }
 
-
     /**
-     * Vanilla 26.2 {@code tickSpawningChunk} gates {@code spawnForChunk} on
-     * {@code level.canSpawnEntitiesInChunk} (world border + entity-manager position-tickable).
-     * That reads plain PESM maps which main mutates while pumping the spawn barrier, so
-     * evaluate it once per pass here — on Main for the global lane, on the island
-     * coordinator for an island pass — over the lock-free ticking-chunk mirror, and hand
-     * the chunk bodies an immutable position set. {@code null} = spawning categories
-     * empty — vanilla skips spawning entirely that tick (thunder still runs).
-     * The border is resolved by Main once per tick ({@link #fabrolia$worldBorder}):
-     * {@code getWorldBorder()} goes through SavedDataStorage, a Main-only map.
-     *
-     * <p>The vanilla body is replicated inline ({@code entityManager.canPositionTick(pos)
-     * && worldBorder.isWithinBounds(pos)}) instead of calling {@code canSpawnEntitiesInChunk}
-     * per chunk: in 26.2 {@code getWorldBorder()} resolves through
-     * {@code SavedDataStorage.computeIfAbsent} on EVERY call — 1.1s of the server thread at
-     * 51 players (xMDQKeDhXO, 2026-07-02). One border lookup per tick, identical semantics
-     * (the border instance is stable; only the lookup is hoisted).
+     * Snapshots {@code canSpawnEntitiesInChunk} (ticking-chunk mirror + hoisted {@code wb}) once per pass
+     * so workers never touch plain PESM maps or SavedDataStorage. Returns null when categories are empty.
      */
     @Unique
-    private static it.unimi.dsi.fastutil.longs.LongOpenHashSet fabrolia$buildSpawnGate(
-            ServerLevel lvl, net.minecraft.world.level.border.WorldBorder wb,
-            List<LevelChunk> chunks, List<MobCategory> categories) {
+    private static LongOpenHashSet fabrolia$buildSpawnGate(
+            ServerLevel lvl, WorldBorder wb, List<LevelChunk> chunks, List<MobCategory> categories) {
         if (categories.isEmpty()) {
             return null;
         }
-        var em = ((com.axalotl.fabrolia.common.mixin.world.ServerLevelEntityManagerAccessor) lvl)
-                .fabrolia$entityManager();
-        // Incremental ticking-chunk mirror (PersistentEntitySectionManagerMixin):
-        // one lock-free probe per chunk instead of accessor -> concurrent-map get ->
-        // enum check (~2.5x cheaper at ~2.5k spawning chunks). The gate stays a
-        // frozen per-tick snapshot — whole-phase coherence for the spawn pass.
-        var ticking = ((com.axalotl.fabrolia.common.parallelised.utils.TickingChunksAccess) em)
-                .fabrolia$tickingChunks();
-        var gate = new it.unimi.dsi.fastutil.longs.LongOpenHashSet(Math.max(16, chunks.size()));
+        var em = ((ServerLevelEntityManagerAccessor) lvl).fabrolia$entityManager();
+        var ticking = ((TickingChunksAccess) em).fabrolia$tickingChunks();
+        // Frozen for the whole pass.
+        var gate = new LongOpenHashSet(Math.max(16, chunks.size()));
         for (int i = 0, n = chunks.size(); i < n; i++) {
             ChunkPos pos = chunks.get(i).getPos();
             long packed = pos.pack();
@@ -507,9 +386,9 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
 
     @Unique private static volatile boolean fabrolia$servercoreLookupDone;
     @Unique private static volatile boolean fabrolia$servercoreWarned;
-    @Unique private static java.lang.reflect.Method fabrolia$servercoreConfigGet;
-    @Unique private static java.lang.reflect.Method fabrolia$servercoreFeatures;
-    @Unique private static java.lang.reflect.Method fabrolia$servercoreRandomTickDistance;
+    @Unique private static Method fabrolia$servercoreConfigGet;
+    @Unique private static Method fabrolia$servercoreFeatures;
+    @Unique private static Method fabrolia$servercoreRandomTickDistance;
 
     @Unique
     private static boolean fabrolia$servercoreRandomTickDistanceAffectsRandomTicks() {
@@ -546,10 +425,9 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
             Object config = fabrolia$servercoreConfigGet.invoke(null);
             Object features = fabrolia$servercoreFeatures.invoke(config);
             return Boolean.TRUE.equals(fabrolia$servercoreRandomTickDistance.invoke(features));
-        } catch (java.lang.reflect.InvocationTargetException targetFailure) {
+        } catch (InvocationTargetException targetFailure) {
             Throwable cause = targetFailure.getCause();
-            FailStops.<RuntimeException>rethrow(
-                    cause != null ? cause : targetFailure);
+            FailStops.<RuntimeException>rethrow(cause != null ? cause : targetFailure);
             return true;
         } catch (IllegalAccessException | IllegalArgumentException unavailable) {
             if (!fabrolia$servercoreWarned) {
@@ -564,23 +442,10 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
     private CompletableFuture<Void> fabrolia$groupAndSubmit(RegionizedServer rs,
                                                          List<LevelChunk> chunks,
                                                          Consumer<LevelChunk> action) {
-        // Group by raw grid key first (pure bit math, no monitors) — the first version
-        // called regionFor(ChunkPos) per chunk, paying the regionizer monitor + the
-        // synchronized noteChunk debug-set for EVERY ticking chunk every tick: 5.38% of
-        // the server thread in the 00:05 profile. Region lookup now happens once per
-        // REGION, via regionForGridKey (no noteChunk on this hot path).
-        //
-        // Fresh lists belong to their published arms: a region task may outlive
-        // this Main grouping pass, so scratch reuse would corrupt its chunk order.
-        // The ticking-chunk list clusters spatially (holder iteration follows
-        // generation order), so a last-key run-length check skips the map probe
-        // for most chunks.
-        // Region key is cached ON the chunk for its lifetime (position is
-        // immutable) — the loop reads a field instead of chasing ChunkPos and
-        // re-deriving shifts for ~60k ticking chunks every tick.
+        // Group by cached grid key first (no monitor), then look up one Region per group. The lists are fresh: a
+        // region task may outlive this pass.
         int shift = rs.regionizer().grid.shift;
-        Long2ObjectOpenHashMap<ArrayList<LevelChunk>> byKey =
-                new Long2ObjectOpenHashMap<>(64);
+        Long2ObjectOpenHashMap<ArrayList<LevelChunk>> byKey = new Long2ObjectOpenHashMap<>(64);
         long lastKey = Long.MIN_VALUE;
         ArrayList<LevelChunk> lastList = null;
         for (int i = 0, n = chunks.size(); i < n; i++) {
@@ -603,9 +468,6 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
         ArrayList<CompletableFuture<Void>> futures = new ArrayList<>(byKey.size());
         for (var entry : Long2ObjectMaps.fastIterable(byKey)) {
             Region r = rs.regionizer().regionForGridKey(entry.getLongKey());
-            // Island-owned regions are ticked by their island's own unit at
-            // the island's cadence (IslandTickUnit chunk pass); Main arms and
-            // awaits only the global remainder lane.
             if (rs.islandOwned(r)) {
                 continue;
             }
@@ -613,17 +475,16 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
             CompletableFuture<Void> cf = new CompletableFuture<>();
             if (!RegionScheduler.enqueueRegionTask(r, () -> {
                 try {
+                    // Serial: random ticks of neighbouring chunks write the same section counters and heightmaps.
                     fabrolia$runChunksSerial(list, action);
                 } catch (Throwable failure) {
                     Throwable winner = fabrolia$completeFutureAfterFatalPublication(cf, failure);
                     FailStops.<RuntimeException>rethrow(winner);
                 }
                 fabrolia$completeFutureAfterHealthyCommit(
-                        cf, null,
-                        "region chunk work completed more than once");
+                        cf, null, "region chunk work completed more than once");
             })) {
-                throw new IllegalStateException(
-                        "chunk task rejected at scheduler drain boundary");
+                throw new IllegalStateException("chunk task rejected at scheduler drain boundary");
             }
             futures.add(cf);
         }
@@ -633,22 +494,8 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
     }
 
     /**
-     * Block-tick dispatch from chunk POSITIONS (not pre-resolved LevelChunks). The server
-     * thread is the tick bottleneck (~579 vs ~380 busiest worker, 50-bot profile); the old
-     * path resolved {@code loadedChunk} per ticking chunk AND read the cached region key per
-     * chunk ON MAIN (~17% of the server thread: loadedChunk 74 + regionKey 28 + the grouping).
-     * Here main only does pure bit-math grouping ({@code grid.keyFor(pos)} — no chunk needed),
-     * and each region WORKER resolves its own chunks via {@code getVisibleChunkIfPresent +
-     * ChunkHolder.getTickingChunk} — the exact worker-safe path {@code fabrolia$getChunk} Tier 1
-     * already uses off-main. NOTE on mechanism: under c2me-rewrites-chunk-system,
-     * getVisibleChunkIfPresent is OVERWRITTEN to the flowsched getHolder path (StampedLock
-     * optimistic read + bounded per-holder monitor) rather than vanilla's volatile snapshot
-     * map — still thread-safe off-main and allocation-free; getTickingChunk stays vanilla
-     * (volatile future getNow). The expensive resolver this design avoids is
-     * {@code ServerChunkCache.getTickingChunk} (flowsched future alloc per call); the holder
-     * getter is cheap on workers and authoritative (no stale-cache window —
-     * {@code shouldTickBlocksAt} re-checks per chunk anyway).
-     * Must run INLINE (every region submitted before entity dispatch — ColorGate invariant).
+     * Dispatches global-lane block ticks from chunk positions; each worker resolves live ticking
+     * chunks via {@code getVisibleChunkIfPresent + getTickingChunk} and runs them serially per region.
      */
     @Unique
     private CompletableFuture<Void> fabrolia$submitBlockTickPositions(
@@ -657,17 +504,12 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
         for (var entry : positions.entries()) {
             Region r = rs.regionizer().regionForGridKey(entry.getLongKey());
             BlockTickPositions.Cell posList = entry.getValue();
-            // Island-owned regions: random/fluid/thunder ticks run inside the
-            // island unit's chunk pass on ITS clock (IslandTickUnit). Main only
-            // arms and awaits the global remainder lane.
             if (rs.islandOwned(r)) {
                 continue;
             }
             final CompletableFuture<Void> cf = new CompletableFuture<>();
             Runnable body = () -> {
                 try {
-                    // Resolve ticking chunks ON THE WORKER (loadedChunk is server-thread-only;
-                    // this is the worker-safe holder path fabrolia$getChunk Tier 1 uses).
                     ArrayList<LevelChunk> list = new ArrayList<>(posList.size());
                     posList.forEach(pos -> {
                         ChunkHolder h = this.getVisibleChunkIfPresent(pos);
@@ -676,21 +518,16 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
                             if (c != null) list.add(c);
                         }
                     });
-                    // Serial within the region (audit C-01): help batches of one region ran
-                    // on several workers at once, and random ticks of neighbouring chunks
-                    // write the same LevelChunkSection counters and heightmaps unguarded.
                     fabrolia$runChunksSerial(list, action);
                 } catch (Throwable failure) {
                     Throwable winner = fabrolia$completeFutureAfterFatalPublication(cf, failure);
                     FailStops.<RuntimeException>rethrow(winner);
                 }
                 fabrolia$completeFutureAfterHealthyCommit(
-                        cf, null,
-                        "region random-tick work completed more than once");
+                        cf, null, "region random-tick work completed more than once");
             };
             if (!RegionScheduler.enqueueRegionTask(r, body)) {
-                throw new IllegalStateException(
-                        "random-tick task rejected at scheduler drain boundary");
+                throw new IllegalStateException("random-tick task rejected at scheduler drain boundary");
             }
             futures.add(cf);
         }
@@ -701,23 +538,9 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
 
 
     /**
-     * Fabrolia-thread getChunk fast path. Tiered lookup, cheapest first:
-     *
-     * <ol>
-     *   <li><b>Cached ticking chunk</b> — {@code holder.getTickingChunk()} for {@code FULL} status.
-     *       Single field read, no future polling. The 95%+ hot case on a settled server.</li>
-     *   <li><b>Completed-future probe</b> — chunk finished generation but is not visible via
-     *       the direct holder getter yet. Join only already-done futures; never park on a raw
-     *       generation future from a worker.</li>
-     *   <li><b>Main-thread future</b> — all misses go through {@code getChunkFutureMainThread}
-     *       on {@code mainThreadProcessor}, preserving vanilla's {@code load=false} vs
-     *       {@code load=true} ticket/scheduling split while keeping ChunkMap mutation on the
-     *       same executor the fabrolia barriers pump.</li>
-     * </ol>
-     *
-     * <p>The non-null vanilla contract is preserved for {@code load=true}: the cold path
-     * either returns a real chunk or throws the same shape of {@link IllegalStateException}
-     * vanilla throws after {@code ChunkResult.orElse(null)} fails.
+     * Off-main {@code getChunk} fast path: (1) cached ticking/ready chunk, (2) completed-future
+     * probe without parking (completion may need Main), (3) main-thread {@code getChunkFutureMainThread} request via
+     * {@code mainThreadProcessor}, preserving vanilla's {@code load=true} non-null contract.
      */
     @Inject(
             method = "getChunk(IILnet/minecraft/world/level/chunk/status/ChunkStatus;Z)Lnet/minecraft/world/level/chunk/ChunkAccess;",
@@ -725,25 +548,18 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
             cancellable = true
     )
     private void fabrolia$getChunk(int x, int z, ChunkStatus targetStatus, boolean loadOrGenerate, CallbackInfoReturnable<ChunkAccess> cir) {
-        // Owner-local datapack function bodies touch only their partition's
-        // chunks (plan-proven; fail-stop on a miss instead of a race).
-        com.axalotl.fabrolia.common.regions.IslandFunctionScope.checkChunk(this.level, x, z);
+        IslandFunctionScope.checkChunk(this.level, x, z);
         if (Thread.currentThread() == this.mainThread) return;
 
         long pos = ChunkPos.pack(x, z);
         ChunkHolder holder = this.getVisibleChunkIfPresent(pos);
 
         if (holder != null) {
-            // Tier 1: cached chunk (95%+ hot case). Pure read; safe for load=false.
             ChunkAccess ready = fabrolia$extractReady(holder, targetStatus);
             if (ready != null) {
                 cir.setReturnValue(ready);
                 return;
             }
-
-            // Tier 2: completed future probe only. Parking on a raw generation future from
-            // here can wedge when its completion needs the mainThreadProcessor that the
-            // server thread is only pumping at the outer barrier.
             ChunkAccess completed = fabrolia$extractCompleted(holder, targetStatus);
             if (completed != null) {
                 cir.setReturnValue(completed);
@@ -751,24 +567,16 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
             }
         }
 
-        // A held map's island pixel pass proved these chunks owned and loaded
-        // and holds the map monitor, which Main also takes: a concurrent FULL
-        // demotion must not make it wait on Main here. Cold path only.
+        // Held-map pixel pass holds the map monitor (also taken by Main); avoid waiting on Main.
         if (targetStatus == ChunkStatus.FULL) {
-            LevelChunk owned = com.axalotl.fabrolia.common.parallelised.utils.MapItemUpdates
-                    .ownedPassChunk(this.level, x, z);
+            LevelChunk owned = MapItemUpdates.ownedPassChunk(this.level, x, z);
             if (owned != null) {
                 cir.setReturnValue(owned);
                 return;
             }
         }
 
-        // Task #34 negative cache: a chunk that already burned a full soft-null
-        // budget answers null immediately for the TTL — ten mobs clustered at
-        // one stranded chunk must not each park 200ms per collision pass per
-        // tick (the review's N×budget entity-barrier stall). Checked AFTER the
-        // Tier-1/2 probes, so a chunk that became ready is never masked; a
-        // stale entry expires by TTL and is removed on first read past it.
+        // Negative cache for load=false strands, checked after ready probes so loaded chunks aren't masked.
         if (!loadOrGenerate) {
             Long until = fabrolia$softNullUntil.get(pos);
             if (until != null) {
@@ -780,40 +588,22 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
             }
         }
 
-        // Tier 3: miss path — let vanilla's main-thread helper decide whether load=false
-        // may use an existing eligible holder or load=true must add a ticket.
-        // SAFE despite Server-thread parking in ParallelProcessor.pumpUntilDone because
-        // pumpUntilDone now drains mainThreadProcessor.pollTask() per level while waiting
-        // (chunk-system tasks only — never MinecraftServer.pollTask which can run Carpet
-        // bot-kill / mod tasks that re-enter ChunkMap monitor). See pumpUntilDone comment.
         cir.setReturnValue(fabrolia$awaitMainThreadResult(
                 fabrolia$submitMainThreadRequest(x, z, targetStatus, loadOrGenerate),
                 pos, targetStatus, loadOrGenerate));
     }
 
-    /** Task #34: load=false soft-null memo — pos → nanotime deadline. Written
-     *  only when a full bridge budget expired (strand state); read before
-     *  Tier-3 so repeat lookups at a strand answer instantly. Entries are
-     *  few (one per stranded chunk) and self-expire. */
+    /** load=false soft-null memo (pos -> nanotime deadline) written on bridge budget expiry. */
     @Unique
-    private final java.util.concurrent.ConcurrentHashMap<Long, Long> fabrolia$softNullUntil =
-            new java.util.concurrent.ConcurrentHashMap<>();
+    private final ConcurrentHashMap<Long, Long> fabrolia$softNullUntil = new ConcurrentHashMap<>();
 
     @Unique
     private static final long SOFT_NULL_TTL_NS = 2_000_000_000L;
 
     /**
-     * Non-expiring load ticket for one off-Main {@code load=true} request.
-     * Vanilla's blocking {@code getChunk} relies on its 1-tick UNKNOWN ticket
-     * surviving because the caller parks Main in {@code managedBlock}, so
-     * {@code purgeStaleTickets} cannot run before the chunk arrives. An island
-     * caller does not park Main: after a tick or two UNKNOWN is purged and a
-     * cold load/generation resolves to UNLOADED ("Chunk not there when
-     * requested"). The pin keeps vanilla's contract until the request resolves.
-     * One unregistered type per request (NetherPortalPreparation's pattern):
-     * TicketStorage merges tickets by type identity and level, so a request's
-     * pin never merges with another's. No PERSIST flag: never saved. Never put
-     * these types in equals/hash collections (TicketType is a record).
+     * Non-expiring load ticket pinning an off-Main {@code load=true} request until resolution,
+     * since an island caller does not park Main and vanilla's 1-tick UNKNOWN ticket would be purged.
+     * Uses one unregistered non-persistent TicketType per request so TicketStorage never merges pins.
      */
     @Unique
     private Ticket fabrolia$pinBridgeLoad(ChunkPos pos, int ticketLevel) {
@@ -822,12 +612,8 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
         return pin;
     }
 
-    /** Main only. Vanilla's blocking getChunk returns with its UNKNOWN ticket
-     *  still armed; re-arm it only while this request's pin is live (shutdown's
-     *  deactivateTicketsOnClosing may already have moved the pin out). The scan
-     *  and both ticket writes are one step under the ChunkMap monitor that
-     *  guards TicketStorage (TicketStorageSyncMixin): island player moves edit
-     *  the same per-chunk ticket list concurrently. */
+    /** Main only. Re-arms vanilla's UNKNOWN ticket if pin is still live (shutdown may have moved it out) and removes
+     *  pin, in one step under the ChunkMap monitor: island player moves edit the same ticket list. */
     @Unique
     private void fabrolia$releaseBridgePin(ChunkPos pos, Ticket pin, boolean rearm) {
         synchronized (this.chunkMap) {
@@ -846,8 +632,7 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
         }
     }
 
-    /** One main-thread request submission. No path may create a successor for
-     *  the same entered obligation. */
+    /** One main-thread request submission. No path may create a successor for the same obligation. */
     @Unique
     private CompletableFuture<ChunkResult<ChunkAccess>> fabrolia$submitMainThreadRequest(
             int x, int z, ChunkStatus targetStatus, boolean loadOrGenerate) {
@@ -866,9 +651,7 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
                         fabrolia$releaseBridgePin(pinned, pin, false);
                         throw requestFailure;
                     }
-                    // Completion may run on a generation thread; tickets are Main
-                    // state. Main's task loop only logs a task's exception, so the
-                    // release is a fail-stop body like every other Main mutation.
+                    // Completion may run on a generation thread; tickets are Main's.
                     vanilla.whenComplete((result, ex) -> this.mainThreadProcessor.execute(
                             () -> RegionScheduler.runSuccessBodyIfHealthy(
                                     () -> fabrolia$releaseBridgePin(pinned, pin, true))));
@@ -885,10 +668,7 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
                                     "chunk bridge request completed more than once");
                         }
                     } catch (Throwable callbackFailure) {
-                        // Do not let CompletionStage hide W in its discarded
-                        // dependent future and strand the causal chunk waiter.
-                        fabrolia$completeChunkRequestFailure(
-                                chunkFuture, callbackFailure);
+                        fabrolia$completeChunkRequestFailure(chunkFuture, callbackFailure);
                     }
                 });
             }));
@@ -897,16 +677,10 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
                         "chunk-Main request publication lost its offering receipt");
             }
         } catch (Throwable publicationFailure) {
-            // execute may reject, or may enqueue and then throw. The request
-            // future is the causal receipt in both cases: select W and make it
-            // terminal, but never submit the vanilla request a second time.
             Throwable failure;
             try {
-                failure = fabrolia$completeChunkRequestFailure(
-                        chunkFuture, publicationFailure);
+                failure = fabrolia$completeChunkRequestFailure(chunkFuture, publicationFailure);
             } finally {
-                // Mandatory queue-publication cleanup: even a diagnostic
-                // failure while terminalizing may not strand an OFFERING task.
                 publication.cancel();
             }
             FailStops.<RuntimeException>rethrow(failure);
@@ -914,13 +688,7 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
         return chunkFuture;
     }
 
-    /**
-     * Two-phase queue-publication receipt.  Main may detach the lambda while
-     * {@code execute} is still returning on its producer, but it cannot enter
-     * the vanilla request until that return commits ACCEPTED.  An
-     * enqueue-then-throw producer first terminalizes the causal future with W,
-     * then publishes CANCELLED to release the detached lambda without a body.
-     */
+    /** Two-phase queue-publication receipt: Main waits for ACCEPTED or CANCELLED before entering the body. */
     @Unique
     static final class FabroliaChunkMainPublication {
         private static final int OFFERING = 0;
@@ -959,14 +727,10 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
             CompletableFuture<ChunkResult<ChunkAccess>> chunkFuture,
             Runnable requestBody) {
         if (!publication.awaitAccepted()) {
-            // The producer terminalized chunkFuture before publishing CANCELLED.
-            // Read that typed receipt rather than a possibly retired scheduler
-            // generation, and preserve its exact W without touching the body.
             try {
                 chunkFuture.join();
             } catch (Throwable transported) {
-                FailStops.<RuntimeException>rethrow(
-                        fabrolia$unwrapCompletion(transported));
+                FailStops.<RuntimeException>rethrow(fabrolia$unwrapCompletion(transported));
             }
             throw new IllegalStateException(
                     "cancelled chunk-Main publication completed normally");
@@ -974,13 +738,7 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
         fabrolia$runChunkMainRequest(chunkFuture, requestBody);
     }
 
-    /**
-     * Execution-time admission for the exact queued chunk-Main request.  Queue
-     * publication is not permission to enter the vanilla body: a peer W may win
-     * while this lambda waits in MainThreadExecutor.  Refusal and an entered-body
-     * failure both terminalize the request receipt with that exact generation W
-     * before the task rethrows into the physical-Main fail-stop boundary.
-     */
+    /** Execution-time admission for a queued chunk-Main request; terminalizes receipt before rethrowing. */
     @Unique
     private static void fabrolia$runChunkMainRequest(
             CompletableFuture<ChunkResult<ChunkAccess>> chunkFuture,
@@ -988,8 +746,7 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
         try {
             RegionScheduler.runSuccessBodyIfHealthy(requestBody);
         } catch (Throwable requestFailure) {
-            Throwable failure = fabrolia$completeChunkRequestFailure(
-                    chunkFuture, requestFailure);
+            Throwable failure = fabrolia$completeChunkRequestFailure(chunkFuture, requestFailure);
             FailStops.<RuntimeException>rethrow(failure);
         }
     }
@@ -998,10 +755,7 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
     private static Throwable fabrolia$completeChunkRequestFailure(
             CompletableFuture<ChunkResult<ChunkAccess>> target, Throwable thrown) {
         Throwable failure = fabrolia$unwrapCompletion(thrown);
-        // Select the exact first-wins object before waking any waiter. A
-        // load=false caller may already have taken its vanilla-null timeout,
-        // so the future alone is not a crash boundary; and a later local
-        // failure must never replace an earlier peer W as the future's cause.
+        // Select the winner before waking a waiter; a load=false caller may already have gone on with null.
         failure = fabrolia$publishFatalAndSelectWinner(failure);
         try {
             if (!target.completeExceptionally(failure)) {
@@ -1055,25 +809,12 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
         return null;
     }
 
-    /**
-     * Task #34 rework: the wait loop lives in {@link com.axalotl.fabrolia.common.regions.ChunkBridgeWait}
-     * (bounded vanilla-null for load=false; one exact, unbounded obligation for
-     * load=true). This method keeps the extraction/contract logic:
-     * <ul>
-     *   <li>load=true completed-empty is the vanilla missing-chunk invariant;
-     *       it fails immediately and never submits a successor request.</li>
-     *   <li>An exceptional completion propagates its exact unwrapped cause.</li>
-     *   <li>load=false budget expiry feeds the soft-null memo so a persistent
-     *       strand costs ONE budget per TTL, not one per lookup.</li>
-     * </ul>
-     */
+    /** Awaits {@link ChunkBridgeWait} and enforces vanilla's load=true non-null / load=false soft-null contract. */
     @Unique
     private @Nullable ChunkAccess fabrolia$awaitMainThreadResult(
             CompletableFuture<ChunkResult<ChunkAccess>> chunkFuture,
-            long pos,
-            ChunkStatus status,
-            boolean loadOrGenerate) {
-        var outcome = com.axalotl.fabrolia.common.regions.ChunkBridgeWait.await(
+            long pos, ChunkStatus status, boolean loadOrGenerate) {
+        var outcome = ChunkBridgeWait.await(
                 chunkFuture,
                 () -> {
                     ChunkHolder h = this.getVisibleChunkIfPresent(pos);
@@ -1082,36 +823,27 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
                 loadOrGenerate,
                 () -> "[" + ChunkPos.getX(pos) + ", " + ChunkPos.getZ(pos) + "] status=" + status
                         + " thread=" + Thread.currentThread().getName(),
-                // The request's pin keeps a stranded holder from ever failing
-                // its futures: a recognized C2ME FLAG_BROKEN holder fail-stops.
-                () -> com.axalotl.fabrolia.common.regions.C2meStrandHeal.inspectAndMaybeHeal(
+                () -> C2meStrandHeal.inspectAndMaybeHeal(
                         this.getVisibleChunkIfPresent(pos), this.chunkMap, pos));
-        if (outcome instanceof com.axalotl.fabrolia.common.regions.ChunkBridgeWait.Result.Ready<ChunkResult<ChunkAccess>, ChunkAccess> ready) {
+        if (outcome instanceof ChunkBridgeWait.Result.Ready<ChunkResult<ChunkAccess>, ChunkAccess> ready) {
             return ready.chunk();
         }
-        if (outcome instanceof com.axalotl.fabrolia.common.regions.ChunkBridgeWait.Result.GiveUpNull<ChunkResult<ChunkAccess>, ChunkAccess>) {
-            // load=false only — the vanilla @Nullable contract; memoized so
-            // the next lookups at this strand answer instantly for the TTL.
+        if (outcome instanceof ChunkBridgeWait.Result.GiveUpNull<ChunkResult<ChunkAccess>, ChunkAccess>) {
             long now = System.nanoTime();
-            // Entries otherwise expire only when their chunk is looked up
-            // again; a strand nobody revisits would stay forever.
             if (fabrolia$softNullUntil.size() >= 64) {
                 fabrolia$softNullUntil.values().removeIf(until -> now - until >= 0L);
             }
             fabrolia$softNullUntil.put(pos, now + SOFT_NULL_TTL_NS);
-            // A recognized BROKEN holder is a real entered-pipeline failure,
-            // never a reason to clear state or start another upgrade.
-            com.axalotl.fabrolia.common.regions.C2meStrandHeal.inspectAndMaybeHeal(
+            C2meStrandHeal.inspectAndMaybeHeal(
                     this.getVisibleChunkIfPresent(pos), this.chunkMap, pos);
             return null;
         }
-        var done = (com.axalotl.fabrolia.common.regions.ChunkBridgeWait.Result.Done<ChunkResult<ChunkAccess>, ChunkAccess>) outcome;
+        var done = (ChunkBridgeWait.Result.Done<ChunkResult<ChunkAccess>, ChunkAccess>) outcome;
         ChunkResult<ChunkAccess> result;
         try {
             result = done.future().join();
-        } catch (java.util.concurrent.CompletionException wrapped) {
-            FailStops.<RuntimeException>rethrow(
-                    fabrolia$unwrapCompletion(wrapped));
+        } catch (CompletionException wrapped) {
+            FailStops.<RuntimeException>rethrow(fabrolia$unwrapCompletion(wrapped));
             return null;
         }
         ChunkAccess chunk = fabrolia$extractFromResult(result);
@@ -1162,7 +894,6 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
                                                                ServerLevel level, long pos,
                                                                ChunkStatus status) {
         String error = result == null ? "unknown fabrolia chunk result" : result.getError();
-        // 26.4 removed Util.pauseInIde (outside an IDE it only returned its argument).
         return new IllegalStateException("Chunk not there when requested: " + error
                 + " (" + level.dimension().identifier() + " [" + ChunkPos.getX(pos)
                 + ", " + ChunkPos.getZ(pos) + "] " + status + ", off-Main bridge, thread "
@@ -1177,7 +908,6 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
         return chunk;
     }
 
-
     @WrapOperation(
             method = "tickChunks(Lnet/minecraft/util/profiling/ProfilerFiller;)V",
             at = @At(value = "INVOKE",
@@ -1189,10 +919,6 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
             ProfilerFiller profiler) {
         fabrolia$spawnLaunchedThisTick = false;
         fabrolia$publishWorldBorder();
-        // Belt-and-suspenders: the previous tick's spawn
-        // future is normally taken (and awaited) by ServerLevelMixin's entity barrier.
-        // If some path skipped the entity phase, don't let last tick's spawn run
-        // unsupervised into this tick's phases — await the stale future before reset.
         CompletableFuture<Void> stale = fabrolia$spawnFuture;
         if (stale != null && !stale.isDone()) {
             fabrolia$pumpUntilDone(stale);
@@ -1203,20 +929,11 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
             fabrolia$pumpUntilDone(staleBlocks);
         }
         fabrolia$blockTicksFuture = null;
-        // Stale deferred arms (entity phase skipped last tick — tick freeze etc.):
-        // drop them; last tick's chunk work must never fire into this tick's phases.
+        // Arms left over from a tick without entity phase (freeze) must not fire into this one.
         fabrolia$deferredSpawnArm = null;
         fabrolia$deferredBlockTicksArm = null;
 
-        // ASYNC ISLANDS — Main's census covers only the GLOBAL LANE (chunks
-        // with no island owner): every island takes its own census in its own
-        // chunk pass. The lane getter is the single membership rule for the
-        // ledger reduce, the vanilla entity scan, the potential charges and the
-        // local-cap seed. The global-cap check then reads the SUM of all lane
-        // slots (SpawnCapLanes): this state is built with the summed
-        // spawnable-chunk count, publishes Main's own lane, then folds the
-        // island slots into its counts — vanilla's level total, each island's
-        // share at most one island period old.
+        // Under async islands, Main censuses only the global lane and sums SpawnCapLanes with islands.
         RegionizedServer rs = RegionScheduler.forLevel(this.level);
         boolean lanes = rs != null && rs.asyncActive;
         NaturalSpawner.ChunkGetter getter = chunkGetter;
@@ -1224,10 +941,6 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
         int laneChunkCount = spawnableChunkCount;
         int[] islandSlots = null;
         if (lanes) {
-            // The islands always census from the incremental ledger. Its
-            // 256-gt ground-truth audit normally rides Main's incremental
-            // createState; when Main takes the vanilla scan instead,
-            // keep the audit on Main's single-entry cadence here.
             if (!ParallelSpawnHelper.incrementalCensusActive()
                     && (this.level.getGameTime() & 255) == 0) {
                 ParallelSpawnHelper.auditLedgerForIslandLanes(this.level);
@@ -1235,12 +948,10 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
             getter = (key, output) -> {
                 if (rs.islandOwnerOfChunk(key) == null) chunkGetter.query(key, output);
             };
-            it.unimi.dsi.fastutil.longs.LongArrayList lanePlayerChunks =
-                    new it.unimi.dsi.fastutil.longs.LongArrayList();
-            ((com.axalotl.fabrolia.common.regions.RegionTickingAccess) this.chunkMap)
-                    .fabrolia$forEachSpawnCountedPlayer((player, chunkKey) -> {
-                        if (rs.islandOwnerOfChunk(chunkKey) == null) lanePlayerChunks.add(chunkKey);
-                    });
+            LongArrayList lanePlayerChunks = new LongArrayList();
+            ((RegionTickingAccess) this.chunkMap).fabrolia$forEachSpawnCountedPlayer((player, chunkKey) -> {
+                if (rs.islandOwnerOfChunk(chunkKey) == null) lanePlayerChunks.add(chunkKey);
+            });
             laneChunkCount = NaturalSpawnChunks.count(lanePlayerChunks);
             islandSlots = rs.spawnCapLanes.sum(rs.islandRegistry().identitySnapshot(), null, false);
             stateChunkCount = laneChunkCount + islandSlots[SpawnCapLanes.CHUNKS];
@@ -1276,29 +987,17 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
 
         List<LevelChunk> live = this.spawningChunks;
         if (live == null || live.isEmpty()) return;
-        // SNAPSHOT (2026-07-17 zero-spawn root cause): vanilla REUSES and
-        // CLEARS this.spawningChunks at the end of tickChunks (SCC:397). The
-        // region-mode deferred arm runs at entity-phase start and the batch
-        // futures outlive tickChunks — both iterated an already-empty (or
-        // refilling) list: spawnForChunk was never invoked once, killing ALL
-        // natural spawning, thunder, and inhabitedTime accrual under region
-        // threading. Copy while the list is still populated. Under async
-        // islands this list holds only global-lane chunks (ChunkMapMixin
-        // filters island-owned candidates at getSpawnCandidateChunks).
-        List<LevelChunk> list = new java.util.ArrayList<>(live);
+        // Copy before vanilla clears this.spawningChunks at the end of tickChunks.
+        List<LevelChunk> list = new ArrayList<>(live);
 
         if (FabroliaConfig.enableRegionThreading && RegionScheduler.isActive()) {
-            // Region mode publishes metadata now; its coordinator enters the native
-            // chunk bodies later, in spawn -> random ticks -> entities FIFO order.
             ServerLevel lvl0 = this.level;
             DistanceManager dm0 = this.distanceManager;
-            it.unimi.dsi.fastutil.longs.LongOpenHashSet gate0 =
-                    fabrolia$buildSpawnGate(lvl0, fabrolia$worldBorder, list, spawningCategories);
+            LongOpenHashSet gate0 = fabrolia$buildSpawnGate(lvl0, fabrolia$worldBorder, list, spawningCategories);
             fabrolia$deferredSpawnArm = () -> {
                 fabrolia$spawnFuture = fabrolia$submitPerRegion(list, c -> {
                     long packed = c.getPos().pack();
                     c.incrementInhabitedTime();
-                    // Native 26.3 tickSpawningChunk performs thunder before spawning.
                     if (dm0.inEntityTickingRange(packed)) {
                         lvl0.tickThunder(c);
                     }
@@ -1314,8 +1013,7 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
         DistanceManager dmF = this.distanceManager;
         List<LevelChunk> chunks = list;
         int n = chunks.size();
-        it.unimi.dsi.fastutil.longs.LongOpenHashSet gateF =
-                fabrolia$buildSpawnGate(lvl, fabrolia$worldBorder, chunks, spawningCategories);
+        LongOpenHashSet gateF = fabrolia$buildSpawnGate(lvl, fabrolia$worldBorder, chunks, spawningCategories);
         FabroliaFlatSubmission spawnSubmission = fabrolia$beginFlatFanout(
                 ParallelProcessor.executor, 1, (failureGate, ignoredBatch) -> {
                     for (int i = 0; i < n; i++) {
@@ -1347,34 +1045,17 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
     private void fabrolia$waitSpawnThenBlockTick(ChunkMap instance, Consumer<LevelChunk> tickingChunkConsumer,
                                               Operation<Void> original) {
         CompletableFuture<Void> spawnFut = fabrolia$spawnFuture;
-        // Region mode: random/fluid/thunder ticks per-chunk on the OWNING region's worker,
-        // queued AFTER that region's spawn task and BEFORE its entity task (FIFO) — each
-        // region runs spawn → random ticks → entities for its own area in vanilla order.
-        // No await here at all: both futures ride to the entity barrier via the taker.
-        // Cross-area relaxation (accepted, documented): vanilla runs ALL random ticks
-        // before runBlockEvents and before ANY entity; here a region's random ticks can
-        // overlap main's blockEvents and other regions' phases — same boundary class as
-        // the rest of region threading.
         if (!FabroliaConfig.disabled && FabroliaConfig.enableFabroliaRandomTicks
                 && FabroliaConfig.enableRegionThreading
                 && RegionScheduler.isActive()) {
-            // Collect positions in source order; worker-side holder resolution stays live.
-            //
-            // ServerCore can replace forEachBlockTickingChunk with its own ChunkTickManager
-            // when chunk-tick-distance-affects-random-ticks is enabled. In that mode the
-            // source is no longer the sim-tracker set, so preserve ServerCore semantics and
-            // fall back to the real method.
             if (!fabrolia$servercoreRandomTickDistanceAffectsRandomTicks()) {
                 RegionizedServer rs = RegionScheduler.forLevel(this.level);
                 if (rs != null) {
-                    // ServerCore's mode is read live each tick: once it is off, clear the
-                    // islands' ServerCore snapshots, or they keep ticking the stale list
-                    // (audit C-09). With the mode off this only writes null.
+                    // ServerCore's mode is read live: once off, clear the snapshots, or islands keep ticking them.
                     fabrolia$publishIslandRandomTickSnapshots(List.of());
                     var positions = new BlockTickPositions(rs.regionizer().grid);
                     this.chunkMap.getDistanceManager().forEachEntityTickingChunk(positions);
                     if (positions.size() != 0) {
-                        // DEFERRED ARM — see fabrolia$deferredBlockTicksArm.
                         fabrolia$deferredBlockTicksArm = () -> {
                             fabrolia$blockTicksFuture = fabrolia$submitBlockTickPositions(rs, positions, tickingChunkConsumer);
                         };
@@ -1386,7 +1067,6 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
             original.call(instance, (Consumer<LevelChunk>) tickChunks::add);
             fabrolia$publishIslandRandomTickSnapshots(tickChunks);
             if (!tickChunks.isEmpty()) {
-                // DEFERRED ARM — see fabrolia$deferredBlockTicksArm.
                 fabrolia$deferredBlockTicksArm = () -> {
                     fabrolia$blockTicksFuture = fabrolia$submitPerRegion(tickChunks, tickingChunkConsumer);
                 };
@@ -1394,10 +1074,8 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
             return;
         }
 
-        // Random ticks of the flat (region threading off) path run serially on
-        // Main (audit C-01): the former pool fan-out ticked neighbouring chunks at
-        // once, and their writes share LevelChunkSection counters and heightmaps,
-        // which nothing guards. Island-owned chunks are ticked by their island unit.
+        // Random ticks of the flat (region threading off) path run serially on Main: neighbouring chunks share
+        // unguarded section counters and heightmaps.
         List<LevelChunk> collected = new ArrayList<>();
         original.call(instance, (Consumer<LevelChunk>) collected::add);
         fabrolia$publishIslandRandomTickSnapshots(collected);
@@ -1405,7 +1083,6 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
             tickingChunkConsumer.accept(c);
         }
 
-        // Main joins the accepted flat spawn work before taking its entity-list cut.
         boolean rideAlong = !FabroliaConfig.disabled;
         if (!rideAlong && spawnFut != null) {
             fabrolia$pumpUntilDone(spawnFut);
@@ -1426,59 +1103,34 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
         RegionScheduler.runSuccessBodyIfHealthy(() -> original.call(instance));
     }
 
-
-    /** A2 deadline drive — save-all integrity: units may be mid-phase at any
-     *  moment; serializing chunks/entities they own would tear NBT. Quiesce
-     *  every island (units complete, none restart) around the save, exactly
-     *  the docs/ASYNC-ISLANDS.md "quiesce-all → save" rule. No-op when async
-     *  is off (claims always free). */
+    /** Quiesce all islands on this level around save so serialization cannot tear NBT. */
     @WrapMethod(method = "save")
     private void fabrolia$quiesceIslandsForSave(boolean flush, Operation<Void> original) {
         if (IslandMainCall.inIslandTick()) {
             IslandMainCall.run("a save", () -> this.fabrolia$quiesceIslandsForSave(flush, original));
             return;
         }
-        if (com.axalotl.fabrolia.common.regions.ForeignThreadHandoff.isForeign(this.level.getServer())) {
-            // A mod's own thread: the level quiesce and its routed-batch pump are the server thread's.
+        if (ForeignThreadHandoff.isForeign(this.level.getServer())) {
             ServerChunkCache self = (ServerChunkCache) (Object) this;
-            com.axalotl.fabrolia.common.regions.ForeignThreadHandoff.runOnMain(this.level.getServer(),
+            ForeignThreadHandoff.runOnMain(this.level.getServer(),
                     "ServerChunkCache.save", () -> self.save(flush));
             return;
         }
-        // /save-all reports another mod's exception as a failed command.
-        var outcome = new com.axalotl.fabrolia.common.regions.VanillaOutcome<Void>();
+        var outcome = new VanillaOutcome<Void>();
         RegionizedServer rsq = RegionScheduler.forLevel(this.level);
         if (rsq == null || !rsq.asyncActive) {
-            // A different level can still own the active worker generation.
-            // This bypass skips only claim acquisition, never atomic admission
-            // of the real vanilla chunk-save body.
             RegionScheduler.runSuccessBodyIfHealthy(() -> outcome.run(() -> original.call(flush)));
             outcome.get();
             return;
         }
         boolean took = rsq.quiesceAllIslands();
-        // THIS level's claims held (not other levels'): materialize only
-        // THIS level's staged cross-dimension arrivals — entity saving
-        // would otherwise miss them. flushAll() here (task #26) also
-        // published OTHER levels' arrivals: addDuringTeleport into an
-        // un-quiesced destination from main, racing that level's worker and
-        // half-registering a portal minecart into a torn chunk section
-        // (visible + island-ticked, but unable to engage its rail → drifts
-        // to rest inside the portal, cooldown-re-arm trapped until the
-        // chunk reloads from NBT — the unattended-autosave field failure).
-        // Each level materializes its own arrivals under its own quiesce
-        // during its own save pass of the same autosave cycle.
         Throwable failure = null;
         try {
-            // Flush and vanilla serialization are distinct fallible stages:
-            // W during the flush must refuse entry to the later save body.
-            RegionScheduler.runSuccessBodyIfHealthy(
-                    () -> com.axalotl.fabrolia.common.regions.CrossDimArrivals
-                            .flushLevel(rsq));
+            // Only flush THIS level's cross-dim arrivals while only THIS level's claims are held: an entity added to
+            // another level would race its islands. Each level flushes in its own save.
+            RegionScheduler.runSuccessBodyIfHealthy(() -> CrossDimArrivals.flushLevel(rsq));
             RegionScheduler.runSuccessBodyIfHealthy(() -> outcome.run(() -> original.call(flush)));
         } catch (Throwable primary) {
-            // Select exact W before exhaustive claim release; releaseAllIslands
-            // merges cleanup diagnostics without replacing that winner.
             failure = RegionScheduler.publishFatalAndSelectWinner(primary);
         }
         if (took) {
@@ -1486,8 +1138,6 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
         }
         if (failure == null) {
             try {
-                // Cleanup is not a success edge: catch a peer W which wins
-                // while the quiesce claims are being released.
                 RegionScheduler.commitSuccessIfHealthy(() -> {});
             } catch (Throwable peerFailure) {
                 failure = RegionScheduler.publishFatalAndSelectWinner(peerFailure);
@@ -1515,16 +1165,9 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
 
     @Override
     public void fabrolia$armDeferredChunkWork() {
-        // Entity-phase start (main thread): runBlockEvents is done — submit the deferred
-        // spawn work first, then random/fluid ticks (per-region FIFO keeps vanilla's
-        // spawn → random ticks → entities order per area). Sets fabrolia$spawnFuture /
-        // fabrolia$blockTicksFuture for the takers; MUST precede dispatchPreEntityWork
-        // (ColorGate: every region's work submitted before entity dispatch).
-        // Adopt regions populated during this tick's chunk phase BEFORE the arm
-        // decides lanes: a region armed as global here and adopted by an island
-        // at the pre-dispatch rebuild would get its chunk cycle twice this wall
-        // tick (Main's task + the island's own pass). Idempotent on the dirty
-        // flag; the pre-dispatch call stays as the airtight dispatch cut.
+        // Run at entity-phase start after runBlockEvents so spawn -> random ticks -> entities stay FIFO
+        // per region, and before entity dispatch (ColorGate).
+        // Rebuild dirty islands before lane selection so adopted regions aren't ticked twice.
         RegionScheduler.runSuccessBodyIfHealthy(() -> {
             RegionizedServer rs = RegionScheduler.forLevel(this.level);
             if (rs != null && rs.asyncActive) rs.rebuildIslandsIfDirty();
@@ -1564,8 +1207,7 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
     }
 
     @Unique
-    private Throwable fabrolia$awaitFlatFutureTerminal(CompletableFuture<?> future,
-                                                       Throwable failure) {
+    private Throwable fabrolia$awaitFlatFutureTerminal(CompletableFuture<?> future, Throwable failure) {
         MinecraftServer s = this.level.getServer();
         if (s != null && s.isSameThread()) {
             s.blockingCount++;
@@ -1600,8 +1242,7 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
     }
 
     @Unique
-    private static Throwable fabrolia$observeFlatFutureFailure(CompletableFuture<?> future,
-                                                               Throwable failure) {
+    private static Throwable fabrolia$observeFlatFutureFailure(CompletableFuture<?> future, Throwable failure) {
         try {
             future.join();
             return failure;
@@ -1612,13 +1253,11 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
     }
 
     @Unique
-    private static Throwable fabrolia$recordFlatAwaitFailure(Throwable failure,
-                                                             Throwable progressFailure) {
+    private static Throwable fabrolia$recordFlatAwaitFailure(Throwable failure, Throwable progressFailure) {
         return failure == null
                 ? fabrolia$publishFatalAndSelectWinner(progressFailure)
                 : FailStops.mergeFailureCapped(failure, progressFailure);
     }
-
 
     /** Global publication linearizes before any local future wakes its waiter. */
     @Unique
@@ -1631,8 +1270,7 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
                 }
             });
         } catch (Throwable completionFailure) {
-            Throwable winner = fabrolia$completeFutureAfterFatalPublication(
-                    target, completionFailure);
+            Throwable winner = fabrolia$completeFutureAfterFatalPublication(target, completionFailure);
             FailStops.<RuntimeException>rethrow(winner);
         }
     }
@@ -1641,16 +1279,13 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
     @Unique
     private static Throwable fabrolia$completeFutureAfterFatalPublication(
             CompletableFuture<?> target, Throwable candidate) {
-        Throwable winner = fabrolia$publishFatalAndSelectWinner(
-                candidate);
+        Throwable winner = fabrolia$publishFatalAndSelectWinner(candidate);
         try {
             if (!target.completeExceptionally(winner)) {
                 winner = FailStops.mergeFailureCapped(winner, new IllegalStateException(
                         "chunk work failure reached an already-terminal future"));
             }
         } catch (Throwable terminalFailure) {
-            // Future terminalization is cleanup. It cannot replace or trigger
-            // a second attempt of the exact entered vanilla operation.
             winner = FailStops.mergeFailureCapped(winner, terminalFailure);
         }
         return winner;
@@ -1667,8 +1302,7 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
 
     @Unique
     private static Throwable fabrolia$unwrapCompletion(Throwable failure) {
-        if (failure instanceof java.util.concurrent.CompletionException wrapped
-                && wrapped.getCause() != null) {
+        if (failure instanceof CompletionException wrapped && wrapped.getCause() != null) {
             return wrapped.getCause();
         }
         return failure;
@@ -1730,8 +1364,7 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
                     try {
                         task.cancelQueuedBeforeStart();
                     } catch (Throwable cancellationFailure) {
-                        if (cancellationFailure != this.failure
-                                && this.suppressedCleanup < MAX_SUPPRESSED) {
+                        if (cancellationFailure != this.failure && this.suppressedCleanup < MAX_SUPPRESSED) {
                             FailStops.mergeFailureCapped(this.failure, cancellationFailure);
                             this.suppressedCleanup++;
                         }
@@ -1764,8 +1397,7 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
                 Throwable terminalFailure = failureOrNull();
                 if (terminalFailure == null) {
                     fabrolia$completeFutureAfterHealthyCommit(
-                            this.completion, null,
-                            "flat chunk fan-out completed more than once");
+                            this.completion, null, "flat chunk fan-out completed more than once");
                 } else {
                     this.completion.completeExceptionally(terminalFailure);
                 }
@@ -1842,29 +1474,22 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
     }
 
     /**
-     * ServerCore's {@code chunkTickDistanceAffectsRandomTicks} replaces the
-     * random-tick chunk source with its ChunkTickManager — Main-mutated state
-     * that must not be walked from an island coordinator. Under that mode Main
-     * partitions the real {@code forEachBlockTickingChunk} result by owner once
-     * per Main tick and publishes each island's positions; the island pass
-     * reads its last snapshot (one Main tick of staleness, the completed-view
-     * class) and re-resolves live ticking chunks itself. Off that mode the
-     * field stays null and islands walk the completed simulation view.
+     * When ServerCore's {@code chunkTickDistanceAffectsRandomTicks} is active, Main partitions its
+     * {@code forEachBlockTickingChunk} result per island so islands never walk ServerCore's
+     * Main-mutated ChunkTickManager. When off, clears the field so islands walk the completed view.
      */
     @Unique
     private void fabrolia$publishIslandRandomTickSnapshots(List<LevelChunk> chunks) {
         RegionizedServer rs = RegionScheduler.forLevel(this.level);
         if (rs == null || !rs.asyncActive) return;
         boolean servercore = fabrolia$servercoreRandomTickDistanceAffectsRandomTicks();
-        HashMap<IslandRegistry.PIsland, it.unimi.dsi.fastutil.longs.LongArrayList> byIsland =
-                servercore ? new HashMap<>() : null;
+        HashMap<IslandRegistry.PIsland, LongArrayList> byIsland = servercore ? new HashMap<>() : null;
         if (servercore) {
             for (int i = 0, n = chunks.size(); i < n; i++) {
                 long key = chunks.get(i).getPos().pack();
                 IslandRegistry.PIsland owner = rs.islandOwnerOfChunk(key);
                 if (owner == null) continue;
-                byIsland.computeIfAbsent(owner, k -> new it.unimi.dsi.fastutil.longs.LongArrayList(64))
-                        .add(key);
+                byIsland.computeIfAbsent(owner, k -> new LongArrayList(64)).add(key);
             }
         }
         for (IslandRegistry.PIsland island : rs.islandRegistry().identitySnapshot()) {
@@ -1892,76 +1517,39 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
     }
 
     /**
-     * Vanilla {@code ServerChunkCache.tickChunks} for ONE island, executed by
-     * the island's unit coordinator on the island's clock (IslandTickUnit:
-     * after its scheduled ticks and raids, before its block events — the exact
-     * {@code chunkSource.tick} slot). Everything below is the vanilla body with
-     * "the level" replaced by "this island":
-     *
-     * <ul>
-     *   <li>inhabited time — +1 per pass, exactly like 26.3's per-tick increment.</li>
-     *   <li>{@code createState} — census, potential charges and local-cap seed
-     *       over the island's own FULL chunks ({@link ParallelSpawnHelper#censusIslandLane});
-     *       the local cap is exact (every mob within a player's cap radius is
-     *       on the player's island); the potential calculator is island-local
-     *       (another island's charges sit ≥256 blocks away — the one accepted
-     *       approximation).</li>
-     *   <li>spawnable chunks and their count — {@link NaturalSpawnChunks}
-     *       around the island's own players ({@code naturalSpawnChunkCounter}
-     *       restricted to this island).</li>
-     *   <li>global cap — {@link SpawnCapLanes}: this island publishes its slot
-     *       and the state is built from the SUM of every lane's slot.</li>
-     *   <li>category gating ({@code % 400} persistent categories) — island L.</li>
-     *   <li>spawning chunk list — candidate ∧ ticking chunk ∧ owned by this
-     *       island ∧ vanilla's non-spectator 128-block player test, shuffled
-     *       with the level RNG exactly like vanilla; then per chunk inhabited
-     *       time → thunder → spawnForChunk.</li>
-     *   <li>random/fluid ticks — the island's entity-ticking chunks through
-     *       vanilla {@code ServerLevel.tickChunk}.</li>
-     * </ul>
-     *
-     * <p>Serial on the coordinator: an island region is claimable only inside
-     * the unit's entity-phase window (ColorGate), and vanilla's chunk pass is
-     * sequential over the level RNG. {@code customSpawners} stay level-wide on
-     * Main. Frozen tick rate: vanilla runs no chunk pass, neither does this.
+     * Vanilla {@code ServerChunkCache.tickChunks} scoped to one island, run serially on the
+     * island coordinator (inhabited time, lane census + summed {@link SpawnCapLanes} global cap,
+     * shuffled spawning/thunder chunks, and random/fluid ticks). {@code customSpawners} stay
+     * level-wide on Main. The local cap is exact; the potential calculator sees only this island's
+     * charges, a deliberate approximation (others are at least 256 blocks away).
      */
     @Override
     public void fabrolia$tickIslandChunks(RegionizedServer rs, IslandRegistry.PIsland island,
                                           long islandTime) {
         ServerLevel lvl = this.level;
-        // 26.4 removed debug worlds and the isDebug() early return of tickChunks.
-        if (FabroliaConfig.disabled || !lvl.tickRateManager().runsNormally()) {
-            return;
-        }
+        if (FabroliaConfig.disabled || !lvl.tickRateManager().runsNormally()) return;
         long time = islandTime;
 
-        // --- this island's lane: its own cells, resolved ONCE per pass ----------
-        // The owner scan stays live so that same-topology heals are observed.
-        // Freeze its answer for this pass, including any callbacks it invokes.
-        // Ownership ⊆ cells ∪ halo (rebuild assigns the island's domain to
-        // exactly that closure). One owner lookup per own cell replaces one
-        // regionizer-map probe per ledger key / charge / candidate / player.
+        // Resolve owned cells once and freeze them for this pass, callbacks included (ownership ⊆ cells ∪ halo).
         RegionGrid grid = rs.regionizer().grid;
         var ownCells = island.naturalSpawnChunks.resolveCells(
                 new IslandRegistry.DualLongIterator(island.cells.iterator(), island.haloCells.iterator()),
                 island.cells.size() + island.haloCells.size(),
                 cell -> rs.islandOwnerOfCell(cell) == island);
         var ownCellList = ownCells.ordered();
-        java.util.function.LongPredicate laneKeys = key -> ownCells.contains(grid.keyFor(key));
+        LongPredicate laneKeys = key -> ownCells.contains(grid.keyFor(key));
 
-        // --- createState, this island's lane ---------------------------------
         NaturalSpawner.ChunkGetter laneGetter = (key, output) -> {
             if (laneKeys.test(key)) this.getFullChunk(key, output);
         };
         LocalMobCapCalculator localMobCap = new LocalMobCapCalculator(this.chunkMap);
-        ((com.axalotl.fabrolia.api.spawn.FabroliaLocalCapView) localMobCap).fabrolia$useSerialLane();
+        ((FabroliaLocalCapView) localMobCap).fabrolia$useSerialLane();
         ParallelSpawnHelper.LaneCensus census = ParallelSpawnHelper.censusIslandLane(
                 lvl, laneGetter, laneKeys, ownCellList, grid.shift, localMobCap);
 
-        var chunkMapAccess = (com.axalotl.fabrolia.common.regions.RegionTickingAccess) this.chunkMap;
+        var chunkMapAccess = (RegionTickingAccess) this.chunkMap;
         ArrayList<ServerPlayer> islandPlayers = new ArrayList<>(4);
-        it.unimi.dsi.fastutil.longs.LongArrayList playerChunks =
-                new it.unimi.dsi.fastutil.longs.LongArrayList(4);
+        LongArrayList playerChunks = new LongArrayList(4);
         chunkMapAccess.fabrolia$forEachSpawnCountedPlayer((player, chunkKey) -> {
             if (laneKeys.test(chunkKey)) {
                 islandPlayers.add(player);
@@ -1978,16 +1566,14 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
                 total[SpawnCapLanes.CHUNKS], SpawnCapLanes.counts(total),
                 census.potential(), localMobCap);
 
-        // --- vanilla tickChunks gating, on island L ----------------------------
-        boolean doMobSpawning = lvl.getGameRules().get(net.minecraft.world.level.gamerules.GameRules.SPAWN_MOBS);
-        int tickSpeed = lvl.getGameRules().get(net.minecraft.world.level.gamerules.GameRules.RANDOM_TICK_SPEED);
+        boolean doMobSpawning = lvl.getGameRules().get(GameRules.SPAWN_MOBS);
+        int tickSpeed = lvl.getGameRules().get(GameRules.RANDOM_TICK_SPEED);
         List<MobCategory> spawningCategories = doMobSpawning
                 ? NaturalSpawner.getFilteredSpawningCategories(state, this.spawnEnemies, time % 400L == 0L)
                 : List.of();
 
-        // --- collectSpawningChunks + shuffle, this island -----------------------
         ArrayList<LevelChunk> spawningChunks = new ArrayList<>(candidates.size());
-        java.util.function.LongFunction<ChunkHolder> visible = this::getVisibleChunkIfPresent;
+        LongFunction<ChunkHolder> visible = this::getVisibleChunkIfPresent;
         try (var holders = RegionalHolderLookup.forSpawn(this.chunkMap, candidates, grid, ownCells)) {
             var candidateIt = holders == null ? candidates.iterator() : null;
             for (int i = 0, n = candidates.size(); i < n; i++) {
@@ -2007,9 +1593,7 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
         }
         Util.shuffle(spawningChunks, lvl.getRandom());
 
-        // --- tickSpawningChunk per chunk ----------------------------------------
-        it.unimi.dsi.fastutil.longs.LongOpenHashSet gate =
-                fabrolia$buildSpawnGate(lvl, fabrolia$worldBorder, spawningChunks, spawningCategories);
+        LongOpenHashSet gate = fabrolia$buildSpawnGate(lvl, fabrolia$worldBorder, spawningChunks, spawningCategories);
         DistanceManager dm = this.distanceManager;
         for (int i = 0, n = spawningChunks.size(); i < n; i++) {
             LevelChunk chunk = spawningChunks.get(i);
@@ -2025,11 +1609,8 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
             });
         }
 
-        // --- forEachBlockTickingChunk → tickChunk, this island's chunks -------
-        it.unimi.dsi.fastutil.longs.LongArrayList servercoreChunks = island.servercoreRandomTickChunks;
+        LongArrayList servercoreChunks = island.servercoreRandomTickChunks;
         if (servercoreChunks != null) {
-            // ServerCore mode: Main's per-island snapshot of ITS chunk source
-            // (fabrolia$publishIslandRandomTickSnapshots); resolve live here.
             try (var holders = RegionalHolderLookup.forChunks(this.chunkMap, servercoreChunks, grid, ownCells)) {
                 for (int i = 0, n = servercoreChunks.size(); i < n; i++) {
                     long key = servercoreChunks.getLong(i);
@@ -2043,15 +1624,10 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
             }
             return;
         }
-        // Vanilla's forEachEntityTickingChunk walks one completed-wave snapshot
-        // (DistanceManagerMixin). Resolve its page once per aligned cell, but
-        // keep the native predicate, live holder resolution and tick interleaved.
-        var completedLevels =
-                ((com.axalotl.fabrolia.common.regions.CompletedSimulationView)
-                        ((DistanceManagerAccessor) dm).fabrolia$simulationChunkTracker())
-                        .fabrolia$completedLevels();
+        var completedLevels = ((CompletedSimulationView) ((DistanceManagerAccessor) dm).fabrolia$simulationChunkTracker())
+                .fabrolia$completedLevels();
         int shift = grid.shift;
-        if (com.axalotl.fabrolia.common.regions.RegionalTickingCells.tryForEach(
+        if (RegionalTickingCells.tryForEach(
                 completedLevels, ownCells, shift, key -> fabrolia$tickVanillaIslandRandomChunk(lvl, key, tickSpeed))) {
             return;
         }
@@ -2064,7 +1640,7 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
             for (int dz = 0; dz < side; dz++) {
                 for (int dx = 0; dx < side; dx++) {
                     long key = ChunkPos.pack(baseX + dx, baseZ + dz);
-                    if (!net.minecraft.server.level.ChunkLevel.isEntityTicking(entityTicking.get(key))) continue;
+                    if (!ChunkLevel.isEntityTicking(entityTicking.get(key))) continue;
                     fabrolia$tickVanillaIslandRandomChunk(lvl, key, tickSpeed);
                 }
             }

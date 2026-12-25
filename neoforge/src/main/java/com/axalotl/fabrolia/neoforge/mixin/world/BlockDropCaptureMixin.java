@@ -14,20 +14,9 @@ import org.spongepowered.asm.mixin.injection.Redirect;
 import java.util.List;
 
 /**
- * NeoForge's drop capture, per thread.
- *
- * <p>NeoForge's {@code Block.dropResources} collects the item entities that
- * {@code popResource} creates in the STATIC field {@code capturedDrops}
- * ({@code beginCapturingDrops} / {@code stopCapturingDrops}) and hands the list to
- * {@code BlockDropsEvent}. Fabrolia's dropResources monitor is per region, so two
- * regions dropping at once shared that field: the first to finish took both lists'
- * drops and the other got {@code null} (NullPointerException in
- * {@code CommonHooks.handleBlockDrops}, 2026-10-23 on leaf decay), or a drop was spawned
- * by the wrong thread. Single-threaded NeoForge captures only the drops of the
- * current dropResources call; a thread-local field keeps exactly that.
- *
- * <p>Drops are also suppressed while this thread restores block snapshots
- * ({@link BlockSnapshotCapture}), not while any thread of the level does.
+ * Keeps NeoForge's {@code Block.capturedDrops} and {@code restoringBlockSnapshots}
+ * suppression checks per-thread so concurrent regions do not steal or drop each other's
+ * captured item/XP drops ({@link BlockSnapshotCapture}).
  */
 @Mixin(Block.class)
 public abstract class BlockDropCaptureMixin {

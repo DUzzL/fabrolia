@@ -1,54 +1,29 @@
 package com.axalotl.fabrolia.common.regions;
 
 /**
- * Zero-hot-allocation provenance ledger for the clean dedicated-console
- * command root. A grant requires the complete exact 26.2 chain:
- *
- * <ol>
- *   <li>{@code MinecraftServer.tickChildren -> tickConnection} callsite,</li>
- *   <li>the matching top-level {@code DedicatedServer.tickConnection} entry,</li>
- *   <li>{@code tickConnection -> handleConsoleInputs} callsite and matching
- *       top-level method entry,</li>
- *   <li>the exact {@code handleConsoleInputs -> performPrefixedCommand} invoke.</li>
- * </ol>
- *
- * <p>Every receipt is one-shot and identity-bound. Recursive direct method
- * calls enter at depth two (or after the one-shot was consumed) and retain the
- * bounded unknown-caller path. The command token is consumed by
- * {@code CommandsMixin} before any fast path. Catches below perform mandatory
- * frame cleanup and rethrow the exact primary Throwable; nothing is retried,
- * deferred, skipped or acknowledged.</p>
- *
- * <p>A receipt nobody used is retired without an error: another mod may stop or
- * replace the call it was offered to (a command filter), which vanilla allows.</p>
+ * Zero-allocation provenance ledger for the dedicated-console command root:
+ * {@code tickChildren -> tickConnection} (callsite + top-level entry) -> {@code handleConsoleInputs}
+ * (callsite + top-level entry) -> {@code performPrefixedCommand}.
+ * Receipts are one-shot and identity-bound (recursive calls fall back to the bounded unknown-caller
+ * path); unused receipts retire silently so command-filter mods can suppress calls.
  */
 public final class ConsoleCommandFenceScope {
 
-    private static final ThreadLocal<Frame> LOCAL =
-            ThreadLocal.withInitial(Frame::new);
+    private static final ThreadLocal<Frame> LOCAL = ThreadLocal.withInitial(Frame::new);
 
-    /* Reusable, fatal-only and stackless: no Throwable stacks are captured on
-     * the per-tick root/drain path. */
-    private static final IllegalStateException NESTED_ROOT = invariant(
-            "nested exact dedicated tickConnection root");
-    private static final IllegalStateException ROOT_FRAME_CORRUPT = invariant(
-            "exact dedicated tickConnection root frame was not closed cleanly");
-    private static final IllegalStateException TICK_DEPTH_OVERFLOW = invariant(
-            "dedicated tickConnection provenance depth overflow");
-    private static final IllegalStateException NESTED_DRAIN = invariant(
-            "nested exact dedicated console-input drain");
-    private static final IllegalStateException DRAIN_FRAME_CORRUPT = invariant(
-            "exact dedicated console-input drain frame was not closed cleanly");
-    private static final IllegalStateException DRAIN_DEPTH_OVERFLOW = invariant(
-            "dedicated console-input provenance depth overflow");
-    private static final IllegalStateException NESTED_COMMAND = invariant(
-            "nested exact dedicated console command capability");
-    private static final IllegalStateException COMMAND_FRAME_CORRUPT = invariant(
-            "exact dedicated console command capability frame was replaced");
+    // Stackless fatal sentinels to avoid Throwable allocation on the per-tick path.
+    private static final IllegalStateException NESTED_ROOT = invariant("nested exact dedicated tickConnection root");
+    private static final IllegalStateException ROOT_FRAME_CORRUPT = invariant("exact dedicated tickConnection root frame was not closed cleanly");
+    private static final IllegalStateException TICK_DEPTH_OVERFLOW = invariant("dedicated tickConnection provenance depth overflow");
+    private static final IllegalStateException NESTED_DRAIN = invariant("nested exact dedicated console-input drain");
+    private static final IllegalStateException DRAIN_FRAME_CORRUPT = invariant("exact dedicated console-input drain frame was not closed cleanly");
+    private static final IllegalStateException DRAIN_DEPTH_OVERFLOW = invariant("dedicated console-input provenance depth overflow");
+    private static final IllegalStateException NESTED_COMMAND = invariant("nested exact dedicated console command capability");
+    private static final IllegalStateException COMMAND_FRAME_CORRUPT = invariant("exact dedicated console command capability frame was replaced");
 
     private ConsoleCommandFenceScope() {}
 
-    /** Exact outer callsite, after the player barrier and inside its W permit. */
+    /** Outer callsite after the player barrier, inside its W permit. */
     public static void runDedicatedTickConnection(Object server, Runnable body) {
         if (body == null) throw new NullPointerException("body");
         requirePhysicalMain("dedicated tickConnection root");
@@ -70,10 +45,8 @@ public final class ConsoleCommandFenceScope {
         finishAndRethrow(failure, closeRoot(frame, server));
     }
 
-    /** Every tickConnection entry is framed; only the entry immediately
-     * consuming the outer root offer is exact. */
-    public static void runDedicatedTickConnectionEntry(
-            Object server, Runnable body) {
+    /** Frames every {@code tickConnection} entry; only depth 1 consuming the root offer is exact. */
+    public static void runDedicatedTickConnectionEntry(Object server, Runnable body) {
         if (body == null) throw new NullPointerException("body");
         Frame frame = LOCAL.get();
         if (!frame.rootActive || frame.rootServer != server) {
@@ -102,8 +75,6 @@ public final class ConsoleCommandFenceScope {
         finishAndRethrow(failure, cleanup);
     }
 
-    /** Exact tickConnection callsite. Without the matching method-entry receipt
-     * this executes vanilla and offers no clean command capability. */
     public static void runDedicatedConsoleInputs(Object server, Runnable body) {
         if (body == null) throw new NullPointerException("body");
         Frame frame = LOCAL.get();
@@ -128,10 +99,8 @@ public final class ConsoleCommandFenceScope {
         finishAndRethrow(failure, closeDrain(frame, server));
     }
 
-    /** Frames every public handleConsoleInputs entry, so recursive direct calls
-     * cannot borrow the active exact callsite marker. */
-    public static void runDedicatedConsoleInputsEntry(
-            Object server, Runnable body) {
+    /** Frames every {@code handleConsoleInputs} entry so recursive direct calls cannot reuse the receipt. */
+    public static void runDedicatedConsoleInputsEntry(Object server, Runnable body) {
         if (body == null) throw new NullPointerException("body");
         Frame frame = LOCAL.get();
         if (!frame.drainActive || frame.drainServer != server) {
@@ -160,16 +129,12 @@ public final class ConsoleCommandFenceScope {
         finishAndRethrow(failure, cleanup);
     }
 
-    /** Whether this is vanilla's own drain of the console commands, where Main holds no lock. */
     public static boolean inDedicatedConsoleInputs(Object server) {
         return inExactDrainEntry(LOCAL.get(), server);
     }
 
-    /** Exact innermost invoke. Direct/public/player paths run unchanged; the
-     * separate authenticated RCON topology has its own provenance ledger. */
-    public static void runDedicatedConsolePrefixedCommand(
-            Object server, Object commands, Object source, Object command,
-            Runnable body) {
+    public static void runDedicatedConsolePrefixedCommand(Object server, Object commands, Object source,
+                                                          Object command, Runnable body) {
         if (body == null) throw new NullPointerException("body");
         Frame frame = LOCAL.get();
         if (!inExactDrainEntry(frame, server)) {
@@ -191,22 +156,18 @@ public final class ConsoleCommandFenceScope {
             failure = thrown;
         }
         Throwable cleanup = null;
-        if (!frame.commandActive
-                || frame.commandReceiver != commands
-                || frame.commandSource != source
-                || frame.commandText != command) {
+        if (!frame.commandActive || frame.commandReceiver != commands
+                || frame.commandSource != source || frame.commandText != command) {
             cleanup = COMMAND_FRAME_CORRUPT;
         }
         clearCommand(frame);
         finishAndRethrow(failure, cleanup);
     }
 
-    /** First operation of CommandsMixin's prefixed wrapper. */
-    public static boolean claimDedicatedConsolePrefixedCommand(
-            Object commands, Object source, Object command) {
+    /** Consumed first by {@code CommandsMixin}'s prefixed wrapper before any fast path. */
+    public static boolean claimDedicatedConsolePrefixedCommand(Object commands, Object source, Object command) {
         Frame frame = LOCAL.get();
-        if (!frame.commandActive
-                || frame.commandClaimed
+        if (!frame.commandActive || frame.commandClaimed
                 || frame.commandReceiver != commands
                 || frame.commandSource != source
                 || frame.commandText != command) {
@@ -217,15 +178,13 @@ public final class ConsoleCommandFenceScope {
     }
 
     private static boolean inExactTickEntry(Frame frame, Object server) {
-        return frame.rootActive
-                && frame.rootServer == server
+        return frame.rootActive && frame.rootServer == server
                 && frame.exactTickEntryDepth != 0
                 && frame.tickEntryDepth == frame.exactTickEntryDepth;
     }
 
     private static boolean inExactDrainEntry(Frame frame, Object server) {
-        return frame.drainActive
-                && frame.drainServer == server
+        return frame.drainActive && frame.drainServer == server
                 && frame.exactDrainEntryDepth != 0
                 && frame.drainEntryDepth == frame.exactDrainEntryDepth;
     }
@@ -234,8 +193,7 @@ public final class ConsoleCommandFenceScope {
         Throwable cleanup = null;
         if (!frame.drainActive || frame.drainServer != server) {
             cleanup = DRAIN_FRAME_CORRUPT;
-        } else if (frame.drainEntryDepth != 0
-                || frame.exactDrainEntryDepth != 0 || frame.commandActive) {
+        } else if (frame.drainEntryDepth != 0 || frame.exactDrainEntryDepth != 0 || frame.commandActive) {
             cleanup = DRAIN_FRAME_CORRUPT;
         }
         frame.drainActive = false;
@@ -251,8 +209,7 @@ public final class ConsoleCommandFenceScope {
         Throwable cleanup = null;
         if (!frame.rootActive || frame.rootServer != server) {
             cleanup = ROOT_FRAME_CORRUPT;
-        } else if (frame.tickEntryDepth != 0
-                || frame.exactTickEntryDepth != 0
+        } else if (frame.tickEntryDepth != 0 || frame.exactTickEntryDepth != 0
                 || frame.drainActive || frame.commandActive) {
             cleanup = ROOT_FRAME_CORRUPT;
         }
@@ -280,8 +237,7 @@ public final class ConsoleCommandFenceScope {
 
     private static void requirePhysicalMain(String operation) {
         var server = RegionScheduler.getServer();
-        if (server != null
-                && !RegionalPlayerEntityTicksV2.isPhysicalServerThread(server)) {
+        if (server != null && !RegionalPlayerEntityTicksV2.isPhysicalServerThread(server)) {
             throw new IllegalStateException(operation + " entered off physical Main");
         }
     }
@@ -293,8 +249,7 @@ public final class ConsoleCommandFenceScope {
             try {
                 failure.addSuppressed(cleanup);
             } catch (Throwable suppressionFailure) {
-                // Cleanup diagnostics cannot replace the exact primary; this
-                // method never returns normally with either failure present.
+                // Cleanup diagnostics cannot replace the primary failure.
             }
         }
         if (failure != null) {
@@ -326,8 +281,7 @@ public final class ConsoleCommandFenceScope {
         Object commandText;
     }
 
-    private static final class StacklessInvariantFailure
-            extends IllegalStateException {
+    private static final class StacklessInvariantFailure extends IllegalStateException {
         StacklessInvariantFailure(String message) {
             super(message);
         }

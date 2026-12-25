@@ -1,6 +1,7 @@
 package com.axalotl.fabrolia.common.regions;
 
 import java.lang.ref.WeakReference;
+import java.util.concurrent.locks.LockSupport;
 
 import net.minecraft.core.BlockPos;
 import net.minecraft.server.MinecraftServer;
@@ -16,45 +17,18 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * Optional island-unit order metadata. Real IDs and native scheduler ordering are unchanged.
- *
- * <p>Venues. Only an entity constructed by the coordinator of a running island unit, or by a
- * worker holding a member claim in that unit's joined parallel entity window, gets a record and
- * later an order ID. Allocations on physical Main (commands, the global lane, joins, routed
- * island bodies under a fence), on the flat tick pool, on chunk/IO/helper threads and on a
- * detached helper that carries only a routing region get no record: they keep the real ID and
- * consume no rank. Entities created by {@code EntityType.create} with reason LOAD on a region
- * worker are excluded the same way. A pending item reads its native ID at the movement gate
- * (nothing latched); from the first read after ranking it reads its order ID. A unit still
- * pending at the ninth item tick of one of its items fails. A rejected or expired unit uses
- * native IDs for life.
- *
- * <p>Order IDs replace the placement of ranked allocations in a slot. Native gaps without
- * an eligible record keep their width. Consecutive units of an island in one slot share
- * an anchor. Across slots an island's group carries the phase shift of its last ranked
- * allocation, so consecutive items keep their native step; an item that read its gate before
- * ranking, a failed unit or slots ranked out of order restart it. Each receipt atomically
- * preserves every decision it already made.
- *
- * <p>Scheduled ticks. The tag is transient metadata on the in-memory tick. A tick unpacked from
- * a saved chunk ({@code SavedTick.unpack}) or built directly starts untagged; it orders before
- * tagged ticks of the same phase and priority, by native sub-tick order among untagged ticks.
- * After a save and reload a build can therefore rank differently against another island in
- * the first G that runs the reloaded ticks. The four in-memory copy routes keep the tag.
- *
- * <p>Island detectors of one epoch share one input: the last one Main published before the
- * wall-slot boundary or, when an island reaches the boundary before Main, the live input at that
- * island's read, which fixes the epoch for its peers. Main never seals a future epoch itself.
- * The owner never waits. On Main's clock slots and detector epochs count game ticks: a unit of
- * tick U ranks in slot U, and its detectors read Main's input of the epoch's first tick.
- *
- * <p>Topology. A split fragment, a merge survivor and a new island rank like any island: by
- * round, then phase key. A unit admitted in the slot of its predecessors' last unit is that
- * area's next tick there and takes the round after theirs.
+ * Optional island-unit order metadata; real IDs and native scheduler ordering are unchanged.
+ * Only entities constructed by a running unit coordinator or joined parallel member (not Main,
+ * flat/IO/helper threads, or LOAD) get records and order IDs; pending items read native IDs until
+ * ranked, expire at the ninth item tick, and rejected/expired units stay native. Order IDs replace
+ * ranked allocation placement in a slot, preserving native gap widths and carrying phase shift across
+ * slots. Scheduled-tick tags are transient (reloaded ticks start untagged and order before tagged
+ * ticks of the same phase/priority; in-memory copies keep the tag). Detectors in an epoch share one
+ * sample (Main's last published input or the first island's live read); topology cuts pass slot/round floors.
  */
 public final class OrderIds {
     private static final Logger LOGGER = LoggerFactory.getLogger("fabrolia");
-    /** A constant for the JIT: with the switch off, every guarded use outside the optional mixins folds away. */
+    /** Constant for the JIT: with the switch off, guarded uses outside optional mixins fold away. */
     public static final boolean ENABLED = Boolean.parseBoolean(System.getProperty("fabrolia.orderIds", "true"));
     private static final boolean SLOT_DETECTORS =
             Boolean.parseBoolean(System.getProperty("fabrolia.orderIdSlotDetectors", "true"));
@@ -62,6 +36,7 @@ public final class OrderIds {
     static boolean slotDetectors() {
         return SLOT_DETECTORS;
     }
+
     private static final boolean TRACE = Boolean.getBoolean("fabrolia.orderIdTrace");
     public static final int HEAD = 0;
     public static final int BLOCK_TICKS = 1;
@@ -74,8 +49,7 @@ public final class OrderIds {
 
     private static final ThreadLocal<Execution> EXECUTION = ThreadLocal.withInitial(Execution::new);
 
-    /** This thread's execution state. A region worker keeps it in a plain field (the ThreadLocal probe per entity
-     *  tick source cost about 1 % of island worker time); every other thread uses {@link #EXECUTION}. */
+    /** Region workers cache this in a plain field to avoid per-entity-tick ThreadLocal lookups. */
     private static Execution execution() {
         if (Thread.currentThread() instanceof RegionWorkerThread worker) {
             Execution execution = (Execution) worker.orderExecution;
@@ -115,17 +89,15 @@ public final class OrderIds {
         private long previousSlot = -1;
         private long previousRound;
         private long sequence;
-        // The slot of the predecessors' last unit at the latest topology cut, and the round
-        // this island's next unit takes if it lands there.
+        // Predecessors' last slot at the latest topology cut, and the round taken if landing there.
         private long topologySlot = -1;
         private long topologyRound;
         private OrderIdResolver.Unit unit;
-        // On Main's clock: the game tick the unit ranks and reads detectors in, fixed at admission.
+        // On Main's clock: game tick the unit ranks and reads detectors in, fixed at admission.
         private long unitTick;
         private volatile boolean active;
         private volatile boolean parallel;
         private int phase;
-        /** Write landing state of this island. */
         final LandingGate.Island landing = new LandingGate.Island();
 
         void sealUnit(OrderIdResolver resolver) {
@@ -136,19 +108,16 @@ public final class OrderIds {
         }
 
         void enterTopology(OrderIdResolver resolver, long slot, long round) {
-            // A scheduled HOLD can retain a partial unit at this safe point.
-            // That prefix belongs to the old shape and has no further publishers.
+            // A scheduled HOLD can retain a partial unit from the old shape; seal it.
             sealUnit(resolver);
             topologySlot = slot;
             topologyRound = round;
         }
 
-        /** The earliest slot this island's next unit may take. */
         long floor() {
             return Math.max(previousSlot, topologySlot);
         }
 
-        /** The round this island's next unit takes in {@code slot}. */
         long nextRound(long slot) {
             long round = previousSlot >= 0 && slot == previousSlot ? previousRound + 1 : 0;
             return slot == topologySlot ? Math.max(round, topologyRound) : round;
@@ -166,7 +135,7 @@ public final class OrderIds {
         private final int dimension;
         private final OrderIdResolver.LevelToken token;
         private final DetectorOrderClock detector;
-        /** Last game tick whose detector inputs this level published (write landing, W4). */
+        /** Last game tick whose detector inputs this level published. */
         private volatile long publishedTick = Long.MIN_VALUE;
 
         private LevelState(int dimension, ServerLevel level, OrderIdResolver.LevelToken token) {
@@ -191,7 +160,7 @@ public final class OrderIds {
     // Covers the standard region and flat tick pools plus Main.
     private final OrderIdResolver resolver =
             new OrderIdResolver(2 * Math.max(64, Runtime.getRuntime().availableProcessors()) + 1);
-    // A surviving worker must not retain an old server's queue on shutdown.
+    // Weakly references the lane so a surviving worker does not retain a stopped server's queue.
     static final class Producer {
         private WeakReference<OrderIdResolver.Lane> lane;
         private long attemptedCut = -1;
@@ -208,10 +177,9 @@ public final class OrderIds {
         }
     }
 
-    /** An island unit that reports a retired or merged-away island to Main's slot closing. */
+    /** Island unit that reports a retired or merged-away island to Main's slot closing. */
     static final class IslandUnit extends OrderIdResolver.Unit {
-        // Cleared once the unit seals or its island is seen retired, so a receipt that
-        // outlives the island does not keep the island object alive.
+        // Cleared on seal, retirement, or failure so long-lived receipts do not retain the island.
         private volatile IslandRegistry.PIsland island;
 
         IslandUnit(long slot, int dimension, IslandRegistry.PIsland island, long sequence,
@@ -234,8 +202,6 @@ public final class OrderIds {
 
         @Override
         boolean fail() {
-            // A unit that fails unsealed (expiry, a full ring, a refused admission) is replaced
-            // on retry and never seals; its items' receipts must not keep the island alive.
             boolean failed = super.fail();
             if (failed) island = null;
             return failed;
@@ -244,18 +210,15 @@ public final class OrderIds {
 
     private final ThreadLocal<Producer> producer = ThreadLocal.withInitial(Producer::new);
     private final OrderSlotClock clock = new OrderSlotClock();
-    // The write landing gate of this server, installed while it runs.
     private final LandingGate landing = LandingGate.ENABLED
             ? new LandingGate(new LandingGate.ServerEnv(clock)) : null;
 
     public OrderIds() {
-        // Main's published tick belongs to one server: a world opened after another in the same
-        // process (an integrated server) starts from its own game time.
+        // Reset per server so an integrated server reopening a world starts from its own game time.
         MainClock.reset();
         if (landing != null) LandingGate.install(landing);
     }
-    // The tick period read at the head of processPacketsAndTick, before queued packets can
-    // run /tick rate: the period that advanced nextTickTimeNanos for this frame.
+    // Tick period read at processPacketsAndTick head before queued /tick rate packets.
     private long frameNanosPerTick;
     // Physical Main only.
     private int nextDimension;
@@ -320,10 +283,7 @@ public final class OrderIds {
     private int debugParkFrames;
     private long debugParkNanos;
 
-    /**
-     * Makes each of the next {@code frames} Main frames {@code millis} longer. Main parks inside
-     * its frame holding no claim, so islands keep their own rate while Main is slow.
-     */
+    /** Parks Main for {@code millis} per frame without holding claims, for fault injection. */
     public static void debugSlowMain(MinecraftServer server, int millis, int frames) {
         requireDebugMain(RegionalPlayerEntityTicksV2.isPhysicalServerThread(server));
         OrderIds ids = of(server);
@@ -338,7 +298,7 @@ public final class OrderIds {
     private void debugPark() {
         debugParkFrames--;
         long until = System.nanoTime() + debugParkNanos;
-        while (System.nanoTime() < until) java.util.concurrent.locks.LockSupport.parkNanos(20_000L);
+        while (System.nanoTime() < until) LockSupport.parkNanos(20_000L);
     }
 
     public void finishWallTick() {
@@ -347,11 +307,8 @@ public final class OrderIds {
     }
 
     /**
-     * The slot Main closes against at the end of its frame. On Main's clock it is Main's published tick
-     * ({@code Long.MIN_VALUE} before the first publish: nothing closes); a unit of an island that lags
-     * Main by more than two ticks takes the oldest open slot ({@code admissibleSlot}). Otherwise it is the
-     * wall slot: an island admits no slot more than two behind the wall slot it reads, so nothing closed
-     * here can still be admitted.
+     * Slot Main closes against at frame end: Main's published tick on Main's clock
+     * ({@code Long.MIN_VALUE} before first publish), otherwise the wall slot.
      */
     static long closingSlot(boolean gameTicks, long mainTick, OrderSlotClock.Frame frame, long now) {
         return gameTicks ? mainTick : frame.wallSlot(now);
@@ -361,12 +318,11 @@ public final class OrderIds {
         return ((IslandAccess) (Object) island).fabrolia$islandOrder();
     }
 
-    /** The write landing state of {@code island}. */
     static LandingGate.Island landing(IslandRegistry.PIsland island) {
         return state(island).landing;
     }
 
-    /** Write landing: the last tick whose detector sample {@code level} published (MAX without slots). */
+    /** Last tick whose detector sample {@code level} published (MAX without slot detectors). */
     static long detectorTick(ServerLevel level) {
         LevelState state = level == null ? null : ((LevelAccess) level).fabrolia$levelOrder();
         return state == null || state.detector == null ? Long.MAX_VALUE : state.publishedTick;
@@ -377,39 +333,27 @@ public final class OrderIds {
         if (state != null) state.publishedTick = tick;
     }
 
-    /**
-     * FIX11 c2 (B), called by the base function-manager mixin around its tick-tag window: the
-     * Main-resident {@code #tick} roots of this tick land as a head write. A no-op without order IDs
-     * (the gate class is not touched) or without an installed gate.
-     */
+    /** Function-manager mixin hook: Main-resident {@code #tick} roots land as a head write. */
     public static void functionTickBegins(boolean residentRoots) {
         if (ENABLED) LandingGate.functionTickBegins(residentRoots);
     }
 
-    /** FIX11 c2 (B): the function tick ended (pair of {@link #functionTickBegins}). */
     public static void functionTickEnds() {
         if (ENABLED) LandingGate.functionTickEnds();
     }
 
-    /** Order-ID mixin: the deadline of a completing unit the landing gate held or pulled keeps its phase. */
+    /** Preserves deadline phase for a completing unit held or pulled by the landing gate. */
     public static long keepLandingPhase(IslandRegistry.PIsland island, long next, long end, long tickNanos,
                                         boolean chain) {
         return LandingGate.keepPhase(state(island).landing, island.nextDeadlineNanos, next, end, tickNanos, chain);
     }
 
-    /**
-     * FIX11 c3 (A), order-ID mixin: the deadline after the unit of tick {@code completed}. With the
-     * Main clock it follows Main's tick grid ({@link MainClock#deadlineAfter}); a chained unit (a rate
-     * session) keeps {@code next}. Without it, {@link #keepLandingPhase}.
-     */
+    /** Deadline after completing {@code completed}: follows Main's grid unless chained, slower, or ahead. */
     public static long completionDeadline(IslandRegistry.PIsland island, long completed, long next, long end,
                                           long tickNanos, boolean chain) {
         if (MainClock.ENABLED && !chain) {
-            // The published tick is an upper bound, not permission to accelerate
-            // a slower island (including a slower cross-dimension pair).
             if (tickNanos > TemporalControl.globalIslandTargetNanos) return next;
-            // After a local sprint the due time on Main's grid lies as many ticks ahead as the island ran:
-            // the pacer looks at it after one period instead and restarts its clock (MainClock.restarts).
+            // After a local sprint the due time on Main's grid lies far ahead; pacer checks after one period.
             if (MainClock.ranAhead(completed)) return next;
             long kept = MainClock.deadlineAfter(completed, Long.MIN_VALUE);
             if (kept != Long.MIN_VALUE) return kept;
@@ -417,19 +361,12 @@ public final class OrderIds {
         return keepLandingPhase(island, next, end, tickNanos, chain);
     }
 
-    /**
-     * FIX11 c3 (A): islands are paced by Main's game time (no wall-clock catch-up, no missed ticks),
-     * once Main published a tick.
-     */
+    /** True once Main has published a tick and islands are paced by Main's game time. */
     public static boolean islandsOnMainClock() {
         return ENABLED && MainClock.ENABLED && MainClock.tick() != Long.MIN_VALUE;
     }
 
-    /**
-     * A HOLD retries the same logical step and keeps its unit while that unit can still rank.
-     * A unit that failed meanwhile (rejected admission, full ring, forced close at MAX_AGE) is
-     * replaced, so the retried step's constructions are not dropped into a failed unit.
-     */
+    /** A HOLD retry reuses its unit only while still PENDING; a failed unit is replaced. */
     static boolean retainedOnRetry(OrderIdResolver.Unit unit) {
         return unit != null && unit.state() == OrderIdResolver.State.PENDING;
     }
@@ -442,8 +379,7 @@ public final class OrderIds {
             var lane = ids.producer.get().get(ids.resolver);
             var unit = ids.admitIsland(island, state, level, lane, startNanos);
             if (unit.rejected) {
-                // A worker can be paused between choosing a slot and publishing its marker.
-                // Re-read the clock and the floor once. A second late attempt stays native.
+                // Retry once in case the worker paused between slot selection and admission.
                 unit = ids.admitIsland(island, state, level, lane, startNanos);
             }
             state.admitted(unit);
@@ -465,31 +401,19 @@ public final class OrderIds {
         return unit;
     }
 
-    /**
-     * The slot of an island's unit, never before {@code floor}. On Main's clock (the default) a unit takes
-     * its game tick ({@link #gameTick}) as its slot: every island's unit of one tick shares a slot at
-     * whatever wall time it runs, as every block and entity of a tick runs inside Main's tick in vanilla.
-     * The wall grid split one tick of two islands across adjacent slots whenever Main lagged its schedule:
-     * each island clamped the stale deadline to the wall slot of its own start. Islands on their own
-     * clocks keep the wall grid.
-     */
+    /** Unit slot, never before {@code floor}: game tick on Main's clock, wall grid otherwise. */
     static long islandSlot(boolean gameTicks, OrderSlotClock.Frame frame, long floor, long gameTick,
                            long deadline, long now) {
         if (gameTicks) return Math.max(floor, gameTick);
         return frame == null ? 0 : frame.islandSlot(floor, deadline, now);
     }
 
-    /**
-     * The tick a unit of {@code unitGameTime} ranks and reads detectors in on Main's clock: its own, but
-     * never past Main's published tick. An island Main does not gate (a local sprint) runs ahead of Main;
-     * its units share Main's tick in rounds, as they shared one wall slot, instead of holding slots and
-     * sealing detector epochs Main reaches only later.
-     */
+    /** Clamped to Main's published tick so ungated (sprinting) islands share Main's tick in rounds. */
     static long gameTick(long unitGameTime, long mainTick) {
         return mainTick == Long.MIN_VALUE ? unitGameTime : Math.min(unitGameTime, mainTick);
     }
 
-    /** Called under the existing topology quiesce claims, before the new owners are armed. */
+    /** Called under topology quiesce claims, before the new owners are armed. */
     public static void topologyChanged(IslandRegistry.PIsland survivor, IslandRegistry.PIsland[] others,
                                        boolean merge) {
         if (survivor == null || survivor.level == null) return;
@@ -499,7 +423,7 @@ public final class OrderIds {
         cutTopology(of(survivor.level.getServer()).resolver, state(survivor), states, merge);
     }
 
-    /** Every successor of a topology change keeps a detector flag of any predecessor (write landing, W4). */
+    /** Propagates any predecessor's daylight-detector flag to all successors. */
     static void inheritDetector(IslandState survivor, IslandState[] others) {
         long seen = survivor.landing.detectorSeen;
         for (var other : others) if (other != null) seen = Math.max(seen, other.landing.detectorSeen);
@@ -508,11 +432,7 @@ public final class OrderIds {
         for (var other : others) if (other != null) other.landing.detectorSeen = seen;
     }
 
-    /**
-     * A merge's predecessors are the survivor and the absorbed islands; a split's is the survivor,
-     * whose successors are itself and the fragments. Every successor's next unit lands no earlier
-     * than the predecessors' last slot and, there, after every round they used.
-     */
+    /** Successors land no earlier than predecessors' last slot and after all rounds used there. */
     static void cutTopology(OrderIdResolver resolver, IslandState survivor, IslandState[] others, boolean merge) {
         long floor = survivor.floor();
         if (merge) {
@@ -537,7 +457,7 @@ public final class OrderIds {
         state.parallel = false;
     }
 
-    /** Called at the existing success commit, under the unit claim, after members join. */
+    /** Called at success commit, under the unit claim, after members join. */
     public static void completeIslandUnit(IslandRegistry.PIsland island) {
         state(island).sealUnit(of(island.level.getServer()).resolver);
     }
@@ -562,8 +482,7 @@ public final class OrderIds {
         IslandState state = state(island);
         if (!state.active) return null;
         if (domain == worker.currentDomain) return island;
-        // A claimed member body is joined by the unit barrier. Detached
-        // help work is auxiliary, even when it carries a routing region.
+        // Detached help work is auxiliary even when carrying a routing region.
         return state.parallel && region != null && region.currentWorker() == worker ? island : null;
     }
 
@@ -618,8 +537,7 @@ public final class OrderIds {
     private static long sourceOrder(IslandState state) {
         if (state.phase != ENTITIES && state.phase != BLOCK_ENTITIES) return Long.MAX_VALUE;
         RegionWorkerThread worker = (RegionWorkerThread) Thread.currentThread();
-        // currentIsland already authenticated this unit. A thief may be
-        // coordinating a different island outside the joined member body.
+        // A thief may be coordinating a different island outside the joined member body.
         EpochDomain domain = worker.currentRegion == null ? worker.currentDomain : worker.currentRegion.domain;
         if (domain == null || domain.owner == null || state(domain.owner) != state) return Long.MAX_VALUE;
         return execution().source;
@@ -637,8 +555,6 @@ public final class OrderIds {
     }
 
     public static void record(Entity entity, ServerLevel level, int realId) {
-        // Main and detached helpers have no admitted island order. Their
-        // allocations stay on the native ID lane, including normal disk IO.
         var island = currentIsland(level);
         if (island == null) return;
         Execution execution = execution();
@@ -647,8 +563,7 @@ public final class OrderIds {
         var unit = state.unit;
         OrderIds ids = of(level.getServer());
         var lane = ids.producer.get().get(ids.resolver);
-        // A record that cannot rank fails its unit and leaves the item without a receipt:
-        // it uses its native ID for life, the same as a FAILED receipt, without the object.
+        // Unrankable records fail the unit and omit the receipt (native ID for life).
         if (lane == null) {
             unit.fail();
             ids.resolver.unregisteredDrop();
@@ -702,16 +617,13 @@ public final class OrderIds {
         if (clock == null || state.token.closed()) return;
         var frame = of(level.getServer()).clock.frame();
         if (frame == null) return;
-        // Stamp when the inputs are available. A long Main frame may have crossed a boundary.
         var environment = level.environmentAttributes();
         int darkness = level.getSkyDarken();
-        // With no positional layer, the sampler ignores the location and
-        // uses the same dimension/time inputs as the vanilla positional call.
+        // No positional layer (checked in LevelState): null pos matches the vanilla positional call.
         float angle = environment.getValue(EnvironmentAttributes.SUN_ANGLE, (Vec3) null, null);
         var inputs = new DetectorOrderClock.Sample(level.getDefaultClockTime(), angle, darkness);
         if (MainClock.ENABLED) {
-            // Islands read the epoch of their unit's game tick (detectorEpoch). Main publishes a tick's
-            // inputs here, before it publishes the tick to the islands (LandingGate.levelPublished).
+            // Published before LandingGate.levelPublished exposes this tick to islands.
             clock.publishGameTick(IslandClock.wallTime(level), inputs);
         } else {
             clock.publishMainFrame(frame.wallSlot(System.nanoTime()), frame.slot(), IslandClock.wallTime(level), inputs);
@@ -721,14 +633,13 @@ public final class OrderIds {
     public static long detectorEpoch(ServerLevel level) {
         if (!SLOT_DETECTORS || ((LevelAccess) level).fabrolia$levelOrder().detector == null) return -1;
         var island = currentIsland(level);
-        // Write landing: this island holds a daylight detector, so it waits for detector samples (W4).
         if (LandingGate.DETECTORS && island != null) state(island).landing.detectorSeen = island.nextDeadlineNanos;
         if (island == null) return -1;
         var detector = ((LevelAccess) level).fabrolia$levelOrder().detector;
         return detector.epochAt(detectorSlot(island));
     }
 
-    /** The tick fixed at admission: Main may publish while an island it does not gate runs its unit. */
+    /** Fixed at admission: Main may publish while an ungated island runs its unit. */
     private static long detectorSlot(IslandRegistry.PIsland island) {
         return MainClock.ENABLED ? state(island).unitTick : state(island).unit.slot;
     }

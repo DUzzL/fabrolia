@@ -1,73 +1,50 @@
 package com.axalotl.fabrolia.common.mixin.world;
 
-import com.axalotl.fabrolia.common.regions.FabroliaTickDomain;
+import com.axalotl.fabrolia.common.regions.AcceptedTickAccess;
 import com.axalotl.fabrolia.common.regions.CausalScheduledTickIndex;
+import com.axalotl.fabrolia.common.regions.FabroliaTickDomain;
 import com.axalotl.fabrolia.common.regions.ScheduledTickIslandAdmission;
+import com.axalotl.fabrolia.common.regions.TickDomains;
+import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
+import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
+import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
+import it.unimi.dsi.fastutil.ints.IntOpenHashSet;
 import net.minecraft.world.ticks.LevelChunkTicks;
 import net.minecraft.world.ticks.SavedTick;
+import net.minecraft.world.ticks.ScheduledTick;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
+import org.spongepowered.asm.mixin.injection.Group;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
+import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Supplier;
+import java.util.stream.Stream;
 
-/** Clock-domain tag storage (see {@link FabroliaTickDomain}). Volatile: the
- *  tag is written at safe points (main rebuild fence, container registration
- *  under the LevelTicks lock, shutdown collapse) and read from save/runner
- *  threads.
- *
- *  <p><b>audit15 (2026-07-27 production NPE):</b> this mixin previously also
- *  installed a packed-ticks accessor duck ({@code FabroliaPackedTicksAccess})
- *  shadowing the private {@code pendingTicks} list and {@code ticksPerPosition}
- *  dedup set so the bulk repair facility could mutate FULL-but-not-ticking
- *  containers. That was removed, deliberately and permanently:
- *
- *  <ul>
- *    <li>Vanilla's scheduler internals are NOT a stable surface across mods.
- *        Lithium ({@code mixin.world.tick_scheduler.LevelChunkTicksMixin})
- *        REPLACES them: its constructor hook derives an {@code allTicks} hash
- *        set from {@code pendingTicks} and then sets {@code ticksPerPosition}
- *        and {@code tickQueue} to null on EVERY container — reading
- *        {@code ticksPerPosition} NPEs (the production crash), and rewriting
- *        {@code pendingTicks} silently desyncs {@code allTicks} (removed
- *        entries keep blocking {@code hasScheduledTick}/dedup forever). There
- *        is no field a mixin could touch that is correct on both vanilla and
- *        Lithium.</li>
- *    <li>The PUBLIC container API ({@code getAll}/{@code schedule}/
- *        {@code hasScheduledTick}/{@code peek}/{@code poll}/{@code count}/
- *        {@code pack}/{@code unpack}) is overwritten by Lithium consistently
- *        and is the only mutation surface Fabrolia uses now. Packed
- *        (deserialized, not-yet-unpacked) state is intentionally unreachable
- *        through that API, so packed containers are never mutated.</li>
- *    <li>Vanilla and Lithium 0.27 remove in place. Lithium now iterates the
- *        live range of partially polled queues. Draining and re-enqueuing
- *        survivors here would fire spurious {@code onTickAdded} callbacks.</li>
- *    <li><b>task #41 (2026-08-01, Lithium audit part 4):</b> {@code removeIf}
- *        was not the only member classified too generously. {@code getAll} and
- *        {@code pack} are read-SHAPED and write-BEHAVING on Lithium — both
- *        route through {@code OrderedTickQueue.iterator() -> sort() ->
- *        handleCompaction()}, which reallocates the queue array and resets
- *        {@code firstIndex} under a concurrent drainer — and {@code getAll}
- *        does it LAZILY, at the caller's terminal operation, so the blanket
- *        {@code SyncAllMixin} monitor never covered it at all. {@code poll} is
- *        where Lithium's {@code updateNextTickQueue(true)} surfaces, having
- *        removed a bucket of live ticks before discovering it removed the
- *        wrong one. {@code getAll} and {@code pack} are wrapped below;
- *        {@code poll} deliberately is not (hot path, its original already holds
- *        the container monitor).</li>
- *  </ul>
+/**
+ * Clock-domain tag storage ({@link FabroliaTickDomain}) and container-API guards on {@link LevelChunkTicks}.
+ * Only the public container API is touched because Lithium replaces vanilla's internal queue/dedup fields.
+ * {@code getAll} and {@code pack} mutate (compacting on Lithium, lazily for {@code getAll}), so they run under
+ * the container monitor; {@code poll} stays unwrapped on the hot path and relies on {@code SyncAllMixin}.
  */
 @Mixin(value = LevelChunkTicks.class, priority = 2000)
 public abstract class LevelChunkTicksMixin implements FabroliaTickDomain,
-        CausalScheduledTickIndex, com.axalotl.fabrolia.common.regions.AcceptedTickAccess<Object> {
+        CausalScheduledTickIndex, AcceptedTickAccess<Object> {
 
     @Unique
     private boolean fabrolia$restoringAccepted;
 
     @Override
-    public void fabrolia$restoreAccepted(net.minecraft.world.ticks.ScheduledTick<Object> tick) {
+    public void fabrolia$restoreAccepted(ScheduledTick<Object> tick) {
         synchronized (this) {
             fabrolia$restoringAccepted = true;
             try {
@@ -78,27 +55,20 @@ public abstract class LevelChunkTicksMixin implements FabroliaTickDomain,
         }
     }
 
-    // Consume the one-call bypass at admission, BEFORE queue insertion invokes
-    // onTickAdded. Any reentrant new schedule still uses ordinary dedup.
-    @org.spongepowered.asm.mixin.injection.Group(name = "fabrolia$acceptedAdmission", min = 1, max = 1)
-    @com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation(
-            method = "schedule", at = @At(value = "INVOKE",
+    // Consume the one-call bypass before queue insertion invokes onTickAdded so reentrant schedules still dedup.
+    @Group(name = "fabrolia$acceptedAdmission", min = 1, max = 1)
+    @WrapOperation(method = "schedule", at = @At(value = "INVOKE",
             target = "Ljava/util/Set;add(Ljava/lang/Object;)Z"), require = 0)
-    private boolean fabrolia$restoreVanillaAdmission(java.util.Set<Object> set, Object tick,
-            com.llamalad7.mixinextras.injector.wrapoperation.Operation<Boolean> original) {
+    private boolean fabrolia$restoreVanillaAdmission(Set<Object> set, Object tick, Operation<Boolean> original) {
         boolean restore = fabrolia$restoringAccepted;
         fabrolia$restoringAccepted = false;
         return original.call(set, tick) | restore;
     }
 
-    @org.spongepowered.asm.mixin.injection.Group(name = "fabrolia$acceptedAdmission", min = 1, max = 1)
-    @com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation(
-            method = "schedule", at = @At(value = "INVOKE",
-            target = "Lit/unimi/dsi/fastutil/ints/IntOpenHashSet;add(I)Z", remap = false),
-            require = 0)
-    private boolean fabrolia$restoreLithiumAdmission(
-            it.unimi.dsi.fastutil.ints.IntOpenHashSet set, int tick,
-            com.llamalad7.mixinextras.injector.wrapoperation.Operation<Boolean> original) {
+    @Group(name = "fabrolia$acceptedAdmission", min = 1, max = 1)
+    @WrapOperation(method = "schedule", at = @At(value = "INVOKE",
+            target = "Lit/unimi/dsi/fastutil/ints/IntOpenHashSet;add(I)Z", remap = false), require = 0)
+    private boolean fabrolia$restoreLithiumAdmission(IntOpenHashSet set, int tick, Operation<Boolean> original) {
         boolean restore = fabrolia$restoringAccepted;
         fabrolia$restoringAccepted = false;
         return original.call(set, tick) | restore;
@@ -109,8 +79,7 @@ public abstract class LevelChunkTicksMixin implements FabroliaTickDomain,
     private volatile boolean fabrolia$mayContainPulseSensitiveTick;
 
     @Inject(method = "<init>(Ljava/util/List;)V", at = @At("RETURN"))
-    private void fabrolia$indexPackedPulseTicks(List<SavedTick<?>> pendingTicks,
-                                                CallbackInfo ci) {
+    private void fabrolia$indexPackedPulseTicks(List<SavedTick<?>> pendingTicks, CallbackInfo ci) {
         for (SavedTick<?> tick : pendingTicks) {
             if (ScheduledTickIslandAdmission.requiresPulseCoherence(tick.type())) {
                 fabrolia$markPulseSensitiveTick();
@@ -142,97 +111,53 @@ public abstract class LevelChunkTicksMixin implements FabroliaTickDomain,
         fabrolia$holdUsedUp = usedUp;
     }
 
-    // ------------------------------------------------------------------
-    // Task #41 — the two read-SHAPED but write-BEHAVING members of the
-    // container API, plus containment for Lithium's data-destroying invariant
-    // check. The wraps stay thin and delegate to TickDomains on purpose: none
-    // of the reasoning below may be true only inside a mixin environment,
-    // because that is exactly what cannot be unit-tested.
-    //
-    // WHY A WRAP AND NOT A `synchronized` KEYWORD SOMEWHERE: SynchronisePlugin's
-    // postApply runs after ALL mixins of the target are applied, so it sees this
-    // mixin's merged handlers too, and the blanket ACC_SYNCHRONIZED bit lands on
-    // them as well (they are not excluded). The bit on a WrapMethod handler is
-    // not what protects the lazy Lithium mutation, though: getAll/pack take the
-    // container monitor explicitly around the underlying call and the snapshot,
-    // reentrantly over the bit their originals carry; poll deliberately does NOT
-    // wrap, because it is a hot path and its original already holds the same
-    // monitor - see its javadoc.
-    // ------------------------------------------------------------------
-
-    /** {@code getAll()} MUTATES on Lithium, and does it lazily — after this
-     *  frame returns. Snapshot inside the monitor. See
-     *  {@link com.axalotl.fabrolia.common.regions.TickDomains#snapshotAll}. */
+    /** Snapshots {@code getAll()} inside the container monitor because Lithium compacts lazily on iteration. */
     @SuppressWarnings({"unchecked", "rawtypes"})
-    @com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod(method = "getAll")
-    private java.util.stream.Stream<net.minecraft.world.ticks.ScheduledTick<?>> fabrolia$snapshotGetAll(
-            com.llamalad7.mixinextras.injector.wrapoperation.Operation<java.util.stream.Stream<net.minecraft.world.ticks.ScheduledTick<?>>> original) {
+    @WrapMethod(method = "getAll")
+    private Stream<ScheduledTick<?>> fabrolia$snapshotGetAll(Operation<Stream<ScheduledTick<?>>> original) {
         fabrolia$assertBlanketSyncOnce();
-        java.util.function.Supplier supplier = original::call;
-        return com.axalotl.fabrolia.common.regions.TickDomains.snapshotAll(
-                (LevelChunkTicks) (Object) this, supplier);
+        Supplier supplier = original::call;
+        return TickDomains.snapshotAll((LevelChunkTicks) (Object) this, supplier);
     }
-
-    /** {@code pack()} MUTATES on Lithium (same compaction, eagerly), and chunk
-     *  serialisation calls it off the server thread under c2me. See
-     *  {@link com.axalotl.fabrolia.common.regions.TickDomains#packUnderMonitor}. */
-    @SuppressWarnings({"unchecked", "rawtypes"})
-    @com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod(method = "pack")
-    private java.util.List<net.minecraft.world.ticks.SavedTick<?>> fabrolia$packUnderMonitor(
-            long currentTick,
-            com.llamalad7.mixinextras.injector.wrapoperation.Operation<java.util.List<net.minecraft.world.ticks.SavedTick<?>>> original) {
-        fabrolia$assertBlanketSyncOnce();
-        java.util.function.Supplier supplier = () -> original.call(currentTick);
-        return com.axalotl.fabrolia.common.regions.TickDomains.packUnderMonitor(
-                (LevelChunkTicks) (Object) this, supplier);
-    }
-
-    @Unique
-    private static final java.util.concurrent.atomic.AtomicBoolean fabrolia$BLANKET_CHECKED =
-            new java.util.concurrent.atomic.AtomicBoolean();
-
-    @Unique
-    private static final java.util.List<String> fabrolia$BLANKET_METHODS =
-            java.util.List.of("schedule", "peek", "poll", "removeIf", "hasScheduledTick", "unpack");
-
-    @Unique
-    private static final org.slf4j.Logger fabrolia$LOGGER =
-            org.slf4j.LoggerFactory.getLogger("Fabrolia/TickContainer");
 
     /**
-     * One-shot loud check that {@code LevelChunkTicks} is still in the
-     * {@code SyncAllMixin} blanket set. Everything above assumes ONE monitor
-     * over the whole container API; the wraps here can only take it for the
-     * methods they cover, and {@code schedule}/{@code peek}/{@code poll}/
-     * {@code hasScheduledTick}/{@code unpack} — the other half of every
-     * invariant Lithium's cached head pointer depends on — get it from the
-     * blanket alone. Removing the {@code SyncAllMixin} entry without replacing
-     * that coverage re-arms Lithium audit §4.4/§4.5/§4.6 silently, so make it
-     * loud instead.
-     *
-     * <p>Checks the named container API ({@code fabrolia$BLANKET_METHODS}) by
-     * declared method name: 26.x runtime names are the Mojang names. A named
-     * method that is missing or lacks the bit is reported, so a blanket that
-     * vanished from only some methods is caught as well. Runs off the cold
-     * {@code getAll}/{@code pack} paths, never from {@code poll}.
+     * Runs {@code pack()} inside the container monitor because Lithium compacts eagerly and chunk saves run off-thread.
      */
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    @WrapMethod(method = "pack")
+    private List<SavedTick<?>> fabrolia$packUnderMonitor(long currentTick, Operation<List<SavedTick<?>>> original) {
+        fabrolia$assertBlanketSyncOnce();
+        Supplier supplier = () -> original.call(currentTick);
+        return TickDomains.packUnderMonitor((LevelChunkTicks) (Object) this, supplier);
+    }
+
+    @Unique
+    private static final AtomicBoolean fabrolia$BLANKET_CHECKED = new AtomicBoolean();
+
+    @Unique
+    private static final List<String> fabrolia$BLANKET_METHODS =
+            List.of("schedule", "peek", "poll", "removeIf", "hasScheduledTick", "unpack");
+
+    @Unique
+    private static final Logger fabrolia$LOGGER = LoggerFactory.getLogger("Fabrolia/TickContainer");
+
+    /** One-shot cold-path check that {@code SyncAllMixin} still synchronizes the remaining container API. */
     @Unique
     private static void fabrolia$assertBlanketSyncOnce() {
         if (fabrolia$BLANKET_CHECKED.get() || !fabrolia$BLANKET_CHECKED.compareAndSet(false, true)) {
             return;
         }
-        java.util.List<String> unguarded = new java.util.ArrayList<>();
+        List<String> unguarded = new ArrayList<>();
         for (String name : fabrolia$BLANKET_METHODS) {
             boolean found = false;
             boolean allSynchronized = true;
-            for (java.lang.reflect.Method m : LevelChunkTicks.class.getDeclaredMethods()) {
+            for (Method m : LevelChunkTicks.class.getDeclaredMethods()) {
                 int mod = m.getModifiers();
-                if (!m.getName().equals(name) || java.lang.reflect.Modifier.isStatic(mod)
-                        || m.isSynthetic() || m.isBridge()) {
+                if (!m.getName().equals(name) || Modifier.isStatic(mod) || m.isSynthetic() || m.isBridge()) {
                     continue;
                 }
                 found = true;
-                allSynchronized &= java.lang.reflect.Modifier.isSynchronized(mod);
+                allSynchronized &= Modifier.isSynchronized(mod);
             }
             if (!found || !allSynchronized) {
                 unguarded.add(name);

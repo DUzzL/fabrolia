@@ -30,11 +30,8 @@ public class ProjectileEntityMixin {
                 return original.call(projectile, serverLevel, itemStack, shootFunction);
             }
         }
-        // On a region worker, vanilla's last step (the weapon's projectile_spawned
-        // enchantment effects) runs after this monitor is released, still before
-        // the spawn returns: a run_function body that is not owner-local parks the
-        // island coordinator until fenced Main ran it (EnchantmentFunctionRouting),
-        // and a parked coordinator should hold no monitor it can do without.
+        // Run projectile_spawned enchantment effects after releasing this monitor (still before spawn returns)
+        // because non-local run_function bodies park the island coordinator on fenced main.
         Runnable[] deferred = new Runnable[1];
         T spawned = ScopedValue.where(fabrolia$deferredOnSpawned, deferred).call(() -> {
             synchronized (FabroliaLocks.tickLockOr(lock)) {
@@ -45,13 +42,10 @@ public class ProjectileEntityMixin {
         return spawned;
     }
 
-    @WrapOperation(
-            method = "spawnProjectile(Lnet/minecraft/world/entity/projectile/Projectile;Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/world/item/ItemStack;Ljava/util/function/Consumer;)Lnet/minecraft/world/entity/projectile/Projectile;",
-            at = @At(value = "INVOKE",
-                    target = "Lnet/minecraft/world/entity/projectile/Projectile;applyOnProjectileSpawned("
-                            + "Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/world/item/ItemStack;)V"),
-            require = 1,
-            allow = 1)
+    @WrapOperation(method = "spawnProjectile(Lnet/minecraft/world/entity/projectile/Projectile;Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/world/item/ItemStack;Ljava/util/function/Consumer;)Lnet/minecraft/world/entity/projectile/Projectile;",
+            at = @At(value = "INVOKE", target = "Lnet/minecraft/world/entity/projectile/Projectile;applyOnProjectileSpawned("
+                    + "Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/world/item/ItemStack;)V"),
+            require = 1, allow = 1)
     private static void fabrolia$applyOnSpawnedOutsideMonitor(Projectile projectile, ServerLevel serverLevel,
                                                              ItemStack itemStack, Operation<Void> original) {
         if (fabrolia$deferredOnSpawned.isBound()) {

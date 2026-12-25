@@ -12,41 +12,24 @@ import net.minecraft.world.level.portal.TeleportTransition;
 import net.minecraft.util.profiling.Profiler;
 import net.minecraft.world.entity.player.Player;
 
+import java.util.IdentityHashMap;
 import java.util.UUID;
 import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
 
 /**
- * JMM-visible marker for the removePlayerImmediately(CHANGED_DIMENSION)
- * lifecycle inside ServerPlayer.teleport. Region entity workers use the same
- * monitor to distinguish that temporary removal from death or logout.
+ * Monitor-synchronized marker for {@code removePlayerImmediately(CHANGED_DIMENSION)} during
+ * {@code ServerPlayer.teleport}, so region workers distinguish dimension change from death/logout.
  */
 public final class PlayerDimensionTransition {
 
-    /**
-     * Identity-keyed depth rather than a boolean marker. A mod hook can
-     * re-enter teleport for the same player while the outer transition is
-     * still inside removePlayerImmediately; the inner finally must not clear
-     * the publication that protects the outer frame.
-     *
-     * <p>The monitor is intentional. Teleports are rare, and the matching
-     * synchronized read gives region workers a JMM acquire for the lifecycle
-     * publication instead of relying on ServerPlayer's plain removal fields.
-     */
-    private static final java.util.IdentityHashMap<ServerPlayer, Integer> ACTIVE_DEPTH =
-            new java.util.IdentityHashMap<>();
+    // Identity-keyed reentrant depth; monitor also gives workers a JMM acquire over plain removal fields.
+    private static final IdentityHashMap<ServerPlayer, Integer> ACTIVE_DEPTH =
+            new IdentityHashMap<>();
 
     private PlayerDimensionTransition() {}
 
-    /**
-     * Destination lookup can load chunks and mutate the destination world.
-     * Move the complete operation to the existing listener Main FIFO before
-     * those effects. The current island body finishes normally; its handoff, not a
-     * worker waiting on Main, excludes the next player turn. A stale lifecycle
-     * capability cancels the request without touching a replacement player.
-     * The caller still installs cooldown in its owned source turn, before
-     * later block contacts can recreate the consumed portal processor.
-     */
+    /** Defer cross-dimension portal resolution and teleport to the player's fenced Main FIFO. */
     public static boolean deferPortal(
             ServerPlayer player, ServerLevel source, PortalProcessor process) {
         if (RegionalPlayerEntityTicksV2.isPhysicalServerThread(source.getServer())) {
@@ -74,13 +57,7 @@ public final class PlayerDimensionTransition {
                 })));
     }
 
-    /**
-     * First End return bypasses the portal processor and removes the player in
-     * showEndCredits. A piston can reach it after early but before the owed late
-     * listener body, so retain the entire native call behind that terminal edge.
-     * Capture authenticates the listener lifecycle, not an active player body;
-     * the owning island's block-entity phase can publish the same Main marker.
-     */
+    /** Defer first-End-return {@code showEndCredits} removal to the player's fenced Main FIFO. */
     public static boolean deferEndCredits(ServerPlayer player, Runnable credits) {
         if (RegionalPlayerEntityTicksV2.isPhysicalServerThread(player.level().getServer())) {
             return false;
@@ -105,11 +82,7 @@ public final class PlayerDimensionTransition {
         }
     }
 
-    /**
-     * Recover an exact transitioning session without racing marker exit. If
-     * the transition already ended, repeat vanilla owner resolution while
-     * holding the monitor so a new transition cannot begin inside that lookup.
-     */
+    /** Recover a transitioning player without racing exit, or fall back to vanilla lookup under the monitor. */
     public static synchronized Player resolvePlayer(
             UUID ownerUuid, Supplier<Player> vanillaLookup) {
         for (ServerPlayer player : ACTIVE_DEPTH.keySet()) {
@@ -120,12 +93,7 @@ public final class PlayerDimensionTransition {
         return vanillaLookup.get();
     }
 
-    /**
-     * Re-evaluate a failed interaction check in one order with marker
-     * enter/exit. CHANGED_DIMENSION is the only removed state repaired; a null
-     * reason is rechecked through vanilla because unsetRemoved may have won
-     * after the caller observed its false result.
-     */
+    /** Recheck a failed interaction test under the transition monitor (repairs only {@code CHANGED_DIMENSION}). */
     public static synchronized boolean recheckCanInteractWithLevel(
             ServerPlayer player, BooleanSupplier vanillaCheck) {
         if (!ACTIVE_DEPTH.containsKey(player)) {

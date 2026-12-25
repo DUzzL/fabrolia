@@ -1,8 +1,13 @@
 package com.axalotl.fabrolia.api.fastutil;
 
+import it.unimi.dsi.fastutil.ints.AbstractIntCollection;
 import it.unimi.dsi.fastutil.ints.IntCollection;
+import it.unimi.dsi.fastutil.ints.IntIterator;
 import it.unimi.dsi.fastutil.longs.AbstractLong2IntMap;
+import it.unimi.dsi.fastutil.longs.AbstractLongSet;
+import it.unimi.dsi.fastutil.longs.LongIterator;
 import it.unimi.dsi.fastutil.longs.LongSet;
+import it.unimi.dsi.fastutil.objects.AbstractObjectSet;
 import it.unimi.dsi.fastutil.objects.ObjectIterator;
 
 import java.lang.invoke.MethodHandles;
@@ -444,14 +449,14 @@ public final class Long2IntConcurrentHashMap extends AbstractLong2IntMap {
     }
 
     @Override public LongSet keySet() {
-        return new it.unimi.dsi.fastutil.longs.AbstractLongSet() {
+        return new AbstractLongSet() {
             @Override public int size() { return Long2IntConcurrentHashMap.this.size(); }
             @Override public boolean contains(long key) { return containsKey(key); }
             @Override public boolean remove(long key) { return removeExistingKey(key); }
             @Override public void clear() { Long2IntConcurrentHashMap.this.clear(); }
-            @Override public it.unimi.dsi.fastutil.longs.LongIterator iterator() {
+            @Override public LongIterator iterator() {
                 ObjectIterator<Entry> entries = long2IntEntrySet().iterator();
-                return new it.unimi.dsi.fastutil.longs.LongIterator() {
+                return new LongIterator() {
                     @Override public boolean hasNext() { return entries.hasNext(); }
                     @Override public long nextLong() { return entries.next().getLongKey(); }
                     @Override public void remove() { entries.remove(); }
@@ -461,13 +466,13 @@ public final class Long2IntConcurrentHashMap extends AbstractLong2IntMap {
     }
 
     @Override public IntCollection values() {
-        return new it.unimi.dsi.fastutil.ints.AbstractIntCollection() {
+        return new AbstractIntCollection() {
             @Override public int size() { return Long2IntConcurrentHashMap.this.size(); }
             @Override public boolean contains(int value) { return containsValue(value); }
             @Override public void clear() { Long2IntConcurrentHashMap.this.clear(); }
-            @Override public it.unimi.dsi.fastutil.ints.IntIterator iterator() {
+            @Override public IntIterator iterator() {
                 ObjectIterator<Entry> entries = long2IntEntrySet().iterator();
-                return new it.unimi.dsi.fastutil.ints.IntIterator() {
+                return new IntIterator() {
                     @Override public boolean hasNext() { return entries.hasNext(); }
                     @Override public int nextInt() { return entries.next().getIntValue(); }
                     @Override public void remove() { entries.remove(); }
@@ -502,7 +507,7 @@ public final class Long2IntConcurrentHashMap extends AbstractLong2IntMap {
         return snap;
     }
 
-    private final class SnapshotFastEntrySet extends it.unimi.dsi.fastutil.objects.AbstractObjectSet<Entry> implements FastEntrySet {
+    private final class SnapshotFastEntrySet extends AbstractObjectSet<Entry> implements FastEntrySet {
         @Override public ObjectIterator<Entry> iterator() {
             List<Entry> snap = snapshotEntries();
             return new ObjectIterator<>() {

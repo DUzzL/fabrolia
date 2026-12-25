@@ -1,28 +1,38 @@
 package com.axalotl.fabrolia.common.mixin.entity.spawn;
 
 import com.axalotl.fabrolia.api.fastutil.Long2ObjectConcurrentHashMap;
+import com.axalotl.fabrolia.api.spawn.FabroliaLocalCapView;
+import com.axalotl.fabrolia.api.spawn.FabroliaMobCountsView;
+import com.axalotl.fabrolia.common.parallelised.utils.LocalCapPackReservation;
+import com.axalotl.fabrolia.common.parallelised.utils.LocalCapSeedBridge;
 import it.unimi.dsi.fastutil.longs.Long2ObjectMap;
+import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.world.entity.MobCategory;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.LocalMobCapCalculator;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Mutable;
 import org.spongepowered.asm.mixin.Shadow;
+import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
+import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicIntegerArray;
 
 @Mixin(value = LocalMobCapCalculator.class, priority = 1100)
-public abstract class LocalMobCapCalculatorMixin implements com.axalotl.fabrolia.api.spawn.FabroliaLocalCapView {
+public abstract class LocalMobCapCalculatorMixin implements FabroliaLocalCapView {
 
     /** Capture first, then acquire atomically against the arena owner's close. */
-    @org.spongepowered.asm.mixin.Unique
+    @Unique
     private volatile NativeArena fabrolia$capArena;
 
     @Override
@@ -31,13 +41,10 @@ public abstract class LocalMobCapCalculatorMixin implements com.axalotl.fabrolia
     }
 
     /** Set once, before first use, by the island lane that owns this calculator. */
-    @org.spongepowered.asm.mixin.Unique
+    @Unique
     private boolean fabrolia$serial;
 
-    /** An island lane's calculator lives and dies inside one coordinator's
-     *  sequential chunk pass, the exact setting vanilla's plain maps are
-     *  correct in: the concurrent swap below exists only for Main's parallel
-     *  lane and would make every near-player lookup box and probe a CHM. */
+    /** Island lanes run a sequential chunk pass and can use plain maps instead of concurrent ones. */
     @Override
     public void fabrolia$useSerialLane() {
         if (this.fabrolia$capArena != null || !this.playerMobCounts.isEmpty()
@@ -45,8 +52,8 @@ public abstract class LocalMobCapCalculatorMixin implements com.axalotl.fabrolia
             throw new IllegalStateException(
                     "serial local-cap lane requires a fresh calculator without an arena");
         }
-        this.playerMobCounts = new java.util.HashMap<>();
-        this.playersNearChunk = new it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<>();
+        this.playerMobCounts = new HashMap<>();
+        this.playersNearChunk = new Long2ObjectOpenHashMap<>();
         this.fabrolia$serial = true;
     }
 
@@ -56,13 +63,12 @@ public abstract class LocalMobCapCalculatorMixin implements com.axalotl.fabrolia
     }
 
     @Inject(method = "canSpawn", at = @At("HEAD"), cancellable = true)
-    private void fabrolia$rustCanSpawn(net.minecraft.world.entity.MobCategory category, ChunkPos pos,
-                                    CallbackInfoReturnable<Boolean> cir) {
+    private void fabrolia$rustCanSpawn(MobCategory category, ChunkPos pos,
+                                       CallbackInfoReturnable<Boolean> cir) {
         NativeArena arena = this.fabrolia$capArena;
         if (arena == null || !arena.tryAcquire()) return;
         Throwable failure = null;
         try {
-            // vanilla canSpawn — ∃ near non-spectator player with room.
             int r = arena.canSpawn(category.ordinal(), pos.x(), pos.z());
             if (r < 0) {
                 throw new IllegalStateException("native local-cap canSpawn failed");
@@ -76,14 +82,11 @@ public abstract class LocalMobCapCalculatorMixin implements com.axalotl.fabrolia
         }
     }
 
-    /** Statics live in {@link com.axalotl.fabrolia.common.parallelised.utils.LocalCapSeedBridge} —
-     *  a static initializer in THIS mixin silently broke the target's instance
-     *  {@code @Unique} field init (2026-07-21 crash). Do not
-     *  add initialized static fields here. */
-    /** Runs of equal (chunk, category) entries collapse into one weighted
-     *  seed step: the incremental census emits its entries grouped that way,
-     *  so Main replays one real {@code addMob} per occupied chunk and category
-     *  instead of one per mob. */
+    /**
+     * Collapses runs of equal (chunk, category) census entries into one weighted seed step.
+     * Keep statics in {@link LocalCapSeedBridge}: adding initialized static fields to this mixin
+     * breaks target instance {@code @Unique} initialization.
+     */
     @Override
     public void fabrolia$seedJavaShadow(long[] chunks, int[] cats, int n) {
         int i = 0;
@@ -100,9 +103,8 @@ public abstract class LocalMobCapCalculatorMixin implements com.axalotl.fabrolia
     }
 
     @Inject(method = "addMob", at = @At("HEAD"), cancellable = true)
-    private void fabrolia$rustAddMob(ChunkPos pos, net.minecraft.world.entity.MobCategory category,
-                                  CallbackInfo ci) {
-        if (com.axalotl.fabrolia.common.parallelised.utils.LocalCapSeedBridge.SEED_BYPASS.get() != null) return;
+    private void fabrolia$rustAddMob(ChunkPos pos, MobCategory category, CallbackInfo ci) {
+        if (LocalCapSeedBridge.SEED_BYPASS.get() != null) return;
         NativeArena arena = this.fabrolia$capArena;
         if (arena == null || !arena.tryAcquire()) return;
         Throwable failure = null;
@@ -120,37 +122,26 @@ public abstract class LocalMobCapCalculatorMixin implements com.axalotl.fabrolia
     @Shadow
     protected abstract List<ServerPlayer> getPlayersNear(ChunkPos pos);
 
-    /** Count-weighted Java-map seed (task #21): {@code count} addMob calls
-     *  collapsed to ONE real call through the installed addMob, whose touched
-     *  counts get the other {@code count - 1} copies. Java maps only — the
-     *  native arena has its own bulk seed at build.
-     *
-     *  <p>The real call matters (2026-10-24 tunnel-bore review): the seed used
-     *  to pick players with vanilla {@code getPlayersNear} while approval and
-     *  post-spawn {@code addMob} run the installed rule (VMP overwrites both
-     *  with its area index). Any disagreement between the two rules leaves a
-     *  near player without counts, and vanilla {@code canSpawn} treats a player
-     *  without counts as "under cap". Seeding through the same addMob makes
-     *  every rule — vanilla, VMP, or another mod — agree with itself. */
+    /**
+     * Count-weighted Java-map seed: runs one real {@code addMob} so any mod overwrite (e.g. VMP)
+     * picks the exact same players as approval, then adds the remaining {@code count - 1} copies.
+     */
     @Override
     public void fabrolia$addMobs(long packedChunk, int categoryOrdinal, int count) {
         if (count <= 0) {
             return;
         }
         ChunkPos pos = new ChunkPos(ChunkPos.getX(packedChunk), ChunkPos.getZ(packedChunk));
-        net.minecraft.world.entity.MobCategory cat =
-                com.axalotl.fabrolia.common.parallelised.utils.LocalCapSeedBridge
-                        .CATS[categoryOrdinal];
-        java.util.ArrayList<LocalMobCapCalculator.MobCounts> touched =
-                com.axalotl.fabrolia.common.parallelised.utils.LocalCapSeedBridge.beginSeedRecording();
+        MobCategory cat = LocalCapSeedBridge.CATS[categoryOrdinal];
+        ArrayList<LocalMobCapCalculator.MobCounts> touched = LocalCapSeedBridge.beginSeedRecording();
         try {
             ((LocalMobCapCalculator) (Object) this).addMob(pos, cat);
         } finally {
-            com.axalotl.fabrolia.common.parallelised.utils.LocalCapSeedBridge.endSeedRecording();
+            LocalCapSeedBridge.endSeedRecording();
         }
         try {
             for (int i = 0, n = touched.size(); i < n; i++) {
-                ((com.axalotl.fabrolia.api.spawn.FabroliaMobCountsView) (Object) touched.get(i))
+                ((FabroliaMobCountsView) (Object) touched.get(i))
                         .fabrolia$addCopies(categoryOrdinal, count - 1);
             }
         } finally {
@@ -158,14 +149,10 @@ public abstract class LocalMobCapCalculatorMixin implements com.axalotl.fabrolia
         }
     }
 
-    /** Chunk-pass approval fused with an atomic pack reservation (task #32
-     *  endgame — replaces the per-candidate recheck that starved farms at the
-     *  cap; algorithm + bound argument in {@link
-     *  com.axalotl.fabrolia.common.parallelised.utils.LocalCapPackReservation}).
-     *
-     *  <p>An open arena uses its creating provider; closed arenas use the Java
-     *  shadow. Arenas are built only when the provider supports reservations.
-     *  Errors after provider entry remain fatal, never a Java fallback. */
+    /**
+     * Fused chunk-pass approval and atomic pack reservation ({@link LocalCapPackReservation}).
+     * Uses the open native arena if present, otherwise the Java shadow; post-entry arena errors are fatal.
+     */
     @Override
     public int fabrolia$tryReservePack(long packedChunk, int categoryOrdinal, int pack) {
         NativeArena arena = this.fabrolia$capArena;
@@ -175,7 +162,7 @@ public abstract class LocalMobCapCalculatorMixin implements com.axalotl.fabrolia
                 int r = arena.tryReservePack(categoryOrdinal,
                         ChunkPos.getX(packedChunk), ChunkPos.getZ(packedChunk), pack);
                 if (r > 0) {
-                    return pack | com.axalotl.fabrolia.api.spawn.FabroliaLocalCapView.FABROLIA_NATIVE_RESERVATION;
+                    return pack | FABROLIA_NATIVE_RESERVATION;
                 }
                 if (r == 0) return 0;
                 throw new IllegalStateException("native local-cap reservation failed");
@@ -186,33 +173,29 @@ public abstract class LocalMobCapCalculatorMixin implements com.axalotl.fabrolia
                 arena.release(failure);
             }
         }
-        java.util.List<ServerPlayer> players = this.getPlayersNear(
+        List<ServerPlayer> players = this.getPlayersNear(
                 new ChunkPos(ChunkPos.getX(packedChunk), ChunkPos.getZ(packedChunk)));
         int n = players.size();
         if (n == 0) {
-            return 0; // vanilla canSpawn: no near player → false
+            return 0; // vanilla canSpawn: no near player -> false
         }
-        java.util.concurrent.atomic.AtomicIntegerArray[] scratch =
-                com.axalotl.fabrolia.common.parallelised.utils.LocalCapSeedBridge.reserveScratch(n);
+        AtomicIntegerArray[] scratch = LocalCapSeedBridge.reserveScratch(n);
         for (int i = 0; i < n; i++) {
             LocalMobCapCalculator.MobCounts mc = this.playerMobCounts
                     .computeIfAbsent(players.get(i), k -> new LocalMobCapCalculator.MobCounts());
-            scratch[i] = ((com.axalotl.fabrolia.api.spawn.FabroliaMobCountsView) (Object) mc)
-                    .fabrolia$countsArray();
+            scratch[i] = ((FabroliaMobCountsView) (Object) mc).fabrolia$countsArray();
         }
-        int cap = com.axalotl.fabrolia.common.parallelised.utils.LocalCapSeedBridge
-                .CATS[categoryOrdinal].getMaxInstancesPerChunk();
-        return com.axalotl.fabrolia.common.parallelised.utils.LocalCapPackReservation
-                .tryReserve(scratch, n, categoryOrdinal, cap, pack) ? pack : 0;
+        int cap = LocalCapSeedBridge.CATS[categoryOrdinal].getMaxInstancesPerChunk();
+        return LocalCapPackReservation.tryReserve(scratch, n, categoryOrdinal, cap, pack) ? pack : 0;
     }
 
     @Override
     public void fabrolia$releasePack(long packedChunk, int categoryOrdinal, int token) {
-        int pack = token & ~com.axalotl.fabrolia.api.spawn.FabroliaLocalCapView.FABROLIA_NATIVE_RESERVATION;
+        int pack = token & ~FABROLIA_NATIVE_RESERVATION;
         if (pack <= 0) {
             return;
         }
-        if ((token & com.axalotl.fabrolia.api.spawn.FabroliaLocalCapView.FABROLIA_NATIVE_RESERVATION) != 0) {
+        if ((token & FABROLIA_NATIVE_RESERVATION) != 0) {
             NativeArena arena = this.fabrolia$capArena;
             // Retired native reservations must never be released into Java counts.
             if (arena == null || !arena.tryAcquire()) return;
@@ -228,24 +211,21 @@ public abstract class LocalMobCapCalculatorMixin implements com.axalotl.fabrolia
             }
             return;
         }
-        java.util.List<ServerPlayer> players = this.getPlayersNear(
+        List<ServerPlayer> players = this.getPlayersNear(
                 new ChunkPos(ChunkPos.getX(packedChunk), ChunkPos.getZ(packedChunk)));
         int n = players.size();
         if (n == 0) {
             return;
         }
-        java.util.concurrent.atomic.AtomicIntegerArray[] scratch =
-                com.axalotl.fabrolia.common.parallelised.utils.LocalCapSeedBridge.reserveScratch(n);
+        AtomicIntegerArray[] scratch = LocalCapSeedBridge.reserveScratch(n);
         int m = 0;
         for (int i = 0; i < n; i++) {
             LocalMobCapCalculator.MobCounts mc = this.playerMobCounts.get(players.get(i));
             if (mc != null) {
-                scratch[m++] = ((com.axalotl.fabrolia.api.spawn.FabroliaMobCountsView) (Object) mc)
-                        .fabrolia$countsArray();
+                scratch[m++] = ((FabroliaMobCountsView) (Object) mc).fabrolia$countsArray();
             }
         }
-        com.axalotl.fabrolia.common.parallelised.utils.LocalCapPackReservation
-                .release(scratch, m, categoryOrdinal, pack);
+        LocalCapPackReservation.release(scratch, m, categoryOrdinal, pack);
     }
 
     @Mutable

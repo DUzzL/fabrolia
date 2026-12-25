@@ -27,29 +27,15 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.LongConsumer;
 
 /**
- * Code of other mods that Main runs between its own steps: a listener of a server or level tick, a task given to the
- * server, the handler of a mod's packet, a mod's spawner or ticking object.
+ * Windows around third-party mod code running on Main (tick listeners, server tasks, mod packets,
+ * spawners, ticking objects) so it does not race with running islands.
  *
- * <p>In vanilla nothing else runs meanwhile. Here the islands do. Without a claim, an item that a magnet takes at the
- * end of the server tick could go to a player of a running island in the same moment, so that both had it, and a block
- * that such code sets could break the counters of a chunk section that the island is changing. So Main opens a window
- * around each piece of code, and in it the code owns what it works on:
- *
- * <ul>
- * <li>Code that only reads the world runs beside the islands and never waits for one.</li>
- * <li>The first change marks a piece of code. From then on its windows take the island of whatever it reads or changes
- * and hold it to the end of the window, so that nothing happens between its look and its change. Code that runs every
- * tick takes the islands of its last places before it starts.</li>
- * <li>For the very first change the look is already over. A block still waits for its island, because two threads must
- * never write one chunk section. An entity, item or container takes its island only if that is free: waiting would
- * only make the time since the look longer. If it was not free, the code can also take the change back without a wait:
- * an item transfer that fails restores the stack it has seen before.</li>
- * </ul>
- *
- * <p>The cost is Main's wait for the islands that such code works on. It is small while their ticks end within
- * Main's own tick time, because only the overlap of the two is lost.
- *
- * <p>All state belongs to Main. Hooks sit in vanilla's hot methods, so they ask {@link #open} first.
+ * <p>Read-only code runs concurrently without waiting. The first mutation marks a source so subsequent
+ * windows claim the islands of everything it reads or mutates (and recurring sources pre-claim recently
+ * mutated cells). On the first mutation itself, block writes wait for the owning island because two
+ * threads must never mutate one chunk section, while entity, item, and container mutations only claim
+ * if uncontended because the read already happened and waiting only widens the window. All state
+ * belongs to Main; hot hooks check {@link #open()} first.
  */
 public final class ForeignMainWork {
 
@@ -142,8 +128,6 @@ public final class ForeignMainWork {
             return unowned != null && (unowned == what || unowned instanceof BlockPos && unowned.equals(what));
         }
     }
-
-    // ---- Where the code of other mods starts and ends ----
 
     public static boolean isForeign(Class<?> type) {
         return BY_CLASS.get(type) != VANILLA;
@@ -272,8 +256,6 @@ public final class ForeignMainWork {
         return failure;
     }
 
-    // ---- What the code changes ----
-
     /** Whether any window is open: the cheap question of the hooks. */
     public static boolean open() {
         return current != null;
@@ -338,8 +320,6 @@ public final class ForeignMainWork {
         }
     }
 
-    // ---- What the code reads: only known code takes an island for it ----
-
     public static void readsEntities(Level level, AABB box) {
         Window window = window();
         if (window == null || !window.source.changes || !(level instanceof ServerLevel serverLevel)) return;
@@ -388,8 +368,6 @@ public final class ForeignMainWork {
         long cell = ((RegionKeyed) entity).fabrolia$getRegionKey();
         if (cell != RegionKeyed.NO_REGION) claim(window, level, cell, !window.isUnowned(entity));
     }
-
-    // ---- The islands of a window ----
 
     /** The open window of foreign code on this thread, or null. */
     private static Window window() {

@@ -1,16 +1,24 @@
 package com.axalotl.fabrolia.api.fastutil;
 
 import it.unimi.dsi.fastutil.SafeMath;
+import it.unimi.dsi.fastutil.bytes.AbstractByteCollection;
 import it.unimi.dsi.fastutil.bytes.ByteCollection;
+import it.unimi.dsi.fastutil.bytes.ByteIterator;
 import it.unimi.dsi.fastutil.longs.AbstractLong2ByteMap;
 import it.unimi.dsi.fastutil.longs.Long2IntMap;
 import it.unimi.dsi.fastutil.longs.LongSet;
+import it.unimi.dsi.fastutil.objects.AbstractObjectSet;
 import it.unimi.dsi.fastutil.objects.ObjectIterator;
 import it.unimi.dsi.fastutil.objects.ObjectSet;
 
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.function.BiFunction;
+import java.util.function.LongFunction;
+import java.util.function.LongToIntFunction;
 
 public final class Long2ByteConcurrentHashMap extends AbstractLong2ByteMap {
 
@@ -46,9 +54,9 @@ public final class Long2ByteConcurrentHashMap extends AbstractLong2ByteMap {
         return (byte) res;
     }
 
-    @Override public byte computeIfAbsent(long key, java.util.function.LongToIntFunction mappingFunction) {
+    @Override public byte computeIfAbsent(long key, LongToIntFunction mappingFunction) {
         Objects.requireNonNull(mappingFunction);
-        return (byte) delegate.computeIfAbsent(key, (java.util.function.LongFunction<Integer>)
+        return (byte) delegate.computeIfAbsent(key, (LongFunction<Integer>)
                 k -> (int) SafeMath.safeIntToByte(mappingFunction.applyAsInt(k)));
     }
 
@@ -60,7 +68,7 @@ public final class Long2ByteConcurrentHashMap extends AbstractLong2ByteMap {
         });
     }
 
-    @Override public byte merge(long key, byte value, java.util.function.BiFunction<? super Byte, ? super Byte, ? extends Byte> remappingFunction) {
+    @Override public byte merge(long key, byte value, BiFunction<? super Byte, ? super Byte, ? extends Byte> remappingFunction) {
         Objects.requireNonNull(remappingFunction);
         return (byte) delegate.merge(key, (int) value, (old, incoming) -> {
             Byte merged = remappingFunction.apply(old.byteValue(), incoming.byteValue());
@@ -81,13 +89,13 @@ public final class Long2ByteConcurrentHashMap extends AbstractLong2ByteMap {
     @Override public LongSet keySet() { return delegate.keySet(); }
 
     @Override public ByteCollection values() {
-        return new it.unimi.dsi.fastutil.bytes.AbstractByteCollection() {
+        return new AbstractByteCollection() {
             @Override public int size() { return delegate.size(); }
             @Override public boolean contains(byte value) { return delegate.containsValue(value); }
             @Override public void clear() { delegate.clear(); }
-            @Override public it.unimi.dsi.fastutil.bytes.ByteIterator iterator() {
+            @Override public ByteIterator iterator() {
                 var entries = long2ByteEntrySet().iterator();
-                return new it.unimi.dsi.fastutil.bytes.ByteIterator() {
+                return new ByteIterator() {
                     @Override public boolean hasNext() { return entries.hasNext(); }
                     @Override public byte nextByte() { return entries.next().getByteValue(); }
                     @Override public void remove() { entries.remove(); }
@@ -98,7 +106,7 @@ public final class Long2ByteConcurrentHashMap extends AbstractLong2ByteMap {
 
     @Override public ObjectSet<Entry> long2ByteEntrySet() { return new EntrySetView(); }
 
-    private final class EntrySetView extends it.unimi.dsi.fastutil.objects.AbstractObjectSet<Entry> {
+    private final class EntrySetView extends AbstractObjectSet<Entry> {
         @Override public ObjectIterator<Entry> iterator() {
             ObjectIterator<Long2IntMap.Entry> it = delegate.long2IntEntrySet().iterator();
             return new ObjectIterator<>() {
@@ -128,12 +136,12 @@ public final class Long2ByteConcurrentHashMap extends AbstractLong2ByteMap {
             return Long2ByteConcurrentHashMap.this.remove(e.getLongKey(), e.getByteValue());
         }
         @Override public boolean add(Entry e) { put(e.getLongKey(), e.getByteValue()); return true; }
-        @Override public Object[] toArray() { java.util.List<Entry> list = new java.util.ArrayList<>(size()); for (Entry e : this) list.add(e); return list.toArray(); }
-        @Override public <T> T[] toArray(T[] a) { java.util.List<Entry> list = new java.util.ArrayList<>(size()); for (Entry e : this) list.add(e); return list.toArray(a); }
-        @Override public boolean containsAll(java.util.Collection<?> c) { for (Object o : c) if (!contains(o)) return false; return true; }
-        @Override public boolean addAll(java.util.Collection<? extends Entry> c) { boolean m = false; for (Entry e : c) m |= add(e); return m; }
-        @Override public boolean removeAll(java.util.Collection<?> c) { boolean m = false; for (Object o : c) m |= remove(o); return m; }
-        @Override public boolean retainAll(java.util.Collection<?> c) { boolean m = false; for (Entry e : this) if (!c.contains(e)) m |= remove(e); return m; }
+        @Override public Object[] toArray() { List<Entry> list = new ArrayList<>(size()); for (Entry e : this) list.add(e); return list.toArray(); }
+        @Override public <T> T[] toArray(T[] a) { List<Entry> list = new ArrayList<>(size()); for (Entry e : this) list.add(e); return list.toArray(a); }
+        @Override public boolean containsAll(Collection<?> c) { for (Object o : c) if (!contains(o)) return false; return true; }
+        @Override public boolean addAll(Collection<? extends Entry> c) { boolean m = false; for (Entry e : c) m |= add(e); return m; }
+        @Override public boolean removeAll(Collection<?> c) { boolean m = false; for (Object o : c) m |= remove(o); return m; }
+        @Override public boolean retainAll(Collection<?> c) { boolean m = false; for (Entry e : this) if (!c.contains(e)) m |= remove(e); return m; }
     }
 
     private final class BasicEntry extends AbstractLong2ByteMap.BasicEntry {

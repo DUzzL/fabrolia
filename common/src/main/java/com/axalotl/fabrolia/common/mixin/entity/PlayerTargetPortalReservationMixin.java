@@ -10,12 +10,7 @@ import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.phys.Vec3;
 import org.spongepowered.asm.mixin.Mixin;
 
-/**
- * In vanilla an entity that went through a Nether portal has left the level, so a click after it
- * finds nothing. Here it stays until its transfer runs, and a click still reached it: a bucket took
- * the axolotl (shears made a cow of the mooshroom), its removal was refused, and the same mob
- * arrived in the other dimension as well.
- */
+/** Ignore player interact, attack, and touch against portal-pending entities that have logically left the level. */
 @Mixin(Player.class)
 public abstract class PlayerTargetPortalReservationMixin {
     @WrapMethod(method = "interactOn")
