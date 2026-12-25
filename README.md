@@ -123,7 +123,7 @@ None are needed. These change behaviour for testing or diagnosis:
 | `-Dfabrolia.landing=false` | Turns write landing off: islands keep their own clocks on the wall-time grid. |
 | `-Dfabrolia.orderIds=false` | Omits item order IDs, their hooks and their debug commands. |
 | `-Dfabrolia.orderIdSlotDetectors=false` | All daylight detectors use the wall-epoch gate. |
-| `-Dfabrolia.debugCommands=true` | Adds test commands under `/fabrolia regions debug`: `wedgemain <ms>` stalls the server thread once, `slowmain <ms> <frames>` slows its next frames (needs order IDs), `softcutlate` reproduces a player edge case. |
+| `-Dfabrolia.debugCommands=true` | Adds test commands under `/fabrolia regions debug`: `wedgemain <ms>` stalls the server thread once, `slowmain <ms> <frames>` slows its next frames (needs order IDs), `softcutlate <player> [mode]` reproduces a player edge case. |
 
 ### Item order IDs and write landing
 
@@ -190,8 +190,9 @@ Main's inputs of the tick with world time divisible by 20, as in vanilla. An
 island reads them in its own unit of that tick, also while it runs behind Main.
 Inside the boundary tick, work of different islands does not run in vanilla's
 order. An island that misses a boundary refreshes on its next unit. Detectors
-outside island units, dimensions with positional sun angles and islands without
-a retained boundary sample use the wall-epoch gate. With
+outside island units and in dimensions with positional sun angles use the
+wall-epoch gate. An island more than eight boundaries behind Main keeps its own
+boundaries, but reads the live input there. With
 `-Dfabrolia.landing=false` islands keep their own clocks and the boundary is a
 20-slot boundary of the wall-time grid: the slot after Main's frame with world
 time divisible by 20, one slot after the wall-epoch gate, so that a clock a
@@ -252,10 +253,9 @@ their ID gap from 1 to 2. Measured rates are in the release notes.
    ID; there is no single ID sequence across islands. A circuit that compares
    IDs of items from two islands can see a gap that differs from vanilla's and
    from the native one, because each island's IDs are corrected on their own.
-   Block events run per island as well: in vanilla the first block events of
-   the whole dimension run before those that they cause, so a tick scheduled
-   by a chained piston on one island can rank before one scheduled by a first
-   piston on another.
+   Block events run per island as well: their waves rank across islands (first
+   block events before those that they cause, as in vanilla), but block events
+   of one wave on two islands have no common order.
    Gaps between items of one island follow vanilla's step, within the limits
    of 5 and one exception: when another island's unit of the previous slot
    (an island one tick behind) is still allocating
