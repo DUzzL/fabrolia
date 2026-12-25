@@ -525,6 +525,18 @@ public abstract class EntityMixin implements ParallelProcessor.TickGuard, Region
         return removed;
     }
 
+    /**
+     * The end of the tick in which a leashed mob enters a Nether portal. In vanilla the mob has left with its leash by
+     * then, and the leash holds again if the player follows within five seconds. Here it still has it while its
+     * transfer waits, and it counts as removed: the leash broke, and the lead fell into the portal.
+     */
+    @com.llamalad7.mixinextras.injector.v2.WrapWithCondition(method = "baseTick",
+            at = @At(value = "INVOKE", target = "Lnet/minecraft/world/entity/Leashable;tickLeash("
+                    + "Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/world/entity/Entity;)V"))
+    private boolean fabrolia$departedMobTakesItsLeashAlong(ServerLevel level, Entity mob) {
+        return !fabrolia$portalPending;
+    }
+
     @WrapMethod(method = "removeVehicle()V")
     private void removeVehicle(Operation<Void> original) {
         Entity self = (Entity) (Object) this;

@@ -4,6 +4,7 @@ import com.axalotl.fabrolia.api.utils.SyncItemPickup.PortalReservation;
 import com.axalotl.fabrolia.common.mixin.entity.ArrowPortalReservationMixin;
 import com.axalotl.fabrolia.common.mixin.entity.ContainerVehiclePortalReservationMixin;
 import com.axalotl.fabrolia.common.mixin.entity.HitPortalReservationMixin;
+import com.axalotl.fabrolia.common.mixin.entity.LeashPortalReservationMixin;
 import com.axalotl.fabrolia.common.mixin.entity.LivingDamageOverridePortalReservationMixin;
 import com.axalotl.fabrolia.common.mixin.entity.LivingPortalReservationMixin;
 import com.axalotl.fabrolia.common.mixin.entity.MobConversionPortalReservationMixin;
@@ -17,6 +18,7 @@ import net.minecraft.world.damagesource.DamageSource;
 import net.minecraft.world.entity.ConversionParams;
 import net.minecraft.world.entity.EntitySpawnReason;
 import net.minecraft.world.entity.EntityType;
+import net.minecraft.world.entity.Leashable;
 import net.minecraft.world.item.Item;
 import org.junit.jupiter.api.Test;
 
@@ -203,6 +205,50 @@ class PortalDestructiveEntryTest {
         }
     }
 
+    /** A click on a fence could tie a mob there that had already gone. */
+    @Test
+    @SuppressWarnings("unchecked")
+    void aPendingMobIsNotFoundByItsLeash() throws Exception {
+        Leashed source = new Leashed();
+        Method search = method(LeashPortalReservationMixin.class, "fabrolia$departedMobIsNotFound",
+                java.util.function.Predicate.class);
+        var mine = (java.util.function.Predicate<Leashable>) search.invoke(null,
+                (java.util.function.Predicate<Leashable>) mob -> true);
+        assertFalse(mine.test(source));
+        source.pending = false;
+        assertTrue(mine.test(source));
+        var other = (java.util.function.Predicate<Leashable>) search.invoke(null,
+                (java.util.function.Predicate<Leashable>) mob -> false);
+        assertFalse(other.test(source));
+        assertTrue(TestSources.resourceOrThrow("fabrolia.common.mixins.json")
+                .contains("\"entity.LeashPortalReservationMixin\""));
+
+        // Fence, knot, shears and a sneaking click all come through the wrapped search.
+        var leash = com.axalotl.fabrolia.common.testsupport.TestAsm.readClass("net/minecraft/world/entity/Leashable");
+        assertEquals(List.of("(Lnet/minecraft/world/level/Level;Lnet/minecraft/world/phys/Vec3;"
+                        + "Ljava/util/function/Predicate;)Ljava/util/List;"),
+                leash.methods.stream().filter(m -> java.util.stream.StreamSupport
+                        .stream(m.instructions.spliterator(), false)
+                        .anyMatch(i -> i instanceof org.objectweb.asm.tree.MethodInsnNode call
+                                && call.name.equals("getEntitiesOfClass"))).map(m -> m.desc).toList());
+    }
+
+    /** The leash broke in the tick of the crossing; in vanilla it holds again when the player follows. */
+    @Test
+    void theTickOfTheCrossingLeavesTheLeashAlone() throws Exception {
+        String entity = TestSources.commonSource("mixin/entity/EntityMixin.java");
+        int hook = entity.indexOf("fabrolia$departedMobTakesItsLeashAlong(ServerLevel level, Entity mob)");
+        assertTrue(hook > 0 && entity.startsWith("return !fabrolia$portalPending;", entity.indexOf("return ", hook)));
+        assertTrue(entity.lastIndexOf("Lnet/minecraft/world/entity/Leashable;tickLeash(", hook) > 0);
+
+        // Vanilla ticks a leash in one place, and it breaks one whose mob counts as removed.
+        var base = com.axalotl.fabrolia.common.testsupport.TestAsm.readClass("net/minecraft/world/entity/Entity");
+        assertEquals(List.of("baseTick"), base.methods.stream().filter(m -> java.util.stream.StreamSupport
+                .stream(m.instructions.spliterator(), false)
+                .anyMatch(i -> i instanceof org.objectweb.asm.tree.MethodInsnNode call
+                        && call.name.equals("tickLeash"))).map(m -> m.name).toList());
+    }
+
     /** A new vanilla entity whose damage does something of its own needs a guard, or a reason here. */
     @Test
     void everyVanillaDamageMethodIsGuardedOrHarmless() throws Exception {
@@ -243,6 +289,14 @@ class PortalDestructiveEntryTest {
                 "BlockAttachedEntity", "Cushion", "ItemFrame",
                 // The dragon uses no portal.
                 "EnderDragon", "EnderDragonPart")), open);
+    }
+
+    private static final class Leashed implements Leashable, PortalReservation {
+        boolean pending = true;
+        @Override public LeashData getLeashData() { return null; }
+        @Override public void setLeashData(LeashData data) { }
+        @Override public boolean fabrolia$isPortalPending() { return pending; }
+        @Override public boolean fabrolia$isPortalResolutionOwner() { return resolver.get() == this; }
     }
 
     private static final class Target extends ProjectileTargetPortalReservationMixin implements PortalReservation {
