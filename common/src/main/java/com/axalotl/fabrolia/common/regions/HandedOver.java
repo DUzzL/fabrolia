@@ -1,5 +1,7 @@
 package com.axalotl.fabrolia.common.regions;
 
+import net.minecraft.server.level.ServerLevel;
+
 import java.util.ArrayDeque;
 import java.util.List;
 
@@ -8,8 +10,8 @@ import java.util.List;
  * reward function. In vanilla it happened inside that island's tick.
  *
  * <p>A command block of tick {@code t} runs before the entities of {@code t}, so what the other islands left behind
- * in {@code t - 1} precedes it and what they leave in {@code t} follows it. What its own island left so far precedes
- * it in any case: that island stands still until the command is done.
+ * in {@code t - 1} precedes it and what they leave in {@code t} follows it, unless their level ticks before its own.
+ * What its own island left so far precedes it in any case: that island stands still until the command is done.
  *
  * @param tick   the game time of the island tick, -1 for work that no island tick left
  * @param island the island, or null
@@ -35,7 +37,19 @@ public record HandedOver(long tick, IslandRegistry.PIsland island) {
 
     /** Whether vanilla did this work before a command block of {@code island} ran its command in {@code tick}. */
     public boolean precedes(long tick, IslandRegistry.PIsland island) {
-        return this.tick < tick || this.island != null && this.island == island;
+        return this.tick < tick || this.island != null
+                && (this.island == island || this.tick == tick && inEarlierLevel(island));
+    }
+
+    /** Vanilla ticks one level after the other: all of the Overworld's tick comes before the Nether's command blocks. */
+    private boolean inEarlierLevel(IslandRegistry.PIsland island) {
+        int own = levelOrder(this.island);
+        return own >= 0 && own < levelOrder(island);
+    }
+
+    private static int levelOrder(IslandRegistry.PIsland island) {
+        ServerLevel level = island == null ? null : island.domainLevel();
+        return level == null ? -1 : CommandLevelOrder.order(level);
     }
 
     /** Main: runs {@code body}, which is this work. */

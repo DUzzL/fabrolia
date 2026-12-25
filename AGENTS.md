@@ -599,6 +599,10 @@ Key files in `C/regions/`, grouped by topic. Each name is `C/regions/<Name>.java
   different islands get their numbers in another order than in vanilla, which takes the first loaded first. Leaving
   such roots on Main (`FunctionFootprints.RootLine.dependsOnItself`) would take the island run from every pack
   that numbers its entities, in every tick.
+- A command block of the Nether or the End whose command needs Main runs it before the islands of the Overworld do
+  the same tick: it finds what they left one tick earlier. Vanilla has ticked the whole Overworld by then. What an
+  island has already left is in order (`HandedOver.precedes`); a wait for every island of the earlier levels would
+  make Main stand still at every such command.
 - The planner does not name every side effect of a line: later lines of the same function see the drops, scores
   and rewards of a mob that a line kills on another island, and the passengers of an entity it teleports, one tick
   later. More roots on Main would cost more than this tick.

@@ -2,6 +2,10 @@ package com.axalotl.fabrolia.common.regions;
 
 import com.axalotl.fabrolia.common.testsupport.TestSources;
 import com.axalotl.fabrolia.common.testsupport.TestUnsafe;
+import net.minecraft.SharedConstants;
+import net.minecraft.server.Bootstrap;
+import net.minecraft.server.level.ServerLevel;
+import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
@@ -18,6 +22,12 @@ class HandedOverTest {
     private final IslandRegistry.PIsland pearls = new IslandRegistry.PIsland(1L, 0L);
     private final IslandRegistry.PIsland commands = new IslandRegistry.PIsland(2L, 0L);
 
+    @BeforeAll
+    static void bootstrap() {
+        SharedConstants.tryDetectVersion();
+        Bootstrap.bootStrap();
+    }
+
     @Test
     void theWorkOfTheLastTickPrecedesACommandBlock() {
         assertTrue(new HandedOver(5L, pearls).precedes(6L, commands));
@@ -27,6 +37,30 @@ class HandedOverTest {
         assertTrue(new HandedOver(5L, null).precedes(6L, null));
         assertFalse(new HandedOver(6L, null).precedes(6L, null));
         assertFalse(HandedOver.here().fromIsland(), "Main runs no island tick");
+    }
+
+    /** Vanilla ends the Overworld's tick before the Nether's begins. */
+    @Test
+    @SuppressWarnings("unchecked")
+    void theSameTickOfAnEarlierLevelPrecedesACommandBlock() throws Exception {
+        var overworld = (ServerLevel) TestUnsafe.unsafe().allocateInstance(ServerLevel.class);
+        var nether = (ServerLevel) TestUnsafe.unsafe().allocateInstance(ServerLevel.class);
+        var field = CommandLevelOrder.class.getDeclaredField("ORDER");
+        field.setAccessible(true);
+        var order = (java.util.Map<ServerLevel, Integer>) field.get(null);
+        order.put(overworld, 0);
+        order.put(nether, 1);
+        try {
+            pearls.level = overworld;
+            commands.level = nether;
+            assertTrue(new HandedOver(6L, pearls).precedes(6L, commands));
+            assertFalse(new HandedOver(7L, pearls).precedes(6L, commands), "an island can be ahead");
+            assertFalse(new HandedOver(6L, commands).precedes(6L, pearls), "the Nether's tick follows the Overworld's");
+            assertTrue(new HandedOver(5L, commands).precedes(6L, pearls));
+        } finally {
+            order.remove(overworld);
+            order.remove(nether);
+        }
     }
 
     @Test
