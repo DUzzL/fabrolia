@@ -1877,10 +1877,16 @@ public final class IslandCommands {
         if (rc.owner == null || rc.ownerTime < 0L || !"command_block".equals(rc.inv.sourceKind) || !fenceWindowHeld()) {
             return;
         }
-        HandedOver.runWaitingBefore(rc.ownerTime, rc.owner);
-        RegionScheduler.drainMainOnlyBefore(rc.ownerTime, rc.owner);
-        com.axalotl.fabrolia.common.parallelised.advancement.AdvancementBuffer.applyPreceding(
-                from -> from.precedes(rc.ownerTime, rc.owner));
+        // The block journal of a packet that pumps this command does not own that work either.
+        var packet = MainPacketBlockCorrections.suspend();
+        try {
+            HandedOver.runWaitingBefore(rc.ownerTime, rc.owner);
+            RegionScheduler.drainMainOnlyBefore(rc.ownerTime, rc.owner);
+            com.axalotl.fabrolia.common.parallelised.advancement.AdvancementBuffer.applyPreceding(
+                    from -> from.precedes(rc.ownerTime, rc.owner));
+        } finally {
+            MainPacketBlockCorrections.restore(packet);
+        }
     }
 
     /** W is already selected; only failure terminalization may wake this waiter. */
