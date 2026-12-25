@@ -606,6 +606,14 @@ Key files in `C/regions/`, grouped by topic. Each name is `C/regions/<Name>.java
 - The planner does not name every side effect of a line: later lines of the same function see the drops, scores
   and rewards of a mob that a line kills on another island, and the passengers of an entity it teleports, one tick
   later. More roots on Main would cost more than this tick.
+- A tick function in the command-state window (`CommandState.runMainWindow`) and a command block that runs inline on
+  its island (`tryIslandInline`) do not wait for what an island has left to Main (`HandedOver`): the rewards and
+  scores of a pearl that lands or of a statistic that counts there show one tick later. Routed commands wait
+  (`IslandCommands.settleBefore`).
+- A tamed wolf that ticks before its owner on another clock sees the owner's last hit one tick late.
+- The trades of a villager stay empty if the player clicks it in the tick in which they were teleported away from an
+  open menu (`PlayerRemoteState.opensLater`: vanilla sends the offers right after opening). Only a modified client
+  can click with an open menu.
 - A damage or pose stamp that a function writes at an island's head can be one tick ahead: inside a routed body
   Main's `getGameTime()` stays the world's.
 - Two islands that grow together in the middle of a tick can give one of the two areas a second tick or none
