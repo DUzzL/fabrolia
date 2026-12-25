@@ -271,6 +271,34 @@ class PortalDestructiveEntryTest {
         assertEquals(List.of("handlePortal", "setRemainingFireTicks"), calls);
     }
 
+    /** A potion that breaks later in the tick of the crossing: in vanilla nobody is there any more. */
+    @Test
+    void potionsWaterAndLavaMissWhoeverHasLeft() throws Exception {
+        String mixins = TestSources.resourceOrThrow("fabrolia.common.mixins.json");
+        for (String name : List.of("PotionTargetPortalReservationMixin", "ThrownPotionPortalReservationMixin")) {
+            assertTrue(mixins.contains("\"entity." + name + "\""));
+            assertTrue(TestSources.commonSource("mixin/entity/" + name + ".java")
+                    .contains("!NetherPortalTransfers.isSourceMutationBlocked("), name);
+        }
+        String potions = "net/minecraft/world/entity/projectile/throwableitemprojectile/";
+        assertTrue(calls(potions + "ThrownSplashPotion", "onHitAsPotion").contains("isAffectedByPotions"));
+        assertTrue(calls("net/minecraft/world/entity/AreaEffectCloud", "serverTick").contains("isAffectedByPotions"));
+        List<String> water = calls(potions + "AbstractThrownPotion", "affectEntitiesAround");
+        assertEquals(2, water.stream().filter("getEntitiesOfClass"::equals).count(), "the hook filters both searches");
+        assertTrue(water.contains("extinguishFire") && water.contains("rehydrate"));
+
+        List<String> cart = calls("net/minecraft/world/entity/vehicle/minecart/AbstractMinecart", "tick");
+        assertTrue(cart.indexOf("lavaIgnite") > cart.indexOf("handlePortal"));
+        assertTrue(TestSources.commonSource("mixin/entity/AbstractMinecartPortalFreezeMixin.java")
+                .contains("AbstractMinecart;lavaIgnite()V"));
+    }
+
+    private static List<String> calls(String type, String method) throws Exception {
+        return calls(com.axalotl.fabrolia.common.testsupport.TestAsm.readClass(type).methods.stream()
+                .filter(m -> m.name.equals(method) && (m.access & org.objectweb.asm.Opcodes.ACC_BRIDGE) == 0)
+                .findFirst().orElseThrow());
+    }
+
     @Test
     void airLifeAndSpawnerDelayGoOnAtTheCopy() throws Exception {
         String entity = TestSources.commonSource("mixin/entity/EntityMixin.java");

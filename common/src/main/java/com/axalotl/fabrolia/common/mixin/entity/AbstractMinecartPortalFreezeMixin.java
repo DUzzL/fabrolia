@@ -2,6 +2,7 @@ package com.axalotl.fabrolia.common.mixin.entity;
 
 import com.axalotl.fabrolia.common.ParallelProcessor;
 import com.axalotl.fabrolia.common.regions.NetherPortalTransfers;
+import com.llamalad7.mixinextras.injector.v2.WrapWithCondition;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
@@ -88,5 +89,13 @@ public abstract class AbstractMinecartPortalFreezeMixin {
             return;
         }
         original.call(behavior);
+    }
+
+    /** Lava after the portal in the same tick: the cart has left without it. It takes no damage there, either. */
+    @WrapWithCondition(method = "tick", at = @At(value = "INVOKE",
+            target = "Lnet/minecraft/world/entity/vehicle/minecart/AbstractMinecart;lavaIgnite()V"))
+    private boolean fabrolia$departedCartDoesNotCatchFire(AbstractMinecart cart) {
+        return !NetherPortalTransfers.hasDepartedThisTick(cart)
+                && !(cart instanceof ParallelProcessor.TickGuard guard && guard.fabrolia$isPortalPending());
     }
 }
