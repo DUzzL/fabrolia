@@ -262,7 +262,13 @@ class VanillaPacketHandlerCoverageTest {
                 "ServerboundSetCarriedItemPacket", "ServerboundMoveVehiclePacket", "ServerboundPaddleBoatPacket")) {
             assertTrue(heads.contains("packet instanceof net.minecraft.network.protocol.game." + packet), packet);
         }
-        assertTrue(heads.contains("!listener.player.isPassenger()"), "a rider's look costs no wait");
+        assertTrue(!heads.contains("isPassenger()"), "a rider's look sets the position, too");
+        String claim = ticks.substring(ticks.indexOf("while (venue != null && venueClaim == null"),
+                ticks.indexOf("Runnable body = () -> {", ticks.indexOf("while (venue != null && venueClaim == null")));
+        int moved = claim.indexOf("IslandRegistry.PIsland now = ownVenueIsland(inbound, listener);");
+        assertTrue(moved > claim.indexOf("IslandCommands.mainClaim(venue);")
+                && claim.indexOf("venue = now;") > claim.indexOf("IslandCommands.mainRelease(venue);", moved),
+                "a player whom the wait moved is handled under the claim of the new island");
         assertTrue(!heads.contains("ServerboundClientTickEndPacket"), "the end of a client tick waits for no island");
         assertTrue(ticks.contains("if (venueClaim != null && venueClaim != venue && !endsClientTick(inbound)) {"),
                 "but it keeps the claim of the movement before it");

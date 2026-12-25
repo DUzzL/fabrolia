@@ -8996,24 +8996,26 @@ public final class AsyncIslandPlayerTicks {
                     IslandCommands.mainRelease(released);
                 }
                 boolean terminalDuringClaim = false;
-                if (venue != null && venueClaim == null && !IslandCommands.mainHolds(venue)) {
+                while (venue != null && venueClaim == null && !IslandCommands.mainHolds(venue)) {
                     // The same blocking claim the head's own owner wrapper would
                     // take; nested mainClaimScoped calls inside the body inherit it.
                     IslandCommands.mainClaim(venue);
                     venueClaim = venue;
                     // The wait may pump a routed disconnect or a routed move. A
                     // clean terminal disconnect ends a deferred listener tick
-                    // without its body (exactly the wrapper's post-claim rule); a
-                    // changed venue hands the head back to its own wrapper.
+                    // without its body (exactly the wrapper's post-claim rule).
                     synchronized (state) {
                         terminalDuringClaim = inbound.listenerTick != null
                                 && isExactCleanTerminalDisconnectLocked(
                                 state, listener.player, listener);
                     }
-                    if (!terminalDuringClaim && ownVenueIsland(inbound, listener) != venue) {
-                        venueClaim = null;
-                        IslandCommands.mainRelease(venue);
-                    }
+                    if (terminalDuringClaim) break;
+                    // After a move the head needs the island the player is in now: movement has no other claim.
+                    IslandRegistry.PIsland now = ownVenueIsland(inbound, listener);
+                    if (now == venue) break;
+                    venueClaim = null;
+                    IslandCommands.mainRelease(venue);
+                    venue = now;
                 }
                 Runnable body = () -> {
                     packetBodyEntered[0] = true;
@@ -9137,7 +9139,8 @@ public final class AsyncIslandPlayerTicks {
      * <p>Movement and the hotbar normally run in the player's own turn on the island. Behind a packet that needs
      * Main, such as the use of a block, they run here, and no wrapper of their handlers claims the island: a step
      * tramples farmland, presses plates and falls to death, all of it in blocks and items that the island ticks.
-     * A passenger's movement packet only turns the head, and riders send it all the time.
+     * A passenger's packet turns the head and sets the position anew, beside the ride's own tick. Its claim costs no
+     * second wait: the vehicle packet or the player's tick that follows needs the same island.
      */
     private static boolean isOwnVenueIngressHead(InboundPacket inbound,
                                                  ServerGamePacketListenerImpl listener) {
@@ -9146,7 +9149,6 @@ public final class AsyncIslandPlayerTicks {
         return packet instanceof net.minecraft.network.protocol.game.ServerboundMoveVehiclePacket
                 || packet instanceof net.minecraft.network.protocol.game.ServerboundPaddleBoatPacket
                 || packet instanceof net.minecraft.network.protocol.game.ServerboundMovePlayerPacket
-                        && listener.player != null && !listener.player.isPassenger()
                 || packet instanceof net.minecraft.network.protocol.game.ServerboundAcceptTeleportationPacket
                 || packet instanceof net.minecraft.network.protocol.game.ServerboundSetCarriedItemPacket;
     }
