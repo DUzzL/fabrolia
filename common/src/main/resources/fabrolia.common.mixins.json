@@ -241,6 +241,8 @@
     "server.ServerLevelEntityCallbacksMixin",
     "server.ServerPlayerMixin",
     "server.ServerPlayerGameModeDestroyAccessor",
+    "server.MerchantMenuTraderAccessor",
+    "server.MountMenuAccessor",
     "server.ServerPlayerStatOwnershipMixin",
     "server.ServerGamePacketListenerIslandMixin",
     "server.ServerGamePacketListenerDeferredContinuationMixin",

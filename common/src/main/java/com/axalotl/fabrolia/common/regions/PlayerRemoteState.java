@@ -5,9 +5,15 @@ import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.MenuProvider;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.inventory.AbstractContainerMenu;
+import net.minecraft.world.inventory.AbstractMountInventoryMenu;
+import net.minecraft.world.inventory.MerchantMenu;
 import net.minecraft.world.inventory.Slot;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.block.entity.BlockEntity;
+
+import com.axalotl.fabrolia.common.mixin.server.MerchantMenuTraderAccessor;
+import com.axalotl.fabrolia.common.mixin.server.MountMenuAccessor;
+import org.jspecify.annotations.Nullable;
 
 import java.util.function.LongFunction;
 
@@ -39,8 +45,12 @@ import java.util.function.LongFunction;
  * only the place of the player's tick within the tick moves to the fenced
  * MAIN_SYNC lane, like every other Main fallback tick.
  *
+ * <p>The menu of an entity (a chest minecart, a donkey, a villager) follows it: the
+ * entity can leave the player's island through a portal, a gateway or a command
+ * while the player stays, so its place is read anew every time.
+ *
  * <p>The menu's own block or entity is not reachable through a common vanilla
- * API. When neither the code that opened it nor a slot names a block entity, the
+ * API. When neither the code that opened it, nor the menu, nor a slot names one, the
  * anchor is the chunk the player stood in when the menu was last
  * known valid: when it was opened ({@code ServerPlayer.initMenu}) and whenever
  * {@code stillValid} passed. Every vanilla world-bound menu enforces its range
@@ -73,24 +83,38 @@ public final class PlayerRemoteState {
     /**
      * Where {@code menu} works.
      *
-     * @param chunk     the chunk of the menu's block entity, or the chunk the player stood in
-     *                  when the menu was last known valid
-     * @param ownBlock  {@code chunk} is the chunk of the menu's block entity
+     * @param entity    the entity whose menu it is, or null
+     * @param chunk     the chunk of the menu's block entity or entity, or the chunk the player stood
+     *                  in when the menu was last known valid
+     * @param ownBlock  {@code chunk} is the chunk of the menu's block entity or entity
      * @param remote    the menu is valid while its block is in another island than the player
      * @param closing   a worker found the remote menu invalid; Main closes it
      */
-    public record MenuAnchor(AbstractContainerMenu menu, ServerLevel level, long chunk,
+    public record MenuAnchor(AbstractContainerMenu menu, @Nullable Entity entity, ServerLevel level, long chunk,
                              boolean ownBlock, boolean remote, boolean closing) {
+        /** The same menu at the place where its entity is now. */
+        MenuAnchor current() {
+            if (entity == null || !(entity.level() instanceof ServerLevel now)) return this;
+            long place = entity.chunkPosition().pack();
+            return place == chunk && now == level ? this
+                    : new MenuAnchor(menu, entity, now, place, ownBlock, remote, closing);
+        }
     }
 
     /** {@code menu} is opened for {@code player}, by {@code provider} when that is known. */
     public static MenuAnchor opened(ServerPlayer player, MenuProvider provider, AbstractContainerMenu menu) {
         BlockEntity block = blockOf(provider, menu);
         if (block != null && block.getLevel() instanceof ServerLevel level) {
-            return new MenuAnchor(menu, level, ChunkPos.pack(block.getBlockPos()), true,
+            return new MenuAnchor(menu, null, level, ChunkPos.pack(block.getBlockPos()), true,
                     inAnotherIsland(player, level, block), false);
         }
-        return new MenuAnchor(menu, (ServerLevel) player.level(), player.chunkPosition().pack(), false, false, false);
+        Entity entity = provider instanceof Entity own ? own : entityOf(menu);
+        if (entity != null && entity.level() instanceof ServerLevel level) {
+            long chunk = entity.chunkPosition().pack();
+            return new MenuAnchor(menu, entity, level, chunk, true, leftBehind(player, level, chunk), false);
+        }
+        return new MenuAnchor(menu, null, (ServerLevel) player.level(), player.chunkPosition().pack(),
+                false, false, false);
     }
 
     /** {@code menu} passed {@code stillValid} at the player's position. */
@@ -98,24 +122,43 @@ public final class PlayerRemoteState {
         if (last == null || last.menu() != menu) return opened(player, null, menu);
         ServerLevel level = (ServerLevel) player.level();
         if (last.ownBlock()) {
-            boolean remote = ownerOf(last.level(), last.chunk()) != ownerOf(level, player.chunkPosition().pack());
-            return remote == last.remote() && !last.closing() ? last
-                    : new MenuAnchor(menu, last.level(), last.chunk(), true, remote, false);
+            MenuAnchor now = last.current();
+            boolean remote = leftBehind(player, now.level(), now.chunk());
+            return remote == now.remote() && !now.closing() ? now
+                    : new MenuAnchor(menu, now.entity(), now.level(), now.chunk(), true, remote, false);
         }
         long chunk = player.chunkPosition().pack();
         return last.chunk() == chunk && last.level() == level ? last
-                : new MenuAnchor(menu, level, chunk, false, false, false);
+                : new MenuAnchor(menu, null, level, chunk, false, false, false);
     }
 
     /**
      * {@code menu} failed {@code stillValid}. Closing it changes its block (a barrel's state, a
-     * trapped chest's neighbours), which a worker must not do in another island: the returned
-     * anchor sends the player's next tick to Main, which closes the menu there. Null: close it now.
+     * trapped chest's neighbours) or its entity (a villager's customer), which a worker must not do in
+     * another island: the returned anchor sends the player's next tick to Main, which closes the menu
+     * there. Null: close it now.
      */
-    public static MenuAnchor closesOnMain(MenuAnchor last, AbstractContainerMenu menu) {
-        return last != null && last.menu() == menu && last.remote()
-                && Thread.currentThread() instanceof RegionWorkerThread
-                ? new MenuAnchor(menu, last.level(), last.chunk(), last.ownBlock(), true, true) : null;
+    public static MenuAnchor closesOnMain(ServerPlayer player, MenuAnchor last, AbstractContainerMenu menu) {
+        if (last == null || last.menu() != menu || !(Thread.currentThread() instanceof RegionWorkerThread)) return null;
+        MenuAnchor now = last.current();
+        return now.remote() || now.entity() != null && leftBehind(player, now.level(), now.chunk())
+                ? new MenuAnchor(menu, now.entity(), now.level(), now.chunk(), now.ownBlock(), true, true) : null;
+    }
+
+    /** The mount or the trader whose menu {@code menu} is; no slot of such a menu names it. */
+    public static @Nullable Entity mountOrTraderOf(Object menu) {
+        if (menu instanceof AbstractMountInventoryMenu) return ((MountMenuAccessor) menu).fabrolia$mount();
+        return menu instanceof MerchantMenu
+                && ((MerchantMenuTraderAccessor) menu).fabrolia$trader() instanceof Entity trader ? trader : null;
+    }
+
+    private static @Nullable Entity entityOf(AbstractContainerMenu menu) {
+        Entity named = mountOrTraderOf(menu);
+        if (named != null) return named;
+        for (Slot slot : menu.slots) {
+            if (slot.container instanceof Entity entity) return entity;
+        }
+        return null;
     }
 
     /** The block entity {@code menu} works on, if the code that opened it or one of its slots names it. */
@@ -128,9 +171,13 @@ public final class PlayerRemoteState {
     }
 
     private static boolean inAnotherIsland(ServerPlayer player, ServerLevel level, BlockEntity block) {
+        return leftBehind(player, level, ChunkPos.pack(block.getBlockPos()));
+    }
+
+    /** {@code chunk} and the player are in different islands. */
+    private static boolean leftBehind(ServerPlayer player, ServerLevel level, long chunk) {
         return player.level() instanceof ServerLevel own
-                && ownerOf(level, ChunkPos.pack(block.getBlockPos()))
-                != ownerOf(own, player.chunkPosition().pack());
+                && ownerOf(level, chunk) != ownerOf(own, player.chunkPosition().pack());
     }
 
     private static IslandRegistry.PIsland ownerOf(ServerLevel level, long chunk) {
@@ -142,7 +189,7 @@ public final class PlayerRemoteState {
         AbstractContainerMenu menu = player.containerMenu;
         if (menu == null || menu == player.inventoryMenu || !(player instanceof Access access)) return null;
         MenuAnchor anchor = access.fabrolia$menuAnchor();
-        return anchor != null && anchor.menu() == menu ? anchor : null;
+        return anchor != null && anchor.menu() == menu ? anchor.current() : null;
     }
 
     /** The open menu works in another island: its packets change that island's blocks. */

@@ -176,7 +176,8 @@ public abstract class ServerPlayerMixin extends Player implements
                     (ServerPlayer) (Object) this, fabrolia$menuAnchor, menu);
             return true;
         }
-        var closing = com.axalotl.fabrolia.common.regions.PlayerRemoteState.closesOnMain(fabrolia$menuAnchor, menu);
+        var closing = com.axalotl.fabrolia.common.regions.PlayerRemoteState.closesOnMain(
+                (ServerPlayer) (Object) this, fabrolia$menuAnchor, menu);
         if (closing == null) return false;
         fabrolia$menuAnchor = closing;
         return true;

@@ -1,6 +1,7 @@
 package com.axalotl.fabrolia.common.mixin.entity;
 
 import com.axalotl.fabrolia.common.regions.NetherPortalTransfers;
+import com.axalotl.fabrolia.common.regions.PlayerRemoteState;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import net.minecraft.core.NonNullList;
@@ -22,6 +23,7 @@ public abstract class ContainerMenuPortalReservationMixin {
 
     @Unique
     private boolean fabrolia$hasReservedSlot() {
+        if (NetherPortalTransfers.isSourceMutationBlocked(PlayerRemoteState.mountOrTraderOf(this))) return true;
         for (int i = 0; i < this.slots.size(); i++) {
             if (NetherPortalTransfers.isSourceMutationBlocked(this.slots.get(i).container)) return true;
         }

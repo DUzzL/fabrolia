@@ -185,7 +185,7 @@ final class PlayerRemoteStateWiringTest {
         assertTrue(valid.contains("stillValid(Lnet/minecraft/world/entity/player/Player;)Z"));
         assertTrue(valid.contains("if (menu == this.inventoryMenu) return valid;"));
         assertTrue(valid.contains("PlayerRemoteState.validated("));
-        int closing = valid.indexOf("PlayerRemoteState.closesOnMain(fabrolia$menuAnchor, menu);");
+        int closing = valid.indexOf("PlayerRemoteState.closesOnMain(");
         assertTrue(closing > 0 && valid.indexOf("if (closing == null) return false;", closing) > closing,
                 "a menu in the own island closes at once, as in vanilla");
         String mixins = Files.readString(resource("fabrolia.common.mixins.json"));
@@ -195,6 +195,33 @@ final class PlayerRemoteStateWiringTest {
                 "hasDelayedDestroy", "delayedDestroyPos"}) {
             assertTrue(accessor.contains("@Accessor(\"" + field + "\")"), field);
         }
+    }
+
+    /**
+     * A chest minecart, a donkey or a villager can leave the player's island while its menu is open. With the
+     * place of the player as anchor the player's worker went on working in the menu and closed it there.
+     */
+    @Test
+    void theMenuOfAnEntityFollowsTheEntity() throws Exception {
+        String state = TestSources.fabroliaSourceOrThrow("common/regions/PlayerRemoteState.java");
+        assertTrue(section(state, "private static MenuAnchor openAnchor(", "\n    }\n")
+                .contains("anchor.menu() == menu ? anchor.current() : null;"));
+        String current = section(state, "MenuAnchor current() {", "\n        }\n");
+        assertTrue(current.contains("entity.level() instanceof ServerLevel now")
+                && current.contains("long place = entity.chunkPosition().pack();"));
+        String opened = section(state, "public static MenuAnchor opened(", "\n    }\n");
+        int block = opened.indexOf("BlockEntity block = blockOf(provider, menu);");
+        int entity = opened.indexOf("Entity entity = provider instanceof Entity own ? own : entityOf(menu);", block);
+        assertTrue(block > 0 && entity > block
+                && opened.indexOf("player.chunkPosition().pack()", entity) > entity);
+        assertTrue(section(state, "public static MenuAnchor closesOnMain(", "\n    }\n")
+                .contains("now.entity() != null && leftBehind(player, now.level(), now.chunk())"));
+        String mixins = Files.readString(resource("fabrolia.common.mixins.json"));
+        assertTrue(mixins.contains("\"server.MerchantMenuTraderAccessor\"")
+                && mixins.contains("\"server.MountMenuAccessor\""));
+        String reserved = TestSources.fabroliaSourceOrThrow("common/mixin/entity/ContainerMenuPortalReservationMixin.java");
+        assertTrue(reserved.contains("isSourceMutationBlocked(PlayerRemoteState.mountOrTraderOf(this))"),
+                "a donkey that waits for its portal has left the level in vanilla");
     }
 
     /**
