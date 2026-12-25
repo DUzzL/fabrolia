@@ -215,13 +215,25 @@ final class PlayerRemoteStateWiringTest {
         assertTrue(block > 0 && entity > block
                 && opened.indexOf("player.chunkPosition().pack()", entity) > entity);
         assertTrue(section(state, "public static MenuAnchor closesOnMain(", "\n    }\n")
-                .contains("now.entity() != null && leftBehind(player, now.level(), now.chunk())"));
+                .contains("return worksElsewhere(player, now)"));
         String mixins = Files.readString(resource("fabrolia.common.mixins.json"));
         assertTrue(mixins.contains("\"server.MerchantMenuTraderAccessor\"")
                 && mixins.contains("\"server.MountMenuAccessor\""));
         String reserved = TestSources.fabroliaSourceOrThrow("common/mixin/entity/ContainerMenuPortalReservationMixin.java");
         assertTrue(reserved.contains("isSourceMutationBlocked(PlayerRemoteState.mountOrTraderOf(this))"),
                 "a donkey that waits for its portal has left the level in vanilla");
+    }
+
+    /** A mount's menu closes the open menu as openMenu does. */
+    @Test
+    void theMenuOfAMountWaitsLikeEveryOther() throws Exception {
+        String player = TestSources.fabroliaSourceOrThrow("common/mixin/server/ServerPlayerMixin.java");
+        for (String mount : new String[]{"horse", "nautilus"}) {
+            String name = "open" + Character.toUpperCase(mount.charAt(0)) + mount.substring(1) + "Inventory";
+            String wrap = section(player, "@WrapMethod(method = \"" + name + "\")", "\n    }\n");
+            int later = wrap.indexOf("if (!PlayerRemoteState.opensLater(self, " + mount + ", () -> self." + name + "(");
+            assertTrue(later > 0 && wrap.indexOf("original.call(" + mount + ", container);", later) > later, name);
+        }
     }
 
     /**

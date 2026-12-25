@@ -9,13 +9,17 @@ import com.axalotl.fabrolia.common.regions.ForeignMainWork;
 import com.axalotl.fabrolia.common.regions.IslandMainCall;
 import com.axalotl.fabrolia.common.regions.IslandPendingPairing;
 import com.axalotl.fabrolia.common.regions.NetherPortalTransfers;
+import com.axalotl.fabrolia.common.regions.PlayerRemoteState;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.mojang.authlib.GameProfile;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.damagesource.DamageSource;
+import net.minecraft.world.Container;
 import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.animal.equine.AbstractHorse;
+import net.minecraft.world.entity.animal.nautilus.AbstractNautilus;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.level.GameType;
 import net.minecraft.world.level.Level;
@@ -144,6 +148,25 @@ public abstract class ServerPlayerMixin extends Player implements
             return original.call(provider);
         } finally {
             fabrolia$menuProvider = outer;
+        }
+    }
+
+    /** The menu of a mount first closes the open one, which can work in another island, as in openMenu. */
+    @WrapMethod(method = "openHorseInventory")
+    private void fabrolia$openHorseMenuWhereTheOpenOneIsHeld(AbstractHorse horse, Container container,
+                                                             Operation<Void> original) {
+        ServerPlayer self = (ServerPlayer) (Object) this;
+        if (!PlayerRemoteState.opensLater(self, horse, () -> self.openHorseInventory(horse, container))) {
+            original.call(horse, container);
+        }
+    }
+
+    @WrapMethod(method = "openNautilusInventory")
+    private void fabrolia$openNautilusMenuWhereTheOpenOneIsHeld(AbstractNautilus nautilus, Container container,
+                                                                Operation<Void> original) {
+        ServerPlayer self = (ServerPlayer) (Object) this;
+        if (!PlayerRemoteState.opensLater(self, nautilus, () -> self.openNautilusInventory(nautilus, container))) {
+            original.call(nautilus, container);
         }
     }
 

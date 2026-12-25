@@ -141,7 +141,7 @@ public final class PlayerRemoteState {
     public static MenuAnchor closesOnMain(ServerPlayer player, MenuAnchor last, AbstractContainerMenu menu) {
         if (last == null || last.menu() != menu || !(Thread.currentThread() instanceof RegionWorkerThread)) return null;
         MenuAnchor now = last.current();
-        return now.remote() || now.entity() != null && leftBehind(player, now.level(), now.chunk())
+        return worksElsewhere(player, now)
                 ? new MenuAnchor(menu, now.entity(), now.level(), now.chunk(), now.ownBlock(), true, true) : null;
     }
 
@@ -195,26 +195,40 @@ public final class PlayerRemoteState {
     /** The open menu works in another island: its packets change that island's blocks. */
     static boolean remoteMenuOpen(ServerPlayer player) {
         MenuAnchor anchor = openAnchor(player);
-        return anchor != null && anchor.remote();
+        return anchor != null && worksElsewhere(player, anchor);
+    }
+
+    /** {@code remote} dates from the player's last tick; the player or the entity can have been moved since. */
+    private static boolean worksElsewhere(ServerPlayer player, MenuAnchor anchor) {
+        return anchor.remote() || anchor.ownBlock() && leftBehind(player, anchor.level(), anchor.chunk());
     }
 
     /**
-     * Opening a menu for a block of another island reads and writes there, and so does closing
-     * such a menu before the next one opens. True when that happens later in this tick, on Main
+     * Opening a menu for a block or an entity of another island reads and writes there, and so does
+     * closing such a menu before the next one opens. True when that happens later in this tick, on Main
      * under the fence; the caller then reports that no menu was opened.
      */
     public static boolean opensLater(ServerPlayer player, MenuProvider provider) {
-        if (provider == null) return false;
-        BlockEntity block = provider instanceof BlockEntity named ? named : null;
+        return provider != null && opensLater(player, provider, () -> player.openMenu(provider));
+    }
+
+    /** {@link #opensLater(ServerPlayer, MenuProvider)} for {@code open}, which opens the menu of {@code source}. */
+    public static boolean opensLater(ServerPlayer player, Object source, Runnable open) {
+        BlockEntity block = source instanceof BlockEntity named ? named : null;
+        Entity entity = source instanceof Entity named ? named : null;
         boolean remote = block != null && block.getLevel() instanceof ServerLevel level
-                && inAnotherIsland(player, level, block) || remoteMenuOpen(player);
+                && inAnotherIsland(player, level, block)
+                || entity != null && entity.level() instanceof ServerLevel there
+                && leftBehind(player, there, entity.chunkPosition().pack())
+                || remoteMenuOpen(player);
         if (!remote || !RegionScheduler.asyncLive() || IslandCommands.fenceWindowHeld()) return false;
         var listener = player.connection;
         RegionScheduler.enqueueMainOnlyLater(() -> AsyncIslandPlayerTicks.runUnderConnectionLoop(listener,
                 () -> AsyncIslandPlayerTicks.runFencedMainMutation(FENCE_REMOTE_MENU, () -> {
                     if (player.isRemoved() || player.hasDisconnected() || player.connection != listener
-                            || block != null && block.isRemoved()) return;
-                    player.openMenu(provider);
+                            || block != null && block.isRemoved()
+                            || entity != null && entity.isRemoved()) return;
+                    open.run();
                 })));
         return true;
     }
