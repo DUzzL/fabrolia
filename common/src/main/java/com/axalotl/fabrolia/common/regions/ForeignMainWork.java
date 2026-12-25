@@ -280,7 +280,7 @@ public final class ForeignMainWork {
         }
     }
 
-    /** A block entity reports a change that is already made. */
+    /** A container is about to change, or a block entity reports a change that is already made. */
     public static void changesBlockEntity(Level level, BlockPos pos) {
         Window window = window();
         if (window != null && level instanceof ServerLevel serverLevel) {

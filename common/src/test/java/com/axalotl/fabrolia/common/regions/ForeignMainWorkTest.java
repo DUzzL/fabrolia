@@ -344,11 +344,62 @@ final class ForeignMainWorkTest {
         ForeignMainWork.runEvent("islands off", null, () -> assertFalse(ForeignMainWork.open()));
     }
 
+    /**
+     * A pipe that runs at the end of the server tick and keeps its chest: it tries a move, puts the old stacks back
+     * and never tells the level. A hopper of the island that took an item in between had it, and the chest too.
+     */
+    @Test
+    void aMoveThatIsOnlyTriedOutTakesTheIslandOfTheChest() throws Exception {
+        onMain(f -> {
+            var chest = new net.minecraft.world.level.block.entity.ChestBlockEntity(NEAR,
+                    net.minecraft.world.level.block.Blocks.CHEST.defaultBlockState());
+            chest.setLevel(f.level);
+            f.window("looks only", () -> {
+                chest.getItem(0);
+                assertFalse(f.held(NEAR));
+            });
+            assertFalse(ForeignMainWork.known().contains("looks only"));
+            f.window("pipe", () -> containerHook("fabrolia$modChangesContainer", chest));
+            assertTrue(ForeignMainWork.known().contains("pipe"));
+            Unit unit = f.unit(NEAR, 60);
+            f.window("pipe", () -> {
+                containerHook("fabrolia$modLooksIntoContainer", chest);
+                assertTrue(unit.ended() && f.held(NEAR), "from the look on, the chest is the pipe's");
+            });
+        });
+        // Every vanilla container that stores a stack without this class's setItem is hooked on its own.
+        java.util.Set<String> own = new java.util.TreeSet<>();
+        for (String type : new String[]{"AbstractFurnaceBlockEntity", "BarrelBlockEntity", "BrewingStandBlockEntity",
+                "ChestBlockEntity", "CrafterBlockEntity", "DispenserBlockEntity", "HopperBlockEntity",
+                "RandomizableContainerBlockEntity", "ShulkerBoxBlockEntity"}) {
+            for (var method : com.axalotl.fabrolia.common.testsupport.TestAsm.readClass(
+                    "net/minecraft/world/level/block/entity/" + type).methods) {
+                if (!method.name.equals("setItem")) continue;
+                boolean toSuper = java.util.stream.StreamSupport.stream(method.instructions.spliterator(), false)
+                        .anyMatch(i -> i instanceof org.objectweb.asm.tree.MethodInsnNode call
+                                && call.getOpcode() == org.objectweb.asm.Opcodes.INVOKESPECIAL && call.name.equals("setItem"));
+                if (!toSuper) own.add(type);
+            }
+        }
+        assertEquals(java.util.Set.of("AbstractFurnaceBlockEntity", "HopperBlockEntity"), own);
+    }
+
+    /** Runs a hook as if it were merged into the chest. */
+    private static void containerHook(String name, net.minecraft.world.level.block.entity.BlockEntity chest) throws Exception {
+        String mixin = TestSources.fabroliaSource("common/mixin/modwork/ContainerBlockEntityMixin.java");
+        String hook = section(mixin, "private int " + name + "(int slot) {", "return slot;");
+        boolean look = hook.contains("ForeignMainWork.readsBlockEntity(this.level, this.worldPosition)");
+        assertTrue(look || hook.contains("ForeignMainWork.changesBlockEntity(this.level, this.worldPosition)"), hook);
+        if (look) ForeignMainWork.readsBlockEntity(chest.getLevel(), chest.getBlockPos());
+        else ForeignMainWork.changesBlockEntity(chest.getLevel(), chest.getBlockPos());
+    }
+
     /** The hooks only help where they run before vanilla looks, and outside Fabrolia's own locks. */
     @Test
     void everyHookComesFirst() throws Exception {
         String mixins = TestSources.resourceOrThrow("fabrolia.common.mixins.json");
-        for (String mixin : new String[]{"BlockableEventLoop", "Entity", "Inventory", "ItemEntity", "ItemStack", "Level",
+        for (String mixin : new String[]{"BlockableEventLoop", "ContainerBlockEntity",
+                "ContainerBlockEntityWrite", "Entity", "Inventory", "ItemEntity", "ItemStack", "Level",
                 "LivingEntity", "Player", "ServerPlayerGameMode", "ServerPlayer"}) {
             assertTrue(mixins.contains("\"modwork." + mixin + "Mixin\""), mixin);
         }
