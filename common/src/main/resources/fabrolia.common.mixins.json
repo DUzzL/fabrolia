@@ -224,6 +224,7 @@
     "server.BlockableEventLoopMixin",
     "server.ChunkMapMixin",
     "server.ChunkMapTrackedEntityMixin",
+    "server.CompoundContainerAccessor",
     "server.DistanceManagerAccessor",
     "server.EntitySectionSaveMixin",
     "server.FabroliaChunkAckMixin",

@@ -2,6 +2,8 @@ package com.axalotl.fabrolia.common.regions;
 
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.world.CompoundContainer;
+import net.minecraft.world.Container;
 import net.minecraft.world.MenuProvider;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.inventory.AbstractContainerMenu;
@@ -11,6 +13,7 @@ import net.minecraft.world.inventory.Slot;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.block.entity.BlockEntity;
 
+import com.axalotl.fabrolia.common.mixin.server.CompoundContainerAccessor;
 import com.axalotl.fabrolia.common.mixin.server.MerchantMenuTraderAccessor;
 import com.axalotl.fabrolia.common.mixin.server.MountMenuAccessor;
 import org.jspecify.annotations.Nullable;
@@ -165,7 +168,10 @@ public final class PlayerRemoteState {
     private static BlockEntity blockOf(MenuProvider provider, AbstractContainerMenu menu) {
         if (provider instanceof BlockEntity block) return block;
         for (Slot slot : menu.slots) {
-            if (slot.container instanceof BlockEntity block) return block;
+            // The halves of a double chest are next to each other and always in one island.
+            Container container = slot.container instanceof CompoundContainer chest
+                    ? ((CompoundContainerAccessor) chest).fabrolia$first() : slot.container;
+            if (container instanceof BlockEntity block) return block;
         }
         return null;
     }

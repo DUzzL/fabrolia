@@ -219,6 +219,9 @@ final class PlayerRemoteStateWiringTest {
         String mixins = Files.readString(resource("fabrolia.common.mixins.json"));
         assertTrue(mixins.contains("\"server.MerchantMenuTraderAccessor\"")
                 && mixins.contains("\"server.MountMenuAccessor\""));
+        assertTrue(mixins.contains("\"server.CompoundContainerAccessor\"")
+                && state.contains("((CompoundContainerAccessor) chest).fabrolia$first()"),
+                "a double chest's menu names the chest only through both halves");
         String reserved = TestSources.fabroliaSourceOrThrow("common/mixin/entity/ContainerMenuPortalReservationMixin.java");
         assertTrue(reserved.contains("isSourceMutationBlocked(PlayerRemoteState.mountOrTraderOf(this))"),
                 "a donkey that waits for its portal has left the level in vanilla");
