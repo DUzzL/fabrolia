@@ -128,6 +128,18 @@ class ModCompatWiringTest {
         assertFalse(route.contains(".join()"), "a worker never waits for Main here");
     }
 
+    /** A chunk loader that adds its ticket and removes it in the same tick must not leave it behind. */
+    @Test
+    void theRemovalOfATicketStaysBehindTheTicket() throws IOException {
+        String source = fabroliaSource("common/mixin/server/WorkerTicketRouteMixin.java");
+        for (String method : new String[]{"addTicketWithRadius", "removeTicketWithRadius"}) {
+            String route = section(source, "@WrapMethod(method = \"" + method + "\")", "\n    }\n");
+            assertTrue(route.contains("original.call(type, pos, radius);"), method);
+            assertTrue(route.contains("RegionScheduler.enqueueGlobalMainOnly(")
+                    && route.contains("() -> self." + method + "(type, pos, radius));"), method);
+        }
+    }
+
     /** A warp plate sent an item to another island, and that island ran the plate again. */
     @Test
     void anItemDoesNotRepeatAMovementOnAnotherIsland() throws IOException {

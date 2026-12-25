@@ -76,6 +76,18 @@ public abstract class WorkerTicketRouteMixin {
         RegionScheduler.enqueueGlobalMainOnly(() -> self.addTicket(ticket, pos));
     }
 
+    /** Behind the ticket that the same tick added: a removal that ran at once left that ticket for good. */
+    @WrapMethod(method = "removeTicketWithRadius")
+    private void fabrolia$routeWorkerRadiusRemovalToMain(TicketType type, ChunkPos pos,
+                                                         int radius, Operation<Void> original) {
+        if (RegionalPlayerEntityTicksV2.isPhysicalServerThread(this.level.getServer())) {
+            original.call(type, pos, radius);
+            return;
+        }
+        ServerChunkCache self = (ServerChunkCache) (Object) this;
+        RegionScheduler.enqueueGlobalMainOnly(() -> self.removeTicketWithRadius(type, pos, radius));
+    }
+
     /**
      * The ticket together with the load it starts. Vanilla calls this on the server thread
      * only, but mods call it from a tick (Waystones: a warp plate, a warp portal or a bound
