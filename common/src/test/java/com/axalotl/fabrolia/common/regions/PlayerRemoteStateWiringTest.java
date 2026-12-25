@@ -130,7 +130,8 @@ final class PlayerRemoteStateWiringTest {
                 "fabrolia$ownContainerClick", "fabrolia$ownButtonClick",
                 "fabrolia$ownSelectTrade", "fabrolia$ownPlaceRecipe",
                 "fabrolia$ownRenameItem", "fabrolia$ownSetBeacon",
-                "fabrolia$ownContainerClose", "fabrolia$ownSlotState"}) {
+                "fabrolia$ownContainerClose", "fabrolia$ownSlotState",
+                "fabrolia$ownBundleSelection"}) {
             String wrap = section(mixin, "private void " + handler + "(", "@WrapMethod");
             assertTrue(wrap.contains("runVanillaPacketBody(this::withMenuOwner,"), handler);
         }
@@ -154,7 +155,8 @@ final class PlayerRemoteStateWiringTest {
         String policy = TestSources.fabroliaSourceOrThrow("common/regions/AsyncIslandPacketPolicy.java");
         String menus = section(policy, "private static final Set<Class<?>> MENU_PACKETS = Set.of(", ");");
         for (String packet : new String[]{"ContainerClick", "ContainerClose", "ContainerButtonClick",
-                "ContainerSlotStateChanged", "SelectTrade", "PlaceRecipe", "RenameItem", "SetBeacon"}) {
+                "ContainerSlotStateChanged", "SelectTrade", "PlaceRecipe", "RenameItem", "SetBeacon",
+                "SelectBundleItem"}) {
             assertTrue(menus.contains("Serverbound" + packet + "Packet.class"), packet);
         }
         assertTrue(section(policy, "static boolean requiresMainInteraction(", "\n    }\n").contains(

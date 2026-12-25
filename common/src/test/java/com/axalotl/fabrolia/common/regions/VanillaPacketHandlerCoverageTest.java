@@ -14,6 +14,7 @@ import java.util.Map;
 import java.util.TreeMap;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static com.axalotl.fabrolia.common.testsupport.TestAsm.readClass;
 import static com.axalotl.fabrolia.common.testsupport.TestAsm.readClassBytes;
 
@@ -180,7 +181,52 @@ class VanillaPacketHandlerCoverageTest {
                 "handleTestInstanceBlockAction", "handleSetJigsawBlock", "handleJigsawGenerate",
                 "handleBlockEntityTagQuery"), touching);
 
-        java.util.Set<String> wrapped = new java.util.HashSet<>();
+        touching.removeAll(ownerWraps().keySet());
+        assertEquals(java.util.Set.of(), touching, "these run beside the island that ticks the block");
+    }
+
+    /**
+     * A chest next to a player in a boat: Main handles that player's packets, the island those of the player
+     * beside it. Two of them in the same menu at once make items or lose them.
+     */
+    @Test
+    void everyHandlerOfTheOpenMenuAsksForItsIsland() throws Exception {
+        java.util.Set<String> handlers = new java.util.TreeSet<>();
+        java.util.Set<String> packets = new java.util.TreeSet<>();
+        for (MethodNode handler : publicPacketHandlers(readClass(readClassBytes(ServerGamePacketListenerImpl.class))).values()) {
+            for (AbstractInsnNode insn : handler.instructions) {
+                if (insn instanceof org.objectweb.asm.tree.FieldInsnNode field && field.name.equals("containerMenu")
+                        || insn instanceof MethodInsnNode call && call.name.equals("doCloseContainer")) {
+                    handlers.add(handler.name);
+                    packets.add(org.objectweb.asm.Type.getArgumentTypes(handler.desc)[0].getClassName());
+                }
+            }
+        }
+        assertTrue(handlers.contains("handleContainerClick") && handlers.contains("handleContainerClose")
+                && handlers.contains("handleBundleItemSelectedPacket"), handlers.toString());
+
+        Map<String, MethodNode> wraps = ownerWraps();
+        for (String handler : handlers) {
+            MethodNode wrap = wraps.get(handler);
+            assertTrue(wrap != null, handler + " runs beside the island of the menu");
+            boolean menuOwner = false;
+            for (AbstractInsnNode insn : wrap.instructions) {
+                if (insn instanceof org.objectweb.asm.tree.InvokeDynamicInsnNode body) {
+                    for (Object arg : body.bsmArgs) {
+                        menuOwner |= arg instanceof org.objectweb.asm.Handle handle && handle.getName().equals("withMenuOwner");
+                    }
+                }
+            }
+            assertTrue(menuOwner, handler + " does not take the island of the menu");
+        }
+        java.util.Set<String> routed = new java.util.TreeSet<>();
+        for (Class<?> packet : AsyncIslandPacketPolicy.menuPackets()) routed.add(packet.getName());
+        assertEquals(packets, routed, "a menu of another island goes to Main");
+    }
+
+    /** The handlers that {@code PlayerInteractionOwnerMixin} wraps. */
+    private static Map<String, MethodNode> ownerWraps() throws Exception {
+        Map<String, MethodNode> wrapped = new TreeMap<>();
         ClassNode owner = com.axalotl.fabrolia.common.testsupport.TestAsm.readClass(
                 com.axalotl.fabrolia.common.mixin.server.PlayerInteractionOwnerMixin.class);
         for (MethodNode method : owner.methods) {
@@ -189,12 +235,11 @@ class VanillaPacketHandlerCoverageTest {
             if (method.invisibleAnnotations != null) annotations.addAll(method.invisibleAnnotations);
             for (var annotation : annotations) {
                 if (annotation.desc.endsWith("/WrapMethod;")) {
-                    for (Object name : (java.util.List<?>) annotation.values.get(1)) wrapped.add((String) name);
+                    for (Object name : (java.util.List<?>) annotation.values.get(1)) wrapped.put((String) name, method);
                 }
             }
         }
-        touching.removeAll(wrapped);
-        assertEquals(java.util.Set.of(), touching, "these run beside the island that ticks the block");
+        return wrapped;
     }
 
     private static Map<String, Expected> parse(String table) {

@@ -243,6 +243,15 @@ public abstract class PlayerInteractionOwnerMixin {
     }
 
     /**
+     * The mouse wheel over a bundle in the menu rewrites the contents of that bundle from what it read
+     * before. Without the island, items that another player took out of it in between came back.
+     */
+    @WrapMethod(method = "handleBundleItemSelectedPacket")
+    private void fabrolia$ownBundleSelection(net.minecraft.network.protocol.game.ServerboundSelectBundleItemPacket packet, Operation<Void> original) {
+        AsyncIslandPlayerTicks.runVanillaPacketBody(this::withMenuOwner, () -> original.call(packet));
+    }
+
+    /**
      * Buttons that mods add to a menu (sort, transfer, a storage terminal) send their own
      * packet, and its handler works on the container like a click. Other mod packets come
      * without an open menu, some of them many times per second; they wait only for an island

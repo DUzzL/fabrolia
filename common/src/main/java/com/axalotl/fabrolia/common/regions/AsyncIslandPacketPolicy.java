@@ -188,7 +188,8 @@ public final class AsyncIslandPacketPolicy {
             ServerboundContainerClickPacket.class, ServerboundContainerClosePacket.class,
             ServerboundContainerButtonClickPacket.class, ServerboundContainerSlotStateChangedPacket.class,
             ServerboundSelectTradePacket.class, ServerboundPlaceRecipePacket.class,
-            ServerboundRenameItemPacket.class, ServerboundSetBeaconPacket.class);
+            ServerboundRenameItemPacket.class, ServerboundSetBeaconPacket.class,
+            ServerboundSelectBundleItemPacket.class);
 
     private AsyncIslandPacketPolicy() {}
 
@@ -268,5 +269,9 @@ public final class AsyncIslandPacketPolicy {
 
     static Set<Class<?>> auditedPacketTypes() {
         return AUDITED_26_3.keySet();
+    }
+
+    static Set<Class<?>> menuPackets() {
+        return MENU_PACKETS;
     }
 }
