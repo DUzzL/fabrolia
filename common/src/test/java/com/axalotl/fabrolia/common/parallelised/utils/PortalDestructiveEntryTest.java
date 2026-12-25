@@ -7,6 +7,7 @@ import com.axalotl.fabrolia.common.mixin.entity.HitPortalReservationMixin;
 import com.axalotl.fabrolia.common.mixin.entity.LivingDamageOverridePortalReservationMixin;
 import com.axalotl.fabrolia.common.mixin.entity.LivingPortalReservationMixin;
 import com.axalotl.fabrolia.common.mixin.entity.MobConversionPortalReservationMixin;
+import com.axalotl.fabrolia.common.mixin.entity.ProjectileTargetPortalReservationMixin;
 import com.axalotl.fabrolia.common.mixin.entity.TntVehiclePortalReservationMixin;
 import com.axalotl.fabrolia.common.mixin.entity.VehiclePortalReservationMixin;
 import com.axalotl.fabrolia.common.testsupport.TestSources;
@@ -176,6 +177,32 @@ class PortalDestructiveEntryTest {
                 .contains("\"entity.HitPortalReservationMixin\""));
     }
 
+    /** An arrow bounced off a mob that had already gone, and never followed it through the portal. */
+    @Test
+    void aProjectileFliesPastAPendingEntity() throws Exception {
+        Target source = new Target();
+        Method aim = method(ProjectileTargetPortalReservationMixin.class, "fabrolia$departedEntityIsNoTarget",
+                Operation.class);
+        Operation<Boolean> body = args -> true;
+        assertFalse((boolean) aim.invoke(source, body));
+        source.pending = false;
+        assertTrue((boolean) aim.invoke(source, body));
+        Operation<Boolean> marker = args -> false;
+        assertFalse((boolean) aim.invoke(source, marker), "vanilla's own no stays a no");
+        assertTrue(TestSources.resourceOrThrow("fabrolia.common.mixins.json")
+                .contains("\"entity.ProjectileTargetPortalReservationMixin\""));
+
+        // Every projectile's own rule and the spear's ask the wrapped method.
+        for (String[] caller : new String[][]{{"net/minecraft/world/entity/projectile/Projectile", "canHitEntity"},
+                {"net/minecraft/world/item/component/PiercingWeapon", "canHitEntity"}}) {
+            var rule = com.axalotl.fabrolia.common.testsupport.TestAsm.readClass(caller[0]).methods.stream()
+                    .filter(m -> m.name.equals(caller[1])).findFirst().orElseThrow();
+            assertEquals(1L, java.util.stream.StreamSupport.stream(rule.instructions.spliterator(), false)
+                    .filter(i -> i instanceof org.objectweb.asm.tree.MethodInsnNode call
+                            && call.name.equals("canBeHitByProjectile")).count(), caller[0]);
+        }
+    }
+
     /** A new vanilla entity whose damage does something of its own needs a guard, or a reason here. */
     @Test
     void everyVanillaDamageMethodIsGuardedOrHarmless() throws Exception {
@@ -216,6 +243,12 @@ class PortalDestructiveEntryTest {
                 "BlockAttachedEntity", "Cushion", "ItemFrame",
                 // The dragon uses no portal.
                 "EnderDragon", "EnderDragonPart")), open);
+    }
+
+    private static final class Target extends ProjectileTargetPortalReservationMixin implements PortalReservation {
+        boolean pending = true;
+        @Override public boolean fabrolia$isPortalPending() { return pending; }
+        @Override public boolean fabrolia$isPortalResolutionOwner() { return resolver.get() == this; }
     }
 
     private static final class Crystal extends HitPortalReservationMixin implements PortalReservation {
