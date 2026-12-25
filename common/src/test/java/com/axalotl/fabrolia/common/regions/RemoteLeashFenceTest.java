@@ -15,6 +15,9 @@ import net.minecraft.world.level.ChunkPos;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
+import java.util.Map;
+import java.util.UUID;
+
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.set;
@@ -59,14 +62,37 @@ final class RemoteLeashFenceTest {
         assertTrue(ParallelProcessor.leashedOutsideIsland(root, f.runtime, f.home), "a passenger ticks with its vehicle");
     }
 
+    /** A mob led by a player, saved and loaded again: its first tick ties it to the holder with that UUID. */
+    @Test
+    void aLoadedMobWhoseHolderIsInAnotherIslandRequiresTheGlobalFence() throws Exception {
+        Fixture f = new Fixture();
+        Leashed mob = f.mob(null, null);
+        mob.leash = (Leashable.LeashData) unsafe().allocateInstance(Leashable.LeashData.class);
+        UUID holder = new UUID(1L, 2L);
+        mob.leash.delayedLeashInfo = Either.left(holder);
+        assertFalse(ParallelProcessor.leashedOutsideIsland(mob, f.runtime, f.home), "nobody to tie it to yet");
+        f.level.loaded = Map.of(holder, f.holder(5, f.level));
+        assertFalse(ParallelProcessor.leashedOutsideIsland(mob, f.runtime, f.home));
+        f.level.loaded = Map.of(holder, f.holder(1029, f.level));
+        assertTrue(ParallelProcessor.leashedOutsideIsland(mob, f.runtime, f.home));
+    }
+
+    private static final class LoadedLevel extends ServerLevel {
+        Map<UUID, Entity> loaded;
+        private LoadedLevel() { super(null, null, null, null, null, null, null, false); }
+        @Override public Entity getEntity(UUID uuid) { return loaded.get(uuid); }
+    }
+
     private static final class Fixture {
+        final LoadedLevel level;
         final RegionizedServer runtime;
         final ThreadedRegionizer regionizer;
         final IslandRegistry.PIsland home;
         final IslandRegistry.PIsland other;
 
         Fixture() throws Exception {
-            ServerLevel level = (ServerLevel) unsafe().allocateInstance(ServerLevel.class);
+            level = (LoadedLevel) unsafe().allocateInstance(LoadedLevel.class);
+            level.loaded = Map.of();
             runtime = (RegionizedServer) unsafe().allocateInstance(RegionizedServer.class);
             regionizer = new ThreadedRegionizer(level, new RegionGrid(3));
             regionizer.owner = runtime;

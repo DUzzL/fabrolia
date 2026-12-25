@@ -633,10 +633,10 @@ public final class ParallelProcessor {
 
     /**
      * True when a leash in {@code entity}'s tree leads into another island: the mob or its holder was moved by a
-     * command, a pearl or a gateway, or a loaded mob looks for its fence. Vanilla's {@code Leashable.tickLeash}
-     * then breaks the leash, which searches the mobs at the holder and removes a fence knot there, or puts a new
-     * knot on the fence. A leash breaks after a few blocks, so this lasts one tick. A holder in another level
-     * does not break it; vanilla leaves that one alone.
+     * command, a pearl or a gateway, or a loaded mob looks for its fence or its holder. Vanilla's
+     * {@code Leashable.tickLeash} then breaks the leash, which searches the mobs at the holder and removes a fence
+     * knot there, ties the mob to its holder, or puts a new knot on the fence. A leash breaks after a few blocks, so
+     * this lasts one tick. A holder in another level does not break it; vanilla leaves that one alone.
      */
     public static boolean leashedOutsideIsland(Entity entity,
                                                com.axalotl.fabrolia.common.regions.RegionizedServer runtime,
@@ -646,8 +646,13 @@ public final class ParallelProcessor {
             var leash = leashable.getLeashData();
             if (leash != null) {
                 Entity holder = leash.leashHolder;
-                net.minecraft.core.BlockPos fence = leash.delayedLeashInfo == null ? null
-                        : leash.delayedLeashInfo.right().orElse(null);
+                net.minecraft.core.BlockPos fence = null;
+                if (leash.delayedLeashInfo != null) {
+                    fence = leash.delayedLeashInfo.right().orElse(null);
+                    if (holder == null) {
+                        holder = leash.delayedLeashInfo.left().map(runtime.level::getEntity).orElse(null);
+                    }
+                }
                 if (holder != null && holder.level() == runtime.level
                         && runtime.islandOwnerOfChunk(holder.chunkPosition().pack()) != owner
                         || fence != null && runtime.islandOwnerOfChunk(
