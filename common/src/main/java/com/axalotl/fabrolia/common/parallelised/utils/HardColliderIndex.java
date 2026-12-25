@@ -87,6 +87,7 @@ public final class HardColliderIndex {
     /** Boxes spanning more cells per axis than this are scanned by every query instead. */
     private static final int MAX_FILED_SPAN = 4;
     private static final Member[] NONE = new Member[0];
+    private static final Logger LOGGER = LogUtils.getLogger();
 
     private HardColliderIndex() {}
 
@@ -469,7 +470,6 @@ public final class HardColliderIndex {
      * Read on the first query, after the target classes were transformed.
      */
     private static final class VanillaRules {
-        private static final Logger LOGGER = LogUtils.getLogger();
         private static final String STORAGE = "net.minecraft.world.level.entity.";
 
         static final boolean SECTIONS =
@@ -481,23 +481,24 @@ public final class HardColliderIndex {
                         && untouched("net.minecraft.world.level.EntityGetter", "getEntityCollisions")
                         && untouched("net.minecraft.world.level.Level", "getEntities")
                         && untouched(STORAGE + "LevelEntityGetterAdapter", "get");
+    }
 
-        private static boolean untouched(String target, String... methods) {
-            for (IMixinInfo mixin : Mixins.getMixinsForClass(target)) {
-                String name = mixin.getClassName();
-                if (name.startsWith("com.axalotl.fabrolia.")) continue;
-                try {
-                    if (!mentions(MixinService.getService().getBytecodeProvider().getClassNode(name), methods)) {
-                        continue;
-                    }
-                } catch (ClassNotFoundException | IOException | RuntimeException unreadable) {
-                    // It cannot be classified, so it counts as changing the rules.
+    /** Whether no foreign mixin applied to the loaded target class names any of the methods. */
+    static boolean untouched(String target, String... methods) {
+        for (IMixinInfo mixin : Mixins.getMixinsForClass(target)) {
+            String name = mixin.getClassName();
+            if (name.startsWith("com.axalotl.fabrolia.")) continue;
+            try {
+                if (!mentions(MixinService.getService().getBytecodeProvider().getClassNode(name), methods)) {
+                    continue;
                 }
-                LOGGER.info("Entity collision queries keep the full section walk: {} may change {}", name, target);
-                return false;
+            } catch (ClassNotFoundException | IOException | RuntimeException unreadable) {
+                // It cannot be classified, so it counts as changing the rules.
             }
-            return true;
+            LOGGER.info("Keeping vanilla's own walk: {} may change {}", name, target);
+            return false;
         }
+        return true;
     }
 
     /** Whether the class names any of the methods: in an injector, an overwrite or a call. */

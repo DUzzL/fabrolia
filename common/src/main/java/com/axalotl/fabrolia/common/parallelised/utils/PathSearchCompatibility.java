@@ -9,6 +9,8 @@ public final class PathSearchCompatibility {
     private static volatile boolean nativePoiOrder = true;
     private static volatile boolean nativeSectionReads = true;
     private static volatile boolean nativeGates = true;
+    private static volatile boolean nativeClassification = true;
+    private static volatile boolean nativeContainerWrites = true;
 
     private PathSearchCompatibility() {}
 
@@ -48,12 +50,42 @@ public final class PathSearchCompatibility {
         if (targets.contains("net.minecraft.world.level.chunk.storage.SectionStorage")) {
             nativeSectionReads = false;
         }
+        observeClassification(targets, mixin);
         // Wover repairs old bed entries in checkConsistencyWithBlocks. Any other
         // transformer might replace the comparator or wrap Stream.sorted itself.
         if (targets.contains("net.minecraft.world.entity.ai.village.poi.PoiManager")
                 && !mixin.equals("org.betterx.wover.poi.mixin.PoiManagerMixin")) {
             nativePoiOrder = false;
         }
+    }
+
+    // These only answer from block states (Fabric's providers and Passable Foliage's Leaf Walker are
+    // asked at run time); any other hook may answer from the mob or the position.
+    private static void observeClassification(List<String> targets, String mixin) {
+        if ((targets.contains("net.minecraft.world.level.pathfinder.WalkNodeEvaluator")
+                || targets.contains("net.minecraft.world.level.pathfinder.PathfindingContext")
+                || targets.contains("net.minecraft.world.level.pathfinder.PathTypeCache"))
+                && !mixin.equals("net.fabricmc.fabric.mixin.content.registry.WalkNodeEvaluatorMixin")
+                && !mixin.equals("net.fabricmc.fabric.mixin.content.registry.PathfindingContextMixin")
+                && !mixin.equals("snownee.passablefoliage.mixin.fabric.WalkNodeEvaluatorMixin")
+                && !mixin.equals("snownee.passablefoliage.mixin.PathfindingContextMixin")) {
+            nativeClassification = false;
+        }
+        // None of these container mixins adds a way to change the contents.
+        if (targets.contains("net.minecraft.world.level.chunk.PalettedContainer")
+                && !mixin.equals("org.embeddedt.modernfix.common.mixin.perf.compact_bit_storage.PalettedContainerMixin")
+                && !mixin.equals("malte0811.ferritecore.mixin.threaddetec.PalettedContainerMixin")
+                && !mixin.equals("net.caffeinemc.mods.sodium.mixin.core.world.chunk.PalettedContainerMixin")) {
+            nativeContainerWrites = false;
+        }
+    }
+
+    public static boolean nativeClassification() {
+        return nativeClassification;
+    }
+
+    public static boolean nativeContainerWrites() {
+        return nativeContainerWrites;
     }
 
     public static void disableWalkShortcuts() {
