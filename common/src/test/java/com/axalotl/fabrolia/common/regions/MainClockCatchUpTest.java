@@ -244,8 +244,8 @@ class MainClockCatchUpTest {
         int ran = tick.indexOf("original.call(server, haveTime);", noted);
         assertTrue(noted > 0 && ran > noted, "the bound is noted at the start of tickServer");
         String start = section(commonRegionsSource("MainClock.java"),
-                "public static void noteTickStart(MinecraftServer server) {", "static long leadBound(");
-        assertTrue(start.contains("leadTickPublished = published;"),
+                "public static void notePackets() {", "public static void noteTickStart(MinecraftServer server) {");
+        assertTrue(mixin.indexOf("MainClock.notePackets();") > 0 && start.contains("leadTickPublished = published;"),
                 "with the publish the tick starts with: a tick that publishes nothing (the empty-server pause "
                         + "runs autosave and the connections only) has no islands to wait for");
     }

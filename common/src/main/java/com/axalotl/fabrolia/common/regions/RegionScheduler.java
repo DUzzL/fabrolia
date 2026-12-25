@@ -1072,6 +1072,11 @@ public final class RegionScheduler {
             failure = FailStops.mergeFailureCapped(failure, cleanup);
         }
         try {
+            for (RegionizedServer rs : levels) OwedLight.handOverAll(rs);
+        } catch (Throwable cleanup) {
+            failure = FailStops.mergeFailureCapped(failure, cleanup);
+        }
+        try {
             CrossDimLinks.reset();
         } catch (Throwable cleanup) {
             failure = FailStops.mergeFailureCapped(failure, cleanup);

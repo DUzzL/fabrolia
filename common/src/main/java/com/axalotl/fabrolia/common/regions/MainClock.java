@@ -167,6 +167,8 @@ public final class MainClock {
     // with, the bound of the wait after it, whether the last wait ran to its bound, the wait itself
     // (0 = none), its last boundary pass and the end of its last check, and its nested time so far.
     private static Published leadTickPublished;
+    /** Physical Main is in a tick ({@link #notePackets}), not in its wait for the next one. */
+    private static boolean inTick;
     private static long leadBound;
     private static boolean leadBoundReached;
     private static long leadWaitSince;
@@ -212,6 +214,7 @@ public final class MainClock {
     static void reset() {
         published = null;
         leadTickPublished = null;
+        inTick = false;
         leadBound = 0L;
         leadBoundReached = false;
         leadWaitSince = 0L;
@@ -224,6 +227,12 @@ public final class MainClock {
     static long tick() {
         Published p = published;
         return p == null ? Long.MIN_VALUE : p.tick;
+    }
+
+    /** Physical Main: the tick it is in, also ahead of its publish, and between two ticks the last one. */
+    static long currentTick() {
+        Published p = published;
+        return p == null ? Long.MIN_VALUE : inTick && p == leadTickPublished ? p.tick + 1 : p.tick;
     }
 
     /** Main's tick period at the last publish, or {@code fallback} before the first one. */
@@ -402,14 +411,26 @@ public final class MainClock {
     }
 
     /**
-     * Physical Main, as its {@code tickServer} starts: the bound of the wait after this tick, and
-     * the publish the tick starts with (a tick that publishes nothing is waited after by nobody).
+     * Physical Main, ahead of the packets that came since its last tick, and with them of the tick itself: nothing
+     * happens between the two. Notes the publish the tick starts with (a tick that publishes nothing is waited after
+     * by nobody).
      */
-    public static void noteTickStart(MinecraftServer server) {
+    public static void notePackets() {
         leadTickPublished = published;
+        inTick = true;
+    }
+
+    /** Physical Main, as its {@code tickServer} starts: the bound of the wait after this tick. */
+    public static void noteTickStart(MinecraftServer server) {
         leadBound = leadBound(Util.getNanos(), server.getNextTickTime(),
                 server.tickRateManager().nanosecondsPerTick(), leadBound, leadBoundReached);
         leadBoundReached = false;
+    }
+
+    /** Physical Main, once its {@code tickServer} is over. */
+    public static void noteTickEnd() {
+        inTick = false;
+        OwedLight.sweep(published == leadTickPublished);
     }
 
     /**

@@ -277,7 +277,7 @@ public final class OrderIds {
                 + " movedRecords=" + stats.movedRecords()
                 + LandingGate.diagnostics() + CouplingGroups.diagnostics()
                 + CommandState.diagnostics() + BirthClock.diagnostics() + IslandTickUnit.catchUpDiagnostics()
-                + MainClock.diagnostics() + PlayerTickOrder.diagnostics() + FreshBlockEntities.diagnostics()
+                + MainClock.diagnostics() + PlayerTickOrder.diagnostics() + FreshBlockEntities.diagnostics() + OwedLight.diagnostics()
                 + NewlyTickingChunks.diagnostics() + NetherPortalTransfers.diagnostics();
     }
 

@@ -293,6 +293,9 @@ public final class IslandRegistry {
         final java.util.concurrent.ConcurrentLinkedQueue<net.minecraft.world.level.block.entity.BlockEntity>
                 freshBlockEntities = FreshBlockEntities.newQueue();
 
+        /** What the light engine hears of at the end of this island's tick. */
+        final OwedLight light = new OwedLight();
+
         /** Coordinator, once per unit: swap out mid-unit registrations. */
         ArrayList<net.minecraft.world.level.block.entity.TickingBlockEntity> drainPendingUnitBes() {
             synchronized (pendingUnitBes) {
@@ -799,6 +802,10 @@ public final class IslandRegistry {
     /** FIX11 26.4 (owner question 8): fresh block entities of retired islands, drained by Main. */
     final java.util.concurrent.ConcurrentLinkedQueue<net.minecraft.world.level.block.entity.BlockEntity>
             orphanFreshBlockEntities = FreshBlockEntities.newQueue();
+    /** Main only, within one rebuild: what the islands that end in it still owed the light engine. */
+    final OwedLight lightOfEndedIslands = new OwedLight();
+    /** For a light engine that listens on the server thread only: what waits for that thread. */
+    final OwedLight lightForMain = new OwedLight();
     { cellToIsland.defaultReturnValue(-1L); }
     private final it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<PIsland> islands =
             new it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<>();
@@ -1058,6 +1065,7 @@ public final class IslandRegistry {
                     e.getValue().retired = true;
                 }
                 FreshBlockEntities.retire(e.getValue(), orphanFreshBlockEntities);
+                e.getValue().light.leaveTo(lightOfEndedIslands);
                 it.remove();
             }
         }

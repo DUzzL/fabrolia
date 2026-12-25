@@ -101,6 +101,18 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
                 .fabrolia$setTicketLock(this.chunkMap);
     }
 
+    /**
+     * For the light engine a chunk out of sight is full of bedrock, and lamps in it are dark. In vanilla the light of a
+     * chunk's last tick is done before it goes: whatever the server thread changes there holds the chunk for a
+     * tick. An island's change does not, and the unload waits for its light instead.
+     */
+    @ModifyExpressionValue(method = "getChunkForLighting", at = @At(value = "INVOKE",
+            target = "Lnet/minecraft/server/level/ServerChunkCache;getVisibleChunkIfPresent(J)Lnet/minecraft/server/level/ChunkHolder;"))
+    private ChunkHolder fabrolia$lightUntilTheUnload(ChunkHolder visible, int x, int z) {
+        return visible != null ? visible : ((com.axalotl.fabrolia.common.regions.RegionTickingAccess) this.chunkMap)
+                .fabrolia$unloading(ChunkPos.pack(x, z));
+    }
+
     @WrapMethod(method = "addEntity(Lnet/minecraft/world/entity/Entity;)V")
     private void fabrolia$trackPlayer(Entity entity, Operation<Void> original) {
         if (entity instanceof ServerPlayer player) {

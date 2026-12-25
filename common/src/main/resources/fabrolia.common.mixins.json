@@ -247,6 +247,7 @@
     "server.ServerTickRateManagerMixin",
     "server.ServerWaypointManagerMixin",
     "server.SimulationChunkTrackerMixin",
+    "server.ThreadedLevelLightEngineMixin",
     "server.TicketAccessor",
     "utils.EntityHandlePortalMixin",
     "utils.FallingBlockTransferMixin",

@@ -15,6 +15,9 @@ public interface RegionTickingAccess {
      */
     void fabrolia$flushDeferredOwnerUnloads();
 
+    /** Any thread: the holder of a chunk that is out of sight, but whose unload has not run yet. */
+    net.minecraft.server.level.ChunkHolder fabrolia$unloading(long chunkKey);
+
     /**
      * Visit every player {@code DistanceManager.playersPerChunk} counts for
      * natural spawning (PlayerMap members with the ignored bit clear), with

@@ -68,12 +68,15 @@ final class ChunkUnloadOwnershipWiringTest {
         int revival = callIndex(execute,
                 "it/unimi/dsi/fastutil/longs/Long2ObjectLinkedOpenHashMap",
                 "get");
+        int waitsForLight = callIndex(execute, UNLOAD_TASK, "comeAgain");
         int owner = callIndex(execute, REGION_RUNTIME, "islandOwnerOfChunk");
-        int deferCommit = callIndex(execute,
+        assertTrue(revival >= 0 && waitsForLight > revival && owner > waitsForLight,
+                "holder identity must be revalidated before execution-time ownership and defer,"
+                        + " and a chunk that waits for its light stops no island");
+        assertEquals(2, callCount(execute, UNLOAD_TASK, "comeAgain"));
+        assertEquals(1, callCount(method(taskType, "comeAgain"),
                 "com/axalotl/fabrolia/common/regions/RegionScheduler",
-                "commitSuccessIfHealthy");
-        assertTrue(revival >= 0 && owner > revival && deferCommit > owner,
-                "holder identity must be revalidated before execution-time ownership and defer");
+                "commitSuccessIfHealthy"));
         assertEquals(1, taskType.methods.stream().mapToInt(candidate ->
                         callCount(candidate,
                                 "java/util/concurrent/ConcurrentLinkedQueue",

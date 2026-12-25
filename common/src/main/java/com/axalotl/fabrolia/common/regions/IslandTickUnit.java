@@ -1377,6 +1377,8 @@ public final class IslandTickUnit {
                             throw new IllegalStateException(
                                     "island unit reached completion without its full body");
                         }
+                        // Vanilla works out light between two ticks. The next one starts at this commit.
+                        island.light.handOver(rs);
                         // Prepare every fallible completion dependency, then
                         // offer arrivals behind a receipt. Successor
                         // publication still happens under this claim; only

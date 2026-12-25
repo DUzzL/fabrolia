@@ -33,6 +33,7 @@ import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.Redirect;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 import java.util.Collection;
@@ -114,6 +115,11 @@ public class MinecraftServerMixin {
                 server, () -> original.call(server, nextTick));
     }
 
+    @Inject(method = "processPacketsAndTick(Z)V", at = @At("HEAD"))
+    private void fabrolia$noteThePacketsOfTheTick(boolean sprinting, CallbackInfo ci) {
+        MainClock.notePackets();
+    }
+
     @WrapOperation(
             method = "processPacketsAndTick(Z)V",
             at = @At(value = "INVOKE",
@@ -128,6 +134,7 @@ public class MinecraftServerMixin {
         // Never put this in a finally: a failed vanilla tick selects fail-stop
         // and cannot expose a queued lifecycle transition as later success.
         original.call(server, haveTime);
+        MainClock.noteTickEnd();
         // The complete tickServer stack has returned. In normal ticks that also
         // means tickChildren, its command fences, and every stage ExternalPermit;
         // the empty-server pause branch is covered even though it skips

@@ -221,8 +221,8 @@ Core concepts and the classes that own them:
 ### One Main tick (physical Main)
 1. Server loop: `C/mixin/server/MinecraftServerMixin.java`.
    - `pollTask` HEAD → `RegionScheduler.throwWorkerFailureIfAny`.
-   - After `tickServer`: `RegionScheduler.drainDeferredLifecycleTransitionsAtPostTickBoundary`.
-   - `tickServer` start → `MainClock.noteTickStart` (the lead wait's bound).
+   - After `tickServer`: `MainClock.noteTickEnd` (`OwedLight.sweep`: no island that stands still keeps light changes back), then `RegionScheduler.drainDeferredLifecycleTransitionsAtPostTickBoundary`.
+   - `processPacketsAndTick` start → `MainClock.notePackets` (the packets belong to the tick right behind them); `tickServer` start → `MainClock.noteTickStart` (the lead wait's bound).
    - Vanilla's wait for the next tick (`fabrolia$markExactTopLevelManagedBlock`), once the tick is due:
      first `MainClock.awaitsIslands` (the islands that keep Main's pace finish its tick, at most
      until `MainClock.leadBound`), then `NetherPortalTransfers.holdsNextTick` keeps the next
@@ -295,6 +295,7 @@ Body (L = `logicalTick + 1` is written into `d.unitGameTime`):
 15. `ChunkDelivery.sealPending`
 
 Tail:
+- `OwedLight.handOver`: the light engine hears of the unit's block changes only now, and of those Main made in the island's chunks ahead of this unit. As in vanilla, light changes between two ticks. The engine must hear of the changes of one chunk in their order (one queue entry per chunk), and whoever saves, sends or forgets a chunk's light calls `OwedLight.tellOfChunk` first (`ChunkMapMixin`, `ThreadedLevelLightEngineMixin`, `FabroliaC2meChunkTeardownMixin`). The engine must also see the chunk: vanilla's finds one that is out of sight until its unload has run (`ServerChunkCacheMixin.fabrolia$lightUntilTheUnload`). ScalableLux without C2ME listens on Main only and drops what it hears of a chunk out of sight: it gets the changes through `IslandRegistry.lightForMain`, and an unloading chunk comes back for them (`OwedLight.tellOfUnloading`).
 - `prepareCompletion` and `CrossDimArrivals.prepareSeal`, then `RegionScheduler.commitSuccessIfHealthy` (`AttemptOutcome.ADVANCED`; L++).
 - On HOLD, the tail commits without advancing L.
 - Invariant: **L moves only through the unit's successful completion.**
@@ -366,6 +367,7 @@ Commands are registered in `FabroliaCommand.register` (bare `/fabrolia` and `hel
 | Entity invisible / ghost / not tracked | `IslandEntityTracking` (`route`, `flush`), `NearbyEntityTrackingMixin`, `TrackerIndexChanges`, `ChunkMapTrackedEntityMixin` |
 | Mob spawning differs | `ServerChunkCacheMixin.fabrolia$tickIslandChunks`, `NaturalSpawnChunks`, `SpawnCapLanes`, `SpawnCensus`, `LocalCapPackReservation`. |
 | Redstone / scheduled-tick timing differs | `IslandScheduledTicks`, `TickDomains` (clock domain per container), `LevelTicksMixin`, `CausalScheduledTickIndex`; repair: `regions ticks` (`TickInspector`) |
+| Light wrong; a daylight detector, a burning mob or a spawn sees a change a tick early or late | `OwedLight` (counters `lightBlocks`, `lightHandedOver`, `lightSwept` in `regions debug orderids`), `LevelChunkMixin.fabrolia$checkLightAfterTheTick`, `ThreadedLevelLightEngineMixin` |
 | Hopper / furnace / BE timing | `IslandBlockEntityTicks`, `BlockEntitySleepDomains`, `HopperClockHeal`, `C/mixin/lithium/FabroliaLithiumHopperSleepMixin.java`; first tick (block entities and scheduled ticks) in a chunk that just started ticking: `NewlyTickingChunks` (counters `newlyTicking*` in `regions debug orderids`) |
 | Portal / dimension bug | `EntityHandlePortalMixin` → `NetherPortalTransfers` / `PlayerDimensionTransition.deferPortal`; non-players: `CrossDimTeleportMixin` → `CrossDimArrivals`; end platform: `EndPlatformHandoff` |
 | Ender pearls lost / chunk tickets | `C/parallelised/utils/PearlRegistration.java`, `PearlLoadRecovery.java`, `C/utils/PearlTicketHold.java`, `PearlTrace.java` |
@@ -477,6 +479,7 @@ Key files in `C/regions/`, grouped by topic. Each name is `C/regions/<Name>.java
   - Block entities: `IslandBlockEntityTicks`, `FreshBlockEntities` (NeoForge and Balm `onLoad`), `NewlyTickingChunks` (the first tick in a chunk that starts ticking), `BlockEntityTickerAccess`, `BlockEntityTickerList`, `BlockEntityTickerPositionIndex`, `BlockEntitySleepDomains`, `BlockEntityIndexRetention`, `BoundedPendingQueue`, `HopperClockHeal`
   - Block events and updates: `IslandBlockEvents`, `BlockEventQueueAccess`, `IslandBlockUpdateAccess`, `GlobalBlockUpdateDrain`, `MainPacketBlockCorrections`, `BlockTickingPassAccess`
   - Chunk pass and spawning: `IslandChunkPassAccess`, `NaturalSpawnChunks`, `SpawnCapLanes`, `BlockTickPositions`
+  - Light: `OwedLight`
   - Raids: `RaidIslandDispatch`, `RaidOwnership`, `RaidOwnerAccess`, `RaidRegistryAccess`
   - POI: `PoiPublicationFence`
 - **Portals / cross-dim:** `NetherPortalTransfers`, `NetherSourceCohorts`, `NetherPortalPreparation`, `NetherPortalPlayerAccess`, `PortalBorderSnapshot`, `CrossDimArrivals`, `CrossDimLinks`, `CrossDimProjection`, `ArrivalReleaseRule`, `EndPlatformHandoff`, `EndArrivalSavedData`

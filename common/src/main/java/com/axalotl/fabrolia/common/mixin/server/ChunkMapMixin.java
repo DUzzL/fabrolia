@@ -231,7 +231,7 @@ public abstract class ChunkMapMixin extends SimpleRegionStorage implements Chunk
             long chunkPos, ChunkHolder holder) {
         FabroliaOwnerSafeUnloadTask task = new FabroliaOwnerSafeUnloadTask(
                 this.level, chunkPos, holder, this.pendingUnloads,
-                this.fabrolia$deferredOwnerUnloads, body);
+                this.fabrolia$deferredOwnerUnloads, this.fabrolia$unloading, body);
         try {
             CompletableFuture<Void> dispatched =
                     original.call(saveSyncFuture, task, executor);
@@ -256,6 +256,13 @@ public abstract class ChunkMapMixin extends SimpleRegionStorage implements Chunk
     private void fabrolia$drainOwnerSafeUnloadsAtProcessHead(
             BooleanSupplier haveTime, CallbackInfo ci) {
         fabrolia$drainDeferredOwnerUnloads(false);
+    }
+
+    /** The chunks wait for their light before a player gets them: also for what their islands still owe the engine. */
+    @Inject(method = "waitForLightBeforeSending", at = @At("HEAD"))
+    private void fabrolia$tellOfTheLightFirst(ChunkPos center, int chunkRadius, CallbackInfo ci) {
+        ChunkPos.rangeClosed(center, chunkRadius + 1).forEach(pos ->
+                com.axalotl.fabrolia.common.regions.OwedLight.tellOfChunk(this.level, pos.pack()));
     }
 
     /** Keep shutdown/idle drains alive until every accepted unload body ran. */
@@ -315,8 +322,11 @@ public abstract class ChunkMapMixin extends SimpleRegionStorage implements Chunk
         private final ChunkHolder holder;
         private final Long2ObjectLinkedOpenHashMap<ChunkHolder> pendingUnloads;
         private final ConcurrentLinkedQueue<FabroliaOwnerSafeUnloadTask> deferred;
+        private final java.util.concurrent.ConcurrentHashMap<Long, FabroliaOwnerSafeUnloadTask> unloading;
         private final Runnable body;
         private final CompletableFuture<Void> completion = new CompletableFuture<>();
+        /** The light of the chunk's last changes, once the engine was asked for it. */
+        private CompletableFuture<?> light;
 
         FabroliaOwnerSafeUnloadTask(
                 net.minecraft.server.level.ServerLevel level,
@@ -324,6 +334,7 @@ public abstract class ChunkMapMixin extends SimpleRegionStorage implements Chunk
                 ChunkHolder holder,
                 Long2ObjectLinkedOpenHashMap<ChunkHolder> pendingUnloads,
                 ConcurrentLinkedQueue<FabroliaOwnerSafeUnloadTask> deferred,
+                java.util.concurrent.ConcurrentHashMap<Long, FabroliaOwnerSafeUnloadTask> unloading,
                 Runnable body) {
             this.level = java.util.Objects.requireNonNull(level, "level");
             this.chunkPos = chunkPos;
@@ -331,7 +342,10 @@ public abstract class ChunkMapMixin extends SimpleRegionStorage implements Chunk
             this.pendingUnloads = java.util.Objects.requireNonNull(
                     pendingUnloads, "pendingUnloads");
             this.deferred = java.util.Objects.requireNonNull(deferred, "deferred");
+            this.unloading = java.util.Objects.requireNonNull(unloading, "unloading");
             this.body = java.util.Objects.requireNonNull(body, "body");
+            unloading.put(chunkPos, this);
+            completion.whenComplete((over, failure) -> unloading.remove(chunkPos, this));
         }
 
         CompletableFuture<Void> completion() {
@@ -364,7 +378,9 @@ public abstract class ChunkMapMixin extends SimpleRegionStorage implements Chunk
                 // Vanilla's remove(pos, holder) is the final revival guard.
                 // Recheck before claiming as well, so a deferred stale task
                 // cannot fence or consume a replacement holder at this key.
-                if (pendingUnloads.get(chunkPos) != holder) {
+                // A chunk that came back and left again has a newer task for
+                // the same holder, and only that one unloads it.
+                if (pendingUnloads.get(chunkPos) != holder || unloading.get(chunkPos) != this) {
                     complete(outcome);
                     return;
                 }
@@ -378,6 +394,10 @@ public abstract class ChunkMapMixin extends SimpleRegionStorage implements Chunk
                     complete(outcome);
                     return;
                 }
+                if (light != null && !light.isDone()) {
+                    comeAgain();
+                    return;
+                }
                 com.axalotl.fabrolia.common.regions.IslandRegistry.PIsland owner =
                         runtime.islandOwnerOfChunk(chunkPos);
                 if (owner == null || owner.retired
@@ -386,19 +406,16 @@ public abstract class ChunkMapMixin extends SimpleRegionStorage implements Chunk
                     // A null current owner is safe: topology can publish that
                     // state only from Main's all-claims rebuild window, before
                     // any successor unit is admitted.
+                    if (waitsForItsLight()) return;
                     runBody(outcome);
                     complete(outcome);
                     return;
                 }
                 if (!topLevel) {
-                    // Success-only publication: a peer fatal winner may cancel
-                    // this successor instead of leaving a hidden accepted task.
-                    com.axalotl.fabrolia.common.regions.RegionScheduler
-                            .commitSuccessIfHealthy(() -> deferred.add(this));
+                    comeAgain();
                     return;
                 }
-                runWithOwnerClaim(owner, outcome);
-                complete(outcome);
+                if (runWithOwnerClaim(owner, outcome)) complete(outcome);
             } catch (Throwable thrown) {
                 Throwable winner =
                         com.axalotl.fabrolia.common.regions.RegionScheduler
@@ -413,15 +430,40 @@ public abstract class ChunkMapMixin extends SimpleRegionStorage implements Chunk
                     .runSuccessBodyIfHealthy(() -> outcome.run(body));
         }
 
-        private void runWithOwnerClaim(
+        /** At the head of the next {@code processUnloads}, or in the next level save, whichever comes first. */
+        private void comeAgain() {
+            // Success-only publication: a peer fatal winner may cancel
+            // this successor instead of leaving a hidden accepted task.
+            com.axalotl.fabrolia.common.regions.RegionScheduler
+                    .commitSuccessIfHealthy(() -> deferred.add(this));
+        }
+
+        /**
+         * The engine hears of a tick's changes only at the end of the island's tick, which can be this moment. The
+         * chunk would be saved with its light from before, so it waits for the engine and unloads then. A level save
+         * does not wait: under all claims the chunk is saved as it is, as in vanilla.
+         */
+        private boolean waitsForItsLight() {
+            if (!com.axalotl.fabrolia.common.regions.OwedLight.tellOfUnloading(level, chunkPos)) return false;
+            light = level.getChunkSource().getLightEngine()
+                    .waitForPendingTasks(ChunkPos.getX(chunkPos), ChunkPos.getZ(chunkPos));
+            comeAgain();
+            return true;
+        }
+
+        private boolean runWithOwnerClaim(
                 com.axalotl.fabrolia.common.regions.IslandRegistry.PIsland owner,
                 com.axalotl.fabrolia.common.regions.VanillaOutcome<Void> outcome) {
             boolean release = false;
+            boolean ran = false;
             Throwable failure = null;
             try {
                 release = com.axalotl.fabrolia.common.regions.IslandCommands
                         .mainClaimScoped(owner);
-                runBody(outcome);
+                if (!waitsForItsLight()) {
+                    runBody(outcome);
+                    ran = true;
+                }
             } catch (Throwable bodyFailure) {
                 failure = com.axalotl.fabrolia.common.regions.RegionScheduler
                         .publishFatalAndSelectWinner(bodyFailure);
@@ -440,6 +482,7 @@ public abstract class ChunkMapMixin extends SimpleRegionStorage implements Chunk
             if (failure != null) {
                 FailStops.<RuntimeException>rethrow(failure);
             }
+            return ran;
         }
 
         /**
@@ -464,6 +507,14 @@ public abstract class ChunkMapMixin extends SimpleRegionStorage implements Chunk
             fabrolia$deferredOwnerUnloads;
     @Unique
     private boolean fabrolia$drainingOwnerUnloads;
+    @Unique
+    private java.util.concurrent.ConcurrentHashMap<Long, FabroliaOwnerSafeUnloadTask> fabrolia$unloading;
+
+    @Override
+    public ChunkHolder fabrolia$unloading(long chunkKey) {
+        FabroliaOwnerSafeUnloadTask task = this.fabrolia$unloading.get(chunkKey);
+        return task == null ? null : task.holder;
+    }
 
     @Override
     public Iterable<ChunkHolder> fabrolia$visibleHolders() {
@@ -586,6 +637,7 @@ public abstract class ChunkMapMixin extends SimpleRegionStorage implements Chunk
                 com.axalotl.fabrolia.common.regions.RegionWorkerThread::prepareTrackerPages);
         pendingGenerationTasks = new ConcurrentList<>();
         fabrolia$deferredOwnerUnloads = new ConcurrentLinkedQueue<>();
+        fabrolia$unloading = new java.util.concurrent.ConcurrentHashMap<>();
         fabrolia$holderMapReplaced = fabrolia$implementsForeignHolderLookup(((Object) this).getClass());
         fabrolia$visibleRead = fabrolia$holderMapReplaced ? null : VisibleChunkReadSnapshot.of(this.visibleChunkMap);
         // Island workers add (LevelChunk#markUnsaved) while Main iterates in

@@ -5,11 +5,13 @@ import com.axalotl.fabrolia.common.regions.ChunkPostProcessing;
 import com.axalotl.fabrolia.common.regions.ChunkRegionKeyed;
 import com.axalotl.fabrolia.common.regions.EndPortalChunk;
 import com.axalotl.fabrolia.common.regions.LevelTicksIslandAccess;
+import com.axalotl.fabrolia.common.regions.OwedLight;
 import com.axalotl.fabrolia.common.regions.TickDomains;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import it.unimi.dsi.fastutil.ints.Int2ObjectMap;
+import net.minecraft.core.BlockPos;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.Level;
@@ -19,6 +21,7 @@ import net.minecraft.world.level.block.entity.TheEndPortalBlockEntity;
 import net.minecraft.world.level.chunk.ChunkAccess;
 import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.gameevent.GameEventListenerRegistry;
+import net.minecraft.world.level.lighting.LevelLightEngine;
 import net.minecraft.world.ticks.LevelChunkTicks;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
@@ -144,6 +147,21 @@ public abstract class LevelChunkMixin implements ChunkRegionKeyed, EndPortalChun
         } finally {
             lane.fabrolia$tickStripes().unlock(chunkKey);
         }
+    }
+
+    /** Light changes between two ticks of the island, as in vanilla ({@link OwedLight}). */
+    @WrapOperation(method = "setBlockState", at = @At(value = "INVOKE",
+            target = "Lnet/minecraft/world/level/lighting/LevelLightEngine;checkBlock(Lnet/minecraft/core/BlockPos;)V"))
+    private void fabrolia$checkLightAfterTheTick(LevelLightEngine engine, BlockPos pos, Operation<Void> original) {
+        if (!OwedLight.checkLater(this.level, pos)) original.call(engine, pos);
+    }
+
+    @WrapOperation(method = "setBlockState", at = @At(value = "INVOKE",
+            target = "Lnet/minecraft/world/level/lighting/LevelLightEngine;"
+                    + "updateSectionStatus(Lnet/minecraft/core/BlockPos;Z)V"))
+    private void fabrolia$noteSectionAfterTheTick(LevelLightEngine engine, BlockPos pos, boolean empty,
+                                                  Operation<Void> original) {
+        if (!OwedLight.sectionLater(this.level, pos, empty)) original.call(engine, pos, empty);
     }
 
     @WrapMethod(method = "postProcessGeneration")

@@ -7,6 +7,7 @@ import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import it.unimi.dsi.fastutil.objects.ObjectLinkedOpenHashSet;
 import net.minecraft.SharedConstants;
+import net.minecraft.core.BlockPos;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.Bootstrap;
 import net.minecraft.server.ServerTickRateManager;
@@ -15,6 +16,7 @@ import net.minecraft.server.level.ChunkMap;
 import net.minecraft.server.level.DistanceManager;
 import net.minecraft.server.level.ServerChunkCache;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.server.level.ThreadedLevelLightEngine;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.entity.EntityTypes;
@@ -124,6 +126,33 @@ final class IslandUnitContinuationTest {
             };
             f.releaseMember.countDown();
             f.awaitDone(f.submit(f.island));
+        }
+    }
+
+    /** {@link OwedLight}: as in vanilla, where light changes between two ticks. */
+    @Test
+    void theLightEngineHearsOfATicksChangesBeforeTheNextTickCanStart() throws Exception {
+        try (Fixture f = new Fixture(1, false)) {
+            BlockPos lamp = FIRST_CHUNK.getBlockAt(3, 70, 4);
+            var engine = OwedLightTest.Engine.create();
+            f.level.chunks.light = engine;
+            Runnable head = f.level.chunks.head;
+            f.level.chunks.head = () -> {
+                assertTrue(OwedLight.checkLater(f.level, lamp));
+                head.run();
+            };
+            f.memberSuccess = () -> {
+                assertTrue(OwedLight.sectionLater(f.level, lamp, false));
+                assertTrue(engine.heard.isEmpty(), "in the middle of the tick");
+            };
+            engine.onHearing = () -> {
+                assertEquals(INITIAL_TICK, f.island.logicalTick, "the next tick may start");
+                assertTrue(f.island.unitClaim.get());
+            };
+            f.releaseMember.countDown();
+            f.awaitDone(f.submit(f.island));
+            assertEquals(3, engine.heard.size());
+            assertEquals("start", engine.heard.getLast());
         }
     }
 
@@ -440,9 +469,11 @@ final class IslandUnitContinuationTest {
     private static final class TestChunks extends ServerChunkCache
             implements IslandChunkPassAccess, IslandBlockUpdateAccess {
         Runnable head;
+        ThreadedLevelLightEngine light;
         private TestChunks() { super(null, null, null, null, Runnable::run, null, 0, 0, false, null); }
         @Override public void fabrolia$tickIslandChunks(RegionizedServer runtime, IslandRegistry.PIsland island,
                                                         long islandTime) { head.run(); }
+        @Override public ThreadedLevelLightEngine getLightEngine() { return light; }
         @Override public void fabrolia$publishWorldBorder() {}
         @Override public void fabrolia$flushIslandBlockUpdates(RegionizedServer runtime,
                                                                IslandRegistry.PIsland island) {}

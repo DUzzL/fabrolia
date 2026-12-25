@@ -2102,6 +2102,7 @@ public final class RegionizedServer {
         if (asyncActive) {
             FreshBlockEntities.carryAtRebuild(this);
         }
+        OwedLight.carryAtRebuild(this);
         // Task #43 — cross-dimension link detection + deadline-anchor cadence
         // coupling. Deliberately INSIDE the rebuild quiesce window (review
         // D7): this level's island claims are main-held here, so link/anchor
