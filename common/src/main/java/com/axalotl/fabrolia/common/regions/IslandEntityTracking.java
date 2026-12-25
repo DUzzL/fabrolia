@@ -2,14 +2,21 @@ package com.axalotl.fabrolia.common.regions;
 
 import com.axalotl.fabrolia.common.ParallelProcessor;
 import com.axalotl.fabrolia.common.parallelised.utils.ConcurrentIdentitySet.IdentityKey;
+import net.minecraft.network.protocol.Packet;
+import net.minecraft.network.protocol.game.ClientGamePacketListener;
+import net.minecraft.server.level.ServerEntity;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.network.ServerGamePacketListenerImpl;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.Leashable;
+import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.boss.enderdragon.EnderDragon;
 import net.minecraft.world.entity.boss.wither.WitherBoss;
+import net.minecraft.world.entity.decoration.ItemFrame;
 
+import java.util.ArrayList;
 import java.util.IdentityHashMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -44,6 +51,16 @@ public final class IslandEntityTracking {
     /** Scopes of threads that are not region workers (see {@link TrackingScope}). */
     private static final ThreadLocal<TrackingScope> SCOPES =
             ThreadLocal.withInitial(TrackingScope::new);
+    /** Precedes a journaled packet which was sent to the tracking players and self. */
+    private static final Object AND_SELF = new Object();
+    /** Ends the journal of a capture which found staged membership to commit. */
+    private static final Object COMMIT = new Object();
+    private static final ClassValue<Boolean> VANILLA_CLASS = new ClassValue<>() {
+        @Override
+        protected Boolean computeValue(Class<?> type) {
+            return type.getName().startsWith("net.minecraft.world.entity.");
+        }
+    };
     /** Exact live ChunkMap tracker for a player's self-recipient publication. */
     private static final ConcurrentHashMap<IdentityKey<ServerPlayer>, IslandTrackedEntityAccess>
             PLAYER_TRACKERS = new ConcurrentHashMap<>();
@@ -70,6 +87,14 @@ public final class IslandEntityTracking {
          * field may outlive the transformed update/remove callback. */
         IslandTrackedEntityAccess commitTracker;
         IslandPendingPairing commitPending;
+        /** The tracker whose publication was already proven to have no persistent Main
+         * publisher, for the duration of that publication. */
+        IslandTrackedEntityAccess islandClock;
+        /** Set while a shared flush captures {@link #publishing}'s packets. */
+        ArrayList<Object> journal;
+        /** This coordinator's shared flush, reused between units. */
+        final ArrayList<IslandTrackedEntityAccess> batch = new ArrayList<>();
+        final IslandRanges.Ordered ordered = new IslandRanges.Ordered();
     }
 
     private static TrackingScope scope() {
@@ -780,12 +805,160 @@ public final class IslandEntityTracking {
         // still live. The identity snapshot also excludes a weak-set duplicate.
         var deferredPlayers = snapshotPendingRealPlayerTrackers(island);
         OwnedCells owned = new OwnedCells(runtime, island);
+        TrackingScope shared = sharedScope(island);
         for (IslandTrackedEntityAccess tracker : island.pendingEntityUpdates) {
-            // Only real-player self trackers are ever deferred.
-            if (deferredPlayers == null
-                    || !(tracker.fabrolia$trackedEntity() instanceof ServerPlayer)
-                    || !deferredPlayers.containsKey(tracker)) {
+            // A shared flush reads no entity here: it tells deferred trackers apart in place.
+            if (shared != null) shared.batch.add(tracker);
+            else if (!deferredSelf(deferredPlayers, tracker)) {
                 publishCurrent(runtime, island, tracker, owned);
+            }
+        }
+        if (shared != null) publishShared(runtime, island, shared, owned, deferredPlayers);
+    }
+
+    /** Only real-player self trackers are ever deferred. */
+    private static boolean deferredSelf(
+            IdentityHashMap<IslandTrackedEntityAccess, Boolean> deferredPlayers,
+            IslandTrackedEntityAccess tracker) {
+        return deferredPlayers != null
+                && tracker.fabrolia$trackedEntity() instanceof ServerPlayer
+                && deferredPlayers.containsKey(tracker);
+    }
+
+    /** The coordinator's scope when this island's flush is worth sharing, else null. */
+    private static TrackingScope sharedScope(IslandRegistry.PIsland island) {
+        return Thread.currentThread() instanceof RegionWorkerThread worker
+                && worker.allowsParallelCalculations() && TrackerSendRules.nativeSends()
+                && island.pendingEntityUpdates.size() >= IslandRanges.MIN_ITEMS
+                ? worker.trackingScope : null;
+    }
+
+    /**
+     * {@link #publishCurrent} for every batched tracker, in batch order. A tracker whose
+     * sendChanges reaches only itself and its own entity runs that body on any
+     * participant with its packets journaled; the coordinator sends them at the
+     * tracker's place in the order, so each connection sees the serial sequence.
+     */
+    private static void publishShared(RegionizedServer runtime, IslandRegistry.PIsland island,
+                                      TrackingScope scope, OwnedCells owned,
+                                      IdentityHashMap<IslandTrackedEntityAccess, Boolean> deferredPlayers) {
+        ArrayList<IslandTrackedEntityAccess> batch = scope.batch;
+        try {
+            scope.ordered.run((RegionWorkerThread) Thread.currentThread(), batch.size(),
+                    IslandRanges.GRAIN, new IslandRanges.Ordered.Items<OwnedCells>() {
+                        @Override
+                        public OwnedCells newRange() {
+                            return new OwnedCells(runtime, island);
+                        }
+
+                        @Override
+                        public boolean capture(int index, OwnedCells cells, ArrayList<Object> journal) {
+                            return captureCurrent(island, batch.get(index), cells, journal);
+                        }
+
+                        @Override
+                        public void publish(int index, ArrayList<Object> journal, int from, int to,
+                                            boolean complete) {
+                            publishCaptured(batch.get(index), journal, from, to, complete);
+                        }
+
+                        @Override
+                        public void serial(int index) {
+                            IslandTrackedEntityAccess tracker = batch.get(index);
+                            if (!deferredSelf(deferredPlayers, tracker)) {
+                                publishCurrent(runtime, island, tracker, owned);
+                            }
+                        }
+                    });
+        } catch (Throwable thrown) {
+            FailStops.<RuntimeException>rethrow(RegionScheduler.publishFatalAndSelectWinner(thrown));
+        } finally {
+            batch.clear();
+        }
+    }
+
+    /**
+     * publishCurrent's ordinary non-player tail with the packets journaled. False, with
+     * nothing changed, for every other case: publishCurrent then decides it in place.
+     */
+    private static boolean captureCurrent(IslandRegistry.PIsland island,
+                                          IslandTrackedEntityAccess tracker,
+                                          OwnedCells owned, ArrayList<Object> journal) {
+        synchronized (tracker) {
+            if (tracker.fabrolia$islandTrackingState()
+                    != IslandTrackedEntityAccess.TRACKING_ACTIVE
+                    || tracker.fabrolia$islandTrackingOwner() != island) return false;
+            Entity entity = tracker.fabrolia$trackedEntity();
+            // eligibleNonPlayer also excludes every persistent Main publisher.
+            if (entity == null || entity.isRemoved() || !sendsOnlyOwnState(entity)
+                    || arrivalPending(entity)
+                    || owned.ownerOfChunk(entity.chunkPosition().pack()) != island
+                    || !eligibleNonPlayer(entity, island)) return false;
+            TrackingScope scope = scope();
+            if (scope.publishing != null) throw new IllegalStateException("nested island entity publication");
+            scope.publishing = tracker;
+            scope.islandClock = tracker;
+            scope.journal = journal;
+            try {
+                tracker.fabrolia$sendIslandChanges();
+                if (tracker.fabrolia$hasPendingIslandPairings()) journal.add(COMMIT);
+            } finally {
+                scope.journal = null;
+                scope.islandClock = null;
+                scope.publishing = null;
+            }
+            return true;
+        }
+    }
+
+    /** A vanilla entity whose sendChanges reads and writes nothing shared with another tracker. */
+    private static boolean sendsOnlyOwnState(Entity entity) {
+        return !(entity instanceof ServerPlayer) && !(entity instanceof ItemFrame)
+                && VANILLA_CLASS.get(entity.getClass())
+                && !entity.isPassenger() && !entity.isVehicle()
+                && !(entity instanceof Leashable leashable && leashable.getLeashData() != null)
+                && !(entity instanceof LivingEntity living && !living.getActiveEffects().isEmpty());
+    }
+
+    /**
+     * The TrackedEntity send methods ask this first. True: a shared flush kept the packet
+     * for its coordinator and nothing may be sent now.
+     */
+    public static boolean captureSend(Object tracker, Packet<?> packet, boolean andSelf) {
+        if (!(Thread.currentThread() instanceof RegionWorkerThread worker)) return false;
+        TrackingScope scope = worker.trackingScope;
+        ArrayList<Object> journal = scope.journal;
+        if (journal == null || scope.publishing != tracker) return false;
+        if (andSelf) journal.add(AND_SELF);
+        journal.add(packet);
+        return true;
+    }
+
+    @SuppressWarnings("unchecked")
+    private static void publishCaptured(IslandTrackedEntityAccess tracker, ArrayList<Object> journal,
+                                        int from, int to, boolean complete) {
+        // Nothing sent and nothing staged: the tracker is not touched again. Membership staged
+        // since its capture waits for the next flush, as behind a serial publication.
+        if (from == to && complete) return;
+        synchronized (tracker) {
+            // A tracker retired since its capture already told its viewers to remove the entity.
+            if (tracker.fabrolia$islandTrackingState()
+                    != IslandTrackedEntityAccess.TRACKING_ACTIVE) return;
+            for (int i = from; i < to; i++) {
+                Object next = journal.get(i);
+                if (next == COMMIT) continue;
+                ServerEntity.Synchronizer synchronizer = (ServerEntity.Synchronizer) tracker;
+                if (next == AND_SELF) {
+                    synchronizer.sendToTrackingPlayersAndSelf(
+                            (Packet<? super ClientGamePacketListener>) journal.get(++i));
+                } else {
+                    synchronizer.sendToTrackingPlayers((Packet<? super ClientGamePacketListener>) next);
+                }
+            }
+            // Commit behind this publication, as publishAndPairHeld does.
+            if (complete && tracker.fabrolia$hasPendingIslandPairings()) {
+                RegionScheduler.runSuccessBodyIfHealthy(tracker::fabrolia$commitIslandPairings);
+                finishMainPublication(tracker);
             }
         }
     }
@@ -1069,7 +1242,13 @@ public final class IslandEntityTracking {
             // publishes every tracker in entity-ticking range every tick
             // (ChunkMap.sendEntityChanges), with or without viewers. This block
             // holds the tracker monitor, so the per-tracker call skips the check.
-            return publishAndPairHeld(tracker, null);
+            TrackingScope scope = scope();
+            scope.islandClock = tracker;
+            try {
+                return publishAndPairHeld(tracker, null);
+            } finally {
+                scope.islandClock = null;
+            }
         }
     }
 
@@ -1817,7 +1996,8 @@ public final class IslandEntityTracking {
         // player's current spatial owner differ from that source permit, which
         // otherwise misclassifies this recursive wrapper entry as a hard-Main
         // clock and subjects it to lastMainTrackingServerTick dedupe.
-        if (scope().crossing == tracker) return true;
+        TrackingScope scope = scope();
+        if (scope.crossing == tracker || scope.islandClock == tracker) return true;
         RegionizedServer runtime = runtime(entity);
         if (runtime == null || !runtime.asyncActive
                 || !requiresPersistentMainPublisher(entity)) return true;
@@ -1856,7 +2036,8 @@ public final class IslandEntityTracking {
         // The island caller owns its cadence/explicit crossing reroute. Do not
         // let the recursive ServerEntity wrapper detach or arm a persistent
         // Main clock from the player's post-physics spatial owner.
-        if (scope().crossing == tracker) return;
+        TrackingScope scope = scope();
+        if (scope.crossing == tracker || scope.islandClock == tracker) return;
         // The entered body changes state only for an entity with a persistent
         // Main publisher. Both callers hold the tracker monitor and the check is
         // the body's own side-effect-free read, so an entity without one skips

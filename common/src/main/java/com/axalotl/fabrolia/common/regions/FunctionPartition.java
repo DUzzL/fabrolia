@@ -13,8 +13,9 @@ import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
 
 import java.util.ArrayList;
-import java.util.Comparator;
+import java.util.Arrays;
 import java.util.List;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.function.Predicate;
 
 /**
@@ -34,7 +35,6 @@ public abstract class FunctionPartition {
 
     private static final org.slf4j.Logger LOGGER = org.slf4j.LoggerFactory.getLogger("Fabrolia-Functions");
 
-    private static final Comparator<Entity> BY_ID = Comparator.comparingInt(Entity::getId);
 
     /** Candidate entities (players included), any order. */
     protected abstract List<Entity> candidates();
@@ -133,21 +133,38 @@ public abstract class FunctionPartition {
      * (later roots of the same Main pass).
      */
     public final Pass open(long passId, boolean acceptSame) {
-        List<Entity> candidates = candidates();
-        ArrayList<Entity> members = new ArrayList<>(candidates.size());
-        for (Entity e : candidates) {
-            FunctionPassMark.Claim c = claim(e, passId);
-            if (c == FunctionPassMark.Claim.NEW || (acceptSame && c == FunctionPassMark.Claim.SAME)) {
-                members.add(e);
-            }
+        Entity[] listed = candidates().toArray(new Entity[0]);
+        // Id in the high half, listing position in the low one.
+        long[] keys = new long[listed.length];
+        boolean[] player = new boolean[listed.length];
+        // The claim and the id read are per entity: idle workers of an island head take ranges.
+        IslandRanges.run(Thread.currentThread() instanceof RegionWorkerThread worker ? worker : null,
+                listed.length, IslandRanges.GRAIN, (from, to) -> {
+                    for (int i = from; i < to; i++) {
+                        Entity e = listed[i];
+                        FunctionPassMark.Claim c = claim(e, passId);
+                        if (c == FunctionPassMark.Claim.NEW || (acceptSame && c == FunctionPassMark.Claim.SAME)) {
+                            keys[i] = (long) e.getId() << 32 | i;
+                            player[i] = e instanceof ServerPlayer;
+                        } else {
+                            listed[i] = null;
+                        }
+                    }
+                });
+        int count = 0;
+        for (int i = 0; i < listed.length; i++) {
+            if (listed[i] != null) keys[count++] = keys[i];
         }
-        members.sort(BY_ID);
+        Arrays.sort(keys, 0, count);
+        Entity[] members = new Entity[count];
         ArrayList<ServerPlayer> players = new ArrayList<>();
-        for (Entity e : members) {
-            if (e instanceof ServerPlayer p) players.add(p);
+        for (int k = 0; k < count; k++) {
+            int i = (int) keys[k];
+            members[k] = listed[i];
+            if (player[i]) players.add((ServerPlayer) members[k]);
         }
         FunctionPlayerSnapshot.sortByPlayerList(players);
-        return new Pass(this, members, players);
+        return new Pass(this, Arrays.asList(members), players);
     }
 
     // ------------------------------------------------------------------
@@ -170,21 +187,52 @@ public abstract class FunctionPartition {
         @Override
         protected List<Entity> candidates() {
             ThreadedRegionizer regionizer = rs.regionizer();
-            ArrayList<Entity> out = new ArrayList<>();
+            ArrayList<Region> regions = new ArrayList<>();
             EpochDomain d = island.domain;
             for (LongIterator it = island.cells.iterator(); it.hasNext(); ) {
-                addRegion(out, regionizer.peekByGridKey(it.nextLong()), d, rs.level);
+                addRegion(regions, regionizer.peekByGridKey(it.nextLong()), d);
             }
             for (LongIterator it = island.haloCells.iterator(); it.hasNext(); ) {
-                addRegion(out, regionizer.peekByGridKey(it.nextLong()), d, rs.level);
+                addRegion(regions, regionizer.peekByGridKey(it.nextLong()), d);
             }
-            return out;
+            int size = 0;
+            for (Region r : regions) size += (int) r.entityCount.get();
+            // Walking the indexes reads no entity; the membership reads do, and are shared.
+            ArrayList<Entity> listed = new ArrayList<>(size);
+            int[] ends = new int[regions.size()];
+            for (int i = 0; i < ends.length; i++) {
+                for (Entity e : regions.get(i).entities) listed.add(e);
+                ends[i] = listed.size();
+            }
+            ConcurrentLinkedQueue<Integer> players = new ConcurrentLinkedQueue<>();
+            IslandRanges.run(Thread.currentThread() instanceof RegionWorkerThread worker ? worker : null,
+                    listed.size(), IslandRanges.GRAIN,
+                    (from, to) -> dropNonMembers(listed, regions, ends, rs.level, players, from, to));
+            // Player ownership is the coordinator's own question, never a helper's.
+            for (int i : players) {
+                if (!tickOwnedByCurrentThread(listed.get(i))) listed.set(i, null);
+            }
+            listed.removeIf(e -> e == null);
+            return listed;
         }
 
-        private static void addRegion(List<Entity> out, Region r, EpochDomain d, ServerLevel level) {
-            if (r == null || r.domain != d || r.state() != RegionState.ACTIVE) return;
-            for (Entity e : r.entities) {
-                if (live(e) && listedHere(e, level, r) && tickOwnedByCurrentThread(e)) out.add(e);
+        private static void addRegion(List<Region> out, Region r, EpochDomain d) {
+            if (r != null && r.domain == d && r.state() == RegionState.ACTIVE) out.add(r);
+        }
+
+        /**
+         * Nulls the entries of {@code [from, to)} which are not membership and notes the positions
+         * of member players; ranges are disjoint.
+         */
+        private static void dropNonMembers(ArrayList<Entity> listed, List<Region> regions, int[] ends,
+                                           ServerLevel level, ConcurrentLinkedQueue<Integer> players,
+                                           int from, int to) {
+            int region = 0;
+            for (int i = from; i < to; i++) {
+                while (i >= ends[region]) region++;
+                Entity e = listed.get(i);
+                if (!(live(e) && listedHere(e, level, regions.get(region)))) listed.set(i, null);
+                else if (e instanceof ServerPlayer) players.add(i);
             }
         }
 

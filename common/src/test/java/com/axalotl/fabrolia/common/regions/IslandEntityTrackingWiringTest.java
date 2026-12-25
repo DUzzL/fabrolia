@@ -1376,7 +1376,8 @@ class IslandEntityTrackingWiringTest {
         assertEquals(List.of("IslandEntityTracking.attachCadence:add",
                 "IslandEntityTracking.attachCadence:remove", "IslandEntityTracking.detach:remove",
                 "IslandEntityTracking.flush:iterator", "IslandEntityTracking.flushFrozen:iterator",
-                "IslandEntityTracking.publishCurrent:remove", "IslandRegistry$PIsland.<init>:write",
+                "IslandEntityTracking.publishCurrent:remove", "IslandEntityTracking.sharedScope:size",
+                "IslandRegistry$PIsland.<init>:write",
                 "RegionizedServer.lambda:return",
                 "RegionizedServer.publishFrozenIslandTracking:isEmpty"), uses,
                 "cadence sets change only in attachCadence, detach and the flush's stale removal");

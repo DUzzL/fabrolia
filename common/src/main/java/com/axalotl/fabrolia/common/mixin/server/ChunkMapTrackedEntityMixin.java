@@ -15,6 +15,7 @@ import net.minecraft.server.level.ServerEntity;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.network.ServerGamePacketListenerImpl;
+import net.minecraft.network.protocol.Packet;
 import net.minecraft.network.protocol.game.ClientboundRemoveEntitiesPacket;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.SectionPos;
@@ -720,6 +721,16 @@ public abstract class ChunkMapTrackedEntityMixin
     @Override
     public void fabrolia$setDenseSlot(int slot) {
         this.fabrolia$denseSlot = slot;
+    }
+
+    @WrapMethod(method = "sendToTrackingPlayers(Lnet/minecraft/network/protocol/Packet;)V")
+    private void fabrolia$captureTrackingSend(Packet<?> packet, Operation<Void> original) {
+        if (!IslandEntityTracking.captureSend(this, packet, false)) original.call(packet);
+    }
+
+    @WrapMethod(method = "sendToTrackingPlayersAndSelf(Lnet/minecraft/network/protocol/Packet;)V")
+    private void fabrolia$captureTrackingAndSelfSend(Packet<?> packet, Operation<Void> original) {
+        if (!IslandEntityTracking.captureSend(this, packet, true)) original.call(packet);
     }
 
     @WrapMethod(method = "updatePlayer(Lnet/minecraft/server/level/ServerPlayer;)V")
