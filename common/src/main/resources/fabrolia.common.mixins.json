@@ -69,6 +69,7 @@
     "entity.ContainerEntityMixin",
     "entity.ContainerVehicleInventoryReservationMixin",
     "entity.ContainerMenuPortalReservationMixin",
+    "entity.DispenserPortalReservationMixin",
     "entity.EntityInBlockStateMixin",
     "entity.EntityLastMovementsMixin",
     "entity.EntityMovementAccessor",

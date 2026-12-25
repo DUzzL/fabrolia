@@ -5,9 +5,12 @@ import com.axalotl.fabrolia.api.utils.SyncItemPickup.PortalReservation;
 import com.axalotl.fabrolia.common.mixin.entity.ContainerEntityMixin;
 import com.axalotl.fabrolia.common.mixin.entity.ContainerMenuPortalReservationMixin;
 import com.axalotl.fabrolia.common.mixin.entity.ContainerVehicleInventoryReservationMixin;
+import com.axalotl.fabrolia.common.mixin.entity.DispenserPortalReservationMixin;
 import com.axalotl.fabrolia.common.mixin.entity.EntityRidePortalReservationMixin;
 import com.axalotl.fabrolia.common.mixin.entity.LivingDamageOverridePortalReservationMixin;
 import com.axalotl.fabrolia.common.mixin.world.HopperPortalReservationMixin;
+import com.axalotl.fabrolia.common.testsupport.TestAsm;
+import com.axalotl.fabrolia.common.testsupport.TestSources;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import net.caffeinemc.mods.lithium.common.hopper.HopperHelper;
 import net.minecraft.SharedConstants;
@@ -255,6 +258,32 @@ class NetherReservationIngressTest {
         ReservedEntity entity = (ReservedEntity) ((sun.misc.Unsafe) field.get(null)).allocateInstance(ReservedEntity.class);
         entity.guard = new SyncItemPickup.Guard();
         return entity;
+    }
+
+    /** Vanilla's six behaviours that change a mob each look it up once, on both loaders in the same methods. */
+    @Test
+    void aDispenserFindsNoMobThatHasLeftThroughAPortal() throws Exception {
+        for (String behaviour : List.of("ShearDispenseBehavior", "BrushArmadilloDispenseBehavior",
+                "EquipDispenseBehavior", "EquipChestBehavior", "EquipSulfurCubeDispenseBehavior",
+                "IgniteDispenseBehavior")) {
+            long lookups = TestAsm.readClass("net/minecraft/core/dispenser/" + behaviour).methods.stream()
+                    .filter(m -> List.of("execute", "tryShearEntity", "tryIgniteExplosiveEntities").contains(m.name))
+                    .flatMap(m -> java.util.stream.StreamSupport.stream(m.instructions.spliterator(), false))
+                    .filter(i -> i instanceof org.objectweb.asm.tree.MethodInsnNode call
+                            && call.name.equals("getEntitiesOfClass"))
+                    .count();
+            assertEquals(1L, lookups, behaviour);
+            assertTrue(TestSources.fabroliaSourceOrThrow("common/mixin/entity/DispenserPortalReservationMixin.java")
+                    .contains(behaviour + ".class"), behaviour);
+        }
+        Method filter = method(DispenserPortalReservationMixin.class, "fabrolia$withoutDepartedMobs", List.class);
+        ReservedEntity departed = entity();
+        departed.pending = true;
+        Entity present = entity();
+        assertEquals(List.of(present), filter.invoke(null, List.of(departed, present)));
+        assertEquals(List.of(present), filter.invoke(null, List.of(present, departed)));
+        List<Entity> untouched = List.of(present);
+        assertSame(untouched, filter.invoke(null, untouched));
     }
 
     private static final class ReservedContainer extends SimpleContainer implements PortalReservation {
