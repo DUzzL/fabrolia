@@ -826,7 +826,7 @@ public abstract class ServerLevelMixin extends Level implements WorldGenLevel,
                             int entityIndex = j;
                             failureGate.runNext(() -> {
                                 Entity ent = liveList.get(entityIndex);
-                                if (!ent.isRemoved()
+                                if (!ent.isRemoved() && !fabrolia$waitsForNetherSide(ent)
                                         && !((ParallelProcessor.TickGuard) ent).fabrolia$tickLease().isArrivalPending()) {
                                     ent.checkDespawn();
                                 }
@@ -849,7 +849,7 @@ public abstract class ServerLevelMixin extends Level implements WorldGenLevel,
                         try {
                             flatFailure.runNext(() -> {
                                 Entity ent = liveList.get(entityIndex);
-                                if (!ent.isRemoved()
+                                if (!ent.isRemoved() && !fabrolia$waitsForNetherSide(ent)
                                         && !((ParallelProcessor.TickGuard) ent).fabrolia$tickLease().isArrivalPending()) {
                                     ent.checkDespawn();
                                 }
@@ -880,7 +880,8 @@ public abstract class ServerLevelMixin extends Level implements WorldGenLevel,
             try {
                 flatFailure.runNext(() -> {
                     Entity entity = liveList.get(entityIndex);
-                    if (entity.isRemoved() || tickRateManager.isEntityFrozen(entity)) return;
+                    if (entity.isRemoved() || tickRateManager.isEntityFrozen(entity)
+                            || fabrolia$waitsForNetherSide(entity)) return;
                     if (!fabrolia$admitFlatRoot(entity, distanceManager)) return;
                     if (!FabroliaConfig.disabled && !ParallelProcessor.shouldTickSynchronously(entity)) {
                         pendingFabrolia.add(entity);
@@ -963,7 +964,8 @@ public abstract class ServerLevelMixin extends Level implements WorldGenLevel,
                                                       FabroliaFlatFailureGate gate) {
         gate.runNext(() -> {
             if (entity.isRemoved() || tickRateManager.isEntityFrozen(entity)
-                    || ((ParallelProcessor.TickGuard) entity).fabrolia$tickLease().isArrivalPending()) return;
+                    || ((ParallelProcessor.TickGuard) entity).fabrolia$tickLease().isArrivalPending()
+                    || fabrolia$waitsForNetherSide(entity)) return;
             boolean sectionOpen = false;
             try {
                 profiler.push("checkDespawn");
@@ -991,6 +993,12 @@ public abstract class ServerLevelMixin extends Level implements WorldGenLevel,
                 FailStops.<RuntimeException>rethrow(winner);
             }
         });
+    }
+
+    /** It left through a portal in an earlier tick. */
+    @Unique
+    private static boolean fabrolia$waitsForNetherSide(Entity entity) {
+        return !(entity instanceof ServerPlayer) && ((ParallelProcessor.TickGuard) entity).fabrolia$isPortalPending();
     }
 
     @Unique

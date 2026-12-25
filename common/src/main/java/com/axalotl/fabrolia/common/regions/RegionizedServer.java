@@ -2964,6 +2964,7 @@ public final class RegionizedServer {
                 tickWhileFrozen(entity, consumer);
                 continue;
             }
+            if (waitsForNetherSide(entity)) continue;
             long key = ((RegionKeyed) entity).fabrolia$getRegionKey();
             Region region = regionsByKey.get(key);
             if (region == null) {
@@ -2988,9 +2989,22 @@ public final class RegionizedServer {
                     } else {
                         consumer.accept(entity);
                     }
+                    NetherPortalTransfers.completeTickLocalDeparture(entity);
                 }
             });
         }
+    }
+
+    /**
+     * It left in an earlier tick: in vanilla it is in the Nether, and another tick here would go along with it. A
+     * player on foot keeps the ticks for the other side, a rider has none of its own.
+     */
+    private static boolean waitsForNetherSide(Entity entity) {
+        return !(entity instanceof ServerPlayer) && isPortalPending(entity) || isPortalPending(entity.getVehicle());
+    }
+
+    private static boolean isPortalPending(Entity entity) {
+        return entity instanceof ParallelProcessor.TickGuard guard && guard.fabrolia$isPortalPending();
     }
 
     /**
@@ -2999,12 +3013,13 @@ public final class RegionizedServer {
      * with the claim of their island.
      */
     void tickWhileFrozen(Entity entity, java.util.function.Consumer<Entity> consumer) {
-        if (entity.isRemoved() || level.tickRateManager().isEntityFrozen(entity)
+        if (entity.isRemoved() || level.tickRateManager().isEntityFrozen(entity) || waitsForNetherSide(entity)
                 || entity instanceof ServerPlayer player
                 && AsyncIslandPlayerTicks.deferFrozenPassPlayerTick(player)) return;
         Runnable tick = () -> RegionScheduler.runPlayerTickWithMainClaim(entity, () -> {
             reindexGlobalEntityIfMoved(entity, ((RegionKeyed) entity).fabrolia$getRegionKey());
             consumer.accept(entity);
+            NetherPortalTransfers.completeTickLocalDeparture(entity);
         }, () -> entity.isRemoved() || entity.level() != level, PlayerRemoteState.FENCE_ENTITY_TICK);
         if (ParallelProcessor.containsCopperGolemTree(entity)) {
             AsyncIslandPlayerTicks.runFencedMainMutation("frozen copper entity tick", tick);

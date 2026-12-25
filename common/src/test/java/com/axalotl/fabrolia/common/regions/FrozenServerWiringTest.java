@@ -42,6 +42,19 @@ class FrozenServerWiringTest {
         int region = pass.indexOf("fabrolia$getRegionKey()", tick);
         assertTrue(gate > 0 && empty > gate && list > empty && tick > list && region > tick,
                 "without units Main walks vanilla's whole list, islands included");
+        // A vehicle whose rider keeps its transfer waiting left in an earlier tick, and its departure ends with its tick.
+        String held = section(rs, "void tickWhileFrozen(", "\n    }\n");
+        int skipped = held.indexOf("|| waitsForNetherSide(entity)");
+        int ticked = held.indexOf("consumer.accept(entity);", skipped);
+        assertTrue(skipped > 0 && ticked > skipped
+                && held.indexOf("NetherPortalTransfers.completeTickLocalDeparture(entity);", ticked) > ticked);
+        int skippedToo = pass.indexOf("if (waitsForNetherSide(entity)) continue;", tick);
+        assertTrue(skippedToo > tick && skippedToo < region
+                && pass.contains("NetherPortalTransfers.completeTickLocalDeparture(entity);"));
+        assertTrue(section(rs, "private static boolean waitsForNetherSide(", "\n    }\n")
+                .contains("|| isPortalPending(entity.getVehicle())"), "a rider would get the ticks of the wait on top");
+        assertTrue(section(commonSource("mixin/world/ServerLevelMixin.java"), "private static void fabrolia$tickFlatSerialEntity(",
+                "entity.checkDespawn();").contains("|| fabrolia$waitsForNetherSide(entity)) return;"));
         String setEnabled = section(v2, "public static boolean setEnabled(", "public static void handOffPlayersWhileFrozen(");
         assertTrue(setEnabled.contains("quiesceIslandsAndClear(server, !value, () -> enabled = value);"),
                 "the operator gate and the freeze share one transition");
