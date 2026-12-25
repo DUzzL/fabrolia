@@ -95,6 +95,7 @@
     "entity.PlayerEquipmentMixin",
     "entity.PlayerTargetPortalReservationMixin",
     "entity.ArrowPortalReservationMixin",
+    "entity.HitPortalReservationMixin",
     "entity.LivingDamageOverridePortalReservationMixin",
     "entity.MemoryModuleTypeMixin",
     "entity.MinecartHopperMixin",

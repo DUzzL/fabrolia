@@ -3,6 +3,9 @@ package com.axalotl.fabrolia.common.parallelised.utils;
 import com.axalotl.fabrolia.api.utils.SyncItemPickup.PortalReservation;
 import com.axalotl.fabrolia.common.mixin.entity.ArrowPortalReservationMixin;
 import com.axalotl.fabrolia.common.mixin.entity.ContainerVehiclePortalReservationMixin;
+import com.axalotl.fabrolia.common.mixin.entity.HitPortalReservationMixin;
+import com.axalotl.fabrolia.common.mixin.entity.LivingDamageOverridePortalReservationMixin;
+import com.axalotl.fabrolia.common.mixin.entity.LivingPortalReservationMixin;
 import com.axalotl.fabrolia.common.mixin.entity.MobConversionPortalReservationMixin;
 import com.axalotl.fabrolia.common.mixin.entity.TntVehiclePortalReservationMixin;
 import com.axalotl.fabrolia.common.mixin.entity.VehiclePortalReservationMixin;
@@ -21,6 +24,7 @@ import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.method;
@@ -153,6 +157,71 @@ class PortalDestructiveEntryTest {
         assertEquals(0L, java.util.stream.StreamSupport.stream(own.instructions.spliterator(), false)
                 .filter(i -> i instanceof org.objectweb.asm.tree.MethodInsnNode call
                         && call.name.equals("tryPickup")).count());
+    }
+
+    /** An End crystal that was hit in the tick of its crossing exploded and still arrived over there. */
+    @Test
+    void aHitOnAPendingCrystalHasNoEffect() throws Exception {
+        Crystal source = new Crystal();
+        AtomicInteger blasts = new AtomicInteger();
+        Method damage = method(HitPortalReservationMixin.class, "fabrolia$guardReservedDamage",
+                ServerLevel.class, DamageSource.class, float.class, Operation.class);
+        Operation<Boolean> body = args -> { blasts.incrementAndGet(); return true; };
+        assertFalse((boolean) damage.invoke(source, null, null, 1F, body), "as if nothing was there to hit");
+        assertEquals(0, blasts.get());
+        source.pending = false;
+        assertTrue((boolean) damage.invoke(source, null, null, 1F, body));
+        assertEquals(1, blasts.get());
+        assertTrue(TestSources.resourceOrThrow("fabrolia.common.mixins.json")
+                .contains("\"entity.HitPortalReservationMixin\""));
+    }
+
+    /** A new vanilla entity whose damage does something of its own needs a guard, or a reason here. */
+    @Test
+    void everyVanillaDamageMethodIsGuardedOrHarmless() throws Exception {
+        java.util.Set<String> guarded = new java.util.TreeSet<>();
+        for (Class<?> mixin : List.of(HitPortalReservationMixin.class, LivingPortalReservationMixin.class,
+                LivingDamageOverridePortalReservationMixin.class, VehiclePortalReservationMixin.class,
+                TntVehiclePortalReservationMixin.class, com.axalotl.fabrolia.common.mixin.entity.ItemEntityMixin.class,
+                com.axalotl.fabrolia.common.mixin.server.ServerPlayerMixin.class)) {
+            for (var annotation : com.axalotl.fabrolia.common.testsupport.TestAsm.readClass(mixin).invisibleAnnotations) {
+                if (!annotation.desc.endsWith("/Mixin;")) continue;
+                for (Object target : (List<?>) annotation.values.get(annotation.values.indexOf("value") + 1)) {
+                    guarded.add(((org.objectweb.asm.Type) target).getInternalName());
+                }
+            }
+        }
+        java.util.Set<String> open = new java.util.TreeSet<>();
+        var jar = java.nio.file.Path.of(net.minecraft.world.entity.Entity.class.getProtectionDomain()
+                .getCodeSource().getLocation().toURI());
+        try (var classes = new java.util.jar.JarFile(jar.toFile())) {
+            for (var entry : java.util.Collections.list(classes.entries())) {
+                String name = entry.getName();
+                if (!name.startsWith("net/minecraft/") || !name.endsWith(".class")) continue;
+                name = name.substring(0, name.length() - ".class".length());
+                if (guarded.contains(name) || !(name.contains("/entity/") || name.contains("/level/"))) continue;
+                for (var body : com.axalotl.fabrolia.common.testsupport.TestAsm.readClass(name).methods) {
+                    if (body.name.equals("hurtServer") && body.instructions.size() > 0) {
+                        open.add(name.substring(name.lastIndexOf('/') + 1));
+                    }
+                }
+            }
+        }
+        assertEquals(new java.util.TreeSet<>(List.of(
+                // They say no to every hit, or only mark themselves for the next motion packet.
+                "AbstractHurtingProjectile", "AreaEffectCloud", "Display", "EvokerFangs", "EyeOfEnder",
+                "FallingBlockEntity", "Interaction", "LightningBolt", "Marker", "OminousItemSpawner", "PrimedTnt",
+                "Projectile",
+                // Their tick never looks at the blocks they stand in, so they enter no portal.
+                "BlockAttachedEntity", "Cushion", "ItemFrame",
+                // The dragon uses no portal.
+                "EnderDragon", "EnderDragonPart")), open);
+    }
+
+    private static final class Crystal extends HitPortalReservationMixin implements PortalReservation {
+        boolean pending = true;
+        @Override public boolean fabrolia$isPortalPending() { return pending; }
+        @Override public boolean fabrolia$isPortalResolutionOwner() { return resolver.get() == this; }
     }
 
     private static final class Trident extends ArrowPortalReservationMixin implements PortalReservation {
