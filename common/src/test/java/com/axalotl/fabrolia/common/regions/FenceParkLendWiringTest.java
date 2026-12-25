@@ -134,7 +134,7 @@ class FenceParkLendWiringTest {
         int mark = route.indexOf("inv.riddenLend = RIDDEN_LEND && !window;");
         assertTrue(window > 0 && mark > window, "only a unit without a window marks its ridden body lendable");
         assertEquals(1, TestSources.overlappingOccurrences(commands, "inv.riddenLend = "), "routeEntityOrdinal alone marks a body lendable");
-        String holds = section(commands, "private static boolean holdsContainerWindow(", "/** FIX11 item 4: coordinators that waited");
+        String holds = section(commands, "private static boolean holdsContainerWindow(", "/** Coordinators that waited");
         assertTrue(holds.contains("if (islands.get(i).containerClaimSource == source) return true;"));
         String mainHolds = section(commands, "public static boolean mainHolds(IslandRegistry.PIsland owner) {",
                 "public static boolean mainFenceOwns(");

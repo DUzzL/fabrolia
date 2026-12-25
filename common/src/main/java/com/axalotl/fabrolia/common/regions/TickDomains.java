@@ -1,39 +1,36 @@
 package com.axalotl.fabrolia.common.regions;
 
+import it.unimi.dsi.fastutil.longs.Long2LongOpenHashMap;
+import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.world.level.ChunkPos;
+import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.chunk.ChunkAccess;
+import net.minecraft.world.level.material.Fluid;
 import net.minecraft.world.ticks.LevelChunkTicks;
+import net.minecraft.world.ticks.SavedTick;
 import net.minecraft.world.ticks.ScheduledTick;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.LongFunction;
+import java.util.function.Predicate;
+import java.util.function.Supplier;
+import java.util.stream.Stream;
 
 /**
- * The single scheduled-tick clock-domain engine (task #31 rework). Replaces
- * every ownership-guessing conversion path with tag-driven operations over
- * {@link FabroliaTickDomain}-tagged containers:
- *
- * <ul>
- *   <li>{@link #resolveNow} — what "now" is in a container's tagged domain.
- *       Resolution order: live island by id (registry) → retired-island final-L
- *       snapshot ({@code rs.islandLastL}, recorded at every rebuild and at
- *       retirement) → ERROR + counter + fail-stop (structurally unreachable:
- *       every transition that could orphan a tag rebases first). No operational
- *       caller adopts another clock after an unresolved tag.</li>
- *   <li>{@link #rebaseTo} — shift every trigger by (targetNow − tagNow),
- *       preserving type, position, priority and sub-tick order bit-for-bit,
- *       then retag. Delay is clock-invariant: a tick due in N ticks stays due
- *       in N ticks of the new domain. Idempotent when already in the target
- *       domain (delta 0 short-circuits).</li>
- *   <li>{@link #collapseAllToWall} — shutdown/teardown: every island-tagged
- *       container in every level returns to WALL before the scheduler state
- *       becomes unresolvable, so the final world save packs true remaining
- *       delays. Crash safety: periodic saves during async operation resolve
- *       live tags exactly, so the last autosave is always domain-consistent —
- *       a crash loses no more than vanilla does.</li>
- * </ul>
+ * Scheduled-tick clock-domain engine over {@link FabroliaTickDomain}-tagged containers.
+ * {@link #resolveNow} resolves a container's tagged clock (WALL, live registry, {@code islandLastL},
+ * retained {@code FINAL_CLOCKS}) and fail-stops if unresolved. {@link #rebaseTo} shifts every trigger
+ * by {@code targetNow - tagNow} preserving type/pos/priority/sub-tick order and retags atomically
+ * under the container monitor. {@link #collapseAllToWall} returns all island-tagged containers to
+ * WALL before shutdown/async-off teardown so saves pack accurate remaining delays.
  */
 public final class TickDomains {
 
@@ -41,38 +38,26 @@ public final class TickDomains {
 
     private TickDomains() {}
 
-    /** Tag resolution failures (should be zero; nonzero = report with logs). */
+    /** Tag resolution failures (expected zero). */
     public static final AtomicLong UNRESOLVED_TAGS = new AtomicLong();
     /** Containers rebased at registration (load into an island's territory). */
     public static final AtomicLong LOAD_REBASES = new AtomicLong();
-    /** Containers collapsed to wall at shutdown. */
-    public static final AtomicLong SHUTDOWN_COLLAPSES = new AtomicLong();
 
     public static long wallNow(ServerLevel level) {
         return IslandClock.wallTime(level);
     }
 
     /**
-     * FINAL-CLOCK RETENTION (2026-07-21 shutdown-order fix): once
-     * {@code RegionScheduler.stop()} flips {@code active=false}, both the
-     * live-registry and {@code islandLastL} resolution paths go dark
-     * ({@code forLevel} is active-gated) — but the shutdown collapse and the
-     * FINAL WORLD SAVE still need every island's last logical tick. Before
-     * anything is torn down, {@code stop()} snapshots every level's
-     * {islandId → final L} here; {@link #resolveNow} consults it whenever the
-     * scheduler paths return nothing. Cleared at the next scheduler start.
-     * Keyed by ServerLevel identity — entries die with the server instance.
+     * Retained {@code islandId -> final logicalTick} snapshots per level, captured in
+     * {@code RegionScheduler.stop()} before {@code active=false} disables {@code forLevel},
+     * so shutdown collapse and final world save can resolve tags. Cleared on next start.
      */
-    private static final java.util.Map<ServerLevel, it.unimi.dsi.fastutil.longs.Long2LongOpenHashMap>
-            FINAL_CLOCKS = new java.util.concurrent.ConcurrentHashMap<>();
+    private static final Map<ServerLevel, Long2LongOpenHashMap> FINAL_CLOCKS = new ConcurrentHashMap<>();
 
-    /** Snapshot every island clock (live + already-retired) for {@code levels}.
-     *  MUST run before {@code active=false} consequences bite — i.e. first
-     *  thing in stop() after the worker pool quiesces. */
-    public static void retainFinalClocks(java.util.Collection<RegionizedServer> levels) {
+    /** Snapshot live and retired island clocks before {@code active=false} takes effect. */
+    public static void retainFinalClocks(Collection<RegionizedServer> levels) {
         for (RegionizedServer rs : levels) {
-            it.unimi.dsi.fastutil.longs.Long2LongOpenHashMap m =
-                    new it.unimi.dsi.fastutil.longs.Long2LongOpenHashMap();
+            Long2LongOpenHashMap m = new Long2LongOpenHashMap();
             synchronized (rs.islandLastL) {
                 m.putAll(rs.islandLastL);
             }
@@ -83,19 +68,16 @@ public final class TickDomains {
         }
     }
 
-    /** New scheduler session: stale final clocks are for dead island ids. */
     public static void clearFinalClocks() {
         FINAL_CLOCKS.clear();
     }
 
-    /** "Now" in {@code c}'s tagged domain. An unresolvable operational tag is
-     *  an invariant failure and throws after publishing its forensic line. */
+    /** "Now" in {@code c}'s tagged domain; logs forensics and throws if unresolvable. */
     public static long resolveNow(ServerLevel level, LevelChunkTicks<?> c) {
         return resolveNow(level, c, Long.MIN_VALUE, null);
     }
 
-    /** Context-rich variant: {@code chunkKey}/{@code lane} feed the diagnostic
-     *  on resolution failure (pass MIN_VALUE/null when unknown). */
+    /** Context-rich variant; pass {@code Long.MIN_VALUE}/null when chunk/lane are unknown. */
     public static long resolveNow(ServerLevel level, LevelChunkTicks<?> c, long chunkKey, String lane) {
         long now = probeNow(level, ((FabroliaTickDomain) (Object) c).fabrolia$domainIsland());
         if (now != Long.MIN_VALUE) {
@@ -109,8 +91,7 @@ public final class TickDomains {
         throw new IllegalStateException(report);
     }
 
-    /** Same retained-clock resolution for detached slices, which have a tag
-     * but no container after collection. */
+    /** Retained-clock resolution for detached slices without a container after collection. */
     public static long resolveNow(ServerLevel level, long island) {
         long now = probeNow(level, island);
         if (now != Long.MIN_VALUE) return now;
@@ -118,8 +99,7 @@ public final class TickDomains {
         throw new IllegalStateException("unresolved scheduled-tick slice clock island#" + island);
     }
 
-    /** Resolution order WALL, live registry, islandLastL, retained
-     *  FINAL_CLOCKS; {@code Long.MIN_VALUE} when none resolves. */
+    /** Resolution order: WALL, live registry, islandLastL, FINAL_CLOCKS; MIN_VALUE if unresolved. */
     private static long probeNow(ServerLevel level, long id) {
         if (id == FabroliaTickDomain.WALL) {
             return wallNow(level);
@@ -139,9 +119,8 @@ public final class TickDomains {
                 }
             }
         }
-        // Scheduler inactive (shutdown window) or the id predates this rs:
-        // the retained final-clock snapshot is the authority of last resort.
-        it.unimi.dsi.fastutil.longs.Long2LongOpenHashMap finals = FINAL_CLOCKS.get(level);
+        // Shutdown window or pre-existing id: fall back to retained final-clock snapshot.
+        Long2LongOpenHashMap finals = FINAL_CLOCKS.get(level);
         if (finals != null) {
             synchronized (finals) {
                 if (finals.containsKey(id)) {
@@ -152,8 +131,6 @@ public final class TickDomains {
         return Long.MIN_VALUE;
     }
 
-    /** Full forensic line for a resolution failure: dimension, chunk, lane,
-     *  tag identity, current owner, trigger range, and the fail-stop action. */
     private static String fabrolia$unresolvedReport(ServerLevel level, LevelChunkTicks<?> c,
             FabroliaTickDomain tag, long chunkKey, String lane, RegionizedServer rs) {
         StringBuilder sb = new StringBuilder(256);
@@ -161,8 +138,8 @@ public final class TickDomains {
           .append(" gen ").append(tag.fabrolia$domainGen())
           .append(" cannot be resolved — dim=").append(level.dimension().identifier());
         if (chunkKey != Long.MIN_VALUE) {
-            sb.append(" chunk=[").append(net.minecraft.world.level.ChunkPos.getX(chunkKey))
-              .append(',').append(net.minecraft.world.level.ChunkPos.getZ(chunkKey)).append(']');
+            sb.append(" chunk=[").append(ChunkPos.getX(chunkKey))
+              .append(',').append(ChunkPos.getZ(chunkKey)).append(']');
         }
         if (lane != null) {
             sb.append(" lane=").append(lane);
@@ -194,12 +171,8 @@ public final class TickDomains {
     }
 
     /**
-     * Rebase {@code c} into the target domain. {@code targetId} = island id or
-     * {@link FabroliaTickDomain#WALL}; {@code targetNow} = "now" on the target
-     * clock. Caller must hold whatever exclusion the container needs (the
-     * LevelTicks lock, a rebuild safe point, or quiesced workers).
-     *
-     * @return number of ticks shifted (0 = already in domain or empty)
+     * Rebases {@code c} into {@code targetId} ({@link FabroliaTickDomain#WALL} or island id) at
+     * {@code targetNow}. Caller holds the required lane lock, rebuild safe point, or quiesce.
      */
     public static int rebaseTo(ServerLevel level, LevelChunkTicks<?> c,
                                long targetId, long targetGen, long targetNow) {
@@ -211,34 +184,17 @@ public final class TickDomains {
                                long chunkKey, String lane) {
         FabroliaTickDomain tag = (FabroliaTickDomain) (Object) c;
         if (tag.fabrolia$domainIsland() == targetId) {
-            // same domain (gen changes within one island id keep the same clock)
             tag.fabrolia$setDomain(targetId, targetGen);
             return 0;
         }
-        // ATOMICITY (2026-08-06 save-race fix): tag resolution, the trigger
-        // shift and the retag are ONE step under the container monitor. The
-        // chunk-save path (packTicksConsistent) holds this same monitor across
-        // basis resolution + pack, so a rebase can no longer interleave
-        // between them — previously a shift landing between saveBasis's
-        // resolveNow and pack() wrote delay = (targetNow + d) − sourceNow
-        // (± the full wall↔island divergence) to disk, and the retag landing
-        // between the shift and a concurrent basis read produced the same
-        // mistranslation. Reentrancy is safe: peek()/shiftAll re-take this
-        // same monitor, and no path ever acquires a lane lock while holding a
-        // container monitor.
+        // Resolve, shift, and retag atomically under the container monitor so packTicksConsistent
+        // cannot observe a half-rebased container. No path takes a lane lock while holding this monitor.
         synchronized (c) {
             long tagNow = resolveNow(level, c, chunkKey, lane);
             long delta = targetNow - tagNow;
             int moved = 0;
-            // LIVENESS GATE, NOT count() (task #41, Lithium audit §4.7): vanilla's
-            // count() is queue.size() + pendingTicks.size(); Lithium's is
-            // allTicks.size() — the (pos,type) DEDUP-SET cardinality. The two
-            // diverge the moment a queue holds duplicates, which unpack() can
-            // create in BOTH implementations (it schedules unchecked, bypassing the
-            // dedup set), so a container can legitimately report count()==0 with a
-            // live tick still queued. Gating the shift on it would silently skip
-            // the rebase for exactly those containers. peek() is the only
-            // implementation-agnostic liveness answer, and it is null-safe in both.
+            // Gate on peek(), not count(): Lithium's count() is dedup-set cardinality and diverges
+            // when unpack() inserts duplicates; peek() is null-safe in both vanilla and Lithium.
             if (delta != 0 && c.peek() != null) {
                 moved = shiftAllErased(c, delta);
             }
@@ -253,26 +209,14 @@ public final class TickDomains {
     }
 
     /**
-     * TickInspector can select just one of two already accepted ticks with
-     * the same position and type. Native removal would forget the surviving
-     * tick's dedup key. Rebuild it here only, counting actual removals rather
-     * than distinct keys. Normal area clears remove every match at a position
-     * together and use the native queue directly.
+     * Rebuilds the container while removing matching ticks so deleting one of two same-(pos,type)
+     * ticks keeps the survivor's dedup key (native removeIf drops it).
      */
-    public static <T> int drainRemoveIf(LevelChunkTicks<T> c,
-                                        java.util.function.Predicate<ScheduledTick<T>> remove) {
+    public static <T> int drainRemoveIf(LevelChunkTicks<T> c, Predicate<ScheduledTick<T>> remove) {
         synchronized (c) {
             List<ScheduledTick<T>> keep = null;
             int removed = 0;
-            // peek-before-poll (task #37b, 2026-07-29 01:35 regression):
-            // Lithium's poll() does NOT tolerate an empty container
-            // (this.nextTickQueue is null there — their contract is
-            // peek-first, and peek IS null-safe in both impls). A PACKED
-            // (deserialized, not yet unpacked) Lithium container reports
-            // count()>0 while its live queues are empty — the audit15
-            // invariant "packed state is unreachable through this API and
-            // stays untouched" is preserved exactly by the peek guard: the
-            // drain no-ops on packed/empty containers like removeIf did.
+            // Check peek() before poll(): Lithium's poll() throws NPE on empty/packed containers.
             for (ScheduledTick<T> t; c.peek() != null && (t = c.poll()) != null; ) {
                 if (remove.test(t)) {
                     removed++;
@@ -291,22 +235,18 @@ public final class TickDomains {
     }
 
     @SuppressWarnings({"unchecked", "rawtypes"})
-    public static int drainRemoveIfErased(LevelChunkTicks<?> c,
-                                          java.util.function.Predicate<ScheduledTick<?>> remove) {
-        return drainRemoveIf((LevelChunkTicks) c, (java.util.function.Predicate) remove);
+    public static int drainRemoveIfErased(LevelChunkTicks<?> c, Predicate<ScheduledTick<?>> remove) {
+        return drainRemoveIf((LevelChunkTicks) c, (Predicate) remove);
     }
 
-    /** Exact-order-preserving trigger shift. Already accepted same-key
-     * obligations (including vanilla unpack duplicates) remain distinct. */
+    /** Order-preserving trigger shift keeping duplicate same-key obligations distinct. */
     public static <T> int shiftAll(LevelChunkTicks<T> c, long delta) {
         synchronized (c) {
             List<ScheduledTick<T>> all = new ArrayList<>();
-            // peek-before-poll: see drainRemoveIf (task #37b) — Lithium's
-            // poll() NPEs on empty/packed containers.
+            // Check peek() before poll(): Lithium's poll() throws NPE on empty/packed containers.
             for (ScheduledTick<T> t; c.peek() != null && (t = c.poll()) != null; ) {
                 all.add(t);
             }
-            // Canonical drain order preserves priority and relative sub-order.
             all.sort(ScheduledTick.DRAIN_ORDER);
             for (ScheduledTick<T> t : all) {
                 restoreAccepted(c, new ScheduledTick<>(t.type(), t.pos(), t.triggerTick() + delta,
@@ -316,10 +256,10 @@ public final class TickDomains {
         }
     }
 
-    /** Lossless inverse of collection, unlike schedule's new-request dedup.
-     * Both implementations already support duplicates in pack/unpack. Keep
-     * them in that canonical queue so save, peek/poll, copy and clear see them.
-     * Caller owns the lane lock when onTickAdded updates its next-tick index. */
+    /**
+     * Lossless inverse of collection that preserves duplicate (pos,type) ticks in the queue.
+     * Caller owns the lane lock when onTickAdded updates its next-tick index.
+     */
     @SuppressWarnings("unchecked")
     public static <T> void restoreAccepted(LevelChunkTicks<T> container, ScheduledTick<T> tick) {
         synchronized (container) {
@@ -331,78 +271,14 @@ public final class TickDomains {
         }
     }
 
-    // ------------------------------------------------------------------
-    // Task #41 — Lithium `world.tick_scheduler` containment
-    //
-    // Lithium's LevelChunkTicksMixin replaces the vanilla PriorityQueue with a
-    // Long2ReferenceAVLTreeMap of (time, priority) buckets plus a cached
-    // `nextTickQueue` head pointer and an `allTicks` dedup set. Three of its
-    // public methods behave nothing like their vanilla counterparts, and all
-    // three are reached from Fabrolia worker threads. Everything below is the
-    // container-API-level containment; the wrap sites are in
-    // {@code mixin/world/LevelChunkTicksMixin}, which delegates here so the
-    // logic can be exercised without a mixin environment
-    // (TickContainerWriteShapedApiTest).
-    //
-    // THE ONE MONITOR. Every public method of LevelChunkTicks carries
-    // ACC_SYNCHRONIZED on the target-instance monitor, because the class is
-    // listed in SyncAllMixin. That monitor is what makes Lithium's cached head
-    // pointer, its bucket map and its dedup set mutually consistent under
-    // Fabrolia's concurrent schedule()/poll(). It is load-bearing — see the
-    // comment on the SyncAllMixin entry before removing it. The helpers here
-    // take the SAME monitor explicitly rather than relying on it: the getAll/pack
-    // mutation is lazy or runs after the original returns, and the explicit
-    // monitor keeps the snapshot inside it independent of which methods the
-    // blanket happens to cover. (SynchronisePlugin.postApply sees the fully
-    // composed class, so the merged wrap handlers carry the bit too.)
-    // ------------------------------------------------------------------
-
-    /** Explicit no-op compactions requested through {@link #compact}; never a
-     *  live {@code poll()} failure recovery counter. */
-    public static final AtomicLong CONTAINER_COMPACTIONS = new AtomicLong();
-
-    /** Lithium evicts empty buckets and refreshes its head even when no tick
-     * matches. Vanilla just scans the queue without changing it. */
-    public static void compact(LevelChunkTicks<?> c) {
-        synchronized (c) {
-            c.removeIf(tick -> false);
-        }
-        CONTAINER_COMPACTIONS.incrementAndGet();
-    }
-
     /**
-     * HAZARD A (Lithium audit §4.6) — {@code getAll()} is WRITE-SHAPED, and
-     * worse, it is write-shaped LAZILY.
-     *
-     * <p>Vanilla's {@code getAll()} is {@code tickQueue.stream()}: a pure read.
-     * Lithium's is {@code tickQueuesByTimeAndPriority.values().stream()
-     * .flatMap(Collection::stream)}, and {@code OrderedTickQueue.iterator()}
-     * begins with {@code sort()} → {@code removeNullsAndConsumed()} →
-     * {@code handleCompaction()}, which REALLOCATES the backing array, moves
-     * every live element to index 0 and resets {@code firstIndex = 0}. A drain
-     * in progress on that container has already advanced {@code firstIndex};
-     * resetting it under the drainer makes its next {@code poll()} re-read
-     * slots it already consumed (duplicate ticks) or skip live ones (lost
-     * ticks).
-     *
-     * <p>The laziness is why the blanket monitor does NOT cover this today.
-     * {@code Collection.spliterator()} defers {@code iterator()} until first
-     * traversal and {@code flatMap} builds the inner streams during traversal,
-     * so the compaction happens at the CALLER's terminal operation — long
-     * after the synchronized {@code getAll()} frame returned. Same shape as the
-     * lazy {@code PoiSection.getRecords} stream that made the blanket bit
-     * useless there (see the SyncAllMixin comment).
-     *
-     * <p>Fix: drain the stream into a snapshot INSIDE the monitor and hand the
-     * caller a stream over the snapshot. Callers see the same elements in the
-     * same order; what they no longer see is a live view whose traversal
-     * mutates the scheduler. {@code LevelTicks.copyAreaFrom} — the vanilla
-     * caller — already consumes it immediately, so nothing regresses.
+     * Snapshots {@code getAll()} under the container monitor: Lithium's stream iterator lazily
+     * compacts buckets and resets {@code firstIndex} during terminal traversal (after {@code getAll()}
+     * returns), which corrupts a concurrent drain.
      */
-    public static <T> java.util.stream.Stream<ScheduledTick<T>> snapshotAll(
-            LevelChunkTicks<T> c,
-            java.util.function.Supplier<java.util.stream.Stream<ScheduledTick<T>>> raw) {
-        java.util.ArrayList<ScheduledTick<T>> snapshot = new java.util.ArrayList<>();
+    public static <T> Stream<ScheduledTick<T>> snapshotAll(
+            LevelChunkTicks<T> c, Supplier<Stream<ScheduledTick<T>>> raw) {
+        ArrayList<ScheduledTick<T>> snapshot = new ArrayList<>();
         synchronized (c) {
             raw.get().forEach(snapshot::add);
         }
@@ -410,68 +286,32 @@ public final class TickDomains {
     }
 
     /**
-     * HAZARD A, second half — {@code pack(long)} is write-shaped too.
-     *
-     * <p>Vanilla's {@code pack} copies the queue into a fresh {@code ArrayList}
-     * and sorts the copy. Lithium's iterates each live bucket directly
-     * ({@code for (ScheduledTick<T> t : nextTickQueue)}), so it takes the same
-     * {@code iterator() → sort() → handleCompaction()} path as
-     * {@link #snapshotAll}. Unlike {@code getAll} it is EAGER — the whole
-     * iteration completes before {@code pack} returns — so a monitor really is
-     * sufficient here. It is taken explicitly because {@code pack} is called
-     * from chunk serialisation, which under c2me runs OFF the server thread,
-     * against a container a region worker may be draining.
-     *
-     * <p>Kept as a named helper rather than a bare {@code synchronized} in the
-     * mixin so that "pack is a write" is stated once, in a place a reader
-     * classifying the container API will actually find.
+     * Runs {@code pack()} under the container monitor: Lithium's pack iterates live buckets and
+     * triggers compaction, and chunk serialization can run off-thread (e.g. c2me) during a drain.
      */
-    public static <T> java.util.List<net.minecraft.world.ticks.SavedTick<T>> packUnderMonitor(
-            LevelChunkTicks<T> c,
-            java.util.function.Supplier<java.util.List<net.minecraft.world.ticks.SavedTick<T>>> raw) {
+    public static <T> List<SavedTick<T>> packUnderMonitor(
+            LevelChunkTicks<T> c, Supplier<List<SavedTick<T>>> raw) {
         synchronized (c) {
             return raw.get();
         }
     }
 
-    /** Container registration hook (chunk load / promotion): if the chunk's
-     *  territory is island-owned, move the container onto the island clock
-     *  immediately — a chunk loading into a diverged island (post-sprint
-     *  L ≫ wall, or lagging L &lt; wall) previously kept wall triggers that
-     *  read as massively overdue (burst) or frozen (delay).
-     *
-     *  <p>NOTE (2026-07-27 lifecycle audit): for a freshly DESERIALIZED
-     *  container this rebase only RETAGS — the loaded delays still sit
-     *  relative in {@code pendingTicks} (not in the tick queue that
-     *  {@link #shiftAll} streams), and relative delays must not be shifted.
-     *  The anchoring itself happens later, at {@code startTickingChunk} →
-     *  {@code LevelChunkTicks.unpack}, which LevelChunkMixin now feeds the
-     *  TAGGED domain's clock via {@link #unpackBasis} — the tag set here is
-     *  what makes that anchor correct. Only a container whose queue is
-     *  already live (FULL-status re-registration without serialization)
-     *  actually shifts triggers here. */
+    /**
+     * Registration hook (chunk load/promotion): moves island-owned containers onto the island clock
+     * and collapses stale island tags in sync/gap territory to WALL. For freshly deserialized
+     * containers this only retags (relative {@code pendingTicks} are anchored later by {@link #unpackBasis}).
+     */
     public static void onContainerInstalled(ServerLevel level, long chunkKey, LevelChunkTicks<?> c) {
         RegionizedServer rs = RegionScheduler.forLevel(level);
         if (rs == null) return;
         if (!rs.asyncActive) {
-            // SYNC INVARIANT (2026-07-22 6gt QC trencher, task #13): non-async
-            // consumption is WALL-clocked everywhere — vanilla LevelTicks
-            // compares triggers against gameTime and nothing heals a foreign
-            // tag on that path. A container loaded from an async-era save
-            // used to KEEP its island tag here (early return), and every
-            // fresh schedule at that chunk then went through
-            // rebaseScheduledTick's stale delta (frozen island L minus an
-            // advancing wall) — delays collapsed toward fire-immediately in a
-            // zone starting exactly at the first region the async-off toggle
-            // never rebased (a static seam). Collapse on sight instead,
-            // delay-preserving via the tag's own resolvable clock.
+            // Non-async consumption is WALL-clocked everywhere; collapse any stale island tag on sight.
             fabrolia$collapseStaleTag(level, chunkKey, c, "install-sync");
             return;
         }
         IslandRegistry.PIsland owner = rs.islandOwnerOfChunk(chunkKey);
         if (owner == null || owner.retired) {
-            // Async active but this chunk is GAP territory (no live island):
-            // its consumer is main's wall lane — same invariant as sync.
+            // Gap territory (no live island) is consumed on main's wall lane.
             fabrolia$collapseStaleTag(level, chunkKey, c, "install-gap");
             return;
         }
@@ -481,43 +321,26 @@ public final class TickDomains {
         }
     }
 
-    /** Collapse a non-WALL-tagged container to the wall clock the moment a
-     *  wall-lane consumer would see it. Delay-preserving when the tag's clock
-     *  resolves (live island / islandLastL / FINAL_CLOCKS); an unresolvable tag
-     *  fail-stops inside rebaseTo before any shift or retag. No-op for WALL-tagged
-     *  containers — the hot path pays one field read. */
+    /** Collapses a non-WALL-tagged container to WALL; no-op for WALL-tagged containers. */
     public static void fabrolia$collapseStaleTag(ServerLevel level, long chunkKey,
                                                  LevelChunkTicks<?> c, String site) {
         if (((FabroliaTickDomain) (Object) c).fabrolia$domainIsland() == FabroliaTickDomain.WALL) {
             return;
         }
-        int moved = rebaseTo(level, c, FabroliaTickDomain.WALL, -1,
-                com.axalotl.fabrolia.common.regions.IslandClock.wallTime(level), chunkKey, site);
-        STALE_TAG_COLLAPSES.incrementAndGet();
+        int moved = rebaseTo(level, c, FabroliaTickDomain.WALL, -1, IslandClock.wallTime(level), chunkKey, site);
         if (moved > 0) {
             LOGGER.info("[tick-domains] {} chunk=[{},{}]: stale island tag collapsed to wall at {} ({} pending ticks)",
-                    level.dimension().identifier(),
-                    net.minecraft.world.level.ChunkPos.getX(chunkKey),
-                    net.minecraft.world.level.ChunkPos.getZ(chunkKey), site, moved);
+                    level.dimension().identifier(), ChunkPos.getX(chunkKey), ChunkPos.getZ(chunkKey), site, moved);
         }
     }
-
-    public static final AtomicLong STALE_TAG_COLLAPSES = new AtomicLong();
 
     /** Consumption healed at scan time (tag != consuming lane). */
     public static final AtomicLong CONSUMER_HEALS = new AtomicLong();
 
     /**
-     * CONSUMPTION-POINT ENFORCEMENT (2026-07-21 flying-machine regression):
-     * the lane consuming a container is authoritative for its clock domain.
-     * Install-time tagging is best-effort only — a chunk can register before
-     * its region/island exists (boot, terrain freshly generated ahead of a
-     * moving machine), leaving a WALL tag inside island territory. Selecting
-     * such a container's triggers against the island's L compressed pulses
-     * (L &gt; wall) or froze them (L &lt; wall) — TNT flying-machine dupers
-     * stalled wherever a route crossed one. Called from the due-selection
-     * scans; rebases under the scheduler's structural lock and returns the
-     * container's refreshed head trigger (or Long.MAX_VALUE if empty).
+     * Enforces the consuming lane's clock domain at scan time (a chunk may register before its
+     * island exists). Rebases both block and fluid containers together so the shared save basis
+     * stays consistent, and returns the container's refreshed head trigger (or MAX_VALUE if empty).
      */
     public static long enforceConsumerDomain(ServerLevel level, LevelTicksIslandAccess<?> access,
                                              long chunkKey, long laneIslandId, long laneGen,
@@ -529,19 +352,9 @@ public final class TickDomains {
             ScheduledTick<?> head = c.peek();
             return head == null ? Long.MAX_VALUE : head.triggerTick();
         }
-        // PAIR CONSISTENCY (2026-07-21 fM finding): lanes are scanned
-        // independently, so healing only the scanned lane left block/fluid
-        // containers of one chunk in DIFFERENT domains — and the save basis
-        // is necessarily shared (vanilla packs both lists against one clock).
-        // Whenever one lane is enforced, bring its sibling with it.
         LevelTicksIslandAccess<?> sibling = (LevelTicksIslandAccess<?>)
                 (access == level.getBlockTicks() ? level.getFluidTicks() : level.getBlockTicks());
-        // GLOBAL LOCK ORDER (2026-07-27 review): the chunk's stripe in both
-        // lanes is held for the pair heal, ALWAYS acquired block-lane-first
-        // regardless of which lane triggered — a fixed total order can never
-        // AB-BA against a concurrent heal of the opposite lane, and holding both
-        // makes the block+fluid rebase one atomic step (no scheduler interleave
-        // between the scanned lane's heal and its sibling's).
+        // GLOBAL LOCK ORDER: block lane first, fluid second (prevents AB-BA and keeps pair heal atomic).
         boolean accessIsBlock = access == level.getBlockTicks();
         LevelTicksIslandAccess<?> blockLane = accessIsBlock ? access : sibling;
         LevelTicksIslandAccess<?> fluidLane = accessIsBlock ? sibling : access;
@@ -564,10 +377,7 @@ public final class TickDomains {
                 } else {
                     sibling.fabrolia$nextTickForContainer().remove(chunkKey);
                 }
-                // Keep the canonical head and its index publication in the
-                // same structural transaction as the rebase. schedule() owns
-                // this lane lock too; publishing outside allowed an earlier
-                // concurrent insertion to be overwritten by this stale head.
+                // Publish refreshed head inside the lane lock so a concurrent schedule() cannot be overwritten.
                 ScheduledTick<?> head = c.peek();
                 newNext = head == null ? Long.MAX_VALUE : head.triggerTick();
                 if (newNext == Long.MAX_VALUE) {
@@ -587,23 +397,15 @@ public final class TickDomains {
         return newNext;
     }
 
-    /** Shutdown collapse: every island-tagged container back to WALL while
-     *  tags are still resolvable. Runs after workers stop, before the final
-     *  world save. Idempotent.
-     *
-     *  <p>SHUTDOWN-ORDER FIX (2026-07-21): the no-arg form iterated
-     *  {@code RegionScheduler.allLevels()}, which is {@code active}-gated —
-     *  and stop() flips {@code active=false} BEFORE collapsing, so the whole
-     *  collapse was a silent no-op and every island-tagged container reached
-     *  the final save unresolvable (the "cannot be resolved" flood + saved
-     *  triggers shifted by the island offset). stop() now passes its own
-     *  pre-captured level list; the no-arg form remains for live-session
-     *  callers only. */
+    /**
+     * Collapses every island-tagged container to WALL (idempotent). Shutdown callers pass their
+     * pre-captured level list because {@code RegionScheduler.allLevels()} is empty after {@code active=false}.
+     */
     public static void collapseAllToWall() {
         collapseAllToWall(RegionScheduler.allLevels());
     }
 
-    public static void collapseAllToWall(java.util.Collection<RegionizedServer> levels) {
+    public static void collapseAllToWall(Collection<RegionizedServer> levels) {
         for (RegionizedServer rs : levels) {
             ServerLevel level = rs.level;
             long wall = wallNow(level);
@@ -616,12 +418,6 @@ public final class TickDomains {
         }
     }
 
-    /** Per-lane collapse. INFO = one compact summary line.
-     *  Failures are never quiet: any container whose tag cannot be resolved
-     *  still ERRORs with full forensics via resolveNow, and one left
-     *  island-tagged after the pass is reported as an ERROR here. Wording is
-     *  neutral — this path also serves /fabrolia regions off, not only server
-     *  shutdown. @return unresolved-tag count for the caller's summary. */
     private static int collapseLane(ServerLevel level, LevelTicksIslandAccess<?> access,
                                     long wall, String lane) {
         long t0 = System.nanoTime();
@@ -632,20 +428,15 @@ public final class TickDomains {
             if (!(o instanceof LevelChunkTicks<?> c)) continue;
             FabroliaTickDomain tag = (FabroliaTickDomain) (Object) c;
             if (tag.fabrolia$domainIsland() == FabroliaTickDomain.WALL) continue;
-            // REPORTING ONLY — never a gate. count() is queue+pending on
-            // vanilla but the dedup-set cardinality on Lithium (audit §4.7);
-            // the two disagree whenever a queue holds duplicates. Nothing
-            // below branches on it: every container is rebased unconditionally.
+            // Reporting only (never a gate; Lithium's count() is dedup cardinality, not queue size).
             int n = c.count();
             rebaseTo(level, c, FabroliaTickDomain.WALL, -1, wall, e.getLongKey(), lane);
             if (tag.fabrolia$domainIsland() != FabroliaTickDomain.WALL) {
                 leftTagged++;
                 LOGGER.error("[tick-domains] container {} chunk=[{},{}] {} STILL island-tagged after collapse — report this",
-                        level.dimension().identifier(),
-                        net.minecraft.world.level.ChunkPos.getX(e.getLongKey()),
-                        net.minecraft.world.level.ChunkPos.getZ(e.getLongKey()), lane);
+                        level.dimension().identifier(), ChunkPos.getX(e.getLongKey()),
+                        ChunkPos.getZ(e.getLongKey()), lane);
             }
-            SHUTDOWN_COLLAPSES.incrementAndGet();
             containers++;
             ticks += n;
         }
@@ -660,11 +451,11 @@ public final class TickDomains {
         return (int) unresolved + leftTagged;
     }
 
-    /** Save-time basis for {@code chunk}'s tick pack: the BLOCK container's
-     *  tagged domain "now" (block+fluid are always retagged in pairs; a
-     *  mismatch is logged and block wins). WALL tag → wall — bit-for-bit
-     *  vanilla. NEVER guessed from current ownership. */
-    public static long saveBasis(ServerLevel level, net.minecraft.world.level.chunk.ChunkAccess chunk, long wall) {
+    /**
+     * Save-time basis for {@code chunk}'s tick pack: resolves the block container's tagged clock
+     * (rebasing a mismatched fluid container into it so both pack against one basis).
+     */
+    public static long saveBasis(ServerLevel level, ChunkAccess chunk, long wall) {
         var bt = chunk.getBlockTicks();
         if (!(bt instanceof LevelChunkTicks<?> c)) {
             return wall; // proto/worldgen chunks: vanilla wall semantics
@@ -675,9 +466,6 @@ public final class TickDomains {
             long b = ((FabroliaTickDomain) (Object) c).fabrolia$domainIsland();
             long f = ((FabroliaTickDomain) (Object) fc).fabrolia$domainIsland();
             if (b != f) {
-                // Save basis is shared: SELF-HEAL the fluid lane into the
-                // block lane's domain (delay-preserving) so both lists pack
-                // against one true clock — never mistranslate one lane.
                 long bNow = resolveNow(level, c, saveChunkKey, "block");
                 LevelTicksIslandAccess<?> fa = (LevelTicksIslandAccess<?>) level.getFluidTicks();
                 fa.fabrolia$tickStripes().lock(saveChunkKey);
@@ -693,12 +481,6 @@ public final class TickDomains {
         }
         long now = resolveNow(level, c, saveChunkKey, "block");
         long basis = now;
-        // OBSERVABILITY ONLY (2026-07-27 review): vanilla persists delays as
-        // int (SavedTick.delay, Codec.INT; ScheduledTick.toSavedTick casts
-        // trigger − basis) — a remaining delay outside the int range wraps
-        // SILENTLY on save. We change nothing about the value or the format
-        // (bit-identical vanilla serialization); we only name the entry so
-        // the operator can act. Throttled: one line per lane per cooldown.
         fabrolia$warnDelayOverflow(level, c, basis, "block");
         if (ft instanceof LevelChunkTicks<?> fscan) {
             fabrolia$warnDelayOverflow(level, fscan, basis, "fluid");
@@ -707,43 +489,15 @@ public final class TickDomains {
     }
 
     /**
-     * Atomic save-time pack (2026-08-06 save-race fix): resolve the basis AND
-     * pack both lanes as ONE step with respect to every retag path. Under c2me
-     * chunk serialization runs on IO threads; a concurrent rebase
-     * (assignDomain at rebuild, region on/off collapse, consumption heal)
-     * landing between {@link #saveBasis}'s resolution and {@code pack()} wrote
-     * {@code delay = (targetNow + d) − sourceNow} — ± the full wall↔island
-     * divergence — to disk as a self-consistent record no load-side heal can
-     * classify ({@code /fabrolia regions ticks clear-stale} was the only way
-     * back). The reverse interleaving (basis read between a rebase's shift
-     * and its retag) produced the same corruption, which is why
-     * {@link #rebaseTo} now shifts and retags under the container monitor.
-     *
-     * <p>Lock discipline, block-first everywhere — the same fixed total order
-     * as {@code enforceConsumerDomain}: the chunk's block lane stripe
-     * → its fluid lane stripe → block container monitor → fluid container monitor.
-     * Every other writer follows lane → container ({@code LevelTicksMixin}
-     * schedule, addContainer install, the unpack anchor), and no path takes a
-     * lane lock while holding a container monitor, so the order cannot AB-BA.
-     * All four acquisitions are reentrant for the nested calls inside
-     * {@link #saveBasis} (its sibling-heal re-takes the fluid lane lock) and
-     * inside {@code pack} ({@link #packUnderMonitor} re-takes each container
-     * monitor). A rebase that does NOT take lane locks (assignDomain,
-     * collapseLane) still serializes correctly: it cannot pass the container
-     * monitors, and its own shift+retag is atomic under them.
-     *
-     * @param wall the vanilla value {@code copyOf} computed
-     *             ({@code level.getGameTime()}) — used only for a proto/worldgen
-     *             chunk whose tick containers have no Fabrolia domain tag.
-     * @param raw  {@code basis -> getTicksForSerialization(basis)}.
+     * Resolves save basis and packs both lanes atomically against concurrent rebases (e.g. c2me IO
+     * serialization). Lock order: block stripe -> fluid stripe -> block monitor -> fluid monitor.
      */
-    public static net.minecraft.world.level.chunk.ChunkAccess.PackedTicks packTicksConsistent(
-            ServerLevel level, net.minecraft.world.level.chunk.ChunkAccess chunk, long wall,
-            java.util.function.LongFunction<net.minecraft.world.level.chunk.ChunkAccess.PackedTicks> raw) {
+    public static ChunkAccess.PackedTicks packTicksConsistent(
+            ServerLevel level, ChunkAccess chunk, long wall,
+            LongFunction<ChunkAccess.PackedTicks> raw) {
         var blockTicks = chunk.getBlockTicks();
         var fluidTicks = chunk.getFluidTicks();
         if (!(blockTicks instanceof LevelChunkTicks<?> bc) || !(fluidTicks instanceof LevelChunkTicks<?> fc)) {
-            // proto/worldgen chunks: vanilla wall semantics (same rule as saveBasis).
             return raw.apply(wall);
         }
         LevelTicksIslandAccess<?> blockLane = (LevelTicksIslandAccess<?>) level.getBlockTicks();
@@ -767,9 +521,7 @@ public final class TickDomains {
         }
     }
 
-    /** Warn (throttled) for every pending tick whose remaining delay against
-     *  {@code basis} does not fit vanilla's int saved-delay field. Read-only:
-     *  never alters, skips, or clamps an entry. */
+    /** Throttled read-only warning when a remaining delay overflows vanilla's int SavedTick.delay. */
     private static void fabrolia$warnDelayOverflow(ServerLevel level, LevelChunkTicks<?> c,
                                                    long basis, String lane) {
         c.getAll().forEach(t -> {
@@ -777,10 +529,10 @@ public final class TickDomains {
             if ((int) remaining != remaining) {
                 Object type = t.type();
                 String typeName;
-                if (type instanceof net.minecraft.world.level.block.Block b) {
-                    typeName = net.minecraft.core.registries.BuiltInRegistries.BLOCK.getKey(b).toString();
-                } else if (type instanceof net.minecraft.world.level.material.Fluid f) {
-                    typeName = net.minecraft.core.registries.BuiltInRegistries.FLUID.getKey(f).toString();
+                if (type instanceof Block b) {
+                    typeName = BuiltInRegistries.BLOCK.getKey(b).toString();
+                } else if (type instanceof Fluid f) {
+                    typeName = BuiltInRegistries.FLUID.getKey(f).toString();
                 } else {
                     typeName = String.valueOf(type);
                 }
@@ -795,47 +547,13 @@ public final class TickDomains {
         });
     }
 
-    // ------------------------------------------------------------------
-    // Load-side anchoring (2026-07-27 scheduled-tick lifecycle audit)
-    // ------------------------------------------------------------------
-
     /**
-     * UNPACK-ANCHOR FIX (2026-07-27 lifecycle audit — the hours-in-the-future
-     * hole): a freshly deserialized container holds RELATIVE {@code SavedTick}
-     * delays in {@code pendingTicks}; nothing is anchored until
-     * {@code LevelChunkTicks.unpack(now)} runs at {@code startTickingChunk}.
-     * Registration ({@link #onContainerInstalled}) fires EARLIER, at the
-     * chunk's FULL transition — its rebase sees an empty {@code tickQueue}
-     * ({@link #shiftAll} streams the queue, pending delays are relative and
-     * must not be shifted anyway) and correctly only RETAGS the container to
-     * its owner island. But vanilla then anchored the pending delays against
-     * {@code getGameTime()} on the promoting thread — main's WALL clock —
-     * inside a container TAGGED to the island's L clock. Every trigger came
-     * out offset by (W − L) from what the tag declares, and because tag ==
-     * consuming lane, no consumer-domain heal can ever see the mismatch: on a
-     * lagging/post-sprint-wall island (W ≫ L) the tick parks (W − L) island
-     * epochs in the future — hours after a long {@code /tick sprint} — and its
-     * pos+type dedup entry rejects every replacement schedule meanwhile; on an
-     * island ahead of wall it burst-fires early. The save side then wrote
-     * {@code delay = (W + d) − L} through {@link #saveBasis}, PERSISTING the
-     * corruption. Worlds that already carry such entries from an older build
-     * are repaired EXPLICITLY only — {@code /fabrolia regions ticks
-     * scan|inspect|clear-stale|reschedule} ({@link TickInspector}); the
-     * original offset (W − L at mistranslation time) was never persisted, so
-     * exact reconstruction is impossible and no automatic rewrite runs —
-     * arbitrarily long delays are legitimate for modded schedulers.
-     *
-     * <p>The anchor for pending delays is therefore the TAGGED domain's "now",
-     * never the calling thread's clock: WALL tag → the raw wall counter (also
-     * correct when a worker context pumped the promotion task and
-     * {@code getGameTime()} answered some island's L); island tag → the tag's
-     * resolved clock. An unresolvable tag is an invariant failure: it is
-     * ERROR-logged by {@link #resolveNow} and stops before unpacking against an
-     * invented caller basis.
+     * Anchor for {@code LevelChunkTicks.unpack}: uses the container's tagged clock (WALL -> raw wall,
+     * island -> resolved clock) rather than {@code callerNow}, because {@link #onContainerInstalled}
+     * retags before {@code startTickingChunk} unpacks relative {@code pendingTicks}.
      */
     public static long unpackBasis(ServerLevel level, LevelChunkTicks<?> c, long callerNow) {
-        // callerNow is retained for the injection ABI only. It is deliberately
-        // never used to recover an unresolved tagged clock.
+        // callerNow is retained for the injection ABI only and never used as a fallback.
         if (((FabroliaTickDomain) (Object) c).fabrolia$domainIsland() == FabroliaTickDomain.WALL) {
             return IslandClock.wallTime(level);
         }

@@ -56,7 +56,6 @@
     "entity.EntityLookupMixin",
     "entity.EntityLevelCallbackAccessor",
     "entity.EnchantmentMixin",
-    "entity.EntityHardColliderPlacementMixin",
     "entity.EntityMixin",
     "entity.EntityFluidInteractionMixin",
     "entity.EntityNetherPortalInvoker",

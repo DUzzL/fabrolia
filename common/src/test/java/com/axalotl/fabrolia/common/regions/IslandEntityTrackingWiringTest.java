@@ -47,7 +47,6 @@ import static com.axalotl.fabrolia.common.testsupport.TestAsm.fieldIndex;
 import static com.axalotl.fabrolia.common.testsupport.TestAsm.fieldIndexAfter;
 import static com.axalotl.fabrolia.common.testsupport.TestAsm.firstNestedAnnotation;
 import static com.axalotl.fabrolia.common.testsupport.TestAsm.instructionIndex;
-import static com.axalotl.fabrolia.common.testsupport.TestAsm.invokedynamicTargetCount;
 import static com.axalotl.fabrolia.common.testsupport.TestAsm.method;
 import static com.axalotl.fabrolia.common.testsupport.TestAsm.nextReal;
 import static com.axalotl.fabrolia.common.testsupport.TestAsm.opcodeCount;

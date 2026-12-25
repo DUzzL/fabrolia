@@ -3,10 +3,8 @@ package com.axalotl.fabrolia.common.regions;
 import com.axalotl.fabrolia.common.mixin.server.ServerChunkCacheMixin;
 import org.junit.jupiter.api.Test;
 import org.objectweb.asm.ClassReader;
-import org.objectweb.asm.tree.ClassNode;
 import org.objectweb.asm.tree.MethodNode;
 
-import java.io.IOException;
 import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;

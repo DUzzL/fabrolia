@@ -6,7 +6,6 @@ import com.axalotl.fabrolia.common.parallelised.utils.TickingChunksAccess;
 import com.axalotl.fabrolia.common.testsupport.TestUnsafe;
 import net.minecraft.core.BlockPos;
 import net.minecraft.server.level.ServerChunkCache;
-import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.block.Blocks;

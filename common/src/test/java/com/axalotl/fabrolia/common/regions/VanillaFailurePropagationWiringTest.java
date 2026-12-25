@@ -161,11 +161,10 @@ final class VanillaFailurePropagationWiringTest {
         int offerFailure = delivery.indexOf("if (offerFailure[0] != null)");
         int rethrow = delivery.indexOf("rethrow(\n                    "
                 + "publishFatalPreserving(offerFailure[0]))", offerFailure);
-        int cancelledMetric = delivery.indexOf("ps.cancelled.incrementAndGet()", rethrow);
         int preservingHelper = delivery.indexOf(
                 "private static Throwable publishFatalPreserving", rethrow);
         assertTrue(caughtOffer >= 0 && offerFailure > caughtOffer && rethrow > offerFailure
-                        && cancelledMetric > rethrow && preservingHelper > cancelledMetric,
+                        && preservingHelper > rethrow,
                 "Forget must select W before key cleanup and rethrow it after retirement");
         assertTrue(delivery.substring(preservingHelper).contains(
                         "RegionScheduler.publishFatalAndSelectWinner(primary)"),

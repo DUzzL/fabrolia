@@ -336,7 +336,7 @@ class PlayerTickOrderTest {
                 "Main waits for a skipped turn only inside its landing");
         int posting = late.indexOf("landSkipHandoffs(server, t, true)", land);
         int queued = late.indexOf("landSkipHandoffs(server, t, false)", land);
-        int landedLoop = late.indexOf("java.util.ArrayList<PlayerState> landed = null;", land);
+        int landedLoop = late.indexOf("ArrayList<PlayerState> landed = null;", land);
         assertTrue(handoffs > landEnd && posting > land && posting < skipCall && queued > skipCall
                         && queued < landedLoop && landedLoop < landEnd,
                 "a handoff that posts the skipped turn's body lands before the skip wait, one that a queued "

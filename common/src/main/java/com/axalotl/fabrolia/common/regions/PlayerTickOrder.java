@@ -1,116 +1,75 @@
 package com.axalotl.fabrolia.common.regions;
 
+import net.minecraft.core.BlockPos;
 import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.TickTask;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.CommandBlock;
+import net.minecraft.world.level.block.entity.CommandBlockEntity;
+import net.minecraft.world.level.block.state.BlockState;
 
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.LongAdder;
+import java.util.concurrent.locks.LockSupport;
 
 /**
- * FIX11 c3/c4 (C, owner decision 2): the players of an island tick L after the commands of tick L
- * that can observe them, and the commands of L+1 that can observe them come after their tick L.
+ * The players of an island tick L after the commands of tick L that can observe them, and the commands
+ * of L+1 that can observe them run after their tick L.
  *
- * <p>Vanilla ({@code MinecraftServer.tickChildren}) runs the {@code #tick} functions, then ticks each
- * level whole (block ticks with the command blocks, then the entities with {@code ServerPlayer.tick}),
- * and after every level the connection tick runs each player's {@code ServerPlayer.doTick}: air,
- * damage, death and the criteria writes they cause. So a command of tick T sees each player as of
- * its {@code doTick} of T-1, a command's write to a player's score in T is seen by the later commands
- * of T, the player's criteria writes of T come after every command write of T, and a {@code tp} or
- * {@code kill} of the player in T comes before its {@code doTick} of T.
- *
- * <p>In Fabrolia a player's {@code ServerPlayer.tick} and {@code doTick} run inside the unit of the
- * player's island (A5: the early half in the entity phase, the late turn at the unit tail). A
- * command of another island that touches the player is routed: Main runs it under the all-island
- * fence, bound to the routing island's tick L. The order, kept only for commands that can observe a
- * player ({@link PlayerObservation}: a selector that can match a player, a holder name of an online
- * player, a root with implicit player effects, any escalated function pass); a command that cannot
- * observe one pays nothing for it:
+ * <p>Vanilla ({@code MinecraftServer.tickChildren}) runs the {@code #tick} functions, then each level
+ * whole (command blocks, then the entities with {@code ServerPlayer.tick}), then in the connection tick
+ * every player's {@code doTick} (air, damage, death and their criteria). So a command of T sees each
+ * player as of its {@code doTick} of T-1, and a {@code tp} or {@code kill} of T precedes the
+ * {@code doTick} of T. In Fabrolia both player halves run in the unit of the player's island, and Main
+ * runs a command of another island under the all-island fence, bound to that island's tick. Only
+ * commands that can observe a player ({@link PlayerObservation}) are ordered:
  * <ul>
- * <li>Observers are the islands that, in the last {@link #OBSERVER_KEEP_NANOS}, ran a command-block
- * run that can observe a player ({@link #commandBlockScan}: its own command or a command of
- * the chain it runs can, since a chain block, a conditional one too, can observe in the first tick
- * it runs, before it ever routed), escalated a function pass, or routed a body that can observe a
- * player ({@link #noteObserver}, {@link #noteRouted}). Every island
- * publishes, right before its entity phase of L, that its command phases of L ran
- * ({@code commandsDoneL}); its routed commands of those phases have completed then.
- * <li>Edge 1 (commands of L before the players' tick of L): an island with players parks before its
- * entity phase of L ({@link #beforeEntityPhase}) until the observers published L: an observer for the
- * observers of the same or an earlier level ({@link CommandLevelOrder} orders later levels), any
- * other island for all observers. Parked, it acknowledges Main's global-fence frames and marks itself
- * {@code playerOrderParked}, so a Main claim spin on it runs the routed batch it waits for; at most
- * {@code workers - 1} islands park at once (more are counted and do not wait). The c3 pacer gate
- * (before the whole unit) is off by default ({@link #GATE}).
- * <li>Edge 4 (the players' tick of L before the commands of L+1): Main defers a routed body of tick
- * L+1 that can observe a player while an island with players has not run its {@code doTick} of L
- * ({@link #deferRouted}; that island publishes it right after its late turn, {@link #afterPlayersLate},
- * and nudges Main). The body's island stays parked; the other bodies run. Such a body takes no fence
- * lease meanwhile ({@link #mustWaitForPlayers}).
- * <li>Main's {@code #tick} head of T+1 waits, when a Main-resident root can observe a player
- * ({@link #rootObservesPlayers}), until the islands with players ran their {@code doTick} of T
- * ({@link #beforeMainHead}).
- * <li>Players Main ticks itself (between island owners: riders, the dead, a handoff in flight): Main's
- * connection tick of T waits until the observers published T ({@link #beforeConnections}); the bodies
- * Main owes them in T land before the next {@code #tick} head
- * ({@code AsyncIslandPlayerTicks.landBeforeConnections}).
- * <li>Players an observer's command of T can move or kill (a routed {@code tp}, {@code kill}, a
- * dimension change): while players are online, Main's connection tick of T also waits for the
- * observers whose commands can do that ({@link #mover}, {@link PlayerObservation#movesPlayer}), so the
- * A5 handoff such a command starts owes the player's tick of T before that connection tick and lands
- * there (entity body, then {@code doTick}). An island that hands a player to Main before its turn of T
- * (a packet that must run on Main first) is landed there too.
+ * <li>Observers are the islands that ran such a command block run (or the chain behind it), escalated a
+ * function pass or routed such a body in the last {@link #OBSERVER_KEEP_NANOS}. Every island publishes
+ * {@code commandsDoneL} right before its entity phase; its routed commands have completed by then.
+ * <li>{@link #beforeEntityPhase}: an island with players parks until the observers published L (an
+ * observer only for those of the same or an earlier level; {@link CommandLevelOrder} orders later ones).
+ * Parked, it acknowledges Main's fence frames. At most {@code workers - 1} islands park at once.
+ * <li>{@link #deferRouted}: Main defers a routed observing body of L+1 while an island with players has
+ * not run its {@code doTick} of L. Such a body takes no fence lease either ({@link #mustWaitForPlayers}).
+ * <li>{@link #beforeMainHead}: Main's {@code #tick} head of T+1 waits for the {@code doTick} of T when a
+ * Main-resident root can observe a player.
+ * <li>{@link #beforeConnections}: Main's connection tick waits for the observers before it ticks players
+ * itself, and for those whose commands can move or kill a player while any player is online.
+ * <li>{@link #markArrivals}: the unit in whose chunks a player between island owners stands is ordered
+ * like one with players.
  * </ul>
- * Arrivals: Main marks, at the publish of each tick, the island in whose chunks a player between
- * island owners stands ({@link #markArrivals}); that unit is ordered like any unit with players.
  *
- * <p>Exact for observers on the same or an earlier level. For an observer on a later level vanilla
- * runs its commands after the player's {@code ServerPlayer.tick} and the island's other entities and
- * before {@code doTick}. Here an island with players that is no observer runs both after those
- * commands (the {@code doTick} part is exact; {@code ServerPlayer.tick} and the island's entities are
- * seen one tick early), and an observer island with players runs both before them (they see its
- * players after their {@code doTick} of T instead of T-1). FIX11 c5 (item 6, not changed): the
- * exact order needs Main to run that command under its all-island fence while the player is
- * between its two halves ({@code IslandPlayerTurnSession} phase {@code EARLY_DONE}). A c5 attempt
- * held the player there in a park that acknowledged Main's fence frames; Main's disconnect path
- * fail-stopped on that phase ("A5 physical-Main disconnect crossed entered player phase
- * EARLY_DONE"). The other fenced Main paths that touch a player were not audited for it. Handing
- * the player's {@code doTick} to Main after its {@code ServerPlayer.tick} instead has no session
- * transition (the packet-prefix cut leaves {@code EARLY_RESERVED}, before the entity body) and no
- * tracker handoff (the self tracker of a real player is published by the late turn after
- * {@code doTick}). Not covered: commands an observer runs in its entity
- * phase (command-block minecarts); the first observing run of an island after
- * {@link #OBSERVER_KEEP_NANOS} without one (an impulse block that fires, a repeat block that is
- * powered or gets an observing command, a first routed observing body: it is not an observer yet,
- * so the players of that one tick do not wait for it).
+ * <p>Deviations from vanilla: for an observer on a later level, vanilla runs the commands between the
+ * player's {@code ServerPlayer.tick} and its {@code doTick}. Here an island that is no observer runs both
+ * after them ({@code ServerPlayer.tick} and the island's entities are seen one tick early), and an observer
+ * island runs both before them. The exact order would need that command to run while the player is in phase
+ * {@code EARLY_DONE}, which Main's disconnect path does not allow. Not covered: commands run in the entity
+ * phase (command-block minecarts), and the first observing run of an island after
+ * {@link #OBSERVER_KEEP_NANOS} without one.
  *
- * <p>Bounded, counted, with a fallback: every wait lasts at most {@link #WAIT_NANOS} (50 ms),
- * checked in the waiting loop itself, then the waiter
- * goes on (counted as a timeout; the order of that tick is c2's). A park ends at most one global-fence
- * frame after the bound (inside a frame the island is held by Main's fence in any case; the park time
- * without frames is counted separately). FIX11 26.4 (item 2, owner question 9's rule): a stall of the
- * parked coordinator itself (a GC or safepoint pause, or the OS did not run it; a gap of more than
- * {@link #PARK_STALL_NANOS} between two clock reads) does not count against the park's bound either;
- * a hard cap of {@link #PARK_WALL_CAP_NANOS} outside frames, stalls included, still ends it (counted:
- * {@code d12PlayerParkStalls}, {@code d12PlayerParkStallUs}, {@code d12PlayerParkStallMaxUs},
- * {@code d12PlayerParkCapTimeouts}). A park also ends when its island has no player left (the last
- * one went to Main, counted: {@code d12PlayerParkNoPlayers}). An island lagging by more than
- * {@link #ACTIVE_TICKS} runs on another timeline and is not waited for (counted).
+ * <p>Every wait is bounded by {@link #WAIT_NANOS}, then the waiter goes on (counted). Fence frames and
+ * stalls of the parked thread (GC, not scheduled: gaps over {@link #PARK_STALL_NANOS}) do not count against
+ * a park's bound, up to {@link #PARK_WALL_CAP_NANOS} outside frames. An island lagging by more than
+ * {@link #ACTIVE_TICKS} runs on another timeline and is not waited for.
  *
- * <p>Switch: {@code -Dfabrolia.d12.playerOrder=false} (c2: no order).
+ * <p>Switch: {@code -Dfabrolia.d12.playerOrder=false}.
  */
 public final class PlayerTickOrder {
     static final boolean ENABLED = CommandState.ENABLED
             && Boolean.parseBoolean(System.getProperty("fabrolia.d12.playerOrder", "true"));
     static final long WAIT_NANOS = 50_000_000L;
-    /**
-     * FIX11 26.4 (item 2): a gap between two clock reads of the player park longer than this is a
-     * stall of the parked coordinator (as {@code CommandLevelOrder.STALL_NANOS} for the order token).
-     */
+    /** A longer gap between two clock reads of a park is a stall (as {@code CommandLevelOrder.STALL_NANOS}). */
     static final long PARK_STALL_NANOS = 1_000_000L;
-    /** FIX11 26.4 (item 2): hard bound of one player park outside frames, stalls included. */
+    /** Hard bound of one park outside frames, stalls included. */
     static final long PARK_WALL_CAP_NANOS = 140_000_000L;
     /** An island that ran a command this recently observes players. */
     static final long OBSERVER_KEEP_NANOS = 60_000_000_000L;
@@ -132,35 +91,28 @@ public final class PlayerTickOrder {
     static final LongAdder ARRIVALS = new LongAdder();
     static final LongAdder OVERTAKEN = new LongAdder();
     static final LongAdder MAIN_TICKED_BEFORE = new LongAdder();
-    /**
-     * FIX11 c4: park time without the global-fence frames it acknowledged (the bound applies to it);
-     * FIX11 26.4 (item 2): also without the stalls of the parked coordinator.
-     */
+    /** Park time without fence frames and stalls: what the bound applies to. */
     static final LongAdder PARK_CHARGED_NANOS = new LongAdder();
     static final AtomicLong PARK_CHARGED_MAX_NANOS = new AtomicLong();
     static final LongAdder PARK_FRAME_NANOS = new LongAdder();
-    /** FIX11 26.4 (item 2): stalls of the parked coordinator, excluded from the park's bound. */
+    /** Stalls of the parked thread, excluded from the park's bound. */
     static final LongAdder PARK_STALLS = new LongAdder();
     static final LongAdder PARK_STALL_NANOS_TOTAL = new LongAdder();
     static final AtomicLong PARK_STALL_MAX_NANOS = new AtomicLong();
-    /** FIX11 26.4 (item 2): parks that ended on the hard cap (also in {@link #PARK_TIMEOUTS}). */
+    /** Parks that ended on the hard cap (also in {@link #PARK_TIMEOUTS}). */
     static final LongAdder PARK_CAP_TIMEOUTS = new LongAdder();
-    /** FIX11 26.4 (item 2): parks that ended because their island had no player left. */
+    /** Parks that ended because their island had no player left. */
     static final LongAdder PARK_NO_PLAYERS = new LongAdder();
-    /**
-     * FIX11 c4: Main's waits for several islands' claims (per-level quiesce, bucket drain) that
-     * found an island parked for the player order and withdrew their claim intents so the
-     * observers it waits for could run ({@link #awaitParkForMain}).
-     */
+    /** Main's waits for several islands' claims that gave way to a park ({@link #awaitParkForMain}). */
     static final LongAdder MAIN_PARK_YIELDS = new LongAdder();
-    /** FIX11 c5 (item 7): the part of {@link #MAIN_PARK_YIELDS} from the per-level quiesce. */
+    /** The part of {@link #MAIN_PARK_YIELDS} from the per-level quiesce. */
     static final LongAdder MAIN_PARK_YIELDS_LEVEL_QUIESCE = new LongAdder();
     static final LongAdder MAIN_PARK_YIELD_NANOS = new LongAdder();
     static final AtomicLong MAIN_PARK_YIELD_MAX_NANOS = new AtomicLong();
     static final LongAdder MAIN_PARK_YIELD_TIMEOUTS = new LongAdder();
-    /** FIX11 c4 diagnostic: the state of the last park that ended on its bound. */
+    /** Diagnostic: the state of the last park that ended on its bound. */
     static volatile String lastParkTimeout = "-";
-    /** FIX11 c4 (edge 4): routed bodies that can observe a player, deferred for the players' doTick. */
+    /** Routed bodies deferred for the players' doTick. */
     static final LongAdder DEFERS = new LongAdder();
     static final LongAdder DEFER_NANOS = new LongAdder();
     static final AtomicLong DEFER_MAX_NANOS = new AtomicLong();
@@ -168,28 +120,27 @@ public final class PlayerTickOrder {
     static final AtomicInteger DEFERRED = new AtomicInteger();
     static final LongAdder DEFER_NUDGES = new LongAdder();
     /**
-     * FIX11 26.4 (item 5): the earliest bound of a deferred body (nanoTime, just past it), or
-     * {@code Long.MAX_VALUE}. Between ticks Main parks until the next tick unless a task arrives;
-     * this ends that park at the bound ({@link #clampTaskWait}, {@link #afterTaskWait}).
+     * The earliest bound of a deferred body (nanoTime, just past it), or {@code Long.MAX_VALUE}: Main's
+     * park between ticks ends there ({@link #clampTaskWait}, {@link #afterTaskWait}).
      */
     static final AtomicLong DEFER_WAKE_AT = new AtomicLong(Long.MAX_VALUE);
-    /** FIX11 26.4 (item 5): Main woke at a deferral's bound and queued the routed drain. */
+    /** Main woke at a deferral's bound and queued the routed drain. */
     static final LongAdder DEFER_BOUND_WAKES = new LongAdder();
-    /** FIX11 26.4 (item 5): how far past its bound a deferral ended, at most (the fallback's delay). */
+    /** How far past its bound a deferral ended, at most. */
     static final AtomicLong DEFER_OVER_MAX_NANOS = new AtomicLong();
-    /** FIX11 c4: Main's connection tick waits for the observers before the players it ticks. */
+    /** Main's connection tick waits for the observers before the players it ticks. */
     static final LongAdder MAIN_PLAYER_WAITS = new LongAdder();
     static final LongAdder MAIN_PLAYER_WAIT_NANOS = new LongAdder();
     static final AtomicLong MAIN_PLAYER_WAIT_MAX_NANOS = new AtomicLong();
     static final LongAdder MAIN_PLAYER_TIMEOUTS = new LongAdder();
-    /** FIX11 c4 (item 2): Main's connection tick waits for the observers that can move a player. */
+    /** Main's connection tick waits for the observers that can move a player. */
     static final LongAdder MOVER_WAITS = new LongAdder();
     static final LongAdder MOVER_WAIT_NANOS = new LongAdder();
     static final AtomicLong MOVER_WAIT_MAX_NANOS = new AtomicLong();
     static final LongAdder MOVER_TIMEOUTS = new LongAdder();
     /** Mover waits skipped: inside a success body, a fence window or a held claim. */
     static final LongAdder MOVER_SKIPS = new LongAdder();
-    /** FIX11 c4: Main's #tick head waits for the players' doTick of the previous tick. */
+    /** Main's #tick head waits for the players' doTick of the previous tick. */
     static final LongAdder HEAD_CHECKS = new LongAdder();
     /** Head waits skipped: inside a success body, a fence window or a held claim. */
     static final LongAdder HEAD_SKIPS = new LongAdder();
@@ -198,9 +149,8 @@ public final class PlayerTickOrder {
     static final AtomicLong HEAD_WAIT_MAX_NANOS = new AtomicLong();
     static final LongAdder HEAD_TIMEOUTS = new LongAdder();
     /**
-     * FIX11 c4, exact detectors at the point of observation (Main runs a routed body of tick L that
-     * can observe a player): an island with players had not run its doTick of L-1 yet (the body saw
-     * the player one tick early), or had already run its doTick of L (the body saw it one tick late).
+     * Detectors as Main runs an observing routed body of tick L: an island with players had not run its
+     * doTick of L-1 yet (seen one tick early), or had already run that of L (seen one tick late).
      */
     static final LongAdder OBSERVING_RUNS = new LongAdder();
     static final LongAdder OBSERVED_BEFORE_PLAYER = new LongAdder();
@@ -211,17 +161,13 @@ public final class PlayerTickOrder {
 
     private PlayerTickOrder() {}
 
-    /**
-     * Region worker, before {@code island} routes {@code inv} to Main: the island observes players
-     * when that body can observe one ({@link PlayerObservation}; an escalated function pass always
-     * can). An island whose routed commands cannot observe a player orders no player tick.
-     */
+    /** Region worker, before {@code island} routes {@code inv}: an observer if that body can observe a player. */
     static void noteRouted(IslandRegistry.PIsland island, IslandCommands.Invocation inv) {
         if (!ENABLED || island == null || inv == null) return;
         if (observes(inv)) noteObserver(island, moves(inv));
     }
 
-    /** True when the routed body {@code inv}, which can observe a player, can move or kill one. */
+    /** Whether the routed body {@code inv}, which can observe a player, can move or kill one. */
     static boolean moves(IslandCommands.Invocation inv) {
         byte known = inv.movesPlayers;
         if (known == 1) return true;
@@ -231,7 +177,7 @@ public final class PlayerTickOrder {
         return moves;
     }
 
-    /** True when the routed body {@code inv} can observe a player now. */
+    /** Whether the routed body {@code inv} can observe a player now. */
     static boolean observes(IslandCommands.Invocation inv) {
         byte known = inv.observesPlayers;
         if (known == 1) return true;
@@ -263,18 +209,14 @@ public final class PlayerTickOrder {
     }
 
     /**
-     * Region worker, before a routed body may run in its island's fence lease: false when it can
-     * observe a player whose doTick of {@code ownerTime - 1} has not run (the lease would hold that
-     * player's island; the queued path defers it instead).
+     * Region worker, before a routed body may run in its island's fence lease: the lease would hold the
+     * island of a player whose doTick is still due; the queued path defers the body instead.
      */
     static boolean mustWaitForPlayers(IslandCommands.Invocation inv, long ownerTime) {
         return ENABLED && ownerTime != Long.MIN_VALUE && observes(inv) && playersBehind(ownerTime - 1, false);
     }
 
-    /**
-     * FIX11 c5 (item 5): {@link #deferRouted} without its side effects (no deferral starts or ends,
-     * nothing is counted), for a pre-check before a bounded drain takes its fence.
-     */
+    /** {@link #deferRouted} without side effects, for a check before a bounded drain takes its fence. */
     static boolean deferredNow(IslandCommands.Invocation inv, long ownerTime, long now) {
         if (!ENABLED || ownerTime == Long.MIN_VALUE) return false;
         if (!(observes(inv) && playersBehind(ownerTime - 1, false))) return false;
@@ -283,14 +225,9 @@ public final class PlayerTickOrder {
     }
 
     /**
-     * Physical Main, draining the routed batch (edge 4 of the order: a command of tick L comes after
-     * every player's doTick of L-1): true when {@code inv}, bound to its island's tick
-     * {@code ownerTime}, can observe a player and an island with players has not run its doTick of
-     * {@code ownerTime - 1}. Main leaves it queued (its island stays parked) and runs the others;
-     * the next drain checks it again. At most {@link #WAIT_NANOS}, then it runs (counted): FIX11
-     * 26.4 (item 5) wakes a sleeping Main at that bound ({@link #DEFER_WAKE_AT}), so the body runs
-     * at its bound or at Main's next drain while Main is busy in its tick (the excess is counted,
-     * {@code d12ObsDeferOverMaxUs}).
+     * Physical Main, draining the routed batch: true when {@code inv}, bound to its island's tick
+     * {@code ownerTime}, must wait for a player's doTick of {@code ownerTime - 1}. It stays queued (its
+     * island parked) while the others run. After {@link #WAIT_NANOS} it runs, at the latest at Main's next drain.
      */
     static boolean deferRouted(IslandCommands.Invocation inv, long ownerTime, long now) {
         if (!ENABLED || ownerTime == Long.MIN_VALUE) return false;
@@ -327,11 +264,7 @@ public final class PlayerTickOrder {
         DEFER_WAKE_AT.accumulateAndGet(bound + 1L, Math::min);
     }
 
-    /**
-     * Physical Main, in vanilla's wait for tasks ({@code MinecraftServer.waitForTasks}; between
-     * ticks it parks until the next tick unless a task arrives): the park, cut to end at the
-     * earliest deferral bound.
-     */
+    /** Physical Main, in {@code MinecraftServer.waitForTasks}: the park, cut to the earliest deferral bound. */
     public static long clampTaskWait(long parkNanos) {
         long at = DEFER_WAKE_AT.get();
         if (at == Long.MAX_VALUE) return parkNanos;
@@ -339,25 +272,19 @@ public final class PlayerTickOrder {
         return left < parkNanos ? Math.max(0L, left) : parkNanos;
     }
 
-    /**
-     * Physical Main, right after that park: at a deferral bound, queues the routed drain the nudge
-     * of {@link #afterPlayersLate} queues, so the deferred body runs (its fallback) at its bound.
-     */
-    public static void afterTaskWait(net.minecraft.server.MinecraftServer server) {
+    /** Physical Main, right after that park: at a deferral bound, queues the routed drain. */
+    public static void afterTaskWait(MinecraftServer server) {
         long at = DEFER_WAKE_AT.get();
         if (at == Long.MAX_VALUE || System.nanoTime() - at < 0) return;
         if (!DEFER_WAKE_AT.compareAndSet(at, Long.MAX_VALUE)) return;
         if (DEFERRED.get() <= 0 || !IslandCommands.hasRoutedPending()) return;
         DEFER_BOUND_WAKES.increment();
-        RegionScheduler.runSuccessBodyIfHealthy(() -> server.schedule(new net.minecraft.server.TickTask(
-                server.getTickCount(), () -> {
-                    if (IslandCommands.hasRoutedPending()) IslandCommands.drainRoutedBatch(true);
-                })));
+        queueRoutedDrain(server);
     }
 
     /**
-     * Region worker, at the unit tail right after the players' late turns of {@code island}:
-     * publishes their doTick, and asks Main to drain the routed bodies deferred for it.
+     * Region worker, right after the late turns of {@code island}'s players: publishes their doTick and
+     * asks Main to drain the routed bodies deferred for it.
      */
     static void afterPlayersLate(IslandRegistry.PIsland island) {
         if (!ENABLED || island == null || island.playerStates.isEmpty()) return;
@@ -366,16 +293,16 @@ public final class PlayerTickOrder {
         var server = RegionScheduler.getServer();
         if (server == null) return;
         DEFER_NUDGES.increment();
-        RegionScheduler.runSuccessBodyIfHealthy(() -> server.schedule(new net.minecraft.server.TickTask(
-                server.getTickCount(), () -> {
-                    if (IslandCommands.hasRoutedPending()) IslandCommands.drainRoutedBatch(true);
-                })));
+        queueRoutedDrain(server);
     }
 
-    /**
-     * Physical Main, under the routed batch's fence, as it enters the body {@code inv} of tick
-     * {@code ownerTime}: the exact detectors of the order at the point of observation.
-     */
+    private static void queueRoutedDrain(MinecraftServer server) {
+        RegionScheduler.runSuccessBodyIfHealthy(() -> server.schedule(new TickTask(server.getTickCount(), () -> {
+            if (IslandCommands.hasRoutedPending()) IslandCommands.drainRoutedBatch(true);
+        })));
+    }
+
+    /** Physical Main, under the routed batch's fence, as it enters {@code inv}: the detectors of the order. */
     static void observedAt(IslandCommands.Invocation inv, long ownerTime) {
         if (!ENABLED || ownerTime == Long.MIN_VALUE || !observes(inv)) return;
         OBSERVING_RUNS.increment();
@@ -385,7 +312,7 @@ public final class PlayerTickOrder {
             for (IslandRegistry.PIsland island : rs.islandRegistry.identitySnapshot()) {
                 if (island.retired || !hasPlayers(island) || island.id == inv.sourceIslandId) continue;
                 long done = Math.max(island.logicalTick, island.playersDoneL);
-                // A lagging island is on another timeline (not waited for, counted as lagging).
+                // A lagging island is on another timeline and not waited for.
                 if (done < ownerTime - 1 && done >= ownerTime - 1 - ACTIVE_TICKS) before = true;
                 if (done >= ownerTime && !island.playerStates.isEmpty()) after = true;
             }
@@ -395,12 +322,9 @@ public final class PlayerTickOrder {
     }
 
     /**
-     * Physical Main, at its {@code #tick} head of tick T+1 ({@code T = MainClock.tick()}), when
-     * Main-resident {@code #tick} roots run (they can observe players): vanilla runs them after
-     * every player's doTick of T. Waits until each island with players ran it, pumping the routed
-     * batch (the observers' commands those islands wait for) and the Main-sync work. At most
-     * {@link #WAIT_NANOS} (counted); an island lagging by more than {@link #ACTIVE_TICKS} is not
-     * waited for (counted).
+     * Physical Main, at its {@code #tick} head of T+1 ({@code T = MainClock.tick()}), when Main-resident
+     * roots that can observe players run: waits until each island with players ran its doTick of T,
+     * pumping the routed batch those islands wait for.
      */
     public static void beforeMainHead(MinecraftServer server, boolean mainResidentRoots) {
         if (!ENABLED || !mainResidentRoots || server == null) return;
@@ -420,29 +344,29 @@ public final class PlayerTickOrder {
                 HEAD_TIMEOUTS.increment();
                 break;
             }
-            RegionScheduler.throwWorkerFailureIfAny();
-            IslandCommands.drainMainChunkServices();
-            // Not a plain boundary (inside the function tick): no fence lease. FIX11 c5 (item 5):
-            // within this wait's bound.
-            IslandCommands.drainRoutedBatchUntil(start + WAIT_NANOS);
-            RegionScheduler.drainMainSyncOutOfPhase();
-            java.util.concurrent.locks.LockSupport.parkNanos(20_000L);
+            pumpMain(start + WAIT_NANOS);
         }
         long waited = System.nanoTime() - start;
         HEAD_WAIT_NANOS.add(waited);
         HEAD_WAIT_MAX_NANOS.accumulateAndGet(waited, Math::max);
     }
 
+    /** One round of a Main wait: what the islands it waits for need from Main. Takes no fence lease. */
+    private static void pumpMain(long deadline) {
+        RegionScheduler.throwWorkerFailureIfAny();
+        IslandCommands.drainMainChunkServices();
+        IslandCommands.drainRoutedBatchUntil(deadline);
+        RegionScheduler.drainMainSyncOutOfPhase();
+        LockSupport.parkNanos(20_000L);
+    }
+
     /** Cache of {@link #rootObservesPlayers}: per plan generation, per root function. */
     private static FunctionPlan observedPlan;
-    private static final java.util.IdentityHashMap<Object, PlayerObservation.Scan> ROOT_SCANS =
-            new java.util.IdentityHashMap<>();
+    private static final IdentityHashMap<Object, PlayerObservation.Scan> ROOT_SCANS = new IdentityHashMap<>();
 
     /**
-     * Physical Main, at the {@code #tick} head: true when the Main-resident root {@code function}
-     * of {@code plan} can observe a player ({@link PlayerObservation} over each of its lines as
-     * function lines; a root without analysed lines, a macro or a call of another function can).
-     * Only such roots make the head wait for the players' doTick ({@link #beforeMainHead}).
+     * Physical Main, at the {@code #tick} head: whether the Main-resident root {@code function} of
+     * {@code plan} can observe a player. A root without analysed lines, a macro or a call can.
      */
     public static boolean rootObservesPlayers(FunctionPlan plan, Object function) {
         if (plan != observedPlan) {
@@ -455,7 +379,7 @@ public final class PlayerTickOrder {
             for (FunctionPlan.RootPlan root : plan.tickRoots) {
                 if (root.function() != function) continue;
                 if (root.lines().isEmpty()) break;
-                java.util.ArrayList<String> names = new java.util.ArrayList<>();
+                ArrayList<String> names = new ArrayList<>();
                 boolean always = false;
                 for (FunctionPlan.LinePlan line : root.lines()) {
                     PlayerObservation.Scan s = PlayerObservation.scan(line.text(), true);
@@ -463,7 +387,7 @@ public final class PlayerTickOrder {
                         always = true;
                         break;
                     }
-                    java.util.Collections.addAll(names, s.names());
+                    Collections.addAll(names, s.names());
                 }
                 scan = always ? PlayerObservation.Scan.OBSERVES
                         : new PlayerObservation.Scan(false, names.toArray(new String[0]));
@@ -474,48 +398,38 @@ public final class PlayerTickOrder {
         return PlayerObservation.observes(scan);
     }
 
-    /** Region worker: {@code island} runs a command-block run or escalates a function pass now. */
     /** Chain blocks {@link #commandBlockScan} reads behind a head; a longer chain counts as observing. */
     static final int CHAIN_SCAN_MAX = 64;
 
-    /** {@link #commandBlockScan}: a command of the run can observe a player. */
+    /** A command of the run can observe a player. */
     static final int SCAN_OBSERVES = 1;
-    /** {@link #commandBlockScan}: a command of the run can move or kill a player. */
+    /** A command of the run can move or kill a player. */
     static final int SCAN_MOVES = 2;
 
     /**
-     * FIX11 c4 (C): can the command-block run at {@code pos} (an impulse or repeat block and the chain
-     * it runs) observe a player ({@link #SCAN_OBSERVES}), and move or kill one ({@link #SCAN_MOVES})?
-     * Yes when its own command or the command of a chain block it runs can ({@link PlayerObservation}):
-     * a chain block, a conditional one too, can observe in the first tick it runs, so the run marks
-     * its island before. The chain is followed as vanilla's {@code CommandBlock.executeChain} does
-     * (each chain block's facing), at most {@link #CHAIN_SCAN_MAX} blocks. Island worker, in the
-     * block's tick; null arguments, a longer chain, an unloaded block or a chain block without its
-     * block entity count as both.
+     * Island worker, in the block's tick: what the command-block run at {@code pos} can do to players
+     * ({@link #SCAN_OBSERVES}, {@link #SCAN_MOVES}). The chain counts too, conditional blocks included: they
+     * can observe in the first tick they run. It is followed by facing, as {@code CommandBlock.executeChain}
+     * does. What cannot be read counts as both.
      */
-    static int commandBlockScan(net.minecraft.server.level.ServerLevel level,
-                                net.minecraft.core.BlockPos pos,
-                                net.minecraft.world.level.block.state.BlockState state) {
+    static int commandBlockScan(ServerLevel level, BlockPos pos, BlockState state) {
         int all = SCAN_OBSERVES | SCAN_MOVES;
         if (level == null || pos == null || state == null) return all;
         int found = 0;
-        net.minecraft.core.BlockPos at = pos;
-        net.minecraft.world.level.block.state.BlockState block = state;
+        BlockPos at = pos;
+        BlockState block = state;
         for (int i = 0; i <= CHAIN_SCAN_MAX; i++) {
-            if (!(level.getBlockEntity(at)
-                    instanceof net.minecraft.world.level.block.entity.CommandBlockEntity cbe)) {
-                return all;
-            }
+            if (!(level.getBlockEntity(at) instanceof CommandBlockEntity cbe)) return all;
             String command = cbe.getCommandBlock().getCommand();
             if (command != null && !command.isBlank() && PlayerObservation.observes(command, false)) {
                 found |= SCAN_OBSERVES;
                 if (PlayerObservation.movesPlayer(command)) return all;
             }
-            if (!block.hasProperty(net.minecraft.world.level.block.CommandBlock.FACING)) return all;
-            at = at.relative(block.getValue(net.minecraft.world.level.block.CommandBlock.FACING));
+            if (!block.hasProperty(CommandBlock.FACING)) return all;
+            at = at.relative(block.getValue(CommandBlock.FACING));
             if (!level.isLoaded(at)) return all;
             block = level.getBlockState(at);
-            if (!block.is(net.minecraft.world.level.block.Blocks.CHAIN_COMMAND_BLOCK)) return found;
+            if (!block.is(Blocks.CHAIN_COMMAND_BLOCK)) return found;
         }
         return all;
     }
@@ -524,7 +438,7 @@ public final class PlayerTickOrder {
         noteObserver(island, false);
     }
 
-    /** {@link #noteObserver(IslandRegistry.PIsland)}; {@code moves}: the run can also move or kill a player. */
+    /** {@code moves}: the run can also move or kill a player. */
     static void noteObserver(IslandRegistry.PIsland island, boolean moves) {
         if (!ENABLED || island == null) return;
         long now = System.nanoTime();
@@ -539,14 +453,14 @@ public final class PlayerTickOrder {
         return last != 0L && now - last <= OBSERVER_KEEP_NANOS;
     }
 
-    /** True when {@code other} published its command phases of tick {@code l} (or is gone). */
+    /** Whether {@code other} published its command phases of tick {@code l} (or is gone). */
     static boolean done(IslandRegistry.PIsland other, long l) {
         return other.retired || other.logicalTick >= l || other.commandsDoneL >= l;
     }
 
     /**
-     * True when an observer other than {@code island} has not published tick {@code l} yet and is
-     * waited for: not lagging, and with {@code sameOrEarlier} of the same or an earlier level.
+     * Whether an observer other than {@code island} is still waited for at tick {@code l}: not lagging, and
+     * with {@code sameOrEarlier} of the same or an earlier level.
      */
     static boolean pending(IslandRegistry.PIsland island, long l, long now, boolean sameOrEarlier,
                            boolean countLagging) {
@@ -575,11 +489,10 @@ public final class PlayerTickOrder {
     }
 
     /**
-     * True when a unit of {@code island} must leave {@code other} its claim: the players of the unit wait
-     * for the command phases of {@code other} ({@link #pending}), which could not run meanwhile. Two
-     * observers can reach into each other's cells; the one with the lower id then goes first. Not for
-     * the units of a sprint: they wait for their claims on a worker that {@code other} may need. The
-     * caller holds the claim of {@code island}.
+     * Whether a unit of {@code island}, whose claim the caller holds, must leave {@code other} its claim: its
+     * players wait for the command phases of {@code other}, which could not run meanwhile. Of two observers
+     * reaching into each other's cells the lower id goes first. Not for sprint units: they wait for their
+     * claims on a worker that {@code other} may need.
      */
     static boolean goesFirst(IslandRegistry.PIsland other, IslandRegistry.PIsland island) {
         if (!ENABLED || OBSERVERS.isEmpty() || !hasPlayers(island)) return false;
@@ -593,21 +506,15 @@ public final class PlayerTickOrder {
         return level == null ? -1 : CommandLevelOrder.order(level);
     }
 
-    /**
-     * Players tick in the island's next unit: players attached to it, or a player between island
-     * owners in its chunks at Main's publish of that tick ({@link #markArrivals}).
-     */
+    /** Whether players tick in the island's next unit: attached ones, or an arrival ({@link #markArrivals}). */
     static boolean hasPlayers(IslandRegistry.PIsland island) {
         return !island.playerStates.isEmpty() || island.playerArrivalL >= island.logicalTick + 1;
     }
 
     /**
-     * Physical Main, at the publish of its tick {@code tick} (before any island may start a unit of
-     * it): marks the island in whose chunks a player between island owners stands (Main ticks it,
-     * or its A5 handoff is in flight: after a teleport, a death, a dimension change, a login or a
-     * walk into another island). That island attaches the player inside its unit, after the pacer
-     * gate checked it, so without the mark its first player tick ran before the observers' commands
-     * of the tick. Once per Main tick, only while observers exist; reads only players Main owns.
+     * Physical Main, at the publish of {@code tick}, before any island may start a unit of it: marks the
+     * island in whose chunks a player between island owners stands. That island attaches the player inside
+     * its unit, too late for its order check. Reads only players Main owns.
      */
     static void markArrivals(MinecraftServer server, long tick) {
         if (!ENABLED || server == null || OBSERVERS.isEmpty() || tick <= markedTick) return;
@@ -627,20 +534,14 @@ public final class PlayerTickOrder {
     }
 
     /**
-     * Physical Main, right before the connection tick of its tick T, when it ticks players itself
-     * (between island owners: riders, the dead, a handoff in flight): vanilla runs their
-     * {@code doTick} of T after every command of T. FIX11 c4: Main waits until every observer
-     * published T (c3 only counted it), pumping the routed batch those observers wait for, the
-     * Main-sync work and the chunk services. At most {@link #WAIT_NANOS}; after it the players
-     * Main ticks are counted ({@code d12MainPlayerBeforeObservers}) and tick before those commands.
-     * An observer lagging by more than {@link #ACTIVE_TICKS} is not waited for.
+     * Physical Main, right before the connection tick of T. Vanilla runs the {@code doTick} of T after every
+     * command of T, so when Main ticks players itself (riders, the dead, a handoff in flight) it waits until
+     * every observer published T, pumping the routed batch those observers wait for.
      *
-     * <p>FIX11 c4 (item 2): with no such player, Main still waits, for the observers whose commands
-     * can move or kill a player ({@link IslandRegistry.PIsland#playerMoveRunNanos}) while players
-     * are online: such a command of T (a routed {@code tp} or {@code kill}) hands an island's player
-     * to Main and owes its tick of T, which Main lands right after this wait
-     * ({@code AsyncIslandPlayerTicks.landBeforeConnections}); after the connection tick its
-     * {@code doTick} of T would be lost. Counted apart ({@code d12MainMoverWaits}); same bound.
+     * <p>With no such player it waits only for the observers that can move or kill one: such a command hands
+     * an island's player to Main and owes its tick of T, which Main lands right after this wait
+     * ({@code AsyncIslandPlayerTicks.landBeforeConnections}). After the connection tick that
+     * {@code doTick} would be lost.
      */
     static void beforeConnections(MinecraftServer server) {
         if (!ENABLED || server == null || OBSERVERS.isEmpty()) return;
@@ -674,22 +575,14 @@ public final class PlayerTickOrder {
                 }
                 break;
             }
-            RegionScheduler.throwWorkerFailureIfAny();
-            IslandCommands.drainMainChunkServices();
-            // FIX11 c5 (item 5): within this wait's bound.
-            IslandCommands.drainRoutedBatchUntil(start + WAIT_NANOS);
-            RegionScheduler.drainMainSyncOutOfPhase();
-            java.util.concurrent.locks.LockSupport.parkNanos(20_000L);
+            pumpMain(start + WAIT_NANOS);
         }
         long waited = System.nanoTime() - start;
         (moversOnly ? MOVER_WAIT_NANOS : MAIN_PLAYER_WAIT_NANOS).add(waited);
         (moversOnly ? MOVER_WAIT_MAX_NANOS : MAIN_PLAYER_WAIT_MAX_NANOS).accumulateAndGet(waited, Math::max);
     }
 
-    /**
-     * An observer (not lagging) that has not published its command phases of tick {@code t};
-     * with {@code moversOnly} one whose commands can move or kill a player.
-     */
+    /** Whether an observer (with {@code moversOnly} a {@link #mover}) has not published tick {@code t}. */
     private static boolean observersPending(long t, boolean moversOnly) {
         long now = System.nanoTime();
         for (IslandRegistry.PIsland other : OBSERVERS) {
@@ -701,17 +594,15 @@ public final class PlayerTickOrder {
         return false;
     }
 
-    /** An island whose last run or routed body that can move or kill a player is recent. */
+    /** An island that recently ran or routed a command that can move or kill a player. */
     static boolean mover(IslandRegistry.PIsland island, long now) {
         long last = island.playerMoveRunNanos;
         return last != 0L && now - last <= OBSERVER_KEEP_NANOS;
     }
 
     /**
-     * Region worker, inside the unit of {@code island} (unit tick {@code logicalTick + 1}), after
-     * its block events and before its entity phase: publishes that its command phases of the tick
-     * ran, and parks an island with players for the observers of the same or an earlier level
-     * (or all observers when it is not an observer itself).
+     * Region worker, in the unit of {@code island} after its block events and before its entity phase:
+     * publishes that its command phases of the tick ran, and parks an island with players for the observers.
      */
     static void beforeEntityPhase(RegionizedServer rs, IslandRegistry.PIsland island) {
         if (!ENABLED || island == null) return;
@@ -723,11 +614,9 @@ public final class PlayerTickOrder {
         if (players && overtaken(island, l)) OVERTAKEN.increment();
         boolean observer = observer(island, now);
         if (!players) return;
-        // FIX11 c4: every island with players parks here (c3: only observers; the others waited
-        // in the pacer before their whole unit). An observer waits for the observers of the same
-        // or an earlier level (CommandLevelOrder orders later levels); any other island for all.
-        // During /tick step or global sprint Main joins one dimension before
-        // starting the next. A later dimension cannot publish while we wait.
+        // An observer waits for the observers of the same or an earlier level, any other island for all.
+        // During /tick step or a global sprint Main joins one dimension before it starts the next, so a
+        // later dimension cannot publish while we wait.
         boolean sameOrEarlier = observer || island.globalSprintRequest != null;
         PARK_CHECKS.increment();
         if (!pending(island, l, now, sameOrEarlier, true)) return;
@@ -737,8 +626,7 @@ public final class PlayerTickOrder {
             PARK_CAPPED.increment();
             return;
         }
-        // FIX11 c4: parked, the unit waits on Main's routed batch (the observers' commands), so
-        // Main's claim spins on this island run a queued batch instead of waiting for the bound.
+        // Read by Main's claim spins on this island: they then run the queued routed batch.
         island.playerOrderParked = true;
         try {
             PARKS.increment();
@@ -746,11 +634,8 @@ public final class PlayerTickOrder {
             boolean[] mainClaim = new boolean[1];
             boolean[] noPlayers = new boolean[1];
             boolean[] sampled = new boolean[1];
-            IslandCommands.ParkStalls stalls = new IslandCommands.ParkStalls(now, PARK_WALL_CAP_NANOS, PARK_STALL_NANOS);
-            // FIX11 c4: the park does not yield to a Main claim (c3 did: the players then ticked
-            // before the observers' commands); Main's claim spin runs the routed batch meanwhile.
-            // FIX11 26.4 (item 2): it ends when the island has no player left to order (the last one
-            // went to Main in a handoff: the park had no purpose and ran out its bound).
+            var stalls = new IslandCommands.ParkStalls(now, PARK_WALL_CAP_NANOS, PARK_STALL_NANOS);
+            // Does not yield to a Main claim: the players would then tick before the observers' commands.
             IslandCommands.UnitPark outcome = IslandCommands.parkUnitUntil(rs, island, () -> {
                         if (!pending(island, l, System.nanoTime(), sameOrEarlier, false)) return true;
                         if (!hasPlayers(island)) {
@@ -795,9 +680,8 @@ public final class PlayerTickOrder {
     }
 
     /**
-     * Counted residual: an observer already published tick {@code l + 1} while the players of
-     * {@code island} have not ticked {@code l} (the island was held behind it). Those commands of
-     * {@code l + 1} saw the players as of {@code l - 1}; nothing orders them after this island.
+     * Counted residual: an observer already published {@code l + 1} while the players of {@code island}
+     * have not ticked {@code l}, so those commands saw them as of {@code l - 1}.
      */
     private static boolean overtaken(IslandRegistry.PIsland island, long l) {
         for (IslandRegistry.PIsland other : OBSERVERS) {
@@ -827,17 +711,13 @@ public final class PlayerTickOrder {
     }
 
     /**
-     * Physical Main, in a wait for the claims of several islands (the per-level quiesce, the
-     * bucket drain) that found {@code parked} parked for the player order with no routed body
-     * queued. Its observers have not routed their commands of the tick, and the caller's claim
-     * intents keep them from starting their units, so the park could end only on its bound (and
-     * the players would tick before those commands). The caller withdrew its intents; this runs
-     * the observers' routed bodies as they come until the park ended. Bounded (the park's own
-     * bound; a cap of four bounds behind it, counted), then the caller takes its claims again.
+     * Physical Main, in a wait for the claims of several islands that found {@code parked} parked for the
+     * player order with no routed body queued. The caller's claim intents keep the observers from starting
+     * their units, so it withdrew them; this runs the observers' routed bodies until the park ended (at most
+     * four park bounds), then the caller takes its claims again.
      */
     static void awaitParkForMain(IslandRegistry.PIsland parked, boolean levelQuiesce) {
         MAIN_PARK_YIELDS.increment();
-        // FIX11 c5 (item 7): which of the two waits yielded.
         if (levelQuiesce) MAIN_PARK_YIELDS_LEVEL_QUIESCE.increment();
         long start = System.nanoTime();
         while (parked.playerOrderParked) {
@@ -847,13 +727,12 @@ public final class PlayerTickOrder {
             }
             RegionScheduler.throwWorkerFailureIfAny();
             if (IslandCommands.hasRoutedPending()) {
-                // FIX11 c5 (item 5): within this wait's bound.
                 long executed = IslandCommands.routedExecuted();
                 IslandCommands.drainRoutedBatchUntil(start + 4L * WAIT_NANOS);
                 if (IslandCommands.routedExecuted() != executed) continue;
             }
             IslandCommands.drainMainChunkServices();
-            java.util.concurrent.locks.LockSupport.parkNanos(20_000L);
+            LockSupport.parkNanos(20_000L);
         }
         long waited = System.nanoTime() - start;
         MAIN_PARK_YIELD_NANOS.add(waited);
@@ -865,7 +744,7 @@ public final class PlayerTickOrder {
         OBSERVERS.removeIf(island -> island.level == level);
     }
 
-    /** Main, scheduler stop: every island is gone, and the next world in this JVM may have an earlier game time. */
+    /** Main, scheduler stop: every island is gone, and the next world may have an earlier game time. */
     static void reset() {
         OBSERVERS.clear();
         PARKED.set(0);

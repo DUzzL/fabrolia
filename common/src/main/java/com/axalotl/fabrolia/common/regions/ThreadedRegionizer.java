@@ -2,43 +2,30 @@ package com.axalotl.fabrolia.common.regions;
 
 import com.axalotl.fabrolia.api.fastutil.Long2ObjectConcurrentHashMap;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.world.entity.Entity;
 import net.minecraft.world.level.ChunkPos;
 
 import java.util.List;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
+import java.util.function.Consumer;
 
 /**
- * Partitions one {@link ServerLevel}'s chunks into {@link Region}s by fixed grid.
- *
- * <p>Phase 2+ uses {@link RegionGrid} for routing. Region creation is lazy: the
- * first lookup for a grid cell creates that cell's region. Idle regions are
- * reclaimed by {@link #evictIdle} (see there for when each domain qualifies).
- *
- * <p>Thread safety: lock-free CHM wrapper. The original single-monitor variant
- * serialized every {@link ColorGate#eligible} (8 peeks per claim attempt × 30
- * workers) against the barrier pump's heal-sweep snapshot — the monitor showed
- * up as worker-wave latency on the 2026-06-13 color-gate profile. Reads are
- * now plain CHM gets (~10ns); creation is an atomic compute behind a cold-path
- * fair READ gate. Ordinary snapshots stay weakly consistent (sweep/heal both
- * re-run continuously); a topology-domain rebuild or the global-domain
- * dispatch cut takes the matching level WRITE so creation and its final
- * successor-snapshot publication cannot straddle. An island's dispatch cut
- * takes only its own domain's {@link EpochDomain#regionCreationGate} WRITE.
+ * Partitions one {@link ServerLevel}'s chunks into lazily created {@link Region}s on a fixed {@link RegionGrid}.
+ * Active lookups are lock-free CHM gets; cold creation takes {@link #creationTopologyGate} (fair READ)
+ * and, when bound to a domain, {@link EpochDomain#regionCreationGate} READ. Topology rebuilds and the
+ * global dispatch cut take the level WRITE; an island dispatch cut takes only its own domain WRITE.
  */
 public final class ThreadedRegionizer {
 
     public final ServerLevel level;
     public final RegionGrid grid;
-    /** Back-ref to the owning server, set right after construction. Source of the live
-     *  domain clocks and entity-dispatch membership cut used to stamp a fresh region. */
+    /** Owning server, set right after construction; provides domain clocks and dispatch membership cuts. */
     RegionizedServer owner;
     private final Long2ObjectConcurrentHashMap<Region> regionsByGridKey =
             new Long2ObjectConcurrentHashMap<>(256);
     /**
-     * Linearizes the cold create/replace path with topology-domain publication.
-     * Existing ACTIVE lookups remain lock-free.  A fair lock is intentional:
-     * mass chunk generation may continuously create cells, but a topology writer
-     * must eventually close a finite map generation and publish its successor.
+     * Linearizes cold create/replace against topology-domain publication while active lookups stay lock-free.
+     * Fair so continuous chunk generation cannot starve a topology writer.
      */
     private final ReentrantReadWriteLock creationTopologyGate =
             new ReentrantReadWriteLock(true);
@@ -48,18 +35,14 @@ public final class ThreadedRegionizer {
         this.grid = grid;
     }
 
-    /**
-     * Look up or create the region for a chunk. Also records the chunk on the
-     * region's observed set for debug visibility — cheap, drops dupes via
-     * underlying LongOpenHashSet.
-     */
+    /** Look up or create the region for a chunk and record the chunk for debug visibility. */
     public Region regionForChunk(long packedChunkPos) {
         Region r = regionForGridKey(grid.keyFor(packedChunkPos));
         r.noteChunk(packedChunkPos);
         return r;
     }
 
-    /** Lookup-or-create by grid key directly (entity index hot path — no ChunkPos round-trip). */
+    /** Lookup-or-create by grid key directly (entity index hot path). */
     public Region regionForGridKey(long gridKey) {
         Region r = regionsByGridKey.get(gridKey);
         if (r != null && r.state() == RegionState.ACTIVE) {
@@ -67,24 +50,18 @@ public final class ThreadedRegionizer {
         }
         creationTopologyGate.readLock().lock();
         try {
-            // Recheck after admission: a topology writer may have published a
-            // successor snapshot while this creator waited, or another creator
-            // may already have installed the cell.
+            // Recheck under read lock: a topology write or another creator may have published the cell.
             r = regionsByGridKey.get(gridKey);
             if (r != null && r.state() == RegionState.ACTIVE) {
                 return r;
             }
-            // Resolve the destination cell's domain before publishing the
-            // region. A cold cross-island task must not inherit the submitting
-            // worker's claimed region or unit-coordinator timeline. Stable for
-            // this whole admission: the cell snapshot is only republished
-            // under the level WRITE this READ excludes.
+            // Resolve destination domain before install; stable because cell snapshot publication takes level WRITE.
             RegionizedServer o = owner;
             EpochDomain d = o == null ? null : o.domainForCreation(gridKey);
             if (d == null) {
                 return install(gridKey, null);
             }
-            // The domain READ pairs with that domain's own dispatch cut.
+            // Pairs with this domain's own dispatch cut.
             d.regionCreationGate.readLock().lock();
             try {
                 return install(gridKey, d);
@@ -97,25 +74,15 @@ public final class ThreadedRegionizer {
     }
 
     private Region install(long gridKey, EpochDomain d) {
-        // Absent, or a region the idle-evictor is retiring (STOPPING/STOPPED): atomically
-        // install a fresh ACTIVE region, REPLACING any dying mapping. compute() races
-        // cleanly with evictIdle()'s conditional remove(key, dyingRegion) — whichever runs
-        // last, the cell ends up mapped to exactly one ACTIVE region, so a chunk/entity that
-        // lands here right as its region is reclaimed is never lost (boxing on the Long key
-        // is on this cold create path only, never the hot get above).
+        // Atomically install a fresh ACTIVE region, replacing any STOPPING/STOPPED mapping so
+        // compute() races cleanly with evictIdle()'s conditional remove(key, dyingRegion).
         return regionsByGridKey.compute(gridKey, (k, existing) -> {
             if (existing != null && existing.state() == RegionState.ACTIVE) {
                 return existing;
             }
             Region created = new Region(level, k);
             created.compareAndSetState(RegionState.NEW, RegionState.ACTIVE);
-            // A newborn region must enter one coherent point in its domain
-            // timeline. The creation READ is admitted either before the
-            // entity-dispatch WRITE cut (captured candidate, all stamps
-            // E-1) or after it (not barrier-counted, all stamps E).
-            // Publishing only doneEpoch used to strand a pre-cut island
-            // region: dispatch grouped it, ColorGate refused it as already
-            // done, and entityPending retained one contribution.
+            // Stamps must be coherent with the dispatch cut: all E-1 if admitted before WRITE, all E if after.
             if (d != null) {
                 created.initializeDomainAtCreation(d);
             }
@@ -123,8 +90,10 @@ public final class ThreadedRegionizer {
         });
     }
 
-    /** Topology writer admission. Never retain this while awaiting a claim tail
-     * or executing a migrated queue body: either operation may create a Region. */
+    /**
+     * Topology writer admission. Never hold while awaiting a claim tail or running a migrated body (either may create a
+     * Region).
+     */
     void lockTopologyCreationWrite() {
         creationTopologyGate.writeLock().lock();
     }
@@ -133,12 +102,8 @@ public final class ThreadedRegionizer {
         creationTopologyGate.writeLock().unlock();
     }
 
-    /**
-     * One island domain's entity-dispatch membership cut. Excludes exactly the
-     * creators whose new region takes {@code domain}; never the level gate, so
-     * other islands' cuts and creators proceed. The holder may only read the
-     * region map (it must not create a Region or wait on anything).
-     */
+    /** Per-island entity-dispatch membership cut; excludes only creators targeting {@code domain}.
+     *  Holder may only read the region map (no creation or waits). */
     void lockDomainCreationCut(EpochDomain domain) {
         domain.regionCreationGate.writeLock().lock();
     }
@@ -147,8 +112,7 @@ public final class ThreadedRegionizer {
         domain.regionCreationGate.writeLock().unlock();
     }
 
-    /** Test/model hook for an already-admitted creator. Production creators use
-     * {@link #regionForGridKey(long)}, which owns this pair internally. */
+    /** Test hook for an already-admitted creator; production uses {@link #regionForGridKey(long)}. */
     void lockRegionCreationRead() {
         creationTopologyGate.readLock().lock();
     }
@@ -174,14 +138,11 @@ public final class ThreadedRegionizer {
     }
 
     /** Copy-free, weakly consistent traversal of the region map (read-only scans). */
-    public void forEachRegion(java.util.function.Consumer<Region> action) {
+    public void forEachRegion(Consumer<Region> action) {
         regionsByGridKey.forEachValue(action);
     }
 
-    /**
-     * Capture one finite region-map generation and publish its entity-dispatch
-     * cutoff atomically with respect to cold create/replace admissions.
-     */
+    /** Capture one finite region-map generation and publish its entity-dispatch cut atomically against creators. */
     List<Region> snapshotAtEntityDispatchCut(EpochDomain domain) {
         creationTopologyGate.writeLock().lock();
         try {
@@ -198,18 +159,11 @@ public final class ThreadedRegionizer {
     }
 
     /**
-     * Enter {@code e} into the entity index of {@code gridKey}'s region, mutually
-     * exclusive with {@link #evictIdle}: the insertion runs under the region's
-     * admissionLock with an ACTIVE re-check, the same monitor the evictor holds
-     * from its {@code entityCount == 0} check through ACTIVE -> STOPPING and unmap.
-     * A region retired between the lookup and the monitor is retried through
-     * {@link #regionForGridKey}, which installs its fresh successor. Index entry
-     * runs on any owner thread (spawn, 8x8-cell crossing) while the async
-     * evictor reclaims idle GLOBAL regions under an island-only quiesce, so a
-     * lock-free insertion could otherwise land in a dead region. Leaf monitor:
-     * nothing else is acquired or awaited inside it.
+     * Insert {@code e} into {@code gridKey}'s region under {@code admissionLock} with an ACTIVE
+     * re-check, serializing with {@link #evictIdle} so global-lane index entry cannot land in a
+     * dying region. Retries via {@link #regionForGridKey} if retired. Leaf monitor only.
      */
-    Region admitEntity(long gridKey, net.minecraft.world.entity.Entity e) {
+    Region admitEntity(long gridKey, Entity e) {
         for (;;) {
             Region r = regionForGridKey(gridKey);
             synchronized (r.admissionLock) {
@@ -221,46 +175,21 @@ public final class ThreadedRegionizer {
         }
     }
 
-    /** Idle-region grace in game ticks of continuous full idleness (as observed by
-     *  reclamation passes) before a region is reclaimed. ~5s — long enough that the
-     *  moving load frontier (regions that go briefly empty between the player leaving
-     *  and chunks unloading) is not thrashed, short enough that an exploring player's
-     *  wake doesn't pile up. */
+    /** Continuous idle game ticks (~5s) before reclamation; avoids thrashing the load frontier. */
     static final int EVICT_GRACE_TICKS = 100;
 
     /**
-     * Reclaim regions that have stayed completely idle — no FULL chunks, no entities,
-     * empty work queues, unclaimed — for {@link #EVICT_GRACE_TICKS} game ticks. MUST be
-     * called on the server thread at a point where no other thread can populate an
-     * idle region without its admissionLock: the wall/sync level-tick HEAD (region
-     * workers are parked between barriers there, and the only region mutators — entity
-     * index via EntityTickList, FULL-count via updateChunkScheduling — are
-     * server-thread too), or, in async-island mode, while Main holds every island
-     * claim (topology rebuild quiesce) with {@code onlyDomain} = the level's global
-     * domain: island-domain regions (core and halo) are never reclaimed, and no island
-     * unit can run an index mutation meanwhile. Global-lane bodies keep running under
-     * that quiesce; their entity index entry goes through {@link #admitEntity}, which
-     * serializes with this pass on the region's admissionLock. A late lookup of a
-     * reclaimed cell self-heals through {@link #regionForGridKey} (compute() reinstalls
-     * a fresh ACTIVE region with the topology's creation domain).
-     *
-     * <p>Without this the map grew without bound: regions are created lazily as players
-     * explore and were NEVER removed, so every O(regions) scan (island rebuild snapshot+BFS,
-     * worker dispatch, the global-lane done sweep, the Main function remainder) climbed
-     * and mspt rose monotonically on a long flight (live: 49 bots flying to z=56535 →
-     * tens of thousands of permanent regions, 2026-06-27).
-     *
-     * @param onlyDomain when non-null, only regions currently on this timeline are
-     *                   candidates (others restart their grace)
-     * @param gameTime   the level's current game time (grace clock)
-     * @return number of regions reclaimed this pass.
+     * Reclaim regions idle (no FULL chunks, entities, queued work, claims, or open claim
+     * transactions) for {@link #EVICT_GRACE_TICKS} ticks. Call on Main at sync level-tick head
+     * or during async topology quiesce with {@code onlyDomain} set to the global domain
+     * (global-lane entity entry still runs and serializes on {@code admissionLock}).
+     * Later lookups self-heal through {@link #regionForGridKey}.
      */
     public int evictIdle(RegionizedServer rs, EpochDomain onlyDomain, long gameTime) {
         int removed = 0;
         for (Region r : regionsByGridKey.values()) {
             if (onlyDomain != null && r.domain != onlyDomain) {
-                // Main-thread field: domains change only at Main's topology
-                // safe points or before a newborn region is published.
+                // Main-thread field: domains change only at topology safe points or before publication.
                 r.idleSinceGameTime = Long.MIN_VALUE;
                 continue;
             }
@@ -272,10 +201,8 @@ public final class ThreadedRegionizer {
                 if (r.fullChunkCount.get() != 0
                         || r.entityCount.get() != 0
                         || !r.queue().isEmpty()
-                        || !r.helpQueue.isEmpty()
                         || r.hasClaimOrDoneSeal()
-                        // An open claim-free main-safe body (or a rebase cut)
-                        // pins this region's topology cut without a claimant.
+                        // Open claim-free main-safe body or rebase cut pins topology without a claimant.
                         || r.activeClaimTransactions() != 0
                         || r.claimRebaseClosed()) {
                     r.idleSinceGameTime = Long.MIN_VALUE;
@@ -288,16 +215,9 @@ public final class ThreadedRegionizer {
                 if (gameTime - r.idleSinceGameTime < EVICT_GRACE_TICKS) {
                     continue;
                 }
-                // Removing a region tears it out of the color-DAG. If it was a lower-color
-                // BLOCKER for a higher-color neighbour, that neighbour was dropped from the
-                // ready queue waiting for this region's done-mark to re-arm it — and a removed
-                // region never marks done. So re-arm dependents NOW (mark done = re-enqueue any
-                // higher-colour neighbour with pending work), exactly as a normal completion
-                // would, BEFORE unmapping. Safe pre-dispatch: an idle no-work region has no
-                // entity phase to race (the crossUNSAFE window markDone normally guards against).
+                // Re-arm higher-color dependents before unmapping so removing a blocker cannot strand them.
                 ColorGate.markDone(r, rs);
-                // CAS to STOPPING first: fences a concurrent regionForGridKey that may have
-                // just read this region as ACTIVE. Task admission takes this same monitor.
+                // CAS to STOPPING first to fence concurrent regionForGridKey reads; admission takes admissionLock.
                 if (r.compareAndSetState(RegionState.ACTIVE, RegionState.STOPPING)) {
                     regionsByGridKey.remove(r.gridKey, r);
                     r.compareAndSetState(RegionState.STOPPING, RegionState.STOPPED);
@@ -314,7 +234,7 @@ public final class ThreadedRegionizer {
             if (r.state() != RegionState.ACTIVE
                     || r.fullChunkCount.get() != 0
                     || r.entityCount.get() != 0
-                    || !r.queue().isEmpty() || !r.helpQueue.isEmpty()
+                    || !r.queue().isEmpty()
                     || r.hasClaimOrDoneSeal()) {
                 throw new IllegalStateException(
                         "cannot drop a populated/non-active region or one with accepted work");

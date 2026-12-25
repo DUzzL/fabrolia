@@ -1,68 +1,59 @@
 package com.axalotl.fabrolia.common.regions;
 
+import com.axalotl.fabrolia.common.mixin.entity.ProjectileOwnerAccessor;
+import com.axalotl.fabrolia.common.mixin.world.ServerLevelEntityManagerAccessor;
+import com.axalotl.fabrolia.common.parallelised.utils.LoadedPearlIndexAccess;
+import it.unimi.dsi.fastutil.longs.Long2ByteOpenHashMap;
+import net.minecraft.core.BlockPos;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.server.level.TicketType;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EntityReference;
+import net.minecraft.world.entity.item.FallingBlockEntity;
 import net.minecraft.world.entity.projectile.throwableitemprojectile.ThrownEnderpearl;
+import net.minecraft.world.level.ChunkPos;
+import net.minecraft.world.level.levelgen.feature.EndPlatformFeature;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.util.ArrayList;
+import java.util.Collection;
+import java.util.IdentityHashMap;
+import java.util.List;
+import java.util.UUID;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
- * Atomic cross-dimension arrival cohorts (2026-07-15).
+ * Atomic cross-dimension arrival cohorts.
  *
- * <p>Vanilla guarantees — purely by ticking dimensions sequentially on one
- * thread — that every entity teleported during one source tick is inserted
- * into the destination BEFORE the destination's entity pass of that same
- * server tick: a multi-entity activation (the ~12-sand End duper) arrives as
- * ONE cohort. Under regional ticking the vanilla teleport ran synchronously
- * on the source island's worker, racing the destination's live entity-set
- * iteration — a microsecond boundary split cohorts into "8 tick now, 4 tick
- * next", and the per-teleport End-platform regen (destroyBlock item pops,
- * with its clearing writes deferred) re-harvested the same stale block once
- * per remaining member: visible two-level arrivals, excess output.
- *
- * <p>Model: destination-side effects of a cross-dimension teleport (platform
- * regen, entity insertion) are STAGED on the source execution domain while
- * the source tick runs vanilla-exact (copy created, original removed, the
- * source-side forced duplicate continuation untouched). At source-phase end
- * the stage SEALS into one ordered batch = one activation cohort, routed to
- * the destination owner (island arrivals queue / level global queue). The
- * owner PUBLISHES the whole batch at its next phase head — before scheduled
- * ticks, before its entity phase — so every member becomes tickable at the
- * same destination phase boundary, exactly one regen executes against stale
- * state, and no destination structure is ever mutated off-owner.
+ * <p>Destination-side teleport effects (platform regen, entity insertion) are staged on the source
+ * domain while the source tick runs vanilla-exact. At source-phase end the stage seals into one
+ * ordered cohort routed to the destination owner (island arrivals queue or level global queue),
+ * which publishes the whole batch at its next phase head before scheduled ticks and entities.
+ * This prevents racing the destination's entity iteration and avoids splitting cohorts or running
+ * duplicate platform regens against stale blocks.
  */
 public final class CrossDimArrivals {
 
     private static final Logger LOGGER = LoggerFactory.getLogger("Fabrolia-XDim");
 
-    /** Synthetic lease strength by purpose. Destination publication keeps
-     * vanilla's radius-3 PORTAL semantics; a frozen source handoff needs
-     * loading only (radius 1), which must never propagate ENTITY_TICKING into
-     * neighbouring stasis machinery. */
+    /**
+     * Destination keeps vanilla radius-3 PORTAL semantics; frozen source handoff uses radius 1 (loading only, no
+     * ENTITY_TICKING).
+     */
     static final int DESTINATION_LEASE_RADIUS = 3;
     static final int PENDING_SOURCE_LEASE_RADIUS = 1;
 
-    /** One staged destination-side operation, in vanilla execution order.
-     *  {@code sourceTick} is the SOURCE simulation epoch (island L, or wall
-     *  for main-context stages; -1 = unknown → deliver immediately) and
-     *  {@code sourceDomain} names the CLOCK it was read from (island gen, or
-     *  0 = the wall clock). Ticks are comparable ONLY within one domain —
-     *  every island's L has an arbitrary birth offset from wall, so a single
-     *  cross-source number line mis-orders transfers (task #20: two source
-     *  islands with different offsets feeding one destination made every
-     *  interleave look like a timeline reset and compressed delivery).
-     *  {@code entity} is the arrival copy for {@code kind=="entity"} ops
-     *  (null for regens) — read ONLY by the End-platform handoff gate to
-     *  recognize falling-block cohorts; never mutated pre-publish. */
+    /**
+     * One staged destination-side op in vanilla order. {@code sourceTick} is only comparable within the
+     * same {@code sourceDomain} (island gen, or 0 for wall clock; -1 delivers immediately).
+     * {@code entity} is non-null only for {@code kind=="entity"} and is read by {@link EndPlatformHandoff}.
+     */
     public record StagedOp(ServerLevel dest, long chunkKey, Runnable op, String kind,
                            long sourceTick, long sourceDomain, Entity entity,
-                           RouteReceipt routeReceipt, net.minecraft.core.BlockPos regenPos,
-                           boolean regenDrops) {
+                           RouteReceipt routeReceipt, BlockPos regenPos, boolean regenDrops) {
         public StagedOp {
             if (routeReceipt == null) routeReceipt = RouteReceipt.ACCEPTED_RECEIPT;
         }
@@ -74,38 +65,34 @@ public final class CrossDimArrivals {
 
         public StagedOp(ServerLevel dest, long chunkKey, Runnable op, String kind,
                         long sourceTick, long sourceDomain, Entity entity) {
-            this(dest, chunkKey, op, kind, sourceTick, sourceDomain, entity,
-                    RouteReceipt.ACCEPTED_RECEIPT);
+            this(dest, chunkKey, op, kind, sourceTick, sourceDomain, entity, RouteReceipt.ACCEPTED_RECEIPT);
         }
 
         public StagedOp(ServerLevel dest, long chunkKey, Runnable op, String kind,
                         long sourceTick, long sourceDomain) {
-            this(dest, chunkKey, op, kind, sourceTick, sourceDomain, null,
-                    RouteReceipt.ACCEPTED_RECEIPT);
+            this(dest, chunkKey, op, kind, sourceTick, sourceDomain, null, RouteReceipt.ACCEPTED_RECEIPT);
         }
 
         StagedOp withRouteReceipt(RouteReceipt receipt) {
-            return new StagedOp(dest, chunkKey, op, kind, sourceTick, sourceDomain,
-                    entity, receipt, regenPos, regenDrops);
+            return new StagedOp(dest, chunkKey, op, kind, sourceTick, sourceDomain, entity, receipt, regenPos, regenDrops);
         }
     }
 
-    /** Queue visibility receipt shared by every destination bucket of one seal. */
+    /** Visibility receipt shared by every destination bucket of one seal. */
     static final class RouteReceipt {
         private static final int OFFERING = 0;
         private static final int ACCEPTED = 1;
         private static final int CANCELLED = 2;
-        private static final RouteReceipt ACCEPTED_RECEIPT =
-                new RouteReceipt(ACCEPTED);
+        private static final RouteReceipt ACCEPTED_RECEIPT = new RouteReceipt(ACCEPTED);
 
-        private final java.util.concurrent.atomic.AtomicInteger state;
+        private final AtomicInteger state;
 
         private RouteReceipt() {
             this(OFFERING);
         }
 
         private RouteReceipt(int initial) {
-            state = new java.util.concurrent.atomic.AtomicInteger(initial);
+            state = new AtomicInteger(initial);
         }
 
         void accept() {
@@ -128,10 +115,8 @@ public final class CrossDimArrivals {
     }
 
     /**
-     * A fully offered but not yet executable cohort.  Destination phase heads
-     * may already hold its queue nodes, but every one waits on the shared
-     * receipt until the source unit commits.  Cancellation therefore removes
-     * the entire unentered cohort logically even after an offer-then-throw.
+     * Offered cohort whose queue nodes wait on {@code receipt} until {@link #commit()};
+     * {@link #cancel} logically removes all unentered buckets even after a partial offer.
      */
     static final class PreparedSeal {
         private static final PreparedSeal EMPTY = new PreparedSeal(null);
@@ -163,94 +148,59 @@ public final class CrossDimArrivals {
         }
     }
 
-    /** Re-entrancy latch: publish-time execution must run the REAL vanilla
-     *  paths (the staging mixins pass through while set). */
+    /** Re-entrancy latch: staging mixins pass through to vanilla while publishing. */
     public static final ThreadLocal<Boolean> PUBLISHING = ThreadLocal.withInitial(() -> false);
 
     /**
-     * A destination refused a staged member (UUID already known, or a NeoForge
-     * EntityJoinLevelEvent listener cancelled it). Vanilla's addDuringTeleport
-     * ignores the refusal: the copy never exists. Mark it removed so a tracker
-     * waiting for its landing (EndPlatformHandoff: removal means settled) resolves
-     * instead of waiting forever, and let the rest of the cohort publish.
+     * Discards a destination-refused arrival (duplicate UUID or cancelled join event) so any
+     * {@link EndPlatformHandoff} tracker waiting for its landing settles instead of waiting forever.
      */
-    public static void discardRejectedArrival(net.minecraft.server.level.ServerLevel destination, Entity entity) {
+    public static void discardRejectedArrival(ServerLevel destination, Entity entity) {
         LOGGER.warn("[cross-dim] {} refused staged arrival {} {}; dropped as vanilla does",
                 destination == null ? "?" : destination.dimension().identifier(),
                 entity.getType(), entity.getUUID());
         entity.discard();
     }
 
-    /** Source simulation {epoch, clock domain} carried across an exact Nether
-     *  body whose between-unit worker has no current region/domain. Nested
-     *  staging must not replace this source identity with a global wall tick. */
+    /** Source {epoch, clock domain} carried across a between-unit Nether transfer body. */
     public static final ThreadLocal<long[]> CARRIED_SOURCE = new ThreadLocal<>();
 
     private CrossDimArrivals() {}
 
     /**
-     * Logout durability bridge for pearl arrival copies which already exist
-     * but have not reached their destination phase head yet.
-     *
-     * <p>PRECONDITION: the caller owns the all-level island fence. Never
-     * publish or reorder an arrival here: {@link #flushAll} is deliberately a
-     * shutdown/teardown operation and bypasses the normal cohort release/gate.
-     * A cross-dimension pearl copy can nevertheless sit in an open/sealed
-     * arrival queue while its source has already been removed. Because its
-     * owner is in another level, vanilla's destination-side setOwner lookup
-     * cannot register that copy until its first tick. A concurrent player
-     * logout would then serialize neither source nor destination.
-     *
-     * <p>The union also includes the hidden-aware loaded-pearl index. An
-     * arrival may have been published into PSEM at unit head and then miss its
-     * first entity tick because scheduled-tick admission held that unit; it is
-     * no longer queued, but still has not run vanilla's owner-registration
-     * renewal. Registering these already-created identities is side-effect-free
-     * for the arrival queues and makes the ordinary playerdata save
-     * authoritative. UWP removal marks a queued copy removed; its eventual
-     * publication op observes that state and aborts. Incomplete portal tasks
-     * have no arrival copy yet, so their still-live source remains the
-     * serialized authority.
+     * Registers pending cross-dim pearl copies (queued or published-but-unticked) on {@code owner}
+     * before logout save, since cross-level {@code setOwner} cannot register them until their first tick.
+     * Caller holds the all-level island fence; does not publish or reorder queues.
      */
     public static int registerPendingPearls(ServerPlayer owner) {
         int[] registered = new int[1];
-        RegionScheduler.runSuccessBodyIfHealthy(
-                () -> registered[0] = fabrolia$registerPendingPearlsEntered(owner));
+        RegionScheduler.runSuccessBodyIfHealthy(() -> registered[0] = fabrolia$registerPendingPearlsEntered(owner));
         return registered[0];
     }
 
     private static int fabrolia$registerPendingPearlsEntered(ServerPlayer owner) {
-        java.util.UUID ownerUuid = owner.getUUID();
-        java.util.IdentityHashMap<ThrownEnderpearl, Boolean> seen =
-                new java.util.IdentityHashMap<>();
-        for (RegionizedServer rs : new java.util.ArrayList<>(RegionScheduler.allLevels())) {
+        UUID ownerUuid = owner.getUUID();
+        IdentityHashMap<ThrownEnderpearl, Boolean> seen = new IdentityHashMap<>();
+        for (RegionizedServer rs : new ArrayList<>(RegionScheduler.allLevels())) {
             RegionScheduler.runSuccessBodyIfHealthy(() -> {
-                Object manager =
-                        ((com.axalotl.fabrolia.common.mixin.world.ServerLevelEntityManagerAccessor)
-                                rs.level).fabrolia$entityManager();
-                ((com.axalotl.fabrolia.common.parallelised.utils.LoadedPearlIndexAccess) manager)
-                        .fabrolia$forEachResidentPearl(
-                                pearl -> fabrolia$registerPearlIfHealthy(
-                                        pearl, owner, ownerUuid, seen));
+                Object manager = ((ServerLevelEntityManagerAccessor) rs.level).fabrolia$entityManager();
+                ((LoadedPearlIndexAccess) manager).fabrolia$forEachResidentPearl(
+                        pearl -> fabrolia$registerPearlIfHealthy(pearl, owner, ownerUuid, seen));
             });
             RegionScheduler.runSuccessBodyIfHealthy(
-                    () -> fabrolia$registerPendingPearls(
-                            rs.globalDomain.crossDimStage, owner, ownerUuid, seen));
+                    () -> fabrolia$registerPendingPearls(rs.globalDomain.crossDimStage, owner, ownerUuid, seen));
             for (IslandRegistry.PIsland island : rs.islandRegistry.islands()) {
                 RegionScheduler.runSuccessBodyIfHealthy(
-                        () -> fabrolia$registerPendingPearls(
-                                island.domain.crossDimStage, owner, ownerUuid, seen));
+                        () -> fabrolia$registerPendingPearls(island.domain.crossDimStage, owner, ownerUuid, seen));
                 RegionScheduler.runSuccessBodyIfHealthy(() -> {
                     synchronized (island.pendingArrivals) {
-                        fabrolia$registerPendingPearls(
-                                island.pendingArrivals, owner, ownerUuid, seen);
+                        fabrolia$registerPendingPearls(island.pendingArrivals, owner, ownerUuid, seen);
                     }
                 });
             }
             RegionScheduler.runSuccessBodyIfHealthy(() -> {
                 synchronized (rs.globalArrivalsLock) {
-                    fabrolia$registerPendingPearls(
-                            rs.globalArrivals, owner, ownerUuid, seen);
+                    fabrolia$registerPendingPearls(rs.globalArrivals, owner, ownerUuid, seen);
                 }
             });
         }
@@ -258,8 +208,8 @@ public final class CrossDimArrivals {
     }
 
     private static void fabrolia$registerPendingPearls(
-            Iterable<StagedOp> ops, ServerPlayer owner, java.util.UUID ownerUuid,
-            java.util.IdentityHashMap<ThrownEnderpearl, Boolean> seen) {
+            Iterable<StagedOp> ops, ServerPlayer owner, UUID ownerUuid,
+            IdentityHashMap<ThrownEnderpearl, Boolean> seen) {
         for (StagedOp op : ops) {
             if (op.entity() instanceof ThrownEnderpearl pearl) {
                 fabrolia$registerPearlIfHealthy(pearl, owner, ownerUuid, seen);
@@ -268,21 +218,18 @@ public final class CrossDimArrivals {
     }
 
     private static void fabrolia$registerPearlIfHealthy(
-            ThrownEnderpearl pearl, ServerPlayer owner, java.util.UUID ownerUuid,
-            java.util.IdentityHashMap<ThrownEnderpearl, Boolean> seen) {
-        RegionScheduler.runSuccessBodyIfHealthy(
-                () -> fabrolia$registerPearl(pearl, owner, ownerUuid, seen));
+            ThrownEnderpearl pearl, ServerPlayer owner, UUID ownerUuid,
+            IdentityHashMap<ThrownEnderpearl, Boolean> seen) {
+        RegionScheduler.runSuccessBodyIfHealthy(() -> fabrolia$registerPearl(pearl, owner, ownerUuid, seen));
     }
 
     private static void fabrolia$registerPearl(
-            ThrownEnderpearl pearl, ServerPlayer owner, java.util.UUID ownerUuid,
-            java.util.IdentityHashMap<ThrownEnderpearl, Boolean> seen) {
+            ThrownEnderpearl pearl, ServerPlayer owner, UUID ownerUuid,
+            IdentityHashMap<ThrownEnderpearl, Boolean> seen) {
         if (pearl.isRemoved() || seen.containsKey(pearl)) {
             return;
         }
-        EntityReference<Entity> reference =
-                ((com.axalotl.fabrolia.common.mixin.entity.ProjectileOwnerAccessor)
-                        (Object) pearl).fabrolia$getOwnerReference();
+        EntityReference<Entity> reference = ((ProjectileOwnerAccessor) (Object) pearl).fabrolia$getOwnerReference();
         if (reference == null || !ownerUuid.equals(reference.getUUID())) {
             return;
         }
@@ -290,18 +237,13 @@ public final class CrossDimArrivals {
         owner.registerEnderPearl(pearl);
     }
 
-    /** Is this destination chunk owned by an ISLAND domain (vs global/main)?
-     *  Used by the staging mixin's main-thread decision (package access to
-     *  Region/EpochDomain internals). */
     public static boolean islandOwnedDestination(RegionizedServer destRs, long chunkKey) {
         return destRs.islandOwnerOfChunk(chunkKey) != null;
     }
 
     /**
-     * Physical Main: whether it inserts an arrival at {@code chunkKey} at once, as vanilla does. It is
-     * the executor of a chunk no island owns, and it holds the owning island while it runs a command:
-     * the next command of the tick finds the entity. An earlier operation of the same source that still
-     * waits (an End platform) keeps its place before the arrival, so that one is staged behind it.
+     * Physical Main: inserts immediately if {@code chunkKey} is unowned or Main holds its owning island,
+     * unless an earlier staged op (e.g. an End platform) is still pending in the same source domain.
      */
     public static boolean mainInsertsAtOnce(RegionizedServer destRs, long chunkKey) {
         IslandRegistry.PIsland owner = destRs.islandOwnerOfChunk(chunkKey);
@@ -312,12 +254,7 @@ public final class CrossDimArrivals {
         return source == null || source.crossDimStage.isEmpty();
     }
 
-    /**
-     * Physical Main at its post-tick boundary. A level's entity batch seals what Main staged in it.
-     * What Main staged after that batch, or for a level that runs none (nobody in The End for 300
-     * ticks, a frozen game), is sealed here; before, it waited for that level's next batch, and the
-     * entity was in no level until then or until the next save.
-     */
+    /** Seals global stages that did not run an entity batch (e.g. empty End or frozen game). Main post-tick. */
     static void sealAtPostTickBoundary() {
         for (RegionizedServer rs : RegionScheduler.publishedLevels()) {
             if (!rs.globalDomain.crossDimStage.isEmpty()) {
@@ -326,33 +263,24 @@ public final class CrossDimArrivals {
         }
     }
 
-    /** Stage one destination-side op on the CURRENT execution context's
-     *  domain buffer (worker: its island/current domain; main: the source
-     *  level's global domain). Order within a domain buffer is preserved.
-     *  Carries the arrival entity so the End-platform handoff gate can
-     *  recognize falling-block cohorts ({@link EndPlatformHandoff}). */
-    public static void stage(ServerLevel dest, long chunkKey, Runnable op, String kind,
-                             Entity entity) {
+    /** Stages a destination op on the current execution domain's buffer, preserving order. */
+    public static void stage(ServerLevel dest, long chunkKey, Runnable op, String kind, Entity entity) {
         stage(dest, chunkKey, op, kind, entity, null, false);
     }
 
-    public static void stagePlatform(ServerLevel dest, net.minecraft.core.BlockPos pos,
-                                     boolean dropResources) {
+    public static void stagePlatform(ServerLevel dest, BlockPos pos, boolean dropResources) {
         var immutable = pos.immutable();
-        long chunk = net.minecraft.world.level.ChunkPos.containing(immutable).pack();
-        stage(dest, chunk, () -> net.minecraft.world.level.levelgen.feature.EndPlatformFeature
-                .createEndPlatform(dest, immutable, dropResources), "regen", null,
-                immutable, dropResources);
+        long chunk = ChunkPos.containing(immutable).pack();
+        stage(dest, chunk, () -> EndPlatformFeature.createEndPlatform(dest, immutable, dropResources),
+                "regen", null, immutable, dropResources);
     }
 
     private static void stage(ServerLevel dest, long chunkKey, Runnable op, String kind,
-                              Entity entity, net.minecraft.core.BlockPos regenPos, boolean regenDrops) {
+                              Entity entity, BlockPos regenPos, boolean regenDrops) {
         EpochDomain d = currentSourceDomain();
         if (d == null) {
-            if (EndArrivalSavedData.stageFallback(dest, chunkKey, op, kind, entity,
-                    regenPos, regenDrops)) return;
-            // No scheduler context (boot, datagen, plugin thread): run the
-            // vanilla path inline — nothing is concurrently ticking.
+            if (EndArrivalSavedData.stageFallback(dest, chunkKey, op, kind, entity, regenPos, regenDrops)) return;
+            // Outside scheduler context (boot, datagen, foreign thread): run vanilla path inline.
             runPublished(op);
             return;
         }
@@ -360,17 +288,13 @@ public final class CrossDimArrivals {
         long srcTick;
         long srcDomain;
         if (carried != null) {
-            // task #19: a main-deferred portal teleport carries the epoch of
-            // the SOURCE island tick that actually fired portal-time — the
-            // main drain's wall tick would collapse a whole backlog burst
-            // into one apparent source tick.
+            // Preserve the source island tick for main-deferred portal teleports instead of collapsing to wall time.
             srcTick = carried[0];
             srcDomain = carried[1];
         } else {
-            srcTick = com.axalotl.fabrolia.common.regions.IslandClock.contextTime();
+            srcTick = IslandClock.contextTime();
             srcDomain = domainKeyOf(d);
             if (srcTick < 0) {
-                // main / global context: the wall clock IS its simulation epoch
                 srcTick = IslandClock.wallTime(dest);
                 srcDomain = 0;
             }
@@ -379,9 +303,7 @@ public final class CrossDimArrivals {
                 entity, RouteReceipt.ACCEPTED_RECEIPT, regenPos, regenDrops));
     }
 
-    /** Clock-domain key for spacing comparability: the owning island's gen
-     *  (unique per island incarnation — a reborn island is a NEW clock), or
-     *  0 for the wall/global lane. */
+    /** Clock-domain key: owning island's gen (unique per incarnation), or 0 for wall/global. */
     public static long domainKeyOf(EpochDomain d) {
         return d != null && d.owner != null ? d.owner.gen : 0L;
     }
@@ -395,8 +317,6 @@ public final class CrossDimArrivals {
         }
         var server = RegionScheduler.getServer();
         if (server != null && server.isSameThread()) {
-            // main: stage on the currently-ticking source level's global
-            // domain; sealed at that level's entity-batch end.
             ServerLevel src = RegionScheduler.mainCurrentLevel;
             if (src != null) {
                 RegionizedServer rs = RegionScheduler.forLevel(src);
@@ -406,16 +326,13 @@ public final class CrossDimArrivals {
         return null;
     }
 
-    /** Seal the domain's open stage into one cohort batch and route it to
-     *  the destination owner. Called only from a healthy source-phase tail
-     *  (island unit / main entity batch); a failed vanilla body never releases
-     *  the partial stage as successor work. */
+    /** Seals and routes {@code d}'s open stage as one cohort. Called only from a healthy source-phase tail. */
     public static void seal(EpochDomain d) {
         PreparedSeal prepared = prepareSeal(d);
         commitPreparedSeal(prepared);
     }
 
-    /** Offer every bucket but keep it non-executable until {@link PreparedSeal#commit()}. */
+    /** Offers every bucket while keeping it non-executable until {@link PreparedSeal#commit()}. */
     static PreparedSeal prepareSeal(EpochDomain d) {
         NetherSourceCohorts.Prepared<?> nether = NetherPortalTransfers.prepareSeal(d);
         if ((d == null || d.crossDimStage.isEmpty()) && nether.isEmpty()) return PreparedSeal.EMPTY;
@@ -438,12 +355,7 @@ public final class CrossDimArrivals {
         }
     }
 
-
-    /**
-     * The offered cohort and its success telemetry become visible in the same
-     * generation cut.  If W won first, cancel the still-OFFERING receipt and
-     * rethrow the exact selected object; no destination body can enter.
-     */
+    /** Commits the cohort in the scheduler's success cut; cancels the OFFERING receipt on failure. */
     private static void commitPreparedSeal(PreparedSeal prepared) {
         Throwable failure = null;
         try {
@@ -468,7 +380,7 @@ public final class CrossDimArrivals {
             ArrayList<StagedOp> offered = new ArrayList<>(batch.size());
             for (StagedOp op : batch) offered.add(op.withRouteReceipt(receipt));
             ArrayList<StagedOp> inline = offerRoutes(offered, false);
-            // Queued destinations remain OFFERING until all inline work succeeds.
+            // Queued destinations stay OFFERING until all inline work succeeds.
             if (inline != null) {
                 for (StagedOp op : inline) {
                     RegionScheduler.runSuccessBodyIfHealthy(() -> runPublished(op.op()));
@@ -488,17 +400,12 @@ public final class CrossDimArrivals {
     }
 
     /**
-     * A snapshot is a routing hint, not permission to run on Main. Re-resolve
-     * each whole destination batch under the topology admission cut. A foreign
-     * router observing an in-progress topology retains the batch for Main;
-     * it never waits for the rebuild while holding its source claim.
+     * Re-resolves each destination batch under topology routing admission. A foreign router seeing
+     * an in-progress rebuild retains the batch on Main instead of waiting while holding a source claim.
      */
-    private static ArrayList<StagedOp> offerRoutes(
-            ArrayList<StagedOp> ordered, boolean prepend) {
-        java.util.IdentityHashMap<ServerLevel, RegionizedServer> destinations =
-                new java.util.IdentityHashMap<>();
-        java.util.IdentityHashMap<RegionizedServer, ArrayList<StagedOp>> batches =
-                new java.util.IdentityHashMap<>();
+    private static ArrayList<StagedOp> offerRoutes(ArrayList<StagedOp> ordered, boolean prepend) {
+        IdentityHashMap<ServerLevel, RegionizedServer> destinations = new IdentityHashMap<>();
+        IdentityHashMap<RegionizedServer, ArrayList<StagedOp>> batches = new IdentityHashMap<>();
         ArrayList<StagedOp> inline = null;
         for (StagedOp op : ordered) {
             if (!destinations.containsKey(op.dest())) {
@@ -518,8 +425,7 @@ public final class CrossDimArrivals {
             try {
                 synchronized (destination.globalArrivalsLock) {
                     var transition = destination.trackingTopologyTransitionReceipt();
-                    // Once a prefix is retained, later seals follow it. Otherwise
-                    // fresh direct offers could overtake the older transport lane.
+                    // Follow any retained global prefix so fresh offers cannot overtake older traffic.
                     var current = (transition != null && transition.owner != Thread.currentThread())
                             || (!prepend && !destination.globalArrivals.isEmpty())
                             ? null : currentTargets(destination, entry.getValue());
@@ -527,11 +433,9 @@ public final class CrossDimArrivals {
                             ? entry.getValue() : offerCurrentTargets(current, prepend);
                     if (global != null) {
                         if (prepend) {
-                            prependGlobalLane(destination.globalArrivals,
-                                    destination.globalArrivalsLock, global);
+                            prependGlobalLane(destination.globalArrivals, destination.globalArrivalsLock, global);
                         } else {
-                            appendGlobalLane(destination.globalArrivals,
-                                    destination.globalArrivalsLock, global);
+                            appendGlobalLane(destination.globalArrivals, destination.globalArrivalsLock, global);
                         }
                     }
                 }
@@ -542,22 +446,18 @@ public final class CrossDimArrivals {
         return inline;
     }
 
-    /** Caller holds routing admission and the level's transport monitor. */
-    private static ArrayList<RouteTarget> currentTargets(
-            RegionizedServer destination, ArrayList<StagedOp> ordered) {
+    /** Caller holds routing admission and {@code globalArrivalsLock}. */
+    private static ArrayList<RouteTarget> currentTargets(RegionizedServer destination, ArrayList<StagedOp> ordered) {
         var snapshot = destination.arrivalOwnerSnapshot();
-        java.util.IdentityHashMap<IslandRegistry.PIsland, ArrayList<StagedOp>> buckets =
-                new java.util.IdentityHashMap<>();
+        IdentityHashMap<IslandRegistry.PIsland, ArrayList<StagedOp>> buckets = new IdentityHashMap<>();
         for (StagedOp op : ordered) {
             EpochDomain domain = snapshot == null ? null
                     : snapshot.get(destination.regionizer().grid.keyFor(op.chunkKey()));
             IslandRegistry.PIsland owner = domain == null ? null : domain.owner;
-            // The retirement-to-snapshot window is not global ownership.
+            // Retirement-to-snapshot gap is not global ownership; retain the whole batch.
             if (owner != null && owner.retired) return null;
             buckets.computeIfAbsent(owner, p -> new ArrayList<>()).add(op);
         }
-        // Bound even adversarial snapshot replacement: retain the WHOLE batch,
-        // never retry a partially offered set or spin waiting for topology.
         if (destination.arrivalOwnerSnapshot() != snapshot) return null;
         ArrayList<RouteTarget> targets = new ArrayList<>(buckets.size());
         for (var entry : buckets.entrySet()) {
@@ -566,9 +466,8 @@ public final class CrossDimArrivals {
         return targets;
     }
 
-    /** No receipt waits or destination bodies under either routing monitor. */
-    private static ArrayList<StagedOp> offerCurrentTargets(
-            ArrayList<RouteTarget> targets, boolean prepend) {
+    /** No receipt waits or destination callbacks under either routing monitor. */
+    private static ArrayList<StagedOp> offerCurrentTargets(ArrayList<RouteTarget> targets, boolean prepend) {
         ArrayList<StagedOp> global = null;
         for (RouteTarget target : targets) {
             IslandRegistry.PIsland owner = target.owner();
@@ -587,21 +486,10 @@ public final class CrossDimArrivals {
     }
 
     /**
-     * audit11 — retire-in-route-window cohort loss: the {@code owner.retired}
-     * check used to run OUTSIDE any ordering guarantee with {@link #reroute}.
-     * Ops enqueued after reroute's drain landed in a dead island's queue and
-     * were unreachable forever ({@code publishLevelPending} iterates only live
-     * islands). Re-checking {@code retired} INSIDE the {@code pendingArrivals}
-     * monitor — the same monitor reroute drains under — closes the race: either
-     * the ops are in the list when reroute drains them, or the writer observes
-     * {@code retired} and the caller retains the cohort for re-resolution.
-     * Package-private for the unit test.
-     *
-     * @return true if the ops were queued on a live island; false = the island
-     *         retired first and the caller must re-resolve before publication.
+     * Checks {@code owner.retired} inside {@code pendingArrivals}'s monitor (same lock as {@link #reroute})
+     * so ops cannot land in a retired island after reroute drained it.
      */
-    static boolean enqueueUnlessRetired(IslandRegistry.PIsland owner,
-                                        java.util.List<StagedOp> ops) {
+    static boolean enqueueUnlessRetired(IslandRegistry.PIsland owner, List<StagedOp> ops) {
         synchronized (owner.pendingArrivals) {
             if (owner.retired) {
                 return false;
@@ -611,13 +499,7 @@ public final class CrossDimArrivals {
         }
     }
 
-    /**
-     * Delegates to {@link ArrivalReleaseRule}. See that class for why the release
-     * rule is causal rather than rate-paced: holding a completed source cohort
-     * back while the destination ticks already-published falling blocks lets a
-     * later {@code createEndPlatform} destroy blocks those entities just placed.
-     */
-    private static int fabrolia$eligiblePrefix(java.util.List<StagedOp> ops) {
+    private static int fabrolia$eligiblePrefix(List<StagedOp> ops) {
         return ArrivalReleaseRule.prefix(new ArrivalReleaseRule.Queue() {
             @Override public int size() { return ops.size(); }
             @Override public long sourceDomain(int i) { return ops.get(i).sourceDomain(); }
@@ -625,10 +507,7 @@ public final class CrossDimArrivals {
         });
     }
 
-    /** Adapter: a released-prefix window of staged ops for the handoff gate.
-     *  {@code landingHandle} is non-null only for falling-block entity
-     *  arrivals — the one entity class whose landing the gate observes. */
-    private static EndPlatformHandoff.Ops fabrolia$gateView(java.util.List<StagedOp> ops, int take) {
+    private static EndPlatformHandoff.Ops fabrolia$gateView(List<StagedOp> ops, int take) {
         return new EndPlatformHandoff.Ops() {
             @Override public int size() { return take; }
             @Override public long sourceDomain(int i) { return ops.get(i).sourceDomain(); }
@@ -637,68 +516,44 @@ public final class CrossDimArrivals {
             @Override public boolean isRegen(int i) { return "regen".equals(ops.get(i).kind()); }
             @Override public Object landingHandle(int i) {
                 StagedOp op = ops.get(i);
-                return op.entity() instanceof net.minecraft.world.entity.item.FallingBlockEntity
-                        ? op.entity() : null;
+                return op.entity() instanceof FallingBlockEntity ? op.entity() : null;
             }
         };
     }
 
     /**
-     * PHASE-DRIFT FIX (2026-07-27): extract the publishable part of the
-     * causally-released prefix, applying the End-platform falling-block
-     * handoff gate ({@link EndPlatformHandoff}). Ops the gate holds stay at
-     * the FRONT of {@code pending} in their original order — they are simply
-     * re-offered at the next head, by which time the previous cohort's landing
-     * phase has advanced. Everything else (the overwhelmingly common case: no
-     * machine cohort in flight) releases exactly as before, so unrelated
-     * arrivals are never delayed. Caller holds the queue's ordering monitor.
-     *
-     * @return the ops to publish now, or null if none
+     * Extracts the publishable part of the prefix under {@link EndPlatformHandoff}; held ops stay at
+     * the front of {@code pending} in order. Caller holds the queue's ordering monitor.
      */
-    private static ArrayList<StagedOp> fabrolia$gatedExtract(java.util.List<StagedOp> pending,
-                                                             int take,
+    private static ArrayList<StagedOp> fabrolia$gatedExtract(List<StagedOp> pending, int take,
                                                              EndPlatformHandoff.Tracker tracker) {
         if (tracker == null) {
             ArrayList<StagedOp> ops = new ArrayList<>(pending.subList(0, take));
             pending.subList(0, take).clear();
             return ops;
         }
-        boolean[] release = EndPlatformHandoff.selectReleasable(
-                fabrolia$gateView(pending, take), tracker);
+        boolean[] release = EndPlatformHandoff.selectReleasable(fabrolia$gateView(pending, take), tracker);
         ArrayList<StagedOp> released = new ArrayList<>(take);
         ArrayList<StagedOp> held = null;
         for (int i = 0; i < take; i++) {
             if (release[i]) {
                 released.add(pending.get(i));
             } else {
-                if (held == null) {
-                    held = new ArrayList<>(take - i);
-                }
+                if (held == null) held = new ArrayList<>(take - i);
                 held.add(pending.get(i));
             }
         }
         pending.subList(0, take).clear();
-        if (held != null) {
-            pending.addAll(0, held); // held ops keep their queue position
-        }
+        if (held != null) pending.addAll(0, held);
         return released.isEmpty() ? null : released;
     }
 
-    /** Publish every arrival queued for this island. Called at the unit head
-     *  UNDER THE UNIT CLAIM, before scheduled ticks and the entity phase —
-     *  the vanilla-equivalent boundary (arrivals precede the destination's
-     *  whole tick). */
+    /**
+     * Publishes eligible arrivals for {@code island} at unit head under the unit claim (before scheduled ticks and
+     * entities).
+     */
     public static void publishIsland(IslandRegistry.PIsland island) {
-        // Delivery point: the unit head, under the claim, before scheduled
-        // ticks and the entity phase — the vanilla-equivalent boundary
-        // (arrivals precede the destination's whole tick). Transport safety
-        // (exactly-once, cohort integrity, arrival-before-tick ordering,
-        // endpoint leases, retirement rerouting, shutdown flush) lives in
-        // route/seal/flush; this method only applies the release rule above.
-        // Cohort detachment and every member's vanilla destination body are one
-        // admitted unit.  A plain health read before pendingArrivals removal
-        // could strand an accepted cohort when peer W wins in the gap; a second
-        // per-member admission after removal could refuse the detached suffix.
+        // Detachment and publication share one admitted body so a peer failure cannot strand a detached suffix.
         RegionScheduler.runSuccessBodyIfHealthy(() -> {
             ArrayList<StagedOp> ops = null;
             int capturedSize = -1;
@@ -706,35 +561,29 @@ public final class CrossDimArrivals {
                 RouteReceipt offering;
                 synchronized (island.pendingArrivals) {
                     if (capturedSize < 0) capturedSize = island.pendingArrivals.size();
-                    // The claim excludes another consumer. Producers may append
-                    // while we await an offer, but that tail belongs to the next head.
-                    java.util.List<StagedOp> prefix =
-                            island.pendingArrivals.subList(0, capturedSize);
+                    // The unit claim excludes other consumers; concurrent producer appends belong to the next head.
+                    List<StagedOp> prefix = island.pendingArrivals.subList(0, capturedSize);
                     offering = firstOffering(prefix);
                     if (offering == null) {
                         discardCancelledRoutes(prefix);
                         if (!prefix.isEmpty()) {
                             int take = fabrolia$eligiblePrefix(prefix);
                             if (take > 0) {
-                                RegionizedServer destRs =
-                                        RegionScheduler.forLevel(island.domainLevel());
-                                ops = fabrolia$gatedExtract(prefix, take,
-                                        destRs != null ? destRs.platformHandoff : null);
+                                RegionizedServer destRs = RegionScheduler.forLevel(island.domainLevel());
+                                ops = fabrolia$gatedExtract(prefix, take, destRs != null ? destRs.platformHandoff : null);
                             }
                         }
                         break;
                     }
                 }
-                // Never hold a queue monitor while waiting for the producer:
-                // its remaining owner buckets may need that same monitor.
+                // Release queue monitor before waiting: the producer's remaining buckets may need this monitor.
                 offering.awaitAccepted();
             }
             publishEntered(ops);
         });
     }
 
-    static ArrayList<StagedOp> extractForSave(java.util.List<StagedOp> pending,
-                                            EndPlatformHandoff.Tracker tracker) {
+    static ArrayList<StagedOp> extractForSave(List<StagedOp> pending, EndPlatformHandoff.Tracker tracker) {
         return fabrolia$gatedExtract(pending, pending.size(), tracker);
     }
 
@@ -753,21 +602,14 @@ public final class CrossDimArrivals {
         return result;
     }
 
-    /** audit13 — atomic global-lane batch append (package-private for the unit
-     *  test). Every producer of the lane MUST come through here: a bare
-     *  {@code ConcurrentLinkedQueue.addAll} is per-element, so two concurrent
-     *  sealers' batches interleave and a batch appended inside publishGlobal's
-     *  drain→requeue window overtakes the gate-held head — both fragment the
-     *  contiguous (sourceDomain, sourceTick) runs the cohort model depends on. */
-    static void appendGlobalLane(java.util.concurrent.ConcurrentLinkedQueue<StagedOp> lane,
-                                 Object lock, java.util.List<StagedOp> ops) {
+    /** Atomic global-lane append under {@code lock} so concurrent batches do not interleave or overtake a held head. */
+    static void appendGlobalLane(ConcurrentLinkedQueue<StagedOp> lane, Object lock, List<StagedOp> ops) {
         synchronized (lock) {
             lane.addAll(ops);
         }
     }
 
-    private static void prependGlobalLane(ConcurrentLinkedQueue<StagedOp> lane,
-                                          Object lock, java.util.List<StagedOp> ops) {
+    private static void prependGlobalLane(ConcurrentLinkedQueue<StagedOp> lane, Object lock, List<StagedOp> ops) {
         if (ops.isEmpty()) return;
         synchronized (lock) {
             ArrayList<StagedOp> tail = new ArrayList<>(lane);
@@ -777,38 +619,29 @@ public final class CrossDimArrivals {
         }
     }
 
-    private static RouteReceipt firstOffering(java.util.List<StagedOp> ops) {
+    private static RouteReceipt firstOffering(List<StagedOp> ops) {
         for (StagedOp op : ops) {
             if (op.routeReceipt().state.get() == RouteReceipt.OFFERING) return op.routeReceipt();
         }
         return null;
     }
 
-    /**
-     * Capture this head's prefix under the producer ordering monitor, await its
-     * shared receipts outside the monitor, then release/gate/requeue exactly
-     * that prefix. Main is the sole consumer; concurrent producer appends stay
-     * behind held members and cannot enter this head's publication boundary.
-     */
+    /** Runtime-free global-lane take (used by unit tests without island ownership resolution). */
     static ArrayList<StagedOp> takeGlobalBatch(
-            java.util.concurrent.ConcurrentLinkedQueue<StagedOp> lane, Object lock,
-            EndPlatformHandoff.Tracker tracker) {
+            ConcurrentLinkedQueue<StagedOp> lane, Object lock, EndPlatformHandoff.Tracker tracker) {
         return takeGlobalBatch(lane, lock, tracker, null);
     }
 
     /**
-     * Resolve the captured transport prefix BEFORE release-rule/handoff tracking.
-     * A registered destination's owned members wait for their island head. The
-     * runtime-free lane form above has no island ownership to resolve.
+     * Captures the global-lane prefix under {@code lock}, awaits receipts outside {@code lock}, then
+     * routes island-owned ops to their island queues before gating and returning global ops.
      */
     private static ArrayList<StagedOp> takeGlobalBatch(
             ConcurrentLinkedQueue<StagedOp> lane, Object lock,
             EndPlatformHandoff.Tracker tracker, RegionizedServer rs) {
         ArrayList<StagedOp> pending;
         synchronized (lock) {
-            if (lane.isEmpty()) {
-                return null;
-            }
+            if (lane.isEmpty()) return null;
             pending = new ArrayList<>(lane);
         }
         int capturedSize = pending.size();
@@ -824,14 +657,10 @@ public final class CrossDimArrivals {
                     if (targets == null) return null;
                 }
                 for (int i = 0; i < capturedSize; i++) lane.remove();
-                ArrayList<StagedOp> global = targets == null
-                        ? pending : offerCurrentTargets(targets, false);
-                if (global == null || global.isEmpty()) {
-                    return null;
-                }
+                ArrayList<StagedOp> global = targets == null ? pending : offerCurrentTargets(targets, false);
+                if (global == null || global.isEmpty()) return null;
                 int take = fabrolia$eligiblePrefix(global);
-                ArrayList<StagedOp> released = take > 0
-                        ? fabrolia$gatedExtract(global, take, tracker) : null;
+                ArrayList<StagedOp> released = take > 0 ? fabrolia$gatedExtract(global, take, tracker) : null;
                 prependGlobalLane(lane, lock, global);
                 return released;
             }
@@ -840,47 +669,35 @@ public final class CrossDimArrivals {
         }
     }
 
-    /** Publish only authoritatively global arrivals. Main thread, pre-dispatch. */
+    /** Publishes global arrivals on Main before dispatch. */
     public static void publishGlobal(RegionizedServer rs) {
         RegionScheduler.runSuccessBodyIfHealthy(() -> {
-            ArrayList<StagedOp> ops = takeGlobalBatch(rs.globalArrivals, rs.globalArrivalsLock,
-                    rs.platformHandoff, rs);
+            ArrayList<StagedOp> ops = takeGlobalBatch(rs.globalArrivals, rs.globalArrivalsLock, rs.platformHandoff, rs);
             publishEntered(ops);
         });
     }
 
-    /** Caller owns the one admission covering detachment and the whole cohort. */
+    /** Caller owns the admission covering detachment and the whole cohort (do not add a nested gate). */
     private static int publishEntered(ArrayList<StagedOp> ops) {
-        if (ops == null || ops.isEmpty()) {
-            return 0;
-        }
+        if (ops == null || ops.isEmpty()) return 0;
         int published = 0;
         for (StagedOp op : ops) {
             if (!op.routeReceipt().awaitAccepted()) continue;
-            // All members of one released activation cohort share the caller's
-            // admission.  Do not insert a nested gate here: after detachment it
-            // could refuse member N and split the vanilla-atomic cohort.
             runPublished(op.op());
             published++;
         }
         return published;
     }
 
-    /** Await each exact offer receipt and erase cancelled cohorts before any
-     *  release-rule or handoff-tracker success state can observe them. */
-    private static void discardCancelledRoutes(java.util.List<StagedOp> ops) {
+    private static void discardCancelledRoutes(List<StagedOp> ops) {
         var it = ops.iterator();
         while (it.hasNext()) {
             if (!it.next().routeReceipt().awaitAccepted()) it.remove();
         }
     }
 
-    /** Package-private for the unit test (nested-publish flag scope). */
+    /** Saves and restores {@link #PUBLISHING} so nested publishes do not clear the outer caller's flag. */
     static void runPublished(Runnable op) {
-        // audit11: the finally used to RESET the flag to FALSE rather than
-        // restore it — a nested publish cleared PUBLISHING for its caller, so
-        // the remainder of the outer op re-entered the staging mixins and got
-        // re-queued: a machine-generated cohort split. Save and restore.
         Boolean prevPublishing = null;
         boolean previousRead = false;
         Throwable failure = null;
@@ -903,29 +720,14 @@ public final class CrossDimArrivals {
     }
 
     private static Throwable selectFailure(Throwable candidate) {
-        return RegionScheduler.isActive()
-                ? RegionScheduler.publishFatalAndSelectWinner(candidate)
-                : candidate;
+        return RegionScheduler.isActive() ? RegionScheduler.publishFatalAndSelectWinner(candidate) : candidate;
     }
 
-
-    /** Topology rebuild carry: a retiring/re-shaped island's queued arrivals
-     *  re-route by current ownership — never lost, order preserved.
-     *
-     *  <p>MUST run AFTER the rebuild has committed the new topology (retired
-     *  flags set, region domains re-pointed, cell snapshot republished) — see
-     *  the audit13 ordering note at the call site in
-     *  {@link RegionizedServer#rebuildIslandsIfDirty}: rerouting BEFORE the
-     *  commit re-resolved every op to the OLD owner (the drained island
-     *  itself, {@code retired} still false), so a retiring/absorbed island's
-     *  queue was drained and re-enqueued onto itself, then retired — stranded
-     *  forever.
-     *
-     *  <p>Carry uses one topology cut for the entire old queue, preserving
-     *  each inherited owner's FIFO and the ORIGINAL acceptance receipts.
-     *  Inherited prefixes precede arrivals offered against the new topology.
-     *  Main holds the affected claims; carry never waits for source acceptance
-     *  or executes destination callbacks while holding queue monitors. */
+    /**
+     * Reroutes a retiring island's queued arrivals after topology rebuild commits (retired flags set and
+     * snapshot republished), prepending them ahead of arrivals offered against the new topology.
+     * Main holds affected claims; releases {@code pendingArrivals} before routing admission (lock order).
+     */
     public static void reroute(RegionizedServer rs, IslandRegistry.PIsland retiring) {
         ArrayList<StagedOp> ops;
         synchronized (retiring.pendingArrivals) {
@@ -938,25 +740,14 @@ public final class CrossDimArrivals {
             ops = new ArrayList<>(retiring.pendingArrivals);
             retiring.pendingArrivals.clear();
         }
-        // Main owns the affected claims. Release the old queue before acquiring
-        // routing admission / the transport monitor (producer order is the
-        // opposite: admission -> transport -> destination queue).
+        // Release old queue before acquiring routing admission / globalArrivalsLock (opposite of producer order).
         offerRoutes(ops, true);
     }
 
     /**
-     * IN-FLIGHT LEASE (2026-07-18 portal-link architecture): every pending
-     * arrival pins its destination chunk with the SAME ticket vanilla's
-     * synchronous teleport places (PORTAL, radius 3, wall-timed), re-armed
-     * each main tick while the cohort waits. Synthetic source-side windows use
-     * narrower radii below: they owe only the exact loading/simulation footprint
-     * which vanilla's synchronous execution never has to preserve.
-     *
-     * <p>The async model reintroduces an endpoint gap whenever the destination
-     * island lags. Without these leases wall-clock ticket expiry could unload
-     * an endpoint under the pending cohort. Each lease holds for as long as —
-     * and only as long as — its traffic is actually in flight, so there is no
-     * cadence coupling or cross-island stall. Main-only.
+     * Re-arms PORTAL tickets on Main each tick for in-flight destinations (radius 3) and pending Nether
+     * source chunks (radius 1, loading only) so wall-timed ticket expiry cannot unload endpoints under
+     * lagging queues.
      */
     public static void rearmPendingLeases(RegionizedServer rs) {
         EndArrivalSavedData.rearmRestoredLeases(rs.level, rs.platformHandoff);
@@ -964,121 +755,52 @@ public final class CrossDimArrivals {
     }
 
     private static void fabrolia$rearmPendingLeasesEntered(RegionizedServer rs) {
-        // Handoff-tracker housekeeping (main, wall-paced, cheap): purge settled
-        // members even if the machine never queries that chunk again, so a
-        // stopped duper's last cohort is not strongly retained. Unconditional —
-        // tracked state may outlive an async ON→OFF flip.
+        // Sweep unconditionally so settled trackers are not retained across an async ON->OFF flip.
         rs.platformHandoff.sweep();
         if (!rs.asyncActive) return;
-        it.unimi.dsi.fastutil.longs.Long2ByteOpenHashMap armedRadius =
-                new it.unimi.dsi.fastutil.longs.Long2ByteOpenHashMap(8);
+        Long2ByteOpenHashMap armedRadius = new Long2ByteOpenHashMap(8);
         armedRadius.defaultReturnValue((byte) -1);
         for (IslandRegistry.PIsland p : rs.islandRegistry.islands()) {
-            java.util.ArrayList<StagedOp> pend = p.pendingArrivals;
-            // isEmpty() must be read under the same monitor every mutator uses; a
-            // stale size skipped the whole island's PORTAL lease re-arm for a tick,
-            // which is exactly the expiry this lease exists to prevent.
-            java.util.ArrayList<StagedOp> pendingSnapshot;
+            ArrayList<StagedOp> pend = p.pendingArrivals;
+            ArrayList<StagedOp> pendingSnapshot;
             synchronized (pend) {
                 if (pend.isEmpty()) continue;
-                pendingSnapshot = new java.util.ArrayList<>(pend);
+                pendingSnapshot = new ArrayList<>(pend);
             }
             for (StagedOp op : pendingSnapshot) {
                 RegionScheduler.runSuccessBodyIfHealthy(() -> fabrolia$rearmLease(
                         armedRadius, op.dest(), op.chunkKey(), DESTINATION_LEASE_RADIUS));
             }
         }
-        // task #26 lease completion (portal-minecart audit): the contract is
-        // "every pending arrival pins its destination chunk" — but only the
-        // ISLAND lanes were walked. Two uncovered in-flight populations:
-        //
-        // (a) The GLOBAL lane. Its paced tail (publishGlobal re-queues what
-        //     the release rule holds back) waits on wall epochs with no
-        //     renewal of its own — a global-owned destination (a player-less
-        //     nether portal pad) could expire and unload UNDER the queued
-        //     entity, which then publishes into an unloaded chunk and goes
-        //     inert in pending-entity storage until a player wanders by.
         for (StagedOp op : rs.globalArrivals) {
             if (op.dest() == rs.level) {
                 RegionScheduler.runSuccessBodyIfHealthy(() -> fabrolia$rearmLease(
                         armedRadius, rs.level, op.chunkKey(), DESTINATION_LEASE_RADIUS));
             }
         }
-        // (b) The SOURCE chunk of every queued PTM handoff: the entity is
-        //     frozen portal-pending IN the source world until main drains the
-        //     transfer — an unload there tears the transaction (the entity
-        //     saves to disk mid-handoff and the transfer silently aborts).
-        //     Vanilla has no such window, so this synthetic pin owes loading,
-        //     not simulation. Radius 1 keeps the entry chunk plus its one-chunk
-        //     footprint FULL without making any chunk ENTITY_TICKING.
         RegionScheduler.runSuccessBodyIfHealthy(() ->
-                com.axalotl.fabrolia.common.regions.NetherPortalTransfers.forEachPendingSourceChunk(rs.level, key -> {
+                NetherPortalTransfers.forEachPendingSourceChunk(rs.level, key -> {
                     RegionScheduler.runSuccessBodyIfHealthy(() ->
-                            fabrolia$rearmLease(armedRadius, rs.level, key,
-                                    PENDING_SOURCE_LEASE_RADIUS));
+                            fabrolia$rearmLease(armedRadius, rs.level, key, PENDING_SOURCE_LEASE_RADIUS));
                 }));
-        // No lease for portal-active entities (removed 2026-11-01): it held the
-        // chunk of every entity in a portal or on portal cooldown on WALL cadence
-        // plus 3 s, so a stopped portal loader kept its area ticking that much
-        // longer than vanilla's single arrival ticket. A starved island no longer
-        // needs it: TicketStorageMixin counts the arrival ticket in island ticks.
     }
 
     private static void fabrolia$rearmLease(
-            it.unimi.dsi.fastutil.longs.Long2ByteOpenHashMap armedRadius,
-            ServerLevel level, long chunkKey, int radius) {
+            Long2ByteOpenHashMap armedRadius, ServerLevel level, long chunkKey, int radius) {
         int previousRadius = armedRadius.get(chunkKey);
         if (previousRadius >= radius) return;
         armedRadius.put(chunkKey, (byte) radius);
         level.getChunkSource().addTicketWithRadius(
-                net.minecraft.server.level.TicketType.PORTAL,
-                new net.minecraft.world.level.ChunkPos(
-                        net.minecraft.world.level.ChunkPos.getX(chunkKey),
-                        net.minecraft.world.level.ChunkPos.getZ(chunkKey)), radius);
+                TicketType.PORTAL, new ChunkPos(ChunkPos.getX(chunkKey), ChunkPos.getZ(chunkKey)), radius);
     }
 
-    /** Save/stop/collapse flush: seal all source domains and publish eligible
-     *  arrivals synchronously. End cohorts held by the landing gate stay queued;
-     *  EndArrivalSavedData captures them before save or scheduler teardown.
-     *
-     *  <p>PRECONDITION: the caller is the EXCLUSIVE owner of every level (all
-     *  island claims held, or the worker pool stopped). Only the stop and
-     *  topology-rebuild paths satisfy this. The per-level autosave path does
-     *  NOT — it holds one level's claims — and must use {@link #flushLevel}
-     *  instead (task #26: publishing another level's arrivals here executed
-     *  {@code addDuringTeleport} into an un-quiesced destination from main
-     *  while that level's worker ticked it — a cross-thread mutation of the
-     *  destination entity lookup/sections that half-registered the arrival:
-     *  visible and island-ticked, but not correctly in its chunk section, so a
-     *  portal minecart could not engage its rail and drifted to rest inside
-     *  the portal, where vanilla's cooldown re-arm traps it until the chunk
-     *  reloads from NBT).
-     *
-     * <p>Publishes every releasable in-flight arrival across {@code levels}.
-     *
-     * <p>The level list is a REQUIRED PARAMETER, deliberately. This used to read
-     * {@code RegionScheduler.allLevels()} itself, and both of its call sites are
-     * inside {@code RegionScheduler.stop()} AFTER {@code active = false} — at
-     * which point that accessor returns an empty collection by design. So both
-     * loops iterated nothing and the entire shutdown flush was a silent no-op:
-     * staged arrivals were dropped by the {@code PER_LEVEL.clear()} in stop()'s
-     * finally, while their source copies had already been removed with
-     * {@code CHANGED_DIMENSION} (which vanilla does not save). That is permanent
-     * entity loss on every stop, and on {@code /fabrolia regions off}.
-     *
-     * <p>The 2026-07-21 shutdown-order fix captured {@code stopLevels} for exactly
-     * this reason and threaded it into {@code retainFinalClocks} and
-     * {@code collapseAllToWall} — this method was missed. Taking the list as an
-     * argument (rather than restoring a no-arg convenience overload) is what stops
-     * the footgun coming back.
-     *
-     * <p>Two passes so delivery is independent of level iteration order: a
-     * cross-level op staged by a later-iterated level, destined for an earlier
-     * one, would otherwise route into that destination's queue AFTER it had
-     * already published — stranded. Safe to seal every domain up front here: the
-     * caller owns all levels exclusively (no worker races the seals).
+    /**
+     * Seals all source domains and publishes eligible arrivals across {@code levels} in two passes
+     * (order-independent). Gate-held End cohorts stay queued for {@link EndArrivalSavedData}.
+     * Caller must hold exclusive ownership of every level (all claims held or workers stopped);
+     * {@code levels} is passed explicitly because {@code RegionScheduler.allLevels()} is empty during stop().
      */
-    public static void flushAll(java.util.Collection<RegionizedServer> levels) {
+    public static void flushAll(Collection<RegionizedServer> levels) {
         long[] flushed = new long[1];
         for (RegionizedServer rs : levels) {
             seal(rs.globalDomain);
@@ -1090,35 +812,20 @@ public final class CrossDimArrivals {
             publishLevelPending(rs, flushed);
         }
         if (flushed[0] > 0) {
-            LoggerFactory.getLogger("Fabrolia-XDim").info(
-                    "Published {} in-flight cross-dimension arrival(s) across {} level(s) at "
-                            + "shutdown/teardown", flushed[0], levels.size());
+            LOGGER.info("Published {} in-flight cross-dimension arrival(s) across {} level(s) at "
+                    + "shutdown/teardown", flushed[0], levels.size());
         }
     }
 
-    /** The server save wrapper already holds the all-level quiesce. */
     public static void flushForServerSave() {
         flushAll(RegionScheduler.allLevels());
     }
 
-    /** Publish exactly ONE level's in-flight arrivals — used by the per-level
-     *  save hook, which quiesces only that level. Seals only THIS level's own
-     *  source-side staging (safe: this level is quiesced, no worker races the
-     *  seal) and publishes only THIS level's destination arrivals (safe:
-     *  {@code addDuringTeleport} mutates only the quiesced level). Arrivals
-     *  this level STAGED for other destinations route to those destinations'
-     *  pending queues and are published under their own save/quiesce — never
-     *  cross-thread. A full server save seals all source domains before any
-     *  level saves, so iteration order cannot omit a later source's arrivals.
-     *  The level wrapper snapshots gate-held arrivals before SavedData is
-     *  collected; it does not insert them prematurely to make them saveable. */
+    /**
+     * Per-level save flush: seals only {@code rs}'s source domains (no cross-thread destination writes)
+     * and publishes only {@code rs}'s eligible destination arrivals. Caller holds {@code rs}'s quiesce.
+     */
     public static void flushLevel(RegionizedServer rs) {
-        // Seal this level's own open stage (source-side) into its destinations'
-        // pending queues. Concurrent-collection moves only — route() never
-        // mutates world/entity structures (its sole inline branch is for
-        // scheduler-less levels, which have no islands to save). Sealing only
-        // THIS level's domains is what keeps it race-free: this level is
-        // quiesced, so no worker is concurrently sealing the same domains.
         seal(rs.globalDomain);
         for (IslandRegistry.PIsland p : rs.islandRegistry.islands()) {
             seal(p.domain);
@@ -1126,26 +833,20 @@ public final class CrossDimArrivals {
         publishLevelPending(rs, null);
     }
 
-    /** Publish (into their now-quiesced destination level) releasable arrivals
-     *  for {@code rs} — its islands' pending cohorts and its global lane. No
-     *  sealing: callers seal first (per their ownership scope). */
+    /** Publishes releasable arrivals for quiesced {@code rs}; callers seal first. */
     private static void publishLevelPending(RegionizedServer rs, long[] flushedOut) {
         for (IslandRegistry.PIsland p : rs.islandRegistry.islands()) {
             RegionScheduler.runSuccessBodyIfHealthy(() -> {
                 ArrayList<StagedOp> ops;
                 synchronized (p.pendingArrivals) {
                     discardCancelledRoutes(p.pendingArrivals);
-                    // Save follows the normal landing rule. Held operations
-                    // stay queued and are captured by EndArrivalSavedData.
                     ops = extractForSave(p.pendingArrivals, rs.platformHandoff);
                 }
                 int n = publishEntered(ops);
                 if (flushedOut != null) flushedOut[0] += n;
             });
         }
-        // Ignore pacing at this exclusive save cut, while retaining the landing
-        // gate. Drain and restore the held prefix under the ordering monitor so
-        // a concurrent route() batch stays whole and cannot overtake it.
+        // Ignore pacing at save cut, keep landing gate; hold globalArrivalsLock across requeue.
         RegionScheduler.runSuccessBodyIfHealthy(() -> {
             ArrayList<StagedOp> released;
             synchronized (rs.globalArrivalsLock) {

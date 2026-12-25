@@ -29,7 +29,7 @@ import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.set;
  * Runs the real dispatch planner and ready consumer for queue-only dispatches.
  */
 final class EntityDispatchModeLifetimeTest {
-    private enum Step { QUEUE, HELP, PRE, POST }
+    private enum Step { QUEUE, PRE, POST }
 
     @Test
     void queueOnlyDispatchDoesNotGainAnEntityBodyWhenDesiredModeTurnsOn() throws Exception {
@@ -46,42 +46,6 @@ final class EntityDispatchModeLifetimeTest {
             assertEquals(List.of(Step.QUEUE), fixture.entered);
             assertTrue(fixture.region.entityEpoch < fixture.domain.epoch);
             assertTrue(fixture.region.hasSealedDone(fixture.domain.epoch));
-            fixture.assertNoLeakedWork();
-        }
-    }
-
-    @Test
-    void queueOnlyGroupRequeuesWhenItsNormalTaskAdmitsALateHelper() throws Exception {
-        try (Fixture fixture = new Fixture()) {
-            long epoch = fixture.domain.epoch;
-            fixture.enqueueQueueBody(() -> assertTrue(RegionScheduler.enqueueHelpTask(
-                    fixture.region, () -> {
-                        assertFalse(fixture.region.hasSealedDone(epoch),
-                                "the late helper ran after the dispatch sealed");
-                        fixture.entered.add(Step.HELP);
-                    })));
-            CompletableFuture<Void> queueJoin = fixture.dispatch();
-            CompletableFuture<Void> observed = queueJoin.thenRun(() -> {
-                assertEquals(List.of(Step.QUEUE, Step.HELP), fixture.entered,
-                        "the queue join did not wait for both bodies");
-                assertTrue(fixture.region.hasSealedDone(epoch),
-                        "the queue join completed without its region seal");
-            });
-
-            fixture.runWorker(() -> {
-                // Pick the accepted group before any READY consumer can drain its FIFO.
-                assertTrue(RegionScheduler.workerHelpBarrierDependenciesOnce());
-                // The helper arrived after the group's help drain. Even if the
-                // retry path has already helped READY, the first pass could not seal.
-                assertFalse(queueJoin.isDone(), "the first group pass dropped its unsealed member");
-                assertTrue(RegionScheduler.workerHelpBarrierDependenciesOnce(),
-                        "the unsealed member's group was not re-queued");
-            });
-
-            assertTrue(observed.isDone(), "the retried group did not complete its queue join");
-            observed.join();
-            fixture.drainWorker();
-            assertEquals(List.of(Step.QUEUE, Step.HELP), fixture.entered);
             fixture.assertNoLeakedWork();
         }
     }
@@ -225,7 +189,6 @@ final class EntityDispatchModeLifetimeTest {
             assertNull(region.currentWorker());
             assertEquals(0, region.activeClaimTransactions());
             assertTrue(region.queue().isEmpty());
-            assertTrue(region.helpQueue.isEmpty());
             assertEquals(0, domain.entityDispatchPublication.readyReceiptCount());
             assertNull(pool.fatalFailureOrNull());
         }

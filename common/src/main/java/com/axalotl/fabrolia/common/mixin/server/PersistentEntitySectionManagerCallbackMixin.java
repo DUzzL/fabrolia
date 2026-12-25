@@ -1,6 +1,10 @@
 package com.axalotl.fabrolia.common.mixin.server;
 
 import com.axalotl.fabrolia.common.parallelised.utils.FabroliaTrackingDirtyFlag;
+import com.axalotl.fabrolia.common.parallelised.utils.LoadedPearlIndexAccess;
+import com.axalotl.fabrolia.common.parallelised.utils.PearlSectionMembershipAccess;
+import com.axalotl.fabrolia.common.parallelised.utils.SpawnCensus;
+import com.axalotl.fabrolia.common.regions.EntityResidencyAccess;
 import com.axalotl.fabrolia.common.regions.FabroliaLocks;
 import com.axalotl.fabrolia.common.regions.RestingEntities;
 import com.llamalad7.mixinextras.injector.ModifyExpressionValue;
@@ -9,7 +13,9 @@ import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import com.llamalad7.mixinextras.sugar.Local;
 import net.minecraft.core.SectionPos;
+import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.projectile.throwableitemprojectile.ThrownEnderpearl;
 import net.minecraft.world.level.entity.EntityAccess;
 import net.minecraft.world.level.entity.EntitySection;
 import net.minecraft.world.level.entity.EntitySectionStorage;
@@ -24,53 +30,31 @@ import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.locks.ReentrantLock;
 
 @Mixin(PersistentEntitySectionManager.Callback.class)
-public abstract class PersistentEntitySectionManagerCallbackMixin implements
-        com.axalotl.fabrolia.common.parallelised.utils.PearlSectionMembershipAccess,
-        com.axalotl.fabrolia.common.regions.EntityResidencyAccess {
+public abstract class PersistentEntitySectionManagerCallbackMixin
+        implements PearlSectionMembershipAccess, EntityResidencyAccess {
 
-    @Final
-    @Shadow
-    private EntityAccess entity;
+    @Final @Shadow private EntityAccess entity;
+    @Shadow private volatile long currentSectionKey;
+    @Shadow private volatile EntitySection<EntityAccess> currentSection;
 
-    @Shadow
-    private volatile long currentSectionKey;
+    @Unique private PersistentEntitySectionManager<?> fabrolia$outerManager;
+    @Unique private volatile long fabrolia$residentSectionKey = NO_SECTION;
+    @Unique private volatile boolean fabrolia$pendingRemoval = false;
+    @Unique private final AtomicBoolean fabrolia$onRemoveFired = new AtomicBoolean();
 
-    @Shadow
-    private volatile EntitySection<EntityAccess> currentSection;
-
-    @Unique
-    private PersistentEntitySectionManager<?> fabrolia$outerManager;
-
-    @Unique
-    private volatile long fabrolia$residentSectionKey = NO_SECTION;
-
-    @Unique
-    private volatile boolean fabrolia$pendingRemoval = false;
-
-    @Unique
-    private final AtomicBoolean fabrolia$onRemoveFired = new AtomicBoolean();
-
-    /** Allocated only for thrown pearls. Recovery lookups use tryLock so a
-     * login/save thread never waits behind entity-move hooks and cannot form a
-     * main/worker lock cycle. */
-    @Unique
-    private java.util.concurrent.locks.ReentrantLock fabrolia$pearlSectionLock;
+    /** Thrown pearls only; recovery lookups use tryLock so login/save never blocks on entity-move hooks. */
+    @Unique private ReentrantLock fabrolia$pearlSectionLock;
 
     @Inject(method = "<init>", at = @At("TAIL"))
     private void fabrolia$captureOuter(PersistentEntitySectionManager<?> entity, EntityAccess currentSectionKey, long currentSection, EntitySection<?> section, CallbackInfo ci) {
         this.fabrolia$outerManager = entity;
-        if (this.entity instanceof
-                net.minecraft.world.entity.projectile.throwableitemprojectile.ThrownEnderpearl) {
-            this.fabrolia$pearlSectionLock = new java.util.concurrent.locks.ReentrantLock();
+        if (this.entity instanceof ThrownEnderpearl) {
+            this.fabrolia$pearlSectionLock = new ReentrantLock();
         }
         this.fabrolia$residentSectionKey = this.currentSectionKey;
-    }
-
-    @Override
-    public boolean fabrolia$removalStarted() {
-        return this.fabrolia$onRemoveFired.get();
     }
 
     @Override
@@ -93,20 +77,7 @@ public abstract class PersistentEntitySectionManagerCallbackMixin implements
                 && fabrolia$residentSection(expected) == sectionKey;
     }
 
-    /**
-     * Idempotency guard for {@code Callback.onRemove}: setRemoved can be invoked
-     * concurrently from worker threads (entity tick) and the chunk-unload path,
-     * and the vanilla body is not re-entrant-safe (logs warnings on double-section-remove,
-     * unbalances startTicking/stopTracking accounting on second call). The CAS ensures
-     * exactly one execution of the vanilla body even under multi-threaded setRemoved races.
-     *
-     * <p>SpawnIndex is no longer drained here — it's now visibility-tracked via the
-     * {@code startTracking}/{@code stopTracking} hooks in {@code PersistentEntitySectionManagerMixin}
-     * (matching vanilla {@code EntityLookup.byId} semantics, removing the over-count of
-     * entities in HIDDEN-but-loaded chunks). HardColliderIndex keeps the live-set
-     * semantics (collision-set has no visibility gating in vanilla, since collisions
-     * fire against all loaded entities in range).
-     */
+    /** Idempotency guard: setRemoved can race between worker tick and chunk unload. */
     @Inject(method = "onRemove", at = @At("HEAD"), cancellable = true)
     private void fabrolia$onRemoveIdempotent(Entity.RemovalReason reason, CallbackInfo ci) {
         if (!fabrolia$onRemoveFired.compareAndSet(false, true)) {
@@ -114,12 +85,8 @@ public abstract class PersistentEntitySectionManagerCallbackMixin implements
             return;
         }
         this.fabrolia$residentSectionKey = NO_SECTION;
-        if (this.entity instanceof Entity e) {
-            com.axalotl.fabrolia.common.parallelised.utils.HardColliderIndex.onRemove(e);
-        }
-        if (this.entity instanceof net.minecraft.world.entity.projectile.throwableitemprojectile.ThrownEnderpearl pearl
-                && this.fabrolia$outerManager
-                instanceof com.axalotl.fabrolia.common.parallelised.utils.LoadedPearlIndexAccess index) {
+        if (this.entity instanceof ThrownEnderpearl pearl
+                && this.fabrolia$outerManager instanceof LoadedPearlIndexAccess index) {
             index.fabrolia$unindexLoadedPearl(pearl);
         }
     }
@@ -128,58 +95,41 @@ public abstract class PersistentEntitySectionManagerCallbackMixin implements
     @WrapOperation(method = "onRemove", at = @At(value = "INVOKE", target = "Lnet/minecraft/world/level/entity/EntitySection;remove(Lnet/minecraft/world/level/entity/EntityAccess;)Z"))
     private boolean fabrolia$wrapRemoveInOnRemove(EntitySection<EntityAccess> section, EntityAccess entity, Operation<Boolean> original) {
         this.fabrolia$pendingRemoval = true;
-
-        if (original.call(section, entity)) {
-            return true;
-        }
+        if (original.call(section, entity)) return true;
 
         long actualKey = SectionPos.asLong(entity.blockPosition());
         if (actualKey != this.currentSectionKey) {
             EntitySectionStorage<EntityAccess> storage = (EntitySectionStorage<EntityAccess>) this.fabrolia$outerManager.sectionStorage;
             EntitySection<EntityAccess> actualSection = storage.getSection(actualKey);
-            if (actualSection != null && actualSection != section) {
-                if (original.call(actualSection, entity)) {
-                    this.currentSection = actualSection;
-                    this.currentSectionKey = actualKey;
-                    return true;
-                }
+            if (actualSection != null && actualSection != section && original.call(actualSection, entity)) {
+                this.currentSection = actualSection;
+                this.currentSectionKey = actualKey;
+                return true;
             }
         }
-
         return false;
     }
 
     @Override
     @SuppressWarnings("unchecked")
-    public boolean fabrolia$isResidentPearl(PersistentEntitySectionManager<?> manager,
-                                             Entity expected) {
-        if (manager != this.fabrolia$outerManager || expected != this.entity
-                || this.fabrolia$onRemoveFired.get()) {
+    public boolean fabrolia$isResidentPearl(PersistentEntitySectionManager<?> manager, Entity expected) {
+        if (manager != this.fabrolia$outerManager || expected != this.entity || this.fabrolia$onRemoveFired.get()) {
             return false;
         }
-        java.util.concurrent.locks.ReentrantLock lock = this.fabrolia$pearlSectionLock;
-        if (lock == null || !lock.tryLock()) {
-            return false;
-        }
+        ReentrantLock lock = this.fabrolia$pearlSectionLock;
+        if (lock == null || !lock.tryLock()) return false;
         try {
-            if (this.fabrolia$onRemoveFired.get()) {
-                return false;
-            }
+            if (this.fabrolia$onRemoveFired.get()) return false;
             EntitySection<EntityAccess> section = this.currentSection;
             long sectionKey = this.currentSectionKey;
-            EntitySectionStorage<EntityAccess> storage =
-                    (EntitySectionStorage<EntityAccess>) manager.sectionStorage;
+            EntitySectionStorage<EntityAccess> storage = (EntitySectionStorage<EntityAccess>) manager.sectionStorage;
             if (section != null && storage.getSection(sectionKey) == section) {
                 boolean[] exact = {false};
                 section.getEntities().forEach(candidate -> {
                     if (candidate == expected) exact[0] = true;
                 });
-                // onRemove is not required to take this monitor. Its
-                // AtomicBoolean is therefore rechecked after the scan so
-                // an entity entering removal cannot be adopted as live.
-                return exact[0]
-                        && storage.getSection(sectionKey) == section
-                        && !this.fabrolia$onRemoveFired.get();
+                // onRemove does not take this lock; recheck after the scan so removing entities aren't adopted.
+                return exact[0] && storage.getSection(sectionKey) == section && !this.fabrolia$onRemoveFired.get();
             }
             return false;
         } finally {
@@ -189,18 +139,12 @@ public abstract class PersistentEntitySectionManagerCallbackMixin implements
 
     @WrapMethod(method = "onMove")
     private void fabrolia$onMove(Operation<Void> original) {
-        if (this.fabrolia$pendingRemoval) {
-            return;
-        }
-        if (this.entity instanceof
-                net.minecraft.world.entity.projectile.throwableitemprojectile.ThrownEnderpearl) {
-            java.util.concurrent.locks.ReentrantLock lock = this.fabrolia$pearlSectionLock;
+        if (this.fabrolia$pendingRemoval) return;
+        if (this.entity instanceof ThrownEnderpearl) {
+            ReentrantLock lock = this.fabrolia$pearlSectionLock;
             lock.lock();
             try {
-                // Only the vanilla section remove/add + key publication is
-                // part of the residency transaction. Do not extend this lock
-                // into census/tracking hooks which may acquire unrelated
-                // subsystem locks.
+                // Only bracket the vanilla section transfer, not downstream census/tracking hooks.
                 original.call();
             } finally {
                 lock.unlock();
@@ -208,8 +152,7 @@ public abstract class PersistentEntitySectionManagerCallbackMixin implements
         } else if (SectionPos.asLong(this.entity.blockPosition()) == this.currentSectionKey) {
             original.call();
         } else {
-            // A mod's setPos in another island's tick moves the same entity. Two changes of the section at once
-            // would leave it in two of them, and both chunks would save it.
+            // Serialize concurrent cross-island setPos moves so the entity cannot end up in two sections.
             synchronized (FabroliaLocks.entityLock(this)) {
                 original.call();
             }
@@ -225,11 +168,7 @@ public abstract class PersistentEntitySectionManagerCallbackMixin implements
         fabrolia$afterMove();
     }
 
-    /**
-     * Vanilla looks at the position again and compares it with this key. When a setPos in another island's tick
-     * changed either since the check above, this thread leaves the section alone: the one that wrote the position
-     * moves the entity, under the lock.
-     */
+    /** Skip unlocked vanilla section transfer if another island changed position/key after the check above. */
     @ModifyExpressionValue(method = "onMove", at = @At(value = "FIELD", opcode = Opcodes.GETFIELD, ordinal = 0,
             target = "Lnet/minecraft/world/level/entity/PersistentEntitySectionManager$Callback;currentSectionKey:J"),
             require = 0)
@@ -240,21 +179,13 @@ public abstract class PersistentEntitySectionManagerCallbackMixin implements
 
     @Unique
     private void fabrolia$afterMove() {
-        // Entity crossed a section — VMP's NearbyEntityTracking tick0 phase 1 needs to
-        // see this. Bump the global dirty counter so the next tick0 doesn't skip.
+        // VMP's next tracking pass must not be skipped after a section change.
         FabroliaTrackingDirtyFlag.markDirty();
-
         if (this.fabrolia$pendingRemoval) {
             this.currentSection.remove(this.entity);
         }
-        // Census membership on section crossings is healed inside original.call():
-        // the transfer's EntitySection.add runs the EntitySectionAddIndexMixin
-        // choke-point hook (task #32) — no separate re-add needed here.
-        // Incremental census (task #21): the entity's CHUNK may have changed —
-        // re-evaluate its ledgered contribution at the new position.
-        if (this.entity instanceof Entity e
-                && e.level() instanceof net.minecraft.server.level.ServerLevel serverLevel) {
-            com.axalotl.fabrolia.common.parallelised.utils.SpawnCensus.update(serverLevel, e, null);
+        if (this.entity instanceof Entity e && e.level() instanceof ServerLevel serverLevel) {
+            SpawnCensus.update(serverLevel, e, null);
         }
     }
 }

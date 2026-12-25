@@ -359,7 +359,6 @@ class ChunkDeliveryPublicationProgressTest {
             assertTrue(ChunkDelivery.isPending(stranger, key));
             long connGen = session.connGen;
             long trackingGen = session.trackingGen.get();
-            long cancelled = session.cancelled.get();
 
             // addNewPlayer -> updatePlayerStatus(true): a no-op rebind of the same session.
             ChunkDelivery.beginTrackingLevel(stranger, fixture.level);
@@ -375,7 +374,6 @@ class ChunkDeliveryPublicationProgressTest {
             assertNotSame(premark, remark);
             assertEquals(ChunkDelivery.St.REPLACED, premark.st);
             assertFalse(remark.isTerminal());
-            assertEquals(cancelled, session.cancelled.get());
             assertEquals(1, session.records.values().stream().filter(r -> !r.isTerminal()).count());
             assertTrue(ChunkDelivery.isPending(stranger, key));
             ChunkDelivery.quit(stranger);
@@ -736,7 +734,7 @@ class ChunkDeliveryPublicationProgressTest {
             var stalePacket = fixture.allocate(ClientboundLevelChunkWithLightPacket.class);
             fixture.chunk.fabrolia$bumpWriteGen();
             var staleEntry = new ChunkDelivery.Entry(
-                    fixture.chunk, beforeCopy, stalePacket, 1L, null);
+                    fixture.chunk, beforeCopy, stalePacket);
             staleEntry.refs.incrementAndGet();
             record.entry = staleEntry;
             assertTrue(record.cas(ChunkDelivery.St.TRACKED, ChunkDelivery.St.READY));
@@ -998,7 +996,7 @@ class ChunkDeliveryPublicationProgressTest {
         ChunkDelivery.Rec sealTracked(ChunkDelivery.PlayerState state, TestChunk chunk) throws Exception {
             ChunkDelivery.Rec record = state.records.get(chunk.position.pack());
             ChunkDelivery.Entry entry = new ChunkDelivery.Entry(chunk, chunk.fabrolia$writeGen(),
-                    allocate(ClientboundLevelChunkWithLightPacket.class), 1L, null);
+                    allocate(ClientboundLevelChunkWithLightPacket.class));
             // Legal sealed-payload boundary; snapshot/codec construction is not
             // the protocol under test. Reference ownership matches adoptSeal.
             entry.refs.incrementAndGet();
@@ -1017,7 +1015,7 @@ class ChunkDeliveryPublicationProgressTest {
 
         ChunkDelivery.Entry entry(long writeGenAtSeal) throws Exception {
             return new ChunkDelivery.Entry(chunk, writeGenAtSeal,
-                    allocate(ClientboundLevelChunkWithLightPacket.class), 1L, null);
+                    allocate(ClientboundLevelChunkWithLightPacket.class));
         }
 
         ChunkDelivery.Entry aged(ChunkDelivery.Entry entry) throws Exception {

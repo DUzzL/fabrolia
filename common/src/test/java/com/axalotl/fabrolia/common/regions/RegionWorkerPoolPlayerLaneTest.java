@@ -1128,32 +1128,6 @@ class RegionWorkerPoolPlayerLaneTest {
     }
 
     @Test
-    void orphanHelpPermitIsConsumedBeforeShutdownCanReachItsFixedPoint() {
-        assertTimeoutPreemptively(Duration.ofSeconds(3), () -> {
-            RegionWorkerPool pool = new RegionWorkerPool(1);
-            Region orphan = new Region(null, 0L);
-            CountDownLatch draining = new CountDownLatch(1);
-            AtomicInteger bodies = new AtomicInteger();
-            pool.start();
-            try {
-                orphan.helpQueue.add(reserveExternalTask(pool, bodies::incrementAndGet));
-                CompletableFuture<Void> stopped = CompletableFuture.runAsync(() ->
-                        pool.stop(draining::countDown));
-                assertTrue(draining.await(1, TimeUnit.SECONDS));
-                assertFalse(stopped.isDone(), "orphan helper permit did not hold shutdown open");
-
-                drainOrphanHelp(pool, orphan);
-                stopped.join();
-                assertEquals(1, bodies.get());
-                assertTrue(orphan.helpQueue.isEmpty());
-            } finally {
-                if (!orphan.helpQueue.isEmpty()) drainOrphanHelp(pool, orphan);
-                if (!pool.isTerminated()) pool.stop();
-            }
-        });
-    }
-
-    @Test
     void workerStepRacingFinalCutCannotStartItsBodyAfterStopReturns() {
         assertTimeoutPreemptively(Duration.ofSeconds(3), () -> {
             RegionWorkerPool pool = new RegionWorkerPool(1);
@@ -1959,16 +1933,6 @@ class RegionWorkerPoolPlayerLaneTest {
         Runnable task = RegionWorkerPoolTestAccess.reserveExternalTask(pool, body);
         if (task == null) throw new AssertionError("external reservation rejected");
         return task;
-    }
-
-    private static void drainOrphanHelp(RegionWorkerPool pool, Region region) {
-        try {
-            var drain = RegionWorkerPool.class.getDeclaredMethod("drainOrphanHelp", Region.class);
-            drain.setAccessible(true);
-            drain.invoke(pool, region);
-        } catch (ReflectiveOperationException reflectionFailure) {
-            throw new AssertionError(reflectionFailure);
-        }
     }
 
     private static Object lifecycleLock(RegionWorkerPool pool) {

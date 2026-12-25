@@ -8,43 +8,31 @@ import org.slf4j.LoggerFactory;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Objects;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.LockSupport;
-import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.LongSupplier;
 import java.util.function.ObjLongConsumer;
 
 /**
- * Region-worker pool.
- *
- * <p>Ready regions are claimed with {@link Region#tryClaim}, published as the
- * worker's {@code currentRegion}, drained and released. A lost claim may run
- * one available holder helper under the existing region-lock discipline.
- * Rearming when work arrives during a drain prevents a lost wake from
- * stranding accepted work or its entity-barrier obligation.
- * Retained unit/global/Main-safe roots keep their admission and receipt paths.
- *
- * <p>Workers are not bound to regions; N≈cores-2 threads multiplex hundreds of regions.
- * Submit paths call {@link RegionScheduler#wakeWorkers()}; idle workers park with a
- * 10ms fallback timeout, so a missed wake costs at most one slice.
+ * Region-worker pool (~cores-2 workers multiplexing all regions).
+ * Ready regions are claimed with {@link Region#tryClaim}, published as {@code currentRegion},
+ * drained, and released (rearming if more work arrived). Idle workers park up to 10ms as a missed-wake fallback.
  */
 public final class RegionWorkerPool {
     private static final Logger LOGGER = LoggerFactory.getLogger(RegionWorkerPool.class);
     private static final AtomicInteger WORKER_COUNTER = new AtomicInteger();
     private static final int MAX_REGULAR_BEFORE_PROBE = 4;
-    /** Explicitly propagated parent step for a worker -> foreign-executor handoff.
-     *  Cleared with {@code set(null)}, never {@code remove()}: every admitted body
-     *  reads it, and a removed entry makes the next read re-create it (an
-     *  allocation plus a collision probe on each body, 9 % of Main's CPU in the
-     *  2026-10-25 profile). */
+    /** Parent step for worker -> foreign-executor handoffs. Clear with {@code set(null)}, never
+     *  {@code remove()}, so repeated reads don't re-create the ThreadLocal entry. */
     private static final ThreadLocal<StepToken> CAUSAL_STEP = new ThreadLocal<>();
 
-    /** This thread's causal step. A region worker keeps it in a plain field (a ThreadLocal probe on every admitted
-     *  body cost about 2 % of island worker time); every other thread uses {@link #CAUSAL_STEP}. */
+    /** Region workers store their causal step in a plain field; other threads use {@link #CAUSAL_STEP}. */
     private static StepToken causalStep() {
         return Thread.currentThread() instanceof RegionWorkerThread worker
                 ? (StepToken) worker.causalStep : CAUSAL_STEP.get();
@@ -62,78 +50,59 @@ public final class RegionWorkerPool {
     private volatile boolean running;
     private boolean accepting;
     private final Object lifecycleLock = new Object();
-    /** Threads currently registered in an Object.wait on {@link #lifecycleLock}. */
+    /** Threads waiting on {@link #lifecycleLock}. */
     private int lifecycleWaiters;
     private boolean stopping;
-    /**
-     * Root submissions are closed before scheduler async-domain collapse starts.
-     * Volatile because the worker hot path uses this monotonic generation flag to
-     * enable shutdown-only activity accounting without taking lifecycleLock during
-     * ordinary ticks.
-     */
+    /** Monotonic flag closing root admission before async-domain collapse; volatile so workers skip
+     *  lifecycleLock for shutdown-only activity accounting during normal ticks. */
     private volatile boolean rootAdmissionClosed;
     private Thread drainOwner;
     private boolean terminated;
     private Throwable terminationFailure;
     private Throwable publicationFailure;
-    /**
-     * First worker failure of this pool generation.  It is never cleared or
-     * replaced: the physical server thread must observe the exact Throwable
-     * which first made the parallel tick diverge from vanilla execution.
-     */
+    /** First worker failure of this generation; never cleared or replaced. */
     private volatile Throwable fatalFailure;
     private volatile ServerLevel failedLevel;
     private Thread stoppingOwner;
-    /**
-     * An exact turn temporarily gives physical Main exclusive use of the server turn.
-     * New work may still be published while the turn is held, but no worker may
-     * start another step until the physical server thread releases this fence.
-     */
+    /** Exclusive physical-Main turn fence: new work may still be published, but workers pause new steps. */
     private boolean exactTurnPaused;
     private boolean exactTurnRequested;
     private Thread exactTurnOwner;
     private boolean exactReplayClosing;
     private long exactRootAdmissions;
-    /** Non-causal roots arriving after the exact-turn cut are replayed on resume. */
+    /** Non-causal roots arriving after the exact-turn cut, replayed on resume. */
     private final ConcurrentLinkedQueue<Runnable> exactDeferredRoots =
             new ConcurrentLinkedQueue<>();
     private final AtomicInteger activeSteps = new AtomicInteger();
-    /** Published work held outside the pool's own CLQs (region/help/MAIN_SYNC). */
+    /** Published work held outside the pool's own CLQs (region/MAIN_SYNC). */
     private long externalObligations;
-    /** Retained claims are ordinary external obligations, visible to exact turn and stop. */
+    /** Retained claims, tracked as external obligations for exact turn and stop. */
     private final ArrayList<RetainedUnit> retainedUnits = new ArrayList<>();
     /** Exited heads waiting for their barrier, ordered by poll deadline under lifecycleLock. */
     private final ArrayDeque<RetainedUnit> retainedPolls = new ArrayDeque<>();
-    private volatile long nextRetainedPoll; // Zero if no poll is scheduled.
-    /** Only this carrier may shorten its idle park. Assignment and idle exit share lifecycleLock. */
+    private volatile long nextRetainedPoll; // 0 if no poll is scheduled.
+    /** Sole carrier allowed to shorten its idle park; assigned/cleared under lifecycleLock. */
     private RegionWorkerThread retainedPollWaiter;
-    private long retainedParkDeadline; // Advertised timed park, or zero if not yet parked/re-signal needed.
+    private long retainedParkDeadline; // Advertised timed park, or 0 if not parked/re-signal needed.
     private static final long RETAINED_POLL_INTERVAL_NANOS = 20_000L;
     private static final long IDLE_PARK_NANOS = 10_000_000L;
     private final LongSupplier retainedClock;
     private final ObjLongConsumer<RegionWorkerPool> idlePark;
-    /** Region/help receipts still QUEUED; their next unit may follow a Main preparation turn. */
+    /** Region receipts still QUEUED; their next unit may follow a Main preparation turn. */
     private long queuedRegionalObligations;
-    /**
-     * Completion sequence for causal producers which can leave Main-retained work.
-     * The normal-stop fixed point compares this under {@link #lifecycleLock}; counters
-     * returning to zero are not by themselves proof that the preceding progress pass
-     * observed the producer's result.
-     */
+    /** Completion epoch under {@link #lifecycleLock} preventing counter-to-zero ABA in stop's fixed point. */
     private long shutdownActivityEpoch;
 
     boolean isRunning() { return running; }
 
-    /** The generation still admits ordinary roots: running, before its STOPPING
-     *  cut and without a fatal failure. Long-lived tracked bodies poll this to end
-     *  themselves instead of holding the normal-stop fixed point open. */
+    /** True while running, before STOPPING, and without fatal failure; long-lived bodies poll this to exit. */
     boolean admitsRoots() {
         synchronized (lifecycleLock) {
             return running && accepting && fatalFailure == null;
         }
     }
 
-    /** Rethrow the generation's exact first worker failure on the caller. */
+    /** Rethrow the generation's first worker failure on the caller. */
     void throwIfFailed() {
         Throwable failure = fatalFailure;
         if (failure != null) FailStops.<RuntimeException>rethrow(failure);
@@ -147,11 +116,7 @@ public final class RegionWorkerPool {
         return fatalFailure;
     }
 
-    /**
-     * Close admission at the first worker failure.  Already-entered steps are
-     * not interrupted; every worker observes the slot before its next step and
-     * exits after its current finally chain.
-     */
+    /** Close admission on first failure; running steps finish their finally chain without interrupt. */
     void publishFatalFailure(Throwable failure) {
         if (failure == null) throw new NullPointerException("failure");
         synchronized (lifecycleLock) {
@@ -164,7 +129,7 @@ public final class RegionWorkerPool {
         for (Thread worker : workers) if (worker != null) LockSupport.unpark(worker);
     }
 
-    /** Lifecycle monitor held: the generation's first failure, and the level in whose island tick it happened. */
+    /** Lifecycle monitor held: record first failure and the level whose island tick failed. */
     private void select(Throwable failure) {
         fatalFailure = failure;
         if (!(Thread.currentThread() instanceof RegionWorkerThread worker)) return;
@@ -173,12 +138,12 @@ public final class RegionWorkerPool {
         failedLevel = unit != null ? unit.level : region != null ? region.level : null;
     }
 
-    /** The level whose island tick failed first; null when the failure came from elsewhere. */
+    /** Level whose island tick failed first, or null. */
     ServerLevel failedLevelOrNull() {
         return failedLevel;
     }
 
-    /** Select this pool generation's exact W without consulting stale orphan/test state. */
+    /** Select this generation's fatal winner without consulting stale orphan/test state. */
     Throwable publishAndSelectFatal(Throwable candidate) {
         if (candidate == null) candidate = new NullPointerException("fatal failure");
         publishFatalFailure(candidate);
@@ -187,20 +152,14 @@ public final class RegionWorkerPool {
     }
 
     /**
-     * Linearize a prepared success commit against selection of the generation's
-     * exact first fatal Throwable.  The action may only accept already-offered
-     * receipt-gated publications and perform fixed, non-blocking field/atomic
-     * writes; fallible queue publication must happen before entering this method.
-     * A causal caller is already lifetime-pinned and uses volatile admission plus
-     * terminal W observations; an unowned caller retains the lifecycle-monitor cut.
+     * Linearize a non-blocking, already-offered success commit against first fatal selection.
+     * Causal callers use volatile admission + terminal W checks; unowned callers take {@link #lifecycleLock}.
      */
     void commitSuccessIfHealthy(Runnable commit) {
         if (commit == null) throw new NullPointerException("commit");
         StepToken causalAuthority = currentThreadCausalStepForThisPoolOrNull();
         if (causalAuthority != null) {
-            // The enclosing step/permit already pins this generation.  Its volatile
-            // W read is the admission point; an action admitted before a later W
-            // remains mandatory exact work and observes that same W at completion.
+            // Enclosing step/permit pins this generation; volatile W read is the admission cut.
             runAcceptedCausalBody(causalAuthority, commit);
             return;
         }
@@ -213,9 +172,7 @@ public final class RegionWorkerPool {
                     commit.run();
                     return;
                 } catch (Throwable thrown) {
-                    // The success action and fatal selection share this monitor, so
-                    // no peer can install a later candidate between the throwing
-                    // commit edge and publication of this exact winner.
+                    // Shares lifecycleLock with fatal selection so no peer can interleave a winner.
                     select(thrown);
                     accepting = false;
                     signalLifecycleWaiters();
@@ -231,12 +188,8 @@ public final class RegionWorkerPool {
     }
 
     /**
-     * Atomically admits one fallible success-only body against this generation's
-     * fatal cut, then runs it outside {@link #lifecycleLock}.  A body which won
-     * admission may finish its own finally chain; a fatal which won first prevents
-     * entry altogether.  The external permit's terminal edge also observes a peer
-     * fatal selected while the admitted body was running, so its caller cannot move
-     * on to the next success stage.
+     * Admit one fallible success body against this generation's fatal cut, then run it outside
+     * {@link #lifecycleLock}. Terminal cleanup also observes any peer fatal selected mid-run.
      */
     void runSuccessBodyIfHealthy(Runnable body) {
         if (body == null) throw new NullPointerException("body");
@@ -251,22 +204,9 @@ public final class RegionWorkerPool {
     }
 
     /**
-     * Generation-owned admission for the autonomous pacer.  Unlike an ordinary
-     * unrelated synchronous root, a pacer tail which reaches an exact-turn cut is
-     * still the cadence authority of an already accepted island attempt.  It must
-     * neither become a deferred simulation replay nor select a fatal refusal merely
-     * because Main temporarily owns the pool.
-     *
-     * <p>The wait owns no {@link ExternalPermit}, so an exact-turn requester can
-     * reach its zero-obligation paused cut.  Fence release and permit reservation
-     * share {@link #lifecycleLock}; therefore either the pacer pins the generation
-     * first and the requester waits for its terminal edge, or the requester wins
-     * and the pacer remains body-free until resume.  There is deliberately no
-     * timeout.  Interruption escapes to the pacer loop, where the exact normal-stop
-     * thread identity distinguishes teardown from an unexpected fatal interrupt.
-     *
-     * @return false only when this exact pool generation closed normally before
-     *         admission; a selected W is always rethrown
+     * Generation-owned admission for the autonomous pacer: waits (without holding an ExternalPermit
+     * or timing out) across an exact-turn pause rather than deferring or failing. Returns false only
+     * if this generation closed normally before admission; rethrows any selected W.
      */
     boolean runPacerBodyIfHealthy(Runnable body) throws InterruptedException {
         if (body == null) throw new NullPointerException("body");
@@ -285,20 +225,14 @@ public final class RegionWorkerPool {
                     || rootAdmissionClosed) {
                 return false;
             }
-            // Re-entrant acquisition is intentional: reserveSuccessBodyPermit's
-            // state test and publication happen before this outer monitor cut can
-            // be crossed by a fresh exact-turn request.
+            // Re-entrant under lifecycleLock so no exact-turn request can interleave before reservation.
             permit = reserveSuccessBodyPermit(false);
         }
         runAcceptedExternalBody(permit, body);
         return true;
     }
 
-    /**
-     * Run a nested success stage whose complete lifetime is already represented by
-     * its enclosing worker step or foreign-handoff permit. Entry and completion still
-     * take distinct first-W cuts, but no second external obligation is manufactured.
-     */
+    /** Run a nested success stage already pinned by its enclosing worker step or handoff permit. */
     private void runAcceptedCausalBody(StepToken authority, Runnable body) {
         beginCausalSuccessBodyIfHealthy(authority);
         Throwable failure = null;
@@ -329,8 +263,6 @@ public final class RegionWorkerPool {
             installExternalCausalAuthority(permit, previousAuthority);
             body.run();
         } catch (Throwable thrown) {
-            // The body is either still behind its permit or has entered.  In both
-            // cases select the exact generation W before terminal permit cleanup.
             failure = publishAndSelectFatal(thrown);
         } finally {
             if (authorityScopeAttempted) {
@@ -352,8 +284,8 @@ public final class RegionWorkerPool {
         if (failure != null) FailStops.<RuntimeException>rethrow(failure);
     }
 
-    /** Boolean-returning, allocation-free form used by hot publication paths. */
-    boolean callSuccessBooleanIfHealthy(java.util.function.BooleanSupplier body) {
+    /** Allocation-free boolean form used by hot publication paths. */
+    boolean callSuccessBooleanIfHealthy(BooleanSupplier body) {
         if (body == null) throw new NullPointerException("body");
         StepToken causalAuthority = currentThreadCausalStepForThisPoolOrNull();
         if (causalAuthority != null) {
@@ -364,7 +296,7 @@ public final class RegionWorkerPool {
     }
 
     private boolean callAcceptedExternalBoolean(
-            ExternalPermit permit, java.util.function.BooleanSupplier body) {
+            ExternalPermit permit, BooleanSupplier body) {
 
         Throwable failure = null;
         boolean entered = false;
@@ -404,9 +336,8 @@ public final class RegionWorkerPool {
         return result;
     }
 
-    /** Boolean form of {@link #runAcceptedCausalBody(StepToken, Runnable)}. */
     private boolean callAcceptedCausalBoolean(
-            StepToken authority, java.util.function.BooleanSupplier body) {
+            StepToken authority, BooleanSupplier body) {
         beginCausalSuccessBodyIfHealthy(authority);
         Throwable failure = null;
         boolean result = false;
@@ -420,7 +351,7 @@ public final class RegionWorkerPool {
         return result;
     }
 
-    /** Atomic fatal-vs-entry cut for a body already owned by one live causal step. */
+    /** Fatal-vs-entry cut for a body owned by a live causal step. */
     private void beginCausalSuccessBodyIfHealthy(StepToken authority) {
         if (authority == null || authority.owner != this || !authority.active
                 || causalStep() != authority) {
@@ -428,18 +359,12 @@ public final class RegionWorkerPool {
                     new IllegalStateException(
                             "causal success-only body lost its enclosing pool step")));
         }
-        // This volatile read is the exact admission linearization.  A W which is
-        // already published refuses entry; a later W cannot revoke work which the
-        // enclosing exact step has already admitted.
+        // Volatile read is the admission cut: an existing W refuses entry; a later W cannot revoke it.
         Throwable failure = fatalFailure;
         if (failure != null) FailStops.<RuntimeException>rethrow(failure);
     }
 
-    /**
-     * Atomic terminal observation for a causal success body. A throwing body selects
-     * the generation's first W here; a clean body observes any peer W which won while
-     * it was running. The enclosing step remains the sole lifetime obligation.
-     */
+    /** Terminal W observation for a causal success body; enclosing step remains the sole obligation. */
     private Throwable finishCausalSuccessBody(StepToken authority, Throwable primary) {
         Throwable result = primary;
         if (authority == null || authority.owner != this || !authority.active
@@ -447,13 +372,9 @@ public final class RegionWorkerPool {
             result = FailStops.mergeFailureCapped(result, new IllegalStateException(
                     "causal success-only body escaped its enclosing pool step"));
         }
-        // A local Throwable competes for the exact W through the canonical
-        // first-wins publisher.  A clean completion needs only the second volatile
-        // observation: if it sees null, its terminal edge precedes any later W.
         return result == null ? fatalFailure : publishAndSelectFatal(result);
     }
 
-    /** Install one permit-owned token for the complete synchronous external body. */
     private void installExternalCausalAuthority(
             ExternalPermit permit, StepToken previousAuthority) {
         StepToken authority = permit.causalAuthority;
@@ -480,21 +401,17 @@ public final class RegionWorkerPool {
     }
 
     /**
-     * Linearizable worker-exclusion fence for an exact physical-Main turn.
-     * There is no timeout: returning while an old step is live would let it overlap
-     * the exclusive Main work.  The progress callback may service only causal
-     * chunk-main work and Main-run transport queues ({@link PassiveConnectionLoops});
-     * it runs outside {@link #lifecycleLock}.
+     * Worker-exclusion fence for an exclusive physical-Main turn (no timeout). {@code progress}
+     * runs outside {@link #lifecycleLock} and services only causal chunk-main work and
+     * {@link PassiveConnectionLoops}.
      */
     void pauseExactTurnAndAwait(Runnable progress) {
         pauseExactTurnAndAwait(progress, false, null);
     }
 
     /**
-     * Exclude every live body without advancing retained next-unit region work.
-     * Unlike the canonical entity pass, preparation must not await that future unit.
-     * Routed commands and native controls yield to their existing Main service venue.
-     * False leaves no pause ownership and replays every accepted deferred root.
+     * Exclude live bodies without awaiting retained next-unit region work. Returns false (leaving
+     * no pause ownership and replaying deferred roots) if routed commands or native controls must run first.
      */
     boolean pauseMainPreparationAndAwait(Runnable progress) {
         return pauseMainPreparationAndAwait(progress, null);
@@ -547,11 +464,7 @@ public final class RegionWorkerPool {
                         && IslandCommands.hasRoutedPending()) {
                     yieldForRoutedCommand = true;
                 }
-                // Same fixed-point cut as shutdown, without closing admission: every
-                // task accepted before this monitor edge either finished, remains an
-                // explicitly deferred post-turn publication, or is represented by an
-                // external permit. Setting PAUSED under this exact monitor prevents a
-                // worker from incrementing activeSteps after the cut.
+                // Setting exactTurnPaused under lifecycleLock prevents workers from starting new steps.
                 if (fatalDuringPause == null
                         && !yieldForRoutedCommand && !validatingPausedCut
                         && exactTurnQuiescentLocked(retainQueuedRegions)) {
@@ -570,8 +483,6 @@ public final class RegionWorkerPool {
             if (fatalDuringPause != null) break;
             if (yieldForRoutedCommand) {
                 try {
-                    // Accepted Main work still needs its own venue: replay publications
-                    // without pretending that Main acquired its exclusive turn.
                     resumeExactTurn(!validatingPausedCut);
                     throwIfFailed();
                     return false;
@@ -590,9 +501,7 @@ public final class RegionWorkerPool {
             }
             try {
                 throwIfFailed();
-                // An already accepted worker can acquire a second island after Main
-                // requested this cut. Let unrelated roots resume rather than waiting
-                // out that native operation with all future island units deferred.
+                // Yield rather than holding unrelated roots deferred while an accepted worker runs a native op.
                 if (!validatingPausedCut && yieldWhileBusy != null && yieldWhileBusy.getAsBoolean()) {
                     resumeExactTurn(true);
                     throwIfFailed();
@@ -602,9 +511,7 @@ public final class RegionWorkerPool {
                 progress.run();
                 throwIfFailed();
             } catch (Throwable failure) {
-                // This callback services Main-owned simulation obligations.
-                // Select W before reopening the exact-turn fence and never call
-                // the progress body again after a partial Main operation.
+                // Select W before reopening the fence and never re-enter progress after a partial run.
                 Throwable winner = publishAndSelectFatal(failure);
                 synchronized (lifecycleLock) {
                     exactTurnPaused = false;
@@ -621,9 +528,7 @@ public final class RegionWorkerPool {
             }
             if (validatingPausedCut) {
                 synchronized (lifecycleLock) {
-                    // The final progress pass runs with workers fenced. Scheduler
-                    // calls made by the physical owner execute inline; a raw pool
-                    // publication is visible here and forces one more drain cycle.
+                    // Re-verify after the fenced progress pass in case a raw pool publication arrived.
                     if (exactTurnQuiescentLocked(retainQueuedRegions)
                             && (!retainQueuedRegions || !IslandCommands.hasRoutedPending())) {
                         break;
@@ -643,10 +548,7 @@ public final class RegionWorkerPool {
         return true;
     }
 
-    /**
-     * No timeout: an exact turn which cannot reach its fixed point keeps waiting, but
-     * names the obligation every 15 s (as {@link #stop} does) instead of spinning silently.
-     */
+    /** Log stalled obligations every 15s while waiting (no timeout). */
     private void logExactTurnStillWaiting(boolean retainQueuedRegions) {
         long external;
         long regional;
@@ -667,11 +569,7 @@ public final class RegionWorkerPool {
                 unitTasks.size() + retainedTails.size());
     }
 
-    /**
-     * Main's embedded transport service must not race a worker step or an island
-     * retaining its execution context across steps. Independent external permits
-     * may still be open; servicing their callbacks is part of the fixed point.
-     */
+    /** True when no worker step or retained island is active; independent external permits may remain open. */
     boolean workersIdleForMainService() {
         synchronized (lifecycleLock) {
             return activeSteps.get() == 0 && retainedUnits.isEmpty()
@@ -718,8 +616,7 @@ public final class RegionWorkerPool {
         Throwable invariantFailure = null;
         synchronized (lifecycleLock) {
             requireExactTurnOwnerLocked(abortRequested);
-            // Abort keeps live causal publication legal. Such a producer can enter
-            // after the tail cut, but cannot add to the unrelated deferred FIFO.
+            // Abort still allows live causal publications, which do not enter exactDeferredRoots.
             if (!exactDeferredRoots.isEmpty()
                     || (!abortRequested && exactRootAdmissions != 0L)) {
                 invariantFailure = new IllegalStateException(
@@ -779,9 +676,7 @@ public final class RegionWorkerPool {
 
     boolean ownsPausedExactTurn(Thread thread) {
         synchronized (lifecycleLock) {
-            // W closes new body admission, not the already-transferred thread
-            // identity.  The actor may still be unwinding mandatory vanilla
-            // finally chains while physical Main retains this real fence.
+            // W closes new admission, not the already-transferred thread identity during finally unwind.
             return exactTurnPaused && exactTurnOwner == thread;
         }
     }
@@ -802,11 +697,7 @@ public final class RegionWorkerPool {
         if (interrupted) Thread.currentThread().interrupt();
     }
 
-    /**
-     * Close one root-publication admission without allowing a cleanup failure to
-     * replace the Throwable which already closed the generation.  Callers select
-     * their body/publication failure before entering this method.
-     */
+    /** Close one root admission without letting cleanup overwrite an earlier fatal winner. */
     private Throwable closeRootAdmission(Throwable primary,
                                          PublicationGate first,
                                          PublicationGate second,
@@ -868,10 +759,8 @@ public final class RegionWorkerPool {
     }
 
     /**
-     * Capture the current pool step for an explicit handoff to another executor.
-     * The token remains causal only until that exact parent worker step terminates;
-     * a delayed callback is therefore classified as a post-turn root, never as an
-     * unbounded bypass of the exact-turn admission cut.
+     * Capture the current pool step for a foreign-executor handoff. Stays causal only while the
+     * parent step is active; a delayed callback is classified as an ordinary root.
      */
     Runnable wrapCausalHandoff(Runnable body) {
         if (body == null) throw new NullPointerException("body");
@@ -893,9 +782,7 @@ public final class RegionWorkerPool {
                     throw new IllegalStateException(
                             "nested causal handoff changed pool generation");
                 }
-                // The reservation classifies the captured parent, then installs
-                // a fresh execution token whose lifetime is the wrapper's permit.
-                // There is deliberately no deferred replay of this Runnable.
+                // Classifies the parent token, then installs a fresh permit-owned token; never defers.
                 runCausalHandoffBodyIfHealthy(token, body);
             } catch (Throwable thrown) {
                 failure = publishAndSelectFatal(thrown);
@@ -912,12 +799,7 @@ public final class RegionWorkerPool {
         };
     }
 
-    /**
-     * Admit a captured worker handoff by the token's state at this exact lifecycle
-     * cut, never by authority inherited from the thread which happens to invoke it.
-     * A live token remains part of its already-accepted parent step. An expired token
-     * is an ordinary root and may enter only while the generation is fully open.
-     */
+    /** Admit a captured handoff by {@code token}'s live state, not the invoking thread's authority. */
     private void runCausalHandoffBodyIfHealthy(StepToken token, Runnable body) {
         ExternalPermit permit = reserveCausalHandoffPermit(token);
         Throwable failure = null;
@@ -927,8 +809,7 @@ public final class RegionWorkerPool {
         } catch (Throwable thrown) {
             failure = publishAndSelectFatal(thrown);
         } finally {
-            // Covers a ThreadLocal publication/setup failure before the common
-            // body envelope could terminalize the permit. W already exists.
+            // Handles setup failure before runAcceptedExternalBody could terminalize the permit.
             if (permit.state.get() != ExternalPermit.TERMINAL) {
                 failure = permit.cancelPublication(failure);
                 if (failure != null) failure = publishAndSelectFatal(failure);
@@ -937,11 +818,7 @@ public final class RegionWorkerPool {
         FailStops.<RuntimeException>rethrow(failure);
     }
 
-    /**
-     * Wrapper-specific admission. This method deliberately does not enter or wait on
-     * exact root replay admission: an expired callback which reaches a closed cut is
-     * refused before its body and is never deferred or replayed after that cut.
-     */
+    /** Refuses expired callbacks at a closed cut without entering exact-root deferral/replay. */
     private ExternalPermit reserveCausalHandoffPermit(StepToken token) {
         ExternalPermit permit = null;
         Throwable failure = null;
@@ -975,9 +852,7 @@ public final class RegionWorkerPool {
                                     "causal handoff lost its fresh publication receipt");
                         }
                     } catch (Throwable admissionFailure) {
-                        // Classification, first-W selection, and the lifecycle cut
-                        // are one monitor action. Resume/stop cannot reopen between
-                        // refusing this wrapper and closing the generation.
+                        // Refusal and first-W selection share lifecycleLock so resume/stop cannot interleave.
                         select(admissionFailure);
                         accepting = false;
                         failure = admissionFailure;
@@ -987,11 +862,14 @@ public final class RegionWorkerPool {
                 }
             }
         } catch (Throwable boundaryFailure) {
-            // Monitor-entry/exit failure did not expose an untracked body. Select W
-            // before cancelling any permit which was nevertheless half-published.
             failure = publishAndSelectFatal(
                     FailStops.mergeFailureCapped(failure, boundaryFailure));
         }
+        return admitted(permit, failure, selectedHere);
+    }
+
+    /** Tail of a permit reservation outside lifecycleLock: the permit, or its refusal rethrown. */
+    private ExternalPermit admitted(ExternalPermit permit, Throwable failure, boolean selectedHere) {
         if (selectedHere) {
             for (Thread worker : workers) if (worker != null) LockSupport.unpark(worker);
         }
@@ -1005,11 +883,7 @@ public final class RegionWorkerPool {
         return permit;
     }
 
-    /**
-     * Wait for a lifecycle predicate to change. The caller holds lifecycleLock and
-     * must re-check its predicate after return. Registration and Object.wait share
-     * that monitor, so a conditional signal cannot pass between those two edges.
-     */
+    /** Caller holds lifecycleLock; registration shares the monitor so signals cannot be missed. */
     private void awaitLifecycleChange() throws InterruptedException {
         lifecycleWaiters++;
         try {
@@ -1019,7 +893,6 @@ public final class RegionWorkerPool {
         }
     }
 
-    /** Timed form of {@link #awaitLifecycleChange()} with identical registration. */
     private void awaitLifecycleChange(long timeoutMillis) throws InterruptedException {
         lifecycleWaiters++;
         try {
@@ -1029,7 +902,7 @@ public final class RegionWorkerPool {
         }
     }
 
-    /** Caller holds lifecycleLock; avoid a hot notifyAll when nobody can consume it. */
+    /** Caller holds lifecycleLock; skip notifyAll when no waiters are registered. */
     private void signalLifecycleWaiters() {
         if (lifecycleWaiters != 0) lifecycleLock.notifyAll();
     }
@@ -1060,10 +933,7 @@ public final class RegionWorkerPool {
                 t.setDaemon(true);
                 t.setPriority(priority);
                 t.setUncaughtExceptionHandler((thr, ex) -> {
-                    // Last-resort crash edge: an exception which escaped the normal
-                    // worker-loop envelope must still close this generation before
-                    // the remaining workers can enter another step. Logging is only
-                    // diagnostics and is deliberately sequenced after fatal publication.
+                    // Publish fatal before logging so remaining workers stop immediately.
                     publishFatalFailure(ex);
                     try {
                         LOGGER.error("Uncaught in {}", thr.getName(), ex);
@@ -1082,11 +952,7 @@ public final class RegionWorkerPool {
         stop(() -> {});
     }
 
-    /**
-     * Linearizable scheduler STOPPING boundary.  Existing pool workers and the exact
-     * lifecycle/main owner may still publish causal children; unrelated producers are
-     * refused before the potentially long async-domain collapse begins.
-     */
+    /** Close root admission for STOPPING; pool workers and {@code owner} may still publish causal children. */
     void beginDraining(Thread owner) {
         if (owner == null) throw new NullPointerException("drain owner");
         synchronized (lifecycleLock) {
@@ -1102,16 +968,10 @@ public final class RegionWorkerPool {
     }
 
     /**
-     * Close admission, cancel every queued player task outside the pool lock, and wait for
-     * every started worker without a timeout that could authorize teardown while it is live.
-     * The progress hook lets main service the exact cold-chunk processors needed by a worker.
+     * Drain to a quiescent fixed point (or cancel queued work after a fatal failure) and join
+     * all workers without timeout. {@code progress} lets Main service cold-chunk processors.
      */
     void stop(Runnable progress) {
-        // Drain the pool to a linearizable fixed point. Ordinary submissions stay open
-        // while the drain is in progress: this is intentional, because an already
-        // accepted worker may synchronously publish a child task (including through a
-        // main-thread bridge). The final cut uses the same monitor as every enqueue and
-        // the generation-local external-obligation ledger below.
         if (Thread.currentThread() instanceof RegionWorkerThread) {
             throw new IllegalStateException("RegionWorkerPool.stop cannot join its own worker");
         }
@@ -1160,20 +1020,13 @@ public final class RegionWorkerPool {
         if (failedGeneration) {
             failure = finishFailedGenerationCancellation(progress, failure);
         } else {
-            // Drain to a fixed point. Root admission is closed by `stopping=true`; only the
-            // stopping/main progress thread and an already-running worker may publish causal
-            // children. This preserves accepted task chains without allowing an unrelated
-            // network/mod producer to keep shutdown open forever.
+            // Root admission is closed; only drainOwner and live workers may publish causal children.
             long nextDrainDiagnostic = System.nanoTime() + 15_000_000_000L;
             boolean idleSnapshotObserved = false;
             long idleSnapshotActivityEpoch = 0L;
             for (;;) {
                 Throwable observedFatal = fatalFailure;
                 if (observedFatal != null) {
-                    // A failure which raced stop changes the operation from a
-                    // normal queue drain into fail-stop cleanup.  Queued bodies
-                    // are not legal recovery work; only already-entered steps
-                    // may reach their finally chains.
                     failure = FailStops.mergeFailureCapped(observedFatal, failure);
                     failure = finishFailedGenerationCancellation(progress, failure);
                     break;
@@ -1183,9 +1036,7 @@ public final class RegionWorkerPool {
                 } catch (Throwable progressFailure) {
                     failure = publishAndSelectFatal(
                             FailStops.mergeFailureCapped(failure, progressFailure));
-                    // The progress body itself partially entered and failed.
-                    // Transition directly to failed-generation cleanup and
-                    // never invoke that body a second time.
+                    // Never re-enter progress after a partial failure.
                     failure = finishFailedGenerationCancellation(
                             progress, failure, false);
                     break;
@@ -1204,13 +1055,7 @@ public final class RegionWorkerPool {
                             running = false;
                             break;
                         }
-                        // A retained result can become visible just after progress
-                        // while its tracked producer terminalizes just before this
-                        // zero-ledger cut. Root admission is already closed; record
-                        // the completion epoch and require another progress pass plus
-                        // an unchanged zero snapshot. A pass which itself re-arms and
-                        // finishes a producer therefore cannot hide behind an ABA of
-                        // the counters back to zero.
+                        // Require a second progress pass with an unchanged epoch to prevent counter ABA.
                         idleSnapshotObserved = true;
                         idleSnapshotActivityEpoch = observedActivityEpoch;
                     } else {
@@ -1309,11 +1154,7 @@ public final class RegionWorkerPool {
     private Throwable finishFailedGenerationCancellation(
             Runnable progress, Throwable primary, boolean progressAllowed) {
         Throwable failure = primary;
-        // No new simulation work is legal after the first failure. Service only
-        // bounded causal Main progress until operations which had already entered
-        // a step reach their own finally chains. Root admission is included in this
-        // cut: an ExternalTask may reserve under lifecycleLock and publish immediately
-        // afterwards, so queue cancellation must wait for that publisher to leave.
+        // Wait for entered steps and in-flight root admissions to finish before sweeping queues.
         while (!failedGenerationBodiesQuiescent()) {
             if (progressAllowed) {
                 try {
@@ -1321,8 +1162,6 @@ public final class RegionWorkerPool {
                 } catch (Throwable progressFailure) {
                     failure = publishAndSelectFatal(
                             FailStops.mergeFailureCapped(failure, progressFailure));
-                    // A partial cleanup-progress pass is never replayed. From
-                    // here only already-running bodies may reach their finally.
                     progressAllowed = false;
                 }
             }
@@ -1330,10 +1169,7 @@ public final class RegionWorkerPool {
             LockSupport.parkNanos(this, 100_000L);
         }
 
-        // Detach and terminalize every QUEUED obligation. Never invoke a root body:
-        // only explicit CancellableQueueEntry cleanup and permit cancellation are
-        // legal. A RUNNING external owner reaches its own finally; it is never forged
-        // terminal by the stop thread.
+        // Cancel QUEUED entries without invoking bodies; RUNNING external owners finish their own finally.
         failure = cancelFailedGenerationQueues(failure);
         long nextCancellationDiagnostic = System.nanoTime() + 15_000_000_000L;
         while (true) {
@@ -1348,8 +1184,7 @@ public final class RegionWorkerPool {
                     && RegionScheduler.failedGenerationQueuesEmpty(this)) {
                 break;
             }
-            // Re-sweep in case a publication already inside admission raced the first
-            // detach. Such a publisher cannot enter its body after fatal publication.
+            // Re-sweep in case an in-flight admission published during the first detach.
             failure = cancelFailedGenerationQueues(failure);
             long now = System.nanoTime();
             if (now >= nextCancellationDiagnostic) {
@@ -1385,45 +1220,25 @@ public final class RegionWorkerPool {
         }
     }
 
+    private Throwable cancelQueueEntries(ConcurrentLinkedQueue<Runnable> queue, Throwable failure) {
+        try {
+            Runnable queued;
+            while ((queued = queue.poll()) != null) {
+                failure = cancelQueuedEntry(queued, failure);
+            }
+        } catch (Throwable cleanup) {
+            failure = FailStops.mergeFailureCapped(failure, cleanup);
+        }
+        return failure;
+    }
+
     /** Physical-stop thread only, after fatal admission has closed. */
     private Throwable cancelFailedGenerationQueues(Throwable primary) {
-        Throwable failure = primary;
-        Runnable queued;
-        try {
-            while ((queued = globalTasks.poll()) != null) {
-                failure = cancelQueuedEntry(queued, failure);
-            }
-        } catch (Throwable cleanup) {
-            failure = FailStops.mergeFailureCapped(failure, cleanup);
-        }
-        try {
-            while ((queued = mainOnlyTasks.poll()) != null) {
-                failure = cancelQueuedEntry(queued, failure);
-            }
-        } catch (Throwable cleanup) {
-            failure = FailStops.mergeFailureCapped(failure, cleanup);
-        }
-        try {
-            while ((queued = mainSafeTasks.poll()) != null) {
-                failure = cancelQueuedEntry(queued, failure);
-            }
-        } catch (Throwable cleanup) {
-            failure = FailStops.mergeFailureCapped(failure, cleanup);
-        }
-        try {
-            while ((queued = unitTasks.poll()) != null) {
-                failure = cancelQueuedEntry(queued, failure);
-            }
-        } catch (Throwable cleanup) {
-            failure = FailStops.mergeFailureCapped(failure, cleanup);
-        }
-        try {
-            while ((queued = retainedTails.poll()) != null) {
-                failure = cancelQueuedEntry(queued, failure);
-            }
-        } catch (Throwable cleanup) {
-            failure = FailStops.mergeFailureCapped(failure, cleanup);
-        }
+        Throwable failure = cancelQueueEntries(globalTasks, primary);
+        failure = cancelQueueEntries(mainOnlyTasks, failure);
+        failure = cancelQueueEntries(mainSafeTasks, failure);
+        failure = cancelQueueEntries(unitTasks, failure);
+        failure = cancelQueueEntries(retainedTails, failure);
         try {
             ArrayList<Runnable> deferred;
             synchronized (lifecycleLock) {
@@ -1435,10 +1250,7 @@ public final class RegionWorkerPool {
         } catch (Throwable cleanup) {
             failure = FailStops.mergeFailureCapped(failure, cleanup);
         }
-        // Ready entries are scheduling hints, not bodies/obligations. Their region and
-        // help queues are detached by RegionScheduler below. A tagged hint nevertheless
-        // owns an exact entity-publication receipt, so failed-generation cancellation
-        // must retire every detached hint rather than bulk-clearing past its cleanup.
+        // Tagged ready hints own entity-publication receipts and must be retired individually.
         try {
             ReadyEntry readyEntry;
             while ((readyEntry = ready.poll(-1)) != null) {
@@ -1469,8 +1281,7 @@ public final class RegionWorkerPool {
     }
 
     private Throwable abortRetainedUnits(Throwable failure) {
-        // The failure drain has already waited for every entered worker step.
-        // Abort never executes an unstarted tail or holds lifecycleLock across cleanup.
+        // Entered steps already settled; never hold lifecycleLock across abort callbacks.
         while (true) {
             RetainedUnit unit;
             synchronized (lifecycleLock) {
@@ -1512,12 +1323,8 @@ public final class RegionWorkerPool {
     }
 
     /**
-     * R5 targeted wake: unpark up to {@code k} PARKED workers instead of the whole pool.
-     * Lost-wake-free (Dekker): the submitter publishes the task (volatile/CAS enqueue)
-     * BEFORE scanning flags; the worker sets {@code parked=true} BEFORE its final lane
-     * re-check. In any interleaving either the re-check sees the task or the scan sees
-     * the flag. A stale unpark of a worker that already found work is a benign permit;
-     * the 10ms park fallback backstops any residual hole.
+     * Targeted wake: unpark up to {@code k} parked workers (Dekker pair with worker
+     * {@code parked=true} before final lane re-check; 10ms park fallback backstops holes).
      */
     void wake(int k) {
         if (k <= 0) return;
@@ -1532,12 +1339,7 @@ public final class RegionWorkerPool {
 
     public int size() { return workers.length; }
 
-    /**
-     * A queue node is visible before its publishing admission is committed.  The
-     * consumer may detach it, but cannot enter the represented body while the node
-     * is OFFERING.  This closes both offer-then-throw and queue-offer followed by a
-     * failing admission cleanup.
-     */
+    /** Holds a queue node in OFFERING until admission commits or cancels. */
     private static final class PublicationGate {
         private static final int OFFERING = 0;
         private static final int ACCEPTED = 1;
@@ -1598,17 +1400,8 @@ public final class RegionWorkerPool {
         private final Region region;
         final PublicationGate publication;
         private EntityReadyReceipt entityReceipt;
-        /** Successful Region.tryClaim receipt. It remains open through the
-         * complete body/successor tail and this entry's entity receipt close. */
+        /** Open from tryClaim through body/successor tail and entityReceipt close. */
         private boolean claimTransactionOpen;
-
-        private ReadyEntry(Region region) {
-            this(region, false, null, -1L);
-        }
-
-        private ReadyEntry(Region region, boolean accepted) {
-            this(region, accepted, null, -1L);
-        }
 
         private ReadyEntry(Region region, boolean accepted,
                            EpochDomain.EntityDispatchPublication entityPublication,
@@ -1635,12 +1428,7 @@ public final class RegionWorkerPool {
             return publication.awaitAccepted();
         }
 
-        /**
-         * A benign duplicate from an older dispatch may be the entry which wins
-         * the current claim. Transfer its liveness witness to the exact current
-         * publication before that claim attempt; open-new precedes close-old, so
-         * the watchdog can never observe a poll-to-claim hole.
-         */
+        /** Transfer liveness witness to the current dispatch before claiming (open-new precedes close-old). */
         private synchronized void ensureEntityReceipt(
                 EpochDomain.EntityDispatchPublication current, long currentEpoch) {
             EntityReadyReceipt previous = entityReceipt;
@@ -1671,11 +1459,6 @@ public final class RegionWorkerPool {
 
     /** One ready-signal inventory: external FIFO and bounded, immediately stealable worker FIFOs. */
     private final ReadyQueue<ReadyEntry> ready;
-
-    /** Non-null result meaning the live holder had no helper ready to detach. */
-    private static final Runnable LIVE_CLAIM_WITHOUT_HELP = () -> {
-        throw new IllegalStateException("empty live-claim help sentinel was executed");
-    };
 
     private ReadyEntry offerReady(Region region) {
         return offerReady(region, -1);
@@ -1887,65 +1670,6 @@ public final class RegionWorkerPool {
         return accepted;
     }
 
-    /** Atomically publish a dense-region help batch and its ready-lane signal. */
-    boolean enqueueHelpTask(Region region, Runnable task) {
-        enterRootAdmission();
-        ExternalTask tracked = null;
-        ReadyEntry readyPublication = null;
-        DeferredRoot deferred = null;
-        boolean accepted = false;
-        Throwable failure = null;
-        try {
-            synchronized (region.admissionLock) {
-                if (RegionScheduler.ownsRuntime(this, region)) {
-                    synchronized (lifecycleLock) {
-                        deferred = deferExactRootEntryLocked(() -> {
-                            if (!enqueueHelpTask(region, task)) {
-                                throw new IllegalStateException(
-                                        "deferred region helper lost its runtime");
-                            }
-                        }, task);
-                        if (deferred != null) {
-                            accepted = true;
-                        } else {
-                            tracked = reserveExternalTaskLocked(task);
-                        }
-                    }
-                    if (tracked != null) {
-                        region.helpQueue.add(tracked);
-                        readyPublication = offerReady(region);
-                        accepted = true;
-                    }
-                }
-            }
-        } catch (Throwable thrown) {
-            failure = publishAndSelectFatal(thrown);
-        }
-        if (failure != null) {
-            if (readyPublication != null) readyPublication.cancelPublication();
-            if (tracked != null) failure = tracked.cancelPublication(failure);
-            if (deferred != null) failure = deferred.cancelPublication(failure);
-        }
-        failure = closeRootAdmission(failure,
-                readyPublication == null ? null : readyPublication.publication,
-                tracked == null ? null : tracked.permit.publication,
-                deferred == null ? null : deferred.publication);
-        if (failure != null) {
-            if (readyPublication != null) readyPublication.cancelPublication();
-            if (tracked != null) failure = tracked.cancelPublication(failure);
-            if (deferred != null) failure = deferred.cancelPublication(failure);
-            try {
-                recordExternalPublicationFailure(failure);
-            } catch (Throwable bookkeepingFailure) {
-                failure = publishAndSelectFatal(
-                        FailStops.mergeFailureCapped(failure, bookkeepingFailure));
-            }
-            FailStops.<RuntimeException>rethrow(
-                    publishAndSelectFatal(failure));
-        }
-        return accepted;
-    }
-
     /**
      * Atomically reserve a synchronous body. Only an optional queue probe may
      * return empty on healthy refusal: it has not detached or promised any work.
@@ -1990,17 +1714,7 @@ public final class RegionWorkerPool {
             failure = publishAndSelectFatal(
                     FailStops.mergeFailureCapped(failure, boundaryFailure));
         }
-        if (selectedHere) {
-            for (Thread worker : workers) if (worker != null) LockSupport.unpark(worker);
-        }
-        if (failure != null) {
-            if (permit != null) {
-                failure = permit.cancelPublication(failure);
-            }
-            FailStops.<RuntimeException>rethrow(
-                    publishAndSelectFatal(failure));
-        }
-        return permit;
+        return admitted(permit, failure, selectedHere);
     }
 
     ExternalPermit reserveExternalPermit() {
@@ -2027,14 +1741,8 @@ public final class RegionWorkerPool {
         return permit;
     }
 
-    /**
-     * Publish a generation-owned external obligation (currently MAIN_SYNC) through
-     * the same exact-turn root cut as every pool lane. The permit is reserved before
-     * queue publication, so the pause fixed point cannot pass a partial entry. A
-     * post-cut producer is accepted into the deferred FIFO without exposing an
-     * untracked obligation.
-     */
-    boolean publishExternalRoot(java.util.function.Consumer<ExternalPermit> publication) {
+    /** Publish a generation-owned external obligation (MAIN_SYNC) through the exact-turn root cut. */
+    boolean publishExternalRoot(Consumer<ExternalPermit> publication) {
         if (publication == null) throw new NullPointerException("publication");
         enterRootAdmission();
         ExternalPermit permit = null;
@@ -2060,9 +1768,7 @@ public final class RegionWorkerPool {
                 accepted = true;
             }
         } catch (Throwable thrown) {
-            // The callback may have enqueued and then thrown.  Select W before
-            // terminalizing its still-OFFERING permit, so the detached consumer
-            // can never enter its body in the cleanup window.
+            // Select W before cancelling the still-OFFERING permit so a detached consumer cannot start.
             failure = publishAndSelectFatal(thrown);
         }
         if (failure != null) {
@@ -2094,21 +1800,14 @@ public final class RegionWorkerPool {
     }
 
     /**
-     * Publish one success-only body to a foreign executor while retaining this
-     * generation's external obligation from before {@code beforeExecutorVisibility}
-     * and executor visibility through the exact body terminal. The optional callback
-     * installs a retained-result marker under the same root admission as the task, so
-     * shutdown cannot close between those two publications. Nested success cuts inherit
-     * a live causal token during normal STOPPING drain. Refusal is fail-stop; this path
-     * never defers, retries, or replays the logical body.
+     * Publish one success-only body to a foreign executor under an external obligation
+     * (running {@code beforeExecutorVisibility} under the same root admission). Refusal is fail-stop.
      */
     void executeTrackedExternal(Executor executor, Runnable body,
                                 Runnable beforeExecutorVisibility) {
         if (executor == null) throw new NullPointerException("executor");
         if (body == null) throw new NullPointerException("body");
-        // An Executor may run the wrapper before execute returns (direct/CallerRuns).
-        // It cannot enter the body until executor publication commits; hand that
-        // same-thread invocation back to this frame instead of waiting on itself.
+        // Defer direct/CallerRuns execution until publication commits so this thread doesn't wait on itself.
         class ExecutorPublication implements Runnable, RegionTaskFanIn.CancellableQueueEntry {
             final Thread publisher = Thread.currentThread();
             final ExternalTask target;
@@ -2236,8 +1935,7 @@ public final class RegionWorkerPool {
 
         boolean acceptPublication() {
             if (publication.accept()) return true;
-            // A publisher is allowed to consume/cancel its own permit inside the
-            // publication callback.  That is already a terminal, body-free result.
+            // Publisher may have already cancelled/terminalized its own permit in the callback.
             return state.get() == TERMINAL;
         }
 
@@ -2274,12 +1972,7 @@ public final class RegionWorkerPool {
             return true;
         }
 
-        /**
-         * MAIN_SYNC may already be detached from its CLQ when another body publishes
-         * fatal. Linearize its QUEUED -> RUNNING decision with that publication; if
-         * fatal won, close the detached permit as cancellation and throw the exact
-         * generation primary without entering admission, completion, or entity body.
-         */
+        /** Linearize MAIN_SYNC start with fatal publication; cancel and rethrow if fatal won first. */
         boolean beginMainSync() {
             if (!awaitPublication()) {
                 throwIfFailed();
@@ -2318,9 +2011,7 @@ public final class RegionWorkerPool {
             Throwable result;
             boolean selectedHere = false;
             synchronized (lifecycleLock) {
-                // The normal external terminal and global W share one cut. A
-                // body/completion which returned locally cannot publish a
-                // successful permit after a peer already selected W.
+                // Share the lifecycle cut with fatal selection so a returning body cannot mask W.
                 result = fatalFailure;
                 if (result == null) result = primary;
                 else if (primary != null && primary != result) {
@@ -2405,14 +2096,6 @@ public final class RegionWorkerPool {
             this.causalExecution = causalExecution;
         }
 
-        private void cancelBeforeRun() {
-            cancelQueuedBeforeStart();
-        }
-
-        private boolean acceptPublication() {
-            return permit.acceptPublication();
-        }
-
         /** Caller owns the target region's admissionLock and has not published this lane. */
         private synchronized boolean attachMainSafeBodyReceipt(
                 Region region, EpochDomain expectedDomain, long expectedEpoch) {
@@ -2432,11 +2115,7 @@ public final class RegionWorkerPool {
             return true;
         }
 
-        /**
-         * Close only after the ExternalPermit terminal.  Returning the merged
-         * failure preserves the generation's exact W; no cleanup failure is
-         * swallowed or converted into permission to continue.
-         */
+        /** Close only after the ExternalPermit terminal, merging any cleanup failure into primary. */
         private synchronized Throwable closeMainSafeBodyReceipt(Throwable primary) {
             Region owner = mainSafeBodyReceiptOwner;
             if (owner == null) return primary;
@@ -2603,12 +2282,7 @@ public final class RegionWorkerPool {
         }
     }
 
-    /**
-     * Pool-owned wrapper for ordinary global/main-safe/unit roots. Its start CAS shares
-     * the lifecycle monitor with fatal publication. A failure that wins first therefore
-     * cancels the still-queued root without invoking {@code body.run()}; a root which won
-     * RUNNING is already part of {@link #activeSteps} and reaches its own finally chain.
-     */
+    /** Pool-owned wrapper for global/main-safe/unit roots, linearizing start against fatal publication. */
     private class QueuedRootTask implements Runnable, RegionTaskFanIn.CancellableQueueEntry {
         private static final int QUEUED = 0;
         private static final int RUNNING = 1;
@@ -2670,9 +2344,6 @@ public final class RegionWorkerPool {
             Throwable failure = null;
             try {
                 body.run();
-                // A peer may have selected the generation winner while this
-                // body was running.  Do not publish a normal root terminal in
-                // that generation: surface the exact shared W first.
                 throwIfFailed();
             } catch (Throwable thrown) {
                 failure = publishAndSelectFatal(thrown);
@@ -2763,15 +2434,15 @@ public final class RegionWorkerPool {
         }
     }
 
-    /**
-     * Pool-level task lane for region-GROUP work units (dispatch coalescing): one task
-     * processes several regions back-to-back (spin-claim → drain queue → tick entities →
-     * release per region), so a tick costs ~2×workers tasks instead of 3×regionCount.
-     * Group tasks manage currentRegion themselves per region segment.
-     */
+    /** Pool-level lane for region-group work units (workers only). */
     private final ConcurrentLinkedQueue<Runnable> globalTasks = new ConcurrentLinkedQueue<>();
 
-    boolean enqueueGlobal(Runnable task) {
+    private boolean enqueueRootTask(
+            ConcurrentLinkedQueue<Runnable> lane,
+            Runnable task,
+            boolean mainOnly,
+            boolean wakeOne,
+            String rejectedMessage) {
         enterRootAdmission();
         QueuedRootTask queued = null;
         DeferredRoot deferred = null;
@@ -2780,15 +2451,16 @@ public final class RegionWorkerPool {
         try {
             synchronized (lifecycleLock) {
                 deferred = deferExactRootEntryLocked(() -> {
-                    if (!enqueueGlobal(task)) {
-                        throw new IllegalStateException("deferred global task was rejected");
+                    if (!enqueueRootTask(lane, task, mainOnly, wakeOne, rejectedMessage)) {
+                        throw new IllegalStateException(rejectedMessage);
                     }
                 }, task);
                 if (deferred != null) {
                     accepted = true;
                 } else if (acceptSubmissionLocked()) {
-                    queued = new QueuedRootTask(task);
-                    globalTasks.add(queued);
+                    queued = mainOnly ? new MainOnlyTask(task, HandedOver.here())
+                            : new QueuedRootTask(task);
+                    lane.add(queued);
                     accepted = true;
                 }
             }
@@ -2809,7 +2481,12 @@ public final class RegionWorkerPool {
             FailStops.<RuntimeException>rethrow(
                     publishAndSelectFatal(failure));
         }
+        if (wakeOne && queued != null) wake(1);
         return accepted;
+    }
+
+    boolean enqueueGlobal(Runnable task) {
+        return enqueueRootTask(globalTasks, task, false, false, "deferred global task was rejected");
     }
 
     boolean tryRunEntityCalculation(int size, int minimumBatch, RegionScheduler.IntRangeTask body) {
@@ -2834,17 +2511,14 @@ public final class RegionWorkerPool {
             }
             synchronized (lifecycleLock) {
                 throwIfFailed();
-                // These are children of the live coordinator step, never
-                // exterior roots that could be deferred behind its exact cut.
+                // Children of the live coordinator step, never deferrable exterior roots.
                 for (int i = 1; i < ranges; i++) {
                     var signal = signals[i];
                     globalTasks.add(new QueuedRootTask(signal, signal, true));
                 }
             }
             wake(ranges - 1);
-            // Contend only for this batch's exact signals. Even if every worker
-            // is itself a coordinator, no caller waits on its own unstarted work
-            // or enters unrelated region bodies in order to complete this batch.
+            // Only this batch's own signals: no caller waits for its unstarted work or enters other regions' bodies.
             for (CalculationSignal signal : signals) signal.run();
         } catch (Throwable failure) {
             fanIn.fail(publishAndSelectFatal(failure));
@@ -2895,115 +2569,28 @@ public final class RegionWorkerPool {
     }
 
     /**
-     * Physical-Main-only lane.  These bodies mutate vanilla structures whose
-     * single-writer authority is the real server thread (ticket storage, raid maps,
-     * portal tickets).  Region workers must never poll this queue: a routed wrapper
-     * normally re-enters itself and proves Main before invoking vanilla, so executing
-     * it on a worker would publish the same body back into this lane forever.
-     *
-     * <p>The queue still owns an ordinary root receipt.  Exact-turn pause, normal
-     * shutdown and failed-generation cancellation therefore retain the same
-     * linearizable/fail-stop contract as every other pool lane; only physical Main's
-     * drain/steal paths may enter its bodies.
+     * Physical-Main-only lane for vanilla structures owned exclusively by the server thread.
+     * Workers must never poll this lane (routed wrappers would re-enqueue here forever).
      */
     private final ConcurrentLinkedQueue<Runnable> mainOnlyTasks =
             new ConcurrentLinkedQueue<>();
 
     /**
-     * Main-safe global lane: tasks with NO unbounded claim-spins inside (chunk grouping
-     * jobs). The barrier pump may steal from here, and ordinary region workers may also
-     * execute it; entity GROUP tasks stay in globalTasks only — main parked in a group's
-     * claim-spin while the claim holder waits on mainThreadProcessor (which only main
-     * drains) would be a hard cycle.
+     * Main-safe global lane polled by both Main and workers. Entity GROUP tasks stay out:
+     * Main spinning on a claim while the holder waits on mainThreadProcessor would deadlock.
      */
     private final ConcurrentLinkedQueue<Runnable> mainSafeTasks =
             new ConcurrentLinkedQueue<>();
 
     boolean enqueueGlobalMainOnly(Runnable task) {
-        enterRootAdmission();
-        QueuedRootTask queued = null;
-        DeferredRoot deferred = null;
-        boolean accepted = false;
-        Throwable failure = null;
-        try {
-            synchronized (lifecycleLock) {
-                deferred = deferExactRootEntryLocked(() -> {
-                    if (!enqueueGlobalMainOnly(task)) {
-                        throw new IllegalStateException("deferred main-only task was rejected");
-                    }
-                }, task);
-                if (deferred != null) {
-                    accepted = true;
-                } else if (acceptSubmissionLocked()) {
-                    queued = new MainOnlyTask(task, HandedOver.here());
-                    mainOnlyTasks.add(queued);
-                    accepted = true;
-                }
-            }
-        } catch (Throwable thrown) {
-            failure = publishAndSelectFatal(thrown);
-        }
-        if (failure != null) {
-            if (queued != null) failure = queued.cancelPublication(failure);
-            if (deferred != null) failure = deferred.cancelPublication(failure);
-        }
-        failure = closeRootAdmission(failure,
-                queued == null ? null : queued.publication,
-                deferred == null ? null : deferred.publication,
-                null);
-        if (failure != null) {
-            if (queued != null) failure = queued.cancelPublication(failure);
-            if (deferred != null) failure = deferred.cancelPublication(failure);
-            FailStops.<RuntimeException>rethrow(
-                    publishAndSelectFatal(failure));
-        }
-        return accepted;
+        return enqueueRootTask(mainOnlyTasks, task, true, false, "deferred main-only task was rejected");
     }
 
     boolean enqueueGlobalMainSafe(Runnable task) {
-        enterRootAdmission();
-        QueuedRootTask queued = null;
-        DeferredRoot deferred = null;
-        boolean accepted = false;
-        Throwable failure = null;
-        try {
-            synchronized (lifecycleLock) {
-                deferred = deferExactRootEntryLocked(() -> {
-                    if (!enqueueGlobalMainSafe(task)) {
-                        throw new IllegalStateException("deferred main-safe task was rejected");
-                    }
-                }, task);
-                if (deferred != null) {
-                    accepted = true;
-                } else if (acceptSubmissionLocked()) {
-                    queued = new QueuedRootTask(task);
-                    mainSafeTasks.add(queued);
-                    accepted = true;
-                }
-            }
-        } catch (Throwable thrown) {
-            failure = publishAndSelectFatal(thrown);
-        }
-        if (failure != null) {
-            if (queued != null) failure = queued.cancelPublication(failure);
-            if (deferred != null) failure = deferred.cancelPublication(failure);
-        }
-        failure = closeRootAdmission(failure,
-                queued == null ? null : queued.publication,
-                deferred == null ? null : deferred.publication,
-                null);
-        if (failure != null) {
-            if (queued != null) failure = queued.cancelPublication(failure);
-            if (deferred != null) failure = deferred.cancelPublication(failure);
-            FailStops.<RuntimeException>rethrow(
-                    publishAndSelectFatal(failure));
-        }
-        return accepted;
+        return enqueueRootTask(mainSafeTasks, task, false, false, "deferred main-safe task was rejected");
     }
 
-    /** Drain the caller-safe lane to empty. Physical Main additionally owns the
-     *  Main-only lane and drains both to a joint fixed point, including tasks one
-     *  lane publishes into the other while executing. */
+    /** Drain mainSafeTasks (and mainOnlyTasks on physical Main) to a joint fixed point. */
     void drainMainSafeAll(boolean physicalMain) {
         Runnable body = () -> drainMainSafeBody(physicalMain);
         StepToken causalAuthority = currentThreadCausalStepForThisPoolOrNull();
@@ -3057,14 +2644,10 @@ public final class RegionWorkerPool {
 
     /**
      * One non-blocking barrier-pump step. Physical Main consumes only its two
-     * explicit Main lanes; autonomous ready/help work remains visible to region
-     * workers. A non-Main helper may additionally consume one ready region or one
-     * dense-region help batch.
-     *
-     * @return true if any work was executed.
+     * Main lanes; non-Main helpers may also steal one ready region.
      */
     boolean stealOne(boolean physicalMain) {
-        java.util.function.BooleanSupplier body = () -> stealOneBody(physicalMain);
+        BooleanSupplier body = () -> stealOneBody(physicalMain);
         StepToken causalAuthority = currentThreadCausalStepForThisPoolOrNull();
         if (causalAuthority != null)
             return callAcceptedCausalBoolean(causalAuthority, body);
@@ -3080,11 +2663,7 @@ public final class RegionWorkerPool {
             g.run();
             return true;
         }
-        // A ready entry is the workers' autonomous progress witness. Detaching it
-        // on physical Main made every barrier wait compete with island execution:
-        // Main could claim/drain a long region or run its help tail while the owner
-        // unit was already the authoritative continuation. Leave the entry queued;
-        // no work is dropped, deferred, or acknowledged here.
+        // Leave ready entries for region workers so Main does not compete with island owners.
         if (physicalMain) return false;
         ReadyEntry readyEntry = pollReady();
         if (readyEntry == null) {
@@ -3102,6 +2681,12 @@ public final class RegionWorkerPool {
             // Select W before retiring the only exact ready/tail witness.
             failure = publishAndSelectFatal(thrown);
         }
+        closeReadyEntry(readyEntry, failure);
+        return worked;
+    }
+
+    /** Retires the entry's receipts after its body, then rethrows the selected failure. */
+    private void closeReadyEntry(ReadyEntry readyEntry, Throwable failure) {
         try {
             readyEntry.closeEntityReceipt();
         } catch (Throwable receiptFailure) {
@@ -3115,7 +2700,6 @@ public final class RegionWorkerPool {
                     FailStops.mergeFailureCapped(failure, transactionFailure));
         }
         if (failure != null) FailStops.<RuntimeException>rethrow(failure);
-        return worked;
     }
 
     private boolean stealReadyEntryBody(ReadyEntry readyEntry) {
@@ -3142,17 +2726,14 @@ public final class RegionWorkerPool {
         EpochDomain claimDomain = r.domain;
         long claimEpoch = claimDomain != null
                 ? claimDomain.epoch : Long.MIN_VALUE;
-        // R4 color gate: dropping the entry is safe — the blocker's
-        // done-mark re-arms dependents after its volatile write.
-        if (!com.axalotl.fabrolia.common.regions.ColorGate.eligible(r, rsPeek)
+        // Color gate: dropping is safe because the blocker's done-mark rearms dependents.
+        if (!ColorGate.eligible(r, rsPeek)
                 || r.domain != claimDomain
                 || (claimDomain != null && claimDomain.epoch != claimEpoch)) {
             return false;
         }
-        // A stolen region body is region work like workOnce's: CrossRegionGuard
-        // and the tick locks route by currentRegion, so a null publication let
-        // boundary writes run inline (audit X-01). Same protocol as workOnce:
-        // publish before the claim, unpublish after the release, never nested.
+        // Publish currentRegion before claim and clear after release (never nested) so
+        // holder == T && T.currentRegion != r is unobservable to CrossRegionGuard, tick locks, and heal forensics.
         RegionWorkerThread stealer = Thread.currentThread() instanceof RegionWorkerThread worker
                 ? worker : null;
         if (stealer != null && stealer.currentRegion != null) {
@@ -3161,59 +2742,26 @@ public final class RegionWorkerPool {
         if (stealer != null) stealer.currentRegion = r;
         if (!r.tryClaim(Thread.currentThread(), claimDomain, claimEpoch)) {
             if (stealer != null) stealer.currentRegion = null;
-            // false also means this stale claimant self-released after seeing
-            // sealedDoneEpoch, not only that another live worker is BUSY.
-            // Never detach a next-epoch help published after that seal.
-            if (r.domain != claimDomain
-                    || (claimDomain != null && claimDomain.epoch != claimEpoch)) {
-                return false;
-            }
-            Runnable help = detachHelpForLiveClaim(
-                    r, rsPeek, claimDomain, claimEpoch);
-            if (help != null && help != LIVE_CLAIM_WITHOUT_HELP) {
-                // Run the accepted receipt immediately after detach; it closes itself
-                // without entering the body when the generation W won first.
-                help.run();
-                throwIfFailed();
-                if (!r.helpQueue.isEmpty() || !r.queue().isEmpty()) {
-                    publishReady(r);
-                }
-                return true;
-            }
             return false;
         }
-        // tryClaim opened the per-region transaction receipt.  The enclosing
-        // ReadyEntry closes it only after this complete successor tail AND its
-        // exact entity-ready receipt have terminated.
         readyEntry.claimTransactionOpen = true;
-        // CLAIM-LEAK FIX (2026-07-13): same shape as workOnce — nothing runs
-        // between a successful tryClaim and the try/finally that releases.
+        // Nothing may run between a successful tryClaim and this try/finally: a throw there would leak the claim.
         boolean claimStamped = false;
         Throwable failure = null;
         try {
             throwIfFailed();
             RegionizedServer claimedServer = RegionScheduler.forLevel(r.level);
-            boolean postClaimEligible = com.axalotl.fabrolia.common.regions.ColorGate
-                    .eligible(r, claimedServer);
-            // Recheck after CAS: DONE_SEAL may have published after the first
-            // eligibility read. A stale Main claim releases without entering
-            // queue/help/portal work.
+            boolean postClaimEligible = ColorGate.eligible(r, claimedServer);
+            // Recheck after CAS in case DONE_SEAL published concurrently.
             if (postClaimEligible) {
                 r.stampAcquire("stealOne");
                 claimStamped = true;
-                // A help batch normally runs while another thread holds this claim. If its
-                // coordinator failed/released after publication, however, the next successful
-                // claimant is the only remaining consumer. Drain those accepted obligations
-                // before rerouting/ordinary work; otherwise stop re-arms the same orphan forever.
-                drainOrphanHelp(r);
                 if (!rerouteIfMainSafe(r, Thread.currentThread())) {
                     r.queue().drain(Integer.MAX_VALUE);
                 }
             }
         } catch (Throwable thrown) {
-            // Close the shared generation gate at the exact body edge. Releasing
-            // the claim first would let Main/a peer enter another simulation root
-            // after this one had already failed.
+            // Publish fatal before releasing the claim so no successor starts in cleanup.
             failure = publishAndSelectFatal(thrown);
         } finally {
             if (claimStamped) {
@@ -3234,16 +2782,14 @@ public final class RegionWorkerPool {
             if (failure == null) failure = fatalFailure;
             if (failure == null) {
                 try {
-                    // Re-arm and completion stamps are success publication,
-                    // never cleanup after a partially applied queue task.
+                    // Re-arming and completion stamps publish success; they are never cleanup after a failed task.
                     runSuccessBodyIfHealthy(() -> {
                         RegionizedServer rsSteal = RegionScheduler.forLevel(r.level);
-                        if (!r.queue().isEmpty() || !r.helpQueue.isEmpty()) {
+                        if (!r.queue().isEmpty()) {
                             publishReady(r);
                             wake(1);
                         }
-                        com.axalotl.fabrolia.common.regions.ColorGate
-                                .tryMarkDone(r, rsSteal);
+                        ColorGate.tryMarkDone(r, rsSteal);
                     });
                 } catch (Throwable completionFailure) {
                     failure = publishAndSelectFatal(
@@ -3256,21 +2802,10 @@ public final class RegionWorkerPool {
     }
 
     /**
-     * R4: a region outside the epoch's ordered participant set must not run
-     * region work. A DONE region can have higher-color dependents ticking right
-     * now; a post-dispatch orphan was never seen by the color DAG. Tasks can
-     * still land in its queue through submit/dispatch TOCTOU windows, so move
-     * them to the main-safe lane (global-lock fallback semantics, same as the
-     * executeAt redirect). Queue-FIFO is preserved.
+     * Reroute tasks for regions outside the epoch's ordered participant set to the
+     * main-safe lane (preserving FIFO). Caller must hold the region claim.
      *
-     * <p>MUST be called with the claim held — the claim serializes reroutes
-     * (two concurrent pollers would interleave the FIFO).  Each detached body
-     * opens its own region transaction before mainSafeTasks visibility; the
-     * holder's transaction remains independently owned by the caller.
-     *
-     * @return true if the queue was rerouted, or deliberately retained behind
-     *         an already-published domain-rebase cut.  In either case the caller
-     *         must not drain it under this claim.
+     * @return true if rerouted or retained behind a domain-rebase cut (caller must not drain).
      */
     private boolean rerouteIfMainSafe(Region r, Thread holder) {
         synchronized (r.admissionLock) {
@@ -3291,8 +2826,7 @@ public final class RegionWorkerPool {
                     ? Long.MIN_VALUE : bodyDomain.epoch;
             Runnable task;
             synchronized (lifecycleLock) {
-                // Keep beginDraining from splitting one FIFO publication between
-                // the ordinary mixed-consumer lane and the shutdown Main lane.
+                // Keep beginDraining from splitting one FIFO between mixed and shutdown Main lanes.
                 while ((task = r.queue().poll()) != null) {
                     transferToMainSafe(r, task, bodyDomain, bodyEpoch);
                 }
@@ -3302,9 +2836,8 @@ public final class RegionWorkerPool {
     }
 
     /**
-     * Shutdown has no next epoch to consume a sealed global region's retained
-     * work. Only the drain owner may transfer it, after the complete old claim
-     * tail has settled. The normal epoch/claim gates remain closed.
+     * Drain-owner-only transfer of a sealed global region's retained work during shutdown
+     * after the previous claim tail has settled.
      */
     boolean rerouteClosedRegionForShutdown(Region r) {
         throwIfFailed();
@@ -3331,9 +2864,6 @@ public final class RegionWorkerPool {
             while ((task = r.queue().poll()) != null) {
                 transferToMainSafe(r, task, domain, epoch);
             }
-            while ((task = r.helpQueue.poll()) != null) {
-                transferToMainSafe(r, task, domain, epoch);
-            }
             return true;
         }
     }
@@ -3351,8 +2881,8 @@ public final class RegionWorkerPool {
                         "main-safe reroute crossed a domain-rebase cut");
             }
             synchronized (lifecycleLock) {
-                // A region FIFO has one consumer. During stop, physical Main
-                // alone consumes its retained bodies and any causal suffix.
+                // During stop, route to mainOnlyTasks so physical Main is the sole consumer of retained FIFO/suffix
+                // work.
                 if (rootAdmissionClosed) mainOnlyTasks.add(external);
                 else mainSafeTasks.add(external);
             }
@@ -3364,18 +2894,17 @@ public final class RegionWorkerPool {
         }
     }
 
-    /** A2 unit lane: island tick-unit coordinator tasks. Separate from
-     *  globalTasks so a coordinator's help-pump ({@link #workOnce} with
-     *  {@code allowUnits=false}) can NEVER pick up another unit and nest —
-     *  nesting would stack unit latencies and coordinator stacks arbitrarily
-     *  deep. Only the top-level worker loop starts units. */
+    /**
+     * Island tick-unit coordinator lane; only top-level ({@code allowUnits=true}) polls it so help-pumps cannot nest
+     * units.
+     */
     private final ConcurrentLinkedQueue<Runnable> unitTasks = new ConcurrentLinkedQueue<>();
-    /** Already-admitted work must not sit behind a fresh head waiting for its slot. */
+    /** Already-admitted unit continuations (prioritized ahead of fresh heads). */
     private final ConcurrentLinkedQueue<Runnable> retainedTails = new ConcurrentLinkedQueue<>();
     /**
-     * Fresh unit heads can park while Main fences all islands. Count even detached
-     * coordinators until settlement so parked heads cannot occupy every carrier
-     * while Main waits for a detached island. Writes use lifecycleLock.
+     * Live and detached coordinators until settlement (written under lifecycleLock).
+     * Counting detached ones prevents fresh heads parked on a Main fence from occupying every carrier while Main waits
+     * on them.
      */
     private volatile int liveCoordinators;
 
@@ -3413,12 +2942,12 @@ public final class RegionWorkerPool {
         private long pollAtNanos;
 
         RetainedUnit(Runnable poll, Consumer<Throwable> abort) {
-            this.poll = java.util.Objects.requireNonNull(poll);
-            this.abort = java.util.Objects.requireNonNull(abort);
+            this.poll = Objects.requireNonNull(poll);
+            this.abort = Objects.requireNonNull(abort);
         }
 
         boolean enqueue(Runnable body) {
-            java.util.Objects.requireNonNull(body);
+            Objects.requireNonNull(body);
             boolean wake;
             try {
                 synchronized (lifecycleLock) {
@@ -3430,7 +2959,7 @@ public final class RegionWorkerPool {
                 }
             } catch (Throwable failure) {
                 publishAndSelectFatal(failure);
-                return false; // The retained receipt is still owned by the failed-generation drain.
+                return false; // Retained receipt remains owned by failed-generation drain.
             }
             if (wake) wake(1);
             return true;
@@ -3456,8 +2985,7 @@ public final class RegionWorkerPool {
 
         private boolean publishIfReadyLocked() {
             if (!exited || tail == null || closed || fatalFailure != null) return false;
-            // The retained receipt already belongs to this generation. Do not
-            // send this through fresh admission (the exact cut is waiting for it).
+            // Already admitted to this generation; bypass fresh admission.
             retainedTails.add(new QueuedRootTask(tail, null, true));
             tail = null;
             signalLifecycleWaiters();
@@ -3487,9 +3015,7 @@ public final class RegionWorkerPool {
     }
 
     private void scheduleRetainedPollLocked(RetainedUnit unit, long pollAt) {
-        // Clock reads happen outside the monitor. A carrier delayed at entry
-        // still appends after the last registered poll, never before a timer's
-        // already advertised deadline.
+        // Clamp to the tail so clock reads outside the monitor never jump ahead of an advertised deadline.
         RetainedUnit last = retainedPolls.peekLast();
         unit.pollAtNanos = last != null && pollAt - last.pollAtNanos < 0L
                 ? last.pollAtNanos : pollAt;
@@ -3516,9 +3042,6 @@ public final class RegionWorkerPool {
         if (nextRetainedPoll == 0L || !running || fatalFailure != null) return null;
         if (retainedPollWaiter != null) {
             if (retainedParkDeadline != 0L && nextRetainedPoll - retainedParkDeadline < 0L) {
-                // One signal is enough to re-read the deadline. In particular,
-                // a head sampled before a cancellation can arm an earlier poll
-                // after the old queue became empty.
                 retainedParkDeadline = 0L;
                 return retainedPollWaiter;
             }
@@ -3560,8 +3083,7 @@ public final class RegionWorkerPool {
         synchronized (lifecycleLock) {
             due = retainedPolls.peekFirst();
             if (due == null || now - due.pollAtNanos < 0L || fatalFailure != null) return;
-            // The callback may block. Detach its deadline before entry so
-            // another carrier can poll a different retained claim.
+            // Detach before running the callback so another carrier can poll other retained units.
             retainedPolls.removeFirst();
             updateRetainedPollDeadlineLocked();
             releaseRetainedPollWaiterLocked(me);
@@ -3575,8 +3097,7 @@ public final class RegionWorkerPool {
         synchronized (lifecycleLock) {
             if (!due.ready && !due.closed && fatalFailure == null) {
                 scheduleRetainedPollLocked(due, pollAt);
-                // A timed idle turn goes straight back to the park cut. It
-                // can re-arm its own wait without waking a peer on every poll.
+                // A timer-only turn re-arms its own park cut without waking a peer.
                 wake = signalRetainedPollWaiterLocked(!timerOnly);
             }
         }
@@ -3584,45 +3105,7 @@ public final class RegionWorkerPool {
     }
 
     boolean enqueueUnit(Runnable task) {
-        enterRootAdmission();
-        QueuedRootTask queued = null;
-        DeferredRoot deferred = null;
-        boolean accepted = false;
-        Throwable failure = null;
-        try {
-            synchronized (lifecycleLock) {
-                deferred = deferExactRootEntryLocked(() -> {
-                    if (!enqueueUnit(task)) {
-                        throw new IllegalStateException("deferred unit task was rejected");
-                    }
-                }, task);
-                if (deferred != null) {
-                    accepted = true;
-                } else if (acceptSubmissionLocked()) {
-                    queued = new QueuedRootTask(task);
-                    unitTasks.add(queued);
-                    accepted = true;
-                }
-            }
-        } catch (Throwable thrown) {
-            failure = publishAndSelectFatal(thrown);
-        }
-        if (failure != null) {
-            if (queued != null) failure = queued.cancelPublication(failure);
-            if (deferred != null) failure = deferred.cancelPublication(failure);
-        }
-        failure = closeRootAdmission(failure,
-                queued == null ? null : queued.publication,
-                deferred == null ? null : deferred.publication,
-                null);
-        if (failure != null) {
-            if (queued != null) failure = queued.cancelPublication(failure);
-            if (deferred != null) failure = deferred.cancelPublication(failure);
-            FailStops.<RuntimeException>rethrow(
-                    publishAndSelectFatal(failure));
-        }
-        if (queued != null) wake(1);
-        return accepted;
+        return enqueueRootTask(unitTasks, task, false, true, "deferred unit task was rejected");
     }
 
     private void workerLoop() {
@@ -3632,13 +3115,11 @@ public final class RegionWorkerPool {
         while (true) {
             Throwable stepFailure = null;
             StepToken step;
-            // Dequeue and the active-step receipt share the shutdown/admission cut.
             synchronized (lifecycleLock) {
                 while (running && exactTurnPaused && fatalFailure == null) {
                     try {
                         awaitLifecycleChange();
                     } catch (InterruptedException ignored) {
-                        // A wake-up cannot bypass the exact/global admission cut.
                     }
                 }
                 if (!running || fatalFailure != null) {
@@ -3673,9 +3154,7 @@ public final class RegionWorkerPool {
                 boolean handoff = me.hasIslandHeadStep();
                 try {
                     if (handoff) {
-                        // A suspended head loses causal authority before it can
-                        // publish another carrier, but its step receipt still pins
-                        // exact turns and teardown until this callback returns.
+                        // Revoke causal authority before publishing another carrier; activeSteps still pins teardown.
                         synchronized (lifecycleLock) {
                             step.active = false;
                         }
@@ -3687,8 +3166,6 @@ public final class RegionWorkerPool {
                 } finally {
                     boolean wakeHead = false;
                     synchronized (lifecycleLock) {
-                        // Ordinary steps have no callback between revocation and
-                        // retirement, so both can share this one lifecycle cut.
                         if (!handoff) step.active = false;
                         if (step.admittedUnitHead) {
                             RetainedUnit retained = step.retainedUnit;
@@ -3710,8 +3187,7 @@ public final class RegionWorkerPool {
             if (!timerOnly) nextOrdinaryProbe = 0L;
             timerOnly = parkIdleWorker(me, nextOrdinaryProbe);
             if (timerOnly && nextOrdinaryProbe == 0L) {
-                // Detached portal work is found by the ordinary worker probe,
-                // not necessarily by a ready/queue signal. Keep its idle fallback.
+                // Keep the idle fallback for detached portal work probed on ordinary turns.
                 nextOrdinaryProbe = (retainedClock.getAsLong() + IDLE_PARK_NANOS) | 1L;
             }
         }
@@ -3733,8 +3209,6 @@ public final class RegionWorkerPool {
                     retainedPollWaiter = me;
                     deadline = retainedParkDeadline = nextRetainedPoll;
                 } else {
-                    // Register no timer when falling back to an ordinary park.
-                    // A new head can then assign/unpark an idle carrier.
                     releaseRetainedPollWaiterLocked(me);
                 }
             }
@@ -3744,8 +3218,8 @@ public final class RegionWorkerPool {
         }
         boolean ownsWait;
         synchronized (lifecycleLock) {
-            // A publisher must either assign this registered idle carrier
-            // before this cut or pick another; it cannot assign a busy worker.
+            // Clear under lifecycleLock so a publisher either assigns this worker before this cut or picks another idle
+            // carrier.
             me.parked = false;
             ownsWait = retainedPollWaiter == me;
             if (ownsWait) {
@@ -3781,15 +3255,8 @@ public final class RegionWorkerPool {
                 || hasLiveCausalStepLocked();
     }
 
-    /**
-     * Linearization point for unrelated roots that arrive after an exact-turn
-     * request. They are accepted into the same pool generation, but deliberately
-     * do not participate in the pre-turn fixed point and cannot starve it.
-     */
+    /** Defer unrelated roots arriving during an exact turn so they cannot starve its fixed point. */
     private boolean deferExactRootLocked(Runnable replay) {
-        // Keep the original causal decision explicit in this compatibility seam.
-        // Production publishers pass a cancellation target to the overload below;
-        // reflective/model callers still exercise the same live-parent rule here.
         if (hasLiveCausalStepLocked()) return false;
         return deferExactRootLocked(replay, null);
     }
@@ -3806,19 +3273,14 @@ public final class RegionWorkerPool {
     /** Caller keeps the returned receipt OFFERING until its admission closes. */
     private DeferredRoot deferExactRootEntryLocked(
             Runnable replay, Runnable cancellationTarget) {
-        // Fatal publication closes every admission shape, including the
-        // pre-cut deferred FIFO.  Otherwise an unrelated producer could land
-        // new simulation after accepting=false merely because an exact turn
-        // happened to be paused at the failure edge.
+        // A fatal failure closes the deferred roots too, or a paused exact turn would still accept new work.
         if (fatalFailure != null) return null;
         if (!exactTurnRequested && !exactTurnPaused) return null;
         Thread caller = Thread.currentThread();
         if (caller == exactTurnOwner || isOwnWorker(caller)
                 || hasLiveCausalStepLocked()) return null;
         DeferredRoot deferred = new DeferredRoot(replay, cancellationTarget);
-        // CLQ constructs its node before the linking CAS and performs no
-        // allocation after visibility.  ArrayDeque grows only after advancing
-        // its tail, so an OOME there would leave an ambiguous visible root.
+        // CLQ allocates its node before the linking CAS (unlike ArrayDeque, no OOME after advancing tail).
         exactDeferredRoots.add(deferred);
         return deferred;
     }
@@ -3828,12 +3290,7 @@ public final class RegionWorkerPool {
         return token != null && token.owner == this && token.active;
     }
 
-    /**
-     * Cold-path proof that the calling thread is executing an accepted step of
-     * some still-live pool generation.  This includes the fresh execution token
-     * installed by {@link #wrapCausalHandoff(Runnable)} on a foreign executor;
-     * thread class alone therefore cannot replace this check.
-     */
+    /** Cold-path proof that the calling thread holds a live causal step (including foreign handoffs). */
     static boolean currentThreadHasLiveCausalStep() {
         StepToken token = causalStep();
         if (token == null) return false;
@@ -3842,21 +3299,7 @@ public final class RegionWorkerPool {
         }
     }
 
-    /**
-     * Hot-path owner lookup for scheduler success bodies and commits reached from
-     * an already accepted causal body. This deliberately takes no scheduler or
-     * pool lock. The enclosing worker step or synchronous external permit already
-     * pins the owner generation while its exact body is live.
-     *
-     * <p>The ThreadLocal slot yields an execution token installed for this thread;
-     * foreign handoffs install a fresh token rather than the captured parent's token.
-     * While installed, that same execution deactivates it after the body.  A worker
-     * token remains represented by {@link #activeSteps}; a foreign-executor token
-     * remains represented by its running {@link ExternalPermit} and
-     * {@link #externalObligations}.  Pool stop cannot reach its fixed point, and
-     * RegionScheduler therefore cannot detach or replace this owner generation,
-     * until that representation and this token retire.
-     */
+    /** Lock-free owner lookup for already-accepted causal bodies (pinned by activeSteps or ExternalPermit). */
     static RegionWorkerPool currentThreadCausalOwnerOrNull() {
         StepToken token = causalStep();
         return token != null && token.active ? token.owner : null;
@@ -3871,7 +3314,6 @@ public final class RegionWorkerPool {
         }
     }
 
-    /** Same-thread lookup used by the pool methods after scheduler causal routing. */
     private StepToken currentThreadCausalStepForThisPoolOrNull() {
         StepToken token = causalStep();
         return token != null && token.owner == this && token.active ? token : null;
@@ -3902,14 +3344,7 @@ public final class RegionWorkerPool {
         }
     }
 
-    /**
-     * One work step on a WORKER thread: a ready-region claim (queue drain +
-     * owed entity phase), a help batch, or a unit/global/main-safe task;
-     * ordinary pool consumers may omit unit roots with {@code allowUnits=false}.
-     *
-     * @return true if any work was executed or attempted (caller should
-     *         re-poll immediately); false = all selected lanes empty.
-     */
+    /** One work step on a worker thread. Returns true if work was executed or attempted. */
     boolean workOnce(RegionWorkerThread me, boolean allowUnits) {
         return workOnce(me, allowUnits, true);
     }
@@ -3921,13 +3356,8 @@ public final class RegionWorkerPool {
 
     private boolean workOnce(RegionWorkerThread me, boolean allowUnits, boolean allowReady) {
         boolean worked = workOnceBody(me, allowUnits, allowReady);
-        // Before the shutdown cut, activeSteps already owns all lifecycle ordering
-        // and no fixed-point observer exists, so serializing every successful step
-        // on lifecycleLock only turns the worker pool into one contended lane.  The
-        // flag is monotonic for this one-shot generation.  If a step reads false,
-        // its result was published before beginDraining's volatile write; the first
-        // shutdown progress pass necessarily follows that write.  A step which
-        // finishes after the cut records the epoch under the fixed-point monitor.
+        // Monotonic volatile read outside lifecycleLock is safe: false means this step published
+        // before beginDraining's volatile write, which precedes the first shutdown progress pass.
         if (worked && rootAdmissionClosed) {
             synchronized (lifecycleLock) {
                 shutdownActivityEpoch++;
@@ -3948,17 +3378,12 @@ public final class RegionWorkerPool {
             if (workUnit()) return true;
             if (!preferDependency && workDependency()) return true;
         }
-        // Portal work retains its ordinary priority, but a continuous stream of
-        // transfers cannot indefinitely postpone the bounded unit/dependency probe.
         if (allowUnits && NetherPortalTransfers.serviceOne()) {
             if (regularWorker) me.regularSelections++;
             return true;
         }
         ReadyEntry entry = allowReady ? ready.poll(readyIndex()) : null;
         if (entry != null) {
-            // Count selections even when a ready receipt was stale or lost its
-            // claim. Sustained ready/units cannot block the retained unit's
-            // dependency roots (or vice versa).
             if (regularWorker) me.regularSelections++;
             return acceptReady(entry) && workReadyEntry(me, entry);
         }
@@ -4034,33 +3459,11 @@ public final class RegionWorkerPool {
             // Select W before retiring the only exact ready/tail witness.
             failure = publishAndSelectFatal(thrown);
         }
-        try {
-            readyEntry.closeEntityReceipt();
-        } catch (Throwable receiptFailure) {
-            failure = publishAndSelectFatal(
-                    FailStops.mergeFailureCapped(failure, receiptFailure));
-        }
-        try {
-            readyEntry.closeClaimTransaction();
-        } catch (Throwable transactionFailure) {
-            failure = publishAndSelectFatal(
-                    FailStops.mergeFailureCapped(failure, transactionFailure));
-        }
-        if (failure != null) FailStops.<RuntimeException>rethrow(failure);
+        closeReadyEntry(readyEntry, failure);
         return worked;
     }
 
-    /**
-     * Consume an already-published entity obligation for the barrier owned by
-     * the calling island coordinator.  The normal ready node remains in the
-     * global CLQ as a benign duplicate; whichever claimant wins runs the exact
-     * phase and the later loser observes {@code entityEpoch >= epoch}.
-     *
-     * <p>The synthetic entry carries its own receipt from before this helper
-     * can be descheduled through the complete claim/commit/contribution tail.
-     * It is therefore the same fail-stop/liveness transaction as a global
-     * ready consumer, not an alternate entity-tick implementation.</p>
-     */
+    /** Consume an already-published entity obligation directly via a synthetic ReadyEntry. */
     boolean helpAcceptedEntityRegion(RegionWorkerThread me, Region region,
                                      EpochDomain.EntityDispatchPublication publication,
                                      long epoch) {
@@ -4096,30 +3499,16 @@ public final class RegionWorkerPool {
             EpochDomain claimDomain = claimed.domain;
             long claimEpoch = claimDomain != null
                     ? claimDomain.epoch : Long.MIN_VALUE;
-            // R4 color gate (see stealOne note on liveness).
-            if (!com.axalotl.fabrolia.common.regions.ColorGate.eligible(claimed,
-                    RegionScheduler.forLevel(claimed.level))
+            if (!ColorGate.eligible(claimed, RegionScheduler.forLevel(claimed.level))
                     || claimed.domain != claimDomain
                     || (claimDomain != null && claimDomain.epoch != claimEpoch)) {
                 return true;
             }
-            // COHERENT PUBLICATION PROTOCOL (2026-07-13 production audit):
-            // publish BEFORE claim, release BEFORE unpublish. With volatile
-            // ordering this makes the state (holder == T && T.currentRegion
-            // != region) IMPOSSIBLE to observe for any legitimately held
-            // claim: a reader that sees the claim CAS must also see the
-            // earlier publication, and a reader that still sees the old
-            // holder during release sees the not-yet-cleared publication.
-            // The heal forensic therefore never needs to guess — any
-            // mismatch it observes twice for one claim GENERATION is a real
-            // retention, with the acquire path and age in the ledger.
+            // Publish currentRegion before claim and clear after release (never nested) so
+            // holder == T && T.currentRegion != claimed is unobservable to CrossRegionGuard, tick locks, and heal
+            // forensics.
             Region prevPublished = me.currentRegion;
             if (prevPublished != null) {
-                // Nested-claim invariant (user directive 2026-07-13): a thread
-                // must never take a region claim while still publishing (and
-                // thus potentially holding) another region. No legal path
-                // does. Logging and continuing would let this worker mutate two
-                // regions without either ownership proof.
                 throw new IllegalStateException(
                         "nested region claim: " + me.getName() + " entering "
                                 + Long.toHexString(claimed.gridKey) + " while publishing "
@@ -4128,69 +3517,25 @@ public final class RegionWorkerPool {
             me.currentRegion = claimed;
             if (!claimed.tryClaim(me, claimDomain, claimEpoch)) {
                 me.currentRegion = prevPublished;
-                // Another worker holds the claim. If the holder published intra-region
-                // sub-batches (dense fan-out), help with ONE of them under this region's
-                // lock discipline, then re-arm if more work remains. Otherwise drop the
-                // entry — the holder's release re-check re-arms the region if its task
-                // queue refilled.
-                if (claimed.domain != claimDomain
-                        || (claimDomain != null && claimDomain.epoch != claimEpoch)) {
-                    return true;
-                }
-                RegionizedServer failedClaimServer = RegionScheduler.forLevel(
-                        claimed.level);
-                Runnable help = detachHelpForLiveClaim(
-                        claimed, failedClaimServer,
-                        claimDomain, claimEpoch);
-                if (help != null && help != LIVE_CLAIM_WITHOUT_HELP) {
-                    Region prev = me.currentRegion;
-                    me.currentRegion = claimed;
-                    try {
-                        // ExternalTask linearizes fatal selection against body entry.
-                        help.run();
-                        throwIfFailed();
-                    } finally {
-                        me.currentRegion = prev;
-                    }
-                    if (!claimed.helpQueue.isEmpty() || !claimed.queue().isEmpty()) {
-                        publishReady(claimed);
-                    }
-                }
                 return true;
             }
-            // Kept through release -> publishReady -> ColorGate and
-            // the outer ReadyEntry.closeEntityReceipt terminal.
             readyEntry.claimTransactionOpen = true;
-            // CLAIM-LEAK FIX (2026-07-13 "SUSPECT LEAKED CLAIM"): everything
-            // after a successful tryClaim runs under try/finally — the old
-            // shape left rerouteIfMainSafe + forLevel outside it, so any throw
-            // there leaked the claim permanently (and the worker died, see
-            // workerLoop fail-stop edge). release() is a CAS(me→null), so the
-            // reroute now moves only the queue; this outer transaction retains
-            // the claim through frame close and owns the one release.
+            // Nothing may run between a successful tryClaim and this try/finally: a throw there would leak the claim.
             boolean claimStamped = false;
             Throwable phaseFailure = null;
             try {
                 throwIfFailed();
                 RegionizedServer claimedServer = RegionScheduler.forLevel(claimed.level);
-                // Required post-CAS half of DONE_SEAL: a ready consumer which
-                // read eligibility before sealedDoneEpoch was published must
-                // release without entering queue/help/entity/portal work.
-                if (com.axalotl.fabrolia.common.regions.ColorGate
-                        .eligible(claimed, claimedServer)) {
+                // Post-CAS recheck in case DONE_SEAL published concurrently.
+                if (ColorGate.eligible(claimed, claimedServer)) {
                     claimed.stampAcquire("workOnce");
                     claimStamped = true;
-                    // Same orphan-help recovery as stealOne's successful-claim path. This
-                    // worker publishes currentRegion and holds the exact region claim.
-                    drainOrphanHelp(claimed);
                     if (!rerouteIfMainSafe(claimed, me)) {
                         claimed.queue().drain(Integer.MAX_VALUE);
                     }
                 }
             } catch (Throwable thrown) {
-                // The entered vanilla/Fabric phase is terminal on any Throwable.
-                // Publish before claim/frame cleanup so no successor can pass the
-                // global start gate in that cleanup window.
+                // Publish fatal before releasing the claim so no successor starts in cleanup.
                 phaseFailure = publishAndSelectFatal(thrown);
             } finally {
                 if (claimStamped) {
@@ -4208,20 +3553,17 @@ public final class RegionWorkerPool {
                             FailStops.mergeFailureCapped(phaseFailure, cleanupFailure));
                 }
                 if (phaseFailure == null) phaseFailure = fatalFailure;
-                // A failed phase has no legal successor/re-arm/barrier
-                // completion. Those are success publications, not cleanup.
+                // Re-arming and completion publish success; a failed phase gets neither.
                 if (phaseFailure == null) {
                     try {
                         final Region releasedRegion = claimed;
                         runSuccessBodyIfHealthy(() -> {
                             RegionizedServer rs = RegionScheduler.forLevel(
                                     releasedRegion.level);
-                            if (!releasedRegion.queue().isEmpty()
-                                    || !releasedRegion.helpQueue.isEmpty()) {
+                            if (!releasedRegion.queue().isEmpty()) {
                                 publishReady(releasedRegion);
                             }
-                            com.axalotl.fabrolia.common.regions.ColorGate
-                                    .tryMarkDone(releasedRegion, rs);
+                            ColorGate.tryMarkDone(releasedRegion, rs);
                         });
                     } catch (Throwable completionFailure) {
                         phaseFailure = publishAndSelectFatal(
@@ -4234,42 +3576,5 @@ public final class RegionWorkerPool {
                 FailStops.<RuntimeException>rethrow(phaseFailure);
             }
             return true;
-    }
-
-    /**
-     * Detach at most one dense helper without crossing an epoch's done seal.
-     * Help publication and DONE_SEAL both serialize on admissionLock.  A
-     * non-null holder is also required: the dense fan-in owner retains the
-     * region claim until every detached ExternalTask reaches its terminal, so
-     * after this atomic detach the task remains part of that old claim even
-     * though it executes outside the monitor.  A null holder means BUSY was
-     * actually DONE_SEAL/stale-self-refusal; next-epoch help stays queued.
-     */
-    private Runnable detachHelpForLiveClaim(
-            Region region, RegionizedServer runtime,
-            EpochDomain expectedDomain, long expectedEpoch) {
-        synchronized (region.admissionLock) {
-            Thread holder = region.currentWorker();
-            if (region.domain != expectedDomain
-                    || (expectedDomain != null
-                        && expectedDomain.epoch != expectedEpoch)
-                    || holder == null || !holder.isAlive()
-                    || !com.axalotl.fabrolia.common.regions.ColorGate
-                            .eligible(region, runtime)) {
-                return null;
-            }
-            Runnable help = region.helpQueue.poll();
-            return help != null ? help : LIVE_CLAIM_WITHOUT_HELP;
-        }
-    }
-
-    /** Execute every accepted helper left without its original claim coordinator. */
-    private void drainOrphanHelp(Region region) {
-        Runnable help;
-        while ((help = region.helpQueue.poll()) != null) {
-            // Never check between detach and the receipt's own fatal-cut admission.
-            help.run();
-            throwIfFailed();
-        }
     }
 }

@@ -2,53 +2,53 @@ package com.axalotl.fabrolia.common.regions;
 
 import com.axalotl.fabrolia.api.utils.SyncItemPickup;
 import com.axalotl.fabrolia.common.ParallelProcessor;
-import net.minecraft.server.level.ServerPlayer;
+import com.axalotl.fabrolia.common.parallelised.utils.TickingChunksAccess;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.network.ServerGamePacketListenerImpl;
 import net.minecraft.world.entity.Entity;
+import net.minecraft.world.waypoints.WaypointTransmitter;
 
 import java.util.ArrayList;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.function.Supplier;
 
 /**
  * Exact listener FIFO exclusion and ordered metadata for a core-owned Nether transfer.
- *
- * <p>A reservation runs in one of two modes, fixed in {@link #reserve}:
+ * Mode is fixed in {@link #reserve}:
  * <ul>
- *   <li><b>tail</b> - the cohort carries a player (root, passenger, spectating
- *       follower) or a transmitting waypoint. Main-only metadata (camera,
- *       disconnects, waypoints, viewer pairing) is deferred to the ordered
- *       Main tail; arrivals stay {@code arrivalPending} until it drains.</li>
- *   <li><b>inline</b> - no player and no waypoint anywhere in custody (mobs,
- *       items, carts). Nothing is deferred: the worker holding both island
- *       claims finishes the reservation right after the vanilla teleport, so
- *       the arrival ticks on the destination island's next unit without Main
- *       (the farm case: Main lag must not delay a mob's portal crossing).</li>
+ *   <li><b>tail</b> — cohort carries a player or transmitting waypoint; Main-only metadata
+ *       defers to the ordered Main tail and arrivals stay {@code arrivalPending} until it drains.</li>
+ *   <li><b>inline</b> — no player or waypoint; the worker finishes the reservation immediately
+ *       under both island claims so mobs/items tick on the destination without waiting for Main.</li>
  * </ul>
  */
 public final class NetherPortalPlayerAccess {
     private static final ThreadLocal<Reservation> CURRENT = new ThreadLocal<>();
-    public static boolean capturesMetadata() {
-        Reservation current = CURRENT.get();
-        return current != null && !current.metadata && !current.inline;
-    }
     private static final ConcurrentLinkedQueue<Reservation> METADATA = new ConcurrentLinkedQueue<>();
+
     /** Identity and level are published by the lifecycle owner; position requires indexed-owner claims. */
     public record SourceReference(Entity entity, ServerLevel level) {}
     private record CameraLink(ServerLevel level, Entity target, List<SourceReference> rideComponent) {}
     private record DeferredDisconnect(ServerGamePacketListenerImpl listener, Runnable body) {}
+
     private static final IdentityHashMap<ServerPlayer, CameraLink> CAMERAS = new IdentityHashMap<>();
     private static final IdentityHashMap<ServerPlayer, CameraMutation> CAMERA_MUTATIONS = new IdentityHashMap<>();
     private static final IdentityHashMap<Entity, Reservation> CAPTURED = new IdentityHashMap<>();
-    /** Arrival publication/readiness only: never grants source or island ownership. */
+    /** Arrival publication/readiness only; never grants source or island ownership. */
     private static final IdentityHashMap<Entity, Reservation> ARRIVAL_METADATA = new IdentityHashMap<>();
     /** Optional serializers exclude later source/follower capture by exact identity. */
     private static final IdentityHashMap<Entity, EntitySaveScope> ENTITY_SAVES = new IdentityHashMap<>();
     /** Sender admission and transfer capture share one cut; no transport runs under CAMERAS. */
     private static final IdentityHashMap<ServerPlayer, ChunkSendScope> CHUNK_SENDS = new IdentityHashMap<>();
+
+    public static boolean capturesMetadata() {
+        Reservation current = CURRENT.get();
+        return current != null && !current.metadata && !current.inline;
+    }
 
     /** Cached per sender, with depth so a nested Main call cannot release its outer admission. */
     public static final class ChunkSendScope implements AutoCloseable {
@@ -60,9 +60,8 @@ public final class NetherPortalPlayerAccess {
                 if (CAPTURED.containsKey(current) || ARRIVAL_METADATA.containsKey(current)) return false;
                 ChunkSendScope prior = CHUNK_SENDS.get(current);
                 if (prior != null && prior != this) return false;
-                if (depth != 0 && player != current) {
+                if (depth != 0 && player != current)
                     throw new IllegalStateException("chunk sender reentered with a different player");
-                }
                 if (depth == 0) {
                     CHUNK_SENDS.put(current, this);
                     player = current;
@@ -87,6 +86,7 @@ public final class NetherPortalPlayerAccess {
         int depth;
         boolean trackingEnded;
         final ArrayList<CameraLink> relations = new ArrayList<>();
+
         void remember(CameraLink link) {
             if (link == null) return;
             for (CameraLink prior : relations) {
@@ -97,22 +97,16 @@ public final class NetherPortalPlayerAccess {
     }
 
     /**
-     * Push/collision gates call this for every entity pair on every worker.
-     * The per-entity flag is set before CAPTURED.put and cleared after
-     * CAPTURED.remove (both under CAMERAS), so a false flag proves absence and
-     * only a captured (or capture-transient) identity pays for the monitor.
+     * Fast-path via per-entity flag (set before put, cleared after remove under CAMERAS) to avoid monitor contention.
      */
     private static Reservation captured(Entity entity) {
-        if (entity instanceof ParallelProcessor.TickGuard guard
-                && !guard.fabrolia$mayBePortalCaptured()) return null;
+        if (entity instanceof ParallelProcessor.TickGuard guard && !guard.fabrolia$mayBePortalCaptured()) return null;
         synchronized (CAMERAS) { return CAPTURED.get(entity); }
     }
 
     static boolean needsMetadataSettlement(Entity entity) {
         synchronized (CAMERAS) {
-            // Preparatory custody cannot revoke an admitted native consumer.
-            // Its discard must finish; captureCustody will decline the busy
-            // identity instead of waiting while retaining source ownership.
+            // Admitted native consumption must finish its discard rather than waiting under source ownership.
             return ARRIVAL_METADATA.containsKey(entity)
                     || CAPTURED.containsKey(entity) && !SyncItemPickup.holdsUnreservedConsumption(entity);
         }
@@ -128,11 +122,10 @@ public final class NetherPortalPlayerAccess {
         var lease = ((ParallelProcessor.TickGuard) entity).fabrolia$tickLease();
         while (lease.isArrivalPending()) {
             Reservation reservation;
-            // A producer may hold its tracker: never nest CAMERAS around the reservation monitor.
+            // Producer may hold its tracker: never nest CAMERAS around the reservation monitor.
             synchronized (CAMERAS) { reservation = ARRIVAL_METADATA.get(entity); }
             if (reservation == null) return false;
             synchronized (reservation) {
-                // A new arrival may have replaced the observed, now-settled reservation.
                 if (reservation.publicationClosed) continue;
                 RegionScheduler.throwWorkerFailureIfAny();
                 if (reservation.failure != null)
@@ -148,16 +141,11 @@ public final class NetherPortalPlayerAccess {
         return false;
     }
 
-    /**
-     * Nonblocking admission under the serializer's existing owner claim.
-     * Metadata must settle at the clean Main drain, never inside an unload iterator.
-     * Full all-claims saves use their existing exclusive path instead.
-     */
+    /** Nonblocking admission under the serializer's owner claim; full all-claims saves use their exclusive path. */
     public static EntitySaveScope tryBeginEntitySave(Object manager, long chunkPos) {
         if (!RegionScheduler.isActive() || IslandCommands.fenceWindowHeld()
                 || IslandUnitAdmission.isFullEntitySave(manager)) return EntitySaveScope.EMPTY;
-        var storage = ((com.axalotl.fabrolia.common.parallelised.utils.TickingChunksAccess) manager)
-                .fabrolia$sectionStorage();
+        var storage = ((TickingChunksAccess) manager).fabrolia$sectionStorage();
         IdentityHashMap<Entity, Boolean> entities = null;
         try (var sections = storage.getExistingSectionsInChunk(chunkPos)) {
             var iterator = sections.iterator();
@@ -165,8 +153,7 @@ public final class NetherPortalPlayerAccess {
                 try (var residents = iterator.next().getEntities()) {
                     var members = residents.iterator();
                     while (members.hasNext()) {
-                        var member = members.next();
-                        if (member instanceof Entity entity && entity.shouldBeSaved()) {
+                        if (members.next() instanceof Entity entity && entity.shouldBeSaved()) {
                             if (entities == null) entities = new IdentityHashMap<>();
                             collectRideComponent(entity, entities);
                         }
@@ -175,9 +162,7 @@ public final class NetherPortalPlayerAccess {
             }
         }
         if (entities == null) return EntitySaveScope.EMPTY;
-        // A removable multi-player vehicle can require the ordinary A5 Main
-        // lifecycle fence even without a Nether reservation. Optional unload
-        // must not acquire that fence under its serializer claim either.
+        // Optional unload cannot acquire the Main lifecycle fence under its serializer claim.
         if (IslandUnitAdmission.isEntityUnloadAttempt(manager, chunkPos)
                 && AsyncIslandPlayerTicks.enabledForAsync()) {
             for (Entity entity : entities.keySet()) {
@@ -201,14 +186,12 @@ public final class NetherPortalPlayerAccess {
         return scope;
     }
 
-    /** Admission only; this scope grants no entity or island ownership. */
+    /** Admission only; grants no entity or island ownership. */
     public static final class EntitySaveScope implements AutoCloseable {
         private static final EntitySaveScope EMPTY = new EntitySaveScope(null);
         private final IdentityHashMap<Entity, Boolean> entities;
 
-        private EntitySaveScope(IdentityHashMap<Entity, Boolean> entities) {
-            this.entities = entities;
-        }
+        private EntitySaveScope(IdentityHashMap<Entity, Boolean> entities) { this.entities = entities; }
 
         @Override public void close() {
             if (entities == null) return;
@@ -249,14 +232,12 @@ public final class NetherPortalPlayerAccess {
         VanillaOutcome<Void> outcome = new VanillaOutcome<>();
         Throwable failure = null;
         try {
-            // Foreign spectate/admin changes are rare Main lifecycle operations.
-            // Vanilla's in-transfer spectator reset keeps the existing exact claims.
+            // Foreign spectate/admin changes are rare Main lifecycle ops; in-transfer resets keep exact claims.
             if (CURRENT.get() == null && IslandCommands.requiresMainFence()
                     && RegionalPlayerEntityTicksV2.isPhysicalServerThread(player.level().getServer())) {
                 tookFence = IslandCommands.quiesceAllExcept(null);
-                if (!tookFence && !IslandCommands.fenceWindowHeld()) {
+                if (!tookFence && !IslandCommands.fenceWindowHeld())
                     throw new IllegalStateException("Pending Nether camera mutation lacks its Main lifecycle fence");
-                }
                 drainMetadata();
             }
             Reservation owner = captured(player);
@@ -264,9 +245,8 @@ public final class NetherPortalPlayerAccess {
                 outcome.run(() -> changeCameraBody(player, target, body));
             } else {
                 synchronized (owner) {
-                    if (owner.executionReserved && NetherPortalTransfers.currentTransfer() != owner.request) {
+                    if (owner.executionReserved && NetherPortalTransfers.currentTransfer() != owner.request)
                         throw new IllegalStateException("Camera mutation crossed reserved Nether body custody");
-                    }
                     outcome.run(() -> changeCameraBody(player, target, body));
                 }
             }
@@ -317,16 +297,12 @@ public final class NetherPortalPlayerAccess {
         outcome.get();
     }
 
-
     static boolean deferDisconnect(ServerGamePacketListenerImpl listener, Runnable disconnect) {
         return deferListenerExit(listener, disconnect, false);
     }
 
     /**
-     * {@code switchToConfig} of a player in custody of an entered transfer: like a disconnect,
-     * the complete body waits until the transfer's metadata tail has drained (vanilla finishes
-     * the whole portal transfer inside the player's tick, before any command can reconfigure
-     * the player), and then runs on Main in acceptance order with the deferred disconnects.
+     * Defers {@code switchToConfig} behind an entered transfer's metadata tail, in acceptance order with disconnects.
      */
     static boolean deferReconfiguration(ServerGamePacketListenerImpl listener, Runnable reconfiguration) {
         return deferListenerExit(listener, reconfiguration, true);
@@ -334,24 +310,14 @@ public final class NetherPortalPlayerAccess {
 
     /** True while a disconnect of {@code listener} waits in its entered Nether transfer. */
     static boolean disconnectDeferred(ServerGamePacketListenerImpl listener) {
-        if (!(listener instanceof AsyncIslandListenerAccess access)) return false;
-        var state = access.fabrolia$asyncIslandPlayerState();
-        if (state == null) return false;
-        PlayerReservation token;
-        synchronized (state) { token = state.netherReservation; }
+        PlayerReservation token = playerReservation(listener);
         if (token == null) return false;
-        synchronized (token.reservation) {
-            return token.reservation.disconnectAccepted(listener);
-        }
+        synchronized (token.reservation) { return token.reservation.disconnectAccepted(listener); }
     }
 
     private static boolean deferListenerExit(ServerGamePacketListenerImpl listener, Runnable body,
                                              boolean reconfiguration) {
-        if (!(listener instanceof AsyncIslandListenerAccess access)) return false;
-        var state = access.fabrolia$asyncIslandPlayerState();
-        if (state == null) return false;
-        PlayerReservation token;
-        synchronized (state) { token = state.netherReservation; }
+        PlayerReservation token = playerReservation(listener);
         if (token == null) return false;
         synchronized (token.reservation) {
             if (token.listener != listener || token.player != listener.player) {
@@ -361,6 +327,13 @@ public final class NetherPortalPlayerAccess {
             }
             return token.reservation.acceptListenerExit(listener, body, reconfiguration);
         }
+    }
+
+    private static PlayerReservation playerReservation(ServerGamePacketListenerImpl listener) {
+        if (!(listener instanceof AsyncIslandListenerAccess access)) return null;
+        var state = access.fabrolia$asyncIslandPlayerState();
+        if (state == null) return null;
+        synchronized (state) { return state.netherReservation; }
     }
 
     public static void forgetCamera(ServerPlayer player) {
@@ -388,11 +361,7 @@ public final class NetherPortalPlayerAccess {
         synchronized (CAMERAS) { return CAMERAS.containsKey(player); }
     }
 
-    /**
-     * True when a spectator in {@code entity}'s level has a published camera link
-     * on it. Camera changes publish under the Main fence, so the answer is stable
-     * for the rest of a running island unit.
-     */
+    /** True when a spectator in {@code entity}'s level has a published camera link on it. */
     public static boolean isPublishedCameraTarget(Entity entity) {
         synchronized (CAMERAS) {
             for (CameraLink link : CAMERAS.values()) {
@@ -418,9 +387,8 @@ public final class NetherPortalPlayerAccess {
         IdentityHashMap<Entity, Boolean> component = new IdentityHashMap<>();
         collectRideComponent(root, component);
         ArrayList<SourceReference> references = new ArrayList<>(component.size());
-        for (Entity entity : component.keySet()) {
+        for (Entity entity : component.keySet())
             references.add(new SourceReference(entity, (ServerLevel) entity.level()));
-        }
         return List.copyOf(references);
     }
 
@@ -430,12 +398,8 @@ public final class NetherPortalPlayerAccess {
         for (Entity passenger : entity.getPassengers()) collectRideComponent(passenger, component);
     }
 
-    /**
-     * Runs inside the existing exact lifecycle lease, never around an ordinary tick.
-     * Keep admission closed across nested dismount/tracking/camera publications, then
-     * publish each saved player even when vanilla detached it from the named roots.
-     */
-    public static <T> T withRidePublication(Entity[] roots, java.util.function.Supplier<T> body) {
+    /** Keeps admission closed across nested ride/camera mutations, then republishes each saved player. */
+    public static <T> T withRidePublication(Entity[] roots, Supplier<T> body) {
         IdentityHashMap<Entity, Boolean> component = new IdentityHashMap<>();
         for (Entity root : roots) collectRideComponent(root, component);
         ArrayList<ServerPlayer> players = new ArrayList<>();
@@ -541,24 +505,14 @@ public final class NetherPortalPlayerAccess {
         return current.deferMetadata(operation);
     }
 
-    /**
-     * Capture a ChunkMap status change (leave or join a map) of {@code player} like
-     * {@link #deferMetadata}, and mark the player: its later section moves in the same body must
-     * follow the status change into the ordered tail ({@link #deferPlayerMove}).
-     */
+    /** Defers a player's ChunkMap status change and marks the player so later section moves follow it into the tail. */
     public static boolean deferPlayerStatus(ServerPlayer player, Runnable operation) {
         Reservation current = CURRENT.get();
         if (current == null || current.metadata || current.inline) return false;
         return current.deferPlayerStatus(player, operation);
     }
 
-    /**
-     * Capture a ChunkMap section move of {@code player} only behind a status change of the same
-     * player already waiting in this transfer's tail. A move made before any such change (a
-     * dismount on the source side, ahead of the dimension change) still sees the map membership
-     * vanilla sees at that point and runs inline, at its vanilla position; replayed on Main after
-     * the worker's teleport it would read the destination position against the source map.
-     */
+    /** Defers a player's ChunkMap section move only if a status change for that player is already in this tail. */
     public static boolean deferPlayerMove(ServerPlayer player, Runnable operation) {
         Reservation current = CURRENT.get();
         if (current == null || current.metadata || current.inline) return false;
@@ -574,14 +528,12 @@ public final class NetherPortalPlayerAccess {
         ArrayList<ServerPlayer> captured = new ArrayList<>(Math.min(sourceSnapshot.size(), current.players.size()));
         for (ServerPlayer player : sourceSnapshot) {
             if (!current.tree.containsKey(player)) continue;
-            if (!NetherPortalTransfers.owns(player)) {
+            if (!NetherPortalTransfers.owns(player))
                 throw new IllegalStateException("Nether spectator candidate lost its exact player claim");
-            }
             captured.add(player);
         }
         return List.copyOf(captured);
     }
-
 
     static final class PlayerReservation {
         final Reservation reservation;
@@ -606,9 +558,8 @@ public final class NetherPortalPlayerAccess {
         void validateIdentity() {
             if (player.connection != listener || listener.player != player
                     || ((AsyncIslandListenerAccess) listener).fabrolia$asyncIslandPlayerState() != state
-                    || state.listenerGate != null && state.listenerGate != listener) {
+                    || state.listenerGate != null && state.listenerGate != listener)
                 throw new IllegalStateException("Nether reservation crossed player/listener identity");
-            }
         }
 
         boolean ready() {
@@ -643,7 +594,7 @@ public final class NetherPortalPlayerAccess {
         private boolean publicationClosed;
         private ArrayList<ArrivalPublication> arrivalPublications;
         private final IdentityHashMap<ServerGamePacketListenerImpl, DeferredDisconnect> disconnects = new IdentityHashMap<>();
-        /** Deferred {@code switchToConfig} bodies; delivered with the disconnects, in {@link #disconnectOrder}. */
+        /** Deferred {@code switchToConfig} bodies; delivered with disconnects in {@link #disconnectOrder}. */
         private final IdentityHashMap<ServerGamePacketListenerImpl, DeferredDisconnect> reconfigurations = new IdentityHashMap<>();
         private final ArrayList<DeferredDisconnect> disconnectOrder = new ArrayList<>();
         private ServerGamePacketListenerImpl deliveringDisconnect;
@@ -678,9 +629,7 @@ public final class NetherPortalPlayerAccess {
                     if (link.level == root.level() && tree.containsKey(link.target)) {
                         if (CAMERA_MUTATIONS.containsKey(entry.getKey())) return false;
                         if (tree.put(entry.getKey(), Boolean.TRUE) == null) added = true;
-                        for (SourceReference reference : link.rideComponent) {
-                            custody.put(reference.entity, reference);
-                        }
+                        for (SourceReference reference : link.rideComponent) custody.put(reference.entity, reference);
                     }
                 }
             } while (added);
@@ -697,15 +646,11 @@ public final class NetherPortalPlayerAccess {
             return true;
         }
 
-        /**
-         * Waypoint untracking happens in the source removal, before any arrival
-         * exists, so the mode is decided on the source tree. The copy inherits
-         * the attribute, so this equals the arrival-side answer.
-         */
+        /** Waypoint untracking happens on source removal, and copies inherit the attribute. */
         private boolean transmitsWaypoint() {
             for (Entity entity : custody.keySet()) {
-                if (entity instanceof net.minecraft.world.waypoints.WaypointTransmitter transmitter
-                        && transmitter.isTransmittingWaypoint()) return true;
+                if (entity instanceof WaypointTransmitter transmitter && transmitter.isTransmittingWaypoint())
+                    return true;
             }
             return false;
         }
@@ -721,14 +666,11 @@ public final class NetherPortalPlayerAccess {
             return sourceLocations;
         }
 
-        public boolean isTeleportCandidate(Entity entity) {
-            return tree.containsKey(entity);
-        }
+        public boolean isTeleportCandidate(Entity entity) { return tree.containsKey(entity); }
 
         private void collect(Entity entity) {
-            if (tree.put(entity, Boolean.TRUE) != null) {
+            if (tree.put(entity, Boolean.TRUE) != null)
                 throw new IllegalStateException("Nether passenger tree contains a cycle");
-            }
             custody.put(entity, new SourceReference(entity, (ServerLevel) entity.level()));
             for (Entity passenger : entity.getPassengers()) collect(passenger);
         }
@@ -741,7 +683,7 @@ public final class NetherPortalPlayerAccess {
             return true;
         }
 
-        /** Whether a player of this reservation still waits for its own turn on Main ({@code PlayerReservation.ready}). */
+        /** Whether a player of this reservation still waits for its turn on Main. */
         public synchronized boolean waitsForPlayers() {
             for (PlayerReservation player : players) if (!player.ready()) return true;
             return false;
@@ -753,27 +695,22 @@ public final class NetherPortalPlayerAccess {
         }
 
         public synchronized boolean reserveExecution() {
-            if (executionReserved || entered) {
+            if (executionReserved || entered)
                 throw new IllegalStateException("Nether player execution custody reserved twice");
-            }
             if (!ready()) return false;
             if (CURRENT.get() != null
                     || NetherPortalTransfers.currentTransfer() != request
-                    || !NetherPortalTransfers.owns(root)) {
+                    || !NetherPortalTransfers.owns(root))
                 throw new IllegalStateException("Nether player entry lacks exact transfer authority");
-            }
             for (Entity entity : custody.keySet()) {
-                if (!NetherPortalTransfers.owns(entity)) {
+                if (!NetherPortalTransfers.owns(entity))
                     throw new IllegalStateException("Nether passenger is outside core claims");
-                }
             }
             for (PlayerReservation token : players) {
                 synchronized (token.state) {
                     token.validateIdentity();
                     if (((PlayerTickPhaseStamp) token.player).fabrolia$playerLifecycleEpoch() != token.lifecycle
-                            || token.player.hasDisconnected() || token.player.isRemoved()) {
-                        return false;
-                    }
+                            || token.player.hasDisconnected() || token.player.isRemoved()) return false;
                     if (!AsyncIslandPlayerTicks.closeNetherSourceOwnerLocked(token)) return false;
                 }
             }
@@ -798,9 +735,8 @@ public final class NetherPortalPlayerAccess {
             synchronized (this) {
                 if (!executionReserved || entered || canceled || terminal
                         || CURRENT.get() != null
-                        || NetherPortalTransfers.currentTransfer() != request) {
+                        || NetherPortalTransfers.currentTransfer() != request)
                     throw new IllegalStateException("Nether body lost its reserved player execution custody");
-                }
                 Scope scope = new Scope(this);
                 try {
                     CURRENT.set(this);
@@ -812,15 +748,13 @@ public final class NetherPortalPlayerAccess {
                     CURRENT.remove();
                 }
             }
-            // Entry has not published an arrival; keep cleanup outside the monitor regardless.
             cancel(winner);
             return FailStops.<Scope, RuntimeException>rethrowValue(winner);
         }
 
         private void requireWorker() {
-            if (!active || metadata || NetherPortalTransfers.currentTransfer() != request) {
+            if (!active || metadata || NetherPortalTransfers.currentTransfer() != request)
                 throw new IllegalStateException("Nether metadata escaped its exact worker body");
-            }
             RegionScheduler.throwWorkerFailureIfAny();
         }
 
@@ -869,20 +803,14 @@ public final class NetherPortalPlayerAccess {
         public void complete(Runnable releaseSourceReservations) {
             Throwable winner;
             synchronized (this) {
-                if (!entered || active || queued || terminal) {
+                if (!entered || active || queued || terminal)
                     throw new IllegalStateException("Nether player completion outside closed worker body");
-                }
                 releaseSource = Objects.requireNonNull(releaseSourceReservations);
                 try {
-                    // Inline reservations defer nothing and finish here, still
-                    // under the cohort claims (SOURCES cleared before either
-                    // island is released). A tail reservation whose body
-                    // captured nothing (no teleport happened) finishes the same
-                    // way; one with arrivals or builders settles on Main.
-                    if (inline && !(outbox.isEmpty() && metadataArrivals.isEmpty())) {
-                        throw new IllegalStateException(
-                                "inline Nether reservation captured deferred metadata");
-                    }
+                    // Inline reservations (and tail reservations with no players or captured metadata) finish under
+                    // claims.
+                    if (inline && !(outbox.isEmpty() && metadataArrivals.isEmpty()))
+                        throw new IllegalStateException("inline Nether reservation captured deferred metadata");
                     if (players.isEmpty() && outbox.isEmpty() && metadataArrivals.isEmpty()) {
                         RegionScheduler.runSuccessBodyIfHealthy(() -> {
                             finish();
@@ -904,9 +832,8 @@ public final class NetherPortalPlayerAccess {
         private boolean runMetadata() {
             synchronized (this) {
                 if (terminal) return true;
-                if (active || !queued || CURRENT.get() != null) {
+                if (active || !queued || CURRENT.get() != null)
                     throw new IllegalStateException("Nether metadata tail entered twice");
-                }
                 active = true;
                 metadata = true;
             }
@@ -915,23 +842,21 @@ public final class NetherPortalPlayerAccess {
             try {
                 RegionScheduler.runSuccessBodyIfHealthy(() -> {
                     metadataCompleted = NetherPortalTransfers.tryRunPlayerMetadata(request, () -> {
-                    try {
-                        CURRENT.set(this);
-                        for (PlayerReservation token : players) {
-                            synchronized (token.state) {
-                                token.validateIdentity();
-                                if (AsyncIslandPlayerTicks.netherTerminalLocked(token)) {
-                                    throw new IllegalStateException("Nether entered player terminalized before its metadata tail");
-                                }
-                                if (token.state.netherReservation != token || !token.ready()) {
-                                    throw new IllegalStateException("Nether metadata lost listener exclusion");
+                        try {
+                            CURRENT.set(this);
+                            for (PlayerReservation token : players) {
+                                synchronized (token.state) {
+                                    token.validateIdentity();
+                                    if (AsyncIslandPlayerTicks.netherTerminalLocked(token))
+                                        throw new IllegalStateException("Nether entered player terminalized before its metadata tail");
+                                    if (token.state.netherReservation != token || !token.ready())
+                                        throw new IllegalStateException("Nether metadata lost listener exclusion");
                                 }
                             }
+                            drainOutbox();
+                        } finally {
+                            CURRENT.remove();
                         }
-                        drainOutbox();
-                    } finally {
-                        CURRENT.remove();
-                    }
                     });
                     if (metadataCompleted) completeMetadata();
                 });
@@ -958,8 +883,7 @@ public final class NetherPortalPlayerAccess {
                 if (canceled || failure != null) return;
                 finish();
             }
-            // The transfer teleported these players outside their tick; each listener's next tick
-            // owes the teleport's resend, and a departure must not precede it.
+            // Teleported outside their tick: each listener's next tick owes the resend before any departure.
             for (PlayerReservation token : players) ReconfigurationDeparture.noteTickOwed(token.listener);
             deliverDisconnects();
             RegionScheduler.runSuccessBodyIfHealthy(() -> {
@@ -993,11 +917,11 @@ public final class NetherPortalPlayerAccess {
                         RegionScheduler.runSuccessBodyIfHealthy(publication::publish);
                     return null;
                 } catch (Throwable publicationFailure) {
-                    // Select W before releasing even the offer-then-throw task's token.
+                    // Select winner before releasing even an offer-then-throw task's token.
                     problem = RegionScheduler.publishFatalAndSelectWinner(publicationFailure);
                 }
             }
-            // Also cancel already-offered members: a failing offer can retain its TickTask.
+            // Cancel already-offered members too: a failing offer can retain its TickTask.
             for (ArrivalPublication publication : publications) {
                 try {
                     publication.cancel();
@@ -1062,7 +986,7 @@ public final class NetherPortalPlayerAccess {
                     METADATA.remove(this);
                 }
             }
-            // Even a failed terminal tail must release the list it has not dispatched.
+            // Even a failed terminal tail must release any undispatched arrival publications.
             Throwable publicationFailure = settleArrivalPublications(false, cleanupFailure);
             if (publishDisconnect && publicationFailure == null) {
                 try {
@@ -1077,15 +1001,13 @@ public final class NetherPortalPlayerAccess {
                 FailStops.<Void, RuntimeException>rethrowValue(publicationFailure);
         }
 
-
-        /** The already-accepted disconnect keeps its listener marker until its real Main body closes. */
+        /** Already-accepted disconnect keeps its listener marker until its real Main body closes. */
         @Override
         public void run() {
             synchronized (this) {
                 if (terminal) return;
-                if (!cancellationQueued || active || entered) {
+                if (!cancellationQueued || active || entered)
                     throw new IllegalStateException("Nether canceled disconnect lost its exact custody");
-                }
                 active = true;
             }
             Throwable problem = null;
@@ -1110,20 +1032,13 @@ public final class NetherPortalPlayerAccess {
         }
 
         /**
-         * Caller holds this monitor. Accepts a listener's disconnect or reconfiguration body for
-         * delivery after the metadata tail, or returns false when it must run now: the
-         * reservation is terminal or not yet entered, or this exact listener's deferred body is
-         * being delivered (its re-entry). A second body of the same kind fails loud: a second
-         * reconfiguration request is dropped before it ({@code ReconfigurationDeparture.admit}), and a
-         * listener disconnects once.
+         * Caller holds this monitor. Defers disconnect/reconfiguration behind the tail, or returns false to run now.
          */
         boolean acceptListenerExit(ServerGamePacketListenerImpl listener, Runnable body,
                                    boolean reconfiguration) {
-            if (!Thread.holdsLock(this)) {
+            if (!Thread.holdsLock(this))
                 throw new IllegalStateException("Nether listener exit accepted without its reservation monitor");
-            }
-            if (terminal || !entered && !executionReserved
-                    || deliveringDisconnect == listener) return false;
+            if (terminal || !entered && !executionReserved || deliveringDisconnect == listener) return false;
             DeferredDisconnect deferred = new DeferredDisconnect(listener, body);
             var accepted = reconfiguration ? reconfigurations : disconnects;
             if (accepted.putIfAbsent(listener, deferred) != null) {
@@ -1136,9 +1051,7 @@ public final class NetherPortalPlayerAccess {
         }
 
         /** Caller holds this monitor. */
-        boolean disconnectAccepted(ServerGamePacketListenerImpl listener) {
-            return disconnects.containsKey(listener);
-        }
+        boolean disconnectAccepted(ServerGamePacketListenerImpl listener) { return disconnects.containsKey(listener); }
 
         private void deliverDisconnects() {
             for (int index = 0;; index++) {
@@ -1149,11 +1062,9 @@ public final class NetherPortalPlayerAccess {
                     deliveringDisconnect = disconnect.listener;
                 }
                 try {
-                    // Behind a departure delivered earlier and parked for a listener tick, a later
-                    // exit of the same listener waits too (acceptance order).
-                    if (!ReconfigurationDeparture.parkBehind(disconnect.listener, disconnect.body)) {
+                    // A later exit of the same listener waits behind an earlier parked departure.
+                    if (!ReconfigurationDeparture.parkBehind(disconnect.listener, disconnect.body))
                         RegionScheduler.runSuccessBodyIfHealthy(disconnect.body);
-                    }
                 } finally {
                     synchronized (this) { deliveringDisconnect = null; }
                 }
@@ -1218,9 +1129,8 @@ public final class NetherPortalPlayerAccess {
         @Override
         public void close() {
             Reservation current = reservation;
-            if (current == null || CURRENT.get() != current) {
+            if (current == null || CURRENT.get() != current)
                 throw new IllegalStateException("Nether player scope closed outside its owner");
-            }
             boolean cancelNow;
             Throwable failure;
             synchronized (current) {

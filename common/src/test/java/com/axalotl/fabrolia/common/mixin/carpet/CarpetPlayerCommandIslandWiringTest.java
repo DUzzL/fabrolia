@@ -19,20 +19,11 @@ import java.util.zip.ZipFile;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
-import static com.axalotl.fabrolia.common.testsupport.TestAsm.assertField;
 import static com.axalotl.fabrolia.common.testsupport.TestAsm.callCount;
-import static com.axalotl.fabrolia.common.testsupport.TestAsm.callIndexAfter;
-import static com.axalotl.fabrolia.common.testsupport.TestAsm.fieldCount;
-import static com.axalotl.fabrolia.common.testsupport.TestAsm.fieldIndex;
 import static com.axalotl.fabrolia.common.testsupport.TestAsm.hasAnnotation;
-import static com.axalotl.fabrolia.common.testsupport.TestAsm.lastCallIndex;
-import static com.axalotl.fabrolia.common.testsupport.TestAsm.lastFieldIndex;
 import static com.axalotl.fabrolia.common.testsupport.TestAsm.method;
-import static com.axalotl.fabrolia.common.testsupport.TestAsm.opcodeCount;
-import static com.axalotl.fabrolia.common.testsupport.TestAsm.opcodeIndex;
 import static com.axalotl.fabrolia.common.testsupport.TestAsm.readClass;
 import static com.axalotl.fabrolia.common.testsupport.TestAsm.readJarClass;
-import static com.axalotl.fabrolia.common.testsupport.TestAsm.typeCount;
 import static com.axalotl.fabrolia.common.testsupport.TestAsm.uniqueMethod;
 
 /** Exact-version structural proof for the Carpet A5 command adapter. */

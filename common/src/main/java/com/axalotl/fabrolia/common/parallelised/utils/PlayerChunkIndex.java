@@ -13,28 +13,26 @@ import net.minecraft.world.entity.ai.targeting.TargetingConditions;
 import org.jetbrains.annotations.Nullable;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Predicate;
 
 /**
  * Immutable per-generation player census and chunk buckets for producer preflight.
- *
- * <p>Rebuilt under real global ownership, then read-only. Buckets describe the
- * captured positions, not current membership or a bound on arbitrary native
- * callbacks. Admission also validates the live census, current positions and
- * actual target claims. Runtime queries retain native live-list traversal.
+ * Rebuilt under global ownership, then read-only; buckets reflect captured positions
+ * while predicates and distances read live player state.
  */
 public final class PlayerChunkIndex {
 
     private static final ConcurrentHashMap<ServerLevel, PlayerChunkIndex> BY_LEVEL =
             new ConcurrentHashMap<>();
 
-    /** Level-unload teardown (audit #9). */
     public static void onLevelUnload(ServerLevel level) {
         BY_LEVEL.remove(level);
     }
-    /** Probe margin over the query radius: covers intra-tick drift. */
+
+    /** Probe margin over the query radius for intra-tick drift. */
     private static final double MARGIN = 16.0;
 
     private final Long2ObjectOpenHashMap<ArrayList<ServerPlayer>> buckets =
@@ -42,24 +40,14 @@ public final class PlayerChunkIndex {
     private final Reference2IntOpenHashMap<ServerPlayer> ordinals =
             new Reference2IntOpenHashMap<>(64);
     private List<ServerPlayer> players = List.of();
-    /**
-     * Worker-context-free W-clock heartbeat of the snapshot. {@code ServerLevel#getGameTime()}
-     * is deliberately not used here: island workers observe their owner-local L
-     * clock through Fabrolia's redirect, while Main builds the snapshot on wall
-     * time W.  Comparing W with L made the index permanently unusable on every
-     * autonomous island and silently restored the O(players) vanilla scan.
-     */
+    /** Wall-clock tick of this snapshot; getGameTime() returns an island-local clock on workers. */
     private long builtAtWallTime = Long.MIN_VALUE;
 
     private PlayerChunkIndex() {
         ordinals.defaultReturnValue(Integer.MAX_VALUE);
     }
 
-    /**
-     * Main samples players under its global grant and publishes a complete,
-     * immutable structural generation. Existing readers retain that generation;
-     * predicates and distances still observe current native player state.
-     */
+    /** Rebuilds the immutable structural snapshot on Main under global ownership. */
     public static void rebuild(ServerLevel level) {
         PlayerChunkIndex idx = new PlayerChunkIndex();
         List<ServerPlayer> roster = level.players();
@@ -69,7 +57,7 @@ public final class PlayerChunkIndex {
             // A foreign list may pin its generation only when obtaining the iterator.
             ArrayList<ServerPlayer> copy = new ArrayList<>();
             for (ServerPlayer p : roster) copy.add(p);
-            idx.players = java.util.Collections.unmodifiableList(copy);
+            idx.players = Collections.unmodifiableList(copy);
         }
         for (int ordinal = 0; ordinal < idx.players.size(); ordinal++) {
             ServerPlayer p = idx.players.get(ordinal);
@@ -84,11 +72,6 @@ public final class PlayerChunkIndex {
         }
         idx.builtAtWallTime = IslandClock.wallTime(level);
         BY_LEVEL.put(level, idx);
-    }
-
-    /** Immutable membership and order only; player state is live. */
-    public List<ServerPlayer> census() {
-        return players;
     }
 
     private boolean currentRoster(ServerLevel level) {
@@ -113,24 +96,21 @@ public final class PlayerChunkIndex {
     }
 
     /**
-     * Players whose tick-start bucket lies within {@code radius + MARGIN} of
-     * (x, z). Each result has an independent structural lifetime: predicates
-     * and targeting callbacks may re-enter player queries on the same thread.
+     * Players whose tick-start bucket lies within {@code radius + MARGIN} of (x, z).
+     * Returns a fresh list because predicates may re-enter player queries on this thread.
      */
     public List<ServerPlayer> candidates(double x, double z, double radius) {
         double r = radius + MARGIN;
         double minX = x - r, maxX = x + r;
         double minZ = z - r, maxZ = z + r;
-        // Mth.floor narrows to int and can wrap at the negative saturation
-        // boundary. Unrepresentable/NaN bounds must not prune a valid player.
+        // Mth.floor saturates at int bounds; unrepresentable/NaN bounds must not prune a player.
         if (!(minX >= Integer.MIN_VALUE && maxX < Integer.MAX_VALUE
                 && minZ >= Integer.MIN_VALUE && maxZ < Integer.MAX_VALUE)) return players;
         int cx0 = Mth.floor(minX) >> 4;
         int cx1 = Mth.floor(maxX) >> 4;
         int cz0 = Mth.floor(minZ) >> 4;
         int cz1 = Mth.floor(maxZ) >> 4;
-        // Never enumerate more empty buckets than there are occupied buckets.
-        // Huge/infinite radii therefore cost O(players), not O(radius squared).
+        // Never probe more buckets than exist, keeping huge radii O(players).
         long width = (long) cx1 - cx0 + 1;
         long height = (long) cz1 - cz0 + 1;
         if (width <= 0 || height <= 0) return players;

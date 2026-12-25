@@ -9,16 +9,11 @@ import java.util.concurrent.atomic.AtomicReferenceArray;
 import java.util.function.BiFunction;
 
 /**
- * The original raw-key CHM is authoritative, including its values encounter
- * order for sender distance ties. The fixed lookup caches identities (or
- * absence), not delivery state. It holds at most one result per 32x32 torus
- * slot; nearby chunks get distinct slots even along an x/z hash diagonal.
- *
- * <p>Every map mutation invalidates its slot before it enters the CHM and
- * keeps it uncacheable until all overlapping writers have left. Readers that
- * see an active writer use the CHM without taking a lock or retrying. A miss
- * can only memoize against the exact empty slot it witnessed before its map
- * read; a finished write group is never reopened or reinstalled.</p>
+ * Authoritative raw-key CHM (preserving values encounter order for distance ties) with a 32x32
+ * torus slot cache of identities/absence. Mutations invalidate their slot via a WriteGroup before
+ * entering the CHM and keep it uncacheable until all overlapping writers leave; readers seeing an
+ * active writer fall back to the CHM without locking. A miss memoizes only against the empty slot
+ * witnessed before its map read, and finished write groups are never reopened.
  */
 final class ChunkDeliveryRecords<R> {
     private static final int SIDE_BITS = 5;
@@ -43,8 +38,7 @@ final class ChunkDeliveryRecords<R> {
         int index = slot(key);
         Slot<R> seen = lookup.get(index);
         if (seen instanceof Cached<R> cached) {
-            // Leave a different chunk's memo alone. A wide scan must not
-            // allocate a new memo at every congruent coordinate it visits.
+            // Do not overwrite another chunk's memo during a wide scan.
             return cached.key == key ? cached.value : records.get(key);
         }
         boolean cacheable = seen == null || ((WriteGroup<R>) seen).writers == 0;
@@ -70,14 +64,12 @@ final class ChunkDeliveryRecords<R> {
             for (; entered < SLOT_COUNT; entered++) beginWrite(entered);
             records.clear();
         } finally {
-            // Our writer is still counted, so these slot identities cannot
-            // change before we leave them, even if compute overlaps clear.
+            // Our writer count stays > 0, so these slot identities cannot change before we leave.
             while (entered > 0) ((WriteGroup<R>) lookup.get(--entered)).endWrite();
         }
     }
 
     Collection<R> values() { return values; }
-    boolean containsKey(long key) { return records.containsKey(key); }
     boolean isEmpty() { return records.isEmpty(); }
     int size() { return records.size(); }
 

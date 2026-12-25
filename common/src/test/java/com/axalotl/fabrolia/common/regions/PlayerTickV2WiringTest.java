@@ -43,24 +43,19 @@ import static com.axalotl.fabrolia.common.testsupport.TestAsm.assertMixinTarget;
 import static com.axalotl.fabrolia.common.testsupport.TestAsm.atAnnotation;
 import static com.axalotl.fabrolia.common.testsupport.TestAsm.callCount;
 import static com.axalotl.fabrolia.common.testsupport.TestAsm.callIndex;
-import static com.axalotl.fabrolia.common.testsupport.TestAsm.callIndexAfter;
 import static com.axalotl.fabrolia.common.testsupport.TestAsm.callIndexByName;
 import static com.axalotl.fabrolia.common.testsupport.TestAsm.callIndices;
 import static com.axalotl.fabrolia.common.testsupport.TestAsm.covers;
-import static com.axalotl.fabrolia.common.testsupport.TestAsm.coversAny;
 import static com.axalotl.fabrolia.common.testsupport.TestAsm.fieldCount;
 import static com.axalotl.fabrolia.common.testsupport.TestAsm.fieldIndex;
 import static com.axalotl.fabrolia.common.testsupport.TestAsm.hasCall;
-import static com.axalotl.fabrolia.common.testsupport.TestAsm.instructionIndex;
 import static com.axalotl.fabrolia.common.testsupport.TestAsm.lastCallIndex;
 import static com.axalotl.fabrolia.common.testsupport.TestAsm.lastFieldIndex;
 import static com.axalotl.fabrolia.common.testsupport.TestAsm.lastOpcodeIndex;
 import static com.axalotl.fabrolia.common.testsupport.TestAsm.method;
 import static com.axalotl.fabrolia.common.testsupport.TestAsm.opcodeCount;
 import static com.axalotl.fabrolia.common.testsupport.TestAsm.opcodeIndex;
-import static com.axalotl.fabrolia.common.testsupport.TestAsm.opcodeIndexAfter;
 import static com.axalotl.fabrolia.common.testsupport.TestAsm.readClass;
-import static com.axalotl.fabrolia.common.testsupport.TestAsm.typeCount;
 
 class PlayerTickV2WiringTest {
 
@@ -543,9 +538,6 @@ class PlayerTickV2WiringTest {
                                 + "Lcom/axalotl/fabrolia/common/regions/EpochDomain;J)Z"),
                 internal(RegionWorkerPool.class), "offerReady");
         assertGenerationLockedPublication(method(pool, "enqueueRegionTask",
-                        "(Lcom/axalotl/fabrolia/common/regions/Region;Ljava/lang/Runnable;)Z"),
-                internal(RegionWorkerPool.class), "reserveExternalTaskLocked");
-        assertGenerationLockedPublication(method(pool, "enqueueHelpTask",
                         "(Lcom/axalotl/fabrolia/common/regions/Region;Ljava/lang/Runnable;)Z"),
                 internal(RegionWorkerPool.class), "reserveExternalTaskLocked");
 

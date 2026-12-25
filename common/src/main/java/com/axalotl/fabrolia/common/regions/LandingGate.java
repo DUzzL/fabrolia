@@ -11,71 +11,40 @@ import java.util.concurrent.atomic.LongAdder;
 import java.util.concurrent.locks.LockSupport;
 
 /**
- * Write landing (order IDs only): Main's writes land on a common grid boundary of all islands.
+ * Lands Main's writes on a common grid boundary across all paced islands (order IDs only).
  *
- * <p>A write lands at boundary {@code B} when every island has completed all units with a deadline
- * before {@code B} and no island has started a unit with a deadline at or after it. Main sets the
- * ceiling to {@code B}: due units at or beyond the ceiling do not start, units below it are pulled
- * forward. A tick without a write has no ceiling, so no island waits in it.
+ * <p>A write lands at boundary {@code B} when every island has finished all units before {@code B}
+ * and none has started at or after {@code B}. Main publishes a ceiling at {@code B} to hold units
+ * at/after {@code B} and optionally pull units below {@code B} forward.
  *
- * <p>The waits this adds to requirement (c), each bounded, counted, and on timeout the FIX8
- * behaviour (the write lands for that island as before):
+ * <p>Bounded waits (on timeout, falls back to plain fence semantics):
  * <ul>
- *   <li>W1, head hold: a Main-resident scheduled function is due in Main's next tick; islands whose
- *       deadline is at or after that tick's boundary wait until its timer queue has run.</li>
- *   <li>W2, landing sync: Main waits at most {@link #SYNC_NANOS} until every island completed its
- *       units below the boundary, then takes the plain fence. An overloaded island that cannot get
- *       there in this time is not waited for ({@link #cannotCatchUp}).</li>
- *   <li>W3, hold during a landing: an island whose deadline passed the boundary while Main lands.</li>
- *   <li>W4, detector sample hold: an island that ticks a daylight detector waits at the boundary of
- *       Main's tick with world time divisible by 20 until its own level published that tick's
- *       sample.</li>
- *   <li>P, pulled start: during a landing whose boundary lies ahead, a unit below it starts at once
- *       and keeps its deadline.</li>
+ *   <li>W1 (head hold): holds islands at a tick boundary while a due Main-resident scheduled
+ *       function or {@code #tick} function root has not finished for that tick.</li>
+ *   <li>W2 (landing sync): Main waits up to {@link #SYNC_NANOS} for islands below the boundary
+ *       (skipped for overloaded islands via {@link #cannotCatchUp} and for {@code #tick} roots).</li>
+ *   <li>W3 (active landing hold): holds islands at/past the boundary while Main lands.</li>
+ *   <li>W4 (detector sample hold): holds detector islands at world-time % 20 boundaries until their
+ *       level publishes that tick's sample.</li>
  * </ul>
- * W1, W3 and W4 are paid from one per-island budget: at most {@link #HOLD_CAP_NANOS} at a stretch,
- * refilled at a tenth of real time. Time in which an all-island fence holds the island is not
- * charged; the fence holds it anyway. A unit whose budget runs out starts; its write then lands as
- * in FIX8 and the next landing takes a fresh boundary.
- *
- * <p>FIX11 c2 (B): the Main-resident {@code #tick} function roots are head writes too. Vanilla runs
- * {@code ServerFunctionManager.tick} before any level ticks, so in tick T every {@code #tick}
- * function runs before every block tick of T. While such roots exist, the look-ahead ceiling of
- * the next tick is armed every tick (W1), their fence or command-state window lands at the
- * boundary of the tick Main executes, and the ceiling moves on as soon as the function tick ended
- * (or after the timer queue, when a Main-resident scheduled function is due in the same tick).
- * Main does not sync-wait for islands in these landings (no W2): an island still running its unit
- * below the boundary is waited for by the fence's or window's claims, and an island that lags
- * runs on its own timeline.
- *
- * <p>Ticks, not times, say where an island on Main's clock stands. When Main moves its schedule (a late
- * server skips ticks, a paused game goes on), the deadlines given out after it lie far beyond a ceiling
- * raised before it, although nothing ran in between: such an island seemed complete, so Main's writes
- * landed ticks early in it, and it waited out W1 for writes it had long received.
- *
- * <p>Not landed (plain fences as before): single-island Main claims, Main-lane packets, autosave,
- * topology, routed command blocks and player lifecycle fences.
+ * W1 and W4 share a per-island hold budget of {@link #HOLD_CAP_NANOS} refilling at 1/10 real time
+ * (all-island fence time excluded); W3 has an independent per-landing cap of {@link #HOLD_CAP_NANOS}.
+ * Single-island claims, Main-lane packets, autosave, topology, routed command blocks, and player
+ * lifecycle fences do not land here.
  */
 public final class LandingGate {
     public static final boolean ENABLED = OrderIds.ENABLED
             && Boolean.parseBoolean(System.getProperty("fabrolia.landing", "true"));
-    /** Longest hold of an island at a stretch (fence time excluded), and the size of its budget. */
     static final long HOLD_CAP_NANOS = 100_000_000L;
-    /** Longest time Main waits for islands to complete below a boundary. */
     static final long SYNC_NANOS = 150_000_000L;
     static final long HOLD_RETRY_NANOS = 250_000L;
-    /** An island counts as holding a daylight detector this long after one ticked in it. */
     static final long DETECTOR_RECENT_NANOS = 2_000_000_000L;
-    /**
-     * Daylight detectors sample in the island unit of Main's tick with world time divisible by 20,
-     * with the inputs of that tick: detector islands wait for them (W4).
-     */
     static final boolean DETECTORS = ENABLED && OrderIds.slotDetectors();
     static final long OPEN = Long.MAX_VALUE;
     static final long NO_TICK = Long.MAX_VALUE;
-    /** For {@link #admit}: the unit of an island with a pace of its own, which only its deadline places. */
+    /** Sentinel for an island on its own pace (classified by deadline rather than Main tick). */
     static final long OWN_PACE = Long.MIN_VALUE;
-    /** {@link #admit}: the unit is neither due nor pulled. */
+    /** {@link #admit} return value when a unit is neither due nor pulled. */
     static final long NOT_DUE = Long.MIN_VALUE;
 
     public enum Kind { NONE, TAIL, HEAD }
@@ -90,26 +59,21 @@ public final class LandingGate {
     static final int PASSED = 2;
     static final int BLOCKED = 3;
 
-    /**
-     * What holds and what pulls, published as one object. Due units at or after {@code boundary},
-     * the start of {@code tick}, do not start; units with a deadline before {@code pull} (0 = no
-     * pull) start now. {@code landing}: Main is landing a write at this boundary right now.
-     */
+    /** Published hold/pull state: units at/after {@code boundary} wait; units before {@code pull} start early. */
     record Ceiling(long tick, long boundary, long pull, boolean landing) {
         static final Ceiling NONE = new Ceiling(NO_TICK, OPEN, 0L, false);
     }
 
-    /** Whether a unit lies at or after the start of a tick. */
     private static boolean reaches(long unit, long deadline, long tick, long boundary) {
         return unit == OWN_PACE ? deadline >= boundary : unit >= tick;
     }
 
-    /** W4: detector islands with a deadline at or after {@code boundary} wait for {@code tick}. */
+    /** W4: detector islands at/after {@code boundary} wait for {@code tick}. */
     record DetectorHold(long boundary, long tick) {
         static final DetectorHold NONE = new DetectorHold(OPEN, NO_TICK);
     }
 
-    /** Accumulated time of all-island fences; {@code openSince} != 0 while one is in force. */
+    /** Accumulated all-island fence time; {@code openSince != 0} while a fence or landed window is active. */
     record FenceClock(long closedNanos, long openSince) {
         static final FenceClock ZERO = new FenceClock(0L, 0L);
 
@@ -118,7 +82,7 @@ public final class LandingGate {
         }
     }
 
-    /** Per-island gate state. The plain fields are confined to the pacer daemon. */
+    /** Per-island gate state. Plain fields are confined to the pacer daemon. */
     public static final class Island {
         long budget = HOLD_CAP_NANOS;
         long budgetStamp;
@@ -129,19 +93,15 @@ public final class LandingGate {
         long holdFence0;
         long holdCharged;
         int holdReason;
-        /** Unfenced timestamp of the last unit admitted for this island, or {@link Long#MIN_VALUE}. */
         long lastStartUnfenced = Long.MIN_VALUE;
-        /** Deadline of the unit that passes after its budget ran out (FIX8 behaviour for it). */
         volatile long passDeadline;
-        /** Deadline of the unit the gate held; its completion keeps the deadline phase. */
         volatile long heldDeadline;
-        /** Deadline of the unit a landing pulled forward; its completion keeps the deadline phase. */
         volatile long pulledDeadline;
-        /** Deadline of the unit the pacer is admitting right now, 0 otherwise. */
+        /** Deadline currently being admitted by the pacer, or 0. */
         volatile long admitting;
-        /** Highest deadline of a unit the gate let start. */
+        /** Highest deadline admitted by the gate. */
         volatile long started;
-        /** Deadline of the last unit in which a daylight detector ticked, 0 = never. */
+        /** Deadline of the last unit that ticked a daylight detector, or 0. */
         volatile long detectorSeen;
 
         boolean keepsPhase(long deadline) {
@@ -149,10 +109,9 @@ public final class LandingGate {
         }
     }
 
-    /** Result of one scan of every paced island against a boundary. */
+    /** Classification totals from one scan of all paced islands against a boundary. */
     static final class Scan {
         int incomplete;
-        /** Those of the incomplete islands that no wait can complete. */
         int hopeless;
         int passed;
         int blocked;
@@ -174,36 +133,16 @@ public final class LandingGate {
         }
     }
 
-    /** What the gate needs from the server; replaced by a fake in unit tests. */
+    /** Server dependencies injected for unit testing. */
     interface Env {
         long nanoTime();
-
-        /** The first grid boundary after {@code instant}, or 0 without a wall grid. */
         long boundaryAfter(long instant);
-
-        /** The grid boundary at or before {@code instant}, or 0 without a wall grid. */
         long boundaryAtOrBefore(long instant);
-
-        /**
-         * Classify every paced island against {@code boundary}, the start of {@code tick};
-         * {@code fenced}: under the fence.
-         */
         void scan(long tick, long boundary, boolean fenced, Scan out);
-
-        /**
-         * One step of Main's landing wait: service Main, surface worker failures, park briefly. A
-         * routed body starts only before {@code limitNanos} (the end of the sync wait), so the wait
-         * ends at most one routed body past its bound (FIX11 26.4, item 5).
-         */
         void waitStep(long limitNanos);
-
         void wakePacer();
-
         boolean fenceWindowHeld();
-
         boolean inScheduledFunctionCallback();
-
-        /** Earliest trigger of a queued Main-resident function, or {@link #NO_TICK}. */
         long nextMainResidentTrigger();
     }
 
@@ -214,63 +153,43 @@ public final class LandingGate {
 
     private static volatile LandingGate active;
 
-    static LandingGate active() {
-        return active;
-    }
-
-    static void install(LandingGate gate) {
-        active = gate;
-    }
-
-    static void uninstall(LandingGate gate) {
-        if (active == gate) active = null;
-    }
+    static LandingGate active() { return active; }
+    static void install(LandingGate gate) { active = gate; }
+    static void uninstall(LandingGate gate) { if (active == gate) active = null; }
 
     private final Env env;
     private final long installedAt;
 
-    // ---- published to the pacer daemon and the scans
+    // Published to pacer daemon and scans.
     private volatile Ceiling ceiling = Ceiling.NONE;
     private volatile DetectorHold detector = DetectorHold.NONE;
     private volatile FenceClock fence = FenceClock.ZERO;
-    // The thread that ticks the server timer queue right now (physical Main), else null.
     private volatile Thread timerThread;
 
-    // ---- physical Main only
+    // Physical Main only.
     private Thread main;
     private Kind marked = Kind.NONE;
     private boolean landing;
     private boolean drainingRouted;
     private int fenceDepth;
-    // FIX11 c2 (review I1): a landed command-state window opened the fence clock; the window's end,
-    // or the fence that completes its landing, closes it.
     private boolean windowClock;
     private long landingBoundary;
-    // Main-ceiling hold timeouts when the ceiling in force was armed, and whether an island was
-    // seen past it since: either one means the ceiling is no longer an exact boundary.
     private long timeoutsAtArm;
     private boolean passedSinceArm;
-    // The Main tick whose world phases follow the ceiling: every Main write before them lands there.
     private long ceilingTick = NO_TICK;
-    // Game time and scheduled start of the frame Main executes.
     private long mainTick;
     private long frameStart;
-    // The next Main tick whose world phases have not begun (its timer queue has not run).
     private long nextWorldTick;
     private volatile long tickNanos = OrderSlotClock.SLOT_NANOS;
     private boolean normal;
-    // Earliest game tick with a due Main-resident scheduled function.
     private long headTick = NO_TICK;
-    // FIX11 c2 (B): Main runs Main-resident #tick roots in the function tick in progress, and ran
-    // them in the last one (the look-ahead prediction for the next tick).
     private boolean functionTick;
     private boolean tickRootsDue;
     private boolean headStale = true;
-    // The timer queue of the frame's tick ran; the ceiling moves once the overworld published.
     private boolean rearmPending;
     private final Scan scan = new Scan();
 
-    // ---- counters, Main
+    // Counters, Main.
     private long tailLandings;
     private long headLandings;
     private long heldLandings;
@@ -288,18 +207,14 @@ public final class LandingGate {
     private long abandonedLandings;
     private long windowLandings;
     private long windowInexact;
-    // FIX11 c2 (D): routed batches drained inside a landing's wait (IMPULSE waitStep), their
-    // routed bodies and their wall time.
     private long landRoutedDrains;
     private long landRoutedCmds;
     private long landRoutedNanos;
-    // FIX11 c2 (B): function-tick landings, those that found islands below the boundary (not
-    // waited for), and ceilings moved on right after the function tick.
     private long tickRootLandings;
     private long tickRootBehind;
     private long tickRootReleases;
 
-    // ---- counters, pacer daemon (single writer), per reason W1, W3, W4
+    // Counters, pacer daemon (single writer), indexed by W1, W3, W4.
     private final AtomicLongArray holds = new AtomicLongArray(3);
     private final AtomicLongArray holdTimeouts = new AtomicLongArray(3);
     private final AtomicLongArray holdWallNanos = new AtomicLongArray(3);
@@ -317,27 +232,18 @@ public final class LandingGate {
         this.installedAt = env.nanoTime();
     }
 
-    // ------------------------------------------------------------------ island side (pacer daemon)
-
-    /** The boundary below which a landing pulls units now, or 0. */
-    long pullBoundary() {
-        return ceiling.pull;
-    }
+    long pullBoundary() { return ceiling.pull; }
 
     /**
-     * Pacer daemon, for the next unit of an island with {@code deadline}: a hold delay (&gt; 0),
-     * {@link #NOT_DUE}, or minus the nanos by which a unit that starts now starts early.
-     * {@code unit} is its tick on Main's clock, or {@link #OWN_PACE}. {@code levelDetectorTick} is the
-     * last tick whose detector sample the island's level published ({@link Long#MAX_VALUE} for a level
-     * without detector slots).
+     * Pacer admission check for one island unit: returns a hold delay (&gt; 0), {@link #NOT_DUE},
+     * or {@code -earlyNanos} (&lt;= 0) to start immediately.
      */
     long admit(Island g, long unit, long deadline, long now, long levelDetectorTick) {
         if (deadline == 0) {
             endHoldIfAny(g, now);
             return 0L;
         }
-        // Published before the ceiling is read: Main writes the ceiling before it reads this, so
-        // either Main sees this admission or this admission sees Main's ceiling.
+        // Store admitting before reading ceiling (pairs with Main writing ceiling before scanning admitting).
         g.admitting = deadline;
         Ceiling c = ceiling;
         boolean due = deadline <= now;
@@ -420,7 +326,7 @@ public final class LandingGate {
         return Math.max(1_000L, Math.min(HOLD_RETRY_NANOS, left));
     }
 
-    /** Charges the hold time since the last visit, minus fence time and catch-up cadence wait. */
+    /** Charges elapsed hold time minus fence time and W1 catch-up cadence wait. */
     private void charge(Island g, long now, long fenced, int reason) {
         long prevU = g.holdStamp - g.fenceStamp;
         long currU = now - fenced;
@@ -428,24 +334,16 @@ public final class LandingGate {
         long charged = unfenced;
         if (reason == W1 && g.lastStartUnfenced != Long.MIN_VALUE) {
             long paceFloor = g.lastStartUnfenced + tickNanos;
-            if (paceFloor > prevU) {
-                charged = Math.max(0L, currU - Math.max(prevU, paceFloor));
-            }
+            if (paceFloor > prevU) charged = Math.max(0L, currU - Math.max(prevU, paceFloor));
         }
         long nonCharged = Math.max(0L, (now - g.holdStamp) - charged);
         if (reason != W3) {
-            // Active landings (W3) are bounded per landing by HOLD_CAP_NANOS and SYNC_NANOS;
-            // keep their hold cap independent of the W1/W4 refill budget so one stall cannot
-            // starve every subsequent landing for a full second. Time under an all-island fence
-            // and W1 catch-up waits within one tick of the island's last unit start are excluded
-            // from the W1/W4 charge and count toward real-time budget refill.
+            // W3 uses its own per-landing cap so one stall cannot starve later landings' W1/W4 budget.
             if (nonCharged > 0) g.budget = Math.min(HOLD_CAP_NANOS, g.budget + nonCharged / 10);
             if (charged > 0) g.budget -= charged;
             g.budgetStamp = now;
         }
-        if (charged > 0) {
-            g.holdCharged += charged;
-        }
+        if (charged > 0) g.holdCharged += charged;
     }
 
     private void endHoldIfAny(Island g, long now) {
@@ -472,10 +370,7 @@ public final class LandingGate {
         g.holdDeadline = 0;
     }
 
-    /**
-     * One island against {@code boundary}. Reads {@code admitting} before {@code started}: the
-     * pacer writes {@code started} before it clears {@code admitting}.
-     */
+    /** Classifies one island against {@code boundary}; reads {@code admitting} before {@code started}. */
     static int classify(Island g, long next, boolean running, boolean blocked, long boundary) {
         long admitting = g.admitting;
         long started = g.started;
@@ -486,29 +381,20 @@ public final class LandingGate {
         return blocked ? BLOCKED : INCOMPLETE;
     }
 
-    /** One island on Main's clock that ran its unit of tick {@code completed}, against the start of {@code tick}. */
+    /** Classifies one Main-clock island that completed {@code completed} against the start of {@code tick}. */
     static int classify(long completed, boolean running, boolean blocked, long tick) {
         if (completed >= tick) return PASSED;
         if (!running && completed == tick - 1) return COMPLETE;
         return blocked ? BLOCKED : INCOMPLETE;
     }
 
-    /**
-     * Whether an island that has completed the tick {@code completed} is overloaded (its ticks take longer than
-     * the server's) and too far behind to reach the start of {@code tick} within a landing's wait. Main waited the
-     * full time for it before every command, 150 ms each, and then landed as without the wait. An island that
-     * keeps up again is worth the wait: it catches up in it.
-     */
+    /** True when an overloaded island is too far behind {@code tick} to catch up within {@link #SYNC_NANOS}. */
     static boolean cannotCatchUp(long completed, long tick, long unitNanos, long tickNanos) {
         long missing = tick - 1 - completed;
         return missing >= MainClock.OVERLOAD_LAG && unitNanos > tickNanos && missing * unitNanos > SYNC_NANOS;
     }
 
-    // ------------------------------------------------------------------ Main side
-
-    private boolean onMain() {
-        return main == Thread.currentThread();
-    }
+    private boolean onMain() { return main == Thread.currentThread(); }
 
     /** Physical Main, at the head of a frame, after runServer advanced the next tick time. */
     void beginMainFrame(boolean normalRate, long nanosPerTick, long overworldWallTime, long nextTickTime) {
@@ -516,7 +402,6 @@ public final class LandingGate {
         normal = normalRate && nanosPerTick > 0;
         long period = nanosPerTick > 0 ? nanosPerTick : OrderSlotClock.SLOT_NANOS;
         if (period != tickNanos) {
-            // A tick rate change starts a new grid: no ceiling of the old grid survives it.
             tickNanos = period;
             if (!landing) clearCeiling();
             detector = DetectorHold.NONE;
@@ -529,7 +414,6 @@ public final class LandingGate {
         marked = Kind.NONE;
         if (!env.fenceWindowHeld()) {
             if (landing) {
-                // A landing whose fence ended without its release hook must not hold islands.
                 landing = false;
                 abandonedLandings++;
                 clearCeiling();
@@ -539,23 +423,15 @@ public final class LandingGate {
             FenceClock f = fence;
             if (f.openSince != 0) fence = new FenceClock(f.at(env.nanoTime()), 0L);
         }
-        // No ceiling outlives its tick, and none exists while the game sprints or is frozen.
         if (!landing && ceiling.boundary != OPEN && (!normal || ceilingTick < mainTick)) clearCeiling();
         DetectorHold d = detector;
         if (d.tick != NO_TICK && (!normal || d.tick < mainTick)) detector = DetectorHold.NONE;
     }
 
-    /** Physical Main: the next all-island fence is the fence of a write of this kind. */
-    void mark(Kind kind) {
-        if (onMain()) marked = kind;
-    }
+    void mark(Kind kind) { if (onMain()) marked = kind; }
 
-    /** Physical Main: the server timer queue starts its tick. Its fences are head writes. */
-    void beginTimerTick() {
-        if (onMain()) timerThread = Thread.currentThread();
-    }
+    void beginTimerTick() { if (onMain()) timerThread = Thread.currentThread(); }
 
-    /** Physical Main, after the timer queue of game tick {@code currentTick} ran. */
     void endTimerTick(long currentTick) {
         if (!onMain()) return;
         timerThread = null;
@@ -568,24 +444,18 @@ public final class LandingGate {
         rearmPending = true;
     }
 
-    /**
-     * Physical Main, after a level published the detector inputs of its tick. The first call
-     * after the timer queue is the overworld's: the head of the tick is complete.
-     */
     void afterWorldClock() {
         if (!onMain() || !rearmPending) return;
         rearmPending = false;
         if (!landing) rearm();
     }
 
-    /** Physical Main: a Main-resident function was scheduled for game tick {@code trigger}. */
     void scheduled(long trigger) {
         if (!onMain()) return;
         if (trigger < headTick) headTick = trigger;
         if (!landing && timerThread == null) rearm();
     }
 
-    /** Physical Main: an event was removed from the server timer queue. */
     void timerRemoved() {
         if (!onMain()) return;
         if (timerThread != null) {
@@ -597,7 +467,6 @@ public final class LandingGate {
         if (!landing) rearm();
     }
 
-    /** Physical Main, at the start of an all-island fence: the kind of write it fences. */
     Kind takeKind() {
         Kind kind = marked;
         marked = Kind.NONE;
@@ -605,22 +474,13 @@ public final class LandingGate {
         return kind;
     }
 
-    /**
-     * FIX11 c2 (B): physical Main, before the {@code #tick} roots of the frame run.
-     * {@code residentRoots}: at least one root runs on Main (under a fence or in a command-state
-     * window); its writes are head writes of this tick.
-     */
     void beginFunctionTick(boolean residentRoots) {
         if (!onMain()) return;
         tickRootsDue = ENABLED && residentRoots;
         functionTick = tickRootsDue;
     }
 
-    /**
-     * FIX11 c2 (B): physical Main, after the {@code #tick} roots ran. The islands of this tick
-     * waited only for them: unless a Main-resident scheduled function is due in this tick (its
-     * ceiling stays until the timer queue ran), the ceiling moves to the next tick now.
-     */
+    /** Advances the ceiling after {@code #tick} roots unless a Main-resident scheduled function is due this tick. */
     void endFunctionTick() {
         if (!onMain() || !functionTick) return;
         functionTick = false;
@@ -629,8 +489,6 @@ public final class LandingGate {
         long own = env.boundaryAtOrBefore(frameStart);
         Ceiling current = ceiling;
         boolean exact = own != 0 && current.boundary == own && ceilingTick == mainTick && !broken();
-        // After an exact landing the boundary advances by one tick (as in rearm); otherwise the
-        // next tick's boundary is Main's scheduled start of it, armed only while it lies ahead.
         long next = exact ? own + tickNanos : env.boundaryAtOrBefore(frameStart + tickNanos);
         if (next != 0 && (exact || next > now)) {
             if (!exact) {
@@ -647,31 +505,19 @@ public final class LandingGate {
         env.wakePacer();
     }
 
-    /** Whether the look-ahead ceiling of {@code tick} must be armed: a head write is due in it. */
-    private boolean headDue(long tick) {
-        return headTick == tick || tickRootsDue;
-    }
+    private boolean headDue(long tick) { return headTick == tick || tickRootsDue; }
 
-    /**
-     * Whether this thread runs a scheduled function of the server timer queue: a head-of-tick
-     * write, whose delays count from the tick it runs in.
-     */
+    /** True when this thread runs a scheduled function of the server timer queue. */
     boolean headTimeBase() {
         return !drainingRouted
                 && (timerThread == Thread.currentThread() || (onMain() && env.inScheduledFunctionCallback()));
     }
 
-    private boolean broken() {
-        return mainTimeouts() != timeoutsAtArm || passedSinceArm;
-    }
+    private boolean broken() { return mainTimeouts() != timeoutsAtArm || passedSinceArm; }
 
-    private long mainTimeouts() {
-        return holdTimeouts.get(W1) + holdTimeouts.get(W3);
-    }
+    private long mainTimeouts() { return holdTimeouts.get(W1) + holdTimeouts.get(W3); }
 
-    private void clearCeiling() {
-        if (ceiling != Ceiling.NONE) ceiling = Ceiling.NONE;
-    }
+    private void clearCeiling() { if (ceiling != Ceiling.NONE) ceiling = Ceiling.NONE; }
 
     private void armDetector(long tick, long boundary) {
         if (!DETECTORS || Math.floorMod(tick, 20L) != 0 || detector.tick == tick) return;
@@ -680,13 +526,9 @@ public final class LandingGate {
     }
 
     /**
-     * Physical Main, after a landing ended, the timer queue ran or a function was scheduled.
-     *
-     * <p>A ceiling belongs to one Main tick: every write Main makes before the world phases of
-     * that tick lands at it, so it stays in force until the timer queue of that tick has run.
-     * Then the head write of the next tick, if one is due, is one island tick later. Without an
-     * exact ceiling, the head write of the next tick is armed at Main's scheduled start of that
-     * tick while it still lies ahead.
+     * Re-evaluates ceiling and detector hold after a landing, timer tick, or schedule change.
+     * Consecutive Main ticks advance an exact boundary by one tick; otherwise arms the next
+     * scheduled tick's boundary if it lies ahead.
      */
     private void rearm() {
         if (!normal) {
@@ -698,13 +540,10 @@ public final class LandingGate {
         Ceiling current = ceiling;
         if (current.boundary != OPEN && !broken()) {
             if (ceilingTick >= nextWorldTick) {
-                // Islands of the other levels wait for their own sample of a detector tick.
                 armDetector(ceilingTick, current.boundary);
                 if (current.landing) ceiling = new Ceiling(ceilingTick, current.boundary, 0L, false);
                 return;
             }
-            // Consecutive Main ticks always advance the island boundary by one tick, even when
-            // Main is catching up on a boundary that still lies ahead of wall time.
             long chained = current.boundary + tickNanos;
             long tick = ceilingTick + 1;
             armDetector(tick, chained);
@@ -732,10 +571,7 @@ public final class LandingGate {
         clearCeiling();
     }
 
-    /** Tests: whether the fence clock is open (fence or landed window time is not charged). */
-    boolean fenceClockOpen() {
-        return fence.openSince != 0;
-    }
+    boolean fenceClockOpen() { return fence.openSince != 0; }
 
     private void openFenceClock() {
         if (fenceDepth++ == 0) {
@@ -751,15 +587,9 @@ public final class LandingGate {
         }
     }
 
-    void beginLevelQuiesce() {
-        if (onMain()) openFenceClock();
-    }
+    void beginLevelQuiesce() { if (onMain()) openFenceClock(); }
+    void endLevelQuiesce() { if (onMain()) closeFenceClock(); }
 
-    void endLevelQuiesce() {
-        if (onMain()) closeFenceClock();
-    }
-
-    /** Physical Main, immediately before an all-island fence frame is created. */
     void beforeGlobalFence() {
         if (!onMain()) return;
         if (!drainingRouted) {
@@ -769,48 +599,19 @@ public final class LandingGate {
         openFenceClock();
     }
 
-    /** Physical Main, once the all-island fence holds every claim. */
     void fenceHeld() {
         if (!onMain() || !landing || drainingRouted) return;
-        scan.reset();
-        env.scan(ceilingTick, landingBoundary, true, scan);
-        if (scan.incomplete == 0 && scan.passed == 0) {
-            exactLandings++;
-        } else {
-            inexactLandings++;
-            passedIslands += scan.passed;
-            if (scan.passed > 0) passedSinceArm = true;
-        }
+        recordLandingScan(true);
     }
 
-    /** Physical Main, after the all-island fence frame was released. */
     void afterGlobalFence() {
         if (!onMain()) return;
         closeFenceClock();
         if (!landing || drainingRouted) return;
-        if (windowClock) {
-            // The window that started this landing did not run its body; this fence completed it.
-            windowClock = false;
-            closeFenceClock();
-        }
-        landing = false;
-        if (!rearmPending) {
-            rearm();
-        } else {
-            Ceiling c = ceiling;
-            if (c.landing) ceiling = new Ceiling(c.tick, c.boundary, 0L, false);
-        }
-        env.wakePacer();
+        finishLanding();
     }
 
-    // ------------------------------------------------------------------ FIX11 command-state window
-
-    /**
-     * Physical Main, at the start of a command-state window ({@link CommandState}): the landing
-     * of an all-island fence without the fence. True when this call started a landing; the
-     * window then reports {@link #windowHeld} and {@link #windowEnded}. A window that does not
-     * run its body leaves the landing in force for the fence that follows.
-     */
+    /** Starts a command-state window landing; returns true if this call started a landing. */
     boolean windowBegins() {
         if (!onMain() || landing || drainingRouted) return false;
         Kind kind = takeKind();
@@ -818,36 +619,37 @@ public final class LandingGate {
         land(kind);
         if (landing) {
             windowLandings++;
-            // The window holds islands at the boundary as a fence does: that time is not theirs
-            // (review I1). Closed by windowEnded, or by the fence that completes the landing.
+            // Exclude window hold time from island budgets; closed by windowEnded or the completing fence.
             openFenceClock();
             windowClock = true;
         }
         return landing;
     }
 
-    /**
-     * Physical Main, once the window holds its claims and the write side: whether the landing is
-     * still exact. Without the fence an island that is not claimed may run, so the scan is the
-     * unfenced one (a unit that runs below the boundary or one that passed it is inexact).
-     */
     void windowHeld() {
         if (!onMain() || !landing) return;
+        recordLandingScan(false);
+    }
+
+    void windowEnded() {
+        if (!onMain() || !landing) return;
+        finishLanding();
+    }
+
+    private void recordLandingScan(boolean fenced) {
         scan.reset();
-        env.scan(ceilingTick, landingBoundary, false, scan);
+        env.scan(ceilingTick, landingBoundary, fenced, scan);
         if (scan.incomplete == 0 && scan.passed == 0) {
             exactLandings++;
         } else {
             inexactLandings++;
-            windowInexact++;
+            if (!fenced) windowInexact++;
             passedIslands += scan.passed;
             if (scan.passed > 0) passedSinceArm = true;
         }
     }
 
-    /** Physical Main, after the window's body: ends the landing as the fence release does. */
-    void windowEnded() {
-        if (!onMain() || !landing) return;
+    private void finishLanding() {
         if (windowClock) {
             windowClock = false;
             closeFenceClock();
@@ -862,23 +664,17 @@ public final class LandingGate {
         env.wakePacer();
     }
 
-    /** Physical Main, before the fence of a write of {@code kind}: land it on a common boundary. */
+    /** Lands a write of {@code kind} on a common boundary across all paced islands. */
     void land(Kind kind) {
         if (kind == Kind.NONE || landing || !normal) return;
         long now = env.nanoTime();
-        // A head write belongs to the tick Main executes, any other write to the gap before the
-        // next tick whose world phases have not begun.
         long tick = kind == Kind.HEAD ? mainTick : nextWorldTick;
         Ceiling held = ceiling;
         boolean atHeld = held.boundary != OPEN && ceilingTick == tick && !broken();
         long boundary;
         if (atHeld) {
-            // No island is beyond the ceiling of this tick: the write lands exactly there.
             boundary = held.boundary;
         } else {
-            // FIX11 c3 (A): islands run on Main's tick (MainClock), so the write lands at the
-            // boundary of its tick on Main's grid, not at the wall clock's next boundary (one tick
-            // further while Main runs late, a tick no island may start yet).
             long onMain = MainClock.boundaryOf(tick);
             boundary = onMain != 0 ? onMain : env.boundaryAfter(now);
             if (boundary == 0) return;
@@ -901,7 +697,6 @@ public final class LandingGate {
                 if (behind < 0) behind = scan.incomplete + scan.passed;
                 if (scan.incomplete == 0) break;
                 if (functionTick) {
-                    // FIX11 c2 (B): no W2 in a function-tick landing (see the class doc).
                     tickRootBehind++;
                     break;
                 }
@@ -970,14 +765,11 @@ public final class LandingGate {
         return b.toString();
     }
 
-    // ------------------------------------------------------------------ facades for the mixins
-
     public static String diagnostics() {
         LandingGate gate = active;
         return gate == null ? " landing=0" : gate.describe();
     }
 
-    /** Order-ID mixin: head of {@code processPacketsAndTick}. */
     public static void beginFrame(MinecraftServer server, long nanosPerTick) {
         LandingGate gate = active;
         if (gate == null) return;
@@ -988,37 +780,31 @@ public final class LandingGate {
                 server.getNextTickTime());
     }
 
-    /** FIX11 c2 (B): the function tick starts; {@code residentRoots}: a #tick root runs on Main. */
     public static void functionTickBegins(boolean residentRoots) {
         LandingGate gate = active;
         if (gate != null) gate.beginFunctionTick(residentRoots);
     }
 
-    /** FIX11 c2 (B): the function tick ended. */
     public static void functionTickEnds() {
         LandingGate gate = active;
         if (gate != null) gate.endFunctionTick();
     }
 
-    /** Order-ID mixin: a Main command enters its fence decision (tail write). */
     public static void markTail() {
         LandingGate gate = active;
         if (gate != null) gate.mark(Kind.TAIL);
     }
 
-    /** Order-ID mixin: a Main command returned. */
     public static void clearMark() {
         LandingGate gate = active;
         if (gate != null) gate.mark(Kind.NONE);
     }
 
-    /** Order-ID mixin: the server timer queue begins its tick. */
     public static void timerTickBegins() {
         LandingGate gate = active;
         if (gate != null) gate.beginTimerTick();
     }
 
-    /** Order-ID mixin: the server timer queue ended its tick. */
     public static void timerTickEnds(MinecraftServer server) {
         LandingGate gate = active;
         if (gate == null) return;
@@ -1026,21 +812,17 @@ public final class LandingGate {
         if (overworld != null) gate.endTimerTick(IslandClock.wallTime(overworld));
     }
 
-    /** Order-ID mixin: a level published the detector inputs of its tick. */
     public static void levelPublished(ServerLevel level) {
         LandingGate gate = active;
         if (gate == null) return;
         long time = IslandClock.wallTime(level);
         OrderIds.levelPublishedTick(level, time);
         gate.afterWorldClock();
-        // FIX11 c3 (C): before the publish, so the first unit of an island a player attaches to is
-        // ordered after the observers' commands like any unit of an island with players.
+        // Mark arrivals before publish so the first unit of a player's island orders after observer commands.
         PlayerTickOrder.markArrivals(level.getServer(), time);
-        // FIX11 c3 (A): the head of Main's tick is complete; islands may run its units now.
         MainClock.publish(level.getServer(), time);
     }
 
-    /** Order-ID mixin: an event was scheduled on a timer queue. */
     public static void timerScheduled(Object queue, long time, TimerCallback<?> callback) {
         LandingGate gate = active;
         if (gate == null) return;
@@ -1049,7 +831,6 @@ public final class LandingGate {
         gate.scheduled(time);
     }
 
-    /** Order-ID mixin: events were removed from a timer queue. */
     public static void timerRemoved(Object queue) {
         LandingGate gate = active;
         if (gate == null) return;
@@ -1057,69 +838,59 @@ public final class LandingGate {
         if (server != null && server.getScheduledEvents() == queue) gate.timerRemoved();
     }
 
-    /** A function callback that runs on Main (island loops run on the islands). */
+    /** True for function callbacks running on Main (island loops run on islands). */
     public static boolean mainResident(MinecraftServer server, TimerCallback<?> callback) {
         return callback instanceof FunctionTagCallback
                 || (callback instanceof FunctionCallback fc && !IslandFunctionHead.islandLoop(server, fc.functionId()));
     }
 
-    /** Order-ID mixin: right before an all-island fence frame is created. */
     public static void globalFenceBegins() {
         LandingGate gate = active;
         if (gate != null) gate.beforeGlobalFence();
     }
 
-    /** Order-ID mixin: the all-island fence holds every claim. */
     public static void globalFenceHeld() {
         LandingGate gate = active;
         if (gate != null) gate.fenceHeld();
     }
 
-    /** FIX11: a command-state window starts; true when it started a landing. */
     public static boolean commandStateLandingBegins() {
         LandingGate gate = active;
         return gate != null && gate.windowBegins();
     }
 
-    /** FIX11: the command-state window holds its claims and the write side. */
     public static void commandStateLandingHeld() {
         LandingGate gate = active;
         if (gate != null) gate.windowHeld();
     }
 
-    /** FIX11: the command-state window's body ran. */
     public static void commandStateLandingEnds() {
         LandingGate gate = active;
         if (gate != null) gate.windowEnded();
     }
 
-    /** Order-ID mixin: the all-island fence frame was released. */
     public static void globalFenceReleased() {
         LandingGate gate = active;
         if (gate != null) gate.afterGlobalFence();
     }
 
-    /** Order-ID mixin: level-wide quiesce (topology/coupling rebuild or save) holds all islands of a level. */
     public static void levelQuiesceBegins() {
         LandingGate gate = active;
         if (gate != null) gate.beginLevelQuiesce();
     }
 
-    /** Order-ID mixin: level-wide quiesce ended. */
     public static void levelQuiesceEnds() {
         LandingGate gate = active;
         if (gate != null) gate.endLevelQuiesce();
     }
 
-    /** Order-ID mixin: delay base of a write into an island's scheduled ticks. */
+    /** Delay base for a write into an island's scheduled ticks; head-of-tick writes count from the next unit. */
     public static long delayBase(long tagNow) {
         LandingGate gate = active;
-        // A scheduled function is a head-of-tick write. Vanilla counts its delays from the tick it
-        // runs in, which for the island is the unit it enters next.
         return gate != null && gate.headTimeBase() ? tagNow + 1 : tagNow;
     }
 
-    /** Order-ID mixin: the deadline after a completed unit the gate held or pulled keeps its phase. */
+    /** Preserves deadline phase after a held or pulled unit without skipping past an active ceiling. */
     public static long keepPhase(Island g, long completedDeadline, long next, long end, long tickNanos,
                                  boolean chain) {
         LandingGate gate = active;
@@ -1129,36 +900,22 @@ public final class LandingGate {
         if (!g.keepsPhase(completedDeadline)) {
             if (boundary == OPEN || kept >= boundary + tickNanos || next < boundary + tickNanos) return next;
         }
-        // Re-anchoring on its start or end would put every such island on one phase;
-        // never skip deadlines past an active landing ceiling, or consecutive Main ticks
-        // would land on the same island tick without an intervening island unit.
-        // FIX11 c2 (A): within vanilla's catch-up bound nothing is skipped: the island runs its
-        // late units back to back (IslandTickUnit.wallCatchUp) and returns to L = W with Main. Before,
-        // a unit held by a landed fence dropped every past deadline here (5 ticks after a 336 ms
-        // fence in the f11_dims_fresh trace). FIX11 c3 (A): with the Main clock this wall-grid rule
-        // applies only before Main's first published tick (MainClock.deadlineAfter replaces it).
         if (end - kept >= tickNanos && IslandTickUnit.wallCatchUp(end - kept, tickNanos)) return kept;
         if (end - kept >= tickNanos) {
             long limit = boundary != OPEN ? Math.min(end, boundary) : end;
-            if (limit - kept >= tickNanos) {
-                kept += ((limit - kept) / tickNanos) * tickNanos;
-            }
+            if (limit - kept >= tickNanos) kept += ((limit - kept) / tickNanos) * tickNanos;
         }
         return kept;
     }
 
-    /** The production environment of a running server. */
+    /** Production server environment. */
     static final class ServerEnv implements Env {
         private final OrderSlotClock clock;
 
-        ServerEnv(OrderSlotClock clock) {
-            this.clock = clock;
-        }
+        ServerEnv(OrderSlotClock clock) { this.clock = clock; }
 
         @Override
-        public long nanoTime() {
-            return System.nanoTime();
-        }
+        public long nanoTime() { return System.nanoTime(); }
 
         @Override
         public long boundaryAfter(long instant) {
@@ -1183,15 +940,13 @@ public final class LandingGate {
                 for (IslandRegistry.PIsland island : rs.islandRegistry.identitySnapshot()) {
                     if (island.retired || !TemporalControl.pacedNormally(rs, island)) continue;
                     long next = island.nextDeadlineNanos;
-                    // FIX11 c3 (A): an island whose next unit waits for Main's tick cannot start
-                    // before Main lands (Main publishes after it): complete against the boundary.
+                    // An island waiting on Main's tick cannot start before Main publishes: complete here.
                     if (!fenced && MainClock.holds(island) && !island.unitInFlight()) {
                         out.add(COMPLETE);
                         continue;
                     }
                     boolean onMainsClock = MainClock.paces(rs, island);
                     if (fenced) {
-                        // Under the fence no unit runs and every claim is Main's.
                         int cls = onMainsClock ? classify(island.logicalTick, false, false, tick)
                                 : classify(OrderIds.landing(island), next, false, false, boundary);
                         if (cls != COMPLETE && ClockTrace.ENABLED) {
@@ -1201,10 +956,6 @@ public final class LandingGate {
                         continue;
                     }
                     boolean running = island.unitInFlight();
-                    // Main itself keeps such an island from running: the fence takes it as it is.
-                    // Routed-command waiters are drained by waitStep() so their unit completes
-                    // cleanly before Main takes the fence. An island held for Main's pending
-                    // topology rebuild cannot move before Main's next level head either.
                     boolean blocked = IslandCommands.mainHolds(island)
                             || (!running && (island.mainInterest() || MainClock.heldForRebuild(rs, island)));
                     int state = onMainsClock ? classify(island.logicalTick, running, blocked, tick)
@@ -1228,9 +979,6 @@ public final class LandingGate {
                 long t0 = System.nanoTime();
                 long ran;
                 try {
-                    // FIX11 26.4 (item 5): the budgeted step of the player-order waits. The fence is
-                    // taken only within the time left and a body starts only before the limit; the
-                    // whole batch (FIX10) ran past the 150 ms bound by up to one batch (18.5).
                     IslandCommands.drainRoutedBatchUntil(limitNanos);
                 } finally {
                     ran = IslandCommands.BATCH_EXECUTED.sum() - cmds0;
@@ -1242,7 +990,6 @@ public final class LandingGate {
                     }
                 }
                 RegionScheduler.throwWorkerFailureIfAny();
-                // A step that ran no body (all deferred, or the fence missed) parks like an idle one.
                 if (ran > 0) return;
             } else {
                 RegionScheduler.throwWorkerFailureIfAny();
@@ -1251,19 +998,13 @@ public final class LandingGate {
         }
 
         @Override
-        public void wakePacer() {
-            TemporalControl.PACER.wake();
-        }
+        public void wakePacer() { TemporalControl.PACER.wake(); }
 
         @Override
-        public boolean fenceWindowHeld() {
-            return IslandCommands.fenceWindowHeld();
-        }
+        public boolean fenceWindowHeld() { return IslandCommands.fenceWindowHeld(); }
 
         @Override
-        public boolean inScheduledFunctionCallback() {
-            return IslandCommands.inMainScheduledFunctionCallback();
-        }
+        public boolean inScheduledFunctionCallback() { return IslandCommands.inMainScheduledFunctionCallback(); }
 
         @Override
         public long nextMainResidentTrigger() {

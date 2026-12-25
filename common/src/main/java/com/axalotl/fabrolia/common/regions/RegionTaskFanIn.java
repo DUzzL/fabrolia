@@ -2,21 +2,15 @@ package com.axalotl.fabrolia.common.regions;
 
 import java.util.ArrayList;
 import java.util.Objects;
-import java.util.Queue;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.LockSupport;
-import java.util.function.Predicate;
 
 /**
- * Failure-preserving fan-in for helper work executed under one Region claim.
- *
- * <p>A helper failure must not let the coordinator release that claim while sibling
- * helpers are still running. Every registered task therefore owns one obligation until
- * its body returns, or until the submitter proves that it never started. The first
- * failure closes the start gate atomically: already-running bodies are awaited, while
- * queued bodies are cancelled without being entered. The exact first failure is then
- * rethrown; failures from already-running bodies are retained only as bounded suppressed
- * diagnostics.
+ * Failure-preserving fan-in for helper work under one Region claim.
+ * Each registered task holds an obligation until return or pre-start cancellation so a
+ * failure cannot release the claim while sibling helpers still run. The first failure
+ * closes the start gate atomically, cancels queued bodies, awaits running ones, and
+ * rethrows the first failure with bounded suppressed diagnostics.
  */
 public final class RegionTaskFanIn {
     private static final int NEW = 0;
@@ -30,18 +24,11 @@ public final class RegionTaskFanIn {
     private Throwable firstFailure;
     private int suppressedFailures;
 
-    /**
-     * Queue wrappers use this hook to close their own publication obligation and the
-     * nested fan-in obligation without invoking a helper body after fail-stop closed.
-     */
+    /** Hook for queue wrappers to close publication and fan-in obligations without running after fail-stop. */
     public interface CancellableQueueEntry {
         void cancelQueuedBeforeStart();
 
-        /**
-         * Failure-aware shutdown cut. Implementations which own a future/fan-in may
-         * terminalize it with the generation's exact primary; simple resource-only
-         * entries retain the no-arg cleanup contract.
-         */
+        /** Failure-aware shutdown cut; entries owning a future/fan-in may record {@code primary}. */
         default void cancelQueuedBeforeStartWithFailure(Throwable primary) {
             cancelQueuedBeforeStart();
         }
@@ -58,77 +45,12 @@ public final class RegionTaskFanIn {
         return task;
     }
 
-    /**
-     * Register and publish one helper as a single lexical obligation. Every failure after
-     * registration, including rejection-message allocation, terminalizes the task unless
-     * its body already won RUNNING. A caller therefore never has to retain a half-published
-     * task across an exceptional expression.
-     */
-    public boolean submit(Runnable body, Predicate<Runnable> publisher,
-                          String rejectionMessage) {
-        Objects.requireNonNull(publisher, "publisher");
-        RegisteredTask task = register(body);
-        if (task.isCancelled()) return false;
-        boolean accepted = false;
-        Throwable failure = null;
-        try {
-            accepted = publisher.test(task);
-            if (!accepted && !hasFailure()) {
-                failure = new IllegalStateException(rejectionMessage);
-            }
-        } catch (Throwable thrown) {
-            failure = thrown;
-        } finally {
-            if (!accepted) {
-                // A publisher may throw after making the wrapper visible. Close
-                // the generation gate before any cancellation/permit cleanup.
-                if (failure != null) recordFailure(failure);
-                task.cancelBeforeStart(null);
-            }
-        }
-        // A sibling may have failed while the publisher was accepting this wrapper.
-        // Its RegisteredTask is already CANCELLED by the synchronized start gate; tell
-        // the coordinator to stop publishing the rest of the batch as well.
-        return accepted && !task.isCancelled();
-    }
-
-    /**
-     * Drain until empty. Before failure, helpers may start normally. Once the first
-     * failure closes the start gate, remaining queue entries are cancelled through
-     * {@link CancellableQueueEntry}; no later helper body is entered. Registered entries
-     * account for their own completion or cancellation.
-     */
-    public void drain(Queue<Runnable> queue) {
-        Runnable helper;
-        while ((helper = queue.poll()) != null) {
-            if (hasFailure()) {
-                cancelQueued(helper);
-                continue;
-            }
-            try {
-                helper.run();
-            } catch (Throwable failure) {
-                recordFailure(failure);
-            }
-        }
-    }
-
-    /** Drain and then wait even if queue traversal itself fails. */
-    public void drainAndAwait(Queue<Runnable> queue) {
-        try {
-            drain(queue);
-        } catch (Throwable failure) {
-            recordFailure(failure);
-        }
-        awaitAndRethrow();
-    }
-
     /** Retain a coordinator/publication failure without opening pending obligations. */
     public void fail(Throwable failure) {
         recordFailure(failure);
     }
 
-    /** Wait without a force-open timeout, then rethrow the exact first failure. */
+    /** Wait without a force-open timeout, then rethrow the first failure. */
     public void awaitAndRethrow() {
         boolean interrupted = false;
         long spinUntil = System.nanoTime() + 30_000L;
@@ -148,23 +70,6 @@ public final class RegionTaskFanIn {
         if (failure != null) FailStops.<RuntimeException>rethrow(failure);
     }
 
-    private synchronized boolean hasFailure() {
-        return firstFailure != null;
-    }
-
-    private void cancelQueued(Runnable helper) {
-        if (!(helper instanceof CancellableQueueEntry cancellable)) {
-            // An untracked Runnable owns no fan-in obligation. After fail-stop it is
-            // successor work, so removing it from the queue is the complete action.
-            return;
-        }
-        try {
-            cancellable.cancelQueuedBeforeStart();
-        } catch (Throwable cleanup) {
-            recordFailure(cleanup);
-        }
-    }
-
     private void recordFailure(Throwable failure) {
         if (failure == null) return;
         Throwable selected = RegionScheduler.isActive()
@@ -179,10 +84,7 @@ public final class RegionTaskFanIn {
     private void recordSelectedFailureLocked(Throwable failure) {
         if (firstFailure == null) {
             firstFailure = failure;
-            // run() takes this same monitor before NEW -> RUNNING. Once the primary
-            // is visible, every task still NEW is therefore provably not started and
-            // may be cancelled immediately; pending then counts running bodies only.
-            // Index iteration is allocation-free on the primary failure edge.
+            // run() takes this monitor before NEW -> RUNNING, so every NEW task is unstarted.
             for (int i = 0, size = registered.size(); i < size; i++) {
                 registered.get(i).cancelNewLocked();
             }
@@ -191,7 +93,7 @@ public final class RegionTaskFanIn {
                 firstFailure.addSuppressed(failure);
                 suppressedFailures++;
             } catch (Throwable ignored) {
-                // Diagnostics must never replace the exact primary failure or open the fan-in.
+                // Diagnostics must never replace the primary failure or open the fan-in.
             }
         }
     }
@@ -217,8 +119,6 @@ public final class RegionTaskFanIn {
                         cancelNewLocked();
                     }
                 } else if (current != CANCELLED) {
-                    // A duplicate real execution is an invariant failure retained by
-                    // the same coordinator and closes the remaining start gate.
                     duplicateFailure = new IllegalStateException(
                             "region helper executed more than once");
                 }
@@ -227,11 +127,8 @@ public final class RegionTaskFanIn {
             if (!started) return;
             Throwable failure = null;
             try {
-                // NEW -> RUNNING is protected by the fan-in monitor, not by
-                // the scheduler lifecycle lock.  Atomically admit the actual
-                // helper body against global W as well; this is required for
-                // the coordinator's direct run and help-queue self-drains,
-                // even when an ordinary worker queue adds an outer wrapper.
+                // Admit against global W too: fan-in monitor does not serialize with lifecycleLock (covers direct
+                // runs).
                 RegionScheduler.runSuccessBodyIfHealthy(body);
             } catch (Throwable thrown) {
                 recordFailure(thrown);
@@ -239,8 +136,7 @@ public final class RegionTaskFanIn {
             }
             if (failure == null) {
                 try {
-                    // A normal helper terminal is observable through pending==0. Make
-                    // that success edge share the scheduler's exact success-vs-W cut.
+                    // Align normal pending==0 completion with the scheduler's success-vs-W cut.
                     RegionScheduler.commitSuccessIfHealthy(this::retireRunning);
                     return;
                 } catch (Throwable selectedFailure) {
@@ -248,22 +144,15 @@ public final class RegionTaskFanIn {
                     failure = selectedFailure;
                 }
             }
-            // W was selected above. Retiring the already-entered obligation is
-            // mandatory failure cleanup, never a normal helper completion.
             if (failure != null) retireRunning();
         }
 
         private void retireRunning() {
-            // A concurrent fail-stop can win the post-commit check even if the
-            // successful commit already retired this task. Never retire its sibling.
+            // Guard against double decrement if fail-stop races with post-commit retirement.
             if (state.compareAndSet(RUNNING, TERMINAL)) pending.decrementAndGet();
         }
 
-        /**
-         * Cancel only while the body has not started. If it raced into RUNNING, its own
-         * finally remains responsible for the obligation. The supplied failure is still
-         * retained in either case.
-         */
+        /** Cancel if still NEW; if already RUNNING its own finally owns retirement. Still records {@code failure}. */
         public boolean cancelBeforeStart(Throwable failure) {
             Throwable selected = failure == null ? null
                     : (RegionScheduler.isActive()
@@ -284,10 +173,6 @@ public final class RegionTaskFanIn {
         @Override
         public void cancelQueuedBeforeStartWithFailure(Throwable primary) {
             cancelBeforeStart(primary);
-        }
-
-        private boolean isCancelled() {
-            return state.get() == CANCELLED;
         }
 
         /** Caller holds RegionTaskFanIn.this. */

@@ -3,6 +3,7 @@ package com.axalotl.fabrolia.common.regions;
 import com.axalotl.fabrolia.common.mixin.world.NetherPortalBlockInvoker;
 import com.axalotl.fabrolia.common.utils.FabroliaPoiLoadGate;
 import com.axalotl.fabrolia.common.utils.PoiSectionReadSnapshot;
+import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.core.SectionPos;
@@ -14,6 +15,7 @@ import net.minecraft.server.level.Ticket;
 import net.minecraft.server.level.TicketType;
 import net.minecraft.util.BlockUtil;
 import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.EntityDimensions;
 import net.minecraft.world.entity.ai.village.poi.PoiTypes;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.Level;
@@ -27,7 +29,6 @@ import net.minecraft.world.level.chunk.status.ChunkStatus;
 import net.minecraft.world.level.dimension.DimensionType;
 import net.minecraft.world.level.portal.TeleportTransition;
 import net.minecraft.world.phys.Vec3;
-import net.minecraft.world.entity.EntityDimensions;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -39,7 +40,10 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.BooleanSupplier;
 import java.util.function.Predicate;
 
 /** Readiness is not authority: every retry acquires the entire current footprint anew. */
@@ -59,29 +63,21 @@ public final class NetherPortalPreparation {
 
     private static final Logger LOGGER = LoggerFactory.getLogger(NetherPortalPreparation.class);
     private static final ThreadLocal<Request> READ = new ThreadLocal<>();
-    private static final Map<Object, Request> TRANSFER_BORDERS = new java.util.concurrent.ConcurrentHashMap<>();
-    private static final Map<ServerLevel, PortalBorderSnapshot> BORDERS = new java.util.concurrent.ConcurrentHashMap<>();
+    private static final Map<Object, Request> TRANSFER_BORDERS = new ConcurrentHashMap<>();
+    private static final Map<ServerLevel, PortalBorderSnapshot> BORDERS = new ConcurrentHashMap<>();
     private static final ThreadLocal<Boolean> QUIESCENT = ThreadLocal.withInitial(() -> false);
     private static final ThreadLocal<Request> GENERATING = new ThreadLocal<>();
     private static final ConcurrentLinkedQueue<Request> STAGED = new ConcurrentLinkedQueue<>();
-    private static final Set<Request> ACTIVE = java.util.concurrent.ConcurrentHashMap.newKeySet();
+    private static final Set<Request> ACTIVE = ConcurrentHashMap.newKeySet();
     private static final ConcurrentLinkedQueue<Request> RELEASE = new ConcurrentLinkedQueue<>();
-    /**
-     * Requests closed before Main's last post-tick boundary (the passes Main repeats between
-     * two ticks do not count). A transfer closes its preparation inside an
-     * island unit and queues the arrival's PORTAL ticket to the main-only lane,
-     * which Main drains at the end of its next entity batch; releasing at the very
-     * next boundary let the destination chunk lose every ticket for one Main tick
-     * before that PORTAL ticket landed (audit X-06). Release one full tick later.
-     */
+    /** Closed requests held one full Main tick so the queued arrival PORTAL ticket lands before release. */
     private static final ConcurrentLinkedQueue<Request> RELEASE_AFTER_NEXT_TICK = new ConcurrentLinkedQueue<>();
-    /** READ/GENERATING scopes open on any thread. Raised before a scope's
-     *  ThreadLocal is set and lowered after it is cleared, so a thread inside
-     *  a scope always observes it non-zero: the per-call ServerChunkCache.getChunk
-     *  hook reads this one shared word and touches no ThreadLocal while zero. */
-    private static final java.util.concurrent.atomic.AtomicInteger OPEN_CHUNK_SCOPES =
-            new java.util.concurrent.atomic.AtomicInteger();
-    // Unique, nonpersistent, loading-only type per request prevents shared-ticket removal.
+    /**
+     * Open READ and GENERATING scopes: while zero, the ServerChunkCache.getChunk hook reads no ThreadLocal.
+     * Raised before a scope is set and lowered after it is cleared, so a thread inside one sees it non-zero.
+     */
+    private static final AtomicInteger OPEN_CHUNK_SCOPES = new AtomicInteger();
+
     private NetherPortalPreparation() {}
 
     public static Request capture(Entity root, NetherPortalBlock portal, BlockPos entry, ServerLevel source) {
@@ -91,9 +87,7 @@ public final class NetherPortalPreparation {
     }
 
     /** Lock-free: whether {@link #serviceClaimFree} has anything to move. */
-    static boolean hasStaged() {
-        return !STAGED.isEmpty();
-    }
+    static boolean hasStaged() { return !STAGED.isEmpty(); }
 
     /** Called only after all transfer/source claims have been released. */
     public static void serviceClaimFree() {
@@ -105,10 +99,7 @@ public final class NetherPortalPreparation {
         }
     }
 
-    /**
-     * Core has terminalized every request and joined its workers. On success it
-     * drains tickets first; after W this only detaches references, never world work.
-     */
+    /** After workers join: detaches closed references (healthy stops drain tickets first). */
     public static void resetAfterShutdown() {
         Set<Request> requests = retainedRequests();
         for (Request request : requests) {
@@ -123,15 +114,13 @@ public final class NetherPortalPreparation {
 
     /** Main, after core cancellation and the affected bodies' actual quiescence. */
     public static void onLevelUnload(ServerLevel level) {
-        if (!RegionalPlayerEntityTicksV2.isPhysicalServerThread(level.getServer())) {
+        if (!RegionalPlayerEntityTicksV2.isPhysicalServerThread(level.getServer()))
             throw new IllegalStateException("portal level cleanup requires physical Main");
-        }
         BORDERS.remove(level);
         Set<Request> requests = retainedRequests();
         requests.removeIf(request -> !request.closed || !request.referencesLevel(level));
         if (RegionScheduler.workerFailureOrNull() == null) {
-            // These requests can also pin other, surviving dimensions. Release
-            // every native ticket before discarding its only cleanup handle.
+            // Release tickets on surviving dimensions too before dropping the cleanup handle.
             for (Request request : requests) request.releaseTickets();
         }
         detachClosed(requests);
@@ -160,17 +149,14 @@ public final class NetherPortalPreparation {
         for (ServerLevel level : server.getAllLevels()) {
             WorldBorder live = level.getWorldBorder();
             PortalBorderSnapshot previous = BORDERS.get(level);
-            if (previous == null || !previous.matches(live)) {
-                BORDERS.put(level, new PortalBorderSnapshot(live));
-            }
+            if (previous == null || !previous.matches(live)) BORDERS.put(level, new PortalBorderSnapshot(live));
         }
     }
 
     /** Clean post-tick Main only, never from a server executor task or external permit. */
     public static void serviceMain(MinecraftServer server) {
-        if (!RegionalPlayerEntityTicksV2.isPhysicalServerThread(server)) {
+        if (!RegionalPlayerEntityTicksV2.isPhysicalServerThread(server))
             throw new IllegalStateException("portal preparation requires physical Main");
-        }
         RegionScheduler.throwWorkerFailureIfAny();
         if (!RegionScheduler.isActive()) {
             serviceQuiescent(server);
@@ -178,9 +164,7 @@ public final class NetherPortalPreparation {
         }
         publishBorders(server);
         serviceClaimFree();
-        // Ages by Main ticks: a pass repeated between two ticks (a held tick, the wait for the
-        // islands) is no tick, and aging there let a request drop its tickets before the PORTAL
-        // ticket landed (X-06).
+        // Age only on new Main ticks; repeated passes between two ticks do not advance ticket release.
         if (!RegionScheduler.repeatingPostTickBoundary()) {
             Request released;
             while ((released = RELEASE_AFTER_NEXT_TICK.poll()) != null) released.releaseTickets();
@@ -188,9 +172,7 @@ public final class NetherPortalPreparation {
         }
         boolean cold = false;
         for (Request request : ACTIVE) {
-            // The pool pause is the expensive part; prepareMain itself is cheap.
-            // A request that only waits for loads Main already requested pauses
-            // once one of them completes, not on every tick of the load.
+            // Avoid pausing the worker pool while requests only wait on loads Main already issued.
             if (request.wantsMainTurn()) { cold = true; break; }
         }
         if (!cold) return;
@@ -200,9 +182,8 @@ public final class NetherPortalPreparation {
             for (Request request : ACTIVE) {
                 synchronized (request) {
                     if (request.closed || !request.needsMain) continue;
-                    if (request.source.getServer() != server) {
+                    if (request.source.getServer() != server)
                         throw new IllegalStateException("portal preparation crossed server lifetime");
-                    }
                     RegionScheduler.runSuccessBodyIfHealthy(request::prepareMain);
                 }
             }
@@ -220,9 +201,8 @@ public final class NetherPortalPreparation {
 
     /** Explicit post-join lifecycle or clean post-tick flat-worker compatibility only. */
     public static void serviceQuiescent(MinecraftServer server) {
-        if (RegionScheduler.isActive() || !RegionalPlayerEntityTicksV2.isPhysicalServerThread(server)) {
+        if (RegionScheduler.isActive() || !RegionalPlayerEntityTicksV2.isPhysicalServerThread(server))
             throw new IllegalStateException("portal quiescent preparation requires retired workers");
-        }
         RegionScheduler.throwWorkerFailureIfAny();
         publishBorders(server);
         serviceClaimFree();
@@ -235,12 +215,10 @@ public final class NetherPortalPreparation {
             for (Request request : ACTIVE) {
                 synchronized (request) {
                     if (request.closed) continue;
-                    if (request.source.getServer() != server) {
+                    if (request.source.getServer() != server)
                         throw new IllegalStateException("portal preparation crossed server lifetime");
-                    }
-                    if (request.destination != null) {
+                    if (request.destination != null)
                         server.managedBlock(() -> published(request.source) && published(request.destination));
-                    }
                     request.prepareMain();
                 }
             }
@@ -255,8 +233,7 @@ public final class NetherPortalPreparation {
         Request request = READ.get();
         if (request == null) request = GENERATING.get();
         if (request == null) {
-            // Main metadata tails need the real center/size/warnings for packets.
-            // Only an actual worker body may borrow the pinned geometry view.
+            // Only worker bodies borrow the pinned border; Main metadata tails need the live border for packets.
             if (!(Thread.currentThread() instanceof RegionWorkerThread)) return null;
             Object identity = NetherPortalTransfers.currentTransfer();
             if (identity == null) return null;
@@ -303,14 +280,12 @@ public final class NetherPortalPreparation {
         return request != null && request.root == entity ? request.sourceDimensions : null;
     }
 
-    /** Actual stock generation reads retain only their own loading requirements. */
-    public static void retainGenerationChunk(ServerLevel level, int x, int z,
-                                              ChunkStatus status, boolean load) {
+    /** Stock generation reads retain only their own loading requirements. */
+    public static void retainGenerationChunk(ServerLevel level, int x, int z, ChunkStatus status, boolean load) {
         Request request = GENERATING.get();
         if (request == null || !load) return;
-        if (!RegionalPlayerEntityTicksV2.isPhysicalServerThread(level.getServer())) {
+        if (!RegionalPlayerEntityTicksV2.isPhysicalServerThread(level.getServer()))
             throw new IllegalStateException("generation read left physical Main");
-        }
         ChunkRef ref = new ChunkRef(level, ChunkPos.pack(x, z));
         ChunkStatus previousStatus = request.required.get(ref);
         if (previousStatus == null || status.isAfter(previousStatus)) request.required.put(ref, status);
@@ -325,8 +300,7 @@ public final class NetherPortalPreparation {
     }
 
     /** Preserves nullable collision lookups while never entering the worker/Main bridge. */
-    public static ChunkAccess readChunk(ServerLevel level, int x, int z,
-                                        ChunkStatus status, boolean load) {
+    public static ChunkAccess readChunk(ServerLevel level, int x, int z, ChunkStatus status, boolean load) {
         Request request = READ.get();
         if (request == null) throw new IllegalStateException("missing portal read scope");
         ChunkRef ref = new ChunkRef(level, ChunkPos.pack(x, z));
@@ -350,8 +324,7 @@ public final class NetherPortalPreparation {
     }
 
     /** Vanilla double distance, lower-Y tie break; equal ties retain encounter order. */
-    static BlockPos closest(Iterable<BlockPos> positions, BlockPos center, int radius,
-                            Predicate<BlockPos> eligible) {
+    static BlockPos closest(Iterable<BlockPos> positions, BlockPos center, int radius, Predicate<BlockPos> eligible) {
         BlockPos best = null;
         double distance = Double.POSITIVE_INFINITY;
         for (BlockPos pos : positions) {
@@ -366,15 +339,12 @@ public final class NetherPortalPreparation {
         return best;
     }
 
-    static boolean generationDecision(PoiPublicationFence publications,
-                                      java.util.function.BooleanSupplier freshSearch,
-                                      Runnable create) {
+    static boolean generationDecision(PoiPublicationFence publications, BooleanSupplier freshSearch, Runnable create) {
         if (!publications.isPublished()) return false;
         if (freshSearch.getAsBoolean()) return true;
         if (!publications.isPublished()) return false;
         create.run();
-        // Pending publications are tolerated (resolve waits for them); a failure
-        // swallowed by the native executor must still surface here.
+        // Tolerate pending publications (resolve waits), but surface any failure swallowed by the native executor.
         publications.isPublished();
         return true;
     }
@@ -402,6 +372,7 @@ public final class NetherPortalPreparation {
         private final Map<ChunkRef, ChunkStatus> required = new LinkedHashMap<>();
         private final Map<ChunkRef, CompletableFuture<ChunkResult<ChunkAccess>>> loading = new LinkedHashMap<>();
         private final Map<ChunkRef, Ticket> tickets = new LinkedHashMap<>();
+        /** One nonpersistent, loading-only type per request, so no other holder's ticket is removed. */
         private final TicketType ticketType = new TicketType(0L, TicketType.FLAG_LOADING);
         private PortalBorderSnapshot border;
         private BlockPos center;
@@ -410,8 +381,7 @@ public final class NetherPortalPreparation {
         /** The last Main turn ended waiting only for {@link #awaitedLoads}. */
         private volatile boolean waitingOnlyForLoads;
         /** Loads Main already requested; Main reads these without the request lock. */
-        private final Set<CompletableFuture<?>> awaitedLoads =
-                java.util.concurrent.ConcurrentHashMap.newKeySet();
+        private final Set<CompletableFuture<?>> awaitedLoads = ConcurrentHashMap.newKeySet();
         private boolean generate;
         private boolean denied;
         private volatile boolean closed;
@@ -441,18 +411,16 @@ public final class NetherPortalPreparation {
 
         public synchronized List<ChunkRef> footprint() {
             refreshBorder();
-            // Only async cells can gain island ownership through normal topology rebuilds.
-            // Ownership is per grid cell, and promote() of a second chunk in an already
-            // promoted cell is a no-op, so resolve each cell once: the destination square
-            // alone spans up to 17x17 chunks and workers repeat this every attempt.
+            // Ownership and promotion are per grid cell: resolve each once, the destination square spans up
+            // to 17x17 chunks. Only async cells can gain an owner through a topology rebuild.
             ServerLevel lastLevel = null;
             RegionizedServer runtime = null;
-            it.unimi.dsi.fastutil.longs.LongOpenHashSet checkedCells = null;
+            LongOpenHashSet checkedCells = null;
             for (ChunkRef ref : List.copyOf(chunks)) {
                 if (ref.level() != lastLevel) {
                     lastLevel = ref.level();
                     runtime = RegionScheduler.forLevel(lastLevel);
-                    checkedCells = new it.unimi.dsi.fastutil.longs.LongOpenHashSet();
+                    checkedCells = new LongOpenHashSet();
                 }
                 if (runtime == null || !runtime.asyncActive) continue;
                 long cell = runtime.regionizer().grid.keyFor(ref.chunkKey());
@@ -462,9 +430,7 @@ public final class NetherPortalPreparation {
         }
 
         /** The level this portal leads to, null if the server has none. Final: no request lock. */
-        ServerLevel destination() {
-            return destination;
-        }
+        ServerLevel destination() { return destination; }
 
         /** Queue precedence hint only; resolve still validates the acquired attempt. */
         public synchronized boolean readyToAttempt() {
@@ -487,11 +453,7 @@ public final class NetherPortalPreparation {
                     + " published=" + (destination == null ? "-" : published(source) + "/" + published(destination));
         }
 
-        /**
-         * Main's hold diagnostics: null while a load or POI publication this request waits for still
-         * runs, else a key that changes only when the preparation moves on, never with the attempt
-         * flags a worker re-arms on every attempt ({@link #needsMain}, {@link #waitingOnlyForLoads}).
-         */
+        /** Hold diagnostic key: null while loads/POI publications run, else stable unless preparation progresses. */
         synchronized String quietKey() {
             if (closed) return "closed";
             if (destination != null && (!published(source) || !published(destination))) return null;
@@ -507,9 +469,8 @@ public final class NetherPortalPreparation {
             if (closed) throw new IllegalStateException("closed portal preparation");
             ChunkRef ref = new ChunkRef(level, chunkKey);
             chunks.add(ref);
-            if (level.getChunkSource().getChunkNow(ChunkPos.getX(chunkKey), ChunkPos.getZ(chunkKey)) == null) {
+            if (level.getChunkSource().getChunkNow(ChunkPos.getX(chunkKey), ChunkPos.getZ(chunkKey)) == null)
                 require(ref, ChunkStatus.FULL);
-            }
             RegionizedServer runtime = RegionScheduler.forLevel(level);
             if (runtime != null && runtime.asyncActive
                     && runtime.islandOwnerOfChunk(chunkKey) == null) promote(ref);
@@ -532,9 +493,8 @@ public final class NetherPortalPreparation {
             try {
                 sourceAxis = source.getBlockState(entry)
                         .getOptionalValue(BlockStateProperties.HORIZONTAL_AXIS).orElse(Direction.Axis.X);
-                // Vanilla's own method, so that what other mods change in it counts (NetherPortalFix
-                // returns the portal the player came through). NetherPortalExitMixin answers its search
-                // and its creation from this request.
+                // Vanilla's own method, so that mod overrides apply (NetherPortalFix); NetherPortalExitMixin
+                // answers its search and its creation from this request.
                 transition = ((NetherPortalBlockInvoker) portal).fabrolia$getExitPortal(destination, root, entry,
                         center, destination.dimension() == Level.NETHER, border);
                 if (transition != null && transferIdentity != null) TRANSFER_BORDERS.put(transferIdentity, this);
@@ -550,17 +510,13 @@ public final class NetherPortalPreparation {
             }
         }
 
-        /**
-         * Vanilla's {@code PortalForcer.findClosestPortalPosition} on the prepared columns. For the
-         * portal Main created for this request it is empty, as it was for vanilla when it created one:
-         * {@link #createdExit} returns that portal then.
-         */
+        /** Vanilla's {@code findClosestPortalPosition} on prepared columns; empty if it matches Main's new portal. */
         public Optional<BlockPos> closestExit() {
             List<BlockPos> positions = snapshotPositions(false);
             if (positions == null) throw ReadinessMiss.INSTANCE;
             BlockPos selected = closest(positions, center, radius, pos -> border.isWithinBounds(pos)
                     && destination.getBlockState(pos).hasProperty(BlockStateProperties.HORIZONTAL_AXIS));
-            // A spectator gets no new portal, but it may use this one.
+            // A spectator gets no new portal, but may use an existing one.
             if (selected == null || created == null || root.isSpectator()) return Optional.ofNullable(selected);
             BlockState state = destination.getBlockState(selected);
             BlockUtil.FoundRectangle rectangle = BlockUtil.getLargestRectangleAround(selected,
@@ -587,8 +543,6 @@ public final class NetherPortalPreparation {
             if (transferIdentity != null) TRANSFER_BORDERS.remove(transferIdentity, this);
             RELEASE.add(this);
         }
-
-        public void cancel() { close(); }
 
         private synchronized boolean referencesLevel(ServerLevel level) {
             if (source == level || destination == level) return true;
@@ -624,8 +578,7 @@ public final class NetherPortalPreparation {
             int z = ChunkPos.getZ(ref.chunkKey()) >> shift;
             int originX = ChunkPos.getX(originChunk) >> shift;
             int originZ = ChunkPos.getZ(originChunk) >> shift;
-            // An actual FULL center promotes its cell to CORE on ordinary rebuild;
-            // the real configured grid's one-cell halo covers these dependencies.
+            // A FULL center promotes its cell to CORE; its one-cell halo covers adjacent dependencies.
             if (Math.abs((long) x - originX) <= 1 && Math.abs((long) z - originZ) <= 1) {
                 require(new ChunkRef(ref.level(), originChunk), ChunkStatus.FULL);
                 return;
@@ -646,10 +599,7 @@ public final class NetherPortalPreparation {
                 requestMain();
                 return;
             }
-            // An unchanged demand whose load is still running is no new Main work:
-            // its ticket and future already exist. Worker footprint checks repeat
-            // this for every attempt, and re-arming a Main turn for it paused the
-            // whole worker pool each tick until the chunk had loaded.
+            // Don't re-arm a Main turn while the load for an unchanged demand is already running.
             CompletableFuture<ChunkResult<ChunkAccess>> pending = loading.get(ref);
             if (pending != null && !pending.isDone()) awaitLoad(pending);
             else requestMain();
@@ -667,11 +617,7 @@ public final class NetherPortalPreparation {
             needsMain = true;
         }
 
-        /**
-         * Whether a Main turn can progress this request now. A request that waits
-         * only for loads Main already requested would repeat the same prepareMain
-         * result, so it does not pause the worker pool until one of them completes.
-         */
+        /** True when a Main turn can make progress (not waiting solely on unfinished loads). */
         boolean wantsMainTurn() {
             if (closed || !needsMain) return false;
             if (!waitingOnlyForLoads) return true;
@@ -687,8 +633,7 @@ public final class NetherPortalPreparation {
             PortalBorderSnapshot current = BORDERS.get(destination);
             if (current == null) { requestMain(); return; }
             if (current == border) return;
-            // A changed border moves the search square; a pending wait no longer
-            // describes the whole remaining Main work.
+            // A changed border moves the search square, so the awaited loads are not all that is left.
             if (border != null) waitingOnlyForLoads = false;
             border = current;
             double scale = DimensionType.getTeleportationScale(source.dimensionType(), destination.dimensionType());
@@ -698,14 +643,12 @@ public final class NetherPortalPreparation {
                     center.getZ() - radius, center.getZ() + radius);
         }
 
-
         private void prepareMain() {
             awaitedLoads.clear();
             waitingOnlyForLoads = true;
             try {
                 prepareMainTurn();
             } finally {
-                // Every other reason went through requestMain(), which already cleared it.
                 if (!needsMain || awaitedLoads.isEmpty()) waitingOnlyForLoads = false;
             }
         }
@@ -732,11 +675,11 @@ public final class NetherPortalPreparation {
                                 ChunkPos.getX(ref.chunkKey()), ChunkPos.getZ(ref.chunkKey()), demand.getValue(), true));
                 if (QUIESCENT.get()) ref.level().getChunkSource().mainThreadProcessor.managedBlock(future::isDone);
                 if (!future.isDone()) { awaitLoad(future); continue; }
-                if (future.join().orElse(null) == null) throw new IllegalStateException("portal chunk preparation returned unloaded chunk");
+                if (future.join().orElse(null) == null)
+                    throw new IllegalStateException("portal chunk preparation returned unloaded chunk");
             }
             if (positions == null || needsMain || !generate || root.isSpectator()) return;
             positions = snapshotPositions(true);
-            // A null snapshot has already recorded its own reason.
             if (positions == null || needsMain) { needsMain = true; return; }
             if (!published(destination)) { requestMain(); return; }
             List<BlockPos> freshPositions = positions;
@@ -767,17 +710,14 @@ public final class NetherPortalPreparation {
             int minZ = (center.getZ() - radius) >> 4;
             int maxZ = (center.getZ() + radius) >> 4;
             boolean ready = true;
-            // Whether every miss is a load Main already requested (see awaitLoad).
+            // Whether every miss is a load Main already requested.
             boolean loadsOnly = true;
-            // Columns outside these bounds contribute no square-filtered record. Detached
-            // snapshots never query that disposable outer ring or call live getOrLoad.
             for (int z = minZ; z <= maxZ; z++) {
                 for (int x = minX; x <= maxX; x++) {
                     ChunkPos chunk = new ChunkPos(x, z);
                     if (main) {
                         CompletableFuture<?> prefetched = destination.getPoiManager().prefetch(x, z);
-                        // 26.4 returns null for a column that is already loaded; vanilla's
-                        // ChunkMap caller maps that to a completed future, and so do we.
+                        // Null for a column that is already loaded, as vanilla's ChunkMap handles it.
                         if (prefetched == null) prefetched = CompletableFuture.completedFuture(null);
                         if (QUIESCENT.get()) destination.getServer().managedBlock(prefetched::isDone);
                         if (!prefetched.isDone()) { awaitLoad(prefetched); ready = false; continue; }

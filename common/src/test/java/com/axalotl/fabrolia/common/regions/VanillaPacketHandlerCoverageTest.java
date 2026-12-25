@@ -260,7 +260,7 @@ class VanillaPacketHandlerCoverageTest {
         String heads = ticks.substring(from, ticks.indexOf("\n    }\n", from));
         for (String packet : java.util.List.of("ServerboundMovePlayerPacket", "ServerboundAcceptTeleportationPacket",
                 "ServerboundSetCarriedItemPacket", "ServerboundMoveVehiclePacket", "ServerboundPaddleBoatPacket")) {
-            assertTrue(heads.contains("packet instanceof net.minecraft.network.protocol.game." + packet), packet);
+            assertTrue(heads.contains("packet instanceof " + packet), packet);
         }
         assertTrue(!heads.contains("isPassenger()"), "a rider's look sets the position, too");
         String claim = ticks.substring(ticks.indexOf("while (venue != null && venueClaim == null"),

@@ -78,35 +78,6 @@ final class IslandEntityBarrierWaitTest {
     }
 
     @Test
-    void ownPublishedSubBatchAdvancesTheRealBarrierWithoutAnOrdinaryWorker() throws Exception {
-        try (Fixture fixture = new Fixture()) {
-            CountDownLatch helped = new CountDownLatch(1);
-            AtomicInteger helperRuns = new AtomicInteger();
-            AtomicReference<Thread> helperThread = new AtomicReference<>();
-            assertTrue(fixture.pool.enqueueHelpTask(fixture.sourceRegion, () -> {
-                helperThread.set(Thread.currentThread());
-                helperRuns.incrementAndGet();
-                helped.countDown();
-            }));
-            Worker waiter = fixture.startWait();
-            try {
-                assertTrue(helped.await(2, TimeUnit.SECONDS),
-                        "all available workers are coordinators; own fan-in must still progress");
-                fixture.completeOwnPhase();
-            } finally {
-                fixture.finishWait(waiter);
-            }
-            assertNull(waiter.failure.get());
-            assertSame(waiter.thread, helperThread.get());
-            assertEquals(1, helperRuns.get());
-            Worker duplicateDrain = fixture.startWorker(fixture::drainReady);
-            duplicateDrain.join();
-            assertNull(duplicateDrain.failure.get());
-            assertEquals(1, helperRuns.get(), "the published ready duplicate replayed the own helper");
-        }
-    }
-
-    @Test
     void globalAndMainSafeDependenciesCanUnblockTheOwnMember() throws Exception {
         try (Fixture fixture = new Fixture()) {
             CountDownLatch dependenciesFinished = new CountDownLatch(2);
@@ -130,21 +101,6 @@ final class IslandEntityBarrierWaitTest {
             assertNull(waiter.failure.get());
             assertEquals(List.of("global", "mainSafe"), order);
             assertFalse(fixture.barrier.isCompletedExceptionally());
-        }
-    }
-
-    @Test
-    void ownHelperFatalEscapesUnchangedWithoutManufacturingBarrierSuccess() throws Exception {
-        try (Fixture fixture = new Fixture()) {
-            AssertionError original = new AssertionError("own sub-batch failed");
-            assertTrue(fixture.pool.enqueueHelpTask(fixture.sourceRegion, () -> {
-                throw original;
-            }));
-            Worker waiter = fixture.startWait();
-            waiter.join();
-            assertSame(original, waiter.failure.get());
-            assertSame(original, fixture.pool.fatalFailureOrNull());
-            assertFalse(fixture.barrier.isDone(), "failed own work cannot contribute success");
         }
     }
 

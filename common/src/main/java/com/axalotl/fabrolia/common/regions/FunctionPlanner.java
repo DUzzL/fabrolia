@@ -21,23 +21,15 @@ import java.util.Map;
 import java.util.Set;
 
 /**
- * Builds a {@link FunctionPlan} from the structural IR of one function
- * generation plus that generation's tags, predicates and advancement rewards.
- *
- * <p>Classification is an allowlist: a body is owner-local only when every
- * command of its call-graph closure is known to touch nothing but the bound
- * entity ({@code @s}), state written only by fenced Main code (constants,
- * storage, teams — read only), or packets to players near the entity.
- *
- * <p>The order between functions is vanilla's: a root whose lines look at what
- * another function does beyond their entity's island is Main-resident, and a
- * scheduled function that touches what the tick functions of the islands look
- * at makes its tick a whole one ({@link IslandFunctionHead#beginTickFunctions}).
- * {@link FunctionFootprints} finds out who touches what.
+ * Builds a {@link FunctionPlan} from one generation's structural IR, tags, predicates, and
+ * advancement rewards. Classification is an allowlist: a body is owner-local only when its whole
+ * call-graph closure touches only {@code @s}, read-only Main-fenced state, or nearby packets.
+ * Vanilla cross-function order is preserved via {@link FunctionFootprints}: roots that depend on
+ * other functions across islands stay Main-resident, and conflicting timers force a full tick.
  */
 public final class FunctionPlanner {
 
-    /** Everything the planner reads, all from ONE activated generation. */
+    /** Everything the planner reads from one activated generation. */
     public interface Sources {
         FunctionIR.Function ir(Identifier id);
         CommandFunction<CommandSourceStack> function(Identifier id);
@@ -46,12 +38,9 @@ public final class FunctionPlanner {
         List<Identifier> tag(Identifier id);
         /** Encoded loot predicate, or null. */
         JsonElement predicate(String id);
-        /** The reward function of every loaded advancement that has one, by the advancement's id. */
+        /** Reward function of each loaded advancement that has one, keyed by advancement id. */
         Map<Identifier, Identifier> rewards();
-        /**
-         * Function ids of every enchantment {@code run_function} effect, each with
-         * the "enchantment slot" labels that reach it, in registry order.
-         */
+        /** Enchantment {@code run_function} ids mapped to their "enchantment slot" labels, in registry order. */
         default Map<Identifier, List<String>> enchantmentFunctions() {
             return Map.of();
         }
@@ -79,12 +68,8 @@ public final class FunctionPlanner {
         return new FunctionPlanner(sources).plan();
     }
 
-    // ------------------------------------------------------------------
-    // Plan
-    // ------------------------------------------------------------------
-
     private FunctionPlan plan() {
-        // Owner-local proofs (C2 rewards, worker execute), per exact object.
+        // Owner-local proofs (advancement rewards, worker execute), per exact object.
         Set<CommandFunction<?>> ownerLocal = Collections.newSetFromMap(new IdentityHashMap<>());
         Set<Identifier> ownerLocalIds = new HashSet<>();
         for (Identifier id : sources.functionIds()) {
@@ -98,7 +83,6 @@ public final class FunctionPlanner {
             }
         }
 
-        // Candidate roots.
         List<Identifier> tickIds = sources.tag(TICK);
         if (tickIds == null) tickIds = List.of();
         LinkedHashSet<Identifier> tickSet = new LinkedHashSet<>(tickIds);
@@ -123,8 +107,7 @@ public final class FunctionPlanner {
         ArrayList<String> notes = new ArrayList<>();
         Set<String> looseTimers = keepVanillaOrder(drafts.values(), notes);
 
-        // Main-resident code: #load, non-partitioned roots, every other
-        // schedule target, rewards that are not owner-local.
+        // Main-resident code: #load, non-partitioned roots, schedule targets, non-owner-local rewards.
         LinkedHashMap<String, String> mainWrites = new LinkedHashMap<>();
         LinkedHashMap<String, String> mainReads = new LinkedHashMap<>();
         LinkedHashSet<Identifier> mainResident = new LinkedHashSet<>();
@@ -150,7 +133,7 @@ public final class FunctionPlanner {
             for (String r : fx.reads) mainReads.putIfAbsent(r, id.toString());
         }
 
-        // Second pass: the conflict rule on island lines.
+        // Second pass: apply the conflict rule to island lines.
         ArrayList<FunctionPlan.RootPlan> tickRoots = new ArrayList<>();
         LinkedHashMap<Identifier, FunctionPlan.RootPlan> loops = new LinkedHashMap<>();
         for (Draft d : drafts.values()) {
@@ -161,8 +144,6 @@ public final class FunctionPlanner {
         if (!mainResident.isEmpty()) {
             notes.add("Main-resident functions considered by the conflict rule: " + mainResident.size());
         }
-        // Callback functions vanilla runs inside an entity's or player's tick:
-        // owner-local ones run there, the rest take the fenced Main route.
         for (Map.Entry<Identifier, List<String>> e : sources.enchantmentFunctions().entrySet()) {
             notes.add(callbackNote("enchantment run_function", e.getKey(), e.getValue(), ownerLocalIds,
                     "on the entity's owner", "routed: the owner parks, fenced Main runs it at that point"));
@@ -171,8 +152,7 @@ public final class FunctionPlanner {
             notes.add(callbackNote("advancement reward", reward, List.of(), ownerLocalIds,
                     "on the player's owner", "routed to fenced Main (advancement FIFO)"));
         }
-        // FIX11: command-state verdicts (whole call closure), per id and per exact object. With the
-        // switch off nothing reads them: no analysis (every function then has no verdict).
+        // Command-state verdicts (whole call closure), per id and exact object; skipped when disabled.
         Map<Identifier, CommandStateFunctions.Verdict> stateIds = CommandState.FUNCTIONS_ENABLED
                 ? CommandStateFunctions.compute(sources.functionIds(), sources::ir)
                 : Map.of();
@@ -187,12 +167,9 @@ public final class FunctionPlanner {
     }
 
     /**
-     * Vanilla runs one line for every entity, then the next line, one function after the other. Islands run their
-     * lines beside each other and after Main's functions of the tick. That is the same as long as no line looks at
-     * what another one does elsewhere, and none at what it does itself; a root whose lines do so stays with Main, or a
-     * detection gets lost and a payment happens twice.
-     *
-     * @return the {@code schedule} targets that may run before the tick functions of the islands
+     * Keeps any root on Main whose lines depend on self or cross-island side effects of another function
+     * (vanilla executes one line across all entities before the next). Returns {@code schedule} targets
+     * independent of island tick functions that may run before them.
      */
     private Set<String> keepVanillaOrder(Iterable<Draft> drafts, List<String> notes) {
         List<Draft> islands = new ArrayList<>();
@@ -408,10 +385,6 @@ public final class FunctionPlanner {
         return null;
     }
 
-    // ------------------------------------------------------------------
-    // Root lines
-    // ------------------------------------------------------------------
-
     static boolean isSelfRearm(FunctionIR.Line line, Identifier self) {
         if (line.stages().size() != 1) return false;
         FunctionIR.Stage s = line.stages().getFirst();
@@ -499,17 +472,10 @@ public final class FunctionPlanner {
             }
         }
         Ctx body = new Ctx(self, false);
-        stages(stages, fan + 1, body, fx, where, true);
+        stages(stages, fan + 1, body, fx, where);
         if (fx.timerReason != null) {
-            // A partitioned line runs once per ISLAND tick (island head, escalated
-            // to Main), but schedule computes its trigger time from the world tick
-            // W and the TimerQueue dedupes (id, time): island ticks Main drains
-            // within one W tick collapse into one event (append lost executions
-            // under Main jitter), a W tick without an island tick queues nothing
-            // (a replace that vanilla keeps postponing fires), and several islands
-            // add one event each. Deliberate: the whole root stays Main-resident,
-            // so it runs once per W tick like the queue it writes (its other lines
-            // keep W cadence too, and the root takes the tick-head fence).
+            // Deliberate: TimerQueue dedupes by (id, worldTick), so running per island tick would
+            // collapse or multiply scheduled events; keep the whole root Main-resident at world-tick cadence.
             dl.kind = FunctionPlan.LineKind.GLOBAL;
             String timer = fx.timerReason.startsWith(where + ": ")
                     ? fx.timerReason.substring(where.length() + 2) : fx.timerReason;
@@ -550,10 +516,6 @@ public final class FunctionPlanner {
         return Self.ANY;
     }
 
-    // ------------------------------------------------------------------
-    // Function closure
-    // ------------------------------------------------------------------
-
     FunctionEffects analyzeFunction(Identifier id, Ctx ctx) {
         HashMap<Ctx, FunctionEffects> byCtx = memo.computeIfAbsent(id, k -> new HashMap<>());
         FunctionEffects cached = byCtx.get(ctx);
@@ -572,7 +534,7 @@ public final class FunctionPlanner {
                 fx.global(id.toString(), "macro function");
             } else {
                 for (FunctionIR.Line line : ir.lines()) {
-                    stages(line.stages(), 0, ctx, fx, id + ":" + line.sourceLine(), false);
+                    stages(line.stages(), 0, ctx, fx, id + ":" + line.sourceLine());
                 }
             }
         } finally {
@@ -601,22 +563,16 @@ public final class FunctionPlanner {
         }
     }
 
-    // ------------------------------------------------------------------
-    // Stages
-    // ------------------------------------------------------------------
-
-    private void stages(List<FunctionIR.Stage> stages, int from, Ctx ctx, FunctionEffects fx,
-                        String where, boolean rootBody) {
+    private void stages(List<FunctionIR.Stage> stages, int from, Ctx ctx, FunctionEffects fx, String where) {
         Ctx c = ctx;
         for (int i = from; i < stages.size(); i++) {
             FunctionIR.Stage s = stages.get(i);
             if (s.executable()) {
-                command(s, c, fx, where, rootBody);
+                command(s, c, fx, where);
             } else {
                 c = modifier(s, c, fx, where, false);
             }
-            // Keep classifying after a global stage: Main-resident write sets
-            // (conflict rule) need every determinable write of the closure.
+            // Keep classifying after a global stage: Main-resident write sets need all determinable writes.
         }
     }
 
@@ -629,7 +585,7 @@ public final class FunctionPlanner {
                 return ctx;
             }
             case "as" -> {
-                if (!selfSelector(s.arg("targets"), ctx, fx, where, "execute as")) return ctx;
+                selfSelector(s.arg("targets"), ctx, fx, where, "execute as");
                 return ctx;
             }
             case "at" -> {
@@ -688,7 +644,7 @@ public final class FunctionPlanner {
                     case "storage" -> fx.read("storage:" + textOf(s.arg("source")));
                     case "entity" -> {
                         if (selfSelector(s.arg("source"), ctx, fx, where, "if data entity")) {
-                            selfData(ctx, fx, where, false);
+                            selfData(ctx, fx, where);
                         }
                     }
                     default -> fx.global(where, "if data " + type);
@@ -723,12 +679,7 @@ public final class FunctionPlanner {
         }
     }
 
-    // ------------------------------------------------------------------
-    // Executable commands
-    // ------------------------------------------------------------------
-
-    private void command(FunctionIR.Stage s, Ctx ctx, FunctionEffects fx, String where,
-                         boolean rootBody) {
+    private void command(FunctionIR.Stage s, Ctx ctx, FunctionEffects fx, String where) {
         String head = s.head();
         List<String> lits = s.literals();
         switch (head) {
@@ -741,8 +692,7 @@ public final class FunctionPlanner {
                 }
             }
             case "return" -> {
-                // Frame-local inside a callee; a root line's own return is
-                // rejected by classifyRootLine (it would end the whole root).
+                // Frame-local inside a callee; a root line's own return is rejected by classifyRootLine.
             }
             case "scoreboard" -> scoreboard(s, lits, ctx, fx, where);
             case "schedule" -> fx.timerQueue(where, "command schedule writes the world-tick TimerQueue");
@@ -753,16 +703,13 @@ public final class FunctionPlanner {
                 selfSelector(s.arg("targets"), ctx, fx, where, "tag");
             }
             case "advancement" -> {
-                // grant/revoke @s: C1 runs both synchronously on the owner. A
-                // grant's global tails (chat announcement, non-owner-local reward
-                // functions, loot) go through the C2 routing point
-                // (AdvancementRewardRouting), which routes them to fenced Main.
+                // grant/revoke @s run on the owner; global tails (chat, non-owner-local rewards, loot) route to Main.
                 FunctionIR.Node adv = s.hasLiteral("only") ? s.arg("advancement") : null;
                 fx.write("adv:" + (adv != null ? adv.text() : "*"));
                 selfSelector(s.arg("targets"), ctx, fx, where, "advancement");
             }
             case "clear", "give", "enchant" -> {
-                // Inventory triggers may award advancements (C1 on the owner).
+                // Inventory triggers may award advancements on the owner.
                 fx.write("adv:*");
                 if (selfSelector(s.arg("targets"), ctx, fx, where, head)) fx.write("inventory");
             }
@@ -845,7 +792,7 @@ public final class FunctionPlanner {
             fx.global(where, "item " + String.join(" ", lits.subList(1, Math.min(lits.size(), 3))));
             return;
         }
-        // Inventory triggers may award advancements (C1 on the owner).
+        // Inventory triggers may award advancements on the owner.
         fx.write("adv:*");
         if (!selfSelector(s.arg("targets"), ctx, fx, where, "item replace entity")) return;
         fx.write("inventory");
@@ -881,14 +828,13 @@ public final class FunctionPlanner {
             }
             case "entity" -> {
                 if (write) {
-                    // Entity.load of the merged tag: Pos teleports, Team joins
-                    // teams, UUID/type data rewrites — never owner-local.
+                    // Entity.load can teleport, change teams, or rewrite UUID/type — never owner-local.
                     fx.write("entitydata");
                     fx.global(where, "data " + op + " entity reloads the whole entity");
                     return;
                 }
                 if (!selfSelector(s.arg("target"), ctx, fx, where, "data entity")) return;
-                if (!selfData(ctx, fx, where, false)) return;
+                if (!selfData(ctx, fx, where)) return;
             }
             default -> {
                 fx.global(where, "data " + op + " " + targetType);
@@ -903,7 +849,7 @@ public final class FunctionPlanner {
                 case "storage" -> fx.read("storage:" + textOf(s.arg("source")));
                 case "entity" -> {
                     if (selfSelector(s.arg("source"), ctx, fx, where, "data from entity")) {
-                        selfData(ctx, fx, where, false);
+                        selfData(ctx, fx, where);
                     }
                 }
                 default -> fx.global(where, "data source " + type);
@@ -929,13 +875,9 @@ public final class FunctionPlanner {
         }
     }
 
-    // ------------------------------------------------------------------
-    // Selectors, holders, predicates
-    // ------------------------------------------------------------------
-
     /**
-     * {@code @s}-only selector; records its option reads either way (Main
-     * write/read sets). False (and global) when it may reach another entity.
+     * {@code @s}-only selector; records its option reads either way (Main write/read sets).
+     * Returns false (and marks global) when it may reach another entity.
      */
     private boolean selfSelector(FunctionIR.Node node, Ctx ctx, FunctionEffects fx, String where,
                                  String what) {
@@ -1028,13 +970,12 @@ public final class FunctionPlanner {
                 ctx.self().playerPossible(), originAtSelf, fx, where);
     }
 
-    private boolean selfData(Ctx ctx, FunctionEffects fx, String where, boolean write) {
+    private boolean selfData(Ctx ctx, FunctionEffects fx, String where) {
         if (ctx.self().playerPossible()) {
-            fx.global(where, (write ? "NBT write" : "full NBT read") + " of a possible player");
+            fx.global(where, "full NBT read of a possible player");
             return false;
         }
-        if (write) fx.write("entitydata");
-        else fx.read("entitydata");
+        fx.read("entitydata");
         return true;
     }
 
@@ -1080,10 +1021,6 @@ public final class FunctionPlanner {
         }
     }
 
-    // ------------------------------------------------------------------
-    // Text helpers
-    // ------------------------------------------------------------------
-
     private static String textOf(FunctionIR.Node node) {
         return node == null ? "" : node.text();
     }
@@ -1112,7 +1049,10 @@ public final class FunctionPlanner {
                 || text.contains("entity");
     }
 
-    /** A {@code schedule function} command: the function or {@code #tag}, and how many ticks later ({@code -1}: unknown). */
+    /**
+     * A {@code schedule function} command: the function or {@code #tag}, and how many ticks later ({@code -1}:
+     * unknown).
+     */
     record Timer(String target, int ticks) {}
 
     static List<Timer> timers(FunctionIR.Line line) {

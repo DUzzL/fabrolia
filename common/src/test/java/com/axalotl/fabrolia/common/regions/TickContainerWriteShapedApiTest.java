@@ -209,27 +209,6 @@ class TickContainerWriteShapedApiTest {
                         + "position never reschedules");
     }
 
-    /** {@code compact} must be a true no-op on a healthy container: not one
-     *  tick added, removed or reordered, on either implementation. */
-    @Test
-    void compactPreservesEveryTickOnBothImplementations() {
-        for (LevelChunkTicks<String> c : List.<LevelChunkTicks<String>>of(
-                new LevelChunkTicks<>(), new LithiumBucketChunkTicks<>())) {
-            c.schedule(tick("a", 0, 100, 0));
-            c.schedule(tick("b", 1, 100, 1));
-            c.schedule(tick("c", 2, 200, 2));
-
-            TickDomains.compact(c);
-
-            List<String> order = new ArrayList<>();
-            for (ScheduledTick<String> t; c.peek() != null && (t = c.poll()) != null; ) {
-                order.add(t.type());
-            }
-            assertEquals(List.of("a", "b", "c"), order,
-                    c.getClass().getSimpleName() + ": compact must not disturb drain order");
-        }
-    }
-
     /**
      * Container primed into the state audit §4.5 describes: a bucket with a
      * LOWER key exists (same triggerTick, higher priority — ordinary redstone)

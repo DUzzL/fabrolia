@@ -1,5 +1,6 @@
 package com.axalotl.fabrolia.common.regions;
 
+import com.axalotl.fabrolia.common.parallelised.advancement.AdvancementBatchScope;
 import com.axalotl.fabrolia.common.parallelised.advancement.AdvancementBuffer;
 import com.mojang.brigadier.RedirectModifier;
 import com.mojang.brigadier.context.CommandContext;
@@ -35,29 +36,18 @@ import java.util.function.Predicate;
 import java.util.function.Supplier;
 
 /**
- * Per-tick datapack roots executed per ownership partition instead of on Main
- * under a global quiesce (docs/ASYNC-ISLANDS.md §12, "Datapacks on island heads").
- *
- * <p>Main publishes a snapshot of ARMED roots each tick: the partitioned
- * {@code #minecraft:tick} roots (after {@code #load} ran) while the tick rate
- * runs normally, and the partitioned 1t self-rearming loops whose TimerQueue
- * callback fired. Every island unit runs the armed roots once per island tick
- * at its function head, for the entities whose {@link FunctionPassMark} it
- * claims; Main runs them for the global remainder at vanilla's function point.
- * Lines whose body is not owner-local escalate on match: the first match of a
- * head hands the rest of that head (with the matches already evaluated) to
- * fenced Main in ONE routed body, still restricted to the head's members. So does
- * a line that granted a reward Main has to give: vanilla gives it before the next line.
- * In a whole tick ({@link #beginTickFunctions}) Main runs every root itself.
+ * Per-tick datapack roots executed per ownership partition instead of on Main under a global quiesce.
+ * Main publishes a snapshot of armed partitioned {@code #minecraft:tick} roots and 1t self-rearming
+ * loops each tick; each island runs them at its head for entities it claims via {@link FunctionPassMark},
+ * and Main runs them for the global remainder. Non-owner-local lines or pending Main rewards escalate
+ * the rest of the head to fenced Main in one routed body. In a whole tick ({@link #beginTickFunctions}),
+ * Main runs every root itself.
  */
 public final class IslandFunctionHead {
 
     private static final Logger LOGGER = LoggerFactory.getLogger("Fabrolia-Functions");
 
-    /**
-     * Armed roots of exactly one plan generation; {@code steps} = their lines, tick roots first; {@code resting} =
-     * {@link #resting(List)} of them.
-     */
+    /** Armed roots of one plan generation; {@code steps} orders tick roots before loops. */
     record Armed(FunctionPlan plan, List<FunctionPlan.RootPlan> tickRoots,
                  List<FunctionPlan.RootPlan> loops, boolean mayEscalate, List<Step> steps,
                  Predicate<Entity> resting) {
@@ -76,7 +66,7 @@ public final class IslandFunctionHead {
             return tickRoots.isEmpty() && loops.isEmpty();
         }
 
-        /** Some line may need the global fence: ESCALATE, or fake-player inputs to precheck. */
+        /** True if any line may need the global fence (ESCALATE or fake-player precheck). */
         private static boolean mayEscalate(List<FunctionPlan.RootPlan> roots) {
             for (FunctionPlan.RootPlan root : roots) {
                 for (FunctionPlan.LinePlan line : root.lines()) {
@@ -116,26 +106,18 @@ public final class IslandFunctionHead {
         return -((long) server.getTickCount()) - 1L;
     }
 
-    // ------------------------------------------------------------------
-    // Arming (physical Main)
-    // ------------------------------------------------------------------
-
-    /** Main-confined: the server tick whose functions all run on Main ({@link #beginTickFunctions}). */
+    /** Main-confined: server tick whose functions all run on Main ({@link #beginTickFunctions}). */
     private static long wholeTick = Long.MIN_VALUE;
 
-    /** What the server's timer queue has to answer. */
+    /** Server timer queue query for functions ordered after island tick functions. */
     public interface Timers {
-        /** Whether a function that must not overtake the tick functions of the islands is due at {@code time}. */
+        /** True if a function that must not overtake island tick functions is due at {@code time}. */
         boolean fabrolia$orderedFunctionDue(FunctionPlan plan, long time);
     }
 
     /**
-     * Head of the tick tag. Main runs the timers of a tick before any island starts it, and so before the islands'
-     * tick functions. When one of those timers changes what a tick function looks at (it resets the score that the
-     * function has to find first), all functions of this tick run on Main in vanilla's order: the tag, then the
-     * timers. The heads of this tick find nobody left to run them for.
-     *
-     * @return whether they do
+     * Head of the tick tag: returns true when a due timer conflicts with island tick functions,
+     * forcing all functions of this tick to run on Main in vanilla order (tag, then timers).
      */
     public static boolean beginTickFunctions(FunctionPlan plan, MinecraftServer server) {
         born = null;
@@ -150,7 +132,7 @@ public final class IslandFunctionHead {
         return wholeTick == server.getTickCount();
     }
 
-    /** The tag ran: in a whole tick nobody owes its functions any more, else Main those of the removed players. */
+    /** After the tick tag: claims all entities on a whole tick, else records removed players for Main. */
     public static void endTickFunctions(FunctionPlan plan, MinecraftServer server) {
         removedPlayers.clear();
         if (!wholeTick(server)) {
@@ -173,10 +155,7 @@ public final class IslandFunctionHead {
         born = new ArrayList<>();
     }
 
-    /**
-     * Main-confined: the players that the tag of this tick found on the player list although their entity is in no
-     * level any more ({@link FunctionPartition#removedPlayer}).
-     */
+    /** Main-confined: removed players still on the player list ({@link FunctionPartition#removedPlayer}). */
     private static final ArrayList<ServerPlayer> removedPlayers = new ArrayList<>(1);
 
     /** Before the listener tick of {@code player}, under Main's claim of the island it stands in. */
@@ -190,13 +169,10 @@ public final class IslandFunctionHead {
         runPassOnMain(armed.plan(), armed.steps(), openLate(partition), player.level().getServer());
     }
 
-    /**
-     * Main-confined: what selectors can find since the last look, null while nobody asks. A summon is only the usual
-     * case; a mob that changed the dimension and a chunk that has just become visible count as well.
-     */
+    /** Main-confined: entities newly visible to selectors since the last adoption, or null when inactive. */
     private static ArrayList<Entity> born;
 
-    /** An entity enters its level's lookup (any thread). */
+    /** Called when an entity enters its level's lookup (any thread). */
     public static void entityVisible(ServerLevel level, Entity entity) {
         FunctionPartition running = IslandFunctionScope.current();
         if (running != null) running.bornHere(entity);
@@ -205,9 +181,8 @@ public final class IslandFunctionHead {
     }
 
     /**
-     * End of the tick tag: arm the partitioned #tick roots (or nothing). Runs
-     * after the tag so a reload's {@code #load} precedes every island's first
-     * pass of the new generation.
+     * End of the tick tag: arms partitioned {@code #tick} roots (or none). Runs after the tag so
+     * a reload's {@code #load} precedes every island's first pass of the new generation.
      */
     public static void publishTickRoots(FunctionPlan plan, boolean arm) {
         if (!arm) {
@@ -226,12 +201,7 @@ public final class IslandFunctionHead {
     /** Main-confined: a remainder pass of this timer tick took the fence and keeps it. */
     private static boolean timerStickyFence;
 
-    /**
-     * Start of the server TimerQueue tick.
-     *
-     * @return whether this call opened the sticky-fence scope (false when nested
-     *         in an open one); only the opener calls {@link #closeTimerTickFence}
-     */
+    /** Starts the server TimerQueue tick; returns true if this call opened the sticky-fence scope. */
     public static boolean beginTimerTick() {
         FIRED.clear();
         firedPlan = null;
@@ -241,9 +211,8 @@ public final class IslandFunctionHead {
     }
 
     /**
-     * Whether this timer tick took a sticky remainder fence; clears the marker
-     * and the open scope. The caller then owns exactly one
-     * {@link IslandCommands#releaseAllExcept} for a {@code true} result.
+     * Returns whether this timer tick took a sticky remainder fence and clears the scope;
+     * the caller owns one {@link IslandCommands#releaseAllExcept} on {@code true}.
      */
     public static boolean closeTimerTickFence() {
         boolean held = timerStickyFence;
@@ -252,7 +221,7 @@ public final class IslandFunctionHead {
         return held;
     }
 
-    /** End of the server TimerQueue tick: exactly the loops that fired are armed. */
+    /** End of the server TimerQueue tick: arms only the loops that fired. */
     public static void endTimerTick(MinecraftServer server) {
         FunctionPlan plan = FunctionAnalyzer.plan();
         List<FunctionPlan.RootPlan> loops = firedPlan == plan ? List.copyOf(FIRED) : List.of();
@@ -264,13 +233,13 @@ public final class IslandFunctionHead {
         timerTickDone = server.getTickCount();
         mainPass = null;
         if (born != null && wholeTick(server)) {
-            // Vanilla's tick functions meet what a timer summons in the next tick.
+            // Vanilla tick functions meet entities summoned by a timer on the next tick.
             for (Entity e : born) ((FunctionPassMark) e).fabrolia$claimFunctionPass(mainPassId(server));
             born = null;
         }
     }
 
-    /** Main-confined: the loop a {@code remove} just disarmed (a replace-schedule re-adds it). */
+    /** Main-confined: loop a {@code remove} just disarmed (a replace-schedule re-adds it). */
     private static FunctionPlan.RootPlan lastDisarmed;
 
     /** {@code /schedule clear} (or any Main removal) of an armed loop disarms it now. */
@@ -287,10 +256,7 @@ public final class IslandFunctionHead {
         }
     }
 
-    /**
-     * Main {@code schedule} of a loop right after its removal (vanilla
-     * {@code schedule … replace} = remove + schedule): the loop stays armed.
-     */
+    /** Re-arms a loop immediately re-scheduled by vanilla {@code schedule ... replace}. */
     public static void timerEventScheduled(String id) {
         FunctionPlan.RootPlan root = lastDisarmed;
         lastDisarmed = null;
@@ -308,14 +274,8 @@ public final class IslandFunctionHead {
     }
 
     /**
-     * A due {@code FunctionCallback} of a partitioned loop (physical Main,
-     * inside TimerQueue.tick). Instead of executing the function under a
-     * fence: the exact re-arm line runs through vanilla (TimerQueue is Main
-     * state; {@code schedule … replace} semantics), the loop is armed for the
-     * island heads, and Main runs its remainder partition. In a whole tick Main
-     * runs the loop itself, for all entities.
-     *
-     * @return false when the callback must take vanilla's path
+     * Handles a due partitioned loop callback on physical Main: runs its re-arm line via vanilla,
+     * arms the loop for island heads, and runs Main's remainder. Returns false to take vanilla's path.
      */
     public static boolean dispatchLoopCallback(MinecraftServer server, Identifier id) {
         if (!IslandCommands.requiresMainFence()) return false;
@@ -353,10 +313,7 @@ public final class IslandFunctionHead {
         return List.copyOf(out);
     }
 
-    /**
-     * Which of the {@link RestingEntities} lines can ask for: null when every line fans out over players, which
-     * never rest. The types alone decide it here, the selectors themselves look at each line's turn.
-     */
+    /** Type pre-filter for {@link RestingEntities}, or null when every step fans out over players only. */
     private static Predicate<Entity> resting(List<Step> steps) {
         ArrayList<EntitySelector> selectors = new ArrayList<>();
         for (Step step : steps) {
@@ -382,10 +339,6 @@ public final class IslandFunctionHead {
         }
     }
 
-    // ------------------------------------------------------------------
-    // Island head (coordinator, under the unit claim)
-    // ------------------------------------------------------------------
-
     static void runIslandHead(RegionizedServer rs, IslandRegistry.PIsland island) {
         Armed armed = ARMED;
         if (armed.isEmpty() || FunctionAnalyzer.plan() != armed.plan()) return;
@@ -396,10 +349,8 @@ public final class IslandFunctionHead {
         FunctionPartition.Pass pass = openLate(partition);
         if (pass.isEmpty()) return;
         CommandSourceStack source = server.getFunctions().getGameLoopSender();
-        // FIX11 c2 (review B1): one read-side hold for the whole pass. A command-state writer (an
-        // inline command block, the Main window) lands before or after the pass, never between two
-        // of its lines; vanilla runs each function whole. Each line's own read re-enters it. The
-        // hold ends before the escalation parks for Main.
+        // Hold command-state read across the whole pass so writers land before or after, never mid-pass;
+        // ends before parking for Main escalation.
         long held0 = System.nanoTime();
         Escalation esc = CommandState.readValue(() -> runPassLines(armed.plan(), steps, source, pass, server));
         if (CommandState.ENABLED) CommandState.notePassHold(System.nanoTime() - held0);
@@ -407,7 +358,6 @@ public final class IslandFunctionHead {
             if (esc == null) RegionScheduler.throwWorkerFailureIfAny();
             return;
         }
-        // FIX11 c3 (C): the escalated lines run on Main and can observe players (PlayerTickOrder).
         PlayerTickOrder.noteObserver(island);
         IslandCommands.routeFencedIslandBody(rs, island, "function head from " + esc.label(), () -> {
             IslandFunctionScope.runUnscoped(() -> runRemainderFenced(
@@ -417,38 +367,31 @@ public final class IslandFunctionHead {
         RegionScheduler.throwWorkerFailureIfAny();
     }
 
-    /** The pass of an island's head, of an entity tree that Main ticks or of a removed player. */
+    /** Opens a late pass (island head, Main-sync entity tree, or removed player). */
     private static FunctionPartition.Pass openLate(FunctionPartition partition) {
         FunctionPartition.Pass pass = partition.open(NEXT_ISLAND_PASS.getAndIncrement(), false);
         pass.late = true;
         return pass;
     }
 
-    /**
-     * Runs {@code body}, a part of {@code step} (null: of none), with the game time vanilla has there: it runs
-     * the {@code #minecraft:tick} functions before the level advances it, and the timer queue's loops after that.
-     */
+    /** Runs {@code body} at vanilla's game time ({@code #tick} before level time advance, loops after). */
     private static <R> R atItsTime(FunctionPartition.Pass pass, Step step, MinecraftServer server, Supplier<R> body) {
         return pass.late && step != null && step.root().role() == FunctionPlan.Role.TICK
                 ? IslandClock.callBeforeTick(server, body) : body.get();
     }
 
-    /**
-     * The first line of a pass that must run fenced on Main, with the state the remainder needs. {@code matches} is
-     * null when only the rewards of the line before it send the pass there.
-     */
+    /** First line of a pass requiring fenced Main; {@code matches} is null when only prior rewards escalated. */
     record Escalation(int from, List<List<Entity>> matches, FunctionPlan.RootPlan aborted, String label) {
-        /** The library was swapped during the pass: nothing more runs. */
+        /** Library swapped during the pass: stop executing. */
         static final Escalation STALE = new Escalation(-1, null, null, null);
     }
 
-    /** The lines of one pass up to the first escalation (null: the pass ran whole). */
+    /** Runs pass lines up to the first escalation (null if the whole pass completed). */
     static Escalation runPassLines(FunctionPlan plan, List<Step> steps, CommandSourceStack source,
                                    FunctionPartition.Pass pass, MinecraftServer server) {
         FunctionPlan.RootPlan aborted = null;
         for (int i = 0; i < steps.size(); i++) {
-            // The library swap holds the global fence while islands are live:
-            // a head never straddles it, but a parked one may observe it.
+            // Library swap holds the global fence while islands are live, so only parked heads see it.
             if (FunctionAnalyzer.plan() != plan) return Escalation.STALE;
             Step step = steps.get(i);
             if (step.root() == aborted) continue;
@@ -469,15 +412,12 @@ public final class IslandFunctionHead {
     }
 
     /**
-     * One step of a non-fenced pass: PARTITION lines run in place (owner-local
-     * scope); returns the fan-out matches when the line must run fenced on
-     * Main instead (an ESCALATE match, or a PARTITION line whose fake-player
-     * inputs do not exist yet — vanilla would create them), null otherwise.
+     * Runs a PARTITION line in place (owner-local scope), or returns fan-out matches if the line
+     * must escalate to fenced Main (ESCALATE match or missing fake-player score inputs).
      */
     private static List<List<Entity>> partitionStep(FunctionPlan.LinePlan line, CommandSourceStack source,
                                                     FunctionPartition.Pass pass, MinecraftServer server) {
-        // Design 12: the fake-score pre-check and the line it admits read command state as one
-        // step against inline command-state writers (CommandState).
+        // Fake-score precheck and admitted line read command state atomically against inline writers.
         return CommandState.readValue(() -> partitionStepRead(line, source, pass, server));
     }
 
@@ -497,10 +437,8 @@ public final class IslandFunctionHead {
     }
 
     /**
-     * Fenced Main: the rewards that the pass has granted, the escalated line with
-     * the matches its partition already evaluated (one evaluation: random predicates
-     * are not re-rolled; null: none yet), then the rest of that head's steps over
-     * the same members and those that each line adds to the world.
+     * Runs pending rewards, the escalated line with its already-evaluated matches (avoiding re-rolling
+     * random predicates), and the remaining steps over the pass's members and newly visible entities.
      */
     private static void runRemainderFenced(FunctionPlan plan, List<Step> steps, int from,
                                            List<List<Entity>> firstMatches,
@@ -515,7 +453,7 @@ public final class IslandFunctionHead {
         ArrayList<Entity> outer = born;
         born = new ArrayList<>();
         try {
-            // The line before the first one here has granted them.
+            // Apply rewards granted by the line before {@code from}.
             atItsTime(pass, from > 0 ? steps.get(from - 1) : null, server, () -> {
                 AdvancementBuffer.applyHere();
                 return null;
@@ -544,10 +482,6 @@ public final class IslandFunctionHead {
         }
     }
 
-    // ------------------------------------------------------------------
-    // Main remainder partition (physical Main)
-    // ------------------------------------------------------------------
-
     /** Main's share of an island root, at the vanilla function point. */
     public static void runMainPartition(FunctionPlan.RootPlan root, MinecraftServer server) {
         Predicate<Entity> resting = resting(steps(List.of(root), List.of()));
@@ -555,13 +489,9 @@ public final class IslandFunctionHead {
     }
 
     /**
-     * Async OFF flip of {@code level} (islands quiescent: the flip ran under
-     * every island claim of the level, {@code RegionizedServer
-     * .switchToWallUnderQuiesce}, and no later unit of this level enters a body):
-     * entities that ticked on retired islands after their last island head owe this tick's pass,
-     * which Main skipped for them at the tick tag. Loops are included only when
-     * this tick's TimerQueue already ran (otherwise its Main remainder covers
-     * the now non-async level).
+     * Catch-up when {@code level} flips async OFF (islands quiescent): runs this tick's pass for
+     * entities that ticked on retired islands after their last head. Includes loops only if this
+     * tick's TimerQueue already ran.
      */
     public static void catchUpRetiredIslands(ServerLevel level) {
         MinecraftServer server = level.getServer();
@@ -573,16 +503,13 @@ public final class IslandFunctionHead {
         runMainPass(roots, FunctionPartition.mainLevel(server, level), mainPassId(server), false, server);
     }
 
-    /** Main-confined: the last pass of the functions that Main runs one by one in a tick. */
+    /** Main-confined: last pass of the functions Main runs one by one in a tick. */
     private static FunctionPartition.Pass mainPass;
 
     private static void runMainPass(List<FunctionPlan.RootPlan> roots, FunctionPartition.MainPartition partition,
                                     long passId, boolean acceptSame, MinecraftServer server) {
-        // Claim first: an entity claimed here cannot be passed by an island
-        // head until its next tick. Members that live in an async level (lazy
-        // index moves can put an island-ticked entity into a global region;
-        // the OFF catch-up runs before the rebuild retires the old topology) run
-        // under the global fence, so no body overlaps an island tick.
+        // Claim first so island heads skip claimed entities until their next tick; members in an
+        // async level run under the global fence so no body overlaps an island tick.
         FunctionPartition.Pass pass = partition.open(passId, acceptSame);
         if (acceptSame) {
             if (mainPass != null) pass.rejoin(mainPass);
@@ -595,19 +522,14 @@ public final class IslandFunctionHead {
             runMainPassMembers(roots, pass, server);
             return;
         }
-        if (com.axalotl.fabrolia.common.parallelised.advancement.AdvancementBatchScope.active()) {
-            // Tick-head window (#tick tag): one sticky fence for every remainder
-            // pass of the tag instead of one quiesce per root; the window's end
-            // releases it. Root order and bodies are unchanged.
-            com.axalotl.fabrolia.common.parallelised.advancement.AdvancementBatchScope
-                    .ensureFunctionRemainderFence();
+        if (AdvancementBatchScope.active()) {
+            // Tick-head window (#tick tag): share one sticky fence released when the window ends.
+            AdvancementBatchScope.ensureFunctionRemainderFence();
             RegionScheduler.runSuccessBodyIfHealthy(() -> runMainPassMembers(roots, pass, server));
             return;
         }
         if (timerTickOpen) {
-            // Server TimerQueue tick: the first remainder pass that needs the
-            // fence keeps it until the end of this queue tick, so further loops
-            // and callbacks of the same tick run inline under it.
+            // Server TimerQueue tick: keep one sticky fence until the queue tick ends.
             if (!IslandCommands.quiesceAllExcept(null)) {
                 if (IslandCommands.requiresMainFence() && !IslandCommands.fenceWindowHeld()) {
                     IslandCommands.publishAndPropagate(new IllegalStateException(
@@ -647,8 +569,8 @@ public final class IslandFunctionHead {
     }
 
     /**
-     * A pass on Main: line by line with its own members, and all that follows an escalate match under the fence, so
-     * that neither a tick nor the members' next pass overtakes it. With the fence held already, all of it.
+     * Runs a pass on Main, escalating to the global fence on the first non-owner-local match (or all at once if already
+     * fenced).
      */
     private static void runPassOnMain(FunctionPlan plan, List<Step> steps, FunctionPartition.Pass pass,
                                       MinecraftServer server) {
@@ -661,19 +583,9 @@ public final class IslandFunctionHead {
         runFencedOnMain(() -> runRemainderFenced(plan, steps, esc.from(), esc.matches(), esc.aborted(), pass, server));
     }
 
-    // ------------------------------------------------------------------
-    // Main-sync entities (physical Main, inside the MAIN_SYNC body)
-    // ------------------------------------------------------------------
-
     /**
-     * An entity tree whose tick physical Main runs (MAIN_SYNC lane, under its
-     * island's claim or in the global lane) and of which some member no pass
-     * took since its last tick: run the armed roots for those members now,
-     * before the tick body. Covers Main-owned players (an island head never
-     * runs them: strict C1), players riding a Main-ticked vehicle, and entities
-     * whose queued Main tick lagged behind their island's next head.
-     * Owner-local lines run here; an escalate match runs the rest of this pass
-     * inline under the global fence (islands Main holds count as quiescent).
+     * Runs armed roots before a MAIN_SYNC entity tree ticks on physical Main when any member still
+     * owes a pass (Main-owned players, players on Main-ticked vehicles, or lagging Main ticks).
      */
     public static void runMainSyncEntityPass(Entity root, IslandRegistry.PIsland heldIsland,
                                              MinecraftServer server) {
@@ -687,17 +599,14 @@ public final class IslandFunctionHead {
         runPassOnMain(armed.plan(), armed.steps(), pass, server);
     }
 
-    /**
-     * Whether the MAIN_SYNC body of {@code root} would run a function pass that
-     * may need the global fence (entity-phase pumps postpone such bodies).
-     */
+    /** True if {@code root}'s MAIN_SYNC function pass may need the global fence (pumps postpone such bodies). */
     public static boolean mainSyncPassMayEscalate(Entity root) {
         Armed armed = ARMED;
         return armed.mayEscalate() && !armed.isEmpty()
                 && FunctionAnalyzer.plan() == armed.plan() && treeOwed(root);
     }
 
-    /** Some member of {@code root}'s tree owes a pass (no allocation for a lone entity). */
+    /** True if any member of {@code root}'s tree owes a pass (no allocation for a lone entity). */
     private static boolean treeOwed(Entity root) {
         if (((FunctionPassMark) root).fabrolia$functionPassOwed()) return true;
         if (root.getPassengers().isEmpty()) return false;
@@ -720,7 +629,7 @@ public final class IslandFunctionHead {
             IslandFunctionScope.runUnscoped(body);
             return;
         }
-        // The caller logs a line that throws and goes on, as vanilla does with the function.
+        // Caller logs a throwing line and continues, matching vanilla.
         VanillaOutcome<Void> outcome = new VanillaOutcome<>();
         Throwable failure = null;
         try {
@@ -733,11 +642,7 @@ public final class IslandFunctionHead {
         outcome.get();
     }
 
-    // ------------------------------------------------------------------
-    // One line of one pass
-    // ------------------------------------------------------------------
-
-    /** The fan-out selection of one line, per prefix source. */
+    /** Fan-out selection of one line, per prefix source. */
     @FunctionalInterface
     public interface FanOut {
         List<Entity> select(int prefixSource, FunctionPlan.LinePlan line, CommandSourceStack source)
@@ -748,11 +653,7 @@ public final class IslandFunctionHead {
         return (index, line, source) -> pass.select(line.fanOut(), source);
     }
 
-    /** Matches already evaluated by the partition, replayed by prefix-source index. */
-    public static FanOut fixedFanOut(List<List<Entity>> matches) {
-        return fixedFanOut(matches, false);
-    }
-
+    /** Replays matches already evaluated by the partition, by prefix-source index. */
     private static FanOut fixedFanOut(List<List<Entity>> matches, boolean removedToo) {
         return (index, line, source) -> {
             if (index >= matches.size()) {
@@ -765,7 +666,7 @@ public final class IslandFunctionHead {
         };
     }
 
-    /** Fake-player scores the line reads already exist and name no online player. */
+    /** True if all fake-player scores the line reads already exist and name no online player. */
     static boolean fakeScoresPresent(FunctionPlan.LinePlan line, Scoreboard scoreboard) {
         for (FunctionEffects.FakeScore fake : line.fakeReads()) {
             Objective objective = scoreboard.getObjective(fake.objective());
@@ -778,7 +679,7 @@ public final class IslandFunctionHead {
         return true;
     }
 
-    /** The line's fan-out over this pass, per prefix source (evaluated once). */
+    /** Evaluates the line's fan-out over this pass once, per prefix source. */
     public static List<List<Entity>> evaluateFanOut(FunctionPlan.LinePlan line, CommandSourceStack root,
                                                     FunctionPartition.Pass pass) {
         ArrayList<List<Entity>> out = new ArrayList<>();
@@ -789,7 +690,7 @@ public final class IslandFunctionHead {
                 try {
                     out.add(pass.select(line.fanOut(), s));
                 } catch (CommandSyntaxException e) {
-                    // The execution reports it; a failing selector selects nothing.
+                    // Execution reports it; a failing selector selects nothing.
                     out.add(List.of());
                 }
             }
@@ -797,7 +698,7 @@ public final class IslandFunctionHead {
         return out;
     }
 
-    /** Sources after the prefix stages (before the fan-out); null = stop. */
+    /** Sources after prefix stages (before the fan-out); null = stop. */
     private static List<CommandSourceStack> prefixSources(FunctionPlan.LinePlan line,
                                                           CommandSourceStack root,
                                                           ExecutionContext<CommandSourceStack> context,
@@ -817,11 +718,8 @@ public final class IslandFunctionHead {
     }
 
     /**
-     * Vanilla {@code BuildContexts.execute} for one root line with the fan-out
-     * stage evaluated by {@code fanOut}: prefix modifiers with the game-loop
-     * source, then {@code execute as} semantics ({@code source.withEntity(e)}
-     * per selected entity, forked), then the rest of the exact parsed chain as
-     * a vanilla continuation.
+     * Vanilla {@code BuildContexts.execute} for one root line with {@code fanOut} supplying the
+     * {@code execute as} entity selection, followed by the remaining chain as a continuation.
      */
     public static void runLine(FunctionPlan.LinePlan line, CommandSourceStack root, FanOut fanOut) {
         execute(root, (context, frame) -> runLineEntered(line, root, fanOut, context, frame));
@@ -892,13 +790,13 @@ public final class IslandFunctionHead {
         return next.isEmpty() ? null : next;
     }
 
-    /** A root line runs in a function frame (vanilla CallFunction depth 1). */
+    /** Runs a root line in a function frame (vanilla CallFunction depth 1). */
     private static void execute(CommandSourceStack root, EntryAction<CommandSourceStack> action) {
         Commands.executeCommandInContext(root, context -> context.queueNext(new CommandQueueEntry<>(
                 new Frame(1, CommandResultCallback.EMPTY, context.frameControlForDepth(1)), action)));
     }
 
-    /** The loop's own {@code schedule function <self> 1t} through vanilla. */
+    /** Runs the loop's own {@code schedule function <self> 1t} through vanilla. */
     static void runRearm(FunctionPlan.LinePlan line, CommandSourceStack source) {
         rearming = true;
         try {
@@ -908,14 +806,10 @@ public final class IslandFunctionHead {
         }
     }
 
-    /** Main-confined: the loop's own {@code schedule … replace} removal is not a disarm. */
+    /** Main-confined: prevents the loop's own {@code schedule ... replace} removal from disarming it. */
     private static boolean rearming;
 
-    /**
-     * Vanilla {@code ServerFunctionManager.execute} logs and drops a failing
-     * function. A guard violation already published the generation's fatal,
-     * which wins here.
-     */
+    /** Matches vanilla {@code ServerFunctionManager.execute}: logs and drops, unless a fatal guard violation won. */
     private static void functionFailure(FunctionPlan.RootPlan root, RuntimeException failure) {
         RegionScheduler.throwWorkerFailureIfAny();
         LOGGER.warn("Failed to execute function {}", root.id(), failure);

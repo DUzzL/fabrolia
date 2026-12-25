@@ -169,19 +169,19 @@ class IslandBarrierWatchdogTest {
                 "private boolean workReadyEntry(RegionWorkerThread me",
                 "private boolean workReadyEntryBody(");
         assertTrue(worker.indexOf("workReadyEntryBody(me, readyEntry)")
-                        < worker.indexOf("readyEntry.closeEntityReceipt()"),
+                        < worker.indexOf("closeReadyEntry(readyEntry, failure)"),
                 "worker receipt closes only after the complete workOnce tail");
         assertTrue(worker.indexOf("failure = publishAndSelectFatal(thrown);")
-                        < worker.indexOf("readyEntry.closeEntityReceipt()"),
+                        < worker.indexOf("closeReadyEntry(readyEntry, failure)"),
                 "worker must select exact W before retiring its last witness");
         String main = section(pool,
                 "private boolean stealReadyEntry(ReadyEntry readyEntry)",
                 "private boolean stealReadyEntryBody(");
         assertTrue(main.indexOf("stealReadyEntryBody(readyEntry)")
-                        < main.indexOf("readyEntry.closeEntityReceipt()"),
+                        < main.indexOf("closeReadyEntry(readyEntry, failure)"),
                 "main-steal receipt closes only after its complete tail");
         assertTrue(main.indexOf("failure = publishAndSelectFatal(thrown);")
-                        < main.indexOf("readyEntry.closeEntityReceipt()"),
+                        < main.indexOf("closeReadyEntry(readyEntry, failure)"),
                 "main steal must select exact W before retiring its last witness");
         assertTrue(pool.contains(
                         "readyEntry.ensureEntityReceipt(readyPublication, readyEpoch);"),
@@ -196,20 +196,6 @@ class IslandBarrierWatchdogTest {
                 "owner priority must reuse the normal fail-stop claim/commit/contribute path");
         assertFalse(direct.contains("ready.poll("),
                 "owner priority must not queue behind unrelated island entries again");
-        assertEquals(3,
-                pool.split("detachHelpForLiveClaim\\(", -1).length - 1,
-                "both unclaimed help polls plus the shared primitive must stay wired");
-        String helpDetach = section(pool,
-                "private Runnable detachHelpForLiveClaim(",
-                "/** Execute every accepted helper left without its original claim coordinator.");
-        int admission = helpDetach.indexOf("synchronized (region.admissionLock)");
-        int holder = helpDetach.indexOf("region.currentWorker()", admission);
-        int eligible = helpDetach.indexOf(".eligible(region, runtime)", holder);
-        int poll = helpDetach.indexOf("region.helpQueue.poll()", eligible);
-        assertTrue(admission >= 0 && holder > admission && eligible > holder && poll > eligible,
-                "help detach must linearize holder+epoch validation with DONE_SEAL/admission");
-        assertFalse(helpDetach.contains("help.run()"),
-                "the detached ExternalTask runs outside admissionLock under holder fan-in");
         String failedCancel = section(pool,
                 "private Throwable cancelFailedGenerationQueues(Throwable primary)",
                 "private boolean failedGenerationOwnQueuesEmpty()");

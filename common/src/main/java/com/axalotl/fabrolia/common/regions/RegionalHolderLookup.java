@@ -1,5 +1,6 @@
 package com.axalotl.fabrolia.common.regions;
 
+import it.unimi.dsi.fastutil.HashCommon;
 import it.unimi.dsi.fastutil.longs.LongArrayList;
 import java.util.Arrays;
 import java.util.function.LongFunction;
@@ -90,7 +91,7 @@ public final class RegionalHolderLookup implements AutoCloseable {
         for (int i = 0; i < size; i++) {
             long cell = grid.keyFor(keys[i]);
             if (!cut.contains(cell)) { groups[i] = -1; continue; }
-            int stripe = (int) it.unimi.dsi.fastutil.HashCommon.mix(cell) & (stripes - 1);
+            int stripe = (int) HashCommon.mix(cell) & (stripes - 1);
             groups[i] = (byte) stripe;
             starts[stripe]++;
         }
@@ -139,7 +140,6 @@ public final class RegionalHolderLookup implements AutoCloseable {
     public static RegionalHolderLookup current() {
         return Thread.currentThread() instanceof RegionWorkerThread w ? w.activeHolderLookup : null;
     }
-    public Source source() { return source; }
     public boolean matches(Source candidate, long key) {
         return source == candidate && selected >= 0 && keys[selected] == key;
     }

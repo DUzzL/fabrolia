@@ -1,9 +1,11 @@
 package com.axalotl.fabrolia.common.mixin.world;
 
-import com.axalotl.fabrolia.common.parallelised.utils.HardColliderIndex;
 import com.axalotl.fabrolia.common.parallelised.utils.PlayerChunkIndex;
+import com.axalotl.fabrolia.common.regions.EndArrivalSavedData;
+import com.axalotl.fabrolia.common.regions.IslandCommands;
 import com.axalotl.fabrolia.common.regions.RegionScheduler;
 import com.axalotl.fabrolia.common.regions.RegionizedServer;
+import com.axalotl.fabrolia.common.regions.VmpTrackerIndexApply;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.entity.Entity;
@@ -12,7 +14,6 @@ import net.minecraft.world.entity.ai.targeting.TargetingConditions;
 import net.minecraft.world.entity.player.Player;
 import org.jetbrains.annotations.Nullable;
 import org.spongepowered.asm.mixin.Mixin;
-import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
@@ -22,79 +23,52 @@ import java.util.List;
 import java.util.function.BooleanSupplier;
 import java.util.function.Predicate;
 
-/**
- * Player-proximity traversal backed by the per-tick {@link PlayerChunkIndex}
- * when it is usable, falling back to the vanilla live traversal otherwise.
- * Also owns the level's incrementally maintained {@link HardColliderIndex}.
- */
+/** Per-tick {@link PlayerChunkIndex} lookup. */
 @Mixin(value = ServerLevel.class, priority = 900)
-public abstract class ServerLevelNearestPlayerMixin implements HardColliderIndex.Holder {
-
-    @Unique
-    private final HardColliderIndex.LevelIndex fabrolia$hardColliderIndex =
-            new HardColliderIndex.LevelIndex();
+public abstract class ServerLevelNearestPlayerMixin {
 
     @Shadow public abstract List<ServerPlayer> players();
-
-    @Override
-    public HardColliderIndex.LevelIndex fabrolia$hardColliderIndex() {
-        return this.fabrolia$hardColliderIndex;
-    }
 
     @Inject(method = "tick", at = @At("HEAD"))
     private void fabrolia$rebuildPlayerIndex(BooleanSupplier hasTimeLeft, CallbackInfo ci) {
         RegionScheduler.runSuccessBodyIfHealthy(() -> {
             ServerLevel level = (ServerLevel) (Object) this;
             PlayerChunkIndex.rebuild(level);
-            // Queued tracker add/remove of the inter-tick interval are applied on
-            // the tick pool while Main runs time, raids and chunk work.
-            com.axalotl.fabrolia.common.regions.VmpTrackerIndexApply.scheduleFor(level);
+            VmpTrackerIndexApply.scheduleFor(level);
             RegionizedServer rs = RegionScheduler.forLevel(level);
             if (rs != null) {
-                // Startup can create the scheduler before dimensions exist;
-                // forLevel then constructs this runtime lazily. Storage is
-                // ready here, before any island unit or destination release.
-                com.axalotl.fabrolia.common.regions.EndArrivalSavedData.restoreInto(rs);
+                // Lazy dimension runtimes must restore saved arrivals before ticking.
+                EndArrivalSavedData.restoreInto(rs);
                 rs.onLevelTickStart();
                 rs.evictIdleRegions();
                 rs.rebuildIslandsIfDirty();
             }
         });
-        // MAIN_SYNC safe point outside the entity phase (no claim, fence or
-        // accepted body held here): an island stopped by a service request is
-        // served now instead of after this level's chunk tick. Async levels
-        // only.
+        // Fence-free MAIN_SYNC safe point outside the entity phase (async levels only).
         RegionizedServer rs = RegionScheduler.forLevel((ServerLevel) (Object) this);
         if (rs != null && rs.asyncActive) {
-            if (com.axalotl.fabrolia.common.regions.IslandCommands.hasRoutedPending()) {
-                com.axalotl.fabrolia.common.regions.IslandCommands.drainRoutedBatch();
+            if (IslandCommands.hasRoutedPending()) {
+                IslandCommands.drainRoutedBatch();
             }
             RegionScheduler.drainMainSyncOutOfPhase();
-            // Parked island waiters (escalated function heads, routed commands)
-            // are served at this fence-free point too, not only at the pumps.
-            if (com.axalotl.fabrolia.common.regions.IslandCommands.hasRoutedPending()) {
-                com.axalotl.fabrolia.common.regions.IslandCommands.drainRoutedBatch();
+            if (IslandCommands.hasRoutedPending()) {
+                IslandCommands.drainRoutedBatch();
             }
         }
     }
 
-    /**
-     * EntityGetter#getNearestPlayer(x, y, z, maxDistance, predicate) — the
-     * base of every predicate-variant chain, including checkDespawn's
-     * unbounded {@code maxDistance = -1} (one complete live traversal).
-     */
+    /** EntityGetter#getNearestPlayer — base of predicate-variant chains including unbounded checkDespawn. */
     @SuppressWarnings("unused")
     public @Nullable Player getNearestPlayer(double x, double y, double z, double maxDistance,
                                              @Nullable Predicate<Entity> predicate) {
-        // Unbounded queries need no chunk buckets. Take the live membership
-        // cut here, not at level HEAD (which precedes the wall-clock advance).
+        // Unbounded queries use live membership rather than the HEAD snapshot.
         if (maxDistance < 0) return PlayerChunkIndex.nearestUnbounded(this.players(), x, y, z, predicate);
         ServerLevel self = (ServerLevel) (Object) this;
         PlayerChunkIndex idx = PlayerChunkIndex.usable(self);
         if (idx != null) {
             return idx.nearestPlayer(x, y, z, maxDistance, predicate);
         }
-        // vanilla EntityGetter#getNearestPlayer, verbatim
+        // Vanilla's loop, unchanged.
         double best = -1.0;
         Player result = null;
         for (Player player : this.players()) {
@@ -109,10 +83,7 @@ public abstract class ServerLevelNearestPlayerMixin implements HardColliderIndex
         return result;
     }
 
-    /**
-     * ServerEntityGetter#getNearestEntity — the funnel for every
-     * TargetingConditions variant (Tempt/Avoid/NearestAttackableTarget…).
-     */
+    /** ServerEntityGetter#getNearestEntity — funnel for TargetingConditions variants. */
     @SuppressWarnings({"unused", "unchecked"})
     public <T extends LivingEntity> @Nullable T getNearestEntity(List<? extends T> entities,
                                                                  TargetingConditions conditions,
@@ -127,7 +98,7 @@ public abstract class ServerLevelNearestPlayerMixin implements HardColliderIndex
                 return (T) result;
             }
         }
-        // vanilla ServerEntityGetter#getNearestEntity, verbatim
+        // Vanilla's loop, unchanged.
         double best = -1.0;
         T result = null;
         for (T t : entities) {
@@ -141,5 +112,4 @@ public abstract class ServerLevelNearestPlayerMixin implements HardColliderIndex
         }
         return result;
     }
-
 }

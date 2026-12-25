@@ -6,7 +6,6 @@ import com.axalotl.fabrolia.common.testsupport.TestSources;
 
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
-import static com.axalotl.fabrolia.common.testsupport.TestSources.occurrences;
 
 /** Source-level pins for the owner-wide pearl-loss fixes. */
 class PearlLifecycleWiringTest {
@@ -78,7 +77,7 @@ class PearlLifecycleWiringTest {
                         && callback.contains("fabrolia$afterMove()"),
                 "pearl movement and the residency proof must share a nonblocking lookup lock");
         assertFalse(callback.contains("fabrolia$sectionMoveSequence")
-                        || callback.contains("new java.util.concurrent.atomic.AtomicLong"),
+                        || callback.contains("new AtomicLong"),
                 "the pearl-only proof must not allocate/CAS an AtomicLong for every entity");
         int pearlCtor = callback.indexOf("this.entity instanceof");
         int lockCtor = callback.indexOf("this.fabrolia$pearlSectionLock =", pearlCtor);

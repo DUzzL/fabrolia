@@ -19,7 +19,7 @@ final class CommandMainPublicationFailStopWiringTest {
         String command = section(source, "literal(\"wedgemain\")",
                 "literal(\"softcutlate\")");
         int scheduleCut = command.indexOf("RegionScheduler.runSuccessBodyIfHealthy");
-        int schedule = command.indexOf("server.schedule(new net.minecraft.server.TickTask(");
+        int schedule = command.indexOf("server.schedule(new TickTask(");
         int callback = command.indexOf("fabrolia$runWedgeMainTask(ms)", schedule);
         assertTrue(scheduleCut >= 0 && schedule > scheduleCut && callback > schedule,
                 "the debug TickTask publication itself must refuse peer W");

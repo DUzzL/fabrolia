@@ -9,20 +9,10 @@ import java.util.NoSuchElementException;
 import java.util.concurrent.ConcurrentLinkedQueue;
 
 /**
- * {@code ChunkMap#chunksToEagerlySave}. Island workers add from
- * {@code LevelChunk#markUnsaved} (the chunk's unsaved listener) while Main
- * iterates and removes: vanilla {@code saveChunksEagerly} and C2ME's idle
- * {@code c2me$runOneChunkAutoSave}, which runs many times per idle tick and
- * removes through the iterator. A synchronized wrapper does not cover that
- * iterator, and holding a monitor across the chunk saves inside those loops would
- * block island block writes behind Main's saves.
- *
- * <p>Order is first-add order, as in vanilla's {@code LongLinkedOpenHashSet}.
- * Iteration is lazy over a lock-free queue of per-position nodes, so a loop that
- * stops after a few entries costs only what it consumed.
- * {@link LongIterator#remove()} of a position re-dirtied after the iterator
- * returned it (an island write racing Main's save of that chunk) re-queues it at
- * the tail: exactly vanilla's remove followed by the unsaved listener's add.
+ * Concurrent {@code ChunkMap#chunksToEagerlySave} set in first-add order (like vanilla's
+ * {@code LongLinkedOpenHashSet}). Island workers add while Main iterates and removes without
+ * holding the monitor across chunk saves. Removing a chunk re-dirtied after yield re-queues
+ * it at the tail, matching vanilla's remove + markUnsaved order.
  */
 public final class EagerSaveChunkSet extends AbstractLongSet {
 
@@ -121,7 +111,6 @@ public final class EagerSaveChunkSet extends AbstractLongSet {
                 Node node = this.last;
                 if (node == null) throw new IllegalStateException();
                 this.last = null;
-                boolean unlink = true;
                 synchronized (EagerSaveChunkSet.this) {
                     Long2ObjectOpenHashMap<Node> map = EagerSaveChunkSet.this.live;
                     if (map.get(node.pos) == node) {
@@ -136,7 +125,7 @@ public final class EagerSaveChunkSet extends AbstractLongSet {
                 }
                 // A lookahead hasNext() may have moved the queue iterator past this
                 // node; the dead node is then unlinked by a later pass.
-                if (unlink && this.queueOnLast) this.nodes.remove();
+                if (this.queueOnLast) this.nodes.remove();
                 this.queueOnLast = false;
             }
         };

@@ -1,88 +1,71 @@
 package com.axalotl.fabrolia.common.regions;
 
+import it.unimi.dsi.fastutil.longs.LongIterator;
+import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import net.minecraft.core.BlockPos;
+import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.entity.TickingBlockEntity;
 
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashSet;
+import java.util.IdentityHashMap;
+import java.util.List;
+import java.util.Queue;
+import java.util.Set;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.atomic.LongAdder;
 import java.util.concurrent.locks.LockSupport;
+import java.util.function.LongPredicate;
 
 /**
  * Island-owned block-entity ticks with a Main-side residual pass.
- *
- * <p>Autonomous units execute their own cells serially on the claim-holding
- * coordinator. Main's residual partitions the remaining cells per island and
- * fans the slices out to the region workers under a fail-stop gate, ticking
- * the isolated remainder itself while pumping the level's main-thread executor.
- *
- * <p>F2b (2026-07-12): the per-tick partition no longer walks
- * {@code Level.blockEntityTickers} at all. Block entities never change chunk,
- * so cell membership is a registration-time constant — the persistent
- * per-cell index on {@link RegionizedServer} ({@code beCells}) is maintained
- * at {@code addBlockEntityTicker} (LevelMixin stash → drained here) and
- * pruned by the amortized sweep. The per-tick cost drops from O(all tickers)
- * (~5.6 ms at ~20k tickers, 2026-07-11 profiles) to O(populated cells)
- * (a few hundred ordered-map reads).
- *
- * <p>Ordering: immutable per-cell snapshots carry registration sequences next
- * to their wrappers. Each slice merges these ordered lists to restore vanilla's
- * global registration order, including moving pistons on opposite cell edges.
- *
- * <p>{@code Level.blockEntityTickers} stays authoritatively maintained
- * (pending flush + order-preserving sweep) for mod compat and as the bulk
- * rebuild source whenever the index was cold or missed adds
- * ({@code beCellsValid == false}).
+ * Autonomous units run their own cells serially under their claim; Main partitions remaining cells
+ * per island onto region workers under a fail-stop gate while ticking isolated cells and pumping
+ * the chunk-system executor. Block entities never change chunk, so {@code RegionizedServer.beCells}
+ * maintains a per-cell index with registration sequences merged back into vanilla registration order.
+ * {@code Level.blockEntityTickers} remains authoritative for mod compat and cold rebuilds.
  */
 public final class IslandBlockEntityTicks {
 
     private IslandBlockEntityTicks() {}
 
     /**
-     * Vanilla's per-ticker {@code shouldTickBlocksAt} gate for ONE pass,
-     * answered from ONE completed-simulation snapshot captured at pass start
-     * (the immutable view {@code DistanceManager.inBlockTickingRange} reads).
-     * Vanilla reads per-BE but is naturally coherent — main is the only thread
-     * and no ticket mutation can land mid-loop. Here a pass runs on a worker
-     * WHILE main's straggler pump executes chunk-system tasks (ticket
-     * placements → level recomputes), so a live per-BE read could flip
-     * mid-loop: a moving-piston BE skipped for one tick while the rest of its
-     * contraption advanced = flying machines breaking at one chunk's
-     * entry/exit (bomber fleet report, 2026-07-06). The pinned snapshot
-     * restores vanilla's whole-phase coherence; its page cursor makes a
-     * per-BE read one array index while the pass stays inside a 32×32 page.
+     * Vanilla's {@code shouldTickBlocksAt} gate pinned to one simulation snapshot for the whole pass.
+     * Workers overlap Main's chunk-system task pump, so live per-BE reads could flip mid-pass and
+     * split a contraption across chunks; one snapshot restores vanilla's whole-phase coherence.
      */
     public static final class ChunkTickGate {
-        private final java.util.function.LongPredicate blockTicking;
-        /** The level whose clock gives the pass time when none was given (read on first use). */
+        private final LongPredicate blockTicking;
+        /** Level supplying pass time on first use when none was provided. */
         private final ServerLevel timeLevel;
-        /** The pass's game time for Lithium's wrapper tick time ({@link LithiumBlockEntityTickTime}). */
+        /** Pass game time for Lithium's wrapper tick time ({@link LithiumBlockEntityTickTime}). */
         private long passTime;
 
-        private ChunkTickGate(java.util.function.LongPredicate blockTicking, ServerLevel timeLevel, long passTime) {
+        private ChunkTickGate(LongPredicate blockTicking, ServerLevel timeLevel, long passTime) {
             this.blockTicking = blockTicking;
             this.timeLevel = timeLevel;
             this.passTime = passTime;
         }
 
-        /** A gate without a pass time: no Lithium tick time is written (tests). */
+        /** Gate without a pass time: no Lithium tick time is written (tests). */
         static ChunkTickGate forLevel(ServerLevel level) {
             return new ChunkTickGate(((BlockTickingPassAccess) level).fabrolia$blockTickingPass(), null,
                     LithiumBlockEntityTickTime.NONE);
         }
 
-        /** A pass whose time is the level's {@code getGameTime()} on the pass's own thread (an island unit:
-         *  the island clock; Main: Main's game time), read once, at the first Lithium wrapper the pass
-         *  ticks. It is the clock the pass's hoppers stamp their own {@code tickedGameTime} with. */
+        /** Gate whose pass time is {@code level.getGameTime()} on the pass's own thread, read lazily. */
         static ChunkTickGate forLevelOwnClock(ServerLevel level) {
             return new ChunkTickGate(((BlockTickingPassAccess) level).fabrolia$blockTickingPass(), level,
                     LithiumBlockEntityTickTime.NONE);
         }
 
-        /** Tests: a gate with a fixed ticking predicate and pass time, without a level. */
-        static ChunkTickGate forTest(java.util.function.LongPredicate blockTicking, long passTime) {
+        /** Tests: gate with fixed predicate and pass time, without a level. */
+        static ChunkTickGate forTest(LongPredicate blockTicking, long passTime) {
             return new ChunkTickGate(blockTicking, null, passTime);
         }
 
@@ -103,7 +86,7 @@ public final class IslandBlockEntityTicks {
         return ((BlockEntityTickerAccess) level).fabrolia$blockEntityTickerLock();
     }
 
-    /** Registration and its derived-index receipt are one ordered transaction. */
+    /** Registration and its derived-index receipt share one lock transaction. */
     public static void registerTicker(Level level, TickingBlockEntity ticker, Runnable registration) {
         synchronized (registryLock(level)) {
             registration.run();
@@ -127,13 +110,10 @@ public final class IslandBlockEntityTicks {
         }
     }
 
-
-    /** Vanilla-fallback lifecycle cleanup, called after vanilla completed.
-     *  A synchronous fallback has no consumer for the derived cell index, so
-     *  keeping it warm only retains wrappers that vanilla has already removed.
-     *  Frozen async is different: an older unit may still hold/read the map;
-     *  no vanilla removals happen while frozen, so only its bounded add stash
-     *  is discarded. Main thread. */
+    /**
+     * Main-thread cleanup after vanilla fallback: release the unused derived cell index.
+     * While frozen async, an in-flight unit may still read {@code beCells}, so only drain/discard pending adds.
+     */
     public static void maintainIndexOnly(Level level) {
         if (!(level instanceof ServerLevel sl)) return;
         RegionizedServer rs = RegionScheduler.forLevel(sl);
@@ -153,22 +133,14 @@ public final class IslandBlockEntityTicks {
         }
     }
 
-    /** FIX11 c3 (A): block-entity registrations folded at Main's publish ({@link #foldAtPublish}). */
-    static final java.util.concurrent.atomic.LongAdder PUBLISH_FOLDS = new java.util.concurrent.atomic.LongAdder();
+    static final LongAdder PUBLISH_FOLDS = new LongAdder();
 
     /**
-     * FIX11 c3 (A), physical Main, at Main's publish of a tick, before any island may start its unit
-     * of that tick ({@link MainClock#publish}).
-     *
-     * <p>Vanilla ticks a block entity registered between ticks, or by the head of tick T, in tick T
-     * (its ticker joins the list at the start of {@code tickBlockEntities}). Here a ticker registered
-     * on Main reaches the island cell index only at Main's fold ({@link #preUnitMaintenance}), which
-     * runs at the level's entity phase, after the publish. An island whose block-entity pass of T ran
-     * first missed it, and it first ticked in T+1. So the publish runs the same fold first. It is the
-     * Main maintenance that already overlaps running units (readers keep their captured lists); the
-     * entity-phase fold still runs and finds only later registrations.
+     * Main, at tick publish before any island starts tick T ({@link MainClock#publish}): fold pending
+     * Main-registered tickers into {@code beCells} so islands starting T before Main's entity phase
+     * tick them in T, matching vanilla. Safe to overlap running units (readers hold immutable lists).
      */
-    static void foldAtPublish(net.minecraft.server.MinecraftServer server) {
+    static void foldAtPublish(MinecraftServer server) {
         for (ServerLevel level : server.getAllLevels()) {
             RegionizedServer rs = RegionScheduler.forLevel(level);
             if (rs == null || !rs.asyncActive) continue;
@@ -183,11 +155,7 @@ public final class IslandBlockEntityTicks {
         }
     }
 
-    /**
-     * Main maintenance overlaps autonomous units. Fold the authoritative
-     * pending list and publish its derived index under registration's gate;
-     * readers retain immutable cell lists and never take this gate to tick.
-     */
+    /** Fold pending tickers and update {@code beCells} under the registry lock (overlaps running units). */
     public static void preUnitMaintenance(ServerLevel level, RegionizedServer rs) {
         synchronized (registryLock(level)) {
             flushPendingTickers(level);
@@ -200,70 +168,40 @@ public final class IslandBlockEntityTicks {
     }
 
     /**
-     * A2: one island's BE phase, run by its unit coordinator after its entity
-     * barrier — single-threaded per island, member cells in ascending key
-     * order (the same order the AVL-map walk gives the sync path), then the
-     * BEs registered mid-unit (vanilla ticks those the same tick via its
-     * direct-list add; the persistent index only adopts them at the next
-     * maintenance pass). Main may publish a replacement index or cell list
-     * during the unit; each pass retains its captured immutable lists. Removed
-     * wrappers land in {@code rs.unitRemovedBes} for main's post-slot sweep.
+     * One island's BE phase (single-threaded on its unit coordinator). Merges owned + halo cells in
+     * registration order, then ticks mid-unit/carried fresh BEs once at the tail; removed wrappers
+     * go to {@code rs.unitRemovedBes} for Main's sweep.
      */
     public static void tickIslandCells(ServerLevel level, RegionizedServer rs,
                                        IslandRegistry.PIsland island) {
-        // FIX11 26.4 (owner question 8): NeoForge loads fresh block entities at the head of the
-        // block-entity phase, frozen or not (FreshBlockEntities).
+        // NeoForge loads fresh block entities at the head of the BE phase even when frozen.
         FreshBlockEntities.drainIsland(rs, island);
         if (!level.tickRateManager().runsNormally()) {
-            return; // frozen: vanilla ticks no BEs, neither do units
+            return;
         }
-        // owned cells + halo cells (partition parity: a moving-piston BE
-        // in a halo-domain cell froze after its first unit — nobody's BE
-        // pass covered it; tickSlice's per-chunk gate keeps non-ticking
-        // halo chunks no-op). Sorted ascending = deterministic AVL order.
+        // Include halo cells so BEs there do not stall; per-chunk gate skips non-ticking chunks.
         long[] owned = island.cells.toLongArray();
         long[] halo = island.haloCells.toLongArray();
         long[] keys = new long[owned.length + halo.length];
         System.arraycopy(owned, 0, keys, 0, owned.length);
         System.arraycopy(halo, 0, keys, owned.length, halo.length);
-        java.util.Arrays.sort(keys);
-        // getGameTime() on the island's unit answers the island clock, as for the hoppers' own reads.
+        Arrays.sort(keys);
         final ChunkTickGate tickable = ChunkTickGate.forLevelOwnClock(level);
-        // ONE TICK PER WRAPPER PER UNIT (2026-07-15 production trace, 11-then-fail):
-        // a fresh BE is dual-written to pendingUnitBes (same-unit tick, vanilla
-        // direct-add parity) AND pendingBeAdds, which MAIN folds into beCells every
-        // main tick CONCURRENTLY with in-flight units (the deadline drive never
-        // awaits). When the fold lands between registration and this pass, the
-        // wrapper appears in BOTH lists: a new moving-piston BE then ticked
-        // 0→0.5→1.0 in ONE unit and finalized a tick early — the whole machine
-        // cycle compressed by exactly one island tick (period 7→6), the early
-        // faller's forced continuation met the sweeper's still-live moving_piston,
-        // and vanilla's one-shot landing gate silently destroyed the source block.
-        // Drain fresh FIRST, skip its members in the cell passes (identity — the
-        // fold inserts the same wrapper object), tick it LAST (vanilla appends
-        // pending tickers at the list end). BEs registered DURING this BE phase
-        // now land in pendingUnitBes after the drain → first tick next unit =
-        // vanilla pending-list parity (the old shape ticked them same-unit).
+        // Fresh BEs are dual-written to pendingUnitBes and Main's pendingBeAdds; Main may fold
+        // them into beCells mid-unit. Drain fresh into carryBes, skip carried wrappers during the
+        // cell pass (recording seen), and tick them once at the tail until a cell pass observes them
+        // (keeps fast-paced islands ticking fresh BEs every unit even before Main folds).
         ArrayList<TickingBlockEntity> fresh = island.drainPendingUnitBes();
-        // ISLAND-SIDE CARRY (2026-07-17): a fresh BE's beCells visibility
-        // arrives via MAIN's fold at MAIN cadence — an island running faster
-        // than main (per-island rate / sprint / tick-rate ramps) would only
-        // tick it when the fold lands, stretching a moving piston's 3-unit
-        // lifecycle to main's pace (caravan at island rate 40 paced at 20;
-        // observer engines broke one stroke in). Keep every fresh wrapper in
-        // carryBes and tick it EVERY unit until the cell pass first sees it
-        // (fold landed); the skip-set covers both lists, so it still ticks
-        // exactly once per unit regardless of which side owns it.
         ArrayList<TickingBlockEntity> pendingTail = island.carryBes;
         if (fresh != null) {
             pendingTail.addAll(fresh);
         }
-        java.util.Set<TickingBlockEntity> pendingSet = null;
-        java.util.Set<TickingBlockEntity> seen = null;
+        Set<TickingBlockEntity> pendingSet = null;
+        Set<TickingBlockEntity> seen = null;
         if (!pendingTail.isEmpty()) {
-            pendingSet = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+            pendingSet = Collections.newSetFromMap(new IdentityHashMap<>());
             pendingSet.addAll(pendingTail);
-            seen = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+            seen = Collections.newSetFromMap(new IdentityHashMap<>());
         }
         ArrayList<BlockEntityTickerList> unitLists = new ArrayList<>(keys.length);
         var cells = rs.beCells;
@@ -273,38 +211,24 @@ public final class IslandBlockEntityTicks {
                 unitLists.add(cell);
             }
         }
-        // task #14: registration-order merge across the unit's cells — same
-        // vanilla mutual-order restoration as the sync slices.
         tickMerged(rs, unitLists, rs.unitRemovedBes, tickable, pendingSet, seen);
         if (!pendingTail.isEmpty()) {
-            // OWNERSHIP GATE (2026-07-17 fail-closed): a carried wrapper whose
-            // cell no longer belongs to this island (rebuild reassigned it —
-            // e.g. a flying machine crossing into freshly-born territory) must
-            // neither tick here nor stay carried: its true owner ticks it via
-            // the fold. "Seen in my cell pass" can never fire for a foreign
-            // cell, so without this gate the carry held it forever, ticking
-            // cross-domain against the owner's live unit.
+            // Drop carried wrappers whose chunk was reassigned to another island on rebuild.
             pendingTail.removeIf(t -> {
                 if (t.isRemoved()) return true;
                 BlockPos tp = t.getPos();
-                if (tp == null) return false; // posless stub: harmless, keep
+                if (tp == null) return false; // posless stub: keep
                 return rs.islandOwnerOfChunk(ChunkPos.pack(tp)) != island;
             });
             if (!pendingTail.isEmpty()) {
                 tickSlice(pendingTail, rs.unitRemovedBes, tickable, null, null);
             }
-            // retire carried entries the fold has delivered (seen in a cell
-            // list this unit) or that finalized/died — the rest keep ticking
-            // island-side next unit.
-            final java.util.Set<TickingBlockEntity> seenF = seen;
+            final Set<TickingBlockEntity> seenF = seen;
             pendingTail.removeIf(t -> t.isRemoved() || (seenF != null && seenF.contains(t)));
         }
     }
 
-    /**
-     * @return true — phase handled; false — caller must run the vanilla
-     *         serial {@code tickBlockEntities} body.
-     */
+    /** Returns true if handled here, false to fall back to vanilla serial {@code tickBlockEntities}. */
     public static boolean tickPartitioned(Level level) {
         if (!RegionScheduler.isActive()) {
             return false;
@@ -312,20 +236,11 @@ public final class IslandBlockEntityTicks {
         if (!(level instanceof ServerLevel sl)) return false;
         RegionizedServer rs = RegionScheduler.forLevel(sl);
         if (rs == null) return false;
-        // A2: with async islands live, this path MUST handle the phase no
-        // matter the island count — island cells were already
-        // ticked inside their units this tick, and the vanilla fallback would
-        // tick them a second time from the flat list. (Frozen tick rate falls
-        // through: units skip their BE pass then too, and vanilla's own body
-        // gates itself — nothing double-ticks.)
+        // When asyncActive, never fall back to vanilla (islands already ticked their cells); frozen skips both.
         if (!rs.asyncActive) {
             if (rs.islands().size() < 2) return false;
         } else if (IslandCommands.hasRoutedPending()) {
-            // A8 third batch point: by the BE slot every fast unit that hit a
-            // routed command this tick has parked — completing them HERE lets
-            // the coordinator release its claim long before the next drive's
-            // submit phase (the resume-vs-submit race halved cadence).
-            // Design 12 p3: no claim is held here, so the batch may lease.
+            // No claim held here, so routed batch may grant a lease and unblock parked units early.
             IslandCommands.drainRoutedBatch(true);
         }
         if (!level.tickRateManager().runsNormally()) return false;
@@ -339,12 +254,11 @@ public final class IslandBlockEntityTicks {
             ArrayList<BlockEntityTickerList>[] perIsland = new ArrayList[islandCount];
             int[] perIslandSize = new int[islandCount];
             ArrayList<BlockEntityTickerList> isolatedCells = null;
-            int isolatedSize = 0;
             final ConcurrentLinkedQueue<TickingBlockEntity> removed = new ConcurrentLinkedQueue<>();
             BlockEntityTickerList posless = null;
             var cells = rs.beCells;
             long[] cellKeys = cells.keySet().toLongArray();
-            java.util.Arrays.sort(cellKeys);
+            Arrays.sort(cellKeys);
             for (long cellKey : cellKeys) {
                 BlockEntityTickerList cell = cells.get(cellKey);
                 if (cell == null || cell.isEmpty()) continue;
@@ -353,8 +267,7 @@ public final class IslandBlockEntityTicks {
                     continue;
                 }
                 if (rs.asyncActive) {
-                    // Exact complement of tickIslandCells: units own both their
-                    // member cells and halo, never the global/positionless lane.
+                    // Complement of tickIslandCells: skip island-owned + halo cells, keep global/posless.
                     Region cellRegion = rs.regionizer().peekByGridKey(cellKey);
                     if (cellRegion != null && cellRegion.domain != null
                             && cellRegion.domain != rs.globalDomain) {
@@ -374,7 +287,6 @@ public final class IslandBlockEntityTicks {
                         isolatedCells = new ArrayList<>(4);
                     }
                     isolatedCells.add(cell);
-                    isolatedSize += cell.size();
                 }
             }
             ArrayList<Slice> slices = new ArrayList<>(islandCount);
@@ -397,7 +309,6 @@ public final class IslandBlockEntityTicks {
             final int SMALL_SLICE_THRESHOLD = 3;
             if (slices.size() > 2) {
                 ArrayList<BlockEntityTickerList> tinyMerged = null;
-                int tinySize = 0;
                 int writeIdx = 0;
                 for (int readIdx = 0; readIdx < slices.size(); readIdx++) {
                     Slice s = slices.get(readIdx);
@@ -406,7 +317,6 @@ public final class IslandBlockEntityTicks {
                             tinyMerged = new ArrayList<>();
                         }
                         tinyMerged.addAll(s.cells());
-                        tinySize += s.size();
                     } else {
                         slices.set(writeIdx++, s);
                     }
@@ -420,7 +330,6 @@ public final class IslandBlockEntityTicks {
                     } else {
                         isolatedCells.addAll(tinyMerged);
                     }
-                    isolatedSize += tinySize;
                 }
             }
 
@@ -499,31 +408,23 @@ public final class IslandBlockEntityTicks {
         }
     }
 
-    /** One slice: its cells' wrappers merged by REGISTRATION SEQUENCE (task #14):
-     *  vanilla's flat list runs in registration order, and for same-tick
-     *  moving-piston pairs straddling a cell seam that mutual order is
-     *  load-bearing. Each cell list is already seq-ascending (appends), so a
-     *  k-way heap merge restores the exact vanilla order at O(n log cells);
-     *  one pinned block-ticking snapshot for the slice. Generic lists retain
-     *  the missing-sequence MIN_VALUE rule and original heap tie behavior. */
+    /** K-way merge cells in registration sequence order under one pinned chunk-tick gate. */
     private static void tickCells(ServerLevel level, RegionizedServer rs,
                                   ArrayList<BlockEntityTickerList> cells,
-                                  java.util.Queue<TickingBlockEntity> removed) {
-        // Lithium's tick time: the level clock as read on this slice's own thread, the same clock its
-        // hoppers' own tickedGameTime reads (LithiumBlockEntityTickTime).
+                                  Queue<TickingBlockEntity> removed) {
         tickMerged(rs, cells, removed, ChunkTickGate.forLevelOwnClock(level), null, null);
     }
 
     static void tickMerged(RegionizedServer rs,
-                           java.util.List<? extends java.util.List<TickingBlockEntity>> lists,
-                           java.util.Queue<TickingBlockEntity> removed,
+                           List<? extends List<TickingBlockEntity>> lists,
+                           Queue<TickingBlockEntity> removed,
                            ChunkTickGate tickable,
-                           java.util.Set<TickingBlockEntity> skip,
-                           java.util.Set<TickingBlockEntity> seen) {
+                           Set<TickingBlockEntity> skip,
+                           Set<TickingBlockEntity> seen) {
         int live = 0;
-        java.util.List<TickingBlockEntity> only = null;
+        List<TickingBlockEntity> only = null;
         for (int i = 0, n = lists.size(); i < n; i++) {
-            java.util.List<TickingBlockEntity> l = lists.get(i);
+            List<TickingBlockEntity> l = lists.get(i);
             if (l != null && !l.isEmpty()) {
                 live++;
                 only = l;
@@ -540,35 +441,34 @@ public final class IslandBlockEntityTicks {
         }
     }
 
-    private static void tickSlice(java.util.List<TickingBlockEntity> slice,
-                                  java.util.Queue<TickingBlockEntity> removed,
+    private static void tickSlice(List<TickingBlockEntity> slice,
+                                  Queue<TickingBlockEntity> removed,
                                   ChunkTickGate tickable) {
         tickSlice(slice, removed, tickable, null, null);
     }
 
-    private static void tickSlice(java.util.List<TickingBlockEntity> slice,
-                                  java.util.Queue<TickingBlockEntity> removed,
+    private static void tickSlice(List<TickingBlockEntity> slice,
+                                  Queue<TickingBlockEntity> removed,
                                   ChunkTickGate tickable,
-                                  java.util.Set<TickingBlockEntity> skip,
-                                  java.util.Set<TickingBlockEntity> seen) {
-        // One gate per pass: see ChunkTickGate for the coherence argument.
+                                  Set<TickingBlockEntity> skip,
+                                  Set<TickingBlockEntity> seen) {
         for (int i = 0, m = slice.size(); i < m; i++) {
             tickOne(slice.get(i), removed, tickable, skip, seen);
         }
     }
 
     private static void tickOne(TickingBlockEntity t,
-                                java.util.Queue<TickingBlockEntity> removed,
+                                Queue<TickingBlockEntity> removed,
                                 ChunkTickGate tickable,
-                                java.util.Set<TickingBlockEntity> skip,
-                                java.util.Set<TickingBlockEntity> seen) {
+                                Set<TickingBlockEntity> skip,
+                                Set<TickingBlockEntity> seen) {
         if (skip != null && skip.contains(t)) {
             if (seen != null) seen.add(t); // fold delivered it: carry retires it
-            return; // pending/carried: ticked once in the tail pass
+            return;
         }
         if (t.isRemoved()) { removed.add(t); return; }
         BlockPos pos = t.getPos();
-        if (pos == null) return; // A positionless ticker cannot be admitted, but is not removed.
+        if (pos == null) return; // positionless ticker: not admitted, not removed
         if (tickable.ticks(ChunkPos.pack(pos))) {
             RegionScheduler.runSuccessBodyIfHealthy(() -> {
                 // Mirror Lithium's Level.tickBlockEntities hook, including sleeping wrappers.
@@ -578,22 +478,18 @@ public final class IslandBlockEntityTicks {
         }
     }
 
-
-    /** Post-barrier (main, single-threaded): drop dead tickers from the vanilla list
-     *  AND the per-cell index. Amortized exactly as before (<256 wrappers / ≤64 ticks
-     *  of lag bound; removed wrappers are behaviorally invisible meanwhile — skipped
-     *  by isRemoved exactly like vanilla's inline iterator.remove would skip them).
-     *  The vanilla removeIf preserves list order (hopper order stays vanilla); the
-     *  cell prune touches only affected cells, keyed by the registration-time cell
-     *  (getPos() is useless post-removal — NULL_TICKER reports ZERO). */
+    /**
+     * Main, post-barrier: amortized sweep (<256 wrappers / <=64 ticks) pruning dead tickers from
+     * vanilla's list (preserving order) and copy-on-write per-cell lists via registration-time cell
+     * (removed wrappers report ZERO pos).
+     */
     private static void sweepRemoved(Level level, RegionizedServer rs,
-                                     java.util.Queue<TickingBlockEntity> removed) {
-        java.util.HashSet<TickingBlockEntity> pending = rs.pendingBeSweep;
+                                     Queue<TickingBlockEntity> removed) {
+        HashSet<TickingBlockEntity> pending = rs.pendingBeSweep;
         TickingBlockEntity t;
         while ((t = removed.poll()) != null) {
             pending.add(t);
         }
-        // A2: dead tickers the island units collected during their BE phases.
         while ((t = rs.unitRemovedBes.poll()) != null) {
             pending.add(t);
         }
@@ -601,8 +497,7 @@ public final class IslandBlockEntityTicks {
         if (pending.size() < 256 && (level.getGameTime() & 63) != 0) return;
         synchronized (registryLock(level)) {
         level.blockEntityTickers.removeIf(pending::contains);
-        it.unimi.dsi.fastutil.longs.LongOpenHashSet touched =
-                new it.unimi.dsi.fastutil.longs.LongOpenHashSet(Math.min(64, pending.size()));
+        LongOpenHashSet touched = new LongOpenHashSet(Math.min(64, pending.size()));
         for (TickingBlockEntity dead : pending) {
             rs.beSeqOf.remove(dead);
             long cell = rs.beCellOf.removeLong(dead);
@@ -610,13 +505,11 @@ public final class IslandBlockEntityTicks {
                 touched.add(cell);
             }
         }
-        for (it.unimi.dsi.fastutil.longs.LongIterator it = touched.iterator(); it.hasNext(); ) {
+        for (LongIterator it = touched.iterator(); it.hasNext(); ) {
             long cell = it.nextLong();
             BlockEntityTickerList list = rs.beCells.get(cell);
             if (list != null) {
-                // Copy-on-write: a unit mid-pass may still iterate the old
-                // list; it skips these wrappers via isRemoved exactly like
-                // vanilla's inline removal would have.
+                // Copy-on-write: running units keep their old list and skip dead wrappers via isRemoved.
                 BlockEntityTickerList next = list.without(pending);
                 if (next.isEmpty()) {
                     rs.beCells.remove(cell);

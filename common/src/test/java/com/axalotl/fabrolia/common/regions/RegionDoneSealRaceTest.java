@@ -3,9 +3,6 @@ package com.axalotl.fabrolia.common.regions;
 import org.junit.jupiter.api.Test;
 
 import java.lang.reflect.Field;
-import java.lang.reflect.Method;
-import java.util.ArrayList;
-import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -203,9 +200,7 @@ class RegionDoneSealRaceTest {
         f.region.groupedEpoch = f.epoch - 1;
         f.region.entityEpoch = f.epoch - 1;
         AtomicInteger queueBodies = new AtomicInteger();
-        AtomicInteger helpBodies = new AtomicInteger();
         f.region.queue().submit(queueBodies::incrementAndGet);
-        f.region.helpQueue.add(helpBodies::incrementAndGet);
 
         assertFalse(ColorGate.publishDoneIfQuiescent(
                         f.region, f.domain, f.epoch, false, false),
@@ -217,12 +212,9 @@ class RegionDoneSealRaceTest {
         assertTrue(f.region.hasSealedDone(f.epoch));
         assertEquals(1, f.region.queue().size(),
                 "current-E cutoff consumed next-epoch region work");
-        assertEquals(1, f.region.helpQueue.size(),
-                "current-E cutoff consumed next-epoch helper work");
         assertEquals(0, queueBodies.get());
-        assertEquals(0, helpBodies.get());
         assertTrue(RegionizedServer.hasEntityDispatchWork(f.region, true),
-                "retained queue/help work was not eligible to seed E+1");
+                "retained queue work was not eligible to seed E+1");
         assertFalse(f.region.tryClaim(
                         Thread.currentThread(), f.domain, f.epoch),
                 "sealed current epoch admitted its preserved next-epoch queue");
@@ -233,16 +225,11 @@ class RegionDoneSealRaceTest {
                         Thread.currentThread(), f.domain, nextEpoch),
                 "preserved post-snapshot work stayed sealed in the next epoch");
         assertEquals(1, f.region.queue().drain(Integer.MAX_VALUE));
-        Runnable helper = f.region.helpQueue.poll();
-        assertTrue(helper != null);
-        helper.run();
         f.region.release(Thread.currentThread());
         f.region.finishClaimTransaction();
 
         assertEquals(1, queueBodies.get());
-        assertEquals(1, helpBodies.get());
         assertTrue(f.region.queue().isEmpty());
-        assertTrue(f.region.helpQueue.isEmpty());
     }
 
     @Test
@@ -251,26 +238,19 @@ class RegionDoneSealRaceTest {
         f.region.groupedEpoch = f.epoch - 1;
         f.region.entityEpoch = f.epoch - 1;
         AtomicInteger queueBodies = new AtomicInteger();
-        AtomicInteger helpBodies = new AtomicInteger();
         f.region.queue().submit(queueBodies::incrementAndGet);
-        f.region.helpQueue.add(helpBodies::incrementAndGet);
 
         assertFalse(ColorGate.publishDoneIfQuiescent(
                         f.region, f.domain, f.epoch, true, false),
                 "global done cut escaped over work Main may await this tick");
         assertFalse(f.region.hasSealedDone(f.epoch));
         assertEquals(0, queueBodies.get());
-        assertEquals(0, helpBodies.get());
 
         assertEquals(1, f.region.queue().drain(Integer.MAX_VALUE));
-        Runnable helper = f.region.helpQueue.poll();
-        assertTrue(helper != null);
-        helper.run();
         assertTrue(ColorGate.publishDoneIfQuiescent(
                         f.region, f.domain, f.epoch, true, false),
                 "empty global ungrouped work failed to close current E");
         assertEquals(1, queueBodies.get());
-        assertEquals(1, helpBodies.get());
     }
 
     @Test
@@ -278,9 +258,7 @@ class RegionDoneSealRaceTest {
         Fixture f = fixture(173L);
         f.region.entityEpoch = f.epoch - 1;
         AtomicInteger queueBodies = new AtomicInteger();
-        AtomicInteger helpBodies = new AtomicInteger();
         f.region.queue().submit(queueBodies::incrementAndGet);
-        f.region.helpQueue.add(helpBodies::incrementAndGet);
 
         assertFalse(ColorGate.publishDoneIfQuiescent(
                         f.region, f.domain, f.epoch, true, true),
@@ -288,9 +266,6 @@ class RegionDoneSealRaceTest {
         assertFalse(f.region.hasSealedDone(f.epoch));
 
         assertEquals(1, f.region.queue().drain(Integer.MAX_VALUE));
-        Runnable helper = f.region.helpQueue.poll();
-        assertTrue(helper != null);
-        helper.run();
         assertFalse(ColorGate.publishDoneIfQuiescent(
                         f.region, f.domain, f.epoch, true, false),
                 "ordinary grouped completion skipped its entity body");
@@ -299,79 +274,13 @@ class RegionDoneSealRaceTest {
                 "exact queue-only empty phase failed to close ColorGate");
         assertTrue(f.region.hasSealedDone(f.epoch));
         assertEquals(1, queueBodies.get());
-        assertEquals(1, helpBodies.get());
-    }
-
-    @Test
-    void queueOnlyLegacyGroupDrainsRetainedHelpBeforeCompletion() throws Exception {
-        Fixture f = fixture(179L);
-        f.region.entityEpoch = f.epoch - 1;
-        CountDownLatch helperEntered = new CountDownLatch(1);
-        CountDownLatch allowHelperTerminal = new CountDownLatch(1);
-        AtomicInteger helperBodies = new AtomicInteger();
-        AtomicReference<Throwable> failure = new AtomicReference<>();
-        f.region.helpQueue.add(() -> {
-            helperEntered.countDown();
-            try {
-                allowHelperTerminal.await();
-            } catch (InterruptedException interrupted) {
-                Thread.currentThread().interrupt();
-                throw new RuntimeException(interrupted);
-            }
-            helperBodies.incrementAndGet();
-        });
-
-        RegionizedServer runtime = allocateRuntimeWithoutConstructor();
-        setRuntimeField(runtime, "globalDomain", f.domain);
-        setRuntimeField(runtime, "queueOnlyEntityEpoch", f.epoch);
-        setRuntimeField(runtime, "regionizer", new ThreadedRegionizer(null, new RegionGrid(RegionGrid.DEFAULT_SHIFT)));
-        CompletableFuture<Void> groupFuture = new CompletableFuture<>();
-        CompletableFuture<Void> observed = groupFuture.thenRun(() ->
-                assertTrue(f.region.hasSealedDone(f.epoch),
-                        "queue-only group completed without its region seal"));
-        Method processGroup = RegionizedServer.class.getDeclaredMethod(
-                "processGroup", ArrayList.class, int.class,
-                CompletableFuture.class,
-                EpochDomain.EntityDispatchPublication.class);
-        processGroup.setAccessible(true);
-        ArrayList<Region> group = new ArrayList<>();
-        group.add(f.region);
-        RegionWorkerThread worker = new RegionWorkerThread(() -> {
-            try {
-                processGroup.invoke(runtime, group, 0, groupFuture,
-                        f.domain.entityDispatchPublication);
-            } catch (Throwable thrown) {
-                Throwable cause = thrown.getCause();
-                failure.compareAndSet(null, cause == null ? thrown : cause);
-            }
-        }, "queue-only-help-group");
-        worker.setDaemon(true);
-        worker.start();
-
-        try {
-            assertTrue(helperEntered.await(2, TimeUnit.SECONDS));
-            assertFalse(groupFuture.isDone(),
-                    "queue-only group future completed before helper terminal");
-        } finally {
-            allowHelperTerminal.countDown();
-            worker.join(2_000L);
-        }
-
-        assertFalse(worker.isAlive());
-        assertNull(failure.get());
-        assertTrue(observed.isDone(), "queue-only group did not complete after its helper terminal");
-        observed.join();
-        assertEquals(1, helperBodies.get());
-        assertTrue(f.region.helpQueue.isEmpty());
     }
 
     @Test
     void groupedPostEntityQueuesSealAndRemainForExactlyOneNextDispatch() throws Exception {
         Fixture f = fixture(181L);
         AtomicInteger queueBodies = new AtomicInteger();
-        AtomicInteger helpBodies = new AtomicInteger();
         f.region.queue().submit(queueBodies::incrementAndGet);
-        f.region.helpQueue.add(helpBodies::incrementAndGet);
 
         RegionizedServer runtime = allocateRuntimeWithoutConstructor();
         assertFalse(ColorGate.eligible(f.region, runtime),
@@ -380,9 +289,7 @@ class RegionDoneSealRaceTest {
                         f.region, f.domain, f.epoch, true, false),
                 "post-entity queue work prevented the current phase cutoff");
         assertEquals(1, f.region.queue().size());
-        assertEquals(1, f.region.helpQueue.size());
         assertEquals(0, queueBodies.get());
-        assertEquals(0, helpBodies.get());
         assertTrue(RegionizedServer.hasEntityDispatchWork(f.region, true),
                 "post-entity retained work was not eligible to seed E+1");
         assertFalse(f.region.tryClaim(Thread.currentThread(), f.domain, f.epoch),
@@ -392,42 +299,11 @@ class RegionDoneSealRaceTest {
         assertTrue(f.region.tryClaim(
                 Thread.currentThread(), f.domain, f.domain.epoch));
         assertEquals(1, f.region.queue().drain(Integer.MAX_VALUE));
-        Runnable helper = f.region.helpQueue.poll();
-        assertTrue(helper != null);
-        helper.run();
         f.region.release(Thread.currentThread());
         f.region.finishClaimTransaction();
 
         assertEquals(1, queueBodies.get());
-        assertEquals(1, helpBodies.get());
         assertFalse(RegionizedServer.hasEntityDispatchWork(f.region, false));
-    }
-
-    @Test
-    void staleClaimRefusalCannotDetachHelpAdmittedAfterSeal() throws Exception {
-        Fixture f = fixture(211L);
-        assertTrue(ColorGate.publishDoneIfQuiescent(
-                f.region, f.domain, f.epoch, true, false));
-
-        AtomicInteger nextEpochBodies = new AtomicInteger();
-        synchronized (f.region.admissionLock) {
-            f.region.helpQueue.add(nextEpochBodies::incrementAndGet);
-        }
-
-        // The stale consumer's CAS self-refuses because the seal won. Its
-        // unclaimed-help path must not detach the later admission.
-        assertFalse(f.region.tryClaim(
-                Thread.currentThread(), f.domain, f.epoch));
-        RegionWorkerPool pool = new RegionWorkerPool(1);
-        Method detach = RegionWorkerPool.class.getDeclaredMethod(
-                "detachHelpForLiveClaim", Region.class,
-                RegionizedServer.class,
-                EpochDomain.class, long.class);
-        detach.setAccessible(true);
-        assertNull(detach.invoke(pool, f.region, null,
-                f.domain, f.epoch));
-        assertEquals(1, f.region.helpQueue.size());
-        assertEquals(0, nextEpochBodies.get());
     }
 
     @Test

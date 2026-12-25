@@ -169,7 +169,7 @@ class AutonomousPacerNormalStopTest {
 
             Method prepare = TemporalControl.Pacer.class.getDeclaredMethod("prepareArm",
                     RegionizedServer.class, IslandRegistry.PIsland.class,
-                    long.class, long.class, boolean.class);
+                    long.class, long.class, boolean.class, TemporalControl.Pacer.TicketState.Ticket.class);
             prepare.setAccessible(true);
             AtomicBoolean firstPoll = new AtomicBoolean(true);
             queue = new DelayQueue<>() {
@@ -180,7 +180,7 @@ class AutonomousPacerNormalStopTest {
                         try {
                             TemporalControl.Pacer.PreparedArm arm =
                                     (TemporalControl.Pacer.PreparedArm) prepare.invoke(pacer,
-                                            runtime, island, Long.MAX_VALUE, Long.MAX_VALUE, false);
+                                            runtime, island, Long.MAX_VALUE, Long.MAX_VALUE, false, null);
                             // Even an attempted acceptance after the stop must remain inert.
                             arm.commit();
                             ownerInterrupted.set(Thread.currentThread().isInterrupted());

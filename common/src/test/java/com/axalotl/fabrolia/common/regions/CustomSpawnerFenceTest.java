@@ -2,7 +2,6 @@ package com.axalotl.fabrolia.common.regions;
 
 import com.axalotl.fabrolia.common.mixin.world.CatSpawnerTickAccessor;
 import com.axalotl.fabrolia.common.mixin.world.PhantomSpawnerTickAccessor;
-import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.entity.npc.CatSpawner;
 import net.minecraft.world.level.CustomSpawner;
 import net.minecraft.world.level.levelgen.PhantomSpawner;

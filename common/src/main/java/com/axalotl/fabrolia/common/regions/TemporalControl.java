@@ -1,55 +1,49 @@
 package com.axalotl.fabrolia.common.regions;
 
+import com.axalotl.fabrolia.common.config.FabroliaConfig;
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
+import net.minecraft.commands.CommandSourceStack;
+import net.minecraft.network.chat.Component;
+import net.minecraft.server.MinecraftServer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.DelayQueue;
+import java.util.concurrent.Delayed;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.locks.LockSupport;
 
 /**
- * Region-aware temporal control (2026-07-14): island tick-rate overrides and
- * sprint sessions with MERGE-SAFE LINEAGE semantics. Sessions attach to CELL
- * SETS, not to transient island objects — island ids are reused and identities
- * permute at every rebuild, so {@link #remap} re-resolves each session against
- * the fresh topology after every rebuild: a session covering any cell of an
- * island EXPANDS to the whole island (merged areas are one causal domain and
- * cannot run at two rates), and a later split leaves the session covering all
- * descendants that inherited its cells.
- *
- * <p>Deterministic conflict policy (documented per the task):
- * <ul>
- *   <li>RATE, two explicit overrides meeting in one island → the LOWER rate
- *       (conservative) wins as the effective rate; both lineage sessions are
- *       kept so a later split restores each side's desired rate.</li>
- *   <li>SPRINT, two sessions meeting in one island → shared ticks satisfy
- *       both obligations concurrently: the island sprints until the LARGEST
- *       remaining obligation completes (remaining = max), and every covered
- *       session's counter decrements per completed unit. Neither request is
- *       discarded; the resolution is visible in status output.</li>
- * </ul>
- *
- * <p>Rates never touch clocks or deadlines: logical delays stay measured in
- * ticks; only wall-clock pacing (the unit deadline step) changes. During a
- * GLOBAL sprint (vanilla /tick sprint), the deadline drive switches to
- * lockstep — one complete unit per island per main tick, awaited at the tick
- * barrier — and local sprint chaining pauses so the exact-tick-count contract
- * holds.
+ * Island tick-rate overrides and sprints. A session is attached to a set of cells, not to an island object: {@link
+ * #remap} expands it after every rebuild to the whole island that covers one of its cells, and a later split leaves it
+ * on every part. Two rates that meet in one island: the lower one applies, both sessions stay. Two sprints: every tick
+ * counts for both. Rates change only the pacing of units, never clocks or delays. During a global sprint every island
+ * runs one unit per Main tick and local sprints pause.
  */
 public final class TemporalControl {
 
     private static final Logger LOGGER = LoggerFactory.getLogger("Fabrolia-Temporal");
     private static final AtomicLong SESSION_IDS = new AtomicLong();
 
-    /** Global island target (nanos per logical tick). Vanilla /tick rate sets it. */
+    /** Nanos per island tick; vanilla's /tick rate sets it. */
     public static volatile long globalIslandTargetNanos = 50_000_000L;
 
-    /** Main publishes a single control bit to the pacer and unit workers. */
+    /** Added to vanilla's tick rate manager: true while Main starts every island tick itself. */
     public interface ManualTickMode {
         boolean fabrolia$manuallyDriven();
     }
 
-    static boolean manuallyDriven(net.minecraft.server.MinecraftServer server) {
+    static boolean manuallyDriven(MinecraftServer server) {
         if (server == null) return false;
         var manager = server.tickRateManager();
         if (manager instanceof ManualTickMode mode) return mode.fabrolia$manuallyDriven();
@@ -58,19 +52,17 @@ public final class TemporalControl {
 
     public static final class Session {
         public final long id = SESSION_IDS.incrementAndGet();
-        /** Membership snapshot — treat as IMMUTABLE after the session is
-         *  published; remap() swaps a NEW set in (audit #6: in-place
-         *  clear+addAll raced the pacer thread's intersects read). */
+        /**
+         * Never modified once published; {@link #remap} swaps in a new set, because the pacer reads it concurrently.
+         */
         public volatile LongOpenHashSet cells = new LongOpenHashSet();
         /** 0 = no rate override; else nanos per logical tick. */
         public volatile long rateNanos;
         /** Remaining sprint ticks; 0 = not sprinting. */
         public final AtomicLong sprintRemaining = new AtomicLong();
-        /** Coherence pin: the covered island's L must track the wall clock
-         *  1:1 (never ahead, catch-up chaining when behind) and rate/sprint
-         *  overrides are ignored for it — the machine-phase half of the
-         *  wireless-redstone compatibility model (detector reference is
-         *  wall-coherent unconditionally; see DaylightDetectorBlockMixin). */
+        /**
+         * The island follows the wall clock 1:1 (never ahead, catches up when behind); rates and sprints are ignored.
+         */
         public volatile boolean coherent;
         public volatile String label;
 
@@ -81,18 +73,12 @@ public final class TemporalControl {
 
     private TemporalControl() {}
 
-    /** Scheduler-start hook. The target is static and outlives a server, but every
-     *  world starts at vanilla's own rate, and vanilla's constructor sets it without
-     *  {@code setTickRate}. */
-    static void adoptServerRate(net.minecraft.server.MinecraftServer server) {
+    /** The target outlives a server, and vanilla's constructor sets its own rate without {@code setTickRate}. */
+    static void adoptServerRate(MinecraftServer server) {
         globalIslandTargetNanos = server.tickRateManager().nanosecondsPerTick();
     }
 
-    /** Scheduler-stop hook: drop queued pacer fires from the closing session
-     *  (the fire-time forLevel identity check is the belt; this is the
-     *  suspenders — audit #5). The pacer service is reusable across sessions;
-     *  normal teardown interrupts and retires the exact old daemon identity.
-     *  Commands still waiting for a unit of that session never get one. */
+    /** Drops queued fires and unanswered commands of the closing session and joins the daemon. */
     public static void drainPacer() {
         Pacer p = PACER;
         if (p != null) p.shutdownNormally();
@@ -102,19 +88,10 @@ public final class TemporalControl {
     }
 
     /**
-     * Single dedicated pacing thread for every ordinary async-island rate.
-     * Main's level tick is a bootstrap/watchdog only: after the first seed, a
-     * completed unit publishes the next ticket and every refused attempt
-     * re-arms itself. No region worker is occupied by a pacing park and no
-     * standing unit queue can out-race a main-side claim fence.
-     *
-     * <p>Event-driven: the daemon parks until the earliest queued fire time
-     * (capped at {@link #CONTROL_RETRY_NANOS}) and is unparked by exactly the
-     * events that can create work earlier — a new queue node, an OFFERING
-     * node's acceptance/cancellation, and the terminal publication of a
-     * receipt it watches. Fire times, retry delays and the per-island cadence
-     * are unchanged; only the 100 µs receipt polling (≈10k wake-ups/s while any
-     * unit was in flight) and the OFFERING spin are gone.
+     * The one thread that starts ordinary island units. Main only seeds an island; from then on each completed or
+     * refused attempt arms the next ticket. The daemon parks until the earliest ticket is due (at most {@link
+     * #CONTROL_RETRY_NANOS}) and is woken by a new ticket, its acceptance or cancellation, and the end of an attempt it
+     * watches.
      */
     public static final Pacer PACER = new Pacer();
 
@@ -122,58 +99,45 @@ public final class TemporalControl {
         static final long CLAIM_RETRY_NANOS = 2_000_000L;
         private static final long READINESS_RETRY_NANOS = 50_000_000L;
         private static final long CONTROL_RETRY_NANOS = 25_000_000L;
-        private final java.util.concurrent.DelayQueue<Entry> queue = new java.util.concurrent.DelayQueue<>();
-        private final java.util.concurrent.ConcurrentHashMap<IslandRegistry.PIsland, TicketState> states =
-                new java.util.concurrent.ConcurrentHashMap<>();
+        private final DelayQueue<Entry> queue = new DelayQueue<>();
+        private final ConcurrentHashMap<IslandRegistry.PIsland, TicketState> states =
+                new ConcurrentHashMap<>();
         private volatile Thread thread;
-        /** Exact thread identity authorized to consume one normal-stop interrupt. */
+        /** The one thread that may treat an interrupt as a normal stop. */
         private Thread normalStopOwner;
-        /** Raised by {@link #wake} before its unpark and consumed right before the
-         *  daemon parks. The daemon also parks inside the DelayQueue lock and
-         *  scheduler monitors, and such a park can absorb the bare unpark; the
-         *  flag carries the wake-up across it. */
-        private final java.util.concurrent.atomic.AtomicBoolean signalled =
-                new java.util.concurrent.atomic.AtomicBoolean();
-        /** Islands whose ticket {@link #fire} re-armed at the claim-retry cadence
-         *  while their unit claim was held, with that exact retry ticket. Main's
-         *  claim release pulls only that retry forward ({@link #claimReleased})
-         *  instead of leaving it up to 2 ms late. */
-        private final java.util.concurrent.ConcurrentHashMap<IslandRegistry.PIsland, ClaimWaiter>
-                claimRetryWaiters = new java.util.concurrent.ConcurrentHashMap<>();
-        private final java.util.concurrent.ConcurrentLinkedQueue<ClaimWaiter> releasedClaims =
-                new java.util.concurrent.ConcurrentLinkedQueue<>();
-        /** FIX11 c3 (A): islands whose next unit waits for Main's tick, with their retry ticket. */
-        private final java.util.concurrent.ConcurrentHashMap<IslandRegistry.PIsland, ClaimWaiter>
-                mainClockWaiters = new java.util.concurrent.ConcurrentHashMap<>();
-        /** Islands whose unit held at its L for Main's pending topology rebuild (the attempt's
-         *  receipt names the rebuild count it read, {@code AttemptReceipt.frontierHoldRebuild}), with
-         *  that HOLD's retry ticket. The rebuild's commit pulls exactly that retry forward
-         *  ({@link #rebuildCommitted}) instead of leaving it up to {@code READINESS_RETRY_NANOS} late:
-         *  Main's lead wait and a Nether body waiting for such an island then pay for its unit, not
-         *  for the retry timer. */
-        private final java.util.concurrent.ConcurrentHashMap<IslandRegistry.PIsland, ClaimWaiter>
-                rebuildWaiters = new java.util.concurrent.ConcurrentHashMap<>();
+        /** Set before every unpark: a park inside the queue lock or a monitor can absorb the unpark itself. */
+        private final AtomicBoolean signalled =
+                new AtomicBoolean();
+        /**
+         * Islands refused because Main held their claim, with their retry ticket; {@link #claimReleased} pulls it
+         * forward.
+         */
+        private final ConcurrentHashMap<IslandRegistry.PIsland, ClaimWaiter>
+                claimRetryWaiters = new ConcurrentHashMap<>();
+        private final ConcurrentLinkedQueue<ClaimWaiter> releasedClaims =
+                new ConcurrentLinkedQueue<>();
+        /** Islands whose next unit waits for Main's tick, with their retry ticket. */
+        private final ConcurrentHashMap<IslandRegistry.PIsland, ClaimWaiter>
+                mainClockWaiters = new ConcurrentHashMap<>();
+        /**
+         * Islands that wait for Main's topology rebuild, with their retry ticket; {@link #rebuildCommitted} pulls it
+         * forward.
+         */
+        private final ConcurrentHashMap<IslandRegistry.PIsland, ClaimWaiter>
+                rebuildWaiters = new ConcurrentHashMap<>();
 
         private record ClaimWaiter(RegionizedServer rs, IslandRegistry.PIsland island, long ticketId) {}
 
-        /** Re-evaluate the daemon's park deadline. A flag write plus a bare unpark:
-         *  it runs no callback and publishes nothing, so it is safe inside any
-         *  success cut; the woken daemon re-reads every fact under its own
-         *  fail-stop envelope. */
+        /** Makes the daemon re-read its deadlines. Runs no callback, so it is safe inside a success cut. */
         void wake() {
             signalled.set(true);
             Thread owner = thread;
             if (owner != null && owner != Thread.currentThread()) {
-                java.util.concurrent.locks.LockSupport.unpark(owner);
+                LockSupport.unpark(owner);
             }
         }
 
-        /**
-         * Main, after clearing a Main-held island claim: if the pacer refused that
-         * island's attempt on the held claim, re-evaluate its retry now. Only a
-         * map removal when nothing waits; the daemon does the re-arm in its own
-         * pacer body (see {@link #pullReleasedClaimRetries}).
-         */
+        /** Main, after releasing an island claim: retry now if the pacer was refused on that claim. */
         void claimReleased(IslandRegistry.PIsland island) {
             ClaimWaiter waiter = claimRetryWaiters.remove(island);
             if (waiter == null) return;
@@ -181,11 +145,7 @@ public final class TemporalControl {
             wake();
         }
 
-        /**
-         * FIX11 c3 (A), physical Main after it published its tick: every island that waits for
-         * Main's tick re-checks now (its retry ticket is pulled forward to its deadline). Only map
-         * removals and a wake; the daemon re-arms in its own pacer body.
-         */
+        /** Main, after publishing its tick: every island that waits for it re-checks now. */
         void mainTickPublished() {
             if (mainClockWaiters.isEmpty()) return;
             int n = 0;
@@ -199,14 +159,7 @@ public final class TemporalControl {
             if (n > 0) wake();
         }
 
-        /**
-         * Main, at the commit of a topology rebuild of {@code rs}'s level
-         * ({@link TemporalControl#onTopologyCommitted}): every island of that level whose unit held
-         * for the rebuild re-checks now. Only map removals and a wake; the daemon re-arms in its own
-         * pacer body, as for a released claim. A rebuild nested in an outer fence releases no claim
-         * here: the pulled retry then refuses on the claim and runs on the claim retry once that
-         * fence ends.
-         */
+        /** Main, after a topology rebuild: every island of that level that waits for it re-checks now. */
         void rebuildCommitted(RegionizedServer rs) {
             if (rebuildWaiters.isEmpty()) return;
             int n = 0;
@@ -226,11 +179,8 @@ public final class TemporalControl {
         }
 
         /**
-         * Pure exactly-one authority for one island. A replacement ticket
-         * invalidates the previous queue entry before it can submit; an entry
-         * that has begun an attempt remains authoritative until either the unit
-         * boundary replaces it or the poll receipt reports refusal.
-         * Package-private for the focused concurrency-free state tests.
+         * At most one valid ticket per island. A new ticket invalidates the queued one; a started attempt stays valid
+         * until the unit completes or is refused.
          */
         static final class TicketState {
             record Ticket(long id, long pacingGen, long deadlineNanos, long fireAtNanos) {}
@@ -239,9 +189,10 @@ public final class TemporalControl {
             private Ticket current;
             private boolean queued;
             private boolean inFlight;
-            /** Pacer-daemon confined: last claim-release pull (bounds pulls to one
-             *  per claim-retry period, so short Main claim churn cannot turn the
-             *  2 ms retry into one attempt per release). */
+            /**
+             * Daemon only. Allows one pull per retry period, so that short claims of Main do not cause one attempt per
+             * release.
+             */
             long lastPullNanos = Long.MIN_VALUE;
 
             synchronized Ticket arm(long pacingGen, long deadlineNanos,
@@ -252,7 +203,7 @@ public final class TemporalControl {
                 return fresh;
             }
 
-            /** Caller must hold this monitor until either acceptArm or discard. */
+            /** Caller holds this monitor until acceptArm or discard. */
             private Ticket prepareArm(long pacingGen, long deadlineNanos,
                                       long fireAtNanos, boolean replaceInFlight) {
                 Ticket old = current;
@@ -263,20 +214,15 @@ public final class TemporalControl {
                 if (queued && old != null
                         && old.pacingGen == pacingGen
                         && old.deadlineNanos == deadlineNanos) {
-                    // The queued ticket already owns this exact pacing frontier.
-                    // Main's watchdog must not duplicate or pre-empt the one
-                    // queued authority merely because its logical deadline is
-                    // already due.
+                    // Already queued for this deadline: Main's seed must not duplicate it, even when it is due.
                     return null;
                 }
                 return new Ticket(++nextId, pacingGen, deadlineNanos, fireAtNanos);
             }
 
             /**
-             * The queued ticket {@code expectedId} pulled forward to its own pacing
-             * frontier (never before its deadline): the replacement supersedes it
-             * once accepted. Null when that exact ticket is no longer the queued
-             * authority of this generation or already fires no later.
+             * The queued ticket {@code expectedId} moved forward, but not before its deadline. Null if it is no longer
+             * queued or already fires as early.
              */
             synchronized Ticket prepareEarlier(long expectedId, long pacingGen, long nowNanos) {
                 Ticket old = current;
@@ -289,9 +235,8 @@ public final class TemporalControl {
             }
 
             /**
-             * Write landing (order IDs only; base never calls this): the queued ticket of a unit
-             * below {@code boundary} fires now, before its deadline. Null when no queued ticket of
-             * this generation waits for such a deadline.
+             * Write landing: the queued ticket of a unit below {@code boundary} fires before its deadline. Null if none
+             * waits.
              */
             synchronized Ticket prepareLandingPull(long pacingGen, long nowNanos, long boundary) {
                 Ticket old = current;
@@ -301,14 +246,14 @@ public final class TemporalControl {
                 return new Ticket(++nextId, pacingGen, old.deadlineNanos, nowNanos);
             }
 
-            /** Publication receipt commit; caller still holds this monitor. */
+            /** Caller holds this monitor. */
             private void acceptArm(Ticket fresh) {
                 current = fresh;
                 queued = true;
                 inFlight = false;
             }
 
-            /** Failed publication cleanup after W was selected. */
+            /** Undoes an accepted ticket after a fatal failure. */
             private void cancelAcceptedArm(Ticket ticket) {
                 if (current != ticket) return;
                 nextId++;
@@ -338,11 +283,10 @@ public final class TemporalControl {
             }
         }
 
-        static final class Entry implements java.util.concurrent.Delayed {
+        static final class Entry implements Delayed {
             private static final int OFFERING = 0;
             private static final int ACCEPTED = 1;
             private static final int CANCELLED = 2;
-            /** Bound of one OFFERING park; the decision itself unparks the daemon. */
             private static final long OFFERING_PARK_NANOS = 1_000_000L;
 
             final Pacer pacer;
@@ -351,10 +295,10 @@ public final class TemporalControl {
             final TicketState state;
             final TicketState.Ticket ticket;
             final long islandGen;
-            /** One-shot result written only inside this entry's admitted fire body. */
+            /** Written once, by {@link #fire}. */
             IslandTickUnit.AttemptReceipt firedAttempt;
-            private final java.util.concurrent.atomic.AtomicInteger publication =
-                    new java.util.concurrent.atomic.AtomicInteger(OFFERING);
+            private final AtomicInteger publication =
+                    new AtomicInteger(OFFERING);
 
             Entry(Pacer pacer, RegionizedServer rs, IslandRegistry.PIsland island,
                   TicketState state, TicketState.Ticket ticket) {
@@ -377,58 +321,49 @@ public final class TemporalControl {
                 if (publication.compareAndSet(OFFERING, CANCELLED)) pacer.wake();
             }
 
-            /** The node became visible before its publisher's success cut decided
-             *  it; park (not spin) until that decision unparks the daemon. A stop
-             *  interrupt or a selected W ends the wait: an interrupted park returns
-             *  at once and would otherwise spin until the publisher decides. */
+            /**
+             * The entry is visible in the queue before its publisher has decided about it. A stop interrupt or a fatal
+             * failure ends the wait.
+             */
             boolean awaitAcceptedPublication() throws InterruptedException {
                 int state;
                 while ((state = publication.get()) == OFFERING) {
                     if (Thread.interrupted()) throw new InterruptedException();
                     RegionScheduler.throwWorkerFailureIfAny();
-                    java.util.concurrent.locks.LockSupport.parkNanos(this, OFFERING_PARK_NANOS);
+                    LockSupport.parkNanos(this, OFFERING_PARK_NANOS);
                 }
                 return state == ACCEPTED;
             }
 
             @Override
-            public long getDelay(java.util.concurrent.TimeUnit unit) {
+            public long getDelay(TimeUnit unit) {
                 return unit.convert(ticket.fireAtNanos - System.nanoTime(),
-                        java.util.concurrent.TimeUnit.NANOSECONDS);
+                        TimeUnit.NANOSECONDS);
             }
 
             @Override
-            public int compareTo(java.util.concurrent.Delayed o) {
+            public int compareTo(Delayed o) {
                 return Long.compare(ticket.fireAtNanos, ((Entry) o).ticket.fireAtNanos);
             }
         }
 
-        /** Pacer-thread-local ownership of an admitted publication attempt.
-         *  Workers only flip the poll-only receipt and unpark its watcher; they
-         *  never enqueue or invoke a continuation at the terminal edge. */
+        /** An attempt the daemon watches; workers only finish the receipt and unpark the daemon. */
         private record ActiveAttempt(Entry entry,
                                      IslandTickUnit.AttemptReceipt receipt) {}
 
         /**
-         * A pacer successor whose DelayQueue node is visible but cannot begin.
-         * Unit completion accepts this receipt in the same scheduler cut as L
-         * and its other success publications; a competing W cancels it instead.
+         * A successor that is queued but cannot start yet. Unit completion commits it in the same cut as the island's
+         * new tick; a fatal failure cancels it.
          */
         static final class PreparedArm {
-            private static final PreparedArm NONE =
-                    new PreparedArm(null, null, null, null);
+            private static final PreparedArm NONE = new PreparedArm(null, null, null, null, null);
 
             private final TicketState state;
             private final TicketState.Ticket ticket;
             private final Entry entry;
             private final TicketState.Ticket expectedInFlight;
-            /** Claim-release pull: the exact queued ticket this one supersedes. */
+            /** The queued ticket that this one replaces. */
             private final TicketState.Ticket expectedQueued;
-
-            private PreparedArm(TicketState state, TicketState.Ticket ticket, Entry entry,
-                                TicketState.Ticket expectedInFlight) {
-                this(state, ticket, entry, expectedInFlight, null);
-            }
 
             private PreparedArm(TicketState state, TicketState.Ticket ticket, Entry entry,
                                 TicketState.Ticket expectedInFlight,
@@ -446,20 +381,17 @@ public final class TemporalControl {
                     TicketState.Ticket current = state.current;
                     if (expectedInFlight != null
                             && (current != expectedInFlight || !state.inFlight)) {
-                        // Unit completion/control already replaced the attempt
-                        // between prepare and the global success cut.
+                        // The attempt was replaced between prepare and commit.
                         entry.cancelPublication();
                         return;
                     }
                     if (expectedQueued != null
                             && (current != expectedQueued || !state.queued)) {
-                        // The pulled retry was consumed, replaced or cancelled
-                        // meanwhile; never resurrect authority over it.
+                        // The pulled retry was already used, replaced or cancelled.
                         entry.cancelPublication();
                         return;
                     }
-                    // A newer independently prepared/committed control ticket
-                    // supersedes this one.  Never resurrect an older deadline.
+                    // Never bring back an older deadline.
                     if (current != null && current.id() > ticket.id()) {
                         entry.cancelPublication();
                         return;
@@ -473,8 +405,7 @@ public final class TemporalControl {
                 if (entry == null) return primary;
                 entry.cancelPublication();
                 synchronized (state) {
-                    // Also rolls back the exact state write if a supposedly
-                    // fixed commit primitive ever failed after acceptArm.
+                    // Also undoes acceptArm if commit failed after it.
                     state.cancelAcceptedArm(ticket);
                 }
                 return primary;
@@ -483,20 +414,9 @@ public final class TemporalControl {
 
         private PreparedArm prepareArm(RegionizedServer rs, IslandRegistry.PIsland island,
                                        long deadlineNanos, long fireAtNanos,
-                                       boolean replaceInFlight) {
-            return prepareArm(rs, island, deadlineNanos, fireAtNanos,
-                    replaceInFlight, null);
-        }
-
-        private PreparedArm prepareArm(RegionizedServer rs, IslandRegistry.PIsland island,
-                                       long deadlineNanos, long fireAtNanos,
                                        boolean replaceInFlight,
                                        TicketState.Ticket expectedInFlight) {
-            if (!eligible(rs, island)) {
-                cancel(island);
-                return PreparedArm.NONE;
-            }
-            if (!ensureStarted() || !eligible(rs, island)) {
+            if (!eligible(rs, island) || !ensureStarted() || !eligible(rs, island)) {
                 cancel(island);
                 return PreparedArm.NONE;
             }
@@ -513,11 +433,9 @@ public final class TemporalControl {
             }
             Entry entry = new Entry(this, rs, island, state, ticket);
             try {
-                // The consumer may observe the node immediately, but its
-                // OFFERING receipt blocks begin() until the caller commits;
-                // that decision (not this add) wakes the daemon.
+                // The daemon may see the entry at once, but it cannot begin before the caller commits.
                 queue.add(entry);
-                return new PreparedArm(state, ticket, entry, expectedInFlight);
+                return new PreparedArm(state, ticket, entry, expectedInFlight, null);
             } catch (Throwable publicationFailure) {
                 Throwable failure = RegionScheduler.publishFatalAndSelectWinner(rs,
                         publicationFailure);
@@ -531,8 +449,7 @@ public final class TemporalControl {
                          long deadlineNanos, long fireAtNanos, boolean replaceInFlight) {
             PreparedArm prepared = null;
             try {
-                prepared = prepareArm(rs, island, deadlineNanos, fireAtNanos,
-                        replaceInFlight);
+                prepared = prepareArm(rs, island, deadlineNanos, fireAtNanos, replaceInFlight, null);
                 PreparedArm commit = prepared;
                 if (!RegionScheduler.commitUnitSuccessIfCurrent(rs, commit::commit)) {
                     commit.cancel(null);
@@ -546,15 +463,10 @@ public final class TemporalControl {
             }
         }
 
-        /** Main-side bootstrap/watchdog. Idempotent while a matching ticket or
-         *  attempt already owns the island's current deadline. */
+        /** Main's seed; does nothing while a ticket or attempt already covers the current deadline. */
         void ensure(RegionizedServer rs, IslandRegistry.PIsland island) {
-            if (!eligible(rs, island)) {
+            if (!eligible(rs, island) || isCoherent(rs, island)) { // Main drives a pinned island
                 cancel(island);
-                return;
-            }
-            if (isCoherent(rs, island)) {
-                cancel(island); // wall-coherent mode remains main-driven
                 return;
             }
             long now = System.nanoTime();
@@ -565,32 +477,22 @@ public final class TemporalControl {
 
         PreparedArm prepareAfterUnit(RegionizedServer rs, IslandRegistry.PIsland island,
                                      long deadlineNanos) {
-            if (!eligible(rs, island)) {
-                cancel(island);
-                return PreparedArm.NONE;
-            }
-            if (isCoherent(rs, island)) {
+            if (!eligible(rs, island) || isCoherent(rs, island)) {
                 cancel(island);
                 return PreparedArm.NONE;
             }
             var server = RegionScheduler.getServer();
             if (manuallyDriven(server) || server != null && !server.tickRateManager().runsNormally()) {
-                return prepareArm(rs, island, deadlineNanos,
-                        System.nanoTime() + CONTROL_RETRY_NANOS, true);
+                return prepareArm(rs, island, deadlineNanos, System.nanoTime() + CONTROL_RETRY_NANOS, true, null);
             }
             long fireAt = deadlineNanos == 0
                     ? System.nanoTime() : Math.max(System.nanoTime(), deadlineNanos);
-            return prepareArm(rs, island, deadlineNanos, fireAt, true);
+            return prepareArm(rs, island, deadlineNanos, fireAt, true, null);
         }
 
-        /** Explicit rate/sprint transition. An older pacing generation becomes
-         *  inert immediately, even when its previous unit is still finishing. */
+        /** After a rate or sprint change: tickets of the older pacing generation become invalid at once. */
         void reseed(RegionizedServer rs, IslandRegistry.PIsland island) {
-            if (!eligible(rs, island)) {
-                cancel(island);
-                return;
-            }
-            if (isCoherent(rs, island)) {
+            if (!eligible(rs, island) || isCoherent(rs, island)) {
                 cancel(island);
                 return;
             }
@@ -599,15 +501,14 @@ public final class TemporalControl {
             arm(rs, island, deadline, deadline == 0 ? now : Math.max(now, deadline), true);
         }
 
-        /** Topology commit: retire dead identities, then seed every fresh or
-         *  surviving ordinary island after the quiesce claims were released. */
+        /** After a rebuild: drop dead islands, then seed the live ones. */
         void reconcile(RegionizedServer rs) {
             if (rs == null || !rs.asyncActive) {
                 cancelLevel(rs);
                 return;
             }
-            java.util.Set<IslandRegistry.PIsland> live =
-                    java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+            Set<IslandRegistry.PIsland> live =
+                    Collections.newSetFromMap(new IdentityHashMap<>());
             live.addAll(rs.islandRegistry.islands());
             states.forEach((island, state) -> {
                 if (island.level == rs.level && !live.contains(island)) {
@@ -658,7 +559,7 @@ public final class TemporalControl {
         private static boolean eligible(RegionizedServer rs, IslandRegistry.PIsland island) {
             return rs != null && island != null && rs.asyncActive && !island.retired
                     && RegionScheduler.acceptsUnitFor(rs)
-                    && !com.axalotl.fabrolia.common.config.FabroliaConfig.asyncFailClosedTripped
+                    && !FabroliaConfig.asyncFailClosedTripped
                     && island.level != null
                     && RegionScheduler.forLevel(island.level) == rs;
         }
@@ -667,12 +568,9 @@ public final class TemporalControl {
             boolean interrupted = false;
             try {
                 synchronized (this) {
-                    // A new runtime must not mistake the terminating daemon for
-                    // a live owner. Wait for shutdownNormally to join and retire
-                    // that exact identity before publishing the replacement.
+                    // Wait until shutdownNormally has joined the old daemon.
                     while (normalStopOwner != null) {
-                        // This daemon cannot wait for the join of itself. Retire
-                        // its arm, leaving the stop interrupt for the run loop.
+                        // The daemon cannot wait for its own join; the run loop handles the stop interrupt.
                         if (normalStopOwner == Thread.currentThread()) {
                             RegionScheduler.throwWorkerFailureIfAny();
                             return false;
@@ -688,7 +586,7 @@ public final class TemporalControl {
                         Thread t = new Thread(this, "Fabrolia-Rate-Pacer");
                         t.setDaemon(true);
                         t.setPriority(Thread.NORM_PRIORITY + 1);
-                        // Main throws the selected failure out of its tick, where it is logged.
+                        // Main logs the selected failure itself.
                         t.setUncaughtExceptionHandler((owner, thrown) -> {
                             if (thrown == RegionScheduler.workerFailureOrNull()) return;
                             LOGGER.error("Uncaught in {}", owner.getName(), thrown);
@@ -709,9 +607,7 @@ public final class TemporalControl {
             }
         }
 
-        /** Normal scheduler teardown.  The identity marker is installed before
-         *  interrupt, so the loop can distinguish this wakeup from an external
-         *  interrupt which would otherwise silently abandon every pacing ticket. */
+        /** The marker is set before the interrupt, so that the loop can tell a normal stop from a foreign interrupt. */
         void shutdownNormally() {
             Thread owner;
             synchronized (this) {
@@ -740,12 +636,11 @@ public final class TemporalControl {
                     try {
                         owner.join();
                     } catch (InterruptedException waitInterrupt) {
-                        // Shutdown ownership does not move on interruption. Keep
-                        // waiting for the exact daemon and restore Main's flag.
+                        // Keep waiting for the daemon; Main's interrupt flag is restored below.
                         interrupted = true;
                     } catch (Throwable waitFailure) {
                         failure = FailStops.mergeFailure(failure, waitFailure);
-                        java.util.concurrent.locks.LockSupport.parkNanos(20_000L);
+                        LockSupport.parkNanos(20_000L);
                     }
                 }
             }
@@ -772,8 +667,8 @@ public final class TemporalControl {
         public void run() {
             Throwable failure = null;
             try {
-                java.util.ArrayList<ActiveAttempt> activeAttempts =
-                        new java.util.ArrayList<>();
+                ArrayList<ActiveAttempt> activeAttempts =
+                        new ArrayList<>();
                 pacerLoop:
                 while (true) {
                     RegionScheduler.throwWorkerFailureIfAny();
@@ -800,15 +695,12 @@ public final class TemporalControl {
                         }
                     }
 
-                    // Interrupt semantics of the former interruptible poll.
                     if (Thread.interrupted()) throw new InterruptedException();
                     pullReleasedClaimRetries();
                     Entry e = queue.poll();
                     if (e == null) {
-                        // Every event that can make work due earlier unparks
-                        // this sole owner: an entry decision, a watched receipt
-                        // reaching terminal. The cap keeps the fail-stop check
-                        // above at the former idle cadence.
+                        // Anything that makes work due earlier unparks this thread; the cap keeps the failure check
+                        // above running.
                         parkUntilDue();
                         continue;
                     }
@@ -823,8 +715,7 @@ public final class TemporalControl {
                         }
                         if (e.firedAttempt != null) {
                             activeAttempts.add(new ActiveAttempt(e, e.firedAttempt));
-                            // Registered before the next isDone sweep: a terminal
-                            // edge either precedes that read or wakes us.
+                            // Registered before the next isDone sweep, so a finish is either seen there or wakes us.
                             e.firedAttempt.wakeOnTerminal(this);
                         }
                     } catch (InterruptedException interrupted) {
@@ -841,12 +732,10 @@ public final class TemporalControl {
                 }
                 Throwable selected = RegionScheduler.workerFailureOrNull();
                 if (selected != null) {
-                    // stopPacerAfterFatal uses interrupt only as a wakeup. W was
-                    // already selected and remains the exact primary.
+                    // stopPacerAfterFatal interrupts only to wake us; the failure is already selected.
                     failure = selected;
                 } else if (!expectedStop) {
-                    // The interruption itself is the first escaped Throwable;
-                    // preserve that exact object as W.
+                    // A foreign interrupt is itself the fatal failure.
                     failure = RegionScheduler.publishFatalAndSelectWinner(interrupted);
                 }
             } catch (Throwable escaped) {
@@ -863,8 +752,7 @@ public final class TemporalControl {
                 try {
                     synchronized (this) {
                         if (thread == Thread.currentThread()) thread = null;
-                        // shutdownNormally owns this marker until its exact join
-                        // returns; an arriving ensureStarted cannot cross early.
+                        // Wakes shutdownNormally and ensureStarted; the stop marker stays until the join returns.
                         notifyAll();
                     }
                 } catch (Throwable cleanupFailure) {
@@ -875,25 +763,23 @@ public final class TemporalControl {
             if (failure != null) FailStops.<RuntimeException>rethrow(failure);
         }
 
-        /** Park until the head is due (capped). A wake signalled since the last
-         *  park is consumed here instead: its unpark may already have been
-         *  absorbed by a park inside the queue lock or a scheduler monitor, and
-         *  any signal raised after this read leaves the permit for parkNanos. */
+        /**
+         * Parks until the first ticket is due. Consumes a wake first, whose unpark may have been absorbed; a later one
+         * leaves its permit for parkNanos.
+         */
         void parkUntilDue() {
             Entry head = queue.peek();
             long waitNanos = CONTROL_RETRY_NANOS;
             if (head != null) {
                 waitNanos = Math.min(waitNanos,
-                        head.getDelay(java.util.concurrent.TimeUnit.NANOSECONDS));
+                        head.getDelay(TimeUnit.NANOSECONDS));
             }
             if (waitNanos <= 0L || signalled.getAndSet(false)) return;
-            java.util.concurrent.locks.LockSupport.parkNanos(this, waitNanos);
+            LockSupport.parkNanos(this, waitNanos);
         }
 
         private Throwable terminalizeEntryFailure(Entry entry, Throwable thrown) {
-            // begin() may have transferred the only ordinary-cadence authority
-            // into this iteration. Select W before retiring that ticket; never
-            // seed a fresh tick after the failure.
+            // Select the failure before retiring the ticket, and never seed another tick after it.
             Throwable failure = RegionScheduler.publishFatalAndSelectWinner(
                     entry.rs, thrown);
             try {
@@ -927,9 +813,7 @@ public final class TemporalControl {
             if (e.island.mainInterest()
                     || e.rs.mainClaimsFenceActive()
                     || e.island.unitInFlight()) {
-                // A MAIN_SYNC service request whose island sits idle (its last
-                // unit ended before the request, or a short non-unit hold made
-                // Main's double check miss it): nobody else wakes an idle Main.
+                // The island is idle but wants Main: nobody else wakes an idle Main.
                 if (e.island.mainServiceWanted() && !e.island.unitClaim.get()) {
                     RegionScheduler.requestMainSyncService();
                 }
@@ -938,9 +822,8 @@ public final class TemporalControl {
                 long lastPull = e.state.lastPullNanos;
                 if (retry != null && e.island.unitClaim.get()
                         && (lastPull == Long.MIN_VALUE || now - lastPull >= CLAIM_RETRY_NANOS)) {
-                    // Register, then re-read: Main clears the claim before it
-                    // looks the waiter up, so a release either finds this
-                    // registration or is observed here (pulled at once).
+                    // Register, then re-read: Main clears the claim before it looks for waiters, so no release is
+                    // missed.
                     ClaimWaiter waiter = new ClaimWaiter(e.rs, e.island, retry.id());
                     claimRetryWaiters.put(e.island, waiter);
                     if (!e.island.unitClaim.get()
@@ -951,15 +834,12 @@ public final class TemporalControl {
                 return null;
             }
 
-            // A local sprint keeps its existing exact-count self-chain. The
-            // pacer only supplies an idempotent bootstrap if the command-time
-            // kick or a fence refusal left no unit queued.
+            // A sprint chains its own units; this only starts it if none is queued.
             if (isSprinting(e.rs, e.island)) {
                 return IslandTickUnit.submitUnit(e.rs, e.island);
             }
             long now = System.nanoTime();
-            // Only before ordinary admission, never after gate.admit publishes
-            // a start. Already accepted units, exact steps and claims are untouched.
+            // Only before admission; accepted units are never delayed.
             long delay = RideConnectionWindow.remaining(e.island, now);
             if (delay > 0) {
                 finishAndReseed(e, delay);
@@ -974,93 +854,76 @@ public final class TemporalControl {
         }
 
         private void finishAttempt(Entry e, IslandTickUnit.AttemptReceipt attempt) {
-                Throwable failure = attempt.failureOrNull();
-                if (failure != null) {
-                    // UnitPublication completed exceptionally only after its
-                    // entered body (or failed-generation cancellation) had
-                    // already selected this exact W in the owning pool.
-                    Throwable primary = failure;
-                    try {
-                        // Terminal cleanup only. A failed unit must never seed
-                        // another cadence attempt as if it merely refused.
-                        e.state.finish(e.ticket.id);
-                    } catch (Throwable cleanup) {
-                        primary = RegionScheduler.publishFatalAndSelectWinner(e.rs,
-                                FailStops.mergeFailure(primary, cleanup));
-                    }
-                    if (RegionScheduler.ownsRuntimeGeneration(e.rs)) {
-                        stopPacerAfterFatal(e.rs, primary);
-                        FailStops.<RuntimeException>rethrow(primary);
-                    } else {
-                        cancel(e.island);
-                    }
-                    return;
-                }
-                if (!eligible(e.rs, e.island) || e.island.gen != e.islandGen) {
-                    // Either an accepted unit finished while its generation was
-                    // retiring, or submitStampedEntered retired an unaccepted receipt.
-                    // This is pacer bookkeeping only: destroy the old authority,
-                    // publish no successor and never touch the current generation.
-                    cancel(e.island);
-                    return;
-                }
-                // If complete() published a successor, finish() is stale and
-                // the conditional retry receipt is cancelled at commit.  A
-                // refusal still owns this exact in-flight ticket, so its
-                // replacement and the old-ticket terminal share one W cut.
-                if (attempt.outcome() == IslandTickUnit.AttemptOutcome.ADVANCED) {
-                    // The unit's sole L++ cut already replaced this in-flight
-                    // ticket with its next pacer authority. Retire only the old
-                    // ticket if no replacement was present.
-                    finishTerminal(e);
-                    return;
-                }
-                PreparedArm retry = null;
+            Throwable failure = attempt.failureOrNull();
+            if (failure != null) {
+                // The failure was already selected as the fatal one when the attempt finished.
+                Throwable primary = failure;
                 try {
-                    long retryDelay = retryDelayNanos(attempt.outcome());
-                    retry = prepareRetryAfterAttempt(e, retryDelay);
-                    PreparedArm retryCommit = retry;
-                    boolean committed = RegionScheduler.commitUnitSuccessIfCurrent(e.rs, () -> {
-                        retryCommit.commit();
-                        // False after either a unit-success successor or the
-                        // conditional replacement above; true only when the
-                        // attempt terminally returned authority without rearm.
-                        e.state.finish(e.ticket.id);
-                        e.island.chainedUnits++;
-                    });
-                    if (!committed) {
-                        retry.cancel(null);
-                        cancel(e.island);
-                    } else if (attempt.outcome() == IslandTickUnit.AttemptOutcome.HOLD
-                            && retry.ticket != null && attempt.frontierHoldRebuild()
-                                    != IslandTickUnit.AttemptReceipt.NO_FRONTIER_HOLD) {
-                        // A frontier HOLD waits for the rebuild after the count it read; the
-                        // attempt's receipt says so, also when the rebuild already ran. Register,
-                        // then compare: the rebuild moves the count before its commit drains the
-                        // waiters, so it either finds this registration or its count is seen here
-                        // (pulled at once; a claim still held then refuses with a claim retry).
-                        ClaimWaiter waiter = new ClaimWaiter(e.rs, e.island, retry.ticket.id());
-                        rebuildWaiters.put(e.island, waiter);
-                        if (e.rs.topologyRebuilds != attempt.frontierHoldRebuild()
-                                && rebuildWaiters.remove(e.island, waiter)) {
-                            pullForward(waiter);
-                        }
-                    }
-                } catch (Throwable completionFailure) {
-                    Throwable primary = RegionScheduler.publishFatalAndSelectWinner(
-                            e.rs, completionFailure);
-                    if (retry != null) primary = retry.cancel(primary);
-                    if (RegionScheduler.ownsRuntimeGeneration(e.rs)) {
-                        stopPacerAfterFatal(e.rs, primary);
-                        FailStops.<RuntimeException>rethrow(primary);
-                    } else {
-                        cancel(e.island);
+                    // A failed unit must never seed another attempt.
+                    e.state.finish(e.ticket.id);
+                } catch (Throwable cleanup) {
+                    primary = RegionScheduler.publishFatalAndSelectWinner(e.rs,
+                            FailStops.mergeFailure(primary, cleanup));
+                }
+                if (RegionScheduler.ownsRuntimeGeneration(e.rs)) {
+                    stopPacerAfterFatal(e.rs, primary);
+                    FailStops.<RuntimeException>rethrow(primary);
+                } else {
+                    cancel(e.island);
+                }
+                return;
+            }
+            if (!eligible(e.rs, e.island) || e.island.gen != e.islandGen) {
+                // The island's generation was retired meanwhile; never touch the current one.
+                cancel(e.island);
+                return;
+            }
+            // A refused attempt still owns its ticket: its replacement and its end share one cut.
+            if (attempt.outcome() == IslandTickUnit.AttemptOutcome.ADVANCED) {
+                // The completed unit has already armed its successor.
+                finishTerminal(e);
+                return;
+            }
+            PreparedArm retry = null;
+            try {
+                long retryDelay = retryDelayNanos(attempt.outcome());
+                retry = prepareRetryAfterAttempt(e, retryDelay);
+                PreparedArm retryCommit = retry;
+                boolean committed = RegionScheduler.commitUnitSuccessIfCurrent(e.rs, () -> {
+                    retryCommit.commit();
+                    // Does nothing if a successor has replaced this ticket.
+                    e.state.finish(e.ticket.id);
+                    e.island.chainedUnits++;
+                });
+                if (!committed) {
+                    retry.cancel(null);
+                    cancel(e.island);
+                } else if (attempt.outcome() == IslandTickUnit.AttemptOutcome.HOLD
+                        && retry.ticket != null && attempt.frontierHoldRebuild()
+                                != IslandTickUnit.AttemptReceipt.NO_FRONTIER_HOLD) {
+                    // Register, then compare: the rebuild raises its count before it looks for waiters, so none is
+                    // missed.
+                    ClaimWaiter waiter = new ClaimWaiter(e.rs, e.island, retry.ticket.id());
+                    rebuildWaiters.put(e.island, waiter);
+                    if (e.rs.topologyRebuilds != attempt.frontierHoldRebuild()
+                            && rebuildWaiters.remove(e.island, waiter)) {
+                        pullForward(waiter);
                     }
                 }
+            } catch (Throwable completionFailure) {
+                Throwable primary = RegionScheduler.publishFatalAndSelectWinner(
+                        e.rs, completionFailure);
+                if (retry != null) primary = retry.cancel(primary);
+                if (RegionScheduler.ownsRuntimeGeneration(e.rs)) {
+                    stopPacerAfterFatal(e.rs, primary);
+                    FailStops.<RuntimeException>rethrow(primary);
+                } else {
+                    cancel(e.island);
+                }
+            }
         }
 
-        /** Close every pacing authority after an observed current-generation W
-         *  and interrupt the poll so this daemon cannot consume another ticket. */
+        /** Drops every ticket after a fatal failure and wakes the daemon, so that it starts nothing more. */
         private void stopPacerAfterFatal(RegionizedServer expected, Throwable primary) {
             Throwable failure = primary;
             try {
@@ -1105,12 +968,7 @@ public final class TemporalControl {
             }
         }
 
-        /**
-         * Daemon: re-arm every island whose held claim Main released since the
-         * last pass to fire at its pacing frontier now, superseding exactly the
-         * claim retry that was refused. A stale runtime, an ineligible island or
-         * a retry already consumed/replaced is left to the existing authority.
-         */
+        /** Pulls the retry of every released island forward, unless it was already used or replaced. */
         private void pullReleasedClaimRetries() throws InterruptedException {
             ClaimWaiter released;
             while ((released = releasedClaims.poll()) != null) {
@@ -1134,6 +992,11 @@ public final class TemporalControl {
             }
             if (ticket == null) return;
             state.lastPullNanos = now;
+            replaceQueued(rs, island, state, superseded, ticket);
+        }
+
+        private void replaceQueued(RegionizedServer rs, IslandRegistry.PIsland island, TicketState state,
+                                   TicketState.Ticket superseded, TicketState.Ticket ticket) {
             Entry entry = new Entry(this, rs, island, state, ticket);
             PreparedArm prepared = null;
             try {
@@ -1153,12 +1016,7 @@ public final class TemporalControl {
         }
 
         private PreparedArm prepareRetryAfterAttempt(Entry e, long delayNanos) {
-            if (!eligible(e.rs, e.island)) {
-                return PreparedArm.NONE;
-            }
-            if (isCoherent(e.rs, e.island)) {
-                return PreparedArm.NONE;
-            }
+            if (!eligible(e.rs, e.island) || isCoherent(e.rs, e.island)) return PreparedArm.NONE;
             long deadline = e.island.nextDeadlineNanos;
             long fireAt = delayNanos > 0
                     ? System.nanoTime() + delayNanos
@@ -1174,18 +1032,15 @@ public final class TemporalControl {
             }
         }
 
-        // ---- Write landing (order IDs only). Base never calls these; the order-ID pacer mixin
-        // does, and only while a landing gate is installed.
+        // ---- Write landing: called only by the order-ID pacer mixin.
 
-        /** Whether a write landing gate is installed (order-ID pacer mixin). */
         public static boolean landingActive() {
             return LandingGate.active() != null;
         }
 
         /**
-         * Order-ID pacer mixin: the deadline tail of {@link #fire} with the landing gate. A unit at
-         * or beyond the ceiling waits for Main's write; a unit below a landing boundary starts now
-         * and keeps its deadline.
+         * The last part of {@link #fire} with the landing gate: a unit at or beyond the ceiling waits for Main's write,
+         * a unit below a landing boundary starts now and keeps its deadline.
          */
         public static IslandTickUnit.AttemptReceipt landingFire(Object entry) {
             Entry e = (Entry) entry;
@@ -1195,9 +1050,7 @@ public final class TemporalControl {
         private IslandTickUnit.AttemptReceipt fireLanding(Entry e) {
             LandingGate gate = LandingGate.active();
             long now = System.nanoTime();
-            // FIX11 c3 (A): no unit of a tick Main has not published (MainClock). The retry ticket
-            // is registered for Main's publish wake; the re-check after the registration closes the
-            // race with a publish in between.
+            // No unit may run a tick that Main has not published. Register, then re-check: no publish is missed.
             boolean ordinary = pacedNormally(e.rs, e.island);
             if (MainClock.ENABLED && ordinary) {
                 if (MainClock.restarts(e.rs, e.island, now)) {
@@ -1233,10 +1086,7 @@ public final class TemporalControl {
             return IslandTickUnit.submitDeadlineUnit(e.rs, e.island, now, -decision);
         }
 
-        /**
-         * Order-ID pacer mixin, once per daemon pass: while a landing pulls, every queued ticket
-         * that waits for a deadline below the landing boundary fires now.
-         */
+        /** Once per daemon pass: while a landing pulls, every ticket below its boundary fires now. */
         public void landingPass() throws InterruptedException {
             LandingGate gate = LandingGate.active();
             long boundary = gate == null ? 0L : gate.pullBoundary();
@@ -1260,60 +1110,39 @@ public final class TemporalControl {
                 ticket = state.prepareLandingPull(island.pacingGen, System.nanoTime(), boundary);
             }
             if (ticket == null) return;
-            Entry entry = new Entry(this, rs, island, state, ticket);
-            PreparedArm prepared = null;
-            try {
-                queue.add(entry);
-                prepared = new PreparedArm(state, ticket, entry, null, superseded);
-                PreparedArm commit = prepared;
-                if (!RegionScheduler.commitUnitSuccessIfCurrent(rs, commit::commit)) {
-                    commit.cancel(null);
-                    cancel(island);
-                }
-            } catch (Throwable armFailure) {
-                Throwable failure = RegionScheduler.publishFatalAndSelectWinner(rs, armFailure);
-                failure = prepared != null ? prepared.cancel(failure) : failure;
-                if (prepared == null) entry.cancelPublication();
-                FailStops.<RuntimeException>rethrow(failure);
-            }
+            replaceQueued(rs, island, state, superseded, ticket);
         }
     }
 
-    /** Write landing: an island the rate pacer drives at its own deadlines (not coherent, not sprinting). */
+    /** True if the island runs at its own deadlines (not coherent, not sprinting). */
     static boolean pacedNormally(RegionizedServer rs, IslandRegistry.PIsland island) {
         return Pacer.eligible(rs, island) && !isCoherent(rs, island) && !isSprinting(rs, island);
     }
 
-    /** Main drive bootstrap/watchdog; never directly submits an ordinary unit. */
     public static void ensurePaced(RegionizedServer rs, IslandRegistry.PIsland island) {
         PACER.ensure(rs, island);
     }
 
-    /** Prepare, but do not yet accept, the unit's ordinary-cadence successor. */
+    /** Prepares, but does not yet accept, the ticket after this unit. */
     static Pacer.PreparedArm prepareArmAfterUnit(RegionizedServer rs,
                                                  IslandRegistry.PIsland island,
                                                  long deadlineNanos) {
         return PACER.prepareAfterUnit(rs, island, deadlineNanos);
     }
 
-    /** Rebuild/toggle transaction completed and its claims have been released. */
+    /** After a rebuild or toggle, once its claims are released. */
     static void onTopologyCommitted(RegionizedServer rs) {
         PACER.reconcile(rs);
         PACER.rebuildCommitted(rs);
     }
 
-    // Per-level session registry lives on RegionizedServer.temporalSessions.
 
-    /** REPLACE SEMANTICS (2026-07-14 "rate stops applying" fix): an explicit
-     *  rate command on an island REPLACES every rate session touching it. The
-     *  old append-only behavior + the lower-tps-wins conflict scan meant the
-     *  lowest rate ever set stayed effective forever (a 20→40→60 ladder
-     *  wedged at the first low value — the user's "ignored after ~3 uses").
-     *  Lower-wins now applies only to sessions that MEET through a topology
-     *  merge; one control source re-issuing on the same island replaces.
-     *  @return replaced session ids for command feedback. */
+    /**
+     * A rate command replaces every rate session that touches the island. The rule "lower rate wins" is only for
+     * sessions that meet through a merge. @return the replaced session ids
+     */
     public static long[] replaceRateSessions(RegionizedServer rs, IslandRegistry.PIsland island) {
-        java.util.ArrayList<Long> removed = new java.util.ArrayList<>(2);
+        ArrayList<Long> removed = new ArrayList<>(2);
         rs.temporalSessions.removeIf(s -> {
             if (s.rateNanos > 0 && s.sprintRemaining.get() == 0 && intersects(s.cells, island.cells)) {
                 removed.add(s.id);
@@ -1335,11 +1164,6 @@ public final class TemporalControl {
         island.pacingGen++;
         PACER.reseed(rs, island);
         return s;
-    }
-
-    public static boolean intersectsPublic(it.unimi.dsi.fastutil.longs.LongOpenHashSet a,
-                                           it.unimi.dsi.fastutil.longs.LongOpenHashSet b) {
-        return intersects(a, b);
     }
 
     public static boolean isCoherent(RegionizedServer rs, IslandRegistry.PIsland island) {
@@ -1364,10 +1188,7 @@ public final class TemporalControl {
 
     public static Session addSprintSession(RegionizedServer rs, IslandRegistry.PIsland island,
                                            long ticks, String label) {
-        // Later sprint replaces earlier sprint on the same island (same
-        // control-source invariant as rates; merge-shared decrements still
-        // satisfy distinct-lineage sessions concurrently). Finished sprints
-        // anywhere in the level go too: they no longer affect any island.
+        // A new sprint replaces the island's earlier one; finished sprints of the whole level go too.
         rs.temporalSessions.removeIf(s2 -> finishedSprint(s2)
                 || s2.sprintRemaining.get() > 0 && s2.rateNanos == 0
                 && intersects(s2.cells, island.cells));
@@ -1380,22 +1201,17 @@ public final class TemporalControl {
         return s;
     }
 
-    /** A sprint session whose ticks are used up and that carries no rate or pin:
-     *  every reader skips it, and its counter only ever decreases. */
+    /** A used-up sprint without rate or pin; it no longer affects any island. */
     private static boolean finishedSprint(Session s) {
         return !s.coherent && s.rateNanos == 0 && s.sprintRemaining.get() <= 0;
     }
 
-    /** Pending unit-boundary commit acknowledgements for rate/sprint commands:
-     *  feedback prints only after the island's completing unit observed the
-     *  new pacing generation (appliedPacingGen). Bounded wait = liveness
-     *  diagnostic, not silence. Main thread only. */
-    private static final java.util.ArrayList<Object[]> PENDING_ACKS = new java.util.ArrayList<>();
+    /** Rate and sprint commands answer once a unit of the island has seen the new pacing generation. */
+    private static final ArrayList<Object[]> PENDING_ACKS = new ArrayList<>();
 
     public static void awaitCommit(RegionizedServer rs, IslandRegistry.PIsland island,
-                                   net.minecraft.commands.CommandSourceStack src, String what) {
-        // Only a player still reads it: RCON has sent its answer by then, and what is written
-        // later lands in the answer to another command.
+                                   CommandSourceStack src, String what) {
+        // Only a player still reads it. Over RCON the text would land in the answer to another command.
         var reader = src.getPlayer() != null ? src : src.withSource(src.getServer());
         synchronized (PENDING_ACKS) {
             PENDING_ACKS.add(new Object[]{rs, island, island.pacingGen, 0L, reader, what});
@@ -1413,21 +1229,19 @@ public final class TemporalControl {
                 long gen = (Long) a[2];
                 long age = (Long) a[3] + 1;
                 a[3] = age;
-                var src = (net.minecraft.commands.CommandSourceStack) a[4];
+                var src = (CommandSourceStack) a[4];
                 if (island.retired) {
-                    // topology replaced the object; the session is cell-keyed
-                    // and remap re-attached it — confirm against any current
-                    // island covering the old cells at the next rebuild tick.
-                    src.sendSystemMessage(net.minecraft.network.chat.Component.literal(
+                    // The island object was replaced; remap has re-attached the session.
+                    src.sendSystemMessage(Component.literal(
                             a[5] + ": island identity changed (merge/split) — session remapped by lineage"));
                     it.remove();
                 } else if (island.appliedPacingGen >= gen) {
-                    src.sendSystemMessage(net.minecraft.network.chat.Component.literal(
+                    src.sendSystemMessage(Component.literal(
                             a[5] + " committed at unit boundary (pacingGen " + gen
                             + ", L=" + island.logicalTick + ")"));
                     it.remove();
                 } else if (age > 100) {
-                    src.sendSystemMessage(net.minecraft.network.chat.Component.literal(
+                    src.sendSystemMessage(Component.literal(
                             "WARN " + a[5] + " NOT committed after 100 main ticks — island #"
                             + island.id + " units are not completing (pacingGen " + island.pacingGen
                             + " applied " + island.appliedPacingGen + "); check /fabrolia regions list"));
@@ -1437,9 +1251,7 @@ public final class TemporalControl {
         }
     }
 
-    /** Vanilla /tick rate: every domain gets the same target; explicit island
-     *  rate overrides are cleared (the command means "set every domain").
-     *  Sprints are tick-count obligations and pins are no rate: both stay. */
+    /** Vanilla's /tick rate applies to every island and clears rate overrides. Sprints and pins stay. */
     public static void setGlobalRate(float tps) {
         globalIslandTargetNanos = (long) (1_000_000_000.0 / Math.max(0.01, tps));
         for (RegionizedServer rs : RegionScheduler.allLevels()) {
@@ -1452,28 +1264,22 @@ public final class TemporalControl {
         LOGGER.info("[temporal] global island target rate set to {} tps", tps);
     }
 
-    /** Effective pacing for one island: min explicit rate override, else global. */
+    /** Nanos per tick of this island: its lowest rate override, else the global rate. */
     public static long effectiveTargetNanos(RegionizedServer rs, IslandRegistry.PIsland island) {
         long best = 0;
         List<Session> sessions = rs.temporalSessions;
         if (!sessions.isEmpty()) {
             for (Session s : sessions) {
-                // Coherence outranks every rate override: pinned islands run
-                // at exactly the wall cadence (drive holds L <= W).
+                // A pinned island always runs at the wall rate.
                 if (s.coherent && intersects(s.cells, island.cells)) {
                     return 50_000_000L;
                 }
-                if (s.rateNanos > 0 && intersects(s.cells, island.cells)) {
-                    if (best == 0 || s.rateNanos > best) {
-                        best = s.rateNanos; // larger nanos = LOWER tps = conservative
-                    }
-                }
+                if (s.rateNanos > best && intersects(s.cells, island.cells)) best = s.rateNanos;
             }
         }
         return best != 0 ? best : globalIslandTargetNanos;
     }
 
-    /** Is any sprint obligation active for this island? */
     public static boolean isSprinting(RegionizedServer rs, IslandRegistry.PIsland island) {
         if (isCoherent(rs, island)) return false; // pinned: sprint sessions inert
 
@@ -1489,12 +1295,7 @@ public final class TemporalControl {
         return false;
     }
 
-    /**
-     * Allocation/fallible-read half of a unit's temporal completion.  It is
-     * deliberately prepared before the unit publishes L/deadline/metrics, so
-     * session scans, wall-clock adapters and server lookups cannot leave a
-     * partially successful unit behind.
-     */
+    /** The part of a unit's completion that can fail, done before the unit publishes anything. */
     static UnitCompletionDecision prepareUnitCompletion(RegionizedServer rs,
                                                         IslandRegistry.PIsland island,
                                                         long completingLogicalTick) {
@@ -1502,29 +1303,23 @@ public final class TemporalControl {
         if (sessions.isEmpty()) {
             return UnitCompletionDecision.NONE;
         }
-        java.util.ArrayList<Session> decrements = null;
+        ArrayList<Session> decrements = null;
         boolean chain = false;
         for (Session s : sessions) {
             if (s.coherent && intersects(s.cells, island.cells)) {
-                // Catch-up chaining: a pinned island that fell behind the
-                // wall clock re-submits until L == W, then holds (the drive
-                // releases exactly one unit per wall tick thereafter).
-                if (completingLogicalTick < IslandClock.wallTime(island.level)) {
-                    chain = true;
-                }
+                // A pinned island behind the wall clock runs on until it has caught up.
+                if (completingLogicalTick < IslandClock.wallTime(island.level)) chain = true;
                 continue;
             }
             long rem = s.sprintRemaining.get();
             if (rem > 0 && intersects(s.cells, island.cells)) {
-                if (decrements == null) decrements = new java.util.ArrayList<>(2);
+                if (decrements == null) decrements = new ArrayList<>(2);
                 decrements.add(s);
                 if (rem > 1) chain = true;
             }
         }
-        // Global sprint / manual step lockstep owns tick production — never self-chain then.
-        if (chain && manuallyDriven(RegionScheduler.getServer())) {
-            chain = false;
-        }
+        // While Main starts every tick itself, islands never chain.
+        if (chain && manuallyDriven(RegionScheduler.getServer())) chain = false;
         Session[] decrementArray = decrements == null
                 ? UnitCompletionDecision.NO_SESSIONS
                 : decrements.toArray(Session[]::new);
@@ -1532,27 +1327,12 @@ public final class TemporalControl {
     }
 
     /**
-     * Prepared sprint-counter commit.  Completed zero-valued sessions remain
-     * inert until the next main-side sprint command or topology remap prunes
-     * them; CopyOnWrite removal and logging are intentionally not allowed to
-     * turn a completed vanilla unit into a later failure.
+     * Counts the sprints down. Used-up sessions are removed later on Main, so that nothing here can fail a completed
+     * unit.
      */
-    static final class UnitCompletionDecision {
+    record UnitCompletionDecision(Session[] decrements, boolean chain) {
         private static final Session[] NO_SESSIONS = new Session[0];
-        private static final UnitCompletionDecision NONE =
-                new UnitCompletionDecision(NO_SESSIONS, false);
-
-        private final Session[] decrements;
-        private final boolean chain;
-
-        private UnitCompletionDecision(Session[] decrements, boolean chain) {
-            this.decrements = decrements;
-            this.chain = chain;
-        }
-
-        boolean chain() {
-            return chain;
-        }
+        private static final UnitCompletionDecision NONE = new UnitCompletionDecision(NO_SESSIONS, false);
 
         void commit() {
             for (Session session : decrements) {
@@ -1565,11 +1345,7 @@ public final class TemporalControl {
         }
     }
 
-    /** Rebuild hook: re-resolve every session against fresh topology. A session
-     *  intersecting an island expands to cover the WHOLE island; sessions that
-     *  now share an island merge deterministically (rate: lower wins via the
-     *  effective-rate scan; sprint: max obligation via shared decrements).
-     *  Finished sprints are dropped first. */
+    /** After a rebuild: expands every session to the whole island it touches and drops finished sprints. */
     public static void remap(RegionizedServer rs) {
         List<Session> sessions = rs.temporalSessions;
         if (sessions.isEmpty()) {
@@ -1592,7 +1368,7 @@ public final class TemporalControl {
         }
     }
 
-    private static boolean intersects(LongOpenHashSet a, LongOpenHashSet b) {
+    public static boolean intersects(LongOpenHashSet a, LongOpenHashSet b) {
         LongOpenHashSet small = a.size() <= b.size() ? a : b;
         LongOpenHashSet big = small == a ? b : a;
         var it = small.iterator();

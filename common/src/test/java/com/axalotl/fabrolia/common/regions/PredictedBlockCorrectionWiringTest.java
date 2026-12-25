@@ -21,12 +21,9 @@ import static com.axalotl.fabrolia.common.testsupport.TestAsm.fieldIndexAfter;
 import static com.axalotl.fabrolia.common.testsupport.TestAsm.method;
 import static com.axalotl.fabrolia.common.testsupport.TestAsm.opcodeCount;
 import static com.axalotl.fabrolia.common.testsupport.TestAsm.opcodeIndexAfter;
-import static com.axalotl.fabrolia.common.testsupport.TestAsm.previousReal;
 import static com.axalotl.fabrolia.common.testsupport.TestAsm.readClass;
 import static com.axalotl.fabrolia.common.testsupport.TestAsm.referenceCompareIndexAfter;
-import static com.axalotl.fabrolia.common.testsupport.TestAsm.typeCount;
 import static com.axalotl.fabrolia.common.testsupport.TestAsm.typeIndex;
-import static com.axalotl.fabrolia.common.testsupport.TestAsm.typeIndexAfter;
 
 /** Exact actor-correction wiring that prevents a block-prediction ACK overtake. */
 class PredictedBlockCorrectionWiringTest {

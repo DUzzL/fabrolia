@@ -3,7 +3,6 @@ package com.axalotl.fabrolia.common.regions;
 import com.axalotl.fabrolia.common.mixin.world.ServerLevelPortalPreparationMixin;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import net.minecraft.core.Holder;
-import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.world.entity.ai.village.poi.PoiType;
 import net.minecraft.world.entity.ai.village.poi.PoiTypes;

@@ -6,26 +6,14 @@ import net.minecraft.world.entity.Entity;
 
 import java.util.Set;
 import java.util.ArrayDeque;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicLongFieldUpdater;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.ConcurrentSkipListSet;
-import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.Comparator;
 
-/**
- * A grid-cell region. Identity = {@code gridKey}; one region per cell per
- * {@link ServerLevel}. Owns a task queue that a single worker drains at a time.
- *
- * <p>Phase 1 stored the explicit chunk set; Phase 2+ uses fixed-grid routing so
- * chunk ownership is derivable from {@code gridKey} via {@link RegionGrid}. The
- * owned-chunks set is kept only as a debug accuracy hint (which chunks have been
- * referenced through this region) — not load-bearing for tick dispatch.
- *
- * <p>Concurrency: queue is lock-free. State + claim are atomic. The debug chunk
- * set is guarded by {@code synchronized(this)} and intentionally NOT consulted on
- * the dispatch hot path.
- */
+/** Fixed-grid region (one per {@code gridKey} per {@link ServerLevel}) owning a lock-free task queue. */
 public final class Region {
     private static final AtomicLong NEXT_ID = new AtomicLong();
     private static final AtomicLongFieldUpdater<Region> DONE_EPOCH =
@@ -35,80 +23,38 @@ public final class Region {
     public final long gridKey;
     public final ServerLevel level;
 
-    /** R4 color-DAG: checkerboard class ((rx&1) | ((rz&1)<<1)). Two regions of
-     *  one color are never neighbors (edge OR corner), so scheduling colors in
-     *  dependency order makes any cross-border effect up to a full region wide
-     *  conflict-free BY CONSTRUCTION — the vine/amethyst class dies here. */
+    /** Checkerboard color {@code (rx&1) | ((rz&1)<<1)}; same-color cells never touch edge or corner, so effects up
+     *  to one region wide cannot conflict within a color. */
     public final int color;
 
-    /** A2: the scheduling timeline this region belongs to — the level's global
-     *  domain (sync mode / gap regions) or its island's domain (async mode).
-     *  Every epoch stamp below is meaningful ONLY in this domain's timeline;
-     *  reassignment (RegionizedServer.assignDomain, safe point only) resets
-     *  all stamps to the new domain's current epoch. Set before publication
-     *  at creation (ThreadedRegionizer), then only at island rebuilds. */
+    /** Scheduling timeline for this region; epoch stamps below are relative to this domain. */
     volatile EpochDomain domain;
 
-    /** Heal-loop forensic counter (main-only): consecutive sightings of one
-     *  acquisition held outside any claim body by a holder that does not
-     *  publish this region. */
+    // Heal-loop forensic counters (main-only).
     int staleClaimSightings;
-    /** Heal-loop forensic counter (main-only): consecutive sightings of an
-     *  UNCLAIMED region with pending queue work (lost ready entry). */
     int strandedQueueSightings;
-    /** Main-only: when {@link #strandedQueueSightings} last counted. Sightings
-     *  further apart are not consecutive (a scoped heal pass may skip the
-     *  region for a while) and restart the count. */
     long strandedQueueSeenNanos;
 
-    /** Last epoch whose queue/entity phase cutoff was published. Queue/help
-     *  admissions retained beyond that cutoff belong to the following epoch. */
+    /** Last epoch whose phase cutoff was published; work admitted later belongs to the next epoch. */
     public volatile long doneEpoch;
-    /** Epoch whose entity phase has run (the final per-region act of a tick). */
     public volatile long entityEpoch;
-    /** Epoch in which this region was included in entity dispatch — such a
-     *  region OWES an entity phase before it may complete; one that wasn't is
-     *  sealed at the accepted dispatch cutoff (a concurrent late arm remains
-     *  queued for the next epoch instead of wedging the color DAG). */
+    /** Epoch whose entity dispatch included this region: it then owes an entity phase before it may complete. */
     public volatile long groupedEpoch;
 
-    /** F1 islands: count of FULL-or-better chunks in this cell, maintained
-     *  from ChunkMap.updateChunkScheduling crossings (main thread). A region
-     *  with zero full chunks conducts nothing — blocks there can't be read
-     *  or written, entities can't exist. Populated = fullChunkCount > 0. */
-    public final java.util.concurrent.atomic.AtomicInteger fullChunkCount =
-            new java.util.concurrent.atomic.AtomicInteger();
+    /** Count of FULL-or-better chunks in this cell (maintained on main). */
+    public final AtomicInteger fullChunkCount = new AtomicInteger();
 
-    /** A2-blocker fix (2026-07-12): the authoritative FULL-chunk membership set.
-     *  Population transitions are IDEMPOTENT through this set — the counter above
-     *  moves only when membership actually changes, so duplicate or missing
-     *  lifecycle events can no longer inflate counts or leave them negative
-     *  (the ticket-only-unload split bug: fabric CHUNK_UNLOAD misses the 26.2
-     *  demote path; counts stayed high forever and islands never split).
-     *  Main-thread mutations only (both event sources deliver on main). */
+    /** Authoritative FULL-chunk membership (main-thread only). The count moves only with it, because lifecycle
+     *  events can be missed or repeated. */
     public final LongOpenHashSet fullChunks = new LongOpenHashSet(64);
 
-    /**
-     * Result of applying one FULL-status delivery to this cell's authoritative
-     * membership set.  Island connectivity depends on the cell's populated
-     * predicate ({@code fullChunkCount > 0}), not on which of its 64 chunks are
-     * FULL, so only {@link #POPULATION_BOUNDARY} requires a topology rebuild.
-     */
     enum FullChunkTransition {
         REDUNDANT,
         MEMBERSHIP_ONLY,
         POPULATION_BOUNDARY
     }
 
-    /**
-     * Apply one idempotent FULL-status transition. Main-thread only: this owns
-     * the same plain fastutil set as the old inline RegionizedServer code.
-     *
-     * <p>The membership set and derived count still advance for every accepted
-     * chunk transition. The return value only separates a local membership
-     * change from a 0↔1 populated-cell edge, because only the latter can alter
-     * radius-2 island connectivity or queue/tracking ownership.</p>
-     */
+    /** Main-thread only; returns {@link FullChunkTransition#POPULATION_BOUNDARY} only on 0↔1 transitions. */
     FullChunkTransition applyFullChunkTransition(long packedChunkPos, boolean nowFull) {
         if (nowFull) {
             if (!fullChunks.add(packedChunkPos)) {
@@ -133,154 +79,61 @@ public final class Region {
                 : FullChunkTransition.MEMBERSHIP_ONLY;
     }
 
-    /** Island id this region was assigned at the last rebuild; -1 = no-man's
-     *  land (unpopulated). Stamped by RegionizedServer.rebuildIslandsIfDirty
-     *  on the level tick head, read by the island-partitioned phases. */
+    /** Assigned island id from last rebuild, or -1 if unpopulated. */
     public volatile int islandId = -1;
 
-    /**
-     * Per-region tick lock. Used by {@link FabroliaLocks#tickLockOr(Object)} to
-     * scope what were previously global static-Object monitors in entity/world
-     * mixins down to the region currently doing the tick. Region invariant
-     * "only one worker holds a region's claim at a time" means this monitor is
-     * essentially uncontended from the tick side — its purpose is to keep the
-     * SHAPE of vanilla invariant protection (mutual exclusion against other
-     * mixins on the same scope) while letting different regions tick in
-     * parallel without globally serializing.
-     */
+    /** Per-region tick monitor used by {@link FabroliaLocks#tickLockOr(Object)}. */
     public final Object lock = new Object();
 
     /**
-     * Region-owned tickable entities — the region-local mirror of this level's
-     * EntityTickList membership for chunks in this grid cell. Maintained incrementally
-     * (EntityTickListMixin add/remove → RegionScheduler.onEntityAdd/Remove; cross-cell
-     * moves re-routed lazily by the owning region's tick loop). The region tick task
-     * iterates THIS set — no global list walk, no per-tick grouping on main.
-     *
-     * <p>Skip-list ordered by entity id (monotonically assigned at creation ≈ vanilla's
-     * EntityTickList insertion order): the within-region tick order is deterministic and
-     * spawn-ordered, which contraptions with stacked TNT / precise entity timing depend
-     * on. A CHM key-set was hash-ordered — non-vanilla and run-to-run unstable. Skip-list
-     * ops cost slightly more per add/remove, but index churn is tiny next to tick work.
-     *
-     * <p>Two objects with one id (a respawned player takes the old player's id) are two
-     * members: identity breaks the tie, so a stale entry cannot keep the current entity
-     * out of the index, and removing one never removes the other. Island entity passes
-     * read their cut from these sets (RegionizedServer#collectIslandCut).
-     *
-     * <p>Concurrent add/remove from main + workers, weakly-consistent iteration during
-     * drain. An entity added mid-drain may tick this tick or next; the per-entity
-     * region tick token guarantees at most one region-owned tick per epoch.
+     * Region-local mirror of tickable entities, ordered by entity id (close to vanilla's insertion order,
+     * which stacked TNT and precise contraptions rely on) with identity tie-break so a
+     * respawned player sharing an id does not collide with the old instance.
      */
     public final Set<Entity> entities = new ConcurrentSkipListSet<>(
             Comparator.comparingInt(Entity::getId).thenComparingInt(System::identityHashCode));
 
-    /**
-     * Exact size of {@link #entities} (skip-list size() is O(n)), used by load
-     * balancing and diagnostics. Index operations update it only when the set
-     * operation actually changes membership.
-     */
+    /** Exact size of {@link #entities} (skip-list {@code size()} is O(n)). */
     public final AtomicLong entityCount = new AtomicLong();
 
-    /** EWMA (α=1/4) of this region's measured entity-phase nanos, written by the
-     *  phase runner after each run (single writer per epoch — the claim holder),
-     *  read by dispatch for LPT ordering. Scheduling hint only; 0 = no sample yet. */
+    /** EWMA (α=1/4) of measured entity-phase nanos for LPT dispatch ordering. */
     public volatile long emaPhaseNanos;
 
-    /**
-     * Claim-private completion draft.  The entity body may finish before its
-     * portal visibility frame has been published; keep diagnostics here until
-     * that frame closes successfully.  These fields are never read by commands
-     * or dispatch and therefore are not a successful-phase publication.
-     */
+    /** Claim-private completion draft held until portal visibility closes. */
     long stagedPhaseNanos;
-
-    /**
-     * Chunk-phase helper lane. The coordinator retains the region claim until
-     * every published helper finishes; entity bodies never enter this queue.
-     * Helpers install this region's execution context and lock discipline.
-     */
-    public final ConcurrentLinkedQueue<Runnable> helpQueue =
-            new ConcurrentLinkedQueue<>();
 
     private final LongOpenHashSet observedChunks = new LongOpenHashSet();
     private final RegionizedTaskQueue queue = new RegionizedTaskQueue();
     private final AtomicReference<RegionState> state = new AtomicReference<>(RegionState.NEW);
-    /**
-     * Claim and done-publication share one CAS word.  DONE_SEAL is held only
-     * while ColorGate validates and publishes a quiescent completion; a
-     * claimant can therefore be before that publication or after it, never
-     * inside its null-check -> done-write window.
-     */
+    // Claim and seals share this CAS word: a claimant is before or after a done publication, never inside it.
     private static final Object DONE_SEAL = new Object();
     private static final Object DOMAIN_REBASE_SEAL = new Object();
     private final AtomicReference<Object> currentWorker = new AtomicReference<>();
-    /**
-     * Exact claim-transaction admission cut for a domain migration.  Bit zero
-     * is CLOSED_FOR_REBASE; every admitted claim attempt owns one count unit
-     * (value 2) until either its CAS refuses or its complete body + successor
-     * publication + barrier/ready receipt tail has terminated.  A topology
-     * rebase first closes bit zero and then waits for the value to become
-     * exactly {@link #CLAIM_REBASE_CLOSED}.  Consequently currentWorker==null
-     * is never mistaken for transaction completion: workOnce/stealOne release
-     * that CAS before their ColorGate/contribution/receipt tail.
-     */
+    // Bit 0 = CLOSED_FOR_REBASE; upper bits count active claim/main-safe transactions (step = 2). A rebase waits
+    // for these, not for currentWorker == null: the claim is released before its ColorGate/receipt tail ends.
     private static final long CLAIM_REBASE_CLOSED = 1L;
     private static final long CLAIM_TRANSACTION_UNIT = 2L;
     private final AtomicLong claimTransactionState = new AtomicLong();
-    /** Task admissions which linearized after CLOSED_FOR_REBASE. Guarded by
-     * admissionLock and moved to the ordinary FIFO only after domain-last
-     * publication, so a migration cannot execute a post-cut task in the old
-     * timeline or lose its already-accepted external permit. */
+    /** Post-rebase-cut tasks deferred under {@link #admissionLock} until the new domain publishes. */
     private final ArrayDeque<Runnable> domainRebaseDeferredTasks = new ArrayDeque<>();
-    /** Duplicate-tolerant ready nudge admitted after the same cut. Guarded by
-     * admissionLock; one fresh new-domain publication represents all nudges. */
     private boolean domainRebaseDeferredReady;
-    /** Epoch whose done stamp was published while DONE_SEAL owned the CAS word. */
     volatile long sealedDoneEpoch = Long.MIN_VALUE;
     /** Serializes task admission with idle retirement. Lock order: region -> pool. */
     final Object admissionLock = new Object();
 
-    // ------------------------------------------------------------------
-    // Claim ledger (2026-07-13, production "SUSPECT LEAKED CLAIM" audit).
-    // Single-writer discipline: every field below is written ONLY by the
-    // thread that owns the claim transition (the CAS winner right after
-    // acquiring, the holder right before releasing), so plain volatile
-    // stamps are coherent without extra atomics. claimSeq counts every
-    // acquisition; claimGen counts the stamped ones, i.e. the claims that
-    // entered a body. The heal forensic reads both through snapshotClaim():
-    // the SAME claimSeq across two passes is one acquisition that persisted
-    // (a thread re-claiming the region gets a new seq, so A-B-A cannot blur
-    // two claims together), and a stamped acquisition without its release
-    // stamp is inside its body, working or stalled there but not retained.
-    // Cost: a few volatile writes per claim transition, zero allocation
-    // (paths are interned literals).
-    // ------------------------------------------------------------------
-    /** Every successful acquisition, stamped or not; ++ by the CAS winner
-     *  once the post-CAS validation admitted it. */
+    // Claim ledger for heal forensics, written only by the claim holder. claimSeq counts every acquisition, claimGen
+    // (written last) the stamped ones that entered a body; an unchanged claimSeq means one claim that persisted.
     public volatile long claimSeq;
-    /** {@link #claimSeq} of the acquisition that stamped last. */
     public volatile long stampedClaimSeq;
-    /** Monotonic counter of stamped acquisitions; ++ by each stamping holder,
-     *  written last so a reader that sees it also sees the other stamps. */
     public volatile long claimGen;
-    /** Nanotime of the current/last stamped acquisition. */
     public volatile long claimAcquiredNanos;
-    /** Interned tag of the acquiring site ("workOnce", "stealOne", ...). */
     public volatile String claimPath = "-";
-    /** Generation stamped by the last RELEASE (lastReleaseGen == claimGen ⇒
-     *  the ledger saw a paired release for the current generation). */
     public volatile long lastReleaseGen;
     public volatile String lastReleasePath = "-";
-    /** Heal-forensic correlation (main-only, like the sighting counters): the
-     *  acquisition and generation of the previous retention sighting, and
-     *  when that acquisition was first seen outside a body. */
     long staleClaimSeqSeen = -1L;
     long staleClaimGenSeen = -1L;
     long staleClaimFirstSeenNanos;
 
-    /** CAS winner bookkeeping — call immediately after a successful
-     *  {@link #tryClaim}. */
     public void stampAcquire(String path) {
         stampedClaimSeq = claimSeq;
         claimAcquiredNanos = System.nanoTime();
@@ -288,19 +141,13 @@ public final class Region {
         claimGen++;
     }
 
-    /** Holder bookkeeping — call immediately BEFORE {@link #release}. */
+    /** Call immediately before {@link #release}. */
     public void stampRelease(String path) {
         lastReleasePath = path;
         lastReleaseGen = claimGen;
     }
 
-    /**
-     * One validated read of the claim ledger for the heal forensic, or
-     * {@code null} while a claim transition is in flight. The holder,
-     * sequence and generations are re-read after the other fields, so every
-     * value belongs to the same acquisition; the holder's work itself is not
-     * paused by this read.
-     */
+    /** Validated claim-ledger snapshot, or {@code null} if a claim transition raced the read. */
     ClaimSnapshot snapshotClaim() {
         Thread holder = currentWorker();
         long seq = claimSeq;
@@ -318,25 +165,15 @@ public final class Region {
                 acquirePath, acquiredNanos, releasePath);
     }
 
-    /** {@link #snapshotClaim}'s values. {@code stamped}: this acquisition
-     *  called {@link #stampAcquire}, so the path, age and generation are its
-     *  own; otherwise they describe the last stamped acquisition. */
     record ClaimSnapshot(Thread holder, long seq, long gen, boolean stamped,
                          long releasedGen, String acquirePath, long acquiredNanos,
                          String releasePath) {
-        /** Stamped and not yet release-stamped: the holder is inside this
-         *  acquisition's body. */
         boolean inBody() {
             return stamped && gen != releasedGen;
         }
     }
 
-    /** Game time of the first consecutive reclamation-pass observation of this
-     *  region being fully idle (no full chunks, no entities, empty queues,
-     *  unclaimed); {@code Long.MIN_VALUE} = not idle at the last pass.
-     *  Server-thread only — mutated solely by {@link ThreadedRegionizer#evictIdle}
-     *  under the region's admissionLock. Idle for the grace window → the region is
-     *  reclaimed (see ThreadedRegionizer doc for why this is needed). */
+    /** Game time when this region was first seen idle, or {@code Long.MIN_VALUE} (main-only under admissionLock). */
     long idleSinceGameTime = Long.MIN_VALUE;
 
     Region(ServerLevel level, long gridKey) {
@@ -354,21 +191,11 @@ public final class Region {
         return state.compareAndSet(expected, next);
     }
 
-    /**
-     * Claim only for the exact eligibility generation captured by the caller.
-     * Domain rebases hold the same CAS word, but a delayed old claimant can
-     * reach CAS after that marker releases; identity+epoch validation is the
-     * required post-CAS fence against entering the replacement timeline.
-     */
     boolean tryClaim(Thread worker, EpochDomain expectedDomain, long expectedEpoch) {
         return tryClaim(worker, expectedDomain, expectedEpoch, false);
     }
 
-    /**
-     * The queue dispatch is already sealed, but its island coordinator still
-     * owns the complete unit. Only its authenticated serial entity phase may
-     * reopen a region claim; ready/queue consumers retain the ordinary seal.
-     */
+    /** Reopens a sealed region claim only for the authenticated serial island entity phase. */
     boolean tryClaimIslandEntityPhase(RegionWorkerThread worker,
                                      EpochDomain expectedDomain, long expectedEpoch) {
         if (worker != Thread.currentThread() || !IslandEntityPhaseScope.owns(this)) {
@@ -387,11 +214,7 @@ public final class Region {
         boolean retainedTransaction = false;
         try {
             if (!currentWorker.compareAndSet(null, worker)) return false;
-            // A claimant may have read ColorGate eligibility before a concurrent
-            // done publisher acquired/released DONE_SEAL or before a topology
-            // migration closed claim admission. These post-CAS reads are the
-            // other half of both handshakes: an old claimant either belongs to
-            // the complete old transaction or self-releases before body entry.
+            // Post-CAS validation against concurrent DONE_SEAL or domain rebase.
             EpochDomain observedDomain = domain;
             if (claimRebaseClosed()
                     || observedDomain != expectedDomain
@@ -412,16 +235,14 @@ public final class Region {
         }
     }
 
-    /** Only for an authenticated coordinator after its queue join. An empty
-     * halo can be sealing for the first time, before sealedDoneEpoch is visible.
-     * A stale queue consumer cannot enter a body on the far side of the seal. */
+    /** Only for a coordinator after its queue join: an empty halo can be sealing for the first time, before
+     *  sealedDoneEpoch is visible. */
     boolean transientJoinedClaim(Thread coordinator, long epoch) {
         Object holder = currentWorker.get();
         return holder == null || holder == DONE_SEAL
                 || holder instanceof Thread && holder != coordinator && hasSealedDone(epoch);
     }
 
-    /** Open one attempt/transaction only on the pre-rebase side of the cut. */
     private boolean tryOpenClaimTransaction() {
         for (;;) {
             long state = claimTransactionState.get();
@@ -434,13 +255,7 @@ public final class Region {
         }
     }
 
-    /**
-     * Reserve one claim-free, region-targeted body on the pre-rebase side of
-     * the same cut as {@link #tryClaim}. Main-safe publication calls this before
-     * CLQ visibility; the exact-turn path calls it before inline body entry.
-     * Both own {@link #admissionLock}. A domain rebase therefore either closes
-     * first or waits for this exact queued/running body terminal.
-     */
+    /** Reserves a claim-free main-safe body on the pre-rebase side of the cut; caller holds {@link #admissionLock}. */
     boolean tryOpenMainSafeBodyTransaction(
             EpochDomain expectedDomain, long expectedEpoch) {
         if (!Thread.holdsLock(admissionLock)) {
@@ -455,7 +270,6 @@ public final class Region {
         return tryOpenClaimTransaction();
     }
 
-    /** Exact terminal of a successful tryClaim, after its complete tail. */
     void finishClaimTransaction() {
         for (;;) {
             long state = claimTransactionState.get();
@@ -469,7 +283,7 @@ public final class Region {
         }
     }
 
-    /** Caller owns admissionLock. Linearization point which fences fresh claims. */
+    /** Linearization point that fences fresh claims. */
     boolean tryCloseClaimTransactionsForDomainRebase() {
         if (!Thread.holdsLock(admissionLock)) {
             throw new IllegalStateException(
@@ -496,7 +310,7 @@ public final class Region {
         return (claimTransactionState.get() & CLAIM_REBASE_CLOSED) != 0L;
     }
 
-    /** Caller owns admissionLock; domain-last commit and seal release precede this. */
+    /** Only after the new domain is published and the seal released. */
     void reopenClaimTransactionsAfterDomainRebase() {
         if (!Thread.holdsLock(admissionLock)) {
             throw new IllegalStateException(
@@ -508,11 +322,7 @@ public final class Region {
         }
     }
 
-    /**
-     * Rebase-owner-only claim. Ordinary claim admission is already closed and
-     * every old transaction terminal; this claim settles the finite pre-cut
-     * FIFO without opening a new old-domain successor transaction.
-     */
+    /** Rebase-owner claim used after all pre-cut transactions have drained. */
     boolean tryClaimForDomainRebase(
             Thread worker, EpochDomain expectedDomain, long expectedEpoch) {
         if (worker == null) throw new NullPointerException("worker");
@@ -540,7 +350,6 @@ public final class Region {
         return true;
     }
 
-    /** Caller owns admissionLock. Post-cut task stays behind domain publication. */
     boolean deferTaskForDomainRebase(Runnable task) {
         if (!Thread.holdsLock(admissionLock)) {
             throw new IllegalStateException(
@@ -551,7 +360,6 @@ public final class Region {
         return true;
     }
 
-    /** Failed-generation sweep only. Caller owns {@link #admissionLock}. */
     Runnable pollDomainRebaseDeferredTaskForCancellation() {
         if (!Thread.holdsLock(admissionLock)) {
             throw new IllegalStateException(
@@ -560,7 +368,6 @@ public final class Region {
         return domainRebaseDeferredTasks.pollFirst();
     }
 
-    /** Failed-generation sweep only. Caller owns {@link #admissionLock}. */
     void clearDomainRebaseDeferredReadyForCancellation() {
         if (!Thread.holdsLock(admissionLock)) {
             throw new IllegalStateException(
@@ -569,7 +376,6 @@ public final class Region {
         domainRebaseDeferredReady = false;
     }
 
-    /** Failed-generation fixed-point inspection. Caller owns admissionLock. */
     boolean domainRebaseDeferredAdmissionsEmpty() {
         if (!Thread.holdsLock(admissionLock)) {
             throw new IllegalStateException(
@@ -578,7 +384,6 @@ public final class Region {
         return domainRebaseDeferredTasks.isEmpty() && !domainRebaseDeferredReady;
     }
 
-    /** Caller owns admissionLock. Returns true when the nudge was deferred. */
     boolean deferReadyForDomainRebase() {
         if (!Thread.holdsLock(admissionLock)) {
             throw new IllegalStateException(
@@ -589,11 +394,7 @@ public final class Region {
         return true;
     }
 
-    /**
-     * Caller owns admissionLock. Move every accepted post-cut task behind the
-     * new domain before reopening claim admission; returns whether one fresh
-     * ready publication is required after leaving the monitor.
-     */
+    /** Moves post-cut tasks into the FIFO under {@link #admissionLock}; returns whether ready publication is needed. */
     boolean flushDomainRebaseDeferredAdmissions() {
         if (!Thread.holdsLock(admissionLock)) {
             throw new IllegalStateException(
@@ -601,16 +402,14 @@ public final class Region {
         }
         boolean moved = false;
         Runnable task;
-        // Keep the accepted obligation owned by this lane until its destination
-        // publication succeeds.  poll-before-submit loses the only ExternalTask
-        // permit if CLQ allocation fails.
+        // Submit before removing so a failed queue submit retains the task for cancellation.
         while ((task = domainRebaseDeferredTasks.peekFirst()) != null) {
             queue.submit(task);
             domainRebaseDeferredTasks.removeFirst();
             moved = true;
         }
         boolean ready = moved || domainRebaseDeferredReady
-                || !queue.isEmpty() || !helpQueue.isEmpty();
+                || !queue.isEmpty();
         domainRebaseDeferredReady = false;
         return ready;
     }
@@ -624,30 +423,19 @@ public final class Region {
         return holder instanceof Thread thread ? thread : null;
     }
 
-    /** Admission/retirement view: unlike currentWorker(), includes internal seals. */
+    /** Unlike {@link #currentWorker()}, includes the internal seals. */
     boolean hasClaimOrDoneSeal() {
         return currentWorker.get() != null;
     }
 
-    /**
-     * Called with {@link #admissionLock} held. The epoch read is the fast
-     * admission refusal; the authoritative post-CAS validation lives in
-     * ColorGate. The domain clock may advance after that validation while this
-     * exact old-epoch seal remains held.
-     */
     boolean tryBeginDoneSeal(long epoch) {
         EpochDomain observedDomain = domain;
         return observedDomain != null && observedDomain.epoch == epoch
                 && currentWorker.compareAndSet(null, DONE_SEAL);
     }
 
-    /**
-     * Publish the validated epoch while DONE_SEAL is still held. An autonomous
-     * pacer may legally advance {@code expectedDomain.epoch} after ColorGate's
-     * post-CAS validation; that does not revoke this seal's authority to stamp
-     * its old epoch. The monotonic CAS also prevents that old tail from
-     * regressing a direct next-epoch done writer.
-     */
+    /** The domain may advance its epoch meanwhile: the held seal still stamps its old epoch, and the monotonic CAS
+     *  keeps that from regressing a writer of the next epoch. */
     void commitDoneSeal(EpochDomain expectedDomain, long epoch) {
         if (expectedDomain == null || currentWorker.get() != DONE_SEAL
                 || domain != expectedDomain) {
@@ -659,12 +447,10 @@ public final class Region {
                 && !DONE_EPOCH.compareAndSet(this, observedDone, epoch)) {
             observedDone = doneEpoch;
         }
-        // Final publication token: readers which observe this volatile stamp
-        // also observe the preceding doneEpoch CAS and all completed work.
+        // Published last so readers observing sealedDoneEpoch also observe doneEpoch and completed work.
         sealedDoneEpoch = Math.max(sealedDoneEpoch, epoch);
     }
 
-    /** Cleanup after either a committed or refused done publication. */
     void releaseDoneSeal() {
         if (!currentWorker.compareAndSet(DONE_SEAL, null)) {
             throw new IllegalStateException("region done seal was not held");
@@ -674,15 +460,9 @@ public final class Region {
     boolean hasSealedDone(long epoch) {
         return sealedDoneEpoch >= epoch && doneEpoch >= epoch;
     }
-    /**
-     * Publish the complete epoch baseline before this region becomes visible
-     * in the regionizer map. A region admitted before the current entity
-     * dispatch membership cut must remain eligible for that decision
-     * ({@code E - 1}); one admitted after the cut belongs to the next epoch
-     * ({@code E}). Initializing the enqueue and contribution CAS gates with
-     * the same baseline also prevents a post-cut region, which was not counted
-     * in {@code entityPending}, from contributing to that already-armed barrier.
-     */
+
+    /** Initializes epoch stamps before publication in the regionizer map: {@code E - 1} before the dispatch cut,
+     *  {@code E} after it, so that an uncounted region cannot contribute to the armed barrier. */
     void initializeDomainAtCreation(EpochDomain target) {
         if (target == null) {
             throw new NullPointerException("target");
@@ -697,20 +477,14 @@ public final class Region {
         doneEpoch = baselineEpoch;
         groupedEpoch = baselineEpoch;
         entityEpoch = baselineEpoch;
-        // Volatile publication is last: map readers see one coherent baseline.
+        // Publish domain last so map readers see one coherent baseline.
         domain = target;
     }
 
-    /**
-     * Close claim admission for an exact domain/epoch rebase.  The caller also
-     * owns {@link #admissionLock}; failure means its advertised topology safe
-     * point was false and must be fatal rather than repaired over a live owner.
-     */
     boolean tryBeginDomainRebaseSeal() {
         return currentWorker.compareAndSet(null, DOMAIN_REBASE_SEAL);
     }
 
-    /** Fixed-field safe-point commit while DOMAIN_REBASE_SEAL remains held. */
     void commitDomainRebaseSeal(EpochDomain target, long baselineEpoch) {
         if (target == null || currentWorker.get() != DOMAIN_REBASE_SEAL) {
             throw new IllegalStateException(
@@ -720,8 +494,7 @@ public final class Region {
         doneEpoch = baselineEpoch;
         groupedEpoch = baselineEpoch;
         entityEpoch = baselineEpoch;
-        // Volatile publication is LAST: any delayed old-domain claimant which
-        // acquires after seal release sees the complete new baseline.
+        // Publish domain last so post-seal claimants see the full new baseline.
         domain = target;
     }
 
@@ -731,7 +504,6 @@ public final class Region {
         }
     }
 
-    /** Note a chunk that touched this region. Cheap, no-op if already observed. */
     public synchronized void noteChunk(long packedChunkPos) {
         observedChunks.add(packedChunkPos);
     }

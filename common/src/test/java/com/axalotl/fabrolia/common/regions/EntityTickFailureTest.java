@@ -7,7 +7,6 @@ import com.axalotl.fabrolia.common.testsupport.TestUnsafe;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import example.foreignmod.ForeignMod;
 import net.minecraft.ReportedException;
-import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.animal.cow.Cow;
 import org.junit.jupiter.api.AfterEach;

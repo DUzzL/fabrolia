@@ -3,8 +3,17 @@ package com.axalotl.fabrolia.common.mixin.server;
 import com.axalotl.fabrolia.api.fastutil.Long2ByteConcurrentHashMap;
 import com.axalotl.fabrolia.common.regions.CompletedChunkLevels;
 import com.axalotl.fabrolia.common.regions.CompletedSimulationView;
+import com.axalotl.fabrolia.common.regions.EntityTickingLossTrace;
+import com.axalotl.fabrolia.common.regions.LevelAccess;
+import com.axalotl.fabrolia.common.regions.NewlyTickingChunks;
 import com.axalotl.fabrolia.common.regions.RegionTickingTrackerBind;
+import com.axalotl.fabrolia.common.utils.PearlTrace;
 import it.unimi.dsi.fastutil.longs.Long2ByteMap;
+import net.minecraft.server.level.ChunkLevel;
+import net.minecraft.server.level.ChunkMap;
+import net.minecraft.server.level.SimulationChunkTracker;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Mutable;
@@ -14,19 +23,9 @@ import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
-import net.minecraft.server.level.ChunkLevel;
-import net.minecraft.server.level.ChunkMap;
-import net.minecraft.server.level.SimulationChunkTracker;
-
 /**
- * Two roles:
- *
- * <p>1) Makes {@code chunks} a concurrent map (entity-movement readers race the propagator)
- * and mirrors it into the completed-wave view ({@link CompletedSimulationView}).
- *
- * <p>2) Pearl-freeze trace on the ENTITY_TICKING-loss transition of {@code setLevel}, the
- * single place {@code chunks} is mutated. Runs inside {@code runDistanceManagerUpdates}
- * (main thread / chunkMap-monitor).
+ * Replaces {@code chunks} with a concurrent map, publishes completed propagation waves
+ * ({@link CompletedSimulationView}), and traces chunks leaving entity-ticking with live pearls.
  */
 @Mixin(SimulationChunkTracker.class)
 public abstract class SimulationChunkTrackerMixin implements RegionTickingTrackerBind, CompletedSimulationView {
@@ -36,27 +35,17 @@ public abstract class SimulationChunkTrackerMixin implements RegionTickingTracke
     @Mutable
     protected Long2ByteMap chunks;
 
-    /** Old (current) level at a position — read at setLevel HEAD before the put/remove. */
     @Shadow
     protected abstract int getLevel(long pos);
 
     @Unique
     private ChunkMap fabrolia$chunkMap;
 
-    /**
-     * Simulation levels as of the last COMPLETED propagation wave (see
-     * {@link CompletedSimulationView} for the incident). Immutable paged
-     * snapshot, republished via this volatile at {@code runAllUpdates} RETURN.
-     * Readers see completed states only.
-     */
+    /** Immutable snapshot published at {@code runAllUpdates} RETURN so readers see completed waves only. */
     @Unique
     private volatile CompletedChunkLevels fabrolia$completedView;
 
-    /**
-     * Live paged mirror of {@code chunks}. Mutation ({@code setLevel}) and
-     * publish both run under the chunkMap monitor, so it needs no
-     * synchronization of its own.
-     */
+    /** Live paged mirror of {@code chunks}, mutated and published under the chunkMap monitor. */
     @Unique
     private CompletedChunkLevels.Builder fabrolia$liveLevels;
 
@@ -67,13 +56,11 @@ public abstract class SimulationChunkTrackerMixin implements RegionTickingTracke
     @Unique
     private boolean fabrolia$mirrorWarned;
 
-    /** Candidates of the running wave, judged once it has relaxed. Same monitor
-     *  as {@code setLevel}/{@code runAllUpdates}. */
     @Unique
-    private com.axalotl.fabrolia.common.regions.EntityTickingLossTrace fabrolia$entityTickingLoss;
+    private EntityTickingLossTrace fabrolia$entityTickingLoss;
 
     @Unique
-    private static final org.slf4j.Logger FABROLIA$LOG = org.slf4j.LoggerFactory.getLogger("Fabrolia");
+    private static final Logger FABROLIA$LOG = LoggerFactory.getLogger("Fabrolia");
 
     @Override
     public void fabrolia$setChunkMap(ChunkMap chunkMap) {
@@ -97,19 +84,15 @@ public abstract class SimulationChunkTrackerMixin implements RegionTickingTracke
         this.chunks.defaultReturnValue(defaultVal);
         this.fabrolia$liveLevels = new CompletedChunkLevels.Builder(defaultVal);
         this.fabrolia$completedView = this.fabrolia$liveLevels.published();
-        this.fabrolia$entityTickingLoss = new com.axalotl.fabrolia.common.regions.EntityTickingLossTrace();
+        this.fabrolia$entityTickingLoss = new EntityTickingLossTrace();
     }
 
-    /** Republish the completed view once the wave has fully relaxed. Runs under
-     *  the same chunkMap monitor as the mutations. No-change waves keep the
-     *  previous snapshot; a changed wave copies only the pages it touched. */
     @Inject(method = "runAllUpdates", at = @At("RETURN"))
     private void fabrolia$publishCompletedView(CallbackInfo ci) {
         CompletedChunkLevels.Builder live = this.fabrolia$liveLevels;
         int authoritative = this.chunks.size();
         if (live.size() + this.fabrolia$mirrorSkew != authoritative) {
-            // Something mutated chunks without passing setLevel. The flat copy
-            // this replaced absorbed that silently; resync, and say so once.
+            // Something changed chunks without setLevel: resync, and warn once.
             live.resetFrom(this.chunks);
             if (!this.fabrolia$mirrorWarned) {
                 this.fabrolia$mirrorWarned = true;
@@ -119,49 +102,36 @@ public abstract class SimulationChunkTrackerMixin implements RegionTickingTracke
             this.fabrolia$mirrorSkew = authoritative - live.size();
         }
         CompletedChunkLevels previous = this.fabrolia$completedView;
-        // FIX11 26.4 (owner question 11): stamp each chunk that enters block ticking with the first tick whose
-        // block-entity phase sees it, before the new view is visible to the island workers.
-        com.axalotl.fabrolia.common.regions.NewlyTickingChunks stamps = this.fabrolia$chunkMap == null ? null
-                : ((com.axalotl.fabrolia.common.regions.NewlyTickingChunks.Access) this.fabrolia$chunkMap)
-                        .fabrolia$newlyTickingChunks();
+        // Stamp entering block-ticking chunks before publishing the new view to island workers.
+        NewlyTickingChunks stamps = this.fabrolia$chunkMap == null ? null
+                : ((NewlyTickingChunks.Access) this.fabrolia$chunkMap).fabrolia$newlyTickingChunks();
         this.fabrolia$completedView = stamps == null ? live.publish()
                 : live.publish(net.minecraft.server.level.ChunkLevel::isBlockTicking, stamps::entered);
         fabrolia$traceCompletedEntityTickingLoss(previous);
     }
 
-    /** Mirrors the authoritative post-write value: vanilla removes at >= 33. */
+    /** Mirrors the authoritative post-write value (vanilla removes at >= 33). */
     @Inject(method = "setLevel(JI)V", at = @At("RETURN"))
     private void fabrolia$mirrorLevel(long pos, int newLevel, CallbackInfo ci) {
         this.fabrolia$liveLevels.set(pos, this.chunks.get(pos));
     }
 
-    /** Pearl-freeze trace (2026-08-18 ender-pearl incident): a chunk leaving
-     *  entity-ticking with a live pearl inside freezes the pearl (no ticks, no
-     *  renewals). Anomaly-filtered and rate-limited inside PearlTrace — silent
-     *  for plain unloads.
-     *
-     *  <p>Only a candidate is recorded here: {@code setLevel} also sees the
-     *  wave's intermediate states, and reporting those made up most of the
-     *  5.6k "LEFT entity-ticking" lines of the 2026-10-10 production log (one
-     *  stasis chunk ~1000 times). See {@code EntityTickingLossTrace}. */
+    /** Records entity-ticking-loss candidates; judged after the wave settles to filter intermediate states. */
     @Inject(method = "setLevel(JI)V", at = @At("HEAD"))
     private void fabrolia$tracePearlFreeze(long pos, int newLevel, CallbackInfo ci) {
-        if (!com.axalotl.fabrolia.common.utils.FabroliaDebug.PEARL_TRACE) return;
         if (ChunkLevel.isEntityTicking(newLevel)) return;
         this.fabrolia$entityTickingLoss.noteLevelChange(pos, this.getLevel(pos), newLevel);
     }
 
-    /** A candidate froze only if it was entity-ticking in the previous
-     *  completed wave and is not entity-ticking in this one. */
     @Unique
     private void fabrolia$traceCompletedEntityTickingLoss(CompletedChunkLevels previous) {
         var trace = this.fabrolia$entityTickingLoss;
         if (trace.isEmpty()) return;
-        if (!(this.fabrolia$chunkMap instanceof com.axalotl.fabrolia.common.regions.LevelAccess la)) {
+        if (!(this.fabrolia$chunkMap instanceof LevelAccess la)) {
             trace.clear();
             return;
         }
         trace.judge(previous::get, pos -> this.getLevel(pos),
-                pos -> com.axalotl.fabrolia.common.utils.PearlTrace.frozen(la.fabrolia$level(), pos));
+                pos -> PearlTrace.frozen(la.fabrolia$level(), pos));
     }
 }

@@ -191,7 +191,6 @@ class AsyncIslandPacketPolicyTest {
 
     private static void assertTrueMain(Packet<?> packet) {
         assertTrue(AsyncIslandPacketPolicy.usesMainFifo(packet));
-        assertFalse(AsyncIslandPacketPolicy.usesIslandFifo(packet));
     }
 
     private static final class UnknownPacket implements Packet<PacketListener> {

@@ -165,18 +165,19 @@ final class CommandEntityCatchEdgeWiringTest {
     @Test
     void hereCommandsDoNotConvertEnteredFailuresIntoResults() throws Exception {
         String source = TestSources.fabroliaSourceOrThrow("common/commands/RegionCommand.java");
-        assertHereCommandCatchesOnlyPlayerLookup(source, "islandRateHere(", "applyRate(");
-        assertHereCommandCatchesOnlyPlayerLookup(source, "islandSprintHere(", "applySprint(");
+        assertHereCommandCatchesOnlyPlayerLookup(source);
+        assertTrue(source.contains("return here == null ? 0 : applyRate(src, here, tps);"));
+        assertTrue(source.contains("return here == null ? 0 : applySprint(src, here, ticks);"));
 
         int nameHere = source.indexOf("literal(\"name\")");
         int nameLookup = source.indexOf("getPlayerOrException()", nameHere);
         int nameSyntax = source.indexOf(
-                "catch (com.mojang.brigadier.exceptions.CommandSyntaxException", nameLookup);
+                "catch (CommandSyntaxException", nameLookup);
         int aliasWrite = source.indexOf("islN.alias =", nameSyntax);
         int clearHere = source.indexOf("literal(\"clear\")", aliasWrite);
         int clearLookup = source.indexOf("getPlayerOrException()", clearHere);
         int clearSyntax = source.indexOf(
-                "catch (com.mojang.brigadier.exceptions.CommandSyntaxException", clearLookup);
+                "catch (CommandSyntaxException", clearLookup);
         int clearWrite = source.indexOf("islN.alias = null", clearSyntax);
         assertTrue(nameHere >= 0 && nameLookup > nameHere && nameSyntax > nameLookup
                         && aliasWrite > nameSyntax && clearHere > aliasWrite
@@ -189,7 +190,7 @@ final class CommandEntityCatchEdgeWiringTest {
         int tps = source.indexOf("literal(\"tps\")");
         int tpsLookup = source.indexOf("getPlayerOrException()", tps);
         int tpsSyntax = source.indexOf(
-                "catch (com.mojang.brigadier.exceptions.CommandSyntaxException", tpsLookup);
+                "catch (CommandSyntaxException", tpsLookup);
         int tpsToggle = source.indexOf("TpsHud.toggle(player)", tpsSyntax);
         int tpsSend = source.indexOf("on ? \"on: Main and island TPS", tpsToggle);
         assertTrue(tps >= 0 && tpsLookup > tps && tpsSyntax > tpsLookup
@@ -248,22 +249,18 @@ final class CommandEntityCatchEdgeWiringTest {
 
     
 
-    private static void assertHereCommandCatchesOnlyPlayerLookup(
-            String source, String method, String mutation) {
-        int start = source.indexOf(method);
+    private static void assertHereCommandCatchesOnlyPlayerLookup(String source) {
+        int start = source.indexOf("private static Object[] islandHere(");
         int lookup = source.indexOf("getPlayerOrException()", start);
-        int syntaxCatch = source.indexOf(
-                "catch (com.mojang.brigadier.exceptions.CommandSyntaxException", lookup);
-        int mutationCall = source.indexOf(mutation, syntaxCatch);
-        int nextMethod = source.indexOf("private static", mutationCall + mutation.length());
-        String tail = source.substring(syntaxCatch,
-                nextMethod < 0 ? source.length() : nextMethod);
-        assertTrue(start >= 0 && lookup > start && syntaxCatch > lookup
-                        && mutationCall > syntaxCatch,
-                "only pre-body player lookup may map CommandSyntaxException to 'player required': "
-                        + method);
-        assertFalse(tail.contains("catch (Exception"),
+        int syntaxCatch = source.indexOf("catch (CommandSyntaxException", lookup);
+        int end = source.indexOf("private static int islandRateHere(", syntaxCatch);
+        assertTrue(start >= 0 && lookup > start && syntaxCatch > lookup && end > syntaxCatch,
+                "only the player lookup may map CommandSyntaxException to 'player required'");
+        String helper = source.substring(start, end);
+        assertFalse(helper.contains("applyRate(") || helper.contains("applySprint(")
+                        || helper.contains("catch (Exception"),
                 "the entered pacing mutation may not be caught and converted to success/error text");
+        assertFalse(source.substring(end).contains("catch ("));
     }
 
     private static void assertBodyCatchBeforeCleanup(String source, String method,

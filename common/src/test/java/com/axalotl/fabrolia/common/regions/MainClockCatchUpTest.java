@@ -206,11 +206,11 @@ class MainClockCatchUpTest {
         String finish = section(pacer, "private void finishAttempt(Entry e, IslandTickUnit.AttemptReceipt attempt) {",
                 "private void stopPacerAfterFatal(");
         int hold = finish.indexOf("} else if (attempt.outcome() == IslandTickUnit.AttemptOutcome.HOLD\n"
-                + "                            && retry.ticket != null && attempt.frontierHoldRebuild()\n"
-                + "                                    != IslandTickUnit.AttemptReceipt.NO_FRONTIER_HOLD) {");
+                + "                        && retry.ticket != null && attempt.frontierHoldRebuild()\n"
+                + "                                != IslandTickUnit.AttemptReceipt.NO_FRONTIER_HOLD) {");
         int put = finish.indexOf("rebuildWaiters.put(e.island, waiter);", hold);
         int reread = finish.indexOf("if (e.rs.topologyRebuilds != attempt.frontierHoldRebuild()\n"
-                + "                                && rebuildWaiters.remove(e.island, waiter)) {", put);
+                + "                            && rebuildWaiters.remove(e.island, waiter)) {", put);
         int pulled = finish.indexOf("pullForward(waiter);", reread);
         assertTrue(hold > 0 && put > hold && reread > put && pulled > reread,
                 "a committed frontier HOLD retry is registered with its ticket, then the count is compared with "

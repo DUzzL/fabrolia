@@ -5,8 +5,6 @@ import org.junit.jupiter.api.Test;
 import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
-import java.util.Queue;
-import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicInteger;
 import com.axalotl.fabrolia.common.testsupport.TestSources;
 
@@ -59,9 +57,7 @@ final class ResidualFailStopWiringTest {
                         && stealReady > stealAdmission && stealDone > stealReady,
                 "Main help-pump claim release must precede a fresh pool cut for re-arm/done");
 
-        String work = section(pool,
-                "boolean workOnce(RegionWorkerThread me, boolean allowUnits)",
-                "private void drainOrphanHelp(");
+        String work = pool.substring(pool.indexOf("private boolean workReadyEntryBody("));
         int workRelease = work.indexOf("claimed.release(me)");
         int workAdmission = work.indexOf(
                 "runSuccessBodyIfHealthy(() -> {", workRelease);
@@ -306,19 +302,6 @@ final class ResidualFailStopWiringTest {
     }
 
     @Test
-    void conservativeColliderProbeFallsBackToVanillaButNeverSwallowsErrors() throws Exception {
-        String collider = TestSources.fabroliaSourceOrThrow("common/parallelised/utils/HardColliderIndex.java");
-        String probe = section(collider, "private static boolean isHard", "public static void onAdd");
-        assertTrue(probe.contains("catch (RuntimeException probeFailure)")
-                        && probe.contains("return true;"),
-                "an unclassifiable null probe must route to vanilla's exact collider walk");
-        assertFalse(probe.contains("catch (Throwable"), "VM errors remain fatal");
-        assertFalse(collider.contains("try { CELLS_BY_LEVEL.remove")
-                        || collider.contains("try { RECENT_ADDS.remove"),
-                "level teardown must not silently retain derived indexes");
-    }
-
-    @Test
     void chunkPacketCleanupCannotReplaceTheConstructionPrimary() throws Exception {
         String packet = TestSources.fabroliaSourceOrThrow("common/mixin/network/ClientboundLevelChunkWithLightPacketMixin.java");
         String body = section(packet, "fabrolia$stableChunkData",
@@ -486,10 +469,8 @@ final class ResidualFailStopWiringTest {
                 "a post-entry finally must not requeue work or replace the unload primary");
     }
 
-    
-
     @Test
-    void existingWinnerLeavesHaloHelpObligationOwnedByItsQueue() throws Exception {
+    void existingWinnerLeavesHaloTaskInItsQueue() throws Exception {
         Field pool = RegionScheduler.class.getDeclaredField("pool");
         Field orphan = RegionScheduler.class.getDeclaredField("orphanFatalFailure");
         pool.setAccessible(true);
@@ -500,11 +481,11 @@ final class ResidualFailStopWiringTest {
         orphan.set(null, null);
 
         Method runOne = IslandTickUnit.class.getDeclaredMethod(
-                "runOneHaloTask", Queue.class);
+                "runOneHaloTask", RegionizedTaskQueue.class);
         runOne.setAccessible(true);
         AtomicInteger bodies = new AtomicInteger();
-        Queue<Runnable> queue = new ConcurrentLinkedQueue<>();
-        queue.add(bodies::incrementAndGet);
+        RegionizedTaskQueue queue = new RegionizedTaskQueue();
+        queue.submit(bodies::incrementAndGet);
         AssertionError winner = new AssertionError("halo peer W");
 
         try {

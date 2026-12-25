@@ -3,23 +3,14 @@ package com.axalotl.fabrolia.common.regions;
 import com.axalotl.fabrolia.common.config.FabroliaConfig;
 
 /**
- * R4 stage A — the color-DAG scheduling discipline (user-approved trade:
- * a few ms of wave latency for BY-CONSTRUCTION correctness of every
- * cross-border effect up to a region wide, recouped at stage B when the
- * global drain locks come off).
+ * Color-DAG scheduling gate for cross-border region ordering.
  *
- * <p>Rule: a region of color C may be CLAIMED for epoch E only when every
- * EXISTING lower-color neighbor (8-neighborhood) has fully completed epoch E.
- * Colors form a DAG (same color is never adjacent), so there are no cycles;
- * liveness comes from {@link #markDone} re-arming higher-color neighbors
- * after the volatile done-write (a racy stale read on the checking side is
- * always followed by the blocker's own re-arm of the checker).
+ * <p>A region of color C may be claimed for epoch E only after every existing lower-color neighbor
+ * (8-neighborhood) in the same domain has completed epoch E. {@link #markDone} re-arms higher-color
+ * neighbors after the volatile done-write for liveness.
  *
- * <p>The accepted dispatch/entity decision is also the queue phase cutoff.
- * A grouped participant may publish completion once its entity phase has
- * committed; queue/help work admitted after that point remains queued for the
- * next epoch. Regions outside the accepted dispatch plan are swept done at the
- * plan cutoff and retain any later admission for that same next dispatch.
+ * <p>The accepted dispatch/entity decision is also the queue phase cutoff: once a grouped region's
+ * entity phase commits (or an ungrouped region passes the cutoff), later admissions belong to E+1.
  */
 public final class ColorGate {
 
@@ -29,13 +20,10 @@ public final class ColorGate {
         return (rx & 0xFFFFFFFFL) | ((rz & 0xFFFFFFFFL) << 32);
     }
 
-    /** May {@code r} run now under the color discipline? Epochs are compared in
-     *  {@code r}'s OWN domain (A2): neighbors in a different domain are skipped —
-     *  their stamps live in another timeline, and the island separation
-     *  invariant (≥2 unpopulated cells between islands) guarantees no same-tick
-     *  causal chain connects the two. The only cross-domain radius-1 neighbors
-     *  that exist are unpopulated gap regions (global domain), whose queue
-     *  drains are claim-serialized and cross-region-guarded independently. */
+    /**
+     * Whether {@code r} may be claimed now under the color DAG. Compares epochs only within
+     * {@code r}'s own domain (island separation guarantees no same-tick causal chain across domains).
+     */
     public static boolean eligible(Region r, RegionizedServer rs) {
         if (rs == null) {
             return false;
@@ -45,22 +33,15 @@ public final class ColorGate {
             return false;
         }
         long epoch = d.epoch;
-        // Global-domain regions need this explicit self-completion check;
-        // island regions also get it from inUnitWindow. It is the post-CAS
-        // stale-precheck guard paired with Region's DONE_SEAL handshake.
+        // Post-CAS stale-precheck guard paired with Region's DONE_SEAL handshake.
         if (r.doneEpoch >= epoch || r.hasSealedDone(epoch)) {
             return false;
         }
-        // Queue drain precedes the entity body.  Once that body has committed,
-        // this region's current-E phase is closed even if a ready duplicate or
-        // a late queue admission is visible before the DONE_SEAL tail.  Such
-        // work belongs to E+1 and must not reclaim the region after entities.
+        // Once the entity body commits, late queue admissions belong to E+1.
         if (r.entityEpoch >= epoch) {
             return false;
         }
-        // A2 ownership fix (2026-07-13): an island-owned region is claimable
-        // ONLY inside its unit's entity-phase window — checked BEFORE the
-        // color-0 shortcut, which would otherwise bypass it. See inUnitWindow.
+        // Checked before the color-0 shortcut so island regions cannot be claimed outside their unit window.
         if (!inUnitWindow(r, rs)) {
             return false;
         }
@@ -90,16 +71,9 @@ public final class ColorGate {
     }
 
     /**
-     * A2 ownership rule (2026-07-13 production log): while async is live, an
-     * island-owned region's queue has exactly ONE legal consumer — its unit's
-     * entity-phase drain (grouped for the current epoch, not yet done). The
-     * unit's other segments (scheduled ticks, block events, deferred replay,
-     * BE pass) run under the ISLAND claim only, so an out-of-window region
-     * claim-drain would mutate the same cells concurrently; the claim-free
-     * main-safe reroute was worse still (wrong timeline attribution → false
-     * cross-domain fail-closed trips on vanilla random ticks). A refused claim
-     * just drops the ready entry — dispatch re-seeds every member each unit.
-     * Gap regions (global domain) and sync mode are unaffected.
+     * While async is live, an island-owned region's queue may only drain during its unit's
+     * entity-phase window (grouped for the current epoch, not yet done); other unit segments hold
+     * only the island claim. Global-domain gap regions and sync mode are unaffected.
      */
     public static boolean inUnitWindow(Region r, RegionizedServer rs) {
         if (!rs.asyncActive) {
@@ -113,21 +87,12 @@ public final class ColorGate {
         return r.groupedEpoch == e && r.doneEpoch < e;
     }
 
-    /**
-     * Completion attempt: a grouped entity phase ran and its queues drained,
-     * or an ungrouped region crossed the accepted dispatch cutoff → publish
-     * done + re-arm dependents. Carries every refusal guard, so any thread may
-     * call it blindly on any region (the heal sweep does exactly that). Safe
-     * to call repeatedly.
-     */
+    /** Idempotent completion attempt: publishes done and re-arms dependents if quiescent. */
     public static boolean tryMarkDone(Region r, RegionizedServer rs) {
         return tryMarkDone(r, rs, true);
     }
 
-    /** {@code wakeOnPush=false} = the dispatch-sweep variant: hundreds of no-work regions
-     *  complete back-to-back on main and each push would unpark a worker individually
-     *  (680ms of Unsafe.unpark on the server thread, xMDQKeDhXO profile 2026-07-02);
-     *  the sweep caller issues ONE flag-scan wake for everything pushed instead. */
+    /** {@code wakeOnPush=false} lets bulk dispatch sweeps issue one wake after all pushes. */
     public static boolean tryMarkDone(Region r, RegionizedServer rs, boolean wakeOnPush) {
         if (RegionScheduler.isActive()) {
             RegionScheduler.throwWorkerFailureIfAny();
@@ -146,12 +111,7 @@ public final class ColorGate {
         return r.hasSealedDone(epoch);
     }
 
-    /**
-     * Dispatch-transaction sweep. Every active participant has already been
-     * offered behind the domain publication receipt, so this method publishes
-     * only the trivial done stamp and never enqueues a dependent. That keeps
-     * the post-offer commit section to non-allocating field/queue reads.
-     */
+    /** Dispatch-transaction sweep: publishes done without pushing dependents (non-allocating). */
     static boolean tryMarkDoneWithoutPush(Region r, RegionizedServer rs) {
         if (rs == null) return false;
         EpochDomain d = r.domain;
@@ -189,7 +149,6 @@ public final class ColorGate {
                       .append(" grouped=").append(n.groupedEpoch)
                       .append(" entity=").append(n.entityEpoch)
                       .append(" q=").append(n.queue().size())
-                      .append(" h=").append(n.helpQueue.size())
                       .append(" claimed=").append(n.currentWorker() != null)
                       .append(" ents=").append(n.entityCount.get()).append(']');
                 }
@@ -219,11 +178,8 @@ public final class ColorGate {
     }
 
     /**
-     * Linearize queue/help admission, region claims and done publication.
-     * DONE_SEAL closes the CAS word before the second validation; queue offers
-     * use the same admission monitor. A winner therefore owns either this
-     * epoch's last admitted queue/claim body or the sealed done stamp, never
-     * both sides of an unchecked null/empty window.
+     * Linearizes queue admission, region claims, and done publication under {@code admissionLock}.
+     * {@code DONE_SEAL} closes the CAS word before the authoritative second validation.
      */
     static boolean publishDoneIfQuiescent(
             Region r, EpochDomain expectedDomain, long epoch,
@@ -240,8 +196,7 @@ public final class ColorGate {
                 return false;
             }
             try {
-                // Required second read after CAS(null -> DONE_SEAL). The first
-                // validation is only a fast refusal; this one owns authority.
+                // Authoritative second check after CAS(null -> DONE_SEAL).
                 if (doneInputsValid(r, expectedDomain, epoch,
                         requireDispatchedDecision,
                         exactQueueOnlyEntityEpoch)) {
@@ -276,60 +231,39 @@ public final class ColorGate {
         if (r.domain != expectedDomain || expectedDomain.epoch != epoch) {
             return false;
         }
-        // Pre-dispatch, completion is undecidable: grouping may still make
-        // this region owe the current entity phase.
         boolean dispatched = expectedDomain.dispatchedEpoch == epoch;
         if (requireDispatchedDecision && !dispatched) {
             return false;
         }
         boolean grouped = r.groupedEpoch == epoch;
-        // A grouped participant's committed entity body is an exact current-E
-        // cutoff in every domain. Any queue/help admission retained on the far
-        // side belongs to E+1 and must not be consumed by a ready duplicate.
+        // Grouped participant whose entity body committed: retained queue work belongs to E+1.
         if (requireDispatchedDecision && dispatched
                 && grouped && r.entityEpoch >= epoch) {
             return true;
         }
-        // An island unit also owns an exact accepted-plan cutoff for a region
-        // it did not group. Main never awaits island-queue work (executeAt
-        // tasks routed into an island region drain in that island's next
-        // unit): retained work is re-seeded by the next unit. The global lane
-        // is deliberately excluded because its queue may carry a future
-        // physical Main is awaiting in this tick; it must drain before
-        // current-E done.
+        // Ungrouped island region: retained queue work drains in the next unit (global lane excluded
+        // because Main may await a future queued there in this tick).
         if (requireDispatchedDecision && dispatched
                 && !grouped && expectedDomain.owner != null) {
             return true;
         }
-        // A grouped participant before its entity commit retains the strict
-        // transaction: all queue/help work must drain and the entity body must
-        // finish before DONE_SEAL.  The unconditional retirement path also
-        // never seals over an accepted queue admission.
-        if (!r.queue().isEmpty() || !r.helpQueue.isEmpty()) {
+        if (!r.queue().isEmpty()) {
             return false;
         }
         if (!requireDispatchedDecision) {
             return true;
         }
-        // Global ungrouped work is strict-empty above and owes no entity body.
-        // Exact-player queue-only groups likewise owe no entity body, but the
-        // explicit token may authorize completion only after the same strict
-        // physical-empty check. Ordinary grouped participants still require
-        // their successful entity publication.
+        // Exact-player queue-only groups owe no entity body, so the token applies only after the empty-queue check.
         return !grouped || r.entityEpoch >= epoch
                 || exactQueueOnlyEntityEpoch;
     }
 
     private static void rearmDependents(
             Region r, RegionizedServer rs, EpochDomain source, long epoch, boolean wakeOnPush) {
-        // Re-arm below is domain-agnostic on purpose: every check on the
-        // neighbor (owesEntityPhase, eligible, queue emptiness) evaluates in
-        // the NEIGHBOR's own domain, so a global gap region completing may
-        // legitimately push an island neighbor and vice versa.
+        // Domain-agnostic: checks on each neighbor evaluate in the neighbor's own domain.
         if (!FabroliaConfig.useRegionColorGate()) {
             return;
         }
-        // Re-arm higher-color neighbors with pending work.
         ThreadedRegionizer reg = rs.regionizer();
         int rx = (int) r.gridKey;
         int rz = (int) (r.gridKey >>> 32);
@@ -349,7 +283,7 @@ public final class ColorGate {
                 if (n == null || n.state() != RegionState.ACTIVE) {
                     continue;
                 }
-                if (!n.queue().isEmpty() || !n.helpQueue.isEmpty()) {
+                if (!n.queue().isEmpty()) {
                     if (RegionScheduler.tryRearmReady(n, source, epoch) && wakeOnPush) RegionScheduler.wakeWorkers(1);
                 }
             }
