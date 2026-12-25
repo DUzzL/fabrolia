@@ -3957,16 +3957,16 @@ public final class RegionizedServer {
                 boolean crowdEnabled = visits.size >= CrowdPhase.MIN_BODIES && FabroliaConfig.islandCrowdParallel
                         && !FabroliaConfig.disabled && RegionScheduler.workerCount() > 1;
                 boolean crowdDebug = crowdEnabled && CrowdPhase.debugActive(level);
+                CrowdPhase.Ranges crowdRanges = (count, task) -> IslandRanges.run(worker, count, IslandRanges.GRAIN, task);
                 int serialUntil = 0;
                 for (int i = 0, n = visits.size; i < n; i++) {
                     if (crowdEnabled && i >= serialUntil) {
                         CrowdPhase.Refusal refusal = crowdDebug ? CrowdPhase.Refusal.DEBUG : crowdRefusal(visits, i, tickRate);
-                        if (refusal != null) {
+                        if (refusal != null && !refusal.single) {
                             refusal.count();
                         } else {
-                            // Admission calls live getters (including mod hooks). It must stay
-                            // on the claimant and stop at the first ordinary visit.
-                            int end = CrowdPhase.runEnd(i + 1, n, at -> crowdRefusal(visits, at, tickRate));
+                            // Every admitted body asks again on its own carrier before it ticks.
+                            int end = CrowdPhase.runEnd(i + 1, n, at -> crowdRefusal(visits, at, tickRate), crowdRanges);
                             if (end - i < CrowdPhase.MIN_BODIES) {
                                 serialUntil = end;
                                 CrowdPhase.Refusal.SHORT_RUN.count(end - i);
@@ -3974,7 +3974,7 @@ public final class RegionizedServer {
                                 serialUntil = end;
                                 CrowdPhase.Refusal.ORDERED.count(end - i);
                             } else {
-                                tickCrowd(visits, serial, worker, i, end, tickRate, readTickingRange, timed, mark);
+                                tickCrowd(visits, serial, worker, i, end, tickRate, readTickingRange, crowdRanges, timed, mark);
                                 timed = null;
                                 i = end - 1;
                                 continue;
@@ -4041,21 +4041,22 @@ public final class RegionizedServer {
     private CrowdPhase.Refusal crowdRefusal(IslandVisits visits, int i, TickRateManager tickRate) {
         Entity entity = visits.entities[i];
         Region region = visits.phases[i].region;
-        if (((RegionKeyed) entity).fabrolia$getRegionKey() != region.gridKey) return CrowdPhase.Refusal.REGION;
-        long liveCell = regionizer.grid.keyFor(entity.chunkPosition().pack());
-        if (liveCell != region.gridKey) {
-            // A normal move at the end of last tick leaves the index one visit
-            // behind. Both cells must already be claimed by this exact island pass.
-            // Keep the entry in the plan but route its real visit to the coordinator.
-            if (CrowdPhase.active() || !joinedMove(region, liveCell)) return CrowdPhase.Refusal.REGION;
-        }
         CrowdPhase.Refusal refusal = CrowdPhase.refusal(entity);
-        if (refusal != null) return refusal;
+        if (refusal != null && !refusal.single) return refusal;
         // Crowd admission already excludes vehicles, primed cubes and swelling creepers.
         if (ParallelProcessor.teleportsToOwnerOutsideIsland(entity, this, region.domain.owner)) {
             return CrowdPhase.Refusal.OWNER;
         }
-        return tickRate.isEntityFrozen(entity) ? CrowdPhase.Refusal.FROZEN : null;
+        if (tickRate.isEntityFrozen(entity)) return CrowdPhase.Refusal.FROZEN;
+        if (((RegionKeyed) entity).fabrolia$getRegionKey() != region.gridKey) return CrowdPhase.Refusal.REGION;
+        long liveCell = regionizer.grid.keyFor(entity.chunkPosition().pack());
+        if (liveCell != region.gridKey) {
+            // A normal move at the end of last tick leaves the index one visit
+            // behind. Both cells must already be claimed by this exact island pass:
+            // the window's opening then catches up, and no body gets here.
+            if (CrowdPhase.active() || !joinedMove(region, liveCell)) return CrowdPhase.Refusal.REGION;
+        }
+        return refusal;
     }
 
     private boolean stillOwnsVisit(Region region, Entity entity) {
@@ -4069,12 +4070,14 @@ public final class RegionizedServer {
     boolean joinedMove(Region source, long liveCell) {
         Region destination = regionizer.peekByGridKey(liveCell);
         return destination != null && destination.domain == source.domain
-                && source.currentWorker() == Thread.currentThread() && destination.currentWorker() == source.currentWorker()
+                && source.currentWorker() == RegionWorkerThread.currentPrincipal()
+                && destination.currentWorker() == source.currentWorker()
                 && IslandEntityPhaseScope.owns(source) && IslandEntityPhaseScope.owns(destination);
     }
 
     private void tickCrowd(IslandVisits visits, IslandEntityPhaseScope serial, RegionWorkerThread coordinator,
                            int base, int end, TickRateManager tickRate, LongPredicate readTickingRange,
+                           CrowdPhase.Ranges ranges,
                            IslandEntityRegionPhase timed, long mark) {
         long start = System.nanoTime();
         if (timed != null) timed.nanos += start - mark;
@@ -4085,9 +4088,11 @@ public final class RegionizedServer {
         var ticking = snapshot.ticking;
         for (int i = base; i < end; i++) {
             long packed = visits.entities[i].chunkPosition().pack();
+            long cell = regionizer.grid.keyFor(packed);
             var phase = visits.phases[i];
+            if (cell != phase.region.gridKey) phase = catchUpMove(visits, i, cell);
             chunks[i - base] = packed;
-            ticking[i - base] = phase.gate.permits(packed, regionizer.grid.keyFor(packed), readTickingRange);
+            ticking[i - base] = phase.gate.permits(packed, cell, readTickingRange);
         }
         crowd.run(visits.entities, base, end - base, (body, action) -> {
             int at = base + body.index();
@@ -4112,12 +4117,27 @@ public final class RegionizedServer {
             } else {
                 tickOneAdmitted(phase.region, entity, level, tickRate, readTickingRange, null, ticking[node]);
             }
-        }), RegionWorkerPool::runCrowdWindow);
+        }), RegionWorkerPool::runCrowdWindow, ranges);
 
         long elapsed = System.nanoTime() - start;
         long slice = elapsed / count;
         int remainder = (int) (elapsed % count);
         for (int i = base; i < end; i++) visits.phases[i].nanos += slice + (i - base < remainder ? 1 : 0);
+    }
+
+    /** A step at the end of last tick leaves the index one visit behind. Here catching up needs no stop. */
+    private IslandEntityRegionPhase catchUpMove(IslandVisits visits, int at, long cell) {
+        var phase = visits.phases[at];
+        Entity entity = visits.entities[at];
+        if (((RegionKeyed) entity).fabrolia$getRegionKey() != phase.region.gridKey || !joinedMove(phase.region, cell)) {
+            return phase;
+        }
+        for (var destination : visits.ordered) {
+            if (destination.region.gridKey != cell) continue;
+            indexMove(entity, phase.region, cell);
+            return visits.phases[at] = destination;
+        }
+        return phase;
     }
 
     private static void claimAfterQueueJoin(Region region, RegionWorkerThread worker, EpochDomain domain) {
@@ -4146,26 +4166,18 @@ public final class RegionizedServer {
     private void collectIslandCut(EpochDomain domain, IslandVisits visits) {
         Object list = level.entityTickList;
         var ownership = cellDomainSnapshot;
-        var phaseByKey = visits.byKey;
         regionizer.forEachRegion(region -> {
             if (region.domain != domain || region.state() != RegionState.ACTIVE) return;
             long key = region.gridKey;
             if (ownership != null && ownership.get(key) != domain) return;
             // The key's current region, as the filter's lookup found it.
             if (regionizer.peekByGridKey(key) != region) return;
-            IslandEntityRegionPhase phase = null;
-            for (Entity entity : region.entities) {
-                // An entity can linger in an old region's index; its key names one region.
-                if (((RegionKeyed) entity).fabrolia$getRegionKey() != key) continue;
-                long seq = TickListMember.seq(entity, list);
-                if (seq == 0L) continue;
-                if (phase == null) {
-                    phase = new IslandEntityRegionPhase(region, new EntityChunkGate(regionizer.grid.shift, key));
-                    phaseByKey.put(key, phase);
-                }
-                visits.add(entity, phase, seq);
-            }
+            visits.listRegion(region);
         });
+        // The key and list number reads touch every entity: idle workers take ranges of them.
+        IslandRanges.run(visits.worker, visits.size, IslandRanges.GRAIN,
+                (from, to) -> visits.number(list, from, to));
+        visits.keepNumbered(regionizer.grid.shift);
         visits.sortByListOrder();
     }
 
@@ -4188,6 +4200,10 @@ public final class RegionizedServer {
         private IslandEntityRegionPhase[] phases = NO_PHASES;
         /** EntityTickList numbers of {@link #entities} until {@link #sortByListOrder}. */
         private long[] seqs = it.unimi.dsi.fastutil.longs.LongArrays.EMPTY_ARRAY;
+        /** The listed regions, each with the end of its index members among the candidates. */
+        private final ArrayList<Region> listing = new ArrayList<>();
+        private final it.unimi.dsi.fastutil.ints.IntArrayList listingEnds =
+                new it.unimi.dsi.fastutil.ints.IntArrayList();
         // Keep the last in-budget pair while a larger cut is active.
         private Entity[] retainedEntities;
         private IslandEntityRegionPhase[] retainedPhases;
@@ -4260,6 +4276,50 @@ public final class RegionizedServer {
             size++;
         }
 
+        /** Take the region's whole index as candidates; {@link #keepNumbered} filters them. */
+        private void listRegion(Region region) {
+            for (Entity entity : region.entities) add(entity, null, 0L);
+            listing.add(region);
+            listingEnds.add(size);
+        }
+
+        /** List numbers of the candidates {@code [from, to)}, zero for one which is not of the cut. */
+        private void number(Object list, int from, int to) {
+            int at = 0;
+            for (int i = from; i < to; i++) {
+                while (i >= listingEnds.getInt(at)) at++;
+                Entity entity = entities[i];
+                // An entity can linger in an old region's index; its key names one region.
+                seqs[i] = ((RegionKeyed) entity).fabrolia$getRegionKey() == listing.get(at).gridKey
+                        ? TickListMember.seq(entity, list) : 0L;
+            }
+        }
+
+        /** Drop the unnumbered candidates and give each region with a member its phase. */
+        private void keepNumbered(int shift) {
+            int kept = 0;
+            int i = 0;
+            for (int at = 0; at < listing.size(); at++) {
+                Region region = listing.get(at);
+                IslandEntityRegionPhase phase = null;
+                for (int end = listingEnds.getInt(at); i < end; i++) {
+                    if (seqs[i] == 0L) continue;
+                    if (phase == null) {
+                        phase = new IslandEntityRegionPhase(region, new EntityChunkGate(shift, region.gridKey));
+                        byKey.put(region.gridKey, phase);
+                    }
+                    entities[kept] = entities[i];
+                    phases[kept] = phase;
+                    seqs[kept] = seqs[i];
+                    kept++;
+                }
+            }
+            Arrays.fill(entities, kept, size, null);
+            size = kept;
+            listing.clear();
+            listingEnds.clear();
+        }
+
         private CrowdPhase crowd(int count) {
             if (count > LARGE_LIMIT) return new CrowdPhase();
             if (count > MAX_RETAINED) return large.crowd;
@@ -4278,20 +4338,47 @@ public final class RegionizedServer {
 
         /** Put the cut in EntityTickList order; phases are listed at their first appearance. */
         private void sortByListOrder() {
-            long[] s = seqs;
-            Entity[] e = entities;
-            IslandEntityRegionPhase[] p = phases;
-            it.unimi.dsi.fastutil.Arrays.quickSort(0, size, (a, b) -> Long.compare(s[a], s[b]), (a, b) -> {
-                long seq = s[a]; s[a] = s[b]; s[b] = seq;
-                Entity entity = e[a]; e[a] = e[b]; e[b] = entity;
-                IslandEntityRegionPhase phase = p[a]; p[a] = p[b]; p[b] = phase;
-            });
+            sortByListNumber(seqs, entities, phases, size);
             for (int i = 0; i < size; i++) {
-                IslandEntityRegionPhase phase = p[i];
+                IslandEntityRegionPhase phase = phases[i];
                 if (!phase.listed) {
                     phase.listed = true;
                     ordered.add(phase);
                 }
+            }
+        }
+
+        /**
+         * Order both payloads by their distinct positive list numbers; {@code seqs} is
+         * consumed. Each region index iterates by entity id, so the cut is a few long
+         * runs, usually one. The number and the position share a long (a list would need
+         * 2^49 additions to overflow it), which the primitive sort orders without a
+         * comparator, then each permutation cycle moves its payloads once.
+         */
+        static <A, B> void sortByListNumber(long[] seqs, A[] first, B[] second, int size) {
+            int sorted = 1;
+            while (sorted < size && seqs[sorted - 1] < seqs[sorted]) sorted++;
+            if (sorted >= size) return;
+            int shift = Integer.SIZE - Integer.numberOfLeadingZeros(size - 1);
+            for (int i = 0; i < size; i++) seqs[i] = seqs[i] << shift | i;
+            Arrays.sort(seqs, 0, size);
+            int mask = (1 << shift) - 1;
+            for (int i = 0; i < size; i++) {
+                int source = (int) seqs[i] & mask;
+                if (source == i) continue;
+                A a = first[i];
+                B b = second[i];
+                int to = i;
+                do {
+                    first[to] = first[source];
+                    second[to] = second[source];
+                    seqs[to] = to; // Placed: this position is its own source.
+                    to = source;
+                    source = (int) seqs[to] & mask;
+                } while (source != i);
+                first[to] = a;
+                second[to] = b;
+                seqs[to] = to;
             }
         }
 
@@ -4308,6 +4395,8 @@ public final class RegionizedServer {
             boolean keep = byKey.size() <= 256;
             ordered.clear();
             byKey.clear();
+            listing.clear();
+            listingEnds.clear();
             if (large != null) {
                 // All helpers joined, output delivered or unwound, and the graph
                 // detached by CrowdPhase.run before this cut can become idle.

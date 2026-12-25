@@ -1,6 +1,8 @@
 package com.axalotl.fabrolia.common.mixin.crowd;
 
 import com.axalotl.fabrolia.common.regions.crowd.CrowdPhase;
+import com.axalotl.fabrolia.common.regions.crowd.CrowdSectionMoves;
+import com.llamalad7.mixinextras.injector.ModifyReturnValue;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
@@ -21,11 +23,16 @@ import net.minecraft.world.level.portal.TeleportTransition;
 import net.minecraft.world.phys.Vec3;
 import net.minecraft.world.waypoints.WaypointTransmitter;
 import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
+import org.spongepowered.asm.mixin.injection.ModifyVariable;
 
 @Mixin(Entity.class)
-abstract class CrowdEntityEffectsMixin {
+abstract class CrowdEntityEffectsMixin implements CrowdPhase.Pushed {
+    @Shadow private Vec3 deltaMovement;
+    @Unique private CrowdPhase.Body fabrolia$pushes;
+
     @WrapMethod(method = "move")
     private void fabrolia$moveWithinPlan(MoverType type, Vec3 motion, Operation<Void> original) {
         Entity entity = (Entity) (Object) this;
@@ -60,6 +67,20 @@ abstract class CrowdEntityEffectsMixin {
                 && (!CrowdPhase.isTicking(entity) || fabrolia$section(x) != fabrolia$section(entity.getX())
                     || fabrolia$section(y) != fabrolia$section(entity.getY())
                     || fabrolia$section(z) != fabrolia$section(entity.getZ()))) {
+            if (CrowdPhase.isTicking(entity)) {
+                // The body's own ordinary crossing stays on this thread. setPos claims it for the
+                // setPosRaw it makes, so position and box take the same path.
+                if (CrowdSectionMoves.claimed(entity, x, y, z)) {
+                    original.call(x, y, z);
+                    return;
+                }
+                try (var crossing = CrowdSectionMoves.prepare(entity, x, y, z)) {
+                    if (crossing != null) {
+                        original.call(x, y, z);
+                        return;
+                    }
+                }
+            }
             // Position and section membership must move together, before any storage or tracking lock.
             Vec3 before = CrowdPhase.isTicking(entity) ? entity.position() : null;
             CrowdPhase.runOnCoordinator(() -> fabrolia$commitPosition(entity, before, x, y, z, original));
@@ -87,19 +108,33 @@ abstract class CrowdEntityEffectsMixin {
         // LivingEntity.doPush invokes the target's push(self), not the reverse.
         if (CrowdPhase.active() && !CrowdPhase.inExclusive()
                 && !CrowdPhase.pushIsOrdered(entity, other) && !CrowdPhase.pushIsOrdered(other, entity)) {
-            CrowdPhase.runOnCoordinator(() -> fabrolia$applyPush(entity, other, original));
-        } else {
-            fabrolia$applyPush(entity, other, original);
-        }
-    }
-
-    @Unique
-    private static void fabrolia$applyPush(Entity entity, Entity other, Operation<Void> original) {
-        if (CrowdPhase.VERIFY && CrowdPhase.active()) {
-            CrowdPhase.writeVelocity(entity, () -> CrowdPhase.writeVelocity(other, () -> original.call(other)));
+            CrowdPhase.runOnCoordinator(() -> original.call(other));
         } else {
             original.call(other);
         }
+    }
+
+    @WrapMethod(method = "push(DDD)V")
+    private void fabrolia$leaveOrderedPush(double x, double y, double z, Operation<Void> original) {
+        if (!CrowdPhase.deferPush((Entity) (Object) this, x, y, z)) original.call(x, y, z);
+    }
+
+    @Override
+    public void fabrolia$pushes(CrowdPhase.Body holder) {
+        fabrolia$pushes = holder;
+    }
+
+    @ModifyReturnValue(method = "getDeltaMovement", at = @At("RETURN"))
+    private Vec3 fabrolia$readWithEarlierPushes(Vec3 motion) {
+        CrowdPhase.Body holder = fabrolia$pushes;
+        return holder != null && CrowdPhase.applyPushes(holder) ? deltaMovement : motion;
+    }
+
+    @ModifyVariable(method = "setDeltaMovement(Lnet/minecraft/world/phys/Vec3;)V", at = @At("HEAD"), argsOnly = true)
+    private Vec3 fabrolia$replaceEarlierPushes(Vec3 motion) {
+        CrowdPhase.Body holder = fabrolia$pushes;
+        if (holder != null) CrowdPhase.applyPushes(holder);
+        return motion;
     }
 
     @WrapMethod(method = "setDeltaMovement(Lnet/minecraft/world/phys/Vec3;)V")

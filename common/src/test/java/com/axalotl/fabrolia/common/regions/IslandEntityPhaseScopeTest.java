@@ -109,9 +109,28 @@ class IslandEntityPhaseScopeTest {
         java.util.function.IntFunction<CrowdPhase.Refusal> eligibility =
                 node -> node == firstRun ? CrowdPhase.refusal(barrier) : null;
         assertEquals(CrowdPhase.Refusal.CLASS, eligibility.apply(firstRun));
-        assertEquals(firstRun, CrowdPhase.runEnd(0, end, eligibility));
-        assertEquals(firstRun, CrowdPhase.runEnd(firstRun, end, eligibility));
-        assertEquals(end, CrowdPhase.runEnd(nextRun, end, eligibility));
+        assertEquals(firstRun, CrowdPhase.runEnd(0, end, eligibility, CrowdPhase.Ranges.SERIAL));
+        assertEquals(firstRun, CrowdPhase.runEnd(firstRun, end, eligibility, CrowdPhase.Ranges.SERIAL));
+        assertEquals(end, CrowdPhase.runEnd(nextRun, end, eligibility, CrowdPhase.Ranges.SERIAL));
+    }
+
+    @Test
+    void aFewUnusualMobsJoinTheCrowdAndManySplitIt() {
+        for (int every : new int[]{1000, 400, 3}) {
+            int size = 5000;
+            java.util.function.IntFunction<CrowdPhase.Refusal> unusual =
+                    node -> node % every == every - 1 ? CrowdPhase.Refusal.EFFECT : null;
+            int expected = every == 3 ? 2 : size;
+            assertEquals(expected, CrowdPhase.runEnd(0, size, unusual, CrowdPhase.Ranges.SERIAL));
+            var asked = new java.util.concurrent.atomic.AtomicInteger();
+            CrowdPhase.runEnd(0, size, node -> {
+                asked.incrementAndGet();
+                return CrowdPhase.Refusal.SLEEP;
+            }, CrowdPhase.Ranges.SERIAL);
+            assertTrue(asked.get() < 10, "a sleeping crowd was scanned " + asked + " deep from one member");
+            assertEquals(1234, CrowdPhase.runEnd(1233, size,
+                    node -> node == 1234 ? CrowdPhase.Refusal.PORTAL : null, CrowdPhase.Ranges.SERIAL));
+        }
     }
 
     @Test

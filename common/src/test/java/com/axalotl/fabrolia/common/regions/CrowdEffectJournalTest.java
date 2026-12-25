@@ -2,9 +2,12 @@ package com.axalotl.fabrolia.common.regions;
 
 import com.axalotl.fabrolia.common.regions.crowd.CrowdPhase;
 import com.axalotl.fabrolia.common.testsupport.TestUnsafe;
+import net.minecraft.SharedConstants;
+import net.minecraft.server.Bootstrap;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.npc.villager.Villager;
 import net.minecraft.world.phys.Vec3;
+import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
@@ -16,6 +19,12 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class CrowdEffectJournalTest {
+    @BeforeAll
+    static void bootstrap() {
+        SharedConstants.tryDetectVersion();
+        Bootstrap.bootStrap();
+    }
+
     @Test
     void aSendFromDeliveryStaysAheadOfExternalEffectAndLaterOutput() throws Exception {
         var bodyEntity = TestUnsafe.allocate(Villager.class);

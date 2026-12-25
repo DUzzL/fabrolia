@@ -56,6 +56,23 @@ final class LithiumGroupSnapshotCacheTest {
     }
 
     @Test
+    void reorderedMembersReachEveryCachedGroup() throws Exception {
+        Entity a = entity(ItemEntity.class, 1), b = entity(Minecart.class, 2), c = entity(ItemEntity.class, 3);
+        Fixture f = new Fixture(a, b, c);
+        EntityClassGroup every = new EntityClassGroup((type, entityType) -> true);
+        EntityClassGroup items = new EntityClassGroup((type, entityType) -> type == ItemEntity.class);
+        ExternalGroup external = new ExternalGroup(7, e -> true);
+        var before = f.get(every);
+        f.get(items);
+        f.get(external);
+        f.reorder(entity -> entity == c ? 0 : entity == a ? 1 : -1);
+        assertEquals(List.of(c, b, a), f.get(every));
+        assertEquals(List.of(c, a), f.get(items));
+        assertEquals(List.of(c, b, a), f.get(external));
+        assertEquals(List.of(a, b, c), before);
+    }
+
+    @Test
     void recursiveMissKeepsNestedKeysAndOnlyOverwritesTheSameKeyOnSuccess() throws Exception {
         for (boolean failOuter : new boolean[]{false, true}) {
             Entity a = entity(ItemEntity.class, 1), b = entity(ItemEntity.class, 2);
@@ -262,6 +279,10 @@ final class LithiumGroupSnapshotCacheTest {
             instances.add(entity);
             if (legacy == null) cache.afterAdd(entity);
             else legacy.afterAdd(entity);
+        }
+
+        synchronized void reorder(java.util.function.ToLongFunction<Entity> key) {
+            if (instances.sortByKey(key)) cache.afterReorder(instances);
         }
 
         synchronized void remove(Entity entity) {

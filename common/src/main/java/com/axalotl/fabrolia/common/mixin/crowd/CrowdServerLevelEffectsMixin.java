@@ -20,7 +20,6 @@ import org.spongepowered.asm.mixin.injection.At;
 @Mixin(ServerLevel.class)
 abstract class CrowdServerLevelEffectsMixin implements CrowdGameEventLevel {
     @Unique private final ListenerSections fabrolia$sections = new ListenerSections();
-    @Unique private final boolean fabrolia$nativeEvents = PlatformUtils.isModLoaded("fabricloader");
 
     @Override
     public ListenerSections fabrolia$listenerSections() {
@@ -39,7 +38,7 @@ abstract class CrowdServerLevelEffectsMixin implements CrowdGameEventLevel {
                                            GameEvent.Context context, Operation<Void> original) {
         if (!CrowdPhase.active() || CrowdPhase.inExclusive()) {
             original.call(dispatcher, event, position, context);
-        } else if (!fabrolia$nativeEvents || dispatcher.getClass() != GameEventDispatcher.class
+        } else if (PlatformUtils.hasGameEventListeners() || dispatcher.getClass() != GameEventDispatcher.class
                 || fabrolia$sections.mayReceive(Mth.floor(position.x()), Mth.floor(position.y()),
                         Mth.floor(position.z()), event.value().notificationRadius())) {
             // Stop before acquiring a registry monitor. Keep ServerLevel hooks even on an empty scan.

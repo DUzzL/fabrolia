@@ -2,15 +2,19 @@ package com.axalotl.fabrolia.common.regions.crowd;
 
 import com.axalotl.fabrolia.common.ParallelProcessor;
 import com.axalotl.fabrolia.common.config.FabroliaConfig;
-import com.axalotl.fabrolia.common.mixin.timer.VillagerTimerAccessor;
 import com.axalotl.fabrolia.common.regions.EnchantmentFunctionRouting;
 import com.axalotl.fabrolia.common.regions.RegionScheduler;
 import com.axalotl.fabrolia.common.regions.RegionWorkerThread;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.VarHandle;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.IdentityHashMap;
-import java.util.Set;
+import java.util.List;
 import java.util.StringJoiner;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.function.Consumer;
 import java.util.function.IntFunction;
@@ -20,22 +24,50 @@ import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.entity.EquipmentSlot;
+import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.Mob;
 import net.minecraft.world.entity.MoverType;
 import net.minecraft.world.entity.ai.memory.MemoryModuleType;
+import net.minecraft.world.entity.animal.chicken.Chicken;
+import net.minecraft.world.entity.animal.cow.AbstractCow;
 import net.minecraft.world.entity.animal.golem.CopperGolem;
+import net.minecraft.world.entity.animal.pig.Pig;
+import net.minecraft.world.entity.animal.sheep.Sheep;
+import net.minecraft.world.entity.item.ItemEntity;
+import net.minecraft.world.entity.npc.villager.AbstractVillager;
 import net.minecraft.world.entity.npc.villager.Villager;
+import net.minecraft.world.entity.npc.villager.VillagerProfession;
 import net.minecraft.world.entity.schedule.Activity;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
+import org.jetbrains.annotations.Nullable;
 
 /** One island's reusable contact plan and packet journal. A node is the sole live writer of its output slot. */
 public final class CrowdPhase {
     public static final int MIN_BODIES = 64;
     public static final boolean VERIFY = Boolean.getBoolean("fabrolia.crowd.verify");
+    /** How far a body may get from where it started, per axis, before the plan stops describing it. */
     private static final double ENVELOPE = 1.0;
+    /**
+     * Two bodies that push each other start within their width plus both movements, so pairs up to
+     * {@code width + SLACK} apart run in list order. The rare longer step pushes behind a stop.
+     * Two bodies that push a third one between them need no order of their own: see {@link Pushed}.
+     */
+    private static final double SLACK = 0.7;
+    private static final double MIN_REACH = 1.3;
+    /** Attackers of one target start further apart than bodies that only push. */
+    private static final double COMBAT_REACH = 4.0;
+    /** Each farmer stands within one block of the crop it changes, after its own movement. */
+    private static final double FARM_REACH = 2.0 + SLACK;
+    /** With a larger share of such bodies the whole plan uses their reach. */
+    private static final int MAX_HUB_SHARE = 16;
+    private static final int MAX_LOOT = 256;
+    private static final double[] NO_PUSHES = new double[0];
+    private static final Body[] NO_BODIES = new Body[0];
+    private static final VarHandle MEMBER = MethodHandles.arrayElementVarHandle(Body[].class);
     private static final double MAX_SPEED_SQUARED = 0.64;
     private static final LongAdder WINDOWS = new LongAdder();
     private static final LongAdder BODIES = new LongAdder();
@@ -44,52 +76,25 @@ public final class CrowdPhase {
     private static final LongAdder MASK_PAGES = new LongAdder();
     private static final LongAdder INVALIDATIONS = new LongAdder();
     private static final LongAdder STOP_NANOS = new LongAdder();
-    private static final LongAdder ORDERED_PAIRS = new LongAdder();
+    private static final LongAdder PAIRS = new LongAdder();
 
     /** Mixin discovery can run before Minecraft's entity classes are initialized. */
     public static final class PairRules {
-        // The classes a close tick runs beyond a distant one, up to its last inventory check.
-        // A running trade has already loaded all of them, so their mixins have been seen.
-        private static final Set<String> CLOSE_TRADE = Set.of(
-                "net.minecraft.world.entity.Entity",
-                "net.minecraft.world.entity.LivingEntity",
-                "net.minecraft.world.entity.Mob",
-                "net.minecraft.world.entity.ai.memory.NearestVisibleLivingEntities",
-                "net.minecraft.world.entity.npc.InventoryCarrier",
-                "net.minecraft.world.entity.npc.villager.Villager",
-                "net.minecraft.world.entity.npc.villager.AbstractVillager",
-                "net.minecraft.world.entity.npc.villager.VillagerData",
-                "net.minecraft.world.entity.ai.Brain",
-                "net.minecraft.world.entity.ai.memory.MemorySlot",
-                "net.minecraft.world.entity.ai.memory.WalkTarget",
-                "net.minecraft.world.entity.ai.behavior.EntityTracker",
-                "net.minecraft.world.Container",
-                "net.minecraft.world.SimpleContainer",
-                "net.minecraft.world.item.ItemStack");
-        // Fabric API hooks pickup, setItem, item use, durability and tooltips here. A close tick calls none of them.
-        private static final Set<String> UNRELATED = Set.of(
-                "net.fabricmc.fabric.mixin.content.registry.VillagerMixin",
-                "net.fabricmc.fabric.mixin.transfer.SimpleContainerMixin",
-                "net.fabricmc.fabric.mixin.transfer.ItemStackAccessor",
-                "net.fabricmc.fabric.mixin.item.ItemStackMixin",
-                "net.fabricmc.fabric.mixin.item.client.ItemStackMixin",
-                "net.fabricmc.fabric.mixin.event.interaction.ItemStackMixin");
         private static volatile boolean nativeTrade = true;
-        private static volatile boolean nativeCloseTrade = true;
+        private static volatile boolean nativeBreeding = true;
 
         private PairRules() {}
 
         public static void observeTargets(java.util.List<String> targets, String mixin) {
-            if (mixin.startsWith("com.axalotl.fabrolia.common.mixin.")) return;
-            if (targets.contains("net.minecraft.world.entity.ai.behavior.TradeWithVillager")
-                    || targets.contains("net.minecraft.world.entity.ai.behavior.Behavior")
+            if (mixin.startsWith("com.axalotl.fabrolia.common.mixin.")
+                    // Remembers the answer of hasRequiredMemories until the body's own brain changes.
+                    || mixin.equals("net.caffeinemc.mods.lithium.mixin.ai.task.memory_changes.BehaviorMixin")) return;
+            if (targets.contains("net.minecraft.world.entity.ai.behavior.Behavior")
                     || targets.contains("net.minecraft.world.entity.ai.behavior.BehaviorUtils")) {
-                nativeTrade = false;
+                nativeTrade = nativeBreeding = false;
             }
-            if (UNRELATED.contains(mixin)) return;
-            for (String target : targets) {
-                if (CLOSE_TRADE.contains(target)) nativeCloseTrade = false;
-            }
+            if (targets.contains("net.minecraft.world.entity.ai.behavior.TradeWithVillager")) nativeTrade = false;
+            if (targets.contains("net.minecraft.world.entity.ai.behavior.VillagerMakeLove")) nativeBreeding = false;
         }
     }
 
@@ -109,16 +114,35 @@ public final class CrowdPhase {
         return active() && !inExclusive() && CUSTOM_STEP.get(block.getClass());
     }
 
+    /**
+     * Implemented by Entity: the body holding pushes this entity has not applied yet, or null.
+     * Neighbours that run at the same time leave their pushes there, and the velocity receives
+     * them in list order before the entity ticks, before a stop reads it and when the window ends.
+     */
+    public interface Pushed {
+        void fabrolia$pushes(@Nullable Body holder);
+    }
+
     /** Supplied only by the optional entity-order mixin. */
     public interface Ordered {
         void fabrolia$withTickSource(Runnable action);
     }
 
     public enum Refusal {
-        CLASS, SYNCHRONIZED, REMOVED, MOUNT, LEASH, PORTAL, SLEEP, TRADE, FIRE, EFFECT, SPEED, BOX,
-        FROZEN, REGION, DEBUG, OWNER, FUNCTION, SHORT_RUN, ORDERED;
+        CLASS, SYNCHRONIZED, REMOVED(true), MOUNT, LEASH, PORTAL, SLEEP(true), TRADE(true), FIRE(true), EFFECT(true),
+        SPEED, BOX, FROZEN, REGION(true), DEBUG, OWNER, FUNCTION, SHORT_RUN, ORDERED;
 
+        /** An ordinary mob in an unusual state: a few of them tick behind a stop without splitting the crowd. */
+        public final boolean single;
         private final LongAdder count = new LongAdder();
+
+        Refusal() {
+            this(false);
+        }
+
+        Refusal(boolean single) {
+            this.single = single;
+        }
 
         public void count() {
             count.increment();
@@ -138,27 +162,20 @@ public final class CrowdPhase {
         return "windows=" + WINDOWS.sum() + ", bodies=" + BODIES.sum() + ", helper bodies=" + HELPERS.sum()
                 + ", exclusive stops=" + STOPS.sum() + ", stop time=" + STOP_NANOS.sum() / 1_000_000 + " ms"
                 + ", masked sections=" + MASK_PAGES.sum() + ", serial handoffs=" + INVALIDATIONS.sum()
-                + ", local pair ticks=" + ORDERED_PAIRS.sum() + "; refused: "
+                + ", local pair ticks=" + PAIRS.sum() + "; refused: "
                 + (reasons.length() == 0 ? "none" : reasons.toString());
     }
 
+    /** Anything that can change what the plan assumes comes before the states that only need their own stop. */
     public static Refusal refusal(Entity entity) {
         if (!(entity instanceof Mob mob) || !VanillaMobTypes.matches(mob)) return Refusal.CLASS;
         if (FabroliaConfig.isEntitySynchronized(EntityType.getKey(entity.getType()))) return Refusal.SYNCHRONIZED;
-        if (entity.isRemoved() || !entity.isAlive()) return Refusal.REMOVED;
         if (entity.isPassenger() || entity.isVehicle()) return Refusal.MOUNT;
         if (mob.getLeashData() != null) return Refusal.LEASH;
         if (mob instanceof CopperGolem || ParallelProcessor.requiresMainThread(mob)) return Refusal.OWNER;
         if (entity.portalProcess != null || entity.isOnPortalCooldown()
                 || ((ParallelProcessor.TickGuard) entity).fabrolia$isPortalPending()
                 || ((ParallelProcessor.TickGuard) entity).fabrolia$tickLease().isArrivalPending()) return Refusal.PORTAL;
-        if (mob.isSleeping()) return Refusal.SLEEP;
-        if (mob instanceof Villager villager) {
-            if (sleepPending(villager)) return Refusal.SLEEP;
-            if (villager.isTrading()) return Refusal.TRADE;
-        }
-        if (entity.isOnFire()) return Refusal.FIRE;
-        if (!mob.getActiveEffects().isEmpty()) return Refusal.EFFECT;
         if (!(entity.getDeltaMovement().lengthSqr() <= MAX_SPEED_SQUARED)) return Refusal.SPEED;
         var box = entity.getBoundingBox();
         if (!(box.getXsize() <= 1.5 && box.getZsize() <= 1.5 && box.getYsize() <= 3.0)) {
@@ -173,7 +190,14 @@ public final class CrowdPhase {
                 return Refusal.FUNCTION;
             }
         }
-        return null;
+        if (entity.isRemoved() || !entity.isAlive()) return Refusal.REMOVED;
+        if (mob.isSleeping()) return Refusal.SLEEP;
+        if (mob instanceof Villager villager) {
+            if (sleepPending(villager)) return Refusal.SLEEP;
+            if (villager.isTrading()) return Refusal.TRADE;
+        }
+        if (entity.isOnFire()) return Refusal.FIRE;
+        return mob.getActiveEffects().isEmpty() ? null : Refusal.EFFECT;
     }
 
     private static boolean sleepPending(Villager villager) {
@@ -196,16 +220,49 @@ public final class CrowdPhase {
     public static boolean isSerialChain(Entity[] cut, int start, int end) {
         for (int i = start + 1; i < end; i++) {
             Entity a = cut[i - 1], b = cut[i];
-            if (Math.abs(a.getX() - b.getX()) > 4 || Math.abs(a.getZ() - b.getZ()) > 4) return false;
+            if (Math.abs(a.getX() - b.getX()) > MIN_REACH || Math.abs(a.getZ() - b.getZ()) > MIN_REACH) return false;
         }
         return true;
     }
 
-    /** Returns the first full barrier, not the last admissible node. */
-    public static int runEnd(int from, int limit, IntFunction<Refusal> refusal) {
-        int end = from;
-        while (end < limit && refusal.apply(end) == null) end++;
-        return end;
+    /**
+     * Returns the first full barrier, not the last admissible node. Looks ahead in growing steps:
+     * the serial visit of a barrier can change what follows, so whatever lies behind it is asked again.
+     * Single refusals join the run as long as they are few; in numbers each is a barrier.
+     */
+    public static int runEnd(int from, int limit, IntFunction<Refusal> refusal, Ranges ranges) {
+        for (int step = 128; from < limit; step *= 8) {
+            int start = from, count = Math.min(step, limit - from);
+            var barrier = new AtomicInteger(count);
+            var firstSingle = new AtomicInteger(count);
+            var singles = new AtomicInteger();
+            int allowed = 4 + count / 512;
+            ranges.run(count, (first, end) -> {
+                for (int at = first; at < end && at < barrier.get(); at++) {
+                    Refusal found = refusal.apply(start + at);
+                    if (found == null) continue;
+                    if (!found.single) {
+                        barrier.accumulateAndGet(at, Math::min);
+                        return;
+                    }
+                    firstSingle.accumulateAndGet(at, Math::min);
+                    // A sleeping or burning crowd must not be scanned again from each of its members.
+                    if (singles.incrementAndGet() > allowed) barrier.accumulateAndGet(firstSingle.get(), Math::min);
+                }
+            });
+            if (singles.get() > allowed) barrier.accumulateAndGet(firstSingle.get(), Math::min);
+            from += barrier.get();
+            if (barrier.get() < count) return from;
+        }
+        return from;
+    }
+
+    /** Runs independent work over {@code [0, count)}, every index once, on idle workers if there are any. */
+    @FunctionalInterface
+    public interface Ranges {
+        Ranges SERIAL = (count, task) -> task.run(0, count);
+
+        void run(int count, RegionScheduler.IntRangeTask task);
     }
 
     @FunctionalInterface
@@ -222,8 +279,14 @@ public final class CrowdPhase {
     private double reach;
     private final CrowdWindow window = new CrowdWindow();
     private final CrowdSpatial spatial = new CrowdSpatial();
-    private final IdentityHashMap<Entity, Body> members = new IdentityHashMap<>();
-    private Body[] bodies = new Body[0];
+    private Body[] bodies = NO_BODIES;
+    /** Open addressing by identity. Filled before the window opens, read-only while it is open. */
+    private Body[] members = NO_BODIES;
+    private int memberMask;
+    /** Entities that do not tick in this window but are pushed or addressed by its bodies. */
+    private final ConcurrentHashMap<Entity, Body> guests = new ConcurrentHashMap<>();
+    /** Nodes with captured output, one byte each. */
+    private byte[] sent = new byte[0];
     private Scope scope;
     private IdentityHashMap<Entity, Body> velocityWriters;
 
@@ -236,50 +299,201 @@ public final class CrowdPhase {
         plan = new ContactPlan(2, retainedNodes);
     }
 
-    private void declarePartners(int count) {
-        for (int i = 0; i < count; i++) {
-            Body source = bodies[i];
-            if (!(source.entity instanceof Villager villager)) continue;
-            var target = villager.getBrain().getMemory(MemoryModuleType.INTERACTION_TARGET).orElse(null);
-            if (!(target instanceof Villager)) continue;
-            Body partner = members.get(target);
-            if (partner == null || partner == source || source.local(partner)) continue;
-            plan.partner(i, partner.index);
-            source.partner = partner;
+    private Body guest(Entity entity) {
+        Body guest = new Body(this, -1);
+        guest.entity = entity;
+        return guest;
+    }
+
+    /** The opened body of an entity, or null. */
+    private Body member(Entity entity) {
+        for (int at = memberSlot(entity); ; at = at + 1 & memberMask) {
+            Body body = members[at];
+            if (body == null || body.entity == entity) return body;
         }
     }
 
-    public void run(Entity[] cut, int base, int count, Scope scope, Consumer<Body> tick, Execution execution) {
-        this.scope = scope;
-        try {
-            if (bodies.length < count) bodies = Arrays.copyOf(bodies, count);
-            if (VERIFY && velocityWriters == null) velocityWriters = new IdentityHashMap<>();
-            plan.reset(count);
-            // Scale both axes by an exact power of two. A four-block-wide body can
-            // approach another by two more blocks within their movement envelopes.
-            reach = 4.0;
-            for (int i = base; count > 1 && i < base + count; i++) {
-                if (cut[i].getType().getWidth() > 1.5F) {
-                    reach = 8.0;
-                    break;
-                }
+    private int memberSlot(Entity entity) {
+        int hash = System.identityHashCode(entity) * 0x9e3779b9;
+        return (hash ^ hash >>> 16) & memberMask;
+    }
+
+    private void addMember(Body body) {
+        for (int at = memberSlot(body.entity); ; at = at + 1 & memberMask) {
+            Body other = (Body) MEMBER.compareAndExchange(members, at, (Body) null, body);
+            if (other == null) return;
+            if (other.entity == body.entity) throw violation("duplicate entity in cut", body, other);
+        }
+    }
+
+    /** The body this one addresses, or null. */
+    private Body addressed(Body source, MemoryModuleType<? extends LivingEntity> memory) {
+        LivingEntity target = ((Villager) source.entity).getBrain().getMemory(memory).orElse(null);
+        Body other = target instanceof Villager ? member(target) : null;
+        return other == source ? null : other;
+    }
+
+    /** Two farmers can work on one crop from opposite sides. */
+    private static boolean farms(Entity entity) {
+        return entity instanceof Villager villager && villager.getBrain().hasMemoryValue(MemoryModuleType.SECONDARY_JOB_SITE)
+                && villager.getVillagerData().profession().is(VillagerProfession.FARMER);
+    }
+
+    /** Panicking villagers call for a golem on the same tick. The first one in the list places it. */
+    private void declareGolemCallers(int count, long time) {
+        Body previous = null;
+        for (int i = 0; i < count; i++) {
+            Body body = bodies[i];
+            if (!(body.entity instanceof Villager villager) || !villager.getBrain().isActive(Activity.PANIC)
+                    || !villager.wantsToSpawnGolem(time)) continue;
+            if (previous != null) plan.link(previous.index, body.index);
+            previous = body;
+        }
+    }
+
+    /** Bodies whose only contested contacts are pushes, shared food and their declared partner. */
+    private static boolean isCalm(Entity entity) {
+        return entity instanceof AbstractVillager || entity instanceof AbstractCow || entity instanceof Sheep
+                || entity instanceof Pig || entity instanceof Chicken;
+    }
+
+    /** What the plan needs to know about all bodies. One per range, then merged. */
+    private static final class Extent {
+        double width, calmWidth;
+        double minX = Double.POSITIVE_INFINITY, minY = minX, minZ = minX, maxX = -minX, maxY = maxX, maxZ = maxX;
+        int wide, farmers;
+
+        void add(Body body) {
+            Entity entity = body.entity;
+            // A baby can grow up, and a scaled mob can be wider than its type.
+            var box = entity.getBoundingBox();
+            double own = Math.max(entity.getType().getWidth(), Math.max(box.getXsize(), box.getZsize()));
+            width = Math.max(width, own);
+            if (isCalm(entity)) {
+                calmWidth = Math.max(calmWidth, own);
+            } else {
+                body.wide = true;
+                wide++;
             }
-            double scale = 4.0 / reach;
-            for (int i = 0; i < count; i++) {
-                Entity entity = cut[base + i];
+            if (body.farmer = farms(entity)) farmers++;
+            minX = Math.min(minX, body.x);
+            maxX = Math.max(maxX, body.x);
+            minZ = Math.min(minZ, body.z);
+            maxZ = Math.max(maxZ, body.z);
+            minY = Math.min(minY, box.minY);
+            maxY = Math.max(maxY, box.maxY);
+        }
+
+        synchronized void add(Extent range) {
+            width = Math.max(width, range.width);
+            calmWidth = Math.max(calmWidth, range.calmWidth);
+            minX = Math.min(minX, range.minX);
+            maxX = Math.max(maxX, range.maxX);
+            minZ = Math.min(minZ, range.minZ);
+            maxZ = Math.max(maxZ, range.maxZ);
+            minY = Math.min(minY, range.minY);
+            maxY = Math.max(maxY, range.maxY);
+            wide += range.wide;
+            farmers += range.farmers;
+        }
+    }
+
+    private void buildPlan(Entity[] cut, int base, int count, Ranges ranges) {
+        boolean extras = count >= MIN_BODIES;
+        int slots = Math.max(2, Integer.highestOneBit(Math.max(1, count - 1)) * 4);
+        if (members.length < slots) members = new Body[slots];
+        memberMask = slots - 1;
+        var crowd = new Extent();
+        ranges.run(count, (from, to) -> {
+            var range = new Extent();
+            for (int i = from; i < to; i++) {
                 Body body = bodies[i];
                 if (body == null) bodies[i] = body = new Body(this, i);
+                Entity entity = cut[base + i];
                 body.reset(entity);
-                if (members.put(entity, body) != null) throw violation("duplicate entity in cut", body, body);
-                plan.nodeAt(i, body.x * scale, body.z * scale);
+                addMember(body);
+                if (extras) range.add(body);
             }
-            if (count >= MIN_BODIES && PairRules.nativeTrade) declarePartners(count);
-            plan.seal();
-            if (reach == 4.0) spatial.open(cut, base, count);
+            crowd.add(range);
+        });
+        if (extras) {
+            ranges.run(count, (from, to) -> {
+                for (int i = from; i < to; i++) {
+                    Body body = bodies[i];
+                    if (!(body.entity instanceof Villager)) continue;
+                    if (PairRules.nativeTrade) body.partner = addressed(body, MemoryModuleType.INTERACTION_TARGET);
+                    if (PairRules.nativeBreeding) body.mate = addressed(body, MemoryModuleType.BREED_TARGET);
+                }
+            });
+        }
+        double width = crowd.width;
+        double full = Math.max(COMBAT_REACH, width + SLACK) + 0x1.0p-10;
+        int hubs = extras ? count / MAX_HUB_SHARE : -1;
+        reach = crowd.wide <= hubs ? Math.max(MIN_REACH, crowd.calmWidth + SLACK) + 0x1.0p-10 : full;
+        if (crowd.farmers > hubs) reach = Math.max(reach, FARM_REACH);
+        // Mobs pick up items one block beyond their box. Order those that can reach the same item.
+        double pickup = 1.0 + 0.125 + width / 2 + ENVELOPE;
+        List<ItemEntity> loot = List.of();
+        if (extras && cut[base].level() instanceof ServerLevel level) {
+            loot = level.getEntitiesOfClass(ItemEntity.class, new AABB(crowd.minX - pickup, crowd.minY - 4, crowd.minZ - pickup,
+                    crowd.maxX + pickup, crowd.maxY + 4, crowd.maxZ + pickup));
+            if (loot.size() > MAX_LOOT) {
+                loot = List.of();
+                reach = Math.max(full, 2 * pickup);
+            }
+        }
+        if (Math.max(full, pickup) * 2.0 * ContactPlan.CELL_BLOCKS / reach > ContactPlan.MAX_RADIUS) reach = full;
+        double scale = 2.0 * ContactPlan.CELL_BLOCKS / reach;
+        plan.reset(count);
+        for (int i = 0; i < count; i++) plan.nodeAt(i, bodies[i].x * scale, bodies[i].z * scale);
+        for (ItemEntity item : loot) plan.resource(item.getX() * scale, item.getZ() * scale, pickup * scale);
+        if (reach < full) {
+            for (int i = 0, wide = crowd.wide; wide > 0; i++) {
+                if (!bodies[i].wide) continue;
+                plan.hub(i, full * scale);
+                wide--;
+            }
+            for (int i = 0, farmers = reach < FARM_REACH ? crowd.farmers : 0; farmers > 0; i++) {
+                if (!bodies[i].farmer) continue;
+                plan.hub(i, FARM_REACH * scale);
+                farmers--;
+            }
+        }
+        if (extras) {
+            for (int i = 0; i < count; i++) {
+                Body body = bodies[i];
+                if (body.partner != null) plan.partner(i, body.partner.index);
+                if (body.mate != null) plan.link(i, body.mate.index);
+            }
+            if (cut[base].level() instanceof ServerLevel level && level.getGameTime() % 100L == 0L) {
+                declareGolemCallers(count, level.getGameTime());
+            }
+        }
+        plan.seal();
+        if (width <= 1.5) spatial.open(cut, base, count);
+    }
+
+    public void run(Entity[] cut, int base, int count, Scope scope, Consumer<Body> tick, Execution execution) {
+        run(cut, base, count, scope, tick, execution, Ranges.SERIAL);
+    }
+
+    public void run(Entity[] cut, int base, int count, Scope scope, Consumer<Body> tick, Execution execution, Ranges ranges) {
+        this.scope = scope;
+        boolean finished = false;
+        try {
+            if (bodies.length < count) {
+                bodies = Arrays.copyOf(bodies, count);
+                sent = new byte[count];
+            }
+            if (VERIFY && velocityWriters == null) velocityWriters = new IdentityHashMap<>();
+            buildPlan(cut, base, count, ranges);
             long generation = window.open(plan, i -> {
                 Body body = bodies[i];
                 if (VERIFY) verifyStart(body);
-                scope.run(body, () -> tick.accept(body));
+                scope.run(body, () -> {
+                    body.applyPushes(i);
+                    tick.accept(body);
+                });
                 if (VERIFY) verifyEnd(body);
             });
             try {
@@ -289,7 +503,17 @@ public final class CrowdPhase {
             } finally {
                 window.close();
             }
-            for (int i = 0; i < count; i++) bodies[i].deliver();
+            ranges.run(count, (from, to) -> {
+                for (int i = from; i < to; i++) bodies[i].finish();
+            });
+            if (!guests.isEmpty()) {
+                for (Body guest : guests.values()) guest.finish();
+                guests.clear();
+            }
+            for (int i = 0; i < count; i++) {
+                if (sent[i] != 0) bodies[i].deliver();
+            }
+            finished = true;
             WINDOWS.increment();
             if (window.contactPlanInvalidated()) INVALIDATIONS.increment();
             BODIES.add(count);
@@ -298,16 +522,16 @@ public final class CrowdPhase {
             STOPS.add(window.exclusiveStops());
             STOP_NANOS.add(window.nanosStopped());
         } finally {
+            CrowdSectionMoves.finishWindow();
             spatial.close();
             this.scope = null;
-            members.clear();
-            for (int i = 0, limit = Math.min(count, bodies.length); i < limit; i++) {
-                Body body = bodies[i];
-                if (body != null) {
-                    body.entity = null;
-                    body.partner = null;
-                    if (body.output != null) body.output.clear();
-                }
+            Arrays.fill(members, 0, Math.min(members.length, memberMask + 1), null);
+            for (int i = 0; !finished && i < Math.min(count, bodies.length); i++) {
+                if (bodies[i] != null) bodies[i].abandon();
+            }
+            if (!guests.isEmpty()) {
+                for (Body guest : guests.values()) guest.releasePushes();
+                guests.clear();
             }
             plan.reset(0);
         }
@@ -387,6 +611,7 @@ public final class CrowdPhase {
         if (body == null) return false;
         if (body.output == null) body.output = new ArrayList<>(2);
         body.output.add(action);
+        body.phase.sent[body.index] = 1;
         return true;
     }
 
@@ -404,6 +629,8 @@ public final class CrowdPhase {
         phase.window.invalidateOnCoordinator(body.index, () -> {
             worker.crowdDeliveringOutput = true;
             try {
+                for (int i = 0; i < phase.plan.size(); i++) phase.bodies[i].applyPushes(body.index + 1);
+                for (Body guest : phase.guests.values()) guest.applyPushes(body.index + 1);
                 for (int i = 0; i <= body.index; i++) phase.bodies[i].deliver();
             } finally {
                 worker.crowdDeliveringOutput = false;
@@ -411,85 +638,71 @@ public final class CrowdPhase {
         });
     }
 
-    public static boolean contactIsOrdered(Entity source, Entity target) {
+    /** Whether the ticking source may push the target right now, because nobody else moves it meanwhile. */
+    public static boolean pushIsOrdered(Entity source, Entity target) {
         Body body = current();
         if (body == null) return true;
         if (source != body.entity) return false;
-        Body other = body.phase.members.get(target);
-        // Any two sources writing the same target must also be ordered with each other.
-        return other != null && body.local(other)
-                && body.inside(source.getX(), source.getZ()) && other.inside(target.getX(), target.getZ());
+        Body other = body.phase.member(target);
+        // Outside the window nothing ticks. Boats, carts and the like push back by rules of their own.
+        if (other == null) return target instanceof LivingEntity;
+        return body.near(other) && body.inside(source.getX(), source.getZ()) && other.inside(target.getX(), target.getZ());
     }
 
-    private static boolean declaredPartner(Entity source, Entity target) {
-        Body body = current();
-        return body != null && !body.phase.window.contactPlanInvalidated() && partnerIsOrdered(body, source, target);
-    }
-
-    private static boolean partnerIsOrdered(Body body, Entity source, Entity target) {
-        if (source != body.entity || body.partner == null || body.partner.entity != target) return false;
-        // Only after matching the opening identities and their ordered write sets
-        // is it safe to read the live target from this carrier.
-        return body.inside(source.getX(), source.getZ()) && body.partner.inside(target.getX(), target.getZ())
-                && !target.isRemoved() && target.level() == source.level()
-                && !target.isPassenger() && !target.isVehicle();
-    }
-
-    public static boolean pushIsOrdered(Entity source, Entity target) {
-        return contactIsOrdered(source, target) || declaredPartner(source, target);
-    }
-
-    /** Keep permission for a no-op gossip call local to this continuation,
-     * not to the whole body or to the lifetime of a remembered partner. */
-    public static void runTradeTick(Villager source, Villager target, long time, Runnable action) {
-        Body body = current();
-        if (body == null || inExclusive() || contactIsOrdered(source, target)) {
-            action.run();
-        } else if (body.trading || !tradeTickIsOrdered(source, target, time)) {
-            runOnCoordinator(action);
-        } else {
-            body.trading = true;
-            body.tradeTime = time;
-            try {
-                action.run();
-            } finally {
-                body.trading = false;
-            }
-        }
-    }
-
-    public static boolean tradeTickIsOrdered(Villager source, Villager target, long time) {
-        // TradeWithVillager.tick returns above this distance. Closer, it still only
-        // replaces both look and walk memories if gossip returns early and there
-        // is nothing to throw. Run the actual validation, timeout and stop callbacks;
-        // do not extend this proof to tryStart (RNG), breeding, gossip that spreads,
-        // food sharing or golem spawning.
-        if (!PairRules.nativeTrade || !declaredPartner(source, target)) return false;
-        if (!(source.distanceToSqr(target) > 5.0) && !(PairRules.nativeCloseTrade
-                && gossipIsCooling(source, target, time) && source.getInventory().isEmpty())) return false;
-        ORDERED_PAIRS.increment();
+    /**
+     * Leaves a push with its receiver. Returns false when the caller has to apply it: outside a
+     * window, behind a stop and for the ticking body itself.
+     */
+    public static boolean deferPush(Entity target, double x, double y, double z) {
+        Body source = current();
+        if (source == null || source.entity == target || inExclusive()) return false;
+        Body receiver = source.phase.member(target);
+        if (receiver == null) receiver = source.phase.guests.computeIfAbsent(target, source.phase::guest);
+        receiver.addPush(source.index, x, y, z);
         return true;
     }
 
-    /** Whether Villager.gossip would return without changing anything. */
-    public static boolean gossipReturnsEarly(Villager source, Villager target, long time) {
+    /** Applies the pushes made up to this point of the list, its own included. Returns whether there were any. */
+    public static boolean applyPushes(Body receiver) {
+        Body reader = current();
+        // A bystander has no order with the pushing bodies, and must not write here.
+        if (reader == null || reader.entity != receiver.entity && !inExclusive()) return false;
+        return receiver.applyPushes(reader.index + 1);
+    }
+
+    /**
+     * Lets the ticking body change another villager as well: until {@link #endPair} that one neither
+     * ticks nor belongs to a third body. Returns false if the caller has to use a stop instead.
+     * Effects outside the pair (a thrown item, a golem) still need their own stop.
+     */
+    public static boolean beginPair(Villager source, Villager target, boolean breeding) {
         Body body = current();
-        // A peer may request invalidation in the middle of an admitted trade tick. Its effect
-        // waits for this body, and afterwards entered bodies run alone, so these reads stay
-        // ordered. Stopping here would let that effect run between the gaze and the food check.
-        return body != null && body.trading && body.tradeTime == time
-                && PairRules.nativeTrade && PairRules.nativeCloseTrade
-                && partnerIsOrdered(body, source, target) && gossipIsCooling(source, target, time);
+        if (body == null || inExclusive() || source != body.entity || body.pair != null
+                || !(breeding ? PairRules.nativeBreeding : PairRules.nativeTrade)) return false;
+        Body other = body.phase.member(target);
+        if (other == null) other = body.phase.guests.computeIfAbsent(target, body.phase::guest);
+        if (other == body || !other.claim()) return false;
+        body.pair = other;
+        // Only the claim makes it safe to read the live target.
+        if (target.isRemoved() || target.level() != source.level() || target.isPassenger() || target.isVehicle()) {
+            endPair();
+            return false;
+        }
+        PAIRS.increment();
+        return true;
     }
 
-    private static boolean gossipIsCooling(Villager source, Villager target, long time) {
-        return gossipIsCooling(source, time) || gossipIsCooling(target, time);
+    public static void endPair() {
+        Body body = current();
+        Body other = body.pair;
+        body.pair = null;
+        other.release();
     }
 
-    // As in Villager.gossip, including a clock behind the last gossip and a sum that overflows.
-    private static boolean gossipIsCooling(Villager villager, long time) {
-        long last = ((VillagerTimerAccessor) villager).fabrolia$lastGossipTime();
-        return time >= last && time < last + 1200L;
+    /** Whether this carrier may change the target: outside a window, behind a stop and within a pair. */
+    public static boolean ownsPair(Villager target) {
+        Body body = current();
+        return body == null || body.pair != null && body.pair.entity == target || inExclusive();
     }
 
     public static boolean movementNeedsStop(Entity entity) {
@@ -500,7 +713,7 @@ public final class CrowdPhase {
     public static boolean movementInvalidatesPlan(Entity entity, MoverType type, Vec3 movement) {
         Body body = current();
         if (body == null) return false;
-        if (entity != body.entity) return body.phase.members.containsKey(entity);
+        if (entity != body.entity) return body.phase.member(entity) != null;
         return type == MoverType.PISTON
                 || !body.inside(entity.getX() + movement.x(), entity.getZ() + movement.z());
     }
@@ -508,7 +721,7 @@ public final class CrowdPhase {
     public static boolean positionInvalidatesPlan(Entity entity, double x, double z) {
         Body body = current();
         if (body == null) return false;
-        Body target = entity == body.entity ? body : body.phase.members.get(entity);
+        Body target = entity == body.entity ? body : body.phase.member(entity);
         return target != null && !target.inside(x, z);
     }
 
@@ -572,20 +785,32 @@ public final class CrowdPhase {
         private final int index;
         private Entity entity;
         private Body partner;
-        private boolean trading;
-        private long tradeTime;
+        private Body mate;
+        private Body pair;
+        private boolean wide;
+        private boolean farmer;
         private double x;
         private double z;
         private int state;
         private ArrayList<Runnable> output;
+        /** Source index and push of each entry, in arrival order. */
+        private double[] pushes = NO_PUSHES;
+        private int pushed;
+        private final AtomicBoolean guestClaim;
 
         Body(CrowdPhase phase, int index) {
             this.phase = phase;
             this.index = index;
+            guestClaim = index < 0 ? new AtomicBoolean() : null;
         }
 
         private void reset(Entity entity) {
             state = 0;
+            wide = false;
+            farmer = false;
+            partner = null;
+            mate = null;
+            pair = null;
             this.entity = entity;
             x = entity.getX();
             z = entity.getZ();
@@ -612,28 +837,96 @@ public final class CrowdPhase {
             }
         }
 
-        private void deliver() {
-            if (output != null) {
-                for (Runnable action : output) RegionScheduler.runSuccessBodyIfHealthy(action);
-                output.clear();
+        /** Sources of one receiver can run at the same time. The receiver itself cannot: it is ordered with each. */
+        private synchronized void addPush(int source, double px, double py, double pz) {
+            int end = pushed;
+            if (end == pushes.length) pushes = Arrays.copyOf(pushes, Math.max(16, 2 * end));
+            // Keep list order. Entries mostly arrive in it.
+            int at = end;
+            for (; at > 0 && pushes[at - 4] > source; at -= 4) System.arraycopy(pushes, at - 4, pushes, at, 4);
+            pushes[at] = source;
+            pushes[at + 1] = px;
+            pushes[at + 2] = py;
+            pushes[at + 3] = pz;
+            pushed = end + 4;
+            if (end == 0 && entity instanceof Pushed target) target.fabrolia$pushes(this);
+        }
+
+        /** Applies the pushes of all bodies before {@code limit} in the list. No source may be running. */
+        private boolean applyPushes(int limit) {
+            if (pushed == 0) return false;
+            double[] entries = pushes;
+            int end = pushed, taken = 0;
+            while (taken < end && entries[taken] < limit) taken += 4;
+            if (taken == 0) return false;
+            // push() reads and writes the velocity, which asks for pending pushes again.
+            pushed = 0;
+            if (entity instanceof Pushed target) target.fabrolia$pushes(null);
+            for (int i = 0; i < taken; i += 4) entity.push(entries[i + 1], entries[i + 2], entries[i + 3]);
+            if (taken != end) {
+                System.arraycopy(entries, taken, entries, 0, end - taken);
+                pushed = end - taken;
+                if (entity instanceof Pushed target) target.fabrolia$pushes(this);
             }
+            return true;
+        }
+
+        /** After the window: any worker, one body each. Leaves only the captured output. */
+        private void finish() {
+            applyPushes(Integer.MAX_VALUE);
+            entity = null;
+            partner = null;
+            mate = null;
+        }
+
+        private void releasePushes() {
+            if (pushed != 0 && entity instanceof Pushed holder) holder.fabrolia$pushes(null);
+            pushed = 0;
+        }
+
+        /** After a failure, whatever stage it reached. */
+        private void abandon() {
+            releasePushes();
+            entity = null;
+            partner = null;
+            mate = null;
+            if (output != null) output.clear();
+            phase.sent[index] = 0;
+        }
+
+        private boolean claim() {
+            return index >= 0 ? phase.window.claim(index) : guestClaim.compareAndSet(false, true);
+        }
+
+        private void release() {
+            if (index >= 0) phase.window.release(index);
+            else guestClaim.set(false);
+        }
+
+        private void deliver() {
+            if (phase.sent[index] == 0) return;
+            for (Runnable action : output) RegionScheduler.runSuccessBodyIfHealthy(action);
+            output.clear();
+            phase.sent[index] = 0;
         }
 
         private boolean inside(double atX, double atZ) {
             return Math.abs(atX - x) <= ENVELOPE && Math.abs(atZ - z) <= ENVELOPE;
         }
 
-        private boolean local(Body other) {
-            return Math.abs(x - other.x) <= phase.reach * 0.5 && Math.abs(z - other.z) <= phase.reach * 0.5;
+        /** The plan compares scaled coordinates. Never claim a pair that its rounding could miss. */
+        private boolean within(Body other, double blocks) {
+            double limit = blocks - 0x1.0p-20;
+            return Math.abs(x - other.x) <= limit && Math.abs(z - other.z) <= limit;
         }
 
         private boolean sharesPartner(Body other) {
-            return partner != null && (partner == other.partner || partner.local(other))
-                    || other.partner != null && other.partner.local(this);
+            return partner != null && (partner == other || partner == other.partner) || other.partner == this
+                    || mate == other || other.mate == this;
         }
 
         private boolean near(Body other) {
-            return Math.abs(x - other.x) <= phase.reach && Math.abs(z - other.z) <= phase.reach;
+            return within(other, phase.reach);
         }
     }
 }

@@ -76,38 +76,55 @@ abstract class CrowdPlayerLookMixin {
 abstract class CrowdVillagerBehaviorEffectsMixin {
     @WrapMethod(method = "tryStart")
     private boolean fabrolia$startPairBehavior(ServerLevel level, LivingEntity body, long timestamp, Operation<Boolean> original) {
-        return fabrolia$needsPartnerStop(body)
-                ? CrowdPhase.callOnCoordinator(() -> original.call(level, body, timestamp))
-                : original.call(level, body, timestamp);
+        Villager partner = fabrolia$partner(body);
+        if (partner == null) return original.call(level, body, timestamp);
+        if (!CrowdPhase.beginPair((Villager) body, partner, fabrolia$breeds())) {
+            return CrowdPhase.callOnCoordinator(() -> original.call(level, body, timestamp));
+        }
+        try {
+            return original.call(level, body, timestamp);
+        } finally {
+            CrowdPhase.endPair();
+        }
     }
 
     @WrapMethod(method = "tickOrStop")
     private void fabrolia$tickPairBehavior(ServerLevel level, LivingEntity body, long timestamp, Operation<Void> original) {
-        Class<?> type = getClass();
-        if (type == TradeWithVillager.class && CrowdPhase.active() && !CrowdPhase.inExclusive()
-                && body instanceof Villager source) {
-            var partner = source.getBrain().getMemory(MemoryModuleType.INTERACTION_TARGET).orElse(null);
-            if (partner instanceof Villager target) {
-                CrowdPhase.runTradeTick(source, target, timestamp, () -> original.call(level, body, timestamp));
-                return;
-            }
-        } else if (fabrolia$needsPartnerStop(body)) {
+        Villager partner = fabrolia$partner(body);
+        if (partner == null) {
+            original.call(level, body, timestamp);
+        } else if (fabrolia$givesBirth(timestamp) || !CrowdPhase.beginPair((Villager) body, partner, fabrolia$breeds())) {
             CrowdPhase.runOnCoordinator(() -> original.call(level, body, timestamp));
-            return;
+        } else {
+            try {
+                original.call(level, body, timestamp);
+            } finally {
+                CrowdPhase.endPair();
+            }
         }
-        original.call(level, body, timestamp);
+    }
+
+    /** The villager whose brain, gossip or food this behavior can change now, or null. */
+    @Unique
+    private Villager fabrolia$partner(LivingEntity body) {
+        Class<?> type = getClass();
+        if (type != VillagerMakeLove.class && type != TradeWithVillager.class) return null;
+        if (!CrowdPhase.active() || CrowdPhase.inExclusive() || !(body instanceof Villager)) return null;
+        Entity partner = fabrolia$breeds()
+                ? body.getBrain().getMemory(MemoryModuleType.BREED_TARGET).orElse(null)
+                : body.getBrain().getMemory(MemoryModuleType.INTERACTION_TARGET).orElse(null);
+        return partner instanceof Villager villager ? villager : null;
     }
 
     @Unique
-    private boolean fabrolia$needsPartnerStop(LivingEntity body) {
-        Class<?> type = getClass();
-        if (type != VillagerMakeLove.class && type != TradeWithVillager.class) return false;
-        if (!CrowdPhase.active() || CrowdPhase.inExclusive()) return false;
-        // Birth can consume food, change both ages and acquire a bed in the same turn.
-        if (type == VillagerMakeLove.class) return body.getBrain().hasMemoryValue(MemoryModuleType.BREED_TARGET);
-        LivingEntity partner = body.getBrain().getMemory(MemoryModuleType.INTERACTION_TARGET).orElse(null);
-        // A local pair already has exclusive access to both brains and to shared partners.
-        return partner instanceof Villager other && !CrowdPhase.contactIsOrdered(body, other);
+    private boolean fabrolia$breeds() {
+        return (Object) this instanceof VillagerMakeLove;
+    }
+
+    /** Birth consumes food, changes both ages, takes a bed and adds a child in one turn. */
+    @Unique
+    private boolean fabrolia$givesBirth(long timestamp) {
+        return (Object) this instanceof CrowdBirthAccessor love && timestamp >= love.fabrolia$birthTimestamp();
     }
 }
 
@@ -158,11 +175,21 @@ abstract class CrowdVillagerCompetitorEffectsMixin {
     private static boolean fabrolia$chooseJobWinner(BehaviorBuilder.Instance<Villager> instance,
             MemoryAccessor<IdF.Mu, GlobalPos> site, MemoryAccessor<IdF.Mu, List<LivingEntity>> nearest,
             ServerLevel level, Villager body, long timestamp, Operation<Boolean> original) {
-        if (CrowdPhase.active() && !CrowdPhase.inExclusive() && !instance.get(nearest).isEmpty()) {
+        // Every employed villager gets here each tick. Only a shared job site has a loser to dismiss.
+        if (CrowdPhase.active() && !CrowdPhase.inExclusive() && fabrolia$hasRival(body, instance.get(site), instance.get(nearest))) {
             return CrowdPhase.callOnCoordinator(() -> body.getBrain().isMemoryValue(MemoryModuleType.JOB_SITE, instance.get(site))
                     && original.call(instance, site, nearest, level, body, timestamp));
         }
         return original.call(instance, site, nearest, level, body, timestamp);
+    }
+
+    @Unique
+    private static boolean fabrolia$hasRival(Villager body, GlobalPos site, List<LivingEntity> nearest) {
+        for (LivingEntity other : nearest) {
+            if (other != body && other instanceof Villager villager
+                    && villager.getBrain().isMemoryValue(MemoryModuleType.JOB_SITE, site)) return true;
+        }
+        return false;
     }
 }
 

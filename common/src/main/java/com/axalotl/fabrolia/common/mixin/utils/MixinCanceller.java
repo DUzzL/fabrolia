@@ -1,8 +1,11 @@
 package com.axalotl.fabrolia.common.mixin.utils;
 
 import com.axalotl.fabrolia.common.parallelised.utils.PathSearchCompatibility;
+import com.axalotl.fabrolia.common.regions.TrackerSendRules;
 import com.axalotl.fabrolia.common.regions.crowd.CrowdGameEventLevel;
 import com.axalotl.fabrolia.common.regions.crowd.CrowdPhase;
+import com.axalotl.fabrolia.common.regions.crowd.CrowdSectionMoves;
+import com.axalotl.fabrolia.common.utils.BrainCompatibility;
 import com.axalotl.fabrolia.common.utils.ProximityRosterTransform;
 import com.axalotl.fabrolia.common.utils.SelectorAbsence;
 
@@ -44,8 +47,11 @@ public class MixinCanceller implements com.bawnorton.mixinsquared.api.MixinCance
             ProximityRosterTransform.observeTargets(targetClassNames, mixinClassName);
             SelectorAbsence.Hooks.observeTargets(targetClassNames, mixinClassName);
             PathSearchCompatibility.observeTargets(targetClassNames, mixinClassName);
+            BrainCompatibility.observeTargets(targetClassNames, mixinClassName);
             CrowdGameEventLevel.ListenerSections.observeTargets(targetClassNames, mixinClassName);
             CrowdPhase.PairRules.observeTargets(targetClassNames, mixinClassName);
+            CrowdSectionMoves.Hooks.observeTargets(targetClassNames, mixinClassName);
+            TrackerSendRules.observeTargets(targetClassNames, mixinClassName);
         }
         return cancel;
     }
@@ -154,6 +160,10 @@ public class MixinCanceller implements com.bawnorton.mixinsquared.api.MixinCance
             // error at best and silent duplicate state at worst.
             case "net.caffeinemc.mods.lithium.mixin.util.entity_movement_tracking.EntitySectionMixin":
 
+            // Fabrolia's iterator() already walks allInstances directly. With this redirect in
+            // EntitySection.getEntities, CrowdSpatialTransform cannot verify the query.
+            case "net.caffeinemc.mods.lithium.mixin.alloc.entity_iteration.EntitySectionMixin":
+
             // Fabrolia installs the concurrent type index at constructor return.
             // Lithium's earlier byClass copy would be allocated and discarded.
             case "net.caffeinemc.mods.lithium.mixin.collections.entity_by_type.ClassInstanceMultiMapMixin":
@@ -189,7 +199,8 @@ public class MixinCanceller implements com.bawnorton.mixinsquared.api.MixinCance
                 mixinClassName.endsWith("com.axalotl.fabrolia.common.mixin.lithium.FabroliaLithiumInBlockStateMixin") ||
                 mixinClassName.endsWith("com.axalotl.fabrolia.common.mixin.lithium.FabroliaLithiumPoiStorageMixin") ||
                 mixinClassName.endsWith("com.axalotl.fabrolia.common.mixin.lithium.FabroliaLithiumPoiSectionSnapshotMixin") ||
-                mixinClassName.endsWith("com.axalotl.fabrolia.common.mixin.lithium.FabroliaLithiumPoiTakeAtMixin")) {
+                mixinClassName.endsWith("com.axalotl.fabrolia.common.mixin.lithium.FabroliaLithiumPoiTakeAtMixin") ||
+                mixinClassName.endsWith("com.axalotl.fabrolia.common.mixin.lithium.FabroliaLithiumPushQueryMixin")) {
             return !LITHIUM;
         }
         if (mixinClassName.endsWith("com.axalotl.fabrolia.common.mixin.c2me.TheChunkSystemMixin") ||

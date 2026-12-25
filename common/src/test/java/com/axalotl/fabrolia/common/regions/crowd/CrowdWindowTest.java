@@ -80,7 +80,7 @@ class CrowdWindowTest {
     }
 
     @Test
-    void largerWindowsPrioritizeDepthAndKeepReadyTiesInFifoOrder() {
+    void largerWindowsStartWithTheLongestChainsAndKeepTiesInListOrder() {
         int[] x = new int[64];
         for (int node = 0; node < x.length; node++) x[node] = node * 8;
         x[61] = x[63] = x[1];
@@ -97,92 +97,33 @@ class CrowdWindowTest {
             window.drainAsCoordinator();
         }
 
-        List<Integer> expected = new ArrayList<>(List.of(1, 2, 61, 0));
+        // The carrier follows its own chain; an equally long one waits in the queue.
+        List<Integer> expected = new ArrayList<>(List.of(1, 61, 63, 2, 62, 0));
         for (int node = 3; node <= 60; node++) expected.add(node);
-        expected.addAll(List.of(62, 63));
         assertEquals(expected, order);
     }
 
     @Test
-    void nearbyReadyWorkCannotKeepBypassingTheFifoHead() {
-        CrowdWindow window = new CrowdWindow();
-        ContactPlan plan = nearbyRoots(64, true);
-
-        List<Integer> order = drain(window, plan);
-        assertEquals(List.of(0, 2, 3, 4, 1), order.subList(0, 5));
-        assertEquals(IntStream.range(5, plan.size()).boxed().toList(), order.subList(5, order.size()));
-    }
-
-    @Test
-    void invalidationKeepsBypassedNodesAndReopeningRestoresLocality() {
-        CrowdWindow window = new CrowdWindow();
-        ContactPlan plan = nearbyRoots(64, true);
-        List<Integer> order = new ArrayList<>();
-        window.open(plan, node -> {
-            order.add(node);
-            if (node == 4) window.invalidateOnCoordinator(node, () -> order.add(-1));
-        });
-        try (window) {
-            window.drainAsCoordinator();
-        }
-        assertEquals(List.of(0, 2, 3, 4, -1, 1), order.subList(0, 6));
-        assertEquals(IntStream.range(5, plan.size()).boxed().toList(), order.subList(6, order.size()));
-        assertEquals(List.of(0, 2, 3, 4, 1), drain(window, plan).subList(0, 5));
-    }
-
-    @Test
-    void prefersNearbyTopDepthRootsButNotTheirReadyLowerDepthSuccessors() {
-        ContactPlan plan = spatialPlan(64, true,
-                -0.5, -0.5, -0.5, 80, 5.5, 5.5,
-                -0.5, -0.5, -0.5, 80, 5.5, 5.5);
-
-        List<Integer> expected = new ArrayList<>(List.of(0, 2, 1));
-        IntStream.range(6, plan.size()).forEach(expected::add);
-        expected.addAll(List.of(3, 5, 4));
-        assertEquals(expected, drain(new CrowdWindow(), plan));
-    }
-
-    @Test
-    void doesNotLookPastTheBoundedReadyPrefixForNearbyWork() {
-        ContactPlan plan = spatialPlan(64, true,
-                -0.5, -0.5, 32, 80, 64, 80, 96, 80, 128, 80, 160, 80, 192, 80, 224, 80, 256, 80, 5.5, 5.5);
-        assertEquals(IntStream.range(0, plan.size()).boxed().toList(), drain(new CrowdWindow(), plan));
-    }
-
-    @Test
-    void keepsFifoForCellOnlySmallAndReadyScarcePlans() {
+    void smallWindowsKeepReleaseOrder() {
         ContactPlan narrow = new ContactPlan();
-        narrow.reset(66);
+        narrow.reset(63);
         // Three equal-depth independent chains, each publishing only one more body.
-        for (int node = 0; node < narrow.size(); node++) {
-            narrow.nodeAt(node, switch (node % 3) {
-                case 0 -> -0.5;
-                case 1 -> 80.0;
-                default -> 5.5;
-            }, -0.5);
-        }
+        for (int node = 0; node < narrow.size(); node++) narrow.nodeAt(node, 100.0 * (node % 3), -0.5);
         narrow.seal();
-
-        CrowdWindow window = new CrowdWindow();
-        for (ContactPlan plan : List.of(nearbyRoots(64, false), nearbyRoots(63, true), narrow)) {
-            assertEquals(IntStream.range(0, plan.size()).boxed().toList(), drain(window, plan));
-        }
+        assertEquals(IntStream.range(0, narrow.size()).boxed().toList(), drain(new CrowdWindow(), narrow));
     }
 
     @Test
-    void aYieldingHelperDoesNotPassItsLocalityToTheCoordinator() throws Exception {
-        CrowdWindow window = new CrowdWindow();
-        ContactPlan plan = nearbyRoots(64, true);
-        List<Integer> order = new ArrayList<>();
-        long generation = window.open(plan, order::add);
-        try (window) {
-            start(() -> window.helpUntilClosed(generation, () -> !order.isEmpty())).finish();
-            assertEquals(List.of(0), order);
-            window.drainAsCoordinator();
+    void aCarrierLeavesItsChainForMuchLongerOnes() {
+        // One short chain of 16 beside independent chains of 24.
+        int[] x = new int[16 + 24 * 4];
+        for (int node = 0; node < x.length; node++) x[node] = node < 16 ? 0 : 100 * (1 + (node - 16) % 4);
+        List<Integer> order = drain(new CrowdWindow(), plan(x));
+        assertEquals(IntStream.range(0, x.length).boxed().toList(), order.stream().sorted().toList());
+        int started = order.indexOf(0);
+        for (int chain = 0; chain < 4; chain++) {
+            assertTrue(order.indexOf(16 + chain) < started, "the short chain started before a longer one");
         }
-        // The coordinator starts at 1, not at the nearby candidate for the helper's node 0.
-        assertEquals(List.of(0, 1, 2), order.subList(0, 3));
-        assertEquals(IntStream.range(0, plan.size()).boxed().toList(), order.stream().sorted().toList());
     }
 
     @Test
@@ -829,26 +770,6 @@ class CrowdWindowTest {
 
     private static ContactPlan plan(int... x) {
         return build(new ContactPlan(), x, new int[x.length]);
-    }
-
-    private static ContactPlan nearbyRoots(int size, boolean positions) {
-        // Node 1 is far in Z alone; 2 through 5 form a run of nearby non-contacting roots.
-        return spatialPlan(size, positions,
-                -0.5, -0.5, -0.5, 80, 5.5, 5.5, 11.5, -0.5, 17.5, 5.5, 23.5, -0.5);
-    }
-
-    private static ContactPlan spatialPlan(int size, boolean positions, double... xz) {
-        ContactPlan plan = new ContactPlan();
-        plan.reset(size);
-        for (int node = 0; node < size; node++) {
-            double x = node < xz.length / 2 ? xz[2 * node] : 128.0 + 32.0 * node;
-            double z = node < xz.length / 2 ? xz[2 * node + 1] : -128.0;
-            if (positions) plan.nodeAt(node, x, z);
-            else plan.node(node, (int) Math.floor(x / ContactPlan.CELL_BLOCKS),
-                    (int) Math.floor(z / ContactPlan.CELL_BLOCKS));
-        }
-        plan.seal();
-        return plan;
     }
 
     private static List<Integer> drain(CrowdWindow window, ContactPlan plan) {

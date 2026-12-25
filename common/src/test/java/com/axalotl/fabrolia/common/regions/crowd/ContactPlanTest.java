@@ -57,7 +57,7 @@ class ContactPlanTest {
     }
 
     @Test
-    void extraWritersOrderBothSidesOfEveryLocalAndRemotePartner() {
+    void writersOfOnePartnerFollowListOrderAroundItsOwnTurn() {
         var random = new Random(43031);
         var plan = new ContactPlan();
         for (int round = 0; round < 32; round++) {
@@ -94,10 +94,7 @@ class ContactPlanTest {
                 }
                 assertEquals(depth, plan.reverseDepth(i));
                 for (int j = i + 1; j < n; j++) {
-                    if (targets[i] == targets[j]
-                            || inRange(x, z, i, j, 4)
-                            || inRange(x, z, i, targets[j], 2)
-                            || inRange(x, z, j, targets[i], 2)) {
+                    if (targets[i] == targets[j] || targets[i] == j || targets[j] == i || inRange(x, z, i, j, 4)) {
                         assertTrue(reachable[i].get(j), "unordered writers: " + i + " and " + j);
                     }
                 }
@@ -133,26 +130,10 @@ class ContactPlanTest {
     }
 
     @Test
-    void remoteWriterOnOneSideCannotRaceAnUnrelatedWriterOnTheOther() {
+    void aRemoteWriterDoesNotWaitForBystandersOfItsPartner() {
         var plan = new ContactPlan();
         plan.reset(64);
-        plan.nodeAt(0, -3, 0);
-        plan.nodeAt(1, 2, 0);
-        plan.nodeAt(2, 0, 0);
-        for (int i = 3; i < 64; i++) plan.nodeAt(i, 100 * i, 0);
-        plan.partner(0, 2);
-        plan.seal();
-        assertEquals(1, plan.pending(1), "0 and 1 are five blocks apart, but both can change 2");
-        assertEquals(3, plan.criticalPathLength());
-        assertEquals(0, plan.pending(3), "unrelated work should remain independent");
-    }
-
-    @Test
-    void remoteTradesOrderRealWritersButNotBystandersInFringeCells() {
-        var plan = new ContactPlan();
-        plan.reset(64);
-        // No local writer between 0 and 2: both write 4. Body 1 occupies an adjacent
-        // cell but cannot write 4. Body 3 can, and must see both previous trades.
+        // 1 and 3 stand beside the target 4 without writing to it.
         double[] x = {50, 3, 100, 2, 0, 150, -2};
         for (int i = 0; i < 64; i++) plan.nodeAt(i, i < x.length ? x[i] : i * 80, 0);
         plan.partner(0, 4);
@@ -160,53 +141,119 @@ class ContactPlanTest {
         plan.partner(5, 4);
         plan.seal();
         assertEquals(0, plan.pending(1));
-        assertEquals(1, plan.pending(2));
-        assertEquals(6, plan.criticalPathLength());
-    }
-
-    @Test
-    void lateLocalWriterConnectsSuccessiveRemoteTradesAcrossAnInterveningLocalTurn() {
-        var plan = new ContactPlan();
-        plan.reset(64);
-        for (int i = 0; i < 64; i++) plan.nodeAt(i, i == 1 ? 0 : i == 3 ? 1 : 500 + 20 * i, 0);
-        plan.partner(0, 3);
-        plan.partner(2, 3);
-        plan.seal();
+        assertEquals(1, plan.pending(2), "the previous writer of the same target");
+        assertEquals(1, plan.pending(3), "only its neighbour 1");
+        assertEquals(2, plan.pending(4), "its neighbour 3, which follows 1, and its last earlier writer");
+        assertEquals(1, plan.pending(5));
         assertEquals(4, plan.criticalPathLength());
-        for (int i = 1; i < 4; i++) assertTrue(plan.pending(i) > 0);
     }
 
     @Test
-    void denselySharedTargetCannotExhaustTheNormalEdgeBudget() {
+    void aHubOrdersEverythingInItsRadiusAndNothingElseWithEachOther() {
+        var random = new Random(5501);
         var plan = new ContactPlan();
-        plan.reset(256);
-        int node = 0;
-        int writers = 221;
-        for (; node < writers; node++) plan.nodeAt(node, 1, 1);
-        for (int x = -4; x <= 4; x += 2) {
-            for (int z = -4; z <= 4; z += 2) plan.nodeAt(node++, x + 1, z + 1);
+        for (int round = 0; round < 40; round++) {
+            int n = 64 + random.nextInt(200);
+            double spread = round % 2 == 0 ? 60 : 6000;
+            double[] x = new double[n], z = new double[n];
+            plan.reset(n);
+            for (int i = 0; i < n; i++) {
+                x[i] = random.nextDouble() * spread - spread / 2;
+                z[i] = random.nextDouble() * spread - spread / 2;
+                plan.nodeAt(i, x[i], z[i]);
+            }
+            int first = random.nextInt(n), second = random.nextInt(n);
+            double radius = 4 + random.nextDouble() * 9;
+            plan.hub(first, radius);
+            plan.hub(second, radius);
+            plan.seal();
+            BitSet[] reachable = new BitSet[n];
+            for (int i = n - 1; i >= 0; i--) {
+                reachable[i] = new BitSet(n);
+                for (int edge = plan.edgeEnd(i) - 1; edge >= plan.edgeStart(i); edge--) {
+                    int to = plan.successor(edge);
+                    reachable[i].set(to);
+                    reachable[i].or(reachable[to]);
+                    assertTrue(inRange(x, z, i, to, 4) || i == first || i == second || to == first || to == second);
+                }
+                for (int j = i + 1; j < n; j++) {
+                    boolean related = (i == first || i == second || j == first || j == second) && inRange(x, z, i, j, radius);
+                    if (related) assertTrue(reachable[i].get(j), "unordered with a hub: " + i + " and " + j);
+                }
+            }
         }
-        int remoteStart = node;
-        for (int x = -2; x <= 2; x += 2) {
-            for (int z = -2; z <= 2; z += 2) plan.nodeAt(node++, x + 101, z + 101);
-        }
-        // Ten later targets per writer exceed the linear indexing budget. The
-        // conservative graph has 25 local and 9 partner cells and must grow.
-        plan.nodeAt(node++, 101, 101);
-        for (int i = 0; i < writers; i++) plan.partner(i, remoteStart + 4);
-        plan.seal();
+    }
 
-        // Neither the normal chain nor the nine remote successors may be lost on growth.
-        int[] visits = new int[node];
-        try (var window = new CrowdWindow()) {
-            window.open(plan, i -> {
-                if (i > 0 && i < writers) assertEquals(1, visits[i - 1]);
-                if (i >= remoteStart) assertEquals(1, visits[writers - 1]);
-                visits[i]++;
-            });
-            window.drainAsCoordinator();
+    @Test
+    void resourcesAndLinksOrderEveryCompetitorAndNobodyElse() {
+        var random = new Random(90125);
+        var plan = new ContactPlan();
+        for (int round = 0; round < 40; round++) {
+            int n = 64 + random.nextInt(200);
+            double spread = round % 2 == 0 ? 40 : 4000; // Direct cell indexing, then hashing.
+            double[] x = new double[n], z = new double[n];
+            plan.reset(n);
+            for (int i = 0; i < n; i++) {
+                x[i] = random.nextDouble() * spread - spread / 2;
+                z[i] = random.nextDouble() * spread - spread / 2;
+                plan.nodeAt(i, x[i], z[i]);
+            }
+            int items = random.nextInt(20);
+            double[] itemX = new double[items], itemZ = new double[items], radius = new double[items];
+            for (int r = 0; r < items; r++) {
+                int near = random.nextInt(n);
+                itemX[r] = x[near] + random.nextDouble() * 6 - 3;
+                itemZ[r] = z[near] + random.nextDouble() * 6 - 3;
+                radius[r] = random.nextDouble() * 5;
+                plan.resource(itemX[r], itemZ[r], radius[r]);
+            }
+            int a = random.nextInt(n), b = (a + 1 + random.nextInt(n - 1)) % n;
+            plan.link(a, b);
+            plan.seal();
+
+            BitSet[] expected = new BitSet[n], actual = new BitSet[n];
+            for (int i = n - 1; i >= 0; i--) {
+                expected[i] = new BitSet(n);
+                actual[i] = new BitSet(n);
+                for (int j = i + 1; j < n; j++) {
+                    boolean related = inRange(x, z, i, j, 4) || i == Math.min(a, b) && j == Math.max(a, b);
+                    for (int r = 0; r < items && !related; r++) {
+                        related = Math.abs(x[i] - itemX[r]) <= radius[r] && Math.abs(z[i] - itemZ[r]) <= radius[r]
+                                && Math.abs(x[j] - itemX[r]) <= radius[r] && Math.abs(z[j] - itemZ[r]) <= radius[r];
+                    }
+                    if (!related) continue;
+                    expected[i].set(j);
+                    expected[i].or(expected[j]);
+                }
+                for (int edge = plan.edgeEnd(i) - 1; edge >= plan.edgeStart(i); edge--) {
+                    actual[i].set(plan.successor(edge));
+                    actual[i].or(actual[plan.successor(edge)]);
+                }
+                BitSet missing = (BitSet) expected[i].clone();
+                missing.andNot(actual[i]);
+                assertTrue(missing.isEmpty(), "unordered competitors of " + i + ": " + missing);
+            }
         }
-        for (int count : visits) assertEquals(1, count);
+        plan.reset(64);
+        for (int i = 0; i < 64; i++) plan.nodeAt(i, i * 10, 0);
+        plan.resource(5, 0, 5);
+        plan.resource(1e12, -1e12, 5);
+        plan.seal();
+        assertEquals(1, plan.edgeCount(), "only the two bodies beside the item");
+        assertEquals(1, plan.pending(1));
+    }
+
+    @Test
+    void aTargetSharedByTheWholeCrowdIsOneChain() {
+        for (int target : new int[]{0, 100, 255}) {
+            var plan = new ContactPlan();
+            plan.reset(256);
+            for (int i = 0; i < 256; i++) plan.nodeAt(i, 10 * i, 0);
+            for (int i = 0; i < 256; i++) if (i != target) plan.partner(i, target);
+            plan.seal();
+            assertEquals(256, plan.criticalPathLength());
+            assertEquals(255, plan.edgeCount());
+        }
     }
 
     @Test
@@ -279,14 +326,14 @@ class ContactPlanTest {
         ContactPlan plan = new ContactPlan();
         plan.reset(64);
         plan.nodeAt(0, 0.25, 0.0);
-        for (int node = 1; node <= 5; node++) plan.nodeAt(node, 5.75, 0.0);
-        plan.nodeAt(6, 4.25, 0.0);
-        for (int node = 7; node < 64; node++) plan.nodeAt(node, 8.0 * node, 0.0);
+        for (int node = 1; node <= 17; node++) plan.nodeAt(node, 5.75, 0.0);
+        plan.nodeAt(18, 4.25, 0.0);
+        for (int node = 19; node < 64; node++) plan.nodeAt(node, 8.0 * node, 0.0);
         plan.seal();
 
-        // Four misses are skipped; the fifth entry retains a chain to the real contact at node 6.
-        assertEquals(5, plan.successor(plan.edgeEnd(0) - 1));
-        assertEquals(6, plan.successor(plan.edgeEnd(5) - 1));
+        // Sixteen misses are skipped; the next entry retains a chain to the real contact at node 18.
+        assertEquals(17, plan.successor(plan.edgeEnd(0) - 1));
+        assertEquals(18, plan.successor(plan.edgeEnd(17) - 1));
     }
 
     private static void addExact(ContactPlan plan, int node, double x, double z, boolean swapAxes) {

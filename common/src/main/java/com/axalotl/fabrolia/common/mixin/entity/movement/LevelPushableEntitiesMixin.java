@@ -1,6 +1,7 @@
 package com.axalotl.fabrolia.common.mixin.entity.movement;
 
 import com.axalotl.fabrolia.common.parallelised.utils.FabroliaPushableEntityQuery;
+import com.axalotl.fabrolia.common.regions.crowd.CrowdPhase;
 
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
@@ -34,6 +35,8 @@ public abstract class LevelPushableEntitiesMixin {
             Level level, Entity pusher, AABB boundingBox, Predicate<? super Entity> selector,
             Operation<List<Entity>> original) {
         if (level instanceof FabroliaPushableEntityQuery indexed) {
+            // The plain query knows the crowd's section masks and its unfinished crossings.
+            if (CrowdPhase.active()) return level.getEntities(pusher, boundingBox, selector);
             List<Entity> candidates =
                     indexed.fabrolia$getPushableEntitiesOrNull(pusher, boundingBox, selector);
             if (candidates != null) return candidates;

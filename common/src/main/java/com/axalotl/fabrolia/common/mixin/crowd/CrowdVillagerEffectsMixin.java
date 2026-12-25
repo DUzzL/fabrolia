@@ -12,13 +12,8 @@ import org.spongepowered.asm.mixin.Mixin;
 abstract class CrowdVillagerEffectsMixin {
     @WrapMethod(method = "gossip")
     private void fabrolia$gossip(ServerLevel level, Villager other, long timestamp, Operation<Void> original) {
-        Villager self = (Villager) (Object) this;
-        if (CrowdPhase.active() && !CrowdPhase.inExclusive() && !CrowdPhase.contactIsOrdered(self, other)
-                && !CrowdPhase.gossipReturnsEarly(self, other, timestamp)) {
-            CrowdPhase.runOnCoordinator(() -> original.call(level, other, timestamp));
-        } else {
-            original.call(level, other, timestamp);
-        }
+        if (CrowdPhase.ownsPair(other)) original.call(level, other, timestamp);
+        else CrowdPhase.runOnCoordinator(() -> original.call(level, other, timestamp));
     }
 
     @WrapMethod(method = "die")

@@ -1,6 +1,7 @@
 package com.axalotl.fabrolia.common.mixin.server;
 
 import com.axalotl.fabrolia.common.parallelised.utils.FabroliaTrackingDirtyFlag;
+import com.axalotl.fabrolia.common.regions.crowd.CrowdSectionMoves;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
@@ -23,7 +24,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
 @Mixin(PersistentEntitySectionManager.Callback.class)
 public abstract class PersistentEntitySectionManagerCallbackMixin implements
         com.axalotl.fabrolia.common.parallelised.utils.PearlSectionMembershipAccess,
-        com.axalotl.fabrolia.common.regions.EntityResidencyAccess {
+        com.axalotl.fabrolia.common.regions.EntityResidencyAccess,
+        CrowdSectionMoves.Residency {
 
     @Final
     @Shadow
@@ -66,6 +68,37 @@ public abstract class PersistentEntitySectionManagerCallbackMixin implements
     @Override
     public boolean fabrolia$removalStarted() {
         return this.fabrolia$onRemoveFired.get();
+    }
+
+    @Override
+    public EntitySectionStorage<?> fabrolia$moveStorage() {
+        return this.fabrolia$onRemoveFired.get() || this.fabrolia$pendingRemoval
+                ? null : this.fabrolia$outerManager.sectionStorage;
+    }
+
+    @Override
+    public long fabrolia$sectionKey() {
+        return this.currentSectionKey;
+    }
+
+    @Override
+    public EntitySection<?> fabrolia$section() {
+        return this.currentSection;
+    }
+
+    @WrapOperation(method = "onMove", at = @At(value = "INVOKE", target = "Lnet/minecraft/world/level/entity/EntitySection;remove(Lnet/minecraft/world/level/entity/EntityAccess;)Z"))
+    private boolean fabrolia$logDeparture(EntitySection<EntityAccess> section, EntityAccess entity,
+                                          Operation<Boolean> original) {
+        CrowdSectionMoves.departing(entity);
+        return original.call(section, entity);
+    }
+
+    // Ends the logged crossing before updateStatus, whose listeners may query entities.
+    @WrapOperation(method = "onMove", at = @At(value = "INVOKE", target = "Lnet/minecraft/world/level/entity/EntitySection;add(Lnet/minecraft/world/level/entity/EntityAccess;)V"))
+    private void fabrolia$logArrival(EntitySection<EntityAccess> section, EntityAccess entity,
+                                     Operation<Void> original) {
+        original.call(section, entity);
+        CrowdSectionMoves.arrived(entity);
     }
 
     @Override

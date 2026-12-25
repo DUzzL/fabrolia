@@ -1,6 +1,7 @@
 package com.axalotl.fabrolia.common.mixin.lithium;
 
 import com.axalotl.fabrolia.common.parallelised.utils.LithiumGroupSnapshotCache;
+import com.axalotl.fabrolia.common.regions.crowd.CrowdSectionMoves;
 import net.caffeinemc.mods.lithium.common.entity.EntityClassGroup;
 import net.caffeinemc.mods.lithium.common.world.chunk.ClassGroupFilterableList;
 import net.minecraft.util.ClassInstanceMultiMap;
@@ -19,7 +20,7 @@ import java.util.List;
 
 @Mixin(value = ClassInstanceMultiMap.class, priority = 1500)
 public abstract class FabroliaLithiumClassGroupFilterableListMixin<T> extends AbstractCollection<T>
-        implements ClassGroupFilterableList<T> {
+        implements ClassGroupFilterableList<T>, CrowdSectionMoves.Buckets {
 
     @Shadow
     @Final
@@ -42,6 +43,11 @@ public abstract class FabroliaLithiumClassGroupFilterableListMixin<T> extends Ab
     public Collection<T> lithium$getAllOfGroupType(EntityClassGroup group) {
         if (!fabrolia$applicable()) return java.util.Collections.emptyList();
         return this.fabrolia$groups.getOrCreate(group, this, this.allInstances);
+    }
+
+    @Override
+    public void fabrolia$reordered() {
+        this.fabrolia$groups.afterReorder(this.allInstances);
     }
 
     @Inject(method = "add", at = @At("RETURN"))

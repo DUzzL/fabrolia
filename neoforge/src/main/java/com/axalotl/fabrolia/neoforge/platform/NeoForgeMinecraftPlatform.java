@@ -13,7 +13,13 @@ import net.minecraft.server.permissions.PermissionLevel;
 import net.minecraft.world.entity.projectile.throwableitemprojectile.ThrownEnderpearl;
 import net.minecraft.world.phys.HitResult;
 import net.minecraft.world.phys.Vec3;
+import net.neoforged.bus.EventBus;
+import net.neoforged.bus.ListenerList;
+import net.neoforged.bus.api.Event;
+import net.neoforged.neoforge.common.NeoForge;
 import net.neoforged.neoforge.event.EventHooks;
+import net.neoforged.neoforge.event.VanillaGameEvent;
+import net.neoforged.neoforge.event.entity.EntityEvent;
 import net.neoforged.neoforge.event.entity.EntityTeleportEvent;
 import net.neoforged.neoforge.network.payload.AuxiliaryLightDataPayload;
 import net.neoforged.neoforge.server.permission.PermissionAPI;
@@ -83,6 +89,36 @@ public class NeoForgeMinecraftPlatform implements MinecraftPlatform {
                     + (Long.BYTES + 1L) * entries; // packed BlockPos and light byte
         }
         return 0;
+    }
+
+    /** The bus's own lists, resolved once; they follow later registrations. Null if unreadable. */
+    private static final class Listeners {
+        static final ListenerList ENTERING_SECTION = resolve(EntityEvent.EnteringSection.class);
+        static final ListenerList GAME_EVENT = resolve(VanillaGameEvent.class);
+
+        private static ListenerList resolve(Class<? extends Event> event) {
+            try {
+                var lookup = EventBus.class.getDeclaredMethod("getListenerList", Class.class);
+                lookup.setAccessible(true);
+                return (ListenerList) lookup.invoke(NeoForge.EVENT_BUS, event);
+            } catch (ReflectiveOperationException | RuntimeException | LinkageError unreadable) {
+                return null;
+            }
+        }
+
+        static boolean present(ListenerList listeners) {
+            return listeners == null || listeners.getListeners().length != 0;
+        }
+    }
+
+    @Override
+    public boolean hasSectionListeners() {
+        return Listeners.present(Listeners.ENTERING_SECTION);
+    }
+
+    @Override
+    public boolean hasGameEventListeners() {
+        return Listeners.present(Listeners.GAME_EVENT);
     }
 
     @Override

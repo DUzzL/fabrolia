@@ -13,6 +13,7 @@ import java.util.Spliterator;
 import java.util.concurrent.locks.StampedLock;
 import java.util.function.Consumer;
 import java.util.function.Predicate;
+import java.util.function.ToLongFunction;
 
 /**
  * High-performance concurrent {@link java.util.List} backed by a flat array
@@ -299,6 +300,42 @@ public final class ConcurrentList<E> extends AbstractList<E> {
         } finally {
             lock.unlockWrite(stamp);
         }
+    }
+
+    /**
+     * Puts the elements with a non-negative key into key order among the positions they occupy.
+     * One write: an iteration sees the order before or after it, never a missing or repeated
+     * element. Leaves an ordered list untouched. {@code key} must not access this list.
+     *
+     * @return whether anything moved
+     */
+    public boolean sortByKey(ToLongFunction<? super E> key) {
+        boolean moved = false;
+        long stamp = lock.writeLock();
+        try {
+            Object[] a = array;
+            for (int i = 0, s = size; i < s; i++) {
+                Object element = a[i];
+                @SuppressWarnings("unchecked") long own = key.applyAsLong((E) element);
+                if (own < 0) continue;
+                int hole = i;
+                for (int j = i - 1; j >= 0; j--) {
+                    @SuppressWarnings("unchecked") long other = key.applyAsLong((E) a[j]);
+                    if (other < 0) continue;
+                    if (other <= own) break;
+                    iterationSnapshot = null;
+                    a[hole] = a[j];
+                    hole = j;
+                }
+                if (hole != i) {
+                    a[hole] = element;
+                    moved = true;
+                }
+            }
+        } finally {
+            lock.unlockWrite(stamp);
+        }
+        return moved;
     }
 
     @Override

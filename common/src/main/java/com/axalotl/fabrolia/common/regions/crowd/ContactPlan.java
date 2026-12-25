@@ -11,7 +11,8 @@ public final class ContactPlan {
     private static final double CELLS_PER_BLOCK = (1.0 - 0x1.0p-20) / CELL_BLOCKS;
     static final int PRIORITY_MIN_NODES = 64;
     static final int RETAINED_NODES = 4096;
-    private static final int MAX_CONTACT_PROBES = 4;
+    private static final int MAX_CONTACT_PROBES = 16;
+    static final double MAX_RADIUS = 16.0;
 
     private final int radius;
     private final int reach;
@@ -28,9 +29,12 @@ public final class ContactPlan {
     private boolean hasPositions;
     private boolean cellOnlyNodes;
     private int partners;
+    private int resources;
+    private int hubs;
+    private boolean linked;
     private boolean sealed;
 
-    /** Uses a two-cell radius so that write footprints of contact neighbours cannot overlap. */
+    /** Cells half the reach wide: every pair in one cell is in contact, so a cell is a chain. */
     public ContactPlan() {
         this(2);
     }
@@ -72,6 +76,9 @@ public final class ContactPlan {
         hasPositions = false;
         cellOnlyNodes = false;
         partners = 0;
+        resources = 0;
+        hubs = 0;
+        linked = false;
         sealed = false;
     }
 
@@ -84,7 +91,7 @@ public final class ContactPlan {
 
     /** Supplies raw block coordinates. Pairs beyond {@code radius * CELL_BLOCKS} on either axis may be skipped. */
     public void nodeAt(int node, double x, double z) {
-        addNode(node, (int) Math.floor(x * CELLS_PER_BLOCK), (int) Math.floor(z * CELLS_PER_BLOCK));
+        addNode(node, cell(x), cell(z));
         data.x[node] = x;
         data.z[node] = z;
         hasPositions = true;
@@ -94,11 +101,7 @@ public final class ContactPlan {
         return hasPositions && !cellOnlyNodes;
     }
 
-    long cellKey(int node) {
-        return data.cells[node];
-    }
-
-    /** One additional live target per body, captured before any helper starts. */
+    /** One live target per body, captured before any helper starts. All bodies with one target follow list order. */
     void partner(int node, int target) {
         if (sealed || written != size || !hasPositions() || radius != 2 || size < PRIORITY_MIN_NODES
                 || node < 0 || node >= size || target < 0 || target >= size || node == target) {
@@ -108,6 +111,46 @@ public final class ContactPlan {
         if (data.partner[node] != 0) throw new IllegalStateException("Partner already declared for node " + node);
         data.partner[node] = target + 1;
         partners++;
+    }
+
+    /** Orders two nodes in list order wherever they stand. Both may already be related. */
+    void link(int a, int b) {
+        requireExtras();
+        if (a < 0 || a >= size || b < 0 || b >= size || a == b) throw new IllegalArgumentException("Invalid link");
+        prepareLinks();
+        data.addLink(Math.min(a, b), Math.max(a, b));
+    }
+
+    /**
+     * Keeps list order between all nodes that start within {@code radius} plan blocks of something
+     * they can compete for, such as an item on the ground.
+     */
+    void resource(double x, double z, double radius) {
+        requireExtras();
+        if (!(radius >= 0 && radius <= MAX_RADIUS)) throw new IllegalArgumentException("Invalid radius: " + radius);
+        data.addResource(resources++, x, z, radius);
+    }
+
+    /** Orders one node against everything that starts within {@code radius} plan blocks of it. */
+    void hub(int node, double radius) {
+        requireExtras();
+        if (node < 0 || node >= size || !(radius >= 0 && radius <= MAX_RADIUS)) {
+            throw new IllegalArgumentException("Invalid hub: " + node + ", " + radius);
+        }
+        data.addHub(hubs++, node, radius);
+    }
+
+    private void requireExtras() {
+        if (sealed || written != size || !hasPositions() || size < PRIORITY_MIN_NODES) {
+            throw new IllegalStateException("Extra orderings need a complete, positioned plan of at least "
+                    + PRIORITY_MIN_NODES + " nodes");
+        }
+    }
+
+    private void prepareLinks() {
+        if (linked) return;
+        linked = true;
+        data.clearLinks(size);
     }
 
     private void addNode(int node, int cellX, int cellZ) {
@@ -191,60 +234,93 @@ public final class ContactPlan {
         data.successors = data.neighbours;
     }
 
-    /**
-     * All local writers of a target are within two blocks of it and thus form an
-     * ordered chain in the four-block contact graph. Insert a remote writer between
-     * its two adjacent local writers, not between all actors in nine entire cells.
-     * Two remote writers with the same target also have to follow each other.
-     *
-     * The broad graph remains necessary: a pair can be competing for an external
-     * item, bed or job even when no third member of the window lies between them.
-     * Limit this additional search to linear work even for a packed trading hall.
-     */
-    private boolean indexPartners(int mask) {
-        data.prepareLinks(partners);
-        // nearest, nextInCell and depth are scratch until the reverse pass.
-        for (int i = 0; i < size; i++) {
-            int slot = data.nodeSlot[i];
-            data.nextInCell[i] = data.nearest[slot] - 1;
-            data.nearest[slot] = i + 1;
-        }
+    /** Chains each target with all bodies that declared it, in list order. */
+    private void linkPartners() {
+        // depth is scratch until the reverse pass: the last writer seen so far, plus one.
         Arrays.fill(data.depth, 0, size, 0);
-        int budget = 8 * size;
         for (int writer = 0; writer < size; writer++) {
             int target = data.partner[writer] - 1;
             if (target < 0) continue;
-            int before = data.depth[target] - 1;
+            int previous = data.depth[target] - 1;
             data.depth[target] = writer + 1;
-            int after = size;
-            long cell = data.cells[target];
-            int x = (int) (cell >> 32), z = (int) cell;
-            for (int dx = x == Integer.MIN_VALUE ? 0 : -1; dx <= (x == Integer.MAX_VALUE ? 0 : 1); dx++) {
-                for (int dz = z == Integer.MIN_VALUE ? 0 : -1; dz <= (z == Integer.MAX_VALUE ? 0 : 1); dz++) {
-                    int slot = slot(key(x + dx, z + dz), mask);
-                    for (int i = data.nearest[slot] - 1; i > before; i = data.nextInCell[i]) {
-                        if (--budget < 0) return false;
-                        if (i >= after || i == writer
-                                || Math.abs(data.x[target] - data.x[i]) > CELL_BLOCKS
-                                || Math.abs(data.z[target] - data.z[i]) > CELL_BLOCKS) continue;
-                        if (i < writer) before = i;
-                        else after = i;
+            if (previous < target && target < writer) {
+                if (previous >= 0) data.addLink(previous, target);
+                data.addLink(target, writer);
+            } else if (previous >= 0) {
+                data.addLink(previous, writer);
+            }
+        }
+        for (int target = 0; target < size; target++) {
+            int last = data.depth[target] - 1;
+            if (last >= 0 && last < target) data.addLink(last, target);
+        }
+    }
+
+    /** A cell is a chain, so its nearest earlier and later members order a hub against all of it. */
+    private void indexHubs(int mask) {
+        for (int h = 0; h < hubs; h++) {
+            int hub = data.hubNode[h];
+            double x = data.x[hub], z = data.z[hub], radius = data.hubRadius[h];
+            int x0 = Math.max(minCellX, cell(x - radius)), x1 = Math.min(maxCellX, cell(x + radius));
+            int z0 = Math.max(minCellZ, cell(z - radius)), z1 = Math.min(maxCellZ, cell(z + radius));
+            for (int cx = x0; cx <= x1; cx++) {
+                for (int cz = z0; cz <= z1; cz++) {
+                    int after = -1;
+                    int i = data.nearest[slot(key(cx, cz), mask)] - 1;
+                    for (; i > hub; i = data.nextInCell[i]) after = i;
+                    if (i == hub) i = data.nextInCell[i];
+                    if (after >= 0) data.addLink(hub, after);
+                    if (i >= 0) data.addLink(i, hub);
+                }
+            }
+        }
+    }
+
+    /** Chains the nodes around each declared resource. Nodes in other cells cannot reach it. */
+    private void indexResources(int mask) {
+        for (int r = 0; r < resources; r++) {
+            double x = data.resourceX[r], z = data.resourceZ[r], radius = data.resourceRadius[r];
+            // Clamping keeps a coordinate outside the crowd from walking an empty grid.
+            int x0 = Math.max(minCellX, cell(x - radius)), x1 = Math.min(maxCellX, cell(x + radius));
+            int z0 = Math.max(minCellZ, cell(z - radius)), z1 = Math.min(maxCellZ, cell(z + radius));
+            int found = 0;
+            for (int cx = x0; cx <= x1; cx++) {
+                for (int cz = z0; cz <= z1; cz++) {
+                    for (int i = data.nearest[slot(key(cx, cz), mask)] - 1; i >= 0; i = data.nextInCell[i]) {
+                        if (Math.abs(data.x[i] - x) <= radius && Math.abs(data.z[i] - z) <= radius) {
+                            data.neighbours[found++] = i; // Scratch until the first neighbourhood is cached.
+                        }
                     }
                 }
             }
-            if (before >= 0) data.addLink(before, writer);
-            if (after < size) data.addLink(writer, after);
+            if (found < 2) continue;
+            Arrays.sort(data.neighbours, 0, found);
+            for (int i = 1; i < found; i++) data.addLink(data.neighbours[i - 1], data.neighbours[i]);
         }
-        return true;
+    }
+
+    private static int cell(double coordinate) {
+        return (int) Math.floor(coordinate * CELLS_PER_BLOCK);
     }
 
     // Link to the first later contact in each cell. The same-cell chain reaches all later
     // contacts in that cell, so even with pruning no contact pair loses its ordering.
     private void buildReverse(int mask) {
-        boolean indexed = partners != 0 && indexPartners(mask);
         if (partners != 0) {
+            prepareLinks();
+            linkPartners();
+        }
+        if (resources != 0 || hubs != 0) {
+            prepareLinks();
+            // nearest and nextInCell are scratch until the reverse pass.
+            for (int i = 0; i < size; i++) {
+                int slot = data.nodeSlot[i];
+                data.nextInCell[i] = data.nearest[slot] - 1;
+                data.nearest[slot] = i + 1;
+            }
+            indexResources(mask);
+            indexHubs(mask);
             for (int i = 0; i < size; i++) data.nearest[data.nodeSlot[i]] = 0;
-            if (!indexed) Arrays.fill(data.claim, 0);
         }
         Arrays.fill(data.pending, 0, size, 0);
         int neighbours = 0;
@@ -261,14 +337,10 @@ public final class ContactPlan {
                 depth = Math.max(depth, data.depth[to] + 1);
             }
             data.depth[node] = depth;
-            if (indexed) {
-                for (int link = data.claim[node]; link != 0; link = data.links[link]) {
-                    linkPartner(node, first, data.links[link - 1]);
+            if (linked) {
+                for (int link = data.linkHead[node]; link != 0; link = data.links[link]) {
+                    addSuccessor(node, first, data.links[link - 1]);
                 }
-            } else if (partners != 0) {
-                // A later remote writer also needs this cell's local actors to finish first.
-                linkPartner(node, first, data.claim[own]);
-                if (data.partner[node] != 0) claimPartnerCells(node, first, data.cells[data.partner[node] - 1], mask);
             }
             data.head[node] = edges;
             data.nextInCell[node] = data.nearest[own] - 1;
@@ -278,27 +350,7 @@ public final class ContactPlan {
         data.successors = data.to;
     }
 
-    // Every ordinary writer of the partner starts within two scaled blocks, hence
-    // in its cell or the surrounding eight. Per cell the real actors already form
-    // a chain. Splice a remote writer between earlier and later actors, including
-    // other remote writers. No edge ever points backwards in the tick list.
-    private void claimPartnerCells(int node, int first, long cell, int mask) {
-        int x = (int) (cell >> 32), z = (int) cell;
-        int startX = x == Integer.MIN_VALUE ? 0 : -1, endX = x == Integer.MAX_VALUE ? 0 : 1;
-        int startZ = z == Integer.MIN_VALUE ? 0 : -1, endZ = z == Integer.MAX_VALUE ? 0 : 1;
-        for (int dx = startX; dx <= endX; dx++) {
-            for (int dz = startZ; dz <= endZ; dz++) {
-                int slot = slot(key(x + dx, z + dz), mask);
-                if (!data.occupied[slot]) continue;
-                linkPartner(node, first, data.nearest[slot]);
-                linkPartner(node, first, data.claim[slot]);
-                data.claim[slot] = node + 1;
-            }
-        }
-    }
-
-    private void linkPartner(int node, int first, int encoded) {
-        if (encoded == 0) return;
+    private void addSuccessor(int node, int first, int encoded) {
         int target = encoded - 1;
         for (int e = first; e < edges; e++) {
             if (data.to[e] == target) return;
@@ -435,32 +487,59 @@ public final class ContactPlan {
         int[] successors;
         int[] to;
         int[] partner;
-        int[] claim;
+        // Extra successors per node: (successor + 1, index of the previous entry's link).
+        int[] linkHead;
         int[] links;
         int linksUsed;
+        double[] resourceX, resourceZ, resourceRadius;
+        int[] hubNode;
+        double[] hubRadius;
 
-        void prepareLinks(int writers) {
-            int length = 4 * writers;
-            if (links == null || links.length < length) {
-                links = new int[Math.max(64, Integer.highestOneBit(length - 1) * 2)];
+        void clearLinks(int size) {
+            if (linkHead == null) {
+                linkHead = new int[cells.length];
+                links = new int[64];
+            } else {
+                Arrays.fill(linkHead, 0, size, 0);
             }
             linksUsed = 0;
         }
 
         void addLink(int from, int to) {
+            if (linksUsed == links.length) links = Arrays.copyOf(links, links.length * 2);
             links[linksUsed] = to + 1;
-            links[linksUsed + 1] = claim[from];
-            claim[from] = linksUsed + 1;
+            links[linksUsed + 1] = linkHead[from];
+            linkHead[from] = linksUsed + 1;
             linksUsed += 2;
+        }
+
+        void addResource(int index, double x, double z, double radius) {
+            if (resourceX == null || index == resourceX.length) {
+                int length = Math.max(16, 2 * index);
+                resourceX = index == 0 ? new double[length] : Arrays.copyOf(resourceX, length);
+                resourceZ = index == 0 ? new double[length] : Arrays.copyOf(resourceZ, length);
+                resourceRadius = index == 0 ? new double[length] : Arrays.copyOf(resourceRadius, length);
+            }
+            resourceX[index] = x;
+            resourceZ[index] = z;
+            resourceRadius[index] = radius;
+        }
+
+        void addHub(int index, int node, double radius) {
+            if (hubNode == null || index == hubNode.length) {
+                int length = Math.max(16, 2 * index);
+                hubNode = index == 0 ? new int[length] : Arrays.copyOf(hubNode, length);
+                hubRadius = index == 0 ? new double[length] : Arrays.copyOf(hubRadius, length);
+            }
+            hubNode[index] = node;
+            hubRadius[index] = radius;
         }
 
         void preparePartners(int size) {
             if (partner == null) {
                 partner = new int[cells.length];
-                claim = new int[nearest.length];
             } else {
                 Arrays.fill(partner, 0, size, 0);
-                Arrays.fill(claim, 0);
             }
         }
 

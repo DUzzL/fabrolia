@@ -120,6 +120,16 @@ public final class LithiumGroupSnapshotCache<T> {
         }
     }
 
+    /** Called under the owner monitor after its instances changed order. */
+    public void afterReorder(List<T> allInstances) {
+        var map = groups;
+        if (map == null) return;
+        for (var entry : map.entrySet()) {
+            Slot<T> slot = entry.getValue();
+            if (slot.snapshot.size() > 1) publish(entry, slot, createSnapshot(entry.getKey(), allInstances));
+        }
+    }
+
     private void publish(Map.Entry<EntityClassGroup, Slot<T>> entry, Slot<T> slot, OrderedGroupSnapshot<T> next) {
         EntityClassGroup group = entry.getKey();
         if (group.getClass() == EntityClassGroup.class) {

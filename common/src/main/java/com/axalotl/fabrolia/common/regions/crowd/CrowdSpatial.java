@@ -100,6 +100,9 @@ public final class CrowdSpatial {
     /** Called only at the verified untyped native iterator call site. */
     public static <T> Iterator<T> filter(Iterator<T> original, EntitySection<?> section,
                                          ClassInstanceMultiMap<?> storage, AABB query) {
+        // A crossing made during this walk: read the members it started with, unmasked.
+        Iterator<T> seen = CrowdSectionMoves.seen(original, storage, null);
+        if (seen != original) return seen;
         CrowdSpatial spatial = CrowdPhase.spatialForQueries();
         if (spatial == null || !spatial.canMask(original, section, query) || !(storage instanceof Storage access)) return original;
         return spatial.candidates((SnapshotIterator<T>) original, access.fabrolia$crowdSnapshotSource(), null, query);
@@ -109,6 +112,8 @@ public final class CrowdSpatial {
      * so any test other than vanilla's own instanceof check still sees every element. */
     public static <T> Iterator<T> filter(Iterator<T> original, EntitySection<?> section, ClassInstanceMultiMap<?> storage,
                                          EntityTypeTest<?, ?> test, AABB query) {
+        Iterator<T> seen = CrowdSectionMoves.seen(original, storage, test);
+        if (seen != original) return seen;
         CrowdSpatial spatial = CrowdPhase.spatialForQueries();
         if (spatial == null || !spatial.canMask(original, section, query)
                 || !CrowdSpatialTransform.pureClassTest(test.getClass())

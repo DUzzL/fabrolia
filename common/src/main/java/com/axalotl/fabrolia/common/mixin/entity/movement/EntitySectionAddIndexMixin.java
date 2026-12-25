@@ -4,6 +4,7 @@ import com.axalotl.fabrolia.common.parallelised.utils.HardColliderIndex;
 import com.axalotl.fabrolia.common.parallelised.utils.SpawnIndex;
 import com.axalotl.fabrolia.common.regions.CopperSectionAccess;
 import com.axalotl.fabrolia.common.regions.RegionizedServer;
+import com.axalotl.fabrolia.common.regions.crowd.CrowdSectionMoves;
 import com.axalotl.fabrolia.common.utils.PearlSectionScan;
 import com.llamalad7.mixinextras.injector.ModifyReturnValue;
 import net.minecraft.server.level.ServerLevel;
@@ -41,7 +42,8 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
  */
 @Mixin(value = EntitySection.class, priority = 900)
 public abstract class EntitySectionAddIndexMixin<T extends EntityAccess>
-        implements CopperSectionAccess, PearlSectionScan.Section, HardColliderIndex.Section {
+        implements CopperSectionAccess, PearlSectionScan.Section, HardColliderIndex.Section,
+        CrowdSectionMoves.Section {
 
     // Publish before membership. Never clear on a removal: a false positive costs a scan,
     // but clearing while a concurrent add publishes could let a boat disappear.
@@ -71,6 +73,11 @@ public abstract class EntitySectionAddIndexMixin<T extends EntityAccess>
 
     @Override
     public Iterable<?> fabrolia$entities() {
+        return this.storage;
+    }
+
+    @Override
+    public ClassInstanceMultiMap<?> fabrolia$map() {
         return this.storage;
     }
 
@@ -147,6 +154,7 @@ public abstract class EntitySectionAddIndexMixin<T extends EntityAccess>
         if (!(entityAccess instanceof Entity e)) {
             return;
         }
+        CrowdSectionMoves.added((EntitySection<?>) (Object) this, e);
         if (!(e.level() instanceof ServerLevel sl)) {
             return;
         }

@@ -52,6 +52,19 @@ public interface MinecraftPlatform {
         return 0;
     }
 
+    /**
+     * Whether a loader event listener would hear an entity entering a section. Such listeners must
+     * not run on several crowd body threads at once.
+     */
+    default boolean hasSectionListeners() {
+        return false;
+    }
+
+    /** The same for a vanilla game event such as a step. */
+    default boolean hasGameEventListeners() {
+        return false;
+    }
+
     /** Whether {@link #chunkSent} has anything to do now; asked once per completed batch. */
     default boolean firesChunkSent() {
         return false;

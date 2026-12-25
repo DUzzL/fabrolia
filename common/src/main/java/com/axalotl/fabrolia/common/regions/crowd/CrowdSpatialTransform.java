@@ -45,6 +45,11 @@ public final class CrowdSpatialTransform implements Opcodes {
         return bounds && intersections && (section || classSection && classTest);
     }
 
+    /** Both section queries report their pinned iterators to {@link CrowdSpatial#filter}. */
+    static boolean queriesHooked() {
+        return section && classSection;
+    }
+
     /** True only for the runtime class whose final bytecode was verified. */
     static boolean pureClassTest(Class<?> type) {
         return classTest && type.getName().equals(CLASS_TEST_NAME);

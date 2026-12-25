@@ -4,19 +4,23 @@ import com.axalotl.fabrolia.api.fastutil.ConcurrentLongSortedSet;
 import com.axalotl.fabrolia.api.fastutil.Long2ObjectConcurrentHashMap;
 import com.axalotl.fabrolia.common.regions.CopperSectionAccess;
 import com.axalotl.fabrolia.common.regions.DiskSectionAttachments;
+import com.axalotl.fabrolia.common.regions.crowd.CrowdSectionMoves;
 import com.axalotl.fabrolia.common.utils.PearlSectionScan;
 import com.llamalad7.mixinextras.injector.ModifyExpressionValue;
 import com.llamalad7.mixinextras.injector.ModifyReturnValue;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
+import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import it.unimi.dsi.fastutil.longs.Long2ObjectMap;
 import it.unimi.dsi.fastutil.longs.LongIterator;
 import it.unimi.dsi.fastutil.longs.LongSortedSet;
 import net.minecraft.core.SectionPos;
+import net.minecraft.util.AbortableIterationConsumer;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.entity.EntityAccess;
 import net.minecraft.world.level.entity.EntitySection;
 import net.minecraft.world.level.entity.EntitySectionStorage;
+import net.minecraft.world.phys.AABB;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Mutable;
@@ -33,7 +37,7 @@ import java.util.stream.Stream;
 
 @Mixin(value = EntitySectionStorage.class)
 public abstract class EntitySectionStorageMixin<T extends EntityAccess>
-        implements DiskSectionAttachments.Access, PearlSectionScan.Storage {
+        implements DiskSectionAttachments.Access, PearlSectionScan.Storage, CrowdSectionMoves.Storage {
 
     @Shadow
     @Final
@@ -56,9 +60,42 @@ public abstract class EntitySectionStorageMixin<T extends EntityAccess>
         return fabrolia$sectionGuard;
     }
 
+    @Unique
+    private CrowdSectionMoves.Stamp fabrolia$moves;
+
+    @Override
+    public CrowdSectionMoves.Stamp fabrolia$moves() {
+        return fabrolia$moves;
+    }
+
+    /** Both entity queries: a crossing that overlaps the walk neither hides nor repeats its entity. */
+    @WrapOperation(method = {
+            "getEntities(Lnet/minecraft/world/phys/AABB;Lnet/minecraft/util/AbortableIterationConsumer;)V",
+            "getEntities(Lnet/minecraft/world/level/entity/EntityTypeTest;Lnet/minecraft/world/phys/AABB;Lnet/minecraft/util/AbortableIterationConsumer;)V"},
+            at = @At(value = "INVOKE",
+                    target = "Lnet/minecraft/world/level/entity/EntitySectionStorage;forEachAccessibleNonEmptySection(Lnet/minecraft/world/phys/AABB;Lnet/minecraft/util/AbortableIterationConsumer;)V"),
+            require = 0)
+    private void fabrolia$walkAsOfItsStart(EntitySectionStorage<T> storage, AABB box,
+            AbortableIterationConsumer<EntitySection<T>> output, Operation<Void> original) {
+        if (!CrowdSectionMoves.tracksWalks()) {
+            original.call(storage, box, output);
+            return;
+        }
+        CrowdSectionMoves.View view = CrowdSectionMoves.view();
+        CrowdSectionMoves.Move outerMark = view.mark();
+        long outerBefore = view.before();
+        view.open(fabrolia$moves);
+        try {
+            original.call(storage, box, output);
+        } finally {
+            view.restore(outerMark, outerBefore);
+        }
+    }
+
     @Inject(method = "<init>", at = @At("TAIL"))
     private void fabrolia$replaceMaps(CallbackInfo ci) {
         this.fabrolia$sectionGuard = new DiskSectionAttachments((EntitySectionStorage<?>) (Object) this);
+        this.fabrolia$moves = new CrowdSectionMoves.Stamp();
         Long2ObjectConcurrentHashMap<EntitySection<T>> newSections = new Long2ObjectConcurrentHashMap<>();
         newSections.putAll(this.sections);
         this.sections = newSections;

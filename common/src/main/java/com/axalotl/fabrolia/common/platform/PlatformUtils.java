@@ -66,6 +66,16 @@ public class PlatformUtils {
         return platform == null ? 0 : platform.chunkPacketExtraPayloadBytes(packet);
     }
 
+    public static boolean hasSectionListeners() {
+        MinecraftPlatform platform = minecraftPlatform;
+        return platform != null && platform.hasSectionListeners();
+    }
+
+    public static boolean hasGameEventListeners() {
+        MinecraftPlatform platform = minecraftPlatform;
+        return platform != null && platform.hasGameEventListeners();
+    }
+
     public static boolean firesChunkSent() {
         MinecraftPlatform platform = minecraftPlatform;
         return platform != null && platform.firesChunkSent();
