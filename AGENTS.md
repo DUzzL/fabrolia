@@ -584,6 +584,12 @@ Key files in `C/regions/`, grouped by topic. Each name is `C/regions/<Name>.java
 - An island that is `MainClock.OVERLOAD_LAG` (5) or more ticks behind Main repeats the ticks a player or an
   entity has had on the island or on Main it comes from. In the other direction, at any lag, one that comes
   from an island behind to one ahead loses the ticks between the two.
+- The two halves of the tick of a player that Main ticks can swap: a rider's (or a dying player's) `doTick`
+  of T comes before its entity tick of T when Main's connection tick is there ahead of the island's serial
+  pass, which hands the vehicle's tick to Main (`RegionScheduler.tryTickRiddenTreeInOrder`). A trace shows
+  it in 20 to 50 % of the ticks of a ride. Each half still runs once per tick, and the connection tick ends
+  with the player back at its place, so places, distances, health, hunger and items are as in vanilla.
+  Leaving the `doTick` to the landing would put it behind the console commands of the tick instead.
 - Island tick functions run for a player on the death screen at Main's connection tick, later in
   the tick than in vanilla, and for an entity that rests in a freshly loaded chunk only once the
   chunk's cell has an island.
