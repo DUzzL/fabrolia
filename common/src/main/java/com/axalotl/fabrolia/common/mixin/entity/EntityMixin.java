@@ -547,6 +547,18 @@ public abstract class EntityMixin implements ParallelProcessor.TickGuard, Region
         return !fabrolia$portalPending || self instanceof ServerPlayer;
     }
 
+    /**
+     * The air of an entity that has just entered a Nether portal goes on at its copy, too. A fish, squid, axolotl or
+     * nautilus gets its full air back in every tick in which it does not count as alive, and this one counts as
+     * removed. It could live on land for ever by going through a portal now and then.
+     */
+    @WrapMethod(method = "setAirSupply")
+    private void fabrolia$departedEntityTakesItsAirAlong(int supply, Operation<Void> original) {
+        if (fabrolia$portalPending && !((Object) this instanceof ServerPlayer)
+                && com.axalotl.fabrolia.common.regions.NetherPortalTransfers.hasDepartedThisTick(this)) return;
+        original.call(supply);
+    }
+
     @WrapMethod(method = "removeVehicle()V")
     private void removeVehicle(Operation<Void> original) {
         Entity self = (Entity) (Object) this;

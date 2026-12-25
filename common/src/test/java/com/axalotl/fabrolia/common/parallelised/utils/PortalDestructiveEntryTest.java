@@ -272,6 +272,40 @@ class PortalDestructiveEntryTest {
     }
 
     @Test
+    void airLifeAndSpawnerDelayGoOnAtTheCopy() throws Exception {
+        String entity = TestSources.commonSource("mixin/entity/EntityMixin.java");
+        int air = entity.indexOf("fabrolia$departedEntityTakesItsAirAlong(int supply");
+        int kept = entity.indexOf("NetherPortalTransfers.hasDepartedThisTick(this)) return;", air);
+        assertTrue(air > 0 && kept > air && kept < entity.indexOf("original.call(supply)", air));
+
+        // Whoever dries out on land gets the full air back while it does not count as alive.
+        for (String type : List.of("animal/fish/WaterAnimal", "animal/AgeableWaterCreature", "animal/axolotl/Axolotl",
+                "animal/nautilus/Nautilus")) {
+            var refill = com.axalotl.fabrolia.common.testsupport.TestAsm.readClass("net/minecraft/world/entity/" + type)
+                    .methods.stream().filter(m -> m.name.equals("handleAirSupply")).findFirst().orElseThrow();
+            List<String> calls = calls(refill);
+            assertTrue(calls.contains("isAlive") && calls.contains("setAirSupply"), type);
+        }
+
+        String mixins = TestSources.resourceOrThrow("fabrolia.common.mixins.json");
+        for (String name : List.of("VexPortalReservationMixin", "MinecartSpawnerPortalReservationMixin")) {
+            assertTrue(mixins.contains("\"entity." + name + "\""));
+            assertTrue(TestSources.commonSource("mixin/entity/" + name + ".java")
+                    .contains("!NetherPortalTransfers.hasDepartedThisTick(this)"));
+        }
+        var cart = com.axalotl.fabrolia.common.testsupport.TestAsm
+                .readClass("net/minecraft/world/entity/vehicle/minecart/MinecartSpawner")
+                .methods.stream().filter(m -> m.name.equals("tick")).findFirst().orElseThrow();
+        assertEquals(List.of("tick", "run"), calls(cart));
+    }
+
+    private static List<String> calls(org.objectweb.asm.tree.MethodNode method) {
+        return java.util.stream.StreamSupport.stream(method.instructions.spliterator(), false)
+                .filter(i -> i instanceof org.objectweb.asm.tree.MethodInsnNode)
+                .map(i -> ((org.objectweb.asm.tree.MethodInsnNode) i).name).toList();
+    }
+
+    @Test
     void everyVanillaDamageMethodIsGuardedOrHarmless() throws Exception {
         java.util.Set<String> guarded = new java.util.TreeSet<>();
         for (Class<?> mixin : List.of(HitPortalReservationMixin.class, LivingPortalReservationMixin.class,

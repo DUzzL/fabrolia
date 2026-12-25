@@ -98,6 +98,8 @@
     "entity.HitPortalReservationMixin",
     "entity.ProjectileTargetPortalReservationMixin",
     "entity.LeashPortalReservationMixin",
+    "entity.VexPortalReservationMixin",
+    "entity.MinecartSpawnerPortalReservationMixin",
     "entity.LivingDamageOverridePortalReservationMixin",
     "entity.MemoryModuleTypeMixin",
     "entity.MinecartHopperMixin",
