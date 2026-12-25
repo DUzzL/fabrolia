@@ -458,7 +458,7 @@ Key files in `C/regions/`, grouped by topic. Each name is `C/regions/<Name>.java
   - Work of other mods on Main: `ForeignMainWork`
 - **Islands, time, metrics:**
   - Islands and clocks: `IslandRegistry`, `IslandTickUnit`, `IslandUnitAdmission`, `IslandClock`, `MainClock`, `BirthClock`, `RawGameTime`, `TemporalControl`
-  - Order IDs and write landing: `OrderIds`, `OrderIdResolver`, `OrderSlotClock`, `DetectorOrderClock`, `DetectorSky`, `LandingGate`
+  - Order IDs and write landing: `OrderIds`, `OrderIdResolver`, `OrderSlotClock`, `DetectorOrderClock`, `LandingGate`
   - Unit continuations: `IslandWorkContext` (the state a coordinator suspended at its entity barrier takes to the worker that resumes it)
   - Views: `CompletedSimulationView`, `CompletedChunkLevels`
   - Metrics and logging: `IslandMetrics`, `TpsHud`, `TpsWindow`, `CarpetTpsLines`, `MainFallbackStats`, `ThrottledLog`

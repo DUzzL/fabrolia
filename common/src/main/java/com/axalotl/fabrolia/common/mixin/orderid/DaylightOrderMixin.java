@@ -60,10 +60,8 @@ abstract class DaylightOrderMixin {
             target = "Lnet/minecraft/world/level/Level;getEffectiveSkyBrightness(Lnet/minecraft/core/BlockPos;)I"))
     private static int fabrolia$snapshotSky(Level level, BlockPos pos, Operation<Integer> original) {
         var sample = OrderIds.currentDetector(level.environmentAttributes(), pos);
-        if (sample == null) return original.call(level, pos);
-        int sky = level.getBrightness(LightLayer.SKY, pos);
-        if (level instanceof ServerLevel server) sky = OrderIds.detectorBrightness(server, pos, sky);
-        return Math.max(sky - sample.skyDarken(), 0);
+        return sample == null ? original.call(level, pos)
+                : Math.max(level.getBrightness(LightLayer.SKY, pos) - sample.skyDarken(), 0);
     }
 
     @WrapOperation(method = "updateSignalStrength", at = @At(value = "INVOKE",
