@@ -1,6 +1,7 @@
 package com.axalotl.fabrolia.common.parallelised.utils;
 
 import com.axalotl.fabrolia.api.utils.SyncItemPickup.PortalReservation;
+import com.axalotl.fabrolia.common.mixin.entity.ArrowPortalReservationMixin;
 import com.axalotl.fabrolia.common.mixin.entity.ContainerVehiclePortalReservationMixin;
 import com.axalotl.fabrolia.common.mixin.entity.MobConversionPortalReservationMixin;
 import com.axalotl.fabrolia.common.mixin.entity.TntVehiclePortalReservationMixin;
@@ -112,7 +113,8 @@ class PortalDestructiveEntryTest {
         assertEquals(1, bodies.get(), "a mob without a transfer converts");
 
         String clicks = TestSources.commonSource("mixin/entity/PlayerTargetPortalReservationMixin.java");
-        for (String entry : List.of("@WrapMethod(method = \"interactOn\")", "@WrapMethod(method = \"attack\")")) {
+        for (String entry : List.of("@WrapMethod(method = \"interactOn\")", "@WrapMethod(method = \"attack\")",
+                "@WrapMethod(method = \"touch\")")) {
             int at = clicks.indexOf(entry);
             int body0 = clicks.indexOf(") {", at);
             assertTrue(at >= 0 && clicks.startsWith(
@@ -124,6 +126,40 @@ class PortalDestructiveEntryTest {
                 && mixins.contains("\"entity.MobConversionPortalReservationMixin\""));
     }
 
+    /** A Loyalty trident that turned back inside the portal: the owner got a copy, and it still arrived over there. */
+    @Test
+    void aPendingTridentIsNotPickedUp() throws Exception {
+        Trident source = new Trident();
+        AtomicInteger pickups = new AtomicInteger();
+        Method touch = method(ArrowPortalReservationMixin.class, "fabrolia$departedArrowIsGone",
+                net.minecraft.world.entity.player.Player.class, Operation.class);
+        Operation<Object> body = args -> { pickups.incrementAndGet(); return null; };
+        touch.invoke(source, null, body);
+        assertEquals(0, pickups.get());
+        source.pending = false;
+        touch.invoke(source, null, body);
+        assertEquals(1, pickups.get());
+        assertTrue(TestSources.resourceOrThrow("fabrolia.common.mixins.json")
+                .contains("\"entity.ArrowPortalReservationMixin\""));
+
+        // The trident's own method asks for the owner and leaves the rest to the one that is wrapped.
+        var trident = com.axalotl.fabrolia.common.testsupport.TestAsm.readClass(
+                "net/minecraft/world/entity/projectile/arrow/ThrownTrident");
+        var own = trident.methods.stream().filter(m -> m.name.equals("playerTouch")).findFirst().orElseThrow();
+        assertEquals(1L, java.util.stream.StreamSupport.stream(own.instructions.spliterator(), false)
+                .filter(i -> i instanceof org.objectweb.asm.tree.MethodInsnNode call
+                        && call.owner.equals("net/minecraft/world/entity/projectile/arrow/AbstractArrow")
+                        && call.name.equals("playerTouch")).count());
+        assertEquals(0L, java.util.stream.StreamSupport.stream(own.instructions.spliterator(), false)
+                .filter(i -> i instanceof org.objectweb.asm.tree.MethodInsnNode call
+                        && call.name.equals("tryPickup")).count());
+    }
+
+    private static final class Trident extends ArrowPortalReservationMixin implements PortalReservation {
+        boolean pending = true;
+        @Override public boolean fabrolia$isPortalPending() { return pending; }
+        @Override public boolean fabrolia$isPortalResolutionOwner() { return resolver.get() == this; }
+    }
     private static final class Converting extends MobConversionPortalReservationMixin implements PortalReservation {
         boolean pending = true;
         @Override public boolean fabrolia$isPortalPending() { return pending; }

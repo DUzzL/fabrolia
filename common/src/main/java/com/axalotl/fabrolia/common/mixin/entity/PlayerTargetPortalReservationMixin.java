@@ -30,4 +30,11 @@ public abstract class PlayerTargetPortalReservationMixin {
         if (NetherPortalTransfers.isSourceMutationBlocked(entity)) return;
         original.call(entity);
     }
+
+    /** What a player walks into: an arrow or trident to pick up, a slime, an entity of a mod. */
+    @WrapMethod(method = "touch")
+    private void fabrolia$departedEntityIsNotTouched(Entity entity, Operation<Void> original) {
+        if (NetherPortalTransfers.isSourceMutationBlocked(entity)) return;
+        original.call(entity);
+    }
 }
