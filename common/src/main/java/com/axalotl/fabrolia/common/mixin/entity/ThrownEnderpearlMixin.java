@@ -1,5 +1,6 @@
 package com.axalotl.fabrolia.common.mixin.entity;
 
+import com.axalotl.fabrolia.common.parallelised.utils.PearlOwnerSessionAccess;
 import com.axalotl.fabrolia.common.platform.PearlLanding;
 import com.axalotl.fabrolia.common.platform.PlatformUtils;
 import com.axalotl.fabrolia.common.regions.AsyncIslandPlayerTicks;
@@ -52,7 +53,8 @@ import org.spongepowered.asm.mixin.injection.At;
  * player branch (endermite roll, portal cooldown, teleport, damage, sound) is
  * re-run as a continuation on physical Main under the all-island fence. The
  * continuation re-validates the owner's listener and lifecycle before acting and
- * drops itself, as vanilla would, when they changed. Flight and stasis ticks retain
+ * drops itself, as vanilla would, when they changed. The owner's logout runs an open
+ * one first ({@link com.axalotl.fabrolia.common.regions.PearlLandings}). Flight and stasis ticks retain
  * their existing island venue.
  */
 @Mixin(ThrownEnderpearl.class)
@@ -235,9 +237,11 @@ public abstract class ThrownEnderpearlMixin implements NetherPortalTransfers.Res
                 "pearl landing teleport", () -> {
             // Vanilla checks the owner and teleports in the same onHit call. The
             // owner kept ticking while this turn was queued; if it died, slept
-            // or disconnected meanwhile, vanilla would not have teleported.
+            // or left meanwhile, there is nobody to teleport. A connection that
+            // closed after the hit does not count: the logout still saves the
+            // player, and vanilla would have moved it already.
             if (player.connection != connection
-                    || !connection.isAcceptingMessages()
+                    || player.isRemoved()
                     || !fabrolia$ownerTeleportAllowed(player, level)) {
                 return;
             }
@@ -280,7 +284,8 @@ public abstract class ThrownEnderpearlMixin implements NetherPortalTransfers.Res
             level.playSound(null, teleportPos.x, teleportPos.y, teleportPos.z,
                     SoundEvents.PLAYER_TELEPORT, SoundSource.PLAYERS);
         });
-        RegionScheduler.enqueueGlobalMainOnly(mainContinuation);
+        RegionScheduler.enqueueGlobalMainOnly(
+                ((PearlOwnerSessionAccess) player).fabrolia$pearlLandings().handOver(mainContinuation));
         return false;
     }
 

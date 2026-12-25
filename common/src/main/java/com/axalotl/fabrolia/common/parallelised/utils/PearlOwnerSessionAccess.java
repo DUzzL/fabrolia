@@ -25,6 +25,9 @@ public interface PearlOwnerSessionAccess {
     /** Mark a normal completion, or reopen the lifecycle after a thrown remove. */
     void fabrolia$finishPlayerListRemoval(boolean completed);
 
+    /** Landings of this player's pearls that wait for Main. */
+    com.axalotl.fabrolia.common.regions.PearlLandings fabrolia$pearlLandings();
+
     boolean fabrolia$pearlHandoffSaveConsumed();
 
     boolean fabrolia$tryConsumePearlHandoffSave();

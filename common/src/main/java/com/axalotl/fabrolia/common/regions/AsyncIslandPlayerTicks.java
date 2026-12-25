@@ -4357,6 +4357,9 @@ public final class AsyncIslandPlayerTicks {
         scope.releaseGlobalFence = tookFence;
 
         try {
+            // A pearl that landed before its owner's connection closed has moved it: the logout saves the new place.
+            if (listener.player instanceof com.axalotl.fabrolia.common.parallelised.utils.PearlOwnerSessionAccess owner)
+                owner.fabrolia$pearlLandings().settle();
             synchronized (state) {
                 ServerPlayer player = listener.player;
                 if (access.fabrolia$asyncIslandPlayerState() != state

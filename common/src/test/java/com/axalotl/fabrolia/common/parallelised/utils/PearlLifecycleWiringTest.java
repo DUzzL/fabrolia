@@ -183,7 +183,7 @@ class PearlLifecycleWiringTest {
         int drop = pearl.indexOf("return;", recheck);
         int endermite = pearl.indexOf("level.addFreshEntity(endermite)", drop);
         int teleport = pearl.indexOf("player.teleport(new TeleportTransition(", endermite);
-        int enqueue = pearl.indexOf("RegionScheduler.enqueueGlobalMainOnly(mainContinuation)", teleport);
+        int enqueue = pearl.indexOf(".handOver(mainContinuation)", teleport);
         assertTrue(route >= 0 && fence > route && recheck > fence && drop > recheck
                         && endermite > drop && teleport > endermite && enqueue > teleport,
                 "the queued pearl landing must re-check its owner under the all-island fence, "

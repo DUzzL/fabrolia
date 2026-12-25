@@ -251,6 +251,15 @@ public abstract class ServerPlayerMixin extends Player implements
     private volatile java.util.Set<net.minecraft.world.entity.projectile.throwableitemprojectile.ThrownEnderpearl>
             fabrolia$pearlLogoutSnapshot;
 
+    @org.spongepowered.asm.mixin.Unique
+    private final com.axalotl.fabrolia.common.regions.PearlLandings fabrolia$pearlLandings =
+            new com.axalotl.fabrolia.common.regions.PearlLandings();
+
+    @Override
+    public com.axalotl.fabrolia.common.regions.PearlLandings fabrolia$pearlLandings() {
+        return this.fabrolia$pearlLandings;
+    }
+
     @Override
     public ServerPlayer fabrolia$pearlSessionSuccessor() {
         return this.fabrolia$pearlSessionSuccessor;
