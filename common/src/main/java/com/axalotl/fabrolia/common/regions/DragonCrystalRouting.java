@@ -8,7 +8,7 @@ import net.minecraft.world.level.dimension.end.EnderDragonFight;
  * End crystals far from the fight. {@code EnderDragonFight} counts the spike crystals, re-phases the
  * dragon and rebuilds the exit portal, all on the End's central island (the island of chunk 0,0, whose
  * claim the fight tick takes). A crystal that is destroyed or placed on an outer End island calls it
- * from there, beside the central island's own tick (audit D-13). Such a call runs later on Main under
+ * from there, beside the central island's own tick. Such a call runs later on Main under
  * the global fence; on the central island's own worker, or with the claim held, it stays inline.
  */
 public final class DragonCrystalRouting {

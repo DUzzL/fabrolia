@@ -1644,7 +1644,7 @@ final class AsyncIslandPlayerLifecycleWiringTest {
      * the halves sends the late slot to the Main transfer, which used to leave the self tracker
      * on the island without the island close's shield. Main's route then detached it and
      * published the disconnected player on Main (an entity update before the remove packet).
-     * Now the retained-disconnect shield stops that route (review p5cf2-gemini).
+     * Now the retained-disconnect shield stops that route.
      */
     @ParameterizedTest
     @CsvSource({"SOFT_ON_ISLAND,false", "SOFT_OFF_ISLAND,false", "DEATH,false",
@@ -2278,7 +2278,7 @@ final class AsyncIslandPlayerLifecycleWiringTest {
     }
 
     /**
-     * Review p5cf2-gemini finding 1, the race: the late slot hands the owed listener tick to
+     * The race: the late slot hands the owed listener tick to
      * Main (its marker is queued, the state lock dropped) before anything shields the tracker of
      * the retained disconnect. Main's route in that window must not detach and publish the
      * disconnecting player. Main holds the tracker monitor across the window, so a step of
@@ -2341,7 +2341,7 @@ final class AsyncIslandPlayerLifecycleWiringTest {
     }
 
     /**
-     * Review p5cf2-gemini finding 1, the deterministic variant: Main's next tick reaches the
+     * The deterministic variant: Main's next tick reaches the
      * player's entity ordinal while the source island still owes the late half of a cut turn
      * ({@code markMainFallback} queues the transferred slot's marker in EARLY_DONE). A physical
      * disconnect retained after that, while the island still holds its late slot, must leave the
@@ -2424,7 +2424,7 @@ final class AsyncIslandPlayerLifecycleWiringTest {
     }
 
     /**
-     * Review p5cf2-gemini finding 2, no mods needed: a cross-dimension teleport between the halves
+     * No mods needed: a cross-dimension teleport between the halves
      * retires the bound tracker and registers its successor in the new level; the late slot goes
      * to Main and closes into MAIN_HANDOFF; then the client's socket closes and Main's connection
      * loop retains the disconnect behind the queued listener tick (the {@code transferred}
@@ -2492,7 +2492,7 @@ final class AsyncIslandPlayerLifecycleWiringTest {
     }
 
     /**
-     * Review p5cf2-gemini finding 3, the cut between the halves: one routed body teleports the
+     * The cut between the halves: one routed body teleports the
      * player into another level and disconnects it (channel closed, or a mod's onDisconnect with
      * the channel open). The late transfer finds only the successor tracker; Main's route of that
      * successor must publish nothing until the disconnect body removed the player.
@@ -2557,7 +2557,7 @@ final class AsyncIslandPlayerLifecycleWiringTest {
     }
 
     /**
-     * Review p5cf2-gemini finding 3, the rebuild: a round trip Overworld -> Nether -> back onto
+     * The rebuild: a round trip Overworld -> Nether -> back onto
      * the source level plus a retained disconnect, all between the halves. The successor of the
      * return leg sits in the source level, so a topology rebuild that leaves its chunk without an
      * island reroutes it. That reroute must neither fail stop on the pending disconnect nor
@@ -2624,7 +2624,7 @@ final class AsyncIslandPlayerLifecycleWiringTest {
     }
 
     /**
-     * Review p5cf2-gemini finding 3, the move inside the window: after the late transfer of a
+     * The move inside the window: after the late transfer of a
      * retained disconnect, a routed body moves the player again before the disconnect body runs.
      * The old level's ChunkMap retires the tracker the shield was bound to and a level registers
      * a successor (another level: a cross-dimension teleport; the same level: the generation
@@ -2678,7 +2678,7 @@ final class AsyncIslandPlayerLifecycleWiringTest {
     }
 
     /**
-     * Review p5cf2-gemini finding 4: membership staging for the self tracker of a retained
+     * Membership staging for the self tracker of a retained
      * disconnect, with async islands on and off ({@code /fabrolia regions async off}). A
      * {@code false} answer lets the transformed updatePlayer/updatePlayers/removePlayer run
      * vanilla's own pairing at once: a viewer would get a spawn of the disconnecting player.

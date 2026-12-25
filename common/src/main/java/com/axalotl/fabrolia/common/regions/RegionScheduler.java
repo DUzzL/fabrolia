@@ -38,7 +38,7 @@ import com.axalotl.fabrolia.common.ParallelProcessor;
  * dormant, the entity index is not maintained, and ServerLevelMixin takes the chunked
  * fabrolia-pool path. Runtime toggle re-bootstraps the index from EntityTickList.
  *
- * <p>Region-owned surface: {@link #dispatchOwnedEntityTicks(ServerLevel)} submits one
+ * <p>Region-owned surface: {@link #dispatchPreEntityWork(ServerLevel)} submits one
  * task per non-empty region over the region's own entity set; the caller barriers on the
  * returned future. Index maintenance flows through {@link #onEntityAdd}/{@link #onEntityRemove}
  * (EntityTickListMixin) and lazy cross-cell moves in RegionizedServer.tickOwned.

@@ -56,13 +56,6 @@ public final class VanillaOutcome<T> {
     }
 
     /** A vanilla body in the success gate that holds nothing else. */
-    public static <T> T callIfHealthy(Supplier<T> vanillaBody) {
-        VanillaOutcome<T> outcome = new VanillaOutcome<>();
-        RegionScheduler.runSuccessBodyIfHealthy(() -> outcome.run(vanillaBody));
-        return outcome.get();
-    }
-
-    /** {@link #callIfHealthy} for a body without a result. */
     public static void runIfHealthy(Runnable vanillaBody) {
         VanillaOutcome<Void> outcome = new VanillaOutcome<>();
         RegionScheduler.runSuccessBodyIfHealthy(() -> outcome.run(vanillaBody));

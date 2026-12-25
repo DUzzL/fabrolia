@@ -49,8 +49,7 @@ public final class EnchantmentFunctionRouting {
      * @param execute vanilla's {@code ServerFunctionManager.execute(function, source)}
      */
     public static void execute(ServerLevel level, ServerFunctionManager manager,
-                               CommandFunction<CommandSourceStack> function,
-                               CommandSourceStack source, Runnable execute) {
+                               CommandFunction<CommandSourceStack> function, Runnable execute) {
         if (!(Thread.currentThread() instanceof RegionWorkerThread)
                 || IslandFunctionScope.current() != null) {
             // Physical Main: the function fence quiesces (or reuses a held

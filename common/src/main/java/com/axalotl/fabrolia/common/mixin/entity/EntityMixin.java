@@ -168,7 +168,7 @@ public abstract class EntityMixin implements ParallelProcessor.TickGuard, Region
 
     /**
      * Bumps the tracking dirty flag whenever this entity's position actually changes.
-     * Used by {@code NearbyEntityTrackingMixin.fabrolia$maybeSkipTick0} to decide whether VMP's
+     * Used by {@code NearbyEntityTrackingMixin.fabrolia$idle} to decide whether VMP's
      * {@code tick0} can be skipped: if no entity moved (and no player moved sub-section) since
      * the last tick0, all of VMP's tracking iteration is unnecessary.
      *

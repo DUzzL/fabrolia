@@ -32,7 +32,7 @@ public abstract class RunFunctionMixin {
                                                  Operation<Void> original) {
         // 26.4: execute is static; the server's manager is the one apply() resolved the function from.
         ServerFunctionManager manager = source.getServer().getFunctions();
-        EnchantmentFunctionRouting.execute(source.getLevel(), manager, function, source,
+        EnchantmentFunctionRouting.execute(source.getLevel(), manager, function,
                 () -> original.call(function, source));
     }
 }

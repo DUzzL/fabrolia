@@ -18,7 +18,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-/** Audit D-13: a crystal outside the central End island reaches the fight on Main. */
+/** A crystal outside the central End island reaches the fight on Main. */
 @Isolated("changes the scheduler's statics")
 final class DragonCrystalRoutingTest {
     private static final long OUTER = new RegionGrid(RegionGrid.DEFAULT_SHIFT).keyFor(ChunkPos.pack(64, 0));

@@ -30,7 +30,7 @@ class EnchantmentFunctionRoutingTest {
     @Test
     void mainThreadCallKeepsTheVanillaCallForTheFunctionFence() {
         AtomicInteger runs = new AtomicInteger();
-        EnchantmentFunctionRouting.execute(null, null, null, null, runs::incrementAndGet);
+        EnchantmentFunctionRouting.execute(null, null, null, runs::incrementAndGet);
         assertEquals(1, runs.get(), "off a region worker the vanilla call runs once, here");
         assertNull(IslandCommands.exclusiveCoordinatorIsland(null),
                 "a non-worker thread is never an island's exclusive coordinator");
@@ -72,7 +72,7 @@ class EnchantmentFunctionRoutingTest {
         assertTrue(mixin.contains("method = \"apply\""));
         assertTrue(mixin.contains("target = \"Lnet/minecraft/server/ServerFunctionManager;execute("));
         assertTrue(mixin.contains("require = 1") && mixin.contains("allow = 1"));
-        assertTrue(mixin.contains("EnchantmentFunctionRouting.execute(source.getLevel(), manager, function, source,"));
+        assertTrue(mixin.contains("EnchantmentFunctionRouting.execute(source.getLevel(), manager, function,"));
         assertTrue(TestSources.resourceOrThrow("fabrolia.common.mixins.json").contains("\"commands.RunFunctionMixin\""));
     }
 

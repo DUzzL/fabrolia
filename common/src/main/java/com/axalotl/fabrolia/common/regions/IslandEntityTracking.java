@@ -2315,7 +2315,7 @@ public final class IslandEntityTracking {
     }
 
     /**
-     * Pre-5 (review p5cf2-gemini): the retained-disconnect shield
+     * The retained-disconnect shield
      * ({@link AsyncIslandPlayerTicks#retainedDisconnectShieldsLocked}) for a self tracker.
      * Caller owns the tracker monitor. A pure read.
      */
@@ -2335,7 +2335,7 @@ public final class IslandEntityTracking {
     }
 
     /**
-     * Pre-5 (review p5cf2-gemini): stop a tracking call at the retained-disconnect shield.
+     * Stop a tracking call at the retained-disconnect shield.
      * The tracker leaves every island cadence (nothing may publish it any more; the
      * disconnect body's removal retires it). Caller owns the tracker monitor.
      */
@@ -2368,7 +2368,7 @@ public final class IslandEntityTracking {
         synchronized (state) {
             if (state.trackingTopologyGap != null
                     && AsyncIslandPlayerTicks.ownsTrackingTopologyGap(player, tracker)) return true;
-            // Pre-5 (review p5cf2-gemini): every caller stops at a retained disconnect.
+            // Every caller stops at a retained disconnect.
             if (AsyncIslandPlayerTicks.retainedDisconnectShieldsLocked(state, tracker)) {
                 detach(tracker);
                 AsyncIslandPlayerTicks.RETAINED_DISCONNECT_SHIELD_STOPS.increment();

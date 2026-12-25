@@ -28,7 +28,7 @@ public interface SpawnFutureTaker {
      * Region mode: submit the chunk-phase-collected spawn / random-tick work to the
      * region queues NOW (entity-phase start — after main's runBlockEvents, before
      * entity dispatch). No-op when nothing was deferred. Must run on main BEFORE
-     * dispatchOwnedEntityTicks so the futures are set for the takers above and the
+     * dispatchPreEntityWork so the futures are set for the takers above and the
      * ColorGate submit-before-dispatch invariant holds. Rationale: worker-side chunk
      * WRITERS (random ticks / precipitation / thunder / spawn) must never overlap
      * main's piston moveBlocks inside runBlockEvents — that overlap tore chunk state

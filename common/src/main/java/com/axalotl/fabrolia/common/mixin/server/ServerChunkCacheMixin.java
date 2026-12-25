@@ -60,7 +60,6 @@ import com.axalotl.fabrolia.common.regions.RegionizedServer;
 import com.axalotl.fabrolia.common.regions.RegionScheduler;
 import com.axalotl.fabrolia.common.regions.RegionGrid;
 import com.axalotl.fabrolia.common.regions.Region;
-import com.axalotl.fabrolia.common.regions.RegionWorkerThread;
 import com.axalotl.fabrolia.common.regions.IslandChunkPassAccess;
 import com.axalotl.fabrolia.common.regions.IslandMainCall;
 import com.axalotl.fabrolia.common.regions.NaturalSpawnChunks;
@@ -1519,7 +1518,7 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
         // Entity-phase start (main thread): runBlockEvents is done — submit the deferred
         // spawn work first, then random/fluid ticks (per-region FIFO keeps vanilla's
         // spawn → random ticks → entities order per area). Sets fabrolia$spawnFuture /
-        // fabrolia$blockTicksFuture for the takers; MUST precede dispatchOwnedEntityTicks
+        // fabrolia$blockTicksFuture for the takers; MUST precede dispatchPreEntityWork
         // (ColorGate: every region's work submitted before entity dispatch).
         // Adopt regions populated during this tick's chunk phase BEFORE the arm
         // decides lanes: a region armed as global here and adopted by an island

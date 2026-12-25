@@ -443,7 +443,7 @@ public final class AsyncIslandPlayerTicks {
          */
         MainHandoffContinuation cutTurnCloser;
         long cutTurnL = Long.MIN_VALUE;
-        /** FIX11 c4, state lock: the continuation the last direct Main handoff publication offered, until it has run. */
+        /** State lock: the continuation the last direct Main handoff publication offered, until it has run. */
         MainHandoffContinuation publishedCloser;
         /**
          * FIX11 c3: Main's tick whose bodies a lifecycle handoff owes this player (see
@@ -1635,7 +1635,7 @@ public final class AsyncIslandPlayerTicks {
      * runs only after that. Until then the island keeps the self tracker's cadence; a Main
      * publication would detach it under the running turn.
      *
-     * <p>Pre-5 (review p5cf2-gemini finding 1): whatever the slot's Main marker says. The
+     * <p>Whatever the slot's Main marker says. The
      * marker is queued while the island still holds the slot (by the slot's own transfer, or
      * by {@code markMainFallback} in EARLY_DONE), so it does not mean the island let go of
      * the tracker; only the session leaving EARLY_DONE/LATE_RUNNING does.
@@ -1653,7 +1653,7 @@ public final class AsyncIslandPlayerTicks {
     }
 
     /**
-     * Pre-5 (review p5cf2-gemini): the retained-disconnect shield. A physical disconnect is
+     * The retained-disconnect shield. A physical disconnect is
      * retained until its {@link DeferredPhysicalDisconnect} body runs (vanilla's onDisconnect,
      * which removes the player). From the retention on vanilla publishes nothing more for the
      * player, so no Main or island path may publish, pair, schedule or hand over any self
@@ -2817,7 +2817,7 @@ public final class AsyncIslandPlayerTicks {
      */
     static final LongAdder RETAINED_DISCONNECT_ISLAND_KEEPS = new LongAdder();
     /**
-     * Pre-5 (review p5cf2-gemini, diagnosis): tracking calls the retained-disconnect shield
+     * Diagnosis: tracking calls the retained-disconnect shield
      * ({@link #retainedDisconnectShieldsLocked}) stopped: a Main route, staging, scheduled
      * publication or reroute of a self tracker of a player whose retained disconnect body has
      * not run. Counts calls, not distinct disconnects.
@@ -7138,7 +7138,7 @@ public final class AsyncIslandPlayerTicks {
     private static InboundPacket newMainEntityOrdinalLocked(
             PlayerState state, ServerGamePacketListenerImpl listener,
             ServerPlayer player) {
-        // FIX11 c4 (item 2): every caller queues the ordinal at once; its tick lets Main's
+        // Every caller queues the ordinal at once; its tick lets Main's
         // connection tick queue the listener tick of that tick behind it.
         return newMainEntityOrdinalLocked(state, listener, player, unitOrMainTick());
     }

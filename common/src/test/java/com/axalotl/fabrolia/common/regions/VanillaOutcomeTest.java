@@ -30,7 +30,6 @@ class VanillaOutcomeTest {
         outcome.run(() -> "result");
         assertNull(outcome.failure());
         assertEquals("result", outcome.get());
-        assertEquals(3, VanillaOutcome.callIfHealthy(() -> 3));
     }
 
     @Test

@@ -18,7 +18,7 @@ import java.util.function.Function;
 import java.util.function.Predicate;
 
 /**
- * FIX11 26.4 (owner question 8): {@code BlockEntity.onLoad()} (NeoForge, and Balm's
+ * {@code BlockEntity.onLoad()} (NeoForge, and Balm's
  * {@code OnLoadHandler} on Fabric), run by the owner of the block entity.
  *
  * <p>NeoForge collects every block entity a chunk adds ({@code LevelChunk.addAndRegisterBlockEntity}

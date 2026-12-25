@@ -9,7 +9,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * Audit A-12: Fabrolia's chunk sender keeps NeoForge's aux-light bundle, and has NeoForge's own
+ * Fabrolia's chunk sender keeps NeoForge's aux-light bundle, and has NeoForge's own
  * sendChunk run for ChunkWatchEvent.Sent ({@link VanillaChunkSendsTest}).
  */
 final class NeoForgeChunkSendParityTest {
