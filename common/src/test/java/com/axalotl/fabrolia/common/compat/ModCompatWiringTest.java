@@ -135,9 +135,15 @@ class ModCompatWiringTest {
         for (String method : new String[]{"addTicketWithRadius", "removeTicketWithRadius"}) {
             String route = section(source, "@WrapMethod(method = \"" + method + "\")", "\n    }\n");
             assertTrue(route.contains("original.call(type, pos, radius);"), method);
-            assertTrue(route.contains("RegionScheduler.enqueueGlobalMainOnly(")
-                    && route.contains("() -> self." + method + "(type, pos, radius));"), method);
+            assertTrue(route.contains("RegionScheduler.enqueueGlobalMainOnly(this.fabrolia$onTheWay.")
+                    && route.contains("() -> self." + method + "(type, pos, radius)));"), method);
+            int settle = route.indexOf("this.fabrolia$onTheWay.settle(ticket);");
+            assertTrue(settle > 0 && route.indexOf("original.call(") > settle,
+                    "the changes that islands left come before Main's own: " + method);
         }
+        assertTrue(section(source, "@WrapMethod(method = \"addTicketAndLoadWithRadius\")", "\n    }\n")
+                .contains("enqueueGlobalMainOnly(this.fabrolia$onTheWay.handOver("),
+                "a removal behind it must not run first: vanilla then finds no chunk to load, and the server stops");
     }
 
     /** A warp plate sent an item to another island, and that island ran the plate again. */

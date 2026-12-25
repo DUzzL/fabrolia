@@ -2,8 +2,11 @@ package com.axalotl.fabrolia.common.mixin.server;
 
 import com.axalotl.fabrolia.common.regions.RegionScheduler;
 import com.axalotl.fabrolia.common.regions.RegionalPlayerEntityTicksV2;
+import com.axalotl.fabrolia.common.regions.TicketsOnTheWay;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
+import net.minecraft.server.level.ChunkLevel;
+import net.minecraft.server.level.FullChunkStatus;
 import net.minecraft.server.level.ServerChunkCache;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.Ticket;
@@ -12,6 +15,7 @@ import net.minecraft.world.level.ChunkPos;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
+import org.spongepowered.asm.mixin.Unique;
 
 import java.util.concurrent.CompletableFuture;
 
@@ -51,41 +55,53 @@ public abstract class WorkerTicketRouteMixin {
 
     @Shadow @Final private ServerLevel level;
 
+    @Unique private final TicketsOnTheWay fabrolia$onTheWay = new TicketsOnTheWay();
+
     @WrapMethod(method = "addTicketWithRadius")
     private void fabrolia$routeWorkerRadiusTicketToMain(TicketType type, ChunkPos pos,
                                                         int radius, Operation<Void> original) {
+        var ticket = fabrolia$ticketKey(type, pos, radius);
         if (RegionalPlayerEntityTicksV2.isPhysicalServerThread(
                 this.level.getServer())) {
+            this.fabrolia$onTheWay.settle(ticket);
             original.call(type, pos, radius);
             return;
         }
         ServerChunkCache self = (ServerChunkCache) (Object) this;
-        RegionScheduler.enqueueGlobalMainOnly(
-                () -> self.addTicketWithRadius(type, pos, radius));
+        RegionScheduler.enqueueGlobalMainOnly(this.fabrolia$onTheWay.handOver(ticket,
+                () -> self.addTicketWithRadius(type, pos, radius)));
     }
 
     @WrapMethod(method = "addTicket")
     private void fabrolia$routeWorkerTicketToMain(Ticket ticket, ChunkPos pos,
                                                   Operation<Void> original) {
+        var key = new TicketsOnTheWay.Key(ticket.getType(), pos.pack(), ticket.getTicketLevel());
         if (RegionalPlayerEntityTicksV2.isPhysicalServerThread(
                 this.level.getServer())) {
+            this.fabrolia$onTheWay.settle(key);
             original.call(ticket, pos);
             return;
         }
         ServerChunkCache self = (ServerChunkCache) (Object) this;
-        RegionScheduler.enqueueGlobalMainOnly(() -> self.addTicket(ticket, pos));
+        RegionScheduler.enqueueGlobalMainOnly(this.fabrolia$onTheWay.handOver(key, () -> self.addTicket(ticket, pos)));
     }
 
-    /** Behind the ticket that the same tick added: a removal that ran at once left that ticket for good. */
+    /**
+     * Behind the ticket that the same tick added: a removal that ran at once left that ticket for good. On Main, too,
+     * it comes after what islands did to the ticket before ({@link TicketsOnTheWay}).
+     */
     @WrapMethod(method = "removeTicketWithRadius")
     private void fabrolia$routeWorkerRadiusRemovalToMain(TicketType type, ChunkPos pos,
                                                          int radius, Operation<Void> original) {
+        var ticket = fabrolia$ticketKey(type, pos, radius);
         if (RegionalPlayerEntityTicksV2.isPhysicalServerThread(this.level.getServer())) {
+            this.fabrolia$onTheWay.settle(ticket);
             original.call(type, pos, radius);
             return;
         }
         ServerChunkCache self = (ServerChunkCache) (Object) this;
-        RegionScheduler.enqueueGlobalMainOnly(() -> self.removeTicketWithRadius(type, pos, radius));
+        RegionScheduler.enqueueGlobalMainOnly(this.fabrolia$onTheWay.handOver(ticket,
+                () -> self.removeTicketWithRadius(type, pos, radius)));
     }
 
     /**
@@ -104,14 +120,19 @@ public abstract class WorkerTicketRouteMixin {
         }
         ServerChunkCache self = (ServerChunkCache) (Object) this;
         CompletableFuture<Object> loaded = new CompletableFuture<>();
-        RegionScheduler.enqueueGlobalMainOnly(() ->
+        RegionScheduler.enqueueGlobalMainOnly(this.fabrolia$onTheWay.handOver(fabrolia$ticketKey(type, pos, radius), () ->
                 self.addTicketAndLoadWithRadius(type, pos, radius).whenComplete((result, failure) -> {
                     if (failure == null) {
                         loaded.complete(result);
                     } else {
                         loaded.completeExceptionally(failure);
                     }
-                }));
+                })));
         return loaded;
+    }
+
+    @Unique
+    private static TicketsOnTheWay.Key fabrolia$ticketKey(TicketType type, ChunkPos pos, int radius) {
+        return new TicketsOnTheWay.Key(type, pos.pack(), ChunkLevel.byStatus(FullChunkStatus.FULL) - radius);
     }
 }
