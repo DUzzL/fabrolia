@@ -610,6 +610,12 @@ Key files in `C/regions/`, grouped by topic. Each name is `C/regions/<Name>.java
   the player. The pairing it interrupts is half committed at that point (`IslandEntityTracking`).
 - Main stands still longer than in vanilla when very many chunks unload in one tick: 18,000 chunks take about
   6 s, vanilla 0 to 2.5 s. One player with view distance 16 who jumps between two places does not reach that.
+- The packet handler of another mod on Main does not take the island of the sender (`ForeignMainWork.runPacket`):
+  the sender does not tick meanwhile, but a mob of that island can hit them. If they die while the handler changes
+  their items, an item can be dropped and kept. A claim would make Main wait for the island at every packet of
+  every mod (voice chat, maps, minimaps).
+- A mod that changes the stack of a distant player in place (`getItem(slot).shrink(1)`), or their ender chest,
+  from its island is not seen by `DistantItems`, which knows only calls that set a slot.
 - Maps in item frames read the inventory and equipment of players ticking on another
   island: a documented residual risk (a stale or torn item read); restricting it would
   lose vanilla map updates.
