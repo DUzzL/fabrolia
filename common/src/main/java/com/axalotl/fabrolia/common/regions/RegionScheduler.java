@@ -3267,6 +3267,12 @@ public final class RegionScheduler {
         return p != null && p.stealOne(physicalMain);
     }
 
+    /** Main waits: see {@link RegionWorkerPool#callSpareIfAllWorkersHoldUnits}. */
+    public static void callSpareWorker() {
+        RegionWorkerPool p = pool;
+        if (p != null) p.callSpareIfAllWorkersHoldUnits();
+    }
+
     /** Surface an off-thread tick failure unchanged on the current caller. */
     public static void throwWorkerFailureIfAny() {
         Throwable failure = workerFailureOrNull();

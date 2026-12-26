@@ -247,6 +247,30 @@ class RegionPreparationRoutedCommandTest {
         }
     }
 
+    /** Every worker holds an island that waits for Main, and Main waits for work that only a worker may run. */
+    @Test
+    void globalWorkEndsWhileEveryWorkerWaitsForMain() throws Throwable {
+        try (Fixture f = new Fixture(ServerLevel.class, 2, new long[]{3L})) {
+            var failure = new AtomicReference<Throwable>();
+            var done = new CountDownLatch(2);
+            f.pool.start();
+            for (var island : List.of(f.island, f.extra.getFirst())) {
+                assertTrue(f.pool.enqueueUnit(() -> islandUnit(f, island, 9_100L, failure, done, () ->
+                        assertTrue(IslandCommands.routeEntityOrdinal(f.runtime, island, () -> true)))));
+            }
+            withPoolDeadline(f, () -> {
+                while (!f.island.waitingOnRoutedCommand || !f.extra.getFirst().waitingOnRoutedCommand) Thread.onSpinWait();
+                var global = new java.util.concurrent.CompletableFuture<Void>();
+                assertTrue(f.pool.enqueueGlobal(() -> global.complete(null)));
+                f.runtime.globalPreEntityWorkPending = true;
+                f.runtime.joinGlobalPreEntityWork(global);
+                IslandCommands.drainRoutedBatch();
+                await(done, "the units never ended");
+            });
+            assertNull(failure.get(), () -> String.valueOf(failure.get()));
+        }
+    }
+
     /** A unit of 6 s stopped the server when a mod's command met it. Vanilla waits for a long tick. */
     @Test
     void boundedFenceWaitsForAUnitThatOutlastsItsBudget() throws Exception {

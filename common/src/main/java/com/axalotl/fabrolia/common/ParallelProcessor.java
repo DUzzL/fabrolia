@@ -316,6 +316,7 @@ public final class ParallelProcessor {
                         drained = IslandCommands.routedExecuted() != ran0;
                     }
                     if (!drained) {
+                        RegionScheduler.callSpareWorker();
                         if (System.nanoTime() < spinUntil) {
                             Thread.onSpinWait();
                         } else {

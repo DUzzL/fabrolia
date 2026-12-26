@@ -46,7 +46,12 @@ public final class RegionWorkerPool {
         }
     }
 
+    /**
+     * The last thread is a spare: every other one may hold an island unit that waits for Main, and then nobody would be
+     * left for the work Main itself waits for. It sleeps until Main calls it.
+     */
     private final Thread[] workers;
+    private volatile boolean spareCalled;
     private volatile boolean running;
     private boolean accepting;
     private final Object lifecycleLock = new Object();
@@ -912,7 +917,7 @@ public final class RegionWorkerPool {
     }
 
     RegionWorkerPool(int size, LongSupplier retainedClock, ObjLongConsumer<RegionWorkerPool> idlePark) {
-        this.workers = new Thread[Math.max(1, size)];
+        this.workers = new Thread[Math.max(1, size) + 1];
         this.ready = new ReadyQueue<>(workers.length);
         this.retainedClock = retainedClock;
         this.idlePark = idlePark;
@@ -945,7 +950,7 @@ public final class RegionWorkerPool {
                 t.start();
             }
         }
-        LOGGER.info("RegionWorkerPool: started {} workers", workers.length);
+        LOGGER.info("RegionWorkerPool: started {} workers", size());
     }
 
     void stop() {
@@ -1337,7 +1342,21 @@ public final class RegionWorkerPool {
         }
     }
 
-    public int size() { return workers.length; }
+    /** Without the spare; so many island units may be live at once. */
+    public int size() { return workers.length - 1; }
+
+    /** Main waits for pool work. */
+    void callSpareIfAllWorkersHoldUnits() {
+        if (liveCoordinators < size() || spareCalled
+                || globalTasks.peek() == null && !ready.mayHaveWork()) return;
+        spareCalled = true;
+        LockSupport.unpark(workers[size()]);
+    }
+
+    private void restSpare() {
+        while (!spareCalled && running && fatalFailure == null) LockSupport.park(this);
+        spareCalled = false;
+    }
 
     /** Holds a queue node in OFFERING until admission commits or cancels. */
     private static final class PublicationGate {
@@ -2490,7 +2509,7 @@ public final class RegionWorkerPool {
     }
 
     boolean tryRunEntityCalculation(int size, int minimumBatch, RegionScheduler.IntRangeTask body) {
-        int ranges = Math.min(workers.length, size / minimumBatch);
+        int ranges = Math.min(size(), size / minimumBatch);
         if (ranges < 2 || !(Thread.currentThread() instanceof RegionWorkerThread origin)
                 || origin.readyIndex(this) < 0 || currentThreadCausalStepForThisPoolOrNull() == null) {
             return false;
@@ -3110,8 +3129,10 @@ public final class RegionWorkerPool {
 
     private void workerLoop() {
         RegionWorkerThread me = (RegionWorkerThread) Thread.currentThread();
+        boolean spare = me == workers[size()];
         boolean timerOnly = false;
         long nextOrdinaryProbe = 0L;
+        if (spare) restSpare();
         while (true) {
             Throwable stepFailure = null;
             StepToken step;
@@ -3135,7 +3156,7 @@ public final class RegionWorkerPool {
                 setCausalStep(step);
                 me.outbound.open();
                 pollRetainedUnit(step, me, timerOnly);
-                if (!timerOnly) worked = workOnce(me, true);
+                if (!timerOnly) worked = workOnce(me, !spare);
                 me.outbound.close();
             } catch (Throwable thrown) {
                 stepFailure = publishAndSelectFatal(thrown);
@@ -3184,6 +3205,10 @@ public final class RegionWorkerPool {
             }
             if (stepFailure != null) return;
             if (worked) continue;
+            if (spare) {
+                restSpare();
+                continue;
+            }
             if (!timerOnly) nextOrdinaryProbe = 0L;
             timerOnly = parkIdleWorker(me, nextOrdinaryProbe);
             if (timerOnly && nextOrdinaryProbe == 0L) {
@@ -3402,9 +3427,9 @@ public final class RegionWorkerPool {
             task.run();
             return true;
         }
-        if (liveCoordinators >= workers.length || unitTasks.peek() == null) return false;
+        if (liveCoordinators >= size() || unitTasks.peek() == null) return false;
         synchronized (lifecycleLock) {
-            if (liveCoordinators >= workers.length) return false;
+            if (liveCoordinators >= size()) return false;
             task = unitTasks.poll();
             if (task == null) return false;
             liveCoordinators++;
@@ -3433,12 +3458,12 @@ public final class RegionWorkerPool {
     /** Idle scout only; admission rechecks under lifecycleLock. */
     private boolean mayHaveEligibleUnit() {
         return retainedTails.peek() != null
-                || (liveCoordinators < workers.length && unitTasks.peek() != null);
+                || (liveCoordinators < size() && unitTasks.peek() != null);
     }
 
     /** Caller holds lifecycleLock. A full-to-eligible transition can wake a parked carrier. */
     private boolean releaseCoordinatorLocked() {
-        return liveCoordinators-- == workers.length && fatalFailure == null
+        return liveCoordinators-- == size() && fatalFailure == null
                 && unitTasks.peek() != null;
     }
 
