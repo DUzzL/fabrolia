@@ -1493,7 +1493,17 @@ public final class RegionScheduler {
                                          LevelChunk chunk) {
         if (!active) return;
         RegionizedServer rs = PER_LEVEL.get(level);
-        if (rs != null) rs.onChunkFullTransition(packedChunkPos, nowFull, chunk);
+        if (rs != null) rs.onChunkFullTransition(packedChunkPos, nowFull && stillWanted(level, packedChunkPos), chunk);
+    }
+
+    /**
+     * Vanilla finishes a chunk whose ticket went away while it loaded, and then drops it without an unload event.
+     * C2ME's own holder reports in order, and its level is only a target.
+     */
+    private static boolean stillWanted(ServerLevel level, long packedChunkPos) {
+        ChunkHolder holder = level.getChunkSource().chunkMap.getUpdatingChunkIfPresent(packedChunkPos);
+        return holder != null && (holder.getClass() != ChunkHolder.class
+                || holder.getFullStatus().isOrAfter(FullChunkStatus.FULL));
     }
 
     // Main-thread sync queue: entities a region task may not tick.
