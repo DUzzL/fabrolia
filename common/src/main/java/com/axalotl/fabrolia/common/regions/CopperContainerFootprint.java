@@ -78,7 +78,9 @@ public final class CopperContainerFootprint {
             for (int z = minZ; z <= maxZ; z++) {
                 // Includes committed adjacent halo cells even without materialized Regions.
                 long key = ChunkPos.pack(x, z);
-                if (!coversOwner(rs.islandOwnerOfCell(key), source, visitor, includeClaims)) return false;
+                Region region = rs.regionizer().peekByGridKey(key);
+                boolean loaded = region != null && region.fullChunkCount.get() > 0;
+                if (loaded && !coversOwner(rs.islandOwnerOfCell(key), source, visitor, includeClaims)) return false;
                 // Native hasContainerOpen reads each candidate's openedChestPos block state
                 // before comparing coordinates. TRACKED candidates are queryable too.
                 // This is a single state read, not another transport turn or opener search.

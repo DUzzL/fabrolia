@@ -16,7 +16,8 @@ import java.util.function.LongPredicate;
 
 /**
  * Per-lane natural-spawn candidate chunks (Chebyshev radius {@link #RADIUS}).
- * Islands are separated by at least 16 chunks, so per-lane squares partition vanilla's set exactly.
+ * Players of two islands are more than 16 chunks apart (at least 8 empty chunks and 4 loaded ones around each),
+ * so per-lane squares partition vanilla's set exactly.
  */
 public final class NaturalSpawnChunks {
 

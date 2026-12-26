@@ -60,10 +60,12 @@ import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.unsafe;
 @Isolated
 @Timeout(20)
 class IslandEntityPhaseScopeTest {
-    private static final BlockPos SOURCE = new BlockPos(127, 64, 16);
-    private static final BlockPos TARGET = new BlockPos(128, 64, 16);
-    private static final BlockPos FOREIGN = new BlockPos(384, 64, 16);
-    private static final BlockPos GLOBAL = new BlockPos(512, 64, 16);
+    private static final int SIDE = 1 << RegionGrid.DEFAULT_SHIFT;
+    private static final int CELL_BLOCKS = SIDE << 4;
+    private static final BlockPos SOURCE = new BlockPos(CELL_BLOCKS - 1, 64, 16);
+    private static final BlockPos TARGET = new BlockPos(CELL_BLOCKS, 64, 16);
+    private static final BlockPos FOREIGN = new BlockPos(3 * CELL_BLOCKS, 64, 16);
+    private static final BlockPos GLOBAL = new BlockPos(4 * CELL_BLOCKS, 64, 16);
 
     @BeforeAll
     static void bootstrapMinecraft() {
@@ -572,7 +574,7 @@ class IslandEntityPhaseScopeTest {
             List<Object> trace = new ArrayList<>();
             var random = new java.util.Random(seed);
             Region[] regions = {f.source, f.target, f.foreign};
-            int[] chunkX = {0, 8, 24};
+            int[] chunkX = {0, SIDE, 3 * SIDE};
             List<Integer> ids = new ArrayList<>();
             for (int id = 1; id <= 400; id++) ids.add(id);
             java.util.Collections.shuffle(ids, random);
@@ -656,7 +658,7 @@ class IslandEntityPhaseScopeTest {
             List<Object> trace = new ArrayList<>();
             List<Entity> members = new ArrayList<>();
             for (int id = 1; id <= 8_192; id++) members.add(VisitProbe.at(id, f.source, 0, trace));
-            members.add(VisitProbe.at(8_193, f.target, 8, trace));
+            members.add(VisitProbe.at(8_193, f.target, SIDE, trace));
             cut.set(f, members);
             onWorker(() -> {
                 RegionWorkerThread worker = (RegionWorkerThread) Thread.currentThread();
@@ -709,9 +711,9 @@ class IslandEntityPhaseScopeTest {
             PassCut cut = installCut(f);
             List<Object> trace = new ArrayList<>();
             VisitProbe first = VisitProbe.at(30, f.source, 0, trace);
-            VisitProbe second = VisitProbe.at(20, f.target, 8, trace);
+            VisitProbe second = VisitProbe.at(20, f.target, SIDE, trace);
             VisitProbe third = VisitProbe.at(10, f.source, 0, trace);
-            VisitProbe nested = VisitProbe.at(40, f.target, 8, trace);
+            VisitProbe nested = VisitProbe.at(40, f.target, SIDE, trace);
             cut.set(f, List.of(first, second, third));
             onWorker(() -> {
                 RegionWorkerThread worker = (RegionWorkerThread) Thread.currentThread();
@@ -931,7 +933,7 @@ class IslandEntityPhaseScopeTest {
         try (Fixture f = new Fixture()) {
             PassCut cut = installCut(f);
             List<Object> trace = new ArrayList<>();
-            cut.set(f, List.of(VisitProbe.at(1, f.target, 8, trace)));
+            cut.set(f, List.of(VisitProbe.at(1, f.target, SIDE, trace)));
             EpochDomain domain = f.own.domain;
             long epoch = domain.epoch;
             f.target.groupedEpoch = epoch - 1;
@@ -1191,12 +1193,13 @@ class IslandEntityPhaseScopeTest {
     @Test
     void ordinaryVanillaBlastAndFinalMovementStayInsideTheExclusiveHalo() throws Exception {
         try (Fixture fixture = new Fixture()) {
+            double edge = CELL_BLOCKS - 0.5;
             assertTrue(TntExplosionFootprint.ownsFootprint(fixture.runtime, fixture.own,
-                    127.5, 16, 0.8, 0, 4));
+                    edge, 16, 0.8, 0, 4));
             assertFalse(TntExplosionFootprint.ownsFootprint(fixture.runtime, fixture.own,
-                    127.5, 16, 0, 0, 128), "serialized large blasts cannot use a normal halo");
+                    edge, 16, 0, 0, 128), "serialized large blasts cannot use a normal halo");
             assertFalse(TntExplosionFootprint.ownsFootprint(fixture.runtime, fixture.own,
-                    127.5, 16, 150, 0, 4), "the final movement can leave the owner before detonation");
+                    edge, 16, CELL_BLOCKS + 22, 0, 4), "the final movement can leave the owner before detonation");
         }
     }
 
@@ -1204,12 +1207,12 @@ class IslandEntityPhaseScopeTest {
     void blastAdmissionRejectsForeignOrUnownedCellsEvenForAnOwnedCenter() throws Exception {
         try (Fixture fixture = new Fixture()) {
             assertFalse(TntExplosionFootprint.ownsFootprint(fixture.runtime, fixture.own,
-                    255.5, 16, 0, 0, 4));
+                    2 * CELL_BLOCKS - 0.5, 16, 0, 0, 4));
             assertFalse(TntExplosionFootprint.ownsFootprint(fixture.runtime, fixture.own,
-                    383.5, 16, 0, 0, 4));
+                    3 * CELL_BLOCKS - 0.5, 16, 0, 0, 4));
             fixture.own.retired = true;
             assertFalse(TntExplosionFootprint.ownsFootprint(fixture.runtime, fixture.own,
-                    127.5, 16, 0, 0, 4));
+                    CELL_BLOCKS - 0.5, 16, 0, 0, 4));
         }
     }
 
@@ -1219,8 +1222,8 @@ class IslandEntityPhaseScopeTest {
             assertFalse(TntExplosionFootprint.ownsFootprint(fixture.runtime, fixture.own,
                     -0.5, -0.5, 0, 0, 4));
             var domains = new Long2ObjectOpenHashMap<EpochDomain>();
-            for (int x : new int[]{-8, 0}) {
-                for (int z : new int[]{-8, 0}) {
+            for (int x : new int[]{-SIDE, 0}) {
+                for (int z : new int[]{-SIDE, 0}) {
                     domains.put(fixture.runtime.regionizer().grid.keyFor(x, z), fixture.own.domain);
                 }
             }
@@ -1233,18 +1236,19 @@ class IslandEntityPhaseScopeTest {
     @Test
     void invalidOrUnboundedBlastFootprintsTakeTheFencedLane() throws Exception {
         try (Fixture fixture = new Fixture()) {
+            double edge = CELL_BLOCKS - 0.5;
             for (double invalid : new double[]{Double.NaN, Double.POSITIVE_INFINITY, 30_000_000}) {
                 assertFalse(TntExplosionFootprint.ownsFootprint(fixture.runtime, fixture.own,
                         invalid, 16, 0, 0, 4));
             }
             for (float power : new float[]{Float.NaN, Float.POSITIVE_INFINITY, -1, 129}) {
                 assertFalse(TntExplosionFootprint.ownsFootprint(fixture.runtime, fixture.own,
-                        127.5, 16, 0, 0, power));
+                        edge, 16, 0, 0, power));
             }
             assertFalse(TntExplosionFootprint.ownsFootprint(fixture.runtime, fixture.own,
-                    127.5, 16, Double.NaN, 0, 4));
+                    edge, 16, Double.NaN, 0, 4));
             assertFalse(TntExplosionFootprint.ownsFootprint(fixture.runtime, fixture.own,
-                    127.5, 16, 1_000_000, 1_000_000, 4));
+                    edge, 16, 1_000_000, 1_000_000, 4));
         }
     }
 
@@ -1275,8 +1279,8 @@ class IslandEntityPhaseScopeTest {
     private static final class Fixture implements AutoCloseable {
         final TestLevel level = TestLevel.create();
         final TestLevel otherLevel = TestLevel.create();
-        final RegionizedServer runtime = new RegionizedServer(level, new RegionGrid(3));
-        final RegionizedServer otherRuntime = new RegionizedServer(otherLevel, new RegionGrid(3));
+        final RegionizedServer runtime = new RegionizedServer(level, new RegionGrid(RegionGrid.DEFAULT_SHIFT));
+        final RegionizedServer otherRuntime = new RegionizedServer(otherLevel, new RegionGrid(RegionGrid.DEFAULT_SHIFT));
         final IslandRegistry.PIsland own = new IslandRegistry.PIsland(1, 0);
         final IslandRegistry.PIsland other = new IslandRegistry.PIsland(2, 0);
         final Region source;
@@ -1295,15 +1299,21 @@ class IslandEntityPhaseScopeTest {
         Fixture() throws Exception {
             levels = (Map<ServerLevel, RegionizedServer>) TestUnsafe.getUnchecked(RegionScheduler.class, null, "PER_LEVEL");
             own.level = other.level = level;
+            long sourceKey = runtime.regionizer().grid.keyFor(0, 0);
+            long targetKey = runtime.regionizer().grid.keyFor(SIDE, 0);
+            long foreignKey = runtime.regionizer().grid.keyFor(3 * SIDE, 0);
+            own.cells.add(sourceKey);
+            own.haloCells.add(targetKey);
+            other.cells.add(foreignKey);
             Long2ObjectOpenHashMap<EpochDomain> domains = new Long2ObjectOpenHashMap<>();
-            domains.put(runtime.regionizer().grid.keyFor(0, 0), own.domain);
-            domains.put(runtime.regionizer().grid.keyFor(8, 0), own.domain); // write halo
-            domains.put(runtime.regionizer().grid.keyFor(24, 0), other.domain);
+            domains.put(sourceKey, own.domain);
+            domains.put(targetKey, own.domain); // write halo
+            domains.put(foreignKey, other.domain);
             TestUnsafe.setUnchecked(RegionizedServer.class, runtime, "cellDomainSnapshot", domains);
             runtime.asyncActive = true;
-            source = runtime.regionizer().regionForGridKey(runtime.regionizer().grid.keyFor(0, 0));
-            target = runtime.regionizer().regionForGridKey(runtime.regionizer().grid.keyFor(8, 0));
-            foreign = runtime.regionizer().regionForGridKey(runtime.regionizer().grid.keyFor(24, 0));
+            source = runtime.regionizer().regionForGridKey(sourceKey);
+            target = runtime.regionizer().regionForGridKey(targetKey);
+            foreign = runtime.regionizer().regionForGridKey(foreignKey);
             markQueueJoined(own.domain, 8);
             TestUnsafe.setUnchecked(RegionScheduler.class, null, "orphanFatalFailure", null);
             levels.put(level, runtime);
@@ -1395,7 +1405,7 @@ class IslandEntityPhaseScopeTest {
         @Override public LivingEntity getIndirectSourceEntity() { return null; }
         @Override public Entity getDirectSourceEntity() { return null; }
         @Override public float radius() { return 4; }
-        @Override public Vec3 center() { return new Vec3(127.5, 64, 16.5); }
+        @Override public Vec3 center() { return new Vec3(CELL_BLOCKS - 0.5, 64, 16.5); }
         @Override public boolean canTriggerBlocks() { return false; }
         @Override public boolean shouldAffectBlocklikeEntities() { return true; }
     }

@@ -103,7 +103,7 @@ class ScheduledTickHoldTest {
         for (PulseTicks container : broken) assertTrue(container.usedUp);
 
         PulseTicks later = new PulseTicks();
-        f.install(later, Fixture.tick(Blocks.OBSERVER, new ChunkPos(0, 5)));
+        f.install(later, Fixture.tick(Blocks.OBSERVER, new ChunkPos(3, 0)));
         long start = System.nanoTime();
         f.unit(() -> {
             while (!IslandScheduledTicks.preflightIslandScheduled(f.runtime, f.owner.domain, NOW + 1)) Thread.onSpinWait();
@@ -139,7 +139,7 @@ class ScheduledTickHoldTest {
 
     private static final class Fixture {
         final TestLevel level = TestUnsafe.allocate(TestLevel.class);
-        final RegionizedServer runtime = new RegionizedServer(level, new RegionGrid(3));
+        final RegionizedServer runtime = new RegionizedServer(level, new RegionGrid(RegionGrid.DEFAULT_SHIFT));
         final TickDomainsProductionPathTest.TestLevelTicks<Block> ticks = new TickDomainsProductionPathTest.TestLevelTicks<>();
         final IslandRegistry.PIsland owner;
         final PulseTicks refused = new PulseTicks();

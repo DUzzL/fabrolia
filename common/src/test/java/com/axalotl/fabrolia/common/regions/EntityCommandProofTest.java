@@ -142,7 +142,8 @@ final class EntityCommandProofTest {
     @Test
     void positionsAreAppliedAsVanillaAppliesThem() {
         RegionGrid grid = new RegionGrid(RegionGrid.DEFAULT_SHIFT);
-        LongPredicate core = cell -> cell == grid.keyFor(0, 0);   // blocks 0..127 in x and z
+        int cellBlocks = 16 << grid.shift;
+        LongPredicate core = cell -> cell == grid.keyFor(0, 0);
         CommandSourceStack block = source(10.5, 64, 10.5);
 
         EntityCommandProof.Shape moved = proof(
@@ -153,22 +154,24 @@ final class EntityCommandProofTest {
         assertEquals(new AABB(27.5, 61, 7.5, 34.5, 68, 14.5), EntityCommandProof.absoluteBox(moved.targets(), s),
                 "the selector box is taken around the moved source");
 
+        int inCore = cellBlocks - 8;
+        int nextCell = cellBlocks + 2;
         assertNotNull(EntityCommandProof.positionsLocal(proof(
-                "execute if block 120 64 10 minecraft:stone run kill @e[type=minecraft:marker,distance=..3]"),
+                "execute if block " + inCore + " 64 10 minecraft:stone run kill @e[type=minecraft:marker,distance=..3]"),
                 block, grid, core), "a tested block in core");
         assertNull(EntityCommandProof.positionsLocal(proof(
-                "execute if block 130 64 10 minecraft:stone run kill @e[type=minecraft:marker,distance=..3]"),
+                "execute if block " + nextCell + " 64 10 minecraft:stone run kill @e[type=minecraft:marker,distance=..3]"),
                 block, grid, core), "a tested block in the next cell");
         assertNull(EntityCommandProof.positionsLocal(proof(
-                "execute positioned 120 64 10 unless block ~10 ~ ~ minecraft:air run kill @e[type=minecraft:marker,distance=..1]"),
+                "execute positioned " + inCore + " 64 10 unless block ~10 ~ ~ minecraft:air run kill @e[type=minecraft:marker,distance=..1]"),
                 block, grid, core), "the test reads the moved source's relative position");
 
         assertNotNull(EntityCommandProof.positionsLocal(proof(
-                "tp @e[type=minecraft:marker,distance=..3] 124.5 64 10.5"), block, grid, core),
-                "destination + reach + margin = 127.5, still in the cell");
+                "tp @e[type=minecraft:marker,distance=..3] " + (cellBlocks - 3.5) + " 64 10.5"), block, grid, core),
+                "destination + reach + margin stays inside the cell");
         assertNull(EntityCommandProof.positionsLocal(proof(
-                "tp @e[type=minecraft:marker,distance=..3] 125.5 64 10.5"), block, grid, core),
-                "destination + reach + margin reaches x = 128");
+                "tp @e[type=minecraft:marker,distance=..3] " + (cellBlocks - 2.5) + " 64 10.5"), block, grid, core),
+                "destination + reach + margin reaches the next cell");
         assertNull(EntityCommandProof.positionsLocal(proof(
                 "tp @e[type=minecraft:marker,distance=..3] ~ ~ ~-8"), block, grid, core),
                 "a relative destination resolves against the source");
@@ -177,16 +180,18 @@ final class EntityCommandProofTest {
     @Test
     void aPassengerLandsAtItsOffsetFromTheMovedEntity() {
         RegionGrid grid = new RegionGrid(RegionGrid.DEFAULT_SHIFT);
-        LongPredicate core = cell -> cell == grid.keyFor(0, 0);   // blocks 0..127 in x and z
-        Vec3 destination = new Vec3(60.5, 64, 60.5);
+        int cellBlocks = 16 << grid.shift;
+        int half = cellBlocks / 2;
+        LongPredicate core = cell -> cell == grid.keyFor(0, 0);
+        Vec3 destination = new Vec3(half - 3.5, 64, half - 3.5);
         Vec3 vehicle = new Vec3(10.5, 64, 10.5);
         assertTrue(EntityCommandProof.landsInCore(destination, vehicle, vehicle.add(0, 1.5, 0), grid, core),
                 "a seated passenger lands on the destination");
-        assertTrue(EntityCommandProof.landsInCore(destination, vehicle, new Vec3(70.5, 64, 10.5), grid, core),
-                "60 blocks east of its vehicle: lands at x = 120.5, reach and margin end at 123.5");
-        assertFalse(EntityCommandProof.landsInCore(destination, vehicle, new Vec3(80.5, 64, 10.5), grid, core),
-                "70 blocks east of its vehicle: lands at x = 130.5, in the next cell");
-        assertFalse(EntityCommandProof.landsInCore(destination, vehicle, new Vec3(10.5, 64, -60), grid, core),
+        assertTrue(EntityCommandProof.landsInCore(destination, vehicle, new Vec3(10.5 + half - 4, 64, 10.5), grid, core),
+                "offset passenger plus reach and margin stays inside the cell");
+        assertFalse(EntityCommandProof.landsInCore(destination, vehicle, new Vec3(10.5 + half + 6, 64, 10.5), grid, core),
+                "larger offset lands in the next cell");
+        assertFalse(EntityCommandProof.landsInCore(destination, vehicle, new Vec3(10.5, 64, 10.5 - half), grid, core),
                 "the offset counts in z as well");
     }
 
@@ -219,15 +224,15 @@ final class EntityCommandProofTest {
     @Test
     void columnsIncludeTheSectionSearchMargin() {
         RegionGrid grid = new RegionGrid(RegionGrid.DEFAULT_SHIFT);
-        // Core = the single cell of chunks 0..7 x 0..7 (blocks 0..127).
+        int cellBlocks = 16 << grid.shift;
         LongPredicate core = cell -> cell == grid.keyFor(0, 0);
         assertTrue(EntityCommandProof.columnsInCore(new AABB(10, 60, 10, 20, 70, 20), grid, core));
-        assertTrue(EntityCommandProof.columnsInCore(new AABB(2, 60, 2, 125.9, 70, 125.9), grid, core),
+        assertTrue(EntityCommandProof.columnsInCore(new AABB(2, 60, 2, cellBlocks - 2.1, 70, cellBlocks - 2.1), grid, core),
                 "the 2-block margin stays inside the cell");
         assertFalse(EntityCommandProof.columnsInCore(new AABB(1.9, 60, 10, 20, 70, 20), grid, core),
                 "minX - 2 reaches the chunk column at x = -1");
-        assertFalse(EntityCommandProof.columnsInCore(new AABB(10, 60, 10, 126, 70, 20), grid, core),
-                "maxX + 2 reaches x = 128, the next cell");
+        assertFalse(EntityCommandProof.columnsInCore(new AABB(10, 60, 10, cellBlocks - 2, 70, 20), grid, core),
+                "maxX + 2 reaches the next cell");
         assertFalse(EntityCommandProof.columnsInCore(new AABB(10, 60, 10, 20000, 70, 20), grid, cell -> true),
                 "a box wider than a few cells is never walked");
     }

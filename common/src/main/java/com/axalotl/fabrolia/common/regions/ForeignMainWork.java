@@ -44,8 +44,8 @@ public final class ForeignMainWork {
     /** Code that runs again and again takes the islands of the places it changed in this many last runs. */
     static final int KEEP_RUNS = 20;
     private static final int MOST_PLACES = 256;
-    /** A query over more cells than this (8 x 8 chunks each) takes no islands. */
-    private static final int MOST_CELLS = 64;
+    /** A query over more cells than this takes no islands. */
+    private static final int MOST_CELLS = 256;
     /** How many changed stacks per window are looked up in the inventories that the code has read. */
     private static final int MOST_STACK_SEARCHES = 64;
     private static final long FIRST_LOCK_READING_NANOS = 100_000_000L;

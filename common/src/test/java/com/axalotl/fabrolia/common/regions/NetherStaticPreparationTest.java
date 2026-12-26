@@ -76,12 +76,28 @@ class NetherStaticPreparationTest {
     @Test
     void newDemandStillTakesAMainTurnWhileALoadRuns() throws Exception {
         try (Fixture fixture = new Fixture(true)) {
-            fixture.loading.put(fixture.chunk, new CompletableFuture<>());
+            fixture.loading.put(new NetherPortalPreparation.ChunkRef(fixture.level, ChunkPos.pack(1, 1)),
+                    new CompletableFuture<>());
             fixture.lastMainTurnWaitedOnlyForLoads();
-            // A distant ownerless cell has no FULL anchor yet: Main must add its ticket.
-            fixture.chunks.add(new NetherPortalPreparation.ChunkRef(fixture.level, ChunkPos.pack(1000, 1000)));
+            // The ownerless center has no FULL anchor yet: Main must add its ticket.
+            fixture.required.clear();
             fixture.request.footprint();
             assertTrue(fixture.request.wantsMainTurn());
+        }
+    }
+
+    /** With 4x4 cells the search square reaches past the halo of its center. */
+    @Test
+    void emptyCellsAwayFromTheCenterNeitherLoadNorWaitForAnIsland() throws Exception {
+        try (Fixture fixture = new Fixture(true, 2)) {
+            for (int z = -8; z <= 8; z++) for (int x = -8; x <= 8; x++)
+                fixture.chunks.add(new NetherPortalPreparation.ChunkRef(fixture.level, ChunkPos.pack(x, z)));
+            assertEquals(12 * 12, fixture.request.footprint().size(), "the center's cell and its halo");
+            var loaded = new NetherPortalPreparation.ChunkRef(fixture.level, ChunkPos.pack(8, 8));
+            fixture.runtime.regionizer().regionForGridKey(ChunkPos.pack(2, 2))
+                    .applyFullChunkTransition(loaded.chunkKey(), true);
+            assertTrue(fixture.request.footprint().contains(loaded), "a loaded chunk gets an island: the body waits for it");
+            assertEquals(Set.of(fixture.chunk), fixture.required.keySet(), "only the center is loaded for ownership");
         }
     }
 
@@ -102,18 +118,24 @@ class NetherStaticPreparationTest {
         final Object oldGrid = field(RegionScheduler.class, "grid").get(null);
         final ServerLevel level;
         final NetherPortalPreparation.Request request;
+        final RegionizedServer runtime;
         final Map<ServerLevel, RegionizedServer> runtimes;
         final Map<ServerLevel, Object> borders;
         final NetherPortalPreparation.ChunkRef chunk;
         final Set<NetherPortalPreparation.ChunkRef> chunks;
+        final Map<NetherPortalPreparation.ChunkRef, ChunkStatus> required;
         final Map<NetherPortalPreparation.ChunkRef, CompletableFuture<ChunkResult<ChunkAccess>>> loading =
                 new LinkedHashMap<>();
 
-        @SuppressWarnings("unchecked")
         Fixture(boolean async) throws Exception {
+            this(async, 3);
+        }
+
+        @SuppressWarnings("unchecked")
+        Fixture(boolean async, int shift) throws Exception {
             sun.misc.Unsafe unsafe = (sun.misc.Unsafe) field(sun.misc.Unsafe.class, "theUnsafe").get(null);
             level = (ServerLevel) unsafe.allocateInstance(TestLevel.class);
-            RegionizedServer runtime = new RegionizedServer(level, new RegionGrid(3));
+            runtime = new RegionizedServer(level, new RegionGrid(shift));
             runtime.asyncActive = async;
             runtimes = (Map<ServerLevel, RegionizedServer>) field(RegionScheduler.class, "PER_LEVEL").get(null);
             borders = (Map<ServerLevel, Object>) field(NetherPortalPreparation.class, "BORDERS").get(null);
@@ -127,12 +149,13 @@ class NetherStaticPreparationTest {
             chunk = new NetherPortalPreparation.ChunkRef(level, 0L);
             chunks = new LinkedHashSet<>(Set.of(chunk));
             field(NetherPortalPreparation.Request.class, "chunks").set(request, chunks);
-            field(NetherPortalPreparation.Request.class, "required").set(request, new LinkedHashMap<>(Map.of(chunk, ChunkStatus.FULL)));
+            required = new LinkedHashMap<>(Map.of(chunk, ChunkStatus.FULL));
+            field(NetherPortalPreparation.Request.class, "required").set(request, required);
             field(NetherPortalPreparation.Request.class, "loading").set(request, loading);
             field(NetherPortalPreparation.Request.class, "awaitedLoads").set(request, ConcurrentHashMap.newKeySet());
             runtimes.put(level, runtime);
             borders.put(level, border);
-            field(RegionScheduler.class, "grid").set(null, new RegionGrid(3));
+            field(RegionScheduler.class, "grid").set(null, new RegionGrid(shift));
             field(RegionScheduler.class, "active").setBoolean(null, true);
         }
 

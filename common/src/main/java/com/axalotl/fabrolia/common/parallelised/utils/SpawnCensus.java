@@ -94,9 +94,9 @@ public final class SpawnCensus {
         return HashCommon.invMix(mapKey);
     }
 
-    /** 64-bit occupancy word per 8×8 cell of one ledger map; updated inside the ledger key remap. */
+    /** Occupancy word per region cell of one ledger map; updated inside the ledger key remap. */
     static final class CellIndex {
-        private static final int SHIFT = 3;
+        private static final int SHIFT = RegionGrid.DEFAULT_SHIFT;
         private static final int LOCAL_MASK = (1 << SHIFT) - 1;
         private final ConcurrentHashMap<Long, Cell> byCell = new ConcurrentHashMap<>();
 

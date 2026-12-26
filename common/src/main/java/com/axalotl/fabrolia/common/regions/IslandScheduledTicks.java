@@ -695,18 +695,31 @@ public final class IslandScheduledTicks {
         return due;
     }
 
-    /** True when a populated halo cell of {@code d}'s island lacks its one-cell write margin. */
+    /**
+     * True when a chunk is loaded within two cells of the island's core that the next rebuild will join to it: in a
+     * halo cell without its one-cell write margin, or right behind the halo. Lightning, conduits and raids reach there.
+     */
     static boolean hasOpenPopulatedFrontier(RegionizedServer rs, EpochDomain d) {
         IslandRegistry.PIsland owner = d.owner;
         if (owner == null) return false;
         var haloCells = owner.haloCells.iterator();
         while (haloCells.hasNext()) {
             long cellKey = haloCells.nextLong();
-            Region halo = rs.regionizer().peekByGridKey(cellKey);
-            if (halo == null || halo.fullChunkCount.get() <= 0) continue;
-            if (!hasClosedScheduledFrontier(rs, d, cellKey)) return true;
+            boolean populated = isPopulated(rs.regionizer().peekByGridKey(cellKey));
+            for (int dx = -1; dx <= 1; dx++) {
+                for (int dz = -1; dz <= 1; dz++) {
+                    long key = ChunkPos.pack((int) cellKey + dx, (int) (cellKey >> 32) + dz);
+                    Region near = rs.regionizer().peekByGridKey(key);
+                    if ((populated || isPopulated(near))
+                            && (near == null ? rs.domainForCreation(key) : near.domain) != d) return true;
+                }
+            }
         }
         return false;
+    }
+
+    static boolean isPopulated(Region region) {
+        return region != null && region.fullChunkCount.get() > 0;
     }
 
     private static boolean hasClosedScheduledFrontier(

@@ -242,17 +242,18 @@ class CrossDimProjectionTest {
 
     @Test
     void populatedProjectionRetainsExtremeScaleEdgesWithoutExpandingEmptySpace() {
-        LongOpenHashSet populated = cells(cellKey(-2, 0), cellKey(-1, 0),
+        int reach = CrossDimProjection.OVERWORLD_PORTAL_RADIUS / (16 << SHIFT);
+        LongOpenHashSet populated = cells(cellKey(-(reach + 1), 0), cellKey(-reach, 0),
                 cellKey(0, 0), cellKey(Integer.MAX_VALUE, Integer.MAX_VALUE),
-                cellKey(0, -2), cellKey(0, -1));
+                cellKey(0, -(reach + 1)), cellKey(0, -reach));
         LongOpenHashSet projected = new LongOpenHashSet();
         CrossDimProjection.projectOnto(cells(cellKey(0, 0)), populated, SHIFT,
-                30_000_000.0 / 0.00001, 128, projected);
-        assertEquals(cells(cellKey(-1, 0), cellKey(0, 0),
-                cellKey(Integer.MAX_VALUE, Integer.MAX_VALUE), cellKey(0, -1)), projected);
+                30_000_000.0 / 0.00001, CrossDimProjection.OVERWORLD_PORTAL_RADIUS, projected);
+        assertEquals(cells(cellKey(-reach, 0), cellKey(0, 0),
+                cellKey(Integer.MAX_VALUE, Integer.MAX_VALUE), cellKey(0, -reach)), projected);
         assertTrue(CrossDimProjection.linked(cells(cellKey(0, 0)),
                 cells(cellKey(Integer.MAX_VALUE, Integer.MAX_VALUE)), SHIFT,
-                30_000_000.0 / 0.00001, 128));
+                30_000_000.0 / 0.00001, CrossDimProjection.OVERWORLD_PORTAL_RADIUS));
     }
 
     @Test
@@ -284,13 +285,14 @@ class CrossDimProjectionTest {
 
     @Test
     void expandedContinuousCellFringeAndDilationRetainTheirExactUpperEdge() {
+        int reach = CrossDimProjection.OVERWORLD_PORTAL_RADIUS / (16 << SHIFT);
         LongOpenHashSet projected = new LongOpenHashSet();
         CrossDimProjection.projectOnto(cells(cellKey(0, 0)),
-                cells(cellKey(511, 0), cellKey(512, 0), cellKey(513, 0)),
-                SHIFT, 512.0, 128, projected);
-        // x=127.75 scales into cell 511; the search radius also reaches 512,
-        // but the source's exclusive endpoint must not extend reach into 513.
-        assertEquals(cells(cellKey(511, 0), cellKey(512, 0)), projected);
+                cells(cellKey(511, 0), cellKey(511 + reach, 0), cellKey(512 + reach, 0)),
+                SHIFT, 512.0, CrossDimProjection.OVERWORLD_PORTAL_RADIUS, projected);
+        // The cell interior scales into cell 511; dilation reaches 511 + reach,
+        // while the exclusive upper endpoint must not extend reach into 512 + reach.
+        assertEquals(cells(cellKey(511, 0), cellKey(511 + reach, 0)), projected);
     }
 
     @Test

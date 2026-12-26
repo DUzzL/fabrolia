@@ -689,7 +689,7 @@ public final class IslandEntityTracking {
      * re-reads {@code r.domain}. Cells without a Region are never memoized.
      */
     private static final class OwnedCells {
-        private static final int SLOTS = 32;
+        private static final int SLOTS = 128;
         private final RegionizedServer runtime;
         private final EpochDomain domain;
         private final long[] cells = new long[SLOTS];

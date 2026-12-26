@@ -41,9 +41,10 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 final class VanillaChunkSendsTest {
 
     /** In the player's island, in a second island, and in nobody's. */
+    private static final int SIDE = 1 << RegionGrid.DEFAULT_SHIFT;
     private static final ChunkPos HOME = new ChunkPos(1, 1);
-    private static final ChunkPos HOME_FAR = new ChunkPos(1, 7);
-    private static final ChunkPos OTHER = new ChunkPos(25, 1);
+    private static final ChunkPos HOME_FAR = new ChunkPos(1, SIDE - 1);
+    private static final ChunkPos OTHER = new ChunkPos(3 * SIDE + 1, 1);
     private static final ChunkPos NOBODYS = new ChunkPos(400, 400);
 
     @BeforeAll

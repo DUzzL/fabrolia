@@ -12,11 +12,14 @@ import java.util.List;
 import static org.junit.jupiter.api.Assertions.*;
 
 final class RegionalTickingCellsTest {
-    private static final long FIRST = ChunkPos.pack(-8, 32);
-    private static final long LAST_IN_CELL = ChunkPos.pack(-1, 39);
-    private static final long OTHER = ChunkPos.pack(32, -8);
-    private static final long BORDER = ChunkPos.pack(-31, -39);
-    private static final long INNER = ChunkPos.pack(-7, 32);
+    private static final int SHIFT = RegionGrid.DEFAULT_SHIFT;
+    private static final int SIDE = 1 << SHIFT;
+    private static final int PER_CELL = SIDE * SIDE;
+    private static final long FIRST = ChunkPos.pack(-SIDE, 4 * SIDE);
+    private static final long LAST_IN_CELL = ChunkPos.pack(-1, 5 * SIDE - 1);
+    private static final long OTHER = ChunkPos.pack(4 * SIDE, -SIDE);
+    private static final long BORDER = ChunkPos.pack(-4 * SIDE + 1, -5 * SIDE + 1);
+    private static final long INNER = ChunkPos.pack(-SIDE + 1, 4 * SIDE);
 
     @BeforeAll
     static void bootstrapMinecraft() {
@@ -36,7 +39,7 @@ final class RegionalTickingCellsTest {
         var nested = new ArrayList<Long>();
         Thread owner = Thread.currentThread();
 
-        assertTrue(RegionalTickingCells.tryForEach(original, cells, 3, key -> {
+        assertTrue(RegionalTickingCells.tryForEach(original, cells, SHIFT, key -> {
             assertSame(owner, Thread.currentThread());
             visited.add(key);
             String holder = holders.get(key);
@@ -46,7 +49,7 @@ final class RegionalTickingCellsTest {
                 holders.remove(OTHER);
                 builder.set(FIRST, (byte) 32);
                 builder.set(INNER, (byte) 30);
-                assertTrue(RegionalTickingCells.tryForEach(builder.publish(), cells, 3, nested::add));
+                assertTrue(RegionalTickingCells.tryForEach(builder.publish(), cells, SHIFT, nested::add));
             }
         }));
 
@@ -62,7 +65,7 @@ final class RegionalTickingCellsTest {
         var visited = new ArrayList<Long>();
         var ownerFailure = new IllegalArgumentException("live holder lookup failed");
         assertSame(ownerFailure, assertThrows(IllegalArgumentException.class, () ->
-                RegionalTickingCells.tryForEach(snapshot, cells, 3, key -> {
+                RegionalTickingCells.tryForEach(snapshot, cells, SHIFT, key -> {
                     visited.add(key);
                     if (key == OTHER) throw ownerFailure;
                 })));
@@ -75,9 +78,9 @@ final class RegionalTickingCellsTest {
         var many = cells();
         var small = new NaturalSpawnChunks.Memo().resolveCells(many.ordered().subList(0, 1).iterator(), 1, ignored -> true);
         var visited = new ArrayList<Long>();
-        assertFalse(RegionalTickingCells.tryForEach(snapshot, many, 4, visited::add));
+        assertFalse(RegionalTickingCells.tryForEach(snapshot, many, SHIFT + 1, visited::add));
         assertTrue(visited.isEmpty());
-        assertTrue(RegionalTickingCells.tryForEach(snapshot, small, 3, visited::add));
+        assertTrue(RegionalTickingCells.tryForEach(snapshot, small, SHIFT, visited::add));
         assertEquals(List.of(FIRST, LAST_IN_CELL), visited);
     }
 
@@ -87,12 +90,12 @@ final class RegionalTickingCellsTest {
         builder.set(OTHER, (byte) 32);
         var cells = cells();
         var visited = new LongArrayList();
-        assertTrue(RegionalTickingCells.tryForEach(builder.publish(), cells, 3, visited::add));
+        assertTrue(RegionalTickingCells.tryForEach(builder.publish(), cells, SHIFT, visited::add));
         assertEquals(FIRST, visited.getLong(0)); // entirely missing, and therefore all ticking
-        assertEquals(LAST_IN_CELL, visited.getLong(63));
-        assertEquals(ChunkPos.pack(33, -8), visited.getLong(64)); // first bit of the next cell is not ticking
+        assertEquals(LAST_IN_CELL, visited.getLong(PER_CELL - 1));
+        assertEquals(ChunkPos.pack(4 * SIDE + 1, -SIDE), visited.getLong(PER_CELL)); // first bit of the next cell is not ticking
         assertFalse(visited.contains(OTHER));
-        assertEquals(cells.ordered().size() * 64 - 1, visited.size());
+        assertEquals(cells.ordered().size() * PER_CELL - 1, visited.size());
     }
 
     @Test
@@ -101,13 +104,13 @@ final class RegionalTickingCellsTest {
         var visited = new LongArrayList();
         var oneCell = LongArrayList.of(ChunkPos.pack(-1, 4));
         var cells = new NaturalSpawnChunks.Memo().resolveCells(oneCell.iterator(), 1, ignored -> true);
-        assertTrue(RegionalTickingCells.tryForEach(CompletedChunkLevels.empty((byte) 34), cells, 3,
+        assertTrue(RegionalTickingCells.tryForEach(CompletedChunkLevels.empty((byte) 34), cells, SHIFT,
                 level -> {
                     assertEquals(34, level);
                     checks[0]++;
                     return visited.isEmpty();
                 }, visited::add));
-        assertEquals(64, checks[0]);
+        assertEquals(PER_CELL, checks[0]);
         assertArrayEquals(new long[] {FIRST}, visited.toLongArray());
     }
 
@@ -127,8 +130,8 @@ final class RegionalTickingCellsTest {
         builder.set(LAST_IN_CELL, (byte) 30);
         builder.set(OTHER, (byte) 31);
         builder.set(BORDER, (byte) 29);
-        builder.set(ChunkPos.pack(-32, -40), (byte) 32); // present, but not entity-ticking
-        builder.set(ChunkPos.pack(0, 39), (byte) 31); // outside the cut across a region and page boundary
+        builder.set(ChunkPos.pack(-4 * SIDE, -5 * SIDE), (byte) 32); // present, but not entity-ticking
+        builder.set(ChunkPos.pack(0, 5 * SIDE - 1), (byte) 31); // outside the cut across a region and page boundary
         return builder;
     }
 }

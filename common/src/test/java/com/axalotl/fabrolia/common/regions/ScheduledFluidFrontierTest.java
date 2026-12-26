@@ -61,6 +61,26 @@ class ScheduledFluidFrontierTest {
     }
 
     @Test
+    void populatedCellBehindHaloOpensFrontierOnlyWhenForeign() throws Exception {
+        try (Fixture fixture = new Fixture(false)) {
+            Region haloRegion = fixture.runtime.regionizer().regionForGridKey(fixture.halo);
+            Region behind = fixture.runtime.regionizer().regionForGridKey(fixture.target);
+            haloRegion.fullChunkCount.set(0);
+            behind.fullChunkCount.set(0);
+            assertFalse(IslandScheduledTicks.hasOpenPopulatedFrontier(fixture.runtime, fixture.owner.domain),
+                    "empty cell behind halo must not open the frontier");
+
+            behind.fullChunkCount.set(1);
+            assertTrue(IslandScheduledTicks.hasOpenPopulatedFrontier(fixture.runtime, fixture.owner.domain),
+                    "FULL chunk in another domain right behind the halo must open the frontier");
+
+            fixture.adoptRegion(behind);
+            assertFalse(IslandScheduledTicks.hasOpenPopulatedFrontier(fixture.runtime, fixture.owner.domain),
+                    "populated cell behind halo owned by the island must not open the frontier");
+        }
+    }
+
+    @Test
     void coreFluidCanSpreadAcrossItsCellBoundaryIntoOwnedHalo() throws Exception {
         try (Fixture fixture = new Fixture(true)) {
             fixture.run();
@@ -143,9 +163,11 @@ class ScheduledFluidFrontierTest {
 
     private static final class Fixture implements AutoCloseable {
         final TickDomainsProductionPathTest.TestLevel level = TickDomainsProductionPathTest.TestLevel.alloc();
-        final RegionizedServer runtime = new RegionizedServer(level, new RegionGrid(3));
+        final RegionizedServer runtime = new RegionizedServer(level, new RegionGrid(RegionGrid.DEFAULT_SHIFT));
         final TickDomainsProductionPathTest.TestLevelTicks<Fluid> ticks = new TickDomainsProductionPathTest.TestLevelTicks<>();
         final TickDomainsProductionPathTest.TaggedChunkTicks<Fluid> container = new TickDomainsProductionPathTest.TaggedChunkTicks<>();
+        final long halo;
+        final long target;
         final ScheduledTick<Fluid> tick;
         final IslandRegistry.PIsland owner;
         final AtomicInteger writes = new AtomicInteger();
@@ -165,9 +187,12 @@ class ScheduledFluidFrontierTest {
             level.fabricatedGameTime = 100;
             level.fabricatedFluidTicks = ticks;
             ticks.next.defaultReturnValue(Long.MAX_VALUE);
-            long core = runtime.regionizer().grid.keyFor(7304, -3376);
-            long halo = runtime.regionizer().grid.keyFor(7312, -3376);
-            long target = runtime.regionizer().grid.keyFor(7320, -3376);
+            int side = 1 << runtime.regionizer().grid.shift;
+            int baseCellX = 913;
+            int baseCellZ = -422;
+            long core = runtime.regionizer().grid.keyFor(baseCellX * side, baseCellZ * side);
+            halo = runtime.regionizer().grid.keyFor((baseCellX + 1) * side, baseCellZ * side);
+            target = runtime.regionizer().grid.keyFor((baseCellX + 2) * side, baseCellZ * side);
             runtime.islandRegistry.applyRebuildCells(List.of(LongArrayList.of(core)), 100);
             owner = runtime.islandRegistry.byCell(core);
             owner.level = level;
@@ -189,7 +214,9 @@ class ScheduledFluidFrontierTest {
             levels.put(level, runtime);
             field(RegionScheduler.class, "active").setBoolean(null, true);
             field(RegionScheduler.class, "asyncLive").setBoolean(null, true);
-            BlockPos source = new BlockPos(117119, 13, -54001);
+            int sourceChunkX = (baseCellX + 2) * side - 1;
+            int sourceChunkZ = baseCellZ * side;
+            BlockPos source = new BlockPos((sourceChunkX << 4) + 15, 13, (sourceChunkZ << 4) + 15);
             tick = new ScheduledTick<>(Fluids.WATER, source, 100, TickPriority.NORMAL, 0);
             container.fabrolia$setDomain(owner.id, owner.gen);
             container.schedule(tick);
@@ -204,6 +231,18 @@ class ScheduledFluidFrontierTest {
                 writes.incrementAndGet();
             };
         }
+
+        void adoptRegion(Region region) {
+            synchronized (region.admissionLock) {
+                assertTrue(region.tryBeginDomainRebaseSeal());
+                try {
+                    region.commitDomainRebaseSeal(owner.domain, owner.domain.epoch - 1);
+                } finally {
+                    region.releaseDomainRebaseSeal();
+                }
+            }
+        }
+
         @SuppressWarnings("unchecked")
         void closeFrontier(boolean adoptMaterialized) throws Exception {
             assertFalse(owner.unitClaim.get());
@@ -221,14 +260,7 @@ class ScheduledFluidFrontierTest {
                         if (!owner.cells.contains(key)) owner.haloCells.add(key);
                         Region region = runtime.regionizer().peekByGridKey(key);
                         if (adoptMaterialized && region != null && region.domain != owner.domain) {
-                            synchronized (region.admissionLock) {
-                                assertTrue(region.tryBeginDomainRebaseSeal());
-                                try {
-                                    region.commitDomainRebaseSeal(owner.domain, owner.domain.epoch - 1);
-                                } finally {
-                                    region.releaseDomainRebaseSeal();
-                                }
-                            }
+                            adoptRegion(region);
                         }
                     }
                 }

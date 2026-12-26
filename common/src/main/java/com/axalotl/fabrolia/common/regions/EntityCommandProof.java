@@ -68,7 +68,7 @@ final class EntityCommandProof {
     /** Extra margin around a teleport landing (e.g. {@code ItemEntity.mergeWithNeighbours}). */
     static final double DESTINATION_REACH = 1.0;
 
-    /** Chunk-column span cap per axis (4 eight-chunk cells) to avoid walking unbounded boxes. */
+    /** Chunk-column span cap per axis to avoid walking unbounded boxes. */
     static final int MAX_COLUMN_SPAN = 32;
     private static final Object UNPROVABLE = new Object();
 

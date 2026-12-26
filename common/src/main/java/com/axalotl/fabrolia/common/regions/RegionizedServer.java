@@ -286,7 +286,7 @@ public final class RegionizedServer {
     static final int LAZY_TOPOLOGY_TICKS = 100;
 
     /** Region-map growth since last rebuild that makes a lazy refresh due. */
-    static final int LAZY_REGION_GROWTH = 64;
+    static final int LAZY_REGION_GROWTH = 256;
 
     /** Committed core cells that dropped to 0 full chunks since the last rebuild (Main-only). Over-approximating
      *  the island preserves all separation/halo invariants, and repopulating cancels the drift without quiesce. */
@@ -3089,7 +3089,7 @@ public final class RegionizedServer {
         Object list = level.entityTickList;
         var ownership = cellDomainSnapshot;
         var phaseByKey = visits.byKey;
-        regionizer.forEachRegion(region -> {
+        Consumer<Region> collect = region -> {
             if (region.domain != domain || region.state() != RegionState.ACTIVE) return;
             long key = region.gridKey;
             if (ownership != null && ownership.get(key) != domain) return;
@@ -3106,7 +3106,17 @@ public final class RegionizedServer {
                 }
                 visits.add(entity, phase, seq);
             }
-        });
+        };
+        IslandRegistry.PIsland island = domain.owner;
+        if (ownership == null || island == null) {
+            regionizer.forEachRegion(collect);
+        } else {
+            var own = new IslandRegistry.DualLongIterator(island.cells.iterator(), island.haloCells.iterator());
+            while (own.hasNext()) {
+                Region region = regionizer.peekByGridKey(own.nextLong());
+                if (region != null) collect.accept(region);
+            }
+        }
         visits.sortByListOrder();
     }
 
@@ -3190,7 +3200,7 @@ public final class RegionizedServer {
         }
 
         @Override public void close() {
-            boolean keep = byKey.size() <= 256;
+            boolean keep = byKey.size() <= 1024;
             ordered.clear();
             byKey.clear();
             if (retainedEntities != null) {

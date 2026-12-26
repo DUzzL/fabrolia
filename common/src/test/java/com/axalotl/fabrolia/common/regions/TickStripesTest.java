@@ -14,20 +14,22 @@ import static org.junit.jupiter.api.Assertions.*;
 
 class TickStripesTest {
 
+    private static final int SIDE = 1 << RegionGrid.DEFAULT_SHIFT;
+
     private static long chunk(int x, int z) {
         return ChunkPos.pack(x, z);
     }
 
     @Test
     void chunksOfOneCellShareAStripeAndNeighbourCellsDoNot() {
-        // Cells are 8 x 8 chunks.
-        assertEquals(TickStripes.index(chunk(0, 0)), TickStripes.index(chunk(7, 7)));
-        assertNotEquals(TickStripes.index(chunk(0, 0)), TickStripes.index(chunk(8, 0)));
-        assertNotEquals(TickStripes.index(chunk(0, 0)), TickStripes.index(chunk(0, 8)));
+        assertEquals(TickStripes.index(chunk(0, 0)), TickStripes.index(chunk(SIDE - 1, SIDE - 1)));
+        assertNotEquals(TickStripes.index(chunk(0, 0)), TickStripes.index(chunk(SIDE, 0)));
+        assertNotEquals(TickStripes.index(chunk(0, 0)), TickStripes.index(chunk(0, SIDE)));
         assertNotEquals(TickStripes.index(chunk(-1, 0)), TickStripes.index(chunk(0, 0)));
-        // Cells collide only when both coordinates agree modulo 32 cells (256 chunks).
-        assertEquals(TickStripes.index(chunk(3, 5)), TickStripes.index(chunk(3 + 256, 5 - 256)));
-        assertNotEquals(TickStripes.index(chunk(3, 5)), TickStripes.index(chunk(3 + 256, 5 + 8)));
+        // Cells collide only when both coordinates agree modulo 32 cells.
+        int wrap = 32 * SIDE;
+        assertEquals(TickStripes.index(chunk(3, 5)), TickStripes.index(chunk(3 + wrap, 5 - wrap)));
+        assertNotEquals(TickStripes.index(chunk(3, 5)), TickStripes.index(chunk(3 + wrap, 5 + SIDE)));
         for (int x = -300; x <= 300; x += 37) {
             for (int z = -300; z <= 300; z += 41) {
                 int stripe = TickStripes.index(chunk(x, z));
@@ -39,7 +41,7 @@ class TickStripesTest {
     @Test
     void reentrantLockingNeedsNoOrder() {
         TickStripes lane = new TickStripes();
-        long high = chunk(8 * 20, 8 * 20);
+        long high = chunk(SIDE * 20, SIDE * 20);
         long low = chunk(0, 0);
         assertTrue(TickStripes.index(high) > TickStripes.index(low));
         lane.lock(low);
@@ -55,7 +57,7 @@ class TickStripesTest {
     @Test
     void aNewStripeBelowAHeldOneFailsLoud() {
         TickStripes lane = new TickStripes();
-        long high = chunk(8 * 20, 8 * 20);
+        long high = chunk(SIDE * 20, SIDE * 20);
         long low = chunk(0, 0);
         lane.lock(high);
         try {
@@ -91,7 +93,7 @@ class TickStripesTest {
     @Test
     void lockSortedTakesEachDistinctStripeOnceInAscendingOrder() {
         TickStripes lane = new TickStripes();
-        long[] chunks = {chunk(8 * 9, 0), chunk(1, 1), chunk(8 * 9 + 3, 2), chunk(0, 8 * 4), chunk(2, 2)};
+        long[] chunks = {chunk(SIDE * 9, 0), chunk(1, 1), chunk(SIDE * 9 + 3, 2), chunk(0, SIDE * 4), chunk(2, 2)};
         int[] held = lane.lockSorted(chunks.length, i -> chunks[(int) i]);
         try {
             assertEquals(3, held.length);
@@ -118,7 +120,7 @@ class TickStripesTest {
         }
         assertFalse(lane.anyHeldByCurrentThread());
 
-        long chunk = chunk(8 * 5, 8 * 7);
+        long chunk = chunk(SIDE * 5, SIDE * 7);
         lane.lock(chunk);
         try {
             assertThrows(IllegalStateException.class, lane::lockAll);
@@ -198,7 +200,7 @@ class TickStripesTest {
         int held = 0;
         for (int x = 0; x < 32; x++) {
             for (int z = 0; z < 32; z++) {
-                if (lane.isHeldByCurrentThread(chunk(x * 8, z * 8))) held++;
+                if (lane.isHeldByCurrentThread(chunk(x * SIDE, z * SIDE))) held++;
             }
         }
         return held;

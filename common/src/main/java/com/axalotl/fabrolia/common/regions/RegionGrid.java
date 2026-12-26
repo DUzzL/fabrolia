@@ -3,11 +3,11 @@ package com.axalotl.fabrolia.common.regions;
 import net.minecraft.world.level.ChunkPos;
 
 /**
- * Fixed-grid region key: each cell covers {@code (2^shift) x (2^shift)} chunks (default shift 3 =
- * 8x8 chunks = 128x128 blocks). Packing matches {@code ChunkPos.pack} (low 32 bits x, high 32 z).
+ * Fixed-grid region key: each cell covers {@code (2^shift) x (2^shift)} chunks (default shift 2 =
+ * 4x4 chunks = 64x64 blocks). Packing matches {@code ChunkPos.pack} (low 32 bits x, high 32 z).
  */
 public final class RegionGrid {
-    public static final int DEFAULT_SHIFT = 3;
+    public static final int DEFAULT_SHIFT = 2;
     public final int shift;
 
     public RegionGrid(int shift) {

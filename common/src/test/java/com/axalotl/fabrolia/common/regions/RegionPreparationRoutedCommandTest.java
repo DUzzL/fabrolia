@@ -1524,6 +1524,15 @@ class RegionPreparationRoutedCommandTest {
             domains.put(target, destination.domain);
             set(RegionizedServer.class, f.runtime, "cellDomainSnapshot", domains);
             set(RegionizedServer.class, f.runtime, "copperContainers", new CopperIslandClaims());
+            Region chestRegion = f.runtime.regionizer().regionForGridKey(0L);
+            chestRegion.domain = f.island.domain;
+            chestRegion.fullChunkCount.set(1);
+            Region homeRegion = f.runtime.regionizer().regionForGridKey(home);
+            homeRegion.domain = source.domain;
+            homeRegion.fullChunkCount.set(1);
+            Region targetRegion = f.runtime.regionizer().regionForGridKey(target);
+            targetRegion.domain = destination.domain;
+            targetRegion.fullChunkCount.set(1);
 
             var unsafe = (sun.misc.Unsafe) get(sun.misc.Unsafe.class, null, "theUnsafe");
             var golem = (ProbeGolem) unsafe.allocateInstance(ProbeGolem.class);
@@ -1531,6 +1540,7 @@ class RegionPreparationRoutedCommandTest {
             golem.expectedOwner = source;
             golem.setId(42);
             golem.brain = (ProbeBrain) unsafe.allocateInstance(ProbeBrain.class);
+            golem.brain.retained = BlockPos.ZERO;
             set(Entity.class, golem, "level", level);
             level.visible = golem;
             var otherLevel = (CopperLevel) unsafe.allocateInstance(CopperLevel.class);
@@ -1575,6 +1585,69 @@ class RegionPreparationRoutedCommandTest {
         }
     }
 
+    @Test
+    void copperEmptyUnownedCellDoesNotNeedMainUntilLoaded() throws Throwable {
+        try (Fixture f = new Fixture(CopperLevel.class)) {
+            int cellBlocks = 16 << f.runtime.regionizer().grid.shift;
+            var domains = new it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<EpochDomain>();
+            domains.put(0L, f.island.domain);
+            set(RegionizedServer.class, f.runtime, "cellDomainSnapshot", domains);
+            set(RegionizedServer.class, f.runtime, "copperContainers", new CopperIslandClaims());
+            Region ownRegion = f.runtime.regionizer().regionForGridKey(0L);
+            ownRegion.domain = f.island.domain;
+            ownRegion.fullChunkCount.set(1);
+
+            EpochDomain domain = f.island.domain;
+            domain.epoch = domain.dispatchedEpoch = domain.entityDispatchCutEpoch = 1L;
+            domain.queueOnlyEntityEpoch = domain.islandEntityQueueEpoch = 1L;
+            domain.islandEntityQueueBarrier = java.util.concurrent.CompletableFuture.completedFuture(null);
+
+            var unsafe = (sun.misc.Unsafe) get(sun.misc.Unsafe.class, null, "theUnsafe");
+            var golem = (ProbeGolem) unsafe.allocateInstance(ProbeGolem.class);
+            golem.pos = new BlockPos(cellBlocks - 1, 64, 8);
+            golem.brain = (ProbeBrain) unsafe.allocateInstance(ProbeBrain.class);
+            set(Entity.class, golem, "level", f.level);
+
+            long nobody = ChunkPos.pack(1, 0);
+            AtomicReference<Throwable> failure = new AtomicReference<>();
+            RegionWorkerThread worker = new RegionWorkerThread(() -> {
+                RegionWorkerThread self = (RegionWorkerThread) Thread.currentThread();
+                boolean claimed = false;
+                try {
+                    assertTrue(f.island.tryClaimAutonomousWork());
+                    claimed = true;
+                    f.island.noteClaim("copper-footprint-empty-cell");
+                    self.currentDomain = domain;
+                    try (var ignored = IslandEntityPhaseScope.enter(f.runtime, f.island)) {
+                        assertFalse(CopperContainerFootprint.needsMain(f.runtime, f.island, golem),
+                                "absent unowned cell must not force Main");
+                        Region unowned = f.runtime.regionizer().regionForGridKey(nobody);
+                        assertFalse(CopperContainerFootprint.needsMain(f.runtime, f.island, golem),
+                                "unowned cell without loaded chunks must not force Main");
+                        unowned.fullChunkCount.set(1);
+                        assertTrue(CopperContainerFootprint.needsMain(f.runtime, f.island, golem),
+                                "unowned cell with a loaded chunk must force Main");
+                        unowned.fullChunkCount.set(0);
+                        assertFalse(CopperContainerFootprint.needsMain(f.runtime, f.island, golem),
+                                "unloading the unowned cell must clear Main need");
+                    }
+                } catch (Throwable problem) {
+                    failure.set(problem);
+                } finally {
+                    self.currentDomain = null;
+                    if (claimed) {
+                        f.island.clearClaim();
+                        f.island.unitClaim.set(false);
+                    }
+                }
+            }, "copper-footprint-worker");
+            worker.start();
+            worker.join(5_000L);
+            assertFalse(worker.isAlive());
+            if (failure.get() != null) throw failure.get();
+        }
+    }
+
     private static final class CopperLevel extends ServerLevel {
         Entity visible;
         private CopperLevel() { super(null, null, null, null, null, null, List.of(), false); }
@@ -1582,7 +1655,8 @@ class RegionPreparationRoutedCommandTest {
     }
 
     private static final class ProbeBrain extends Brain<CopperGolem> implements CopperContainerFootprint.RetainedTarget {
-        @Override public BlockPos fabrolia$retainedCopperContainerPos() { return BlockPos.ZERO; }
+        BlockPos retained;
+        @Override public BlockPos fabrolia$retainedCopperContainerPos() { return retained; }
     }
 
     private static final class ProbeGolem extends CopperGolem implements CopperContainerFootprint.OpenChest {
@@ -1595,7 +1669,9 @@ class RegionPreparationRoutedCommandTest {
         @Override public BlockPos blockPosition() { return pos; }
         @Override public ChunkPos chunkPosition() { return ChunkPos.containing(pos); }
         @Override public Brain<CopperGolem> getBrain() {
-            assertTrue(IslandCommands.mainHolds(expectedOwner), "brain read without the current spatial claim");
+            if (expectedOwner != null) {
+                assertTrue(IslandCommands.mainHolds(expectedOwner), "brain read without the current spatial claim");
+            }
             ++brainReads;
             return brain;
         }

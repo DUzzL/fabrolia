@@ -16,6 +16,7 @@ import com.axalotl.fabrolia.common.regions.IslandTickUnit;
 import com.axalotl.fabrolia.common.regions.MainClock;
 import com.axalotl.fabrolia.common.regions.MainFallbackStats;
 import com.axalotl.fabrolia.common.regions.Region;
+import com.axalotl.fabrolia.common.regions.RegionGrid;
 import com.axalotl.fabrolia.common.regions.RegionScheduler;
 import com.axalotl.fabrolia.common.regions.RegionalPlayerEntityTicksV2;
 import com.axalotl.fabrolia.common.regions.RegionizedServer;
@@ -562,7 +563,7 @@ public final class RegionCommand {
                             .withStyle(ChatFormatting.AQUA))
                .append(Component.literal(islands.size() + " islands (" + singletons + " singleton)")
                             .withStyle(ChatFormatting.WHITE));
-            final int CHUNKS_PER_REGION_MAX = 64;  // 8x8 grid
+            final int CHUNKS_PER_REGION_MAX = 1 << (2 * RegionGrid.DEFAULT_SHIFT);
             islands.stream()
                     .sorted(Comparator.comparingLong(RegionizedServer.Island::entityLoad).reversed())
                     .limit(5)

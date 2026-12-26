@@ -43,7 +43,7 @@ class RestingEntitiesTest {
 
     private static final Predicate<Entity> ALL = e -> true;
     /** The x of a block in the second island (region cell 20). */
-    private static final double FAR = 20 * 128 + 8.5;
+    private static final double FAR = 20 * (16 << RegionGrid.DEFAULT_SHIFT) + 8.5;
 
     private RegionPreparationRoutedCommandTest.Fixture f;
     private FunctionPartition island;

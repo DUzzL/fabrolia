@@ -6,7 +6,7 @@ import java.util.function.LongPredicate;
 
 /** The first ticket-level answer for each chunk visited by one region task. */
 final class EntityChunkGate {
-    private static final int WORD_SHIFT = 3;
+    private static final int WORD_SHIFT = RegionGrid.DEFAULT_SHIFT;
     private static final int COORD_MASK = (1 << WORD_SHIFT) - 1;
 
     private final long regionKey;

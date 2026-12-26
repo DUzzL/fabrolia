@@ -79,7 +79,7 @@ public final class IslandMetrics {
         if (it.hasNext()) {
             long cell = it.nextLong();
             RegionGrid grid = RegionScheduler.grid();
-            int shift = grid == null ? 3 : grid.shift;
+            int shift = grid == null ? RegionGrid.DEFAULT_SHIFT : grid.shift;
             int bx = (int) cell << (shift + 4);
             int bz = (int) (cell >>> 32) << (shift + 4);
             return "No players @" + bx + "," + bz;

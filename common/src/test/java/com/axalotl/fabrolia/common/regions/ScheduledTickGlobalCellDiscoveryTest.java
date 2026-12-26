@@ -40,23 +40,25 @@ final class ScheduledTickGlobalCellDiscoveryTest {
     void populationIndexChangesOnlyAtZeroToOneAndOneToZero() {
         Region region = new Region(null, cellKey(7, -3));
         LongOpenHashSet candidates = new LongOpenHashSet();
+        int baseX = 7 << SHIFT;
+        int baseZ = -3 << SHIFT;
 
         applyBoundary(candidates, region,
-                region.applyFullChunkTransition(ChunkPos.pack(56, -24), true), true);
+                region.applyFullChunkTransition(ChunkPos.pack(baseX, baseZ), true), true);
         assertTrue(candidates.contains(region.gridKey));
 
         applyBoundary(candidates, region,
-                region.applyFullChunkTransition(ChunkPos.pack(57, -24), true), true);
+                region.applyFullChunkTransition(ChunkPos.pack(baseX + 1, baseZ), true), true);
         assertEquals(1, candidates.size(),
-                "membership inside an already-live 8x8 cell cannot duplicate the index");
+                "membership inside an already-live cell cannot duplicate the index");
 
         applyBoundary(candidates, region,
-                region.applyFullChunkTransition(ChunkPos.pack(56, -24), false), false);
+                region.applyFullChunkTransition(ChunkPos.pack(baseX, baseZ), false), false);
         assertTrue(candidates.contains(region.gridKey),
                 "a non-last unload must leave the cell discoverable");
 
         applyBoundary(candidates, region,
-                region.applyFullChunkTransition(ChunkPos.pack(57, -24), false), false);
+                region.applyFullChunkTransition(ChunkPos.pack(baseX + 1, baseZ), false), false);
         assertTrue(candidates.isEmpty(),
                 "the exact last unload removes the cell from Main discovery");
     }
@@ -75,9 +77,9 @@ final class ScheduledTickGlobalCellDiscoveryTest {
         ownerFrontier.add(adopted);
         CountingMap nextTick = new CountingMap();
         nextTick.defaultReturnValue(Long.MAX_VALUE);
-        long dueA = ChunkPos.pack(16, 40);
-        long dueB = ChunkPos.pack(-64, 88);
-        long ownedDue = ChunkPos.pack(24, 40);
+        long dueA = ChunkPos.pack(2 << SHIFT, 5 << SHIFT);
+        long dueB = ChunkPos.pack(-8 << SHIFT, 11 << SHIFT);
+        long ownedDue = ChunkPos.pack(3 << SHIFT, 5 << SHIFT);
         nextTick.put(dueA, WALL_TIME);
         nextTick.put(dueB, WALL_TIME - 1L);
         nextTick.put(ownedDue, WALL_TIME);

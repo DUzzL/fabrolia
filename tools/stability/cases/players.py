@@ -11,7 +11,7 @@ rejoining must restore the last destination, inventory, tags, and live effects.
 CLIENTS = 4
 FIXES = ("6b71921",)
 
-WEST, BRIDGE, EAST = 8, 520, 1032
+WEST, BRIDGE, EAST = 8, 360, 712
 Y, Z = -63, 24
 PADS = ((WEST, "west_timer"), (EAST, "east_timer"))
 EFFECT = 'active_effects[{id:"minecraft:glowing"}].duration'

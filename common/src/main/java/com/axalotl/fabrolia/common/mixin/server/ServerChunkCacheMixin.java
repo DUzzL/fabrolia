@@ -1522,7 +1522,7 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
      * island coordinator (inhabited time, lane census + summed {@link SpawnCapLanes} global cap,
      * shuffled spawning/thunder chunks, and random/fluid ticks). {@code customSpawners} stay
      * level-wide on Main. The local cap is exact; the potential calculator sees only this island's
-     * charges, a deliberate approximation (others are at least 256 blocks away).
+     * charges, a deliberate approximation (others are at least 128 blocks away).
      */
     @Override
     public void fabrolia$tickIslandChunks(RegionizedServer rs, IslandRegistry.PIsland island,

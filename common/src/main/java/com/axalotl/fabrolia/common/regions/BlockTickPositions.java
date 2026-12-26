@@ -51,8 +51,8 @@ public final class BlockTickPositions implements LongConsumer {
 
         private void add(long pos) {
             if (ordered == null) {
-                // CompletedChunkLevels walks a 32x32 page row by row. Each aligned 8x8
-                // cell lies entirely in one page, even for negative chunk coordinates.
+                // CompletedChunkLevels walks a 32x32 page row by row. Each aligned cell
+                // (8x8 at most) lies entirely in one page, even for negative chunk coordinates.
                 int x = (int) pos & 7;
                 int z = (int) (pos >>> 32) & 7;
                 int slot = (z << 3) | x;

@@ -12,8 +12,10 @@ like in vanilla.
 
 Vanilla Minecraft ticks everything on one thread, so a server with many players
 in different places is limited by a single core. Fabrolia splits every dimension
-into regions of 8×8 chunks. Loaded regions that touch form an **island**, for
-example a player's base and everything around it. By default each island ticks
+into regions of 4×4 chunks. Loaded regions that touch or are less than 128
+blocks apart form an **island**, for example a player's base and everything
+around it. At view distance 10, players share an island when they are less than
+about 530 to 580 blocks apart. By default each island ticks
 on its own clock. Different islands can tick entities, block entities and
 scheduled ticks at the same time. Within one island, entities tick in vanilla's
 order.

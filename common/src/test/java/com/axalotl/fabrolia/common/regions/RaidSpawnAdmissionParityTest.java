@@ -87,21 +87,20 @@ class RaidSpawnAdmissionParityTest {
     void alreadyLoadedRaidFootprintFitsOneIslandWithoutAdditionalTickets() {
         RegionGrid grid = new RegionGrid(RegionGrid.DEFAULT_SHIFT);
         int cellBlocks = (1 << grid.shift) * 16;
-        // Spawn jitter plus the +/-10-block hasChunksAt safety check.
+        // Islands have at least ISLAND_BFS_RADIUS empty cells between their loaded cells,
+        // so any loaded chunk at a raid's spawn position (centre -108..+113) is in the same island.
+        assertTrue(RegionizedServer.ISLAND_BFS_RADIUS * cellBlocks > 113);
         for (int centerX = 0; centerX < cellBlocks; centerX++) {
             for (int centerZ = 0; centerZ < cellBlocks; centerZ++) {
                 for (int x : new int[]{centerX - 108, centerX + 113}) {
                     for (int z : new int[]{centerZ - 108, centerZ + 113}) {
                         long cell = grid.keyFor(x >> 4, z >> 4);
-                        assertTrue(Math.abs(grid.regionX(cell)) <= 1);
-                        assertTrue(Math.abs(grid.regionZ(cell)) <= 1);
+                        assertTrue(Math.abs(grid.regionX(cell)) <= RegionizedServer.ISLAND_BFS_RADIUS);
+                        assertTrue(Math.abs(grid.regionZ(cell)) <= RegionizedServer.ISLAND_BFS_RADIUS);
                     }
                 }
             }
         }
-        // Any two populated cells in this 3x3 footprint are directly adjacent
-        // under the production topology's radius-2 BFS, even with empty gaps.
-        assertTrue(RegionizedServer.ISLAND_BFS_RADIUS >= 2);
     }
 
     private static int requiredFullRadius() {

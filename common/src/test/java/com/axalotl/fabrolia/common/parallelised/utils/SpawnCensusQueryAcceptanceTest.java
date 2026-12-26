@@ -2,6 +2,7 @@ package com.axalotl.fabrolia.common.parallelised.utils;
 
 import com.axalotl.fabrolia.api.fastutil.Long2IntConcurrentHashMap;
 import com.axalotl.fabrolia.common.regions.CompletedChunkLevels;
+import com.axalotl.fabrolia.common.regions.RegionGrid;
 import com.axalotl.fabrolia.common.regions.RegionScheduler;
 import com.axalotl.fabrolia.common.testsupport.TestSources;
 import it.unimi.dsi.fastutil.longs.AbstractLongList;
@@ -249,13 +250,14 @@ class SpawnCensusQueryAcceptanceTest {
     @Test
     void islandSnapshotReadsExactlyItsOwnCellsLiveAndCorpseKeys() {
         SpawnCensus.LevelCensus census = new SpawnCensus.LevelCensus();
+        int side = 1 << RegionGrid.DEFAULT_SHIFT;
         int live = 1 | (MobCategory.MONSTER.ordinal() << 3);
         int corpse = 2 | (MobCategory.MONSTER.ordinal() << 3);
-        long a = net.minecraft.world.level.ChunkPos.pack(-1, -1);  // cell (-1,-1)
-        long b = net.minecraft.world.level.ChunkPos.pack(-8, 0);   // cell (-1, 0)
-        long c = net.minecraft.world.level.ChunkPos.pack(7, 7);    // cell ( 0, 0)
-        long d = net.minecraft.world.level.ChunkPos.pack(8, 7);    // cell ( 1, 0)
-        long e = net.minecraft.world.level.ChunkPos.pack(-9, -9);  // cell (-2,-2)
+        long a = net.minecraft.world.level.ChunkPos.pack(-1, -1);              // cell (-1,-1)
+        long b = net.minecraft.world.level.ChunkPos.pack(-side, 0);            // cell (-1, 0)
+        long c = net.minecraft.world.level.ChunkPos.pack(side - 1, side - 1);  // cell ( 0, 0)
+        long d = net.minecraft.world.level.ChunkPos.pack(side, side - 1);      // cell ( 1, 0)
+        long e = net.minecraft.world.level.ChunkPos.pack(-side - 1, -side - 1);// cell (-2,-2)
         applyAt(census, a, live, 1);
         applyAt(census, b, corpse, 1);
         applyAt(census, c, live, 1);
@@ -273,28 +275,29 @@ class SpawnCensusQueryAcceptanceTest {
     @Test
     void islandSnapshotSortsDenseAndSparseRowsAcrossSignedChunkKeyBoundaries() {
         var census = new SpawnCensus.LevelCensus();
+        int side = 1 << RegionGrid.DEFAULT_SHIFT;
         int live = 1 | (MobCategory.MONSTER.ordinal() << 3);
         int corpse = 2 | (MobCategory.MONSTER.ordinal() << 3);
         var expected = new LongArrayList();
         var cells = new LongArrayList();
         cells.add(ChunkPos.pack(18, -23)); // unoccupied neighbor
         int min = Integer.MIN_VALUE;
-        int maxBase = Integer.MAX_VALUE - 7;
-        int[][] bases = {{min, maxBase}, {maxBase, min}, {-8, -8}, {-8, 0}, {0, 0},
-                {min, min}, {0, min}, {-8, min}, {maxBase, maxBase}};
+        int maxBase = Integer.MAX_VALUE - (side - 1);
+        int[][] bases = {{min, maxBase}, {maxBase, min}, {-side, -side}, {-side, 0}, {0, 0},
+                {min, min}, {0, min}, {-side, min}, {maxBase, maxBase}};
         for (int[] base : bases) {
-            for (int z = 0; z < 8; z++) {
-                for (int x = 0; x < 8; x++) {
+            for (int z = 0; z < side; z++) {
+                for (int x = 0; x < side; x++) {
                     // Leave holes, including two empty rows of one cell that
                     // shares a band with another occupied cell.
-                    if (base[0] == -8 && base[1] == 0 && (z < 2 || (x + z) % 3 == 0)) continue;
+                    if (base[0] == -side && base[1] == 0 && (z < 2 || (x + z) % 3 == 0)) continue;
                     long key = ChunkPos.pack(base[0] + x, base[1] + z);
                     if ((x & 1) == 0) applyAt(census, key, live, 1);
-                    if ((x & 1) != 0 || z == 7) applyAt(census, key, corpse, 1);
+                    if ((x & 1) != 0 || z == side - 1) applyAt(census, key, corpse, 1);
                     expected.add(key);
                 }
             }
-            long cell = ChunkPos.pack(Math.floorDiv(base[0], 8), Math.floorDiv(base[1], 8));
+            long cell = ChunkPos.pack(Math.floorDiv(base[0], side), Math.floorDiv(base[1], side));
             cells.add(cell);
             cells.add(cell);
         }
@@ -314,14 +317,15 @@ class SpawnCensusQueryAcceptanceTest {
 
     private static void assertRepeatedCellKeepsBothVisits(boolean denseNeighbor) {
         var census = new SpawnCensus.LevelCensus();
+        int side = 1 << RegionGrid.DEFAULT_SHIFT;
         int live = 1 | (MobCategory.MONSTER.ordinal() << 3);
-        long first = ChunkPos.pack(-8, -1);
+        long first = ChunkPos.pack(-side, -1);
         long next = ChunkPos.pack(-1, -1); // same cell, high bit
         long cell = ChunkPos.pack(-1, -1);
         applyAt(census, first, live, 1);
         var expected = new LongArrayList();
         if (denseNeighbor) {
-            for (int x = 0; x < 8; x++) {
+            for (int x = 0; x < side; x++) {
                 long key = ChunkPos.pack(x, -1);
                 applyAt(census, key, live, 1);
                 expected.add(key);

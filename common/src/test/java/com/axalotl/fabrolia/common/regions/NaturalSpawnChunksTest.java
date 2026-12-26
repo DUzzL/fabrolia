@@ -19,11 +19,12 @@ class NaturalSpawnChunksTest {
     private static final int MAGIC_NUMBER = 17 * 17; // NaturalSpawner.MAGIC_NUMBER
     /** Chunks per grid cell side at the production shift. */
     private static final int CELL = 1 << RegionGrid.DEFAULT_SHIFT;
-    /** Closest two players on different islands can stand: the last chunk of
-     *  one populated cell and the first chunk of a populated cell
-     *  {@code ISLAND_BFS_RADIUS + 1} cells away. */
+    /** Loaded chunks around every player: view distance 2 plus the 2-chunk FULL ring. */
+    private static final int MIN_PLAYER_LOADED_RADIUS = 4;
+    /** Closest two players on different islands can stand: each player's loaded ring
+     *  plus {@code ISLAND_BFS_RADIUS} empty cells and one step. */
     private static final int MIN_CROSS_ISLAND_PLAYER_DISTANCE =
-            RegionizedServer.ISLAND_BFS_RADIUS * CELL + 1;
+            MIN_PLAYER_LOADED_RADIUS + RegionizedServer.ISLAND_BFS_RADIUS * CELL + MIN_PLAYER_LOADED_RADIUS + 1;
 
     @Test
     void laneCountTracksSharedAndOverlappingPlayerChunks() {

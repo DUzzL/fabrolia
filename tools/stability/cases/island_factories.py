@@ -4,7 +4,7 @@ from cases.players import BRIDGE, EAST, WEST, Y, Z, _island_progress
 
 CLIENTS = 3
 # Dropper west of each border, barrel east. Different payloads catch cross-talk.
-LINES = ((0, 'amethyst_shard'), (1024, 'lapis_lazuli'))
+LINES = ((WEST - 8, 'amethyst_shard'), (EAST - 8, 'lapis_lazuli'))
 STOCK = 24
 PACK = {'data/regression/function/launch.mcfunction': '\n'.join(
     command for x, _ in LINES for command in (

@@ -39,7 +39,7 @@ import static com.axalotl.fabrolia.common.regions.FunctionFootprint.*;
 final class FunctionFootprints {
 
     /** An entity or a block this close to an entity is on its island: the cells of two islands never touch. */
-    private static final int SAME_ISLAND = 128;
+    private static final int SAME_ISLAND = 16 << RegionGrid.DEFAULT_SHIFT;
     /** These lead to another command: a stage of their own, and the next one has no name. */
     private static final Set<String> ALIASES = Set.of("tp", "xp", "tell", "w", "tm");
 

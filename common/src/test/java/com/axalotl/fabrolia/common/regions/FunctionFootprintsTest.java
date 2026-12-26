@@ -65,10 +65,11 @@ class FunctionFootprintsTest {
 
     @Test
     void entitiesNearAndFar() {
+        int cellBlocks = 16 << RegionGrid.DEFAULT_SHIFT;
         assertEquals("reads [existence of minecraft:pig, position of minecraft:pig] writes [tag a]",
-                cow("tag @e[type=pig,distance=..100] add a"));
+                cow("tag @e[type=pig,distance=.." + cellBlocks + "] add a"));
         assertEquals("reads [!existence of minecraft:pig, !position of minecraft:pig] writes [!tag a]",
-                cow("tag @e[type=pig,distance=..200] add a"));
+                cow("tag @e[type=pig,distance=.." + (cellBlocks + 1) + "] add a"));
         assertEquals("reads [!existence of minecraft:pig, !position of minecraft:pig] writes [!tag a]",
                 cow("execute in the_nether run tag @e[type=pig,distance=..5] add a"));
         assertEquals("reads [any existence of, any position of] writes [tag a]", cow("tag @e[dx=1,dy=300,dz=1] add a"));

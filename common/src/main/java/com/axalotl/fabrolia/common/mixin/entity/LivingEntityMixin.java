@@ -143,6 +143,10 @@ public abstract class LivingEntityMixin extends Entity {
     @WrapMethod(method = "addEffect(Lnet/minecraft/world/effect/MobEffectInstance;Lnet/minecraft/world/entity/Entity;)Z")
     private boolean addEffect(MobEffectInstance newEffect, Entity source, Operation<Boolean> original) {
         ForeignMainWork.changes(this);
+        if (ForeignEntityEffects.isForeign(this)) {
+            return IslandMainCall.call("an effect on another island's entity",
+                    () -> newEffect != null && original.call(newEffect, source), () -> false);
+        }
         synchronized (FabroliaLocks.entityLock(this.fabrolia$lock)) {
             return newEffect != null ? original.call(newEffect, source) : false;
         }

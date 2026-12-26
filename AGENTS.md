@@ -1,7 +1,7 @@
 # Fabrolia — agent guide
 
 Fabrolia is a Minecraft 26.4 server mod for Fabric and NeoForge that ticks the world in
-parallel. It splits each dimension into fixed regions of 8×8 chunks. Populated regions
+parallel. It splits each dimension into fixed regions of 4×4 chunks. Populated regions
 that touch form an **island**. Every island runs its own tick (a **unit**) on a
 `Fabrolia-Region-Worker` thread, while the Server thread (**Main**) keeps the global
 lane, commands, players joining and leaving, and the fences that let it touch island
@@ -112,8 +112,8 @@ Path abbreviations used below:
 | Netty / c2me threads | vanilla / c2me | Fabrolia only publishes onto them. Netty: `FabroliaConnectionEventLoop.fabrolia$enqueueEventLoopTask`, `ConnectionOutbox`. c2me: `C/mixin/c2me/FabroliaC2meServerLevelActorThreadMixin.java`. |
 
 Core concepts and the classes that own them:
-- **Region** (`C/regions/Region.java`): one fixed 8×8-chunk grid cell (`RegionGrid`, `DEFAULT_SHIFT=3`) with a task queue drained by one worker at a time. Claimed with `Region.tryClaim` / `release`. The grid never merges. Regions are created lazily and reclaimed by `ThreadedRegionizer` (`regionForGridKey`, `evictIdle`). Lifecycle is in `RegionState`.
-- **Island** (`C/regions/IslandRegistry.java`, `PIsland`): persistent identity for a connected group of populated cells. Islands are separated by ≥3 unloaded cells. The BFS result is `RegionizedServer.Island`. Merges and splits happen in `IslandRegistry.applyRebuild` / `applyRebuildCells`.
+- **Region** (`C/regions/Region.java`): one fixed 4×4-chunk grid cell (`RegionGrid`, `DEFAULT_SHIFT=2`) with a task queue drained by one worker at a time. Claimed with `Region.tryClaim` / `release`. The grid never merges. Regions are created lazily and reclaimed by `ThreadedRegionizer` (`regionForGridKey`, `evictIdle`). Lifecycle is in `RegionState`.
+- **Island** (`C/regions/IslandRegistry.java`, `PIsland`): persistent identity for a connected group of populated cells. Islands are separated by at least two empty cells, so by 8 unloaded chunks (128 blocks). Each owns one cell around its core (halo). While a chunk is loaded nearer than that, the unit waits for the rebuild that joins it (`IslandScheduledTicks.hasOpenPopulatedFrontier`). The BFS result is `RegionizedServer.Island`. Merges and splits happen in `IslandRegistry.applyRebuild` / `applyRebuildCells`.
 - **Domain / timeline** (`C/regions/EpochDomain.java`): epoch, entity barrier and L-clock (`unitGameTime`). There is one domain per island plus the level's `RegionizedServer.globalDomain`. Domain reassignment happens only at safe points (`RegionizedServer.assignDomain`, `rebaseDomainEpochAtSafePoint`).
 - **Unit** (`C/regions/IslandTickUnit.java`): one island tick, run as a coordinator task on a worker. Chain: `submitUnit` → `submitStampedEntered` → `runCoordinated`. It runs on the pool's `unitTasks` lane and never nests another unit.
 - **unitClaim**: the `PIsland.unitClaim` AtomicBoolean. Only one holder at a time: a running unit, or Main/topology/save quiescing the island. Workers take it with `PIsland.tryClaimAutonomousWork`.

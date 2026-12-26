@@ -409,24 +409,35 @@ public final class NetherPortalPreparation {
             chunks.add(new ChunkRef(source, ChunkPos.containing(entry).pack()));
         }
 
+        /**
+         * The chunks to own. An ownerless cell away from the center is left out while no chunk is loaded in it: nothing
+         * runs there, and {@link #readChunk} asks for the chunk of a portal found in it.
+         */
         public synchronized List<ChunkRef> footprint() {
             refreshBorder();
             // Ownership and promotion are per grid cell: resolve each once, the destination square spans up
             // to 17x17 chunks. Only async cells can gain an owner through a topology rebuild.
+            ArrayList<ChunkRef> footprint = new ArrayList<>(chunks.size());
             ServerLevel lastLevel = null;
             RegionizedServer runtime = null;
             LongOpenHashSet checkedCells = null;
-            for (ChunkRef ref : List.copyOf(chunks)) {
+            LongOpenHashSet emptyCells = null;
+            for (ChunkRef ref : chunks) {
                 if (ref.level() != lastLevel) {
                     lastLevel = ref.level();
                     runtime = RegionScheduler.forLevel(lastLevel);
                     checkedCells = new LongOpenHashSet();
+                    emptyCells = new LongOpenHashSet();
                 }
-                if (runtime == null || !runtime.asyncActive) continue;
-                long cell = runtime.regionizer().grid.keyFor(ref.chunkKey());
-                if (checkedCells.add(cell) && runtime.islandOwnerOfCell(cell) == null) promote(ref);
+                if (runtime != null && runtime.asyncActive) {
+                    long cell = runtime.regionizer().grid.keyFor(ref.chunkKey());
+                    if (checkedCells.add(cell) && runtime.islandOwnerOfCell(cell) == null && !promoteCenter(ref)
+                            && !IslandScheduledTicks.isPopulated(runtime.regionizer().peekByGridKey(cell))) emptyCells.add(cell);
+                    if (emptyCells.contains(cell)) continue;
+                }
+                footprint.add(ref);
             }
-            return List.copyOf(chunks);
+            return footprint;
         }
 
         /** The level this portal leads to, null if the server has none. Final: no request lock. */
@@ -570,6 +581,20 @@ public final class NetherPortalPreparation {
         }
 
         private void promote(ChunkRef ref) {
+            if (promoteCenter(ref)) return;
+            int shift = RegionScheduler.grid().shift;
+            int x = ChunkPos.getX(ref.chunkKey()) >> shift;
+            int z = ChunkPos.getZ(ref.chunkKey()) >> shift;
+            for (Map.Entry<ChunkRef, ChunkStatus> anchor : required.entrySet()) {
+                if (anchor.getKey().level() == ref.level() && anchor.getValue() == ChunkStatus.FULL
+                        && (ChunkPos.getX(anchor.getKey().chunkKey()) >> shift) == x
+                        && (ChunkPos.getZ(anchor.getKey().chunkKey()) >> shift) == z) return;
+            }
+            require(ref, ChunkStatus.FULL);
+        }
+
+        /** A FULL center promotes its cell to CORE; its one-cell halo covers adjacent dependencies. */
+        private boolean promoteCenter(ChunkRef ref) {
             int shift = RegionScheduler.grid().shift;
             BlockPos origin = ref.level() == destination && center != null
                     ? center : BlockPos.containing(sourcePosition);
@@ -578,17 +603,9 @@ public final class NetherPortalPreparation {
             int z = ChunkPos.getZ(ref.chunkKey()) >> shift;
             int originX = ChunkPos.getX(originChunk) >> shift;
             int originZ = ChunkPos.getZ(originChunk) >> shift;
-            // A FULL center promotes its cell to CORE; its one-cell halo covers adjacent dependencies.
-            if (Math.abs((long) x - originX) <= 1 && Math.abs((long) z - originZ) <= 1) {
-                require(new ChunkRef(ref.level(), originChunk), ChunkStatus.FULL);
-                return;
-            }
-            for (Map.Entry<ChunkRef, ChunkStatus> anchor : required.entrySet()) {
-                if (anchor.getKey().level() == ref.level() && anchor.getValue() == ChunkStatus.FULL
-                        && (ChunkPos.getX(anchor.getKey().chunkKey()) >> shift) == x
-                        && (ChunkPos.getZ(anchor.getKey().chunkKey()) >> shift) == z) return;
-            }
-            require(ref, ChunkStatus.FULL);
+            if (Math.abs((long) x - originX) > 1 || Math.abs((long) z - originZ) > 1) return false;
+            require(new ChunkRef(ref.level(), originChunk), ChunkStatus.FULL);
+            return true;
         }
 
         private void require(ChunkRef ref, ChunkStatus status) {

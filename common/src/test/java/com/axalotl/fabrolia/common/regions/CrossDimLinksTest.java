@@ -242,12 +242,13 @@ class CrossDimLinksTest {
 
     @Test
     void extremeValidScaleLinksOnlyPopulatedIntersectingCells() {
+        int outside = -(CrossDimProjection.OVERWORLD_PORTAL_RADIUS / (16 << RegionGrid.DEFAULT_SHIFT)) - 1;
         owLevel.fabricatedType = dimType(30_000_000.0);
         neLevel.fabricatedType = dimType(0.00001);
         topo(owRs, 1_000, new long[]{cellKey(0, 0)});
         topo(neRs, 1_000,
                 new long[]{cellKey(-1, 0), cellKey(0, 0), cellKey(200_000, 200_000)},
-                new long[]{cellKey(-2, 0)});
+                new long[]{cellKey(outside, 0)});
 
         CrossDimLinks.onRebuild(owRs);
 
@@ -256,7 +257,7 @@ class CrossDimLinksTest {
         assertSame(neIsland(cellKey(0, 0)), link.nether);
         assertEquals(neIsland(cellKey(0, 0)).cells, link.sharedCells);
         assertNotNull(link.nether.crossDimCoupling);
-        assertNull(neIsland(cellKey(-2, 0)).crossDimCoupling);
+        assertNull(neIsland(cellKey(outside, 0)).crossDimCoupling);
     }
 
     /** Maintainer test 1: intersecting Overworld/Nether projections link,

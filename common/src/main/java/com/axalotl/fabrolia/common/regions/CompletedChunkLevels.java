@@ -88,7 +88,7 @@ public final class CompletedChunkLevels {
         }
 
         /**
-         * One aligned 8x8 cell fits in a single 32x32 page. Keeps predicate calls interleaved with
+         * One aligned cell fits in a single 32x32 page. Keeps predicate calls interleaved with
          * visits, including when a page is absent.
          */
         void forEachInCell(long cellKey, IntPredicate include, java.util.function.LongConsumer visit) {
