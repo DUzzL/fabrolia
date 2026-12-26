@@ -13,6 +13,8 @@ import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.ai.Brain;
 import net.minecraft.world.entity.ai.behavior.Behavior;
 import net.minecraft.world.entity.ai.behavior.BehaviorControl;
+import net.minecraft.world.entity.ai.behavior.GateBehavior;
+import net.minecraft.world.entity.ai.behavior.OneShot;
 import net.minecraft.world.entity.ai.memory.MemoryModuleType;
 import net.minecraft.world.entity.ai.memory.MemorySlot;
 import net.minecraft.world.entity.schedule.Activity;
@@ -26,6 +28,7 @@ import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -33,10 +36,29 @@ import java.util.Set;
 @Mixin(value = Brain.class, priority = 1500)
 public class BrainMixin<E extends LivingEntity> implements CopperContainerFootprint.RetainedTarget {
 
-    // Flattened (activity, behaviors[]) snapshot in vanilla iteration order (priority, activity, insertion).
+    // Flattened (activity, behaviors[], mayRun[]) snapshot in vanilla iteration order (priority, activity, insertion).
     // Rebuilt lazily after addActivity/removeAllBehaviors; activeActivities and STOPPED status stay live.
+    // A behavior only begins to run in tryStart, so one without mayRun is not asked: most belong to idle activities.
     @Unique
     private volatile Object[] fabrolia$flatBehaviors;
+
+    // Whether the starts since the last look at the running behaviors went through fabrolia$startEachFlat.
+    @Unique
+    private boolean fabrolia$startsSeen;
+
+    // Behaviors whose status is their own business are asked every tick.
+    @Unique
+    private static final ClassValue<Boolean> fabrolia$PLAIN_STATUS = new ClassValue<>() {
+        @Override
+        protected Boolean computeValue(Class<?> type) {
+            try {
+                Class<?> owner = type.getMethod("getStatus").getDeclaringClass();
+                return owner == Behavior.class || owner == OneShot.class || owner == GateBehavior.class;
+            } catch (NoSuchMethodException e) {
+                return false;
+            }
+        }
+    };
 
     @Shadow
     @Final
@@ -60,17 +82,19 @@ public class BrainMixin<E extends LivingEntity> implements CopperContainerFootpr
     private void fabrolia$startEachFlat(ServerLevel level, E body, Operation<Void> original) {
         Object[] flat = fabrolia$flat();
         long time = level.getGameTime();
-        for (int i = 0, n = flat.length; i < n; i += 2) {
+        for (int i = 0, n = flat.length; i < n; i += 3) {
             if (this.activeActivities.contains((Activity) flat[i])) {
-                for (var control : (BehaviorControl<?>[]) flat[i + 1]) {
-                    @SuppressWarnings("unchecked")
-                    var behavior = (BehaviorControl<? super E>) control;
-                    if (behavior.getStatus() == Behavior.Status.STOPPED) {
-                        behavior.tryStart(level, body, time);
+                @SuppressWarnings("unchecked")
+                var behaviors = (BehaviorControl<? super E>[]) flat[i + 1];
+                boolean[] mayRun = (boolean[]) flat[i + 2];
+                for (int j = 0; j < behaviors.length; j++) {
+                    if (behaviors[j].getStatus() != Behavior.Status.STOPPED || behaviors[j].tryStart(level, body, time)) {
+                        mayRun[j] = true;
                     }
                 }
             }
         }
+        fabrolia$startsSeen = true;
     }
 
     @Unique
@@ -82,6 +106,9 @@ public class BrainMixin<E extends LivingEntity> implements CopperContainerFootpr
                 for (var entry : byActivity.entrySet()) {
                     tmp.add(entry.getKey());
                     tmp.add(entry.getValue().toArray(new BehaviorControl<?>[0]));
+                    boolean[] mayRun = new boolean[entry.getValue().size()];
+                    Arrays.fill(mayRun, true);
+                    tmp.add(mayRun);
                 }
             }
             flat = tmp.toArray();
@@ -95,7 +122,7 @@ public class BrainMixin<E extends LivingEntity> implements CopperContainerFootpr
         // CopperGolemAi installs one native transport behavior directly in its activity.
         // Even STOPPED can retain its target. Read the actual behavior, not a memory proxy.
         Object[] flat = fabrolia$flat();
-        for (int i = 1; i < flat.length; i += 2) {
+        for (int i = 1; i < flat.length; i += 3) {
             for (Object behavior : (Object[]) flat[i]) {
                 if (behavior instanceof CopperContainerFootprint.RetainedTarget transport) {
                     BlockPos pos = transport.fabrolia$retainedCopperContainerPos();
@@ -116,13 +143,17 @@ public class BrainMixin<E extends LivingEntity> implements CopperContainerFootpr
             Brain<E> self, Operation<List<BehaviorControl<? super E>>> original) {
         Object[] flat = fabrolia$flat();
         ObjectArrayList<BehaviorControl<? super E>> running = new ObjectArrayList<>();
-        for (int i = 1, n = flat.length; i < n; i += 2) {
-            for (var control : (BehaviorControl<?>[]) flat[i]) {
-                if (control.getStatus() == Behavior.Status.RUNNING) {
-                    @SuppressWarnings("unchecked")
-                    var behavior = (BehaviorControl<? super E>) control;
-                    running.add(behavior);
-                }
+        boolean askAll = !fabrolia$startsSeen;
+        fabrolia$startsSeen = false;
+        for (int i = 1, n = flat.length; i < n; i += 3) {
+            @SuppressWarnings("unchecked")
+            var behaviors = (BehaviorControl<? super E>[]) flat[i];
+            boolean[] mayRun = (boolean[]) flat[i + 1];
+            for (int j = 0; j < behaviors.length; j++) {
+                if (!mayRun[j] && !askAll) continue;
+                boolean runs = behaviors[j].getStatus() == Behavior.Status.RUNNING;
+                if (runs) running.add(behaviors[j]);
+                mayRun[j] = runs || !fabrolia$PLAIN_STATUS.get(behaviors[j].getClass());
             }
         }
         return running;

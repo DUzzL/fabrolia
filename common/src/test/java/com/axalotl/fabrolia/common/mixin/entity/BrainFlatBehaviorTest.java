@@ -7,6 +7,7 @@ import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.ai.behavior.Behavior;
 import net.minecraft.world.entity.ai.behavior.BehaviorControl;
+import net.minecraft.world.entity.ai.behavior.OneShot;
 import net.minecraft.world.entity.ai.memory.MemoryModuleType;
 import net.minecraft.world.entity.schedule.Activity;
 import net.minecraft.world.level.Level;
@@ -22,6 +23,7 @@ import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Random;
 import java.util.Set;
 import java.util.TreeMap;
 
@@ -103,6 +105,52 @@ class BrainFlatBehaviorTest {
         c.status(Behavior.Status.STOPPED);
         assertEquals(4, flat.size());
         assertEquals(3, running(brain).size());
+    }
+
+    @Test
+    void runningListFollowsStartsStopsAndActivityChanges() throws Exception {
+        Random random = new Random(26_4);
+        ServerLevel level = level();
+        List<Activity> activities = List.of(Activity.CORE, Activity.IDLE, Activity.WORK, Activity.REST);
+        Map<Integer, Map<Activity, Set<BehaviorControl<? super LivingEntity>>>> byPriority = new TreeMap<>();
+        List<BehaviorControl<? super LivingEntity>> all = new ArrayList<>();
+        for (int priority = 0; priority < 4; priority++) {
+            Map<Activity, Set<BehaviorControl<? super LivingEntity>>> byActivity = new HashMap<>();
+            for (Activity activity : activities) {
+                Set<BehaviorControl<? super LivingEntity>> behaviors = new LinkedHashSet<>();
+                for (int i = 0; i < 3; i++) {
+                    behaviors.add(new OneShot<>() {
+                        @Override public Set<MemoryModuleType<?>> getRequiredMemories() { return Set.of(); }
+                        @Override public boolean trigger(ServerLevel l, LivingEntity body, long time) { return random.nextInt(3) == 0; }
+                    });
+                }
+                // Runs and stops without tryStart.
+                behaviors.add(new Recording("own", new ArrayList<>(), null));
+                byActivity.put(activity, behaviors);
+            }
+            byPriority.put(priority, byActivity);
+        }
+        byPriority.values().forEach(m -> m.values().forEach(all::addAll));
+        BrainMixin<LivingEntity> brain = new BrainMixin<>();
+        Set<Activity> active = new HashSet<>(Set.of(Activity.CORE));
+        set(brain, "availableBehaviorsByPriority", byPriority);
+        set(brain, "activeActivities", active);
+
+        for (int tick = 0; tick < 500; tick++) {
+            for (var behavior : all) {
+                if (behavior instanceof Recording own) own.status(random.nextBoolean() ? Behavior.Status.RUNNING : Behavior.Status.STOPPED);
+                else if (random.nextInt(4) == 0) behavior.doStop(level, null, tick);
+            }
+            active.clear();
+            for (Activity activity : activities) if (random.nextBoolean()) active.add(activity);
+            if (tick % 10 == 9) {
+                // Another mod starts them in a loop of its own.
+                for (var behavior : all) if (behavior.getStatus() == Behavior.Status.STOPPED) behavior.tryStart(level, null, tick);
+            } else {
+                start(brain, level);
+            }
+            assertEquals(all.stream().filter(b -> b.getStatus() == Behavior.Status.RUNNING).toList(), running(brain), "tick " + tick);
+        }
     }
 
     @SuppressWarnings("unchecked")
