@@ -20,6 +20,7 @@ import com.axalotl.fabrolia.common.mixin.timer.MobTimerAccessor;
 import com.axalotl.fabrolia.common.mixin.timer.NearestBedSensorTimerAccessor;
 import com.axalotl.fabrolia.common.mixin.timer.PathNavigationTimerAccessor;
 import com.axalotl.fabrolia.common.mixin.timer.PatrolGoalTimerAccessor;
+import com.axalotl.fabrolia.common.mixin.timer.PistonLastTickedAccessor;
 import com.axalotl.fabrolia.common.mixin.timer.PrepareRamNearestTargetTimerAccessor;
 import com.axalotl.fabrolia.common.mixin.timer.ServerPlayerTimerAccessor;
 import com.axalotl.fabrolia.common.mixin.timer.SleepInBedTimerAccessor;
@@ -63,6 +64,7 @@ import net.minecraft.world.entity.npc.villager.Villager;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.block.entity.TrialSpawnerBlockEntity;
 import net.minecraft.world.level.block.entity.trialspawner.TrialSpawner;
+import net.minecraft.world.level.block.piston.PistonMovingBlockEntity;
 import net.minecraft.world.level.storage.ValueInput;
 import net.minecraft.world.level.storage.ValueOutput;
 import org.apache.commons.lang3.mutable.MutableLong;
@@ -384,8 +386,13 @@ public final class TimerClocks {
         a.fabrolia$setNextMobSpawnsAt(shift(a.fabrolia$nextMobSpawnsAt(), d, 0L, clamp));
     }
 
+    private static long clockOf(EpochDomain d, ServerLevel level) {
+        return d != null && d.owner != null ? d.owner.logicalTick : level.getGameTime();
+    }
+
     /**
-     * Rebases every stamped entity, trial spawner, and hopper tick-time in {@code r} onto {@code d} (Main, quiescent).
+     * Rebases every stamped entity, trial spawner, moving piston, and hopper tick-time in {@code r} onto
+     * {@code d} (Main, quiescent).
      */
     static int rebaseRegion(Region r, EpochDomain d) {
         ServerLevel level = r.level;
@@ -393,6 +400,7 @@ public final class TimerClocks {
         IslandRegistry.PIsland target = d.owner;
         boolean newOwner = (r.domain == null ? null : r.domain.owner) != target;
         long wall = IslandClock.wallTime(level);
+        long clockShift = clockOf(d, level) - clockOf(r.domain, level);
         var em = ema.fabrolia$entityManager();
         var storage = ((TickingChunksAccess) em).fabrolia$sectionStorage();
         int[] moved = new int[1];
@@ -414,6 +422,12 @@ public final class TimerClocks {
                 if (newOwner && (Object) be instanceof HopperTickTimeAccessor hopper) {
                     hopper.fabrolia$setTickedGameTime(LithiumBlockEntityTickTime.NONE);
                     LithiumBlockEntityTickTime.clearHopperVisit(be);
+                }
+                if (newOwner && be instanceof PistonMovingBlockEntity piston) {
+                    // A sticky piston drops its block when the block moved in the current tick. Main's tick has begun
+                    // when a region comes to it, so nothing has moved in it yet.
+                    ((PistonLastTickedAccessor) piston).fabrolia$setLastTicked(
+                            target == null ? Long.MIN_VALUE : piston.getLastTicked() + clockShift);
                 }
                 if (be instanceof TrialSpawnerBlockEntity t && (Object) t.getTrialSpawner() instanceof Stamped s
                         && s.fabrolia$timerBasis() != target) {

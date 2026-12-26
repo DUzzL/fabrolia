@@ -226,6 +226,21 @@ class BlockEntityRegistrationRaceTest {
         }
     }
 
+    @Test
+    void rebuildTakesTickedButUnfoldedWrappersBeforeNewOnes() throws Exception {
+        try (Fixture f = new Fixture()) {
+            CounterTicker moving = new CounterTicker(new BlockPos(1, 64, 1), f.level.lock);
+            CounterTicker fresh = new CounterTicker(new BlockPos(2, 64, 1), f.level.lock);
+            f.island.carryBes.add(moving);
+            f.island.pendingUnitBes.add(fresh);
+            ArrayList<TickingBlockEntity> taken = new ArrayList<>();
+            f.island.takeFreshBes(taken);
+            assertEquals(java.util.List.of(moving, fresh), taken);
+            assertTrue(f.island.carryBes.isEmpty());
+            assertTrue(f.island.pendingUnitBes.isEmpty());
+        }
+    }
+
     private static final class SnapshotList extends ArrayList<TickingBlockEntity> {
         final CountDownLatch captured = new CountDownLatch(1);
         final CountDownLatch release = new CountDownLatch(1);

@@ -172,6 +172,7 @@
     "timer.GiveGiftToHeroTimerAccessor",
     "timer.HarvestFarmlandTimerAccessor",
     "timer.HopperTickTimeAccessor",
+    "timer.PistonLastTickedAccessor",
     "timer.ShoulderParrotTimerClockMixin",
     "timer.LongJumpToRandomPosTimerAccessor",
     "timer.MeleeAttackGoalTimerAccessor",

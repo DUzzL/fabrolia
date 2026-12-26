@@ -49,6 +49,26 @@ final class IslandPlayerTurnSessionTest {
     }
 
     @Test
+    void aRebuildMovesOnlyTheFinishedTurnOntoTheNewOwnersToken() {
+        IslandPlayerTurnSession<String> session = new IslandPlayerTurnSession<>();
+        IslandPlayerTurnSession.OwnerStamp owner = realOwner(1L);
+        assertTrue(session.attach(owner));
+        IslandPlayerTurnSession.EarlyPermit<String> turn = session.tryReserveEarly(owner, 10L).orElseThrow();
+        assertTrue(session.enterIslandBody(turn));
+        assertTrue(session.completeRealEarly(turn));
+        session.carryTerminal(10L, 9L);
+        assertTrue(session.accountsFor(10L), "an open turn keeps its token");
+        assertTrue(session.beginRealLate(turn));
+        assertTrue(session.completeRealLate(turn));
+
+        session.carryTerminal(8L, 7L);
+        assertTrue(session.accountsFor(10L), "another token is none of its business");
+        session.carryTerminal(10L, 9L);
+        assertTrue(session.accountsFor(9L));
+        assertFalse(session.accountsFor(10L), "the survivor's next token starts a new turn");
+    }
+
+    @Test
     void realTurnIsEarlyToLateAndPacketCutoffIsFifo() {
         IslandPlayerTurnSession<String> session = new IslandPlayerTurnSession<>();
         IslandPlayerTurnSession.OwnerStamp owner = realOwner(1L);

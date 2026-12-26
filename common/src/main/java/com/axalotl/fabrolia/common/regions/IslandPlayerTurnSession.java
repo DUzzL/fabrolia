@@ -321,6 +321,14 @@ public final class IslandPlayerTurnSession<P> {
                 || observed.claim instanceof EarlyPermit<?> permit && permit.turnToken == turnToken;
     }
 
+    /** At a rebuild: a finished turn {@code from} counts as the new owner's current one. */
+    void carryTerminal(long from, long to) {
+        Frame<P> o = frame.get();
+        if (!o.hasTerminal || o.lastTerminal != from || o.claim != null) return;
+        frame.compareAndSet(o, new Frame<>(o.phase, o.owner, null,
+                o.hasEarly, o.lastEarly, o.hasLate, o.lastLate, true, to));
+    }
+
     /** Offer a packet to the current exact session. */
     public OptionalLong enqueuePacket(OwnerStamp expected, P packet) {
         Objects.requireNonNull(packet, "packet");

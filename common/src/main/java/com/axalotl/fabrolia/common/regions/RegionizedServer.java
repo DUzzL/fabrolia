@@ -1308,7 +1308,7 @@ public final class RegionizedServer {
         // Collect per-island carry-state before ownership changes; re-deliver to new owners below.
         // Deferred cross-region ops replay here under the rebuild quiesce rather than the claimless global queue.
         ArrayList<IslandRegistry.PIsland.StampedEvent> unstashedEvs = null;
-        ArrayList<TickingBlockEntity> unstashedBes = null;
+        ArrayList<TickingBlockEntity> unstashedBes = new ArrayList<>();
         ArrayList<Runnable> unstashedOps = null;
         ArrayList<Long> unstashedSnapshotKeys = null;
         ArrayList<ChunkHolder> unstashedBlockUpdates = null;
@@ -1330,13 +1330,7 @@ public final class RegionizedServer {
                     if (unstashedOps == null) unstashedOps = new ArrayList<>();
                     unstashedOps.add(op);
                 }
-                synchronized (p.pendingUnitBes) {
-                    if (!p.pendingUnitBes.isEmpty()) {
-                        if (unstashedBes == null) unstashedBes = new ArrayList<>();
-                        unstashedBes.addAll(p.pendingUnitBes);
-                        p.pendingUnitBes.clear();
-                    }
-                }
+                p.takeFreshBes(unstashedBes);
                 Long snapKey;
                 while ((snapKey = p.pendingChunkSnapshots.poll()) != null) {
                     p.pendingSnapshotKeys.remove(snapKey);
@@ -1473,7 +1467,7 @@ public final class RegionizedServer {
             TemporalControl.remap(this);
         }
         // To the new owner, so that a moving piston keeps vanilla's same-tick first tick.
-        if (unstashedBes != null && asyncActive) {
+        if (asyncActive) {
             for (int i = 0, n = unstashedBes.size(); i < n; i++) {
                 TickingBlockEntity tbe = unstashedBes.get(i);
                 if (tbe.isRemoved()) continue;
@@ -1677,6 +1671,7 @@ public final class RegionizedServer {
                 try {
                     rebaseScheduledTickClocksUnderSeal(r, d);
                     TimerClocks.rebaseRegion(r, d);
+                    carryTickMarks(r, d);
                     RedstoneTorchHistory.rebaseAndCommit(r, d);
                 } catch (Throwable commitFailure) {
                     failure = RegionScheduler.publishFatalAndSelectWinner(commitFailure);
@@ -1781,6 +1776,21 @@ public final class RegionizedServer {
         }
         batch.clear();
         return failure;
+    }
+
+    /**
+     * Islands that parted share a token prefix and count on their own. Rejoined one unit apart, the survivor's next
+     * token would equal the marks of the absorbed entities and players, and all of them would miss that tick.
+     */
+    static void carryTickMarks(Region r, EpochDomain d) {
+        EpochDomain old = r.domain;
+        if (old == null || old.owner == null || d.owner == null) return;
+        long from = old.tickToken(), to = d.tickToken();
+        if (from == to) return;
+        for (Entity e : r.entities) {
+            ((RegionKeyed) e).fabrolia$carryRegionTickMark(from, to);
+            if (e instanceof ServerPlayer player) AsyncIslandPlayerTicks.state(player).session.carryTerminal(from, to);
+        }
     }
 
     private static void rebaseScheduledTickClocksUnderSeal(Region r, EpochDomain d) {

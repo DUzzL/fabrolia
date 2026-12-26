@@ -240,6 +240,17 @@ public final class IslandRegistry {
             }
         }
 
+        /**
+         * At a rebuild, with this island quiescent: every fresh BE that no cell pass has seen yet, in registration order.
+         * Left behind, a moving piston in a retired or split island would miss a tick until Main folds it.
+         */
+        void takeFreshBes(List<TickingBlockEntity> out) {
+            out.addAll(carryBes);
+            carryBes.clear();
+            ArrayList<TickingBlockEntity> pending = drainPendingUnitBes();
+            if (pending != null) out.addAll(pending);
+        }
+
         /** Chunk keys whose packet snapshot the unit builds at its end, under its claim: Main waits for no packet. */
         final ConcurrentLinkedQueue<Long> pendingChunkSnapshots = new ConcurrentLinkedQueue<>();
         final Set<Long> pendingSnapshotKeys = ConcurrentHashMap.newKeySet();
