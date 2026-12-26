@@ -9,6 +9,7 @@
     "event.MinecraftServerMixin",
     "modwork.ContainerTransactionMixin",
     "modwork.EquipmentTransactionMixin",
+    "network.NetworkFiltersMixin",
     "server.ServerLevelSleepClockMixin",
     "server.ServerStopRuntimeMixin",
     "server.ServerWatchdogMixin",
