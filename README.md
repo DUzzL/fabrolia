@@ -362,6 +362,11 @@ region tick on a worker thread, and several regions tick at the same time.
   one of its tasks. Never let the server thread wait for such a thread; the call then gives up
   after 30 seconds. For blocks and other entities use `FabroliaIslandApi.executeOnOwner`.
 
+A `SpawnPlacements` predicate can run on several threads at once, as during world generation: it should
+only read the world and use the random source it is given. A mixin in `NaturalSpawner` or
+`SpawnPlacements`, or a listener of NeoForge's `SpawnPlacementCheck` or `PotentialSpawns`, runs on the
+thread of the region, but keeps idle workers from helping with natural spawning.
+
 Fabrolia does this work itself, so a mixin inside one of these vanilla methods has no effect; hook
 their caller instead: `SimpleCriterionTrigger.trigger`, `NaturalSpawner.createState`,
 `NaturalSpawner.SpawnState.canSpawn` and `afterSpawn`, `Raids.tick`,

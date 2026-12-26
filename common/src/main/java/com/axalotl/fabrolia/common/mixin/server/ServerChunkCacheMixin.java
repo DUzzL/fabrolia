@@ -95,6 +95,7 @@ import com.axalotl.fabrolia.common.regions.RegionalHolderLookup;
 import com.axalotl.fabrolia.common.regions.RegionalTickingCells;
 import com.axalotl.fabrolia.common.regions.RegionizedServer;
 import com.axalotl.fabrolia.common.regions.SpawnCapLanes;
+import com.axalotl.fabrolia.common.regions.SpawnProbe;
 import com.axalotl.fabrolia.common.regions.TicketLockBind;
 import com.axalotl.fabrolia.common.regions.VanillaOutcome;
 import com.axalotl.fabrolia.common.utils.SpawnFutureTaker;
@@ -1594,8 +1595,10 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
         Util.shuffle(spawningChunks, lvl.getRandom());
 
         LongOpenHashSet gate = fabrolia$buildSpawnGate(lvl, fabrolia$worldBorder, spawningChunks, spawningCategories);
+        SpawnProbe probe = SpawnProbe.run(lvl, spawningChunks, gate, state, spawningCategories);
         DistanceManager dm = this.distanceManager;
         for (int i = 0, n = spawningChunks.size(); i < n; i++) {
+            int index = i;
             LevelChunk chunk = spawningChunks.get(i);
             RegionScheduler.runSuccessBodyIfHealthy(() -> {
                 long packed = chunk.getPos().pack();
@@ -1603,7 +1606,9 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
                 if (dm.inEntityTickingRange(packed)) {
                     lvl.tickThunder(chunk);
                 }
-                if (gate != null && gate.contains(packed)) {
+                if (probe != null) {
+                    probe.spawn(index);
+                } else if (gate != null && gate.contains(packed)) {
                     NaturalSpawner.spawnForChunk(lvl, chunk, state, spawningCategories);
                 }
             });

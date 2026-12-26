@@ -6,6 +6,7 @@ import net.minecraft.world.entity.player.Player;
 
 import java.util.Objects;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 import java.util.function.IntConsumer;
 
@@ -99,6 +100,25 @@ public final class RegionWorkerThread extends Thread {
     /** Probe opaque table entries under non-blocking reads on this worker's pool generation; grants no world access. */
     boolean tryPrepareHolderRanges(int ranges, RegionScheduler.IntRangeTask probes) {
         return allowsParallelCalculations() && readyOwner.tryRunEntityCalculation(ranges, 1, probes);
+    }
+
+    /** Shares a read-only pass of this unit's step in small parts. All see its clock; none may lend its claim meanwhile. */
+    boolean tryReadInParts(int size, int part, RegionScheduler.IntRangeTask body) {
+        if (!allowsParallelCalculations()) return false;
+        EpochDomain domain = currentDomain;
+        var next = new AtomicInteger();
+        return readyOwner.tryRunEntityCalculation(size, 2 * part, (ignoredFrom, ignoredTo) -> {
+            RegionWorkerThread worker = (RegionWorkerThread) Thread.currentThread();
+            boolean outer = worker.islandDispatchInFlight;
+            worker.islandDispatchInFlight = true;
+            worker.currentDomain = domain;
+            try {
+                for (int from; (from = next.getAndAdd(part)) < size; ) body.run(from, Math.min(from + part, size));
+            } finally {
+                worker.currentDomain = null;
+                worker.islandDispatchInFlight = outer;
+            }
+        });
     }
 
     /** Prepare opaque tracker pages without blocking on stripe writers; declined work falls back to the reader. */

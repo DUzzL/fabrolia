@@ -60,6 +60,11 @@ public class PlatformUtils {
         return platform != null && platform.firesChunkSent();
     }
 
+    public static boolean hooksSpawnAttempts() {
+        MinecraftPlatform platform = minecraftPlatform;
+        return platform != null && platform.hooksSpawnAttempts();
+    }
+
     private static <T> T load(Class<T> clazz) {
         return ServiceLoader.load(clazz, clazz.getClassLoader()).findFirst()
                 .orElseThrow(() -> new NullPointerException("Failed to load service for " + clazz.getName()));

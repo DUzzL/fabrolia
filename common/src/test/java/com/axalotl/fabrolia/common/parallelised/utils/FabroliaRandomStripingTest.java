@@ -32,4 +32,24 @@ class FabroliaRandomStripingTest {
         }
         assertEquals(count, stripes.size);
     }
+
+    @Test
+    void aSwappedInStreamDrawsTheSameOnEveryThreadAndLeavesTheOwnOneAlone() throws InterruptedException {
+        Object source = new Object();
+        AtomicLong master = new AtomicLong(1234L);
+        FabroliaRandomStriping.next(source, master, 32);
+        long own = FabroliaRandomStriping.swap(source, master, -99L);
+        int here = FabroliaRandomStriping.next(source, master, 32);
+        FabroliaRandomStriping.swap(source, master, own);
+        int[] there = new int[1];
+        Thread other = new Thread(() -> {
+            FabroliaRandomStriping.swap(source, master, -99L);
+            there[0] = FabroliaRandomStriping.next(source, master, 32);
+        });
+        other.start();
+        other.join();
+        assertEquals((int) ((((-99L & MASK) * MULTIPLIER + 11L) & MASK) >>> 16), here);
+        assertEquals(here, there[0]);
+        assertEquals((int) (((own * MULTIPLIER + 11L) & MASK) >>> 16), FabroliaRandomStriping.next(source, master, 32));
+    }
 }

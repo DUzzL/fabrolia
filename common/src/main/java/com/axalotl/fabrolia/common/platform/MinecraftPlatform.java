@@ -40,4 +40,9 @@ public interface MinecraftPlatform {
     default boolean firesChunkSent() {
         return false;
     }
+
+    /** Whether a mod listens to an event that the loader fires inside natural spawn attempts. */
+    default boolean hooksSpawnAttempts() {
+        return false;
+    }
 }

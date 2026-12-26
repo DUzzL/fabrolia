@@ -21,6 +21,7 @@ accessible method net/minecraft/world/level/LocalMobCapCalculator$MobCounts <ini
 accessible class net/minecraft/world/level/chunk/storage/SectionStorage$PackedChunk
 accessible field net/minecraft/world/level/chunk/ChunkAccess pendingBlockEntities Ljava/util/Map;
 accessible method net/minecraft/world/level/NaturalSpawner$SpawnState <init> (ILit/unimi/dsi/fastutil/objects/Object2IntOpenHashMap;Lnet/minecraft/world/level/PotentialCalculator;Lnet/minecraft/world/level/LocalMobCapCalculator;)V
+accessible method net/minecraft/world/level/NaturalSpawner$SpawnState canSpawnForCategoryLocal (Lnet/minecraft/world/entity/MobCategory;Lnet/minecraft/world/level/ChunkPos;)Z
 accessible class net/minecraft/server/level/ChunkMap$DistanceManager
 accessible field net/minecraft/world/level/entity/EntitySectionStorage intialSectionVisibility Lit/unimi/dsi/fastutil/longs/Long2ObjectFunction;
 mutable field net/minecraft/world/level/entity/EntitySectionStorage intialSectionVisibility Lit/unimi/dsi/fastutil/longs/Long2ObjectFunction;

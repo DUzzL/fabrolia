@@ -39,6 +39,16 @@ public abstract class ThreadSafeLegacyRandomSourceMixin implements FabroliaRando
         this.fabrolia$sharedWorldRandom = true;
     }
 
+    @Override
+    public boolean fabrolia$striped() {
+        return this.fabrolia$sharedWorldRandom && FabroliaRandomStriping.onWorker();
+    }
+
+    @Override
+    public long fabrolia$swapStream(long state) {
+        return FabroliaRandomStriping.swap(this, this.seed, state);
+    }
+
     /**
      * @author Fabrolia
      * @reason Thread-safe: vanilla body minus the ThreadingDetector throw.

@@ -17,6 +17,12 @@ public final class FabroliaRandomStriping {
     public interface SharedWorldSource {
         /** Explicit setSeed after this restores canonical behavior. */
         void fabrolia$markSharedWorldRandom();
+
+        /** Whether each worker draws from a stream of its own. */
+        boolean fabrolia$striped();
+
+        /** Sets the current worker's stream and returns the state it had. */
+        long fabrolia$swapStream(long state);
     }
 
     private static final long MULTIPLIER = 25214903917L;
@@ -58,22 +64,28 @@ public final class FabroliaRandomStriping {
         return draw(currentStripes(), instance, masterSeed, bits);
     }
 
+    public static long swap(Object instance, AtomicLong masterSeed, long state) {
+        Stripes stripes = currentStripes();
+        int slot = slot(stripes, instance, masterSeed);
+        long previous = stripes.seeds[slot];
+        stripes.seeds[slot] = state & MASK;
+        return previous;
+    }
+
     static int draw(Stripes stripes, Object instance, AtomicLong masterSeed, int bits) {
-        Object[] sources = stripes.sources;
-        int size = stripes.size;
-        int slot = -1;
-        for (int i = 0; i < size; i++) {
-            if (sources[i] == instance) {
-                slot = i;
-                break;
-            }
-        }
-        if (slot < 0) {
-            slot = cut(stripes, instance, masterSeed);
-        }
+        int slot = slot(stripes, instance, masterSeed);
         long next = (stripes.seeds[slot] * MULTIPLIER + INCREMENT) & MASK;
         stripes.seeds[slot] = next;
         return (int) (next >>> (48 - bits));
+    }
+
+    private static int slot(Stripes stripes, Object instance, AtomicLong masterSeed) {
+        Object[] sources = stripes.sources;
+        int size = stripes.size;
+        for (int i = 0; i < size; i++) {
+            if (sources[i] == instance) return i;
+        }
+        return cut(stripes, instance, masterSeed);
     }
 
     private static int cut(Stripes stripes, Object instance, AtomicLong masterSeed) {
@@ -93,7 +105,7 @@ public final class FabroliaRandomStriping {
         return size;
     }
 
-    private static long mix64(long z) {
+    public static long mix64(long z) {
         z = (z ^ (z >>> 30)) * 0xBF58476D1CE4E5B9L;
         z = (z ^ (z >>> 27)) * 0x94D049BB133111EBL;
         return z ^ (z >>> 31);

@@ -579,6 +579,47 @@ class RegionWorkerPoolSchedulerTest {
         assertFalse(ranUnentered.get(), "failure drain entered queued calculation work");
     }
 
+    @Test
+    void aPassReadInPartsCoversEveryIndexOnceUnderTheUnitsClockAndLendsNoClaim() {
+        var pool = new RegionWorkerPool(3);
+        var domain = new EpochDomain();
+        var seen = new AtomicInteger[100];
+        java.util.Arrays.setAll(seen, i -> new AtomicInteger());
+        var bothInside = new CountDownLatch(2);
+        var failure = new AtomicReference<Throwable>();
+        var done = new CountDownLatch(1);
+        pool.start();
+        try {
+            assertTrue(pool.enqueueUnit(() -> {
+                try {
+                    var origin = (RegionWorkerThread) Thread.currentThread();
+                    origin.currentDomain = domain;
+                    assertTrue(origin.tryReadInParts(seen.length, 7, (from, to) -> {
+                        var worker = (RegionWorkerThread) Thread.currentThread();
+                        assertSame(domain, worker.currentDomain);
+                        assertTrue(worker.islandDispatchInFlight);
+                        bothInside.countDown();
+                        await(bothInside);
+                        for (int i = from; i < to; i++) seen[i].incrementAndGet();
+                    }));
+                    assertSame(domain, origin.currentDomain);
+                    assertFalse(origin.islandDispatchInFlight);
+                    assertFalse(origin.tryReadInParts(20, 7, (from, to) -> {}), "too little for two workers");
+                } catch (Throwable thrown) {
+                    failure.set(thrown);
+                } finally {
+                    ((RegionWorkerThread) Thread.currentThread()).currentDomain = null;
+                    done.countDown();
+                }
+            }));
+            await(done);
+        } finally {
+            pool.stop();
+        }
+        assertNull(failure.get(), () -> String.valueOf(failure.get()));
+        for (var count : seen) assertEquals(1, count.get());
+    }
+
     private static void await(CountDownLatch signal) {
         try {
             assertTrue(signal.await(3, TimeUnit.SECONDS), "worker checkpoint did not arrive");
