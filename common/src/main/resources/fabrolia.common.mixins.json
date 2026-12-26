@@ -108,6 +108,7 @@
     "entity.PandaMixin",
     "entity.PiglinMixin",
     "entity.PlayTagWithOtherKidsMixin",
+    "entity.PoiCompetitorScanMixin",
     "entity.ProjectileEntityMixin",
     "entity.ProjectileOwnerAccessor",
     "entity.RaidMixin",
