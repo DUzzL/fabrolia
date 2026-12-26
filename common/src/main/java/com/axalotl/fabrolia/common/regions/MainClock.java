@@ -132,6 +132,12 @@ public final class MainClock {
         return p == null ? fallback : p.period;
     }
 
+    /** End of a wait begun at {@code now}: one period after Main's next tick is due, when Main rebuilds the islands. */
+    static long waitEnd(long now, long fallback) {
+        Published p = published;
+        return p == null ? now + fallback : now + Math.clamp(p.dueNext - now, 0L, p.period) + p.period;
+    }
+
     /** Whether {@code island} keeps Main's pace (cheap checks first; pacer check takes scheduler lifecycle lock). */
     static boolean keepsPace(RegionizedServer rs, IslandRegistry.PIsland island) {
         Published p = published;

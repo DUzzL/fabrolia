@@ -98,7 +98,7 @@ public final class NetherPortalTransfers {
      *  longest wait from the first refused attempt to the body. */
     static final LongAdder DUE_WAITS = new LongAdder();
     static final AtomicLong DUE_WAIT_MAX_NANOS = new AtomicLong();
-    /** Transfers that stopped waiting after a Main tick period ({@code Transfer.dueThrough}). */
+    /** Transfers that stopped waiting at their bound ({@code Transfer.dueThrough}). */
     static final LongAdder DUE_WAIT_BOUNDS = new LongAdder();
     // Physical Main only: the hold in progress (0 = none) with its clocks, bound and quiet stretch.
     private static long holdSince;
@@ -685,9 +685,10 @@ public final class NetherPortalTransfers {
         boolean bodyEntered;
         // Physical Main only: this cohort no longer holds the next tick.
         boolean holdReleased;
-        // Attempt-owned: the first refused wait for a destination island's tick (0 = never), and whether it
-        // reached its bound.
+        // Attempt-owned: the first refused wait for a destination island's tick (0 = never), its bound, and
+        // whether it reached that.
         long dueWaitSince;
+        long dueWaitEnd;
         boolean dueWaitBounded;
         private boolean attempting;
         private boolean capturing;
@@ -750,16 +751,16 @@ public final class NetherPortalTransfers {
         }
 
         /**
-         * Attempt-owned: {@link #destinationRunsThrough()} for at most one Main tick period from the first
-         * refused attempt. An island that cannot run the tick without Main's next one (an entity-status
-         * escalation, a scheduled-tick hold for unloaded entities) would otherwise hold Main until the hold's
-         * release. After the bound the body lands one tick early.
+         * Attempt-owned: {@link #destinationRunsThrough()} until {@link MainClock#waitEnd}, so Main holds its
+         * next tick for at most one period. An island held for the rebuild runs the tick in that time; one that
+         * cannot run it without Main's next tick (an entity-status escalation, a scheduled-tick hold for unloaded
+         * entities) would hold Main until the hold's release. After the bound the body lands one tick early.
          */
         long dueThrough(long now) {
             long through = destinationRunsThrough();
             if (through == Long.MIN_VALUE || dueWaitSince == 0L) return through;
             if (dueWaitBounded) return Long.MIN_VALUE;
-            if (now - dueWaitSince < MainClock.period(TemporalControl.globalIslandTargetNanos)) return through;
+            if (now - dueWaitEnd < 0L) return through;
             dueWaitBounded = true;
             DUE_WAIT_BOUNDS.increment();
             return Long.MIN_VALUE;
@@ -769,6 +770,7 @@ public final class NetherPortalTransfers {
         void noteDueWait() {
             if (dueWaitSince != 0L) return;
             dueWaitSince = System.nanoTime();
+            dueWaitEnd = MainClock.waitEnd(dueWaitSince, TemporalControl.globalIslandTargetNanos);
             DUE_WAITS.increment();
         }
 

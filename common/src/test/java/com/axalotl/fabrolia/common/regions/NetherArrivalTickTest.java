@@ -107,16 +107,29 @@ class NetherArrivalTickTest {
     }
 
     @Test
-    void theWaitEndsAfterOneMainTickPeriod() throws Exception {
+    void theWaitOutlastsTheRebuildThatMainRunsOnceItsNextTickIsDue() {
+        try {
+            MainClock.publishForTest(100L, 50_000L, 50_000L);
+            assertEquals(100_000L, MainClock.waitEnd(1_000L, 7L), "begun early in Main's tick");
+            assertEquals(100_000L, MainClock.waitEnd(49_000L, 7L), "begun late in it: Main holds one period, no more");
+            assertEquals(120_000L, MainClock.waitEnd(70_000L, 7L), "Main is late already");
+            assertEquals(-900_000L, MainClock.waitEnd(-1_000_000L, 7L), "a schedule on another time base");
+        } finally {
+            MainClock.resetForTest();
+        }
+        assertEquals(1_007L, MainClock.waitEnd(1_000L, 7L), "no Main tick published");
+    }
+
+    @Test
+    void theWaitEndsAtItsBound() throws Exception {
         String transfers = commonRegionsSource("NetherPortalTransfers.java");
         String due = section(transfers, "long dueThrough(long now) {", "void noteDueWait() {");
         int first = due.indexOf("if (through == Long.MIN_VALUE || dueWaitSince == 0L) return through;");
-        int bound = due.indexOf("if (now - dueWaitSince < MainClock.period(TemporalControl.globalIslandTargetNanos)) "
-                + "return through;", first);
+        int bound = due.indexOf("if (now - dueWaitEnd < 0L) return through;", first);
         int counted = due.indexOf("DUE_WAIT_BOUNDS.increment();", bound);
         assertTrue(first > 0 && bound > first && counted > bound,
                 "an island that cannot run the tick without Main's next one (Main holds it for the cohort) "
-                        + "costs one period, not the hold's release: the body then lands as before the wait");
+                        + "costs Main one period, not the hold's release: the body then lands as before the wait");
         String wait = section(transfers, "private static boolean awaitsDestinationTick(",
                 "private static boolean tryCohort(");
         assertTrue(wait.contains("long through = transfer.dueThrough(now);"), "the wait honours the bound");
