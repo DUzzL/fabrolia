@@ -7,6 +7,7 @@ import com.axalotl.fabrolia.common.regions.HandedOver;
 import com.axalotl.fabrolia.common.regions.IslandCommands;
 import com.axalotl.fabrolia.common.regions.IslandFunctionScope;
 import com.axalotl.fabrolia.common.regions.IslandMainCall;
+import com.axalotl.fabrolia.common.regions.NetherPortalTransfers;
 import com.axalotl.fabrolia.common.regions.RegionScheduler;
 import com.axalotl.fabrolia.common.regions.RegionalPlayerEntityTicksV2;
 import net.minecraft.advancements.AdvancementRewards;
@@ -367,6 +368,7 @@ public final class AdvancementBuffer {
     /**
      * Drains routed work on Main now. Inside a function pass it defers to line end (a reward can
      * move the entity the line targets next); threads that cannot wait for Main leave it to the next drain.
+     * So does Main inside a portal crossing: it holds island claims there that its own fence would wait for.
      */
     public static void applyHere() {
         if (ROUTED.isEmpty()) return;
@@ -375,7 +377,8 @@ public final class AdvancementBuffer {
             pass.oweRewards();
         } else if (IslandMainCall.inIslandTick()) {
             IslandMainCall.runHere("an advancement reward", AdvancementBuffer::applyHere);
-        } else if (AdvancementOwnership.onPhysicalMain() && !IslandCommands.globalFenceTransitionInProgress()) {
+        } else if (AdvancementOwnership.onPhysicalMain() && !IslandCommands.globalFenceTransitionInProgress()
+                && NetherPortalTransfers.currentTransfer() == null) {
             if (AdvancementBatchScope.active()) drainRouted(false);
             else runInScope(() -> drainRouted(true));
         }

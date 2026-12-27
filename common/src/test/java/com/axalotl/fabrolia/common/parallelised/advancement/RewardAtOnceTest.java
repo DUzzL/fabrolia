@@ -3,6 +3,7 @@ package com.axalotl.fabrolia.common.parallelised.advancement;
 import com.axalotl.fabrolia.common.regions.FunctionPartition;
 import com.axalotl.fabrolia.common.regions.IslandFunctionScope;
 import com.axalotl.fabrolia.common.regions.IslandUnits;
+import com.axalotl.fabrolia.common.regions.NetherPortalTransfers;
 import com.axalotl.fabrolia.common.testsupport.TestUnsafe;
 import net.minecraft.advancements.AdvancementHolder;
 import net.minecraft.advancements.AdvancementRewards;
@@ -21,6 +22,8 @@ import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /** {@link AdvancementBuffer#applyHere}: Main applies a reward while the tick that earned it waits. */
 @Isolated
@@ -90,6 +93,29 @@ final class RewardAtOnceTest {
         }, () -> { });
         assertEquals(List.of("first on Main", "in the line: ", "owed", "owed", "still in the line: ",
                 "behind it on Main", "after the line: a"), events);
+    }
+
+    /** Main holds the claims of the islands at both ends, and its fence would wait for them without end. */
+    @Test
+    void aPortalCrossingLeavesTheRewardToTheTickHead() throws Exception {
+        prepare();
+        ThreadLocal<Object> active = TestUnsafe.getStatic(NetherPortalTransfers.class, "ACTIVE");
+        Class<?> scope = Class.forName(NetherPortalTransfers.class.getName() + "$Scope");
+        Object crossing = TestUnsafe.allocate(scope);
+        TestUnsafe.set(scope, crossing, "transfer",
+                TestUnsafe.allocate(Class.forName(NetherPortalTransfers.class.getName() + "$Transfer")));
+        AdvancementBuffer.publish(new AdvancementBuffer.RoutedAward(advancements, key("a")));
+        active.set(crossing);
+        try {
+            AdvancementBuffer.applyHere();
+            note("in the crossing: ");
+        } finally {
+            active.remove();
+        }
+        assertTrue(AdvancementBuffer.beginTickHeadWindow(false));
+        assertNull(AdvancementBuffer.endTickHeadWindow(null));
+        note("after the tick head: ");
+        assertEquals(List.of("in the crossing: ", "after the tick head: a"), events);
     }
 
     private void prepare() throws Exception {
