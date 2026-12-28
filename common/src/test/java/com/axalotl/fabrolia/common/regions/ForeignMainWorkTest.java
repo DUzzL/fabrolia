@@ -530,7 +530,7 @@ final class ForeignMainWorkTest {
         assertTrue(TestSources.fabroliaSource("common/regions/RegionScheduler.java").contains("ForeignMainWork.clear();"),
                 "places name levels of the stopped server");
         assertTrue(TestSources.fabroliaSource("common/mixin/server/PlayerInteractionOwnerMixin.java")
-                .contains("ForeignMainWork.runPacket(packet.payload(), this.player,"));
+                .contains("ForeignMainWork.runPacket(payload, this.player, handler)"));
     }
 
     private static void assertFirst(String mixin, String method, String hook) throws Exception {
