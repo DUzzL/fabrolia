@@ -416,11 +416,15 @@ public final class FunctionPlanner {
         }
         List<FunctionIR.Stage> stages = line.stages();
         int fan = -1;
-        for (int i = 0; i < stages.size() - 1; i++) {
+        for (int i = 0; i < stages.size(); i++) {
             FunctionIR.Stage s = stages.get(i);
-            if ("as".equals(s.head()) && FunctionIR.selectorOf(s.arg("targets")) != null) {
+            if ("return".equals(s.head())) {
+                dl.kind = FunctionPlan.LineKind.GLOBAL;
+                dl.reason = "return inside a root line ends the whole root";
+                return;
+            }
+            if (fan < 0 && !s.executable() && "as".equals(s.head()) && FunctionIR.selectorOf(s.arg("targets")) != null) {
                 fan = i;
-                break;
             }
         }
         if (fan < 0) {
@@ -463,13 +467,6 @@ public final class FunctionPlanner {
             dl.kind = FunctionPlan.LineKind.GLOBAL;
             dl.reason = fx.globalReason;
             return;
-        }
-        for (int i = fan + 1; i < stages.size(); i++) {
-            if ("return".equals(stages.get(i).head())) {
-                dl.kind = FunctionPlan.LineKind.GLOBAL;
-                dl.reason = "return inside a root line ends the whole root";
-                return;
-            }
         }
         Ctx body = new Ctx(self, false);
         stages(stages, fan + 1, body, fx, where);

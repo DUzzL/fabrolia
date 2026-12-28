@@ -260,7 +260,7 @@ class FunctionPlanVerdictTest {
         FunctionPlan plan = new FunctionPlanFixture()
                 .function("pack:direct", "return run execute as @e[type=marker] run tag @s add returned")
                 .function("pack:wrapper", "execute as @e[type=marker] run function pack:callee")
-                .function("pack:callee", "return run tag @s add returned")
+                .function("pack:callee", "return run tag @s add nested")
                 .tag("minecraft:tick", "pack:direct", "pack:wrapper").plan();
         assertFalse(plan.tickRoots.getFirst().partitioned());
         assertTrue(plan.tickRoots.getLast().partitioned());
