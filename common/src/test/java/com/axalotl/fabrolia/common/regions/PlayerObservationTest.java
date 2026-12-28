@@ -1,9 +1,24 @@
 package com.axalotl.fabrolia.common.regions;
 
+import com.mojang.authlib.GameProfile;
+import net.minecraft.SharedConstants;
+import net.minecraft.server.Bootstrap;
+import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.dedicated.DedicatedPlayerList;
+import net.minecraft.server.dedicated.DedicatedServer;
+import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.server.players.PlayerList;
+import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.player.Player;
 import org.junit.jupiter.api.Test;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Set;
+import java.util.UUID;
 
+import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.allocate;
+import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.set;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -107,6 +122,45 @@ class PlayerObservationTest {
         } finally {
             PlayerObservation.resetForTest();
         }
+    }
+
+    @Test
+    void aReplacementWithTheSameLowercaseNameIsObservedByItsOwnUuid() throws Exception {
+        SharedConstants.tryDetectVersion();
+        Bootstrap.bootStrap();
+        var server = allocate(DedicatedServer.class);
+        var players = allocate(DedicatedPlayerList.class);
+        var first = UUID.fromString("0000002a-0000-0000-0000-000000000001");
+        var second = UUID.fromString("0000002b-0000-0000-0000-000000000001");
+        var roster = new ArrayList<>(List.of(player("Alice", first)));
+        set(MinecraftServer.class, server, "playerList", players);
+        set(PlayerList.class, players, "players", roster);
+
+        PlayerObservation.resetForTest();
+        try {
+            PlayerObservation.publishOnline(server);
+            PlayerObservation.publishOnline(server);
+            assertTrue(PlayerObservation.observes("tp " + first + " 1 64 1", false));
+            assertFalse(PlayerObservation.observes("tp " + second + " 1 64 1", false));
+
+            roster.set(0, player("alice", second));
+            PlayerObservation.publishOnline(server);
+            assertTrue(PlayerObservation.observes("tp " + second + " 1 64 1", false),
+                    "the new UUID must replace the old UUID even if the name looks unchanged");
+            assertTrue(PlayerObservation.observes("data get entity " + second, false));
+            assertFalse(PlayerObservation.observes("tp " + first + " 1 64 1", false));
+            assertTrue(PlayerObservation.observes("tp Alice 1 64 1", false));
+        } finally {
+            PlayerObservation.resetForTest();
+        }
+    }
+
+    private static ServerPlayer player(String name, UUID uuid) throws Exception {
+        var player = allocate(ServerPlayer.class);
+        set(Player.class, player, "gameProfile", new GameProfile(uuid, name));
+        set(Entity.class, player, "uuid", uuid);
+        set(Entity.class, player, "stringUUID", uuid.toString());
+        return player;
     }
 
     @Test
