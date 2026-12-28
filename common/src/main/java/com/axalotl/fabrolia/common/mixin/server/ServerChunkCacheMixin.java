@@ -1,7 +1,6 @@
 package com.axalotl.fabrolia.common.mixin.server;
 
 import com.axalotl.fabrolia.common.ParallelProcessor;
-import com.axalotl.fabrolia.common.compat.OtherModOptions;
 import com.axalotl.fabrolia.common.config.FabroliaConfig;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.ModifyExpressionValue;
@@ -85,14 +84,13 @@ import com.axalotl.fabrolia.common.regions.IslandClock;
 import com.axalotl.fabrolia.common.regions.IslandFunctionScope;
 import com.axalotl.fabrolia.common.regions.IslandMainCall;
 import com.axalotl.fabrolia.common.regions.IslandRegistry;
-import com.axalotl.fabrolia.common.regions.LevelTicksIslandAccess;
 import com.axalotl.fabrolia.common.regions.MainPacketBlockCorrections;
 import com.axalotl.fabrolia.common.regions.NaturalSpawnChunks;
 import com.axalotl.fabrolia.common.regions.PlayerTrackerChange;
 import com.axalotl.fabrolia.common.regions.Region;
 import com.axalotl.fabrolia.common.regions.RegionGrid;
 import com.axalotl.fabrolia.common.regions.RegionScheduler;
-import com.axalotl.fabrolia.common.regions.RegionWorkerThread;
+import com.axalotl.fabrolia.common.regions.WorkerChunkRegistration;
 import com.axalotl.fabrolia.common.regions.RegionTickingAccess;
 import com.axalotl.fabrolia.common.regions.RegionalHolderLookup;
 import com.axalotl.fabrolia.common.regions.RegionalTickingCells;
@@ -784,26 +782,7 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
 
         ChunkAccess chunk = holder.getTickingChunk();
         if (chunk == null) chunk = holder.getChunkIfPresent(ChunkStatus.FULL);
-        cir.setReturnValue(fabrolia$fromHolder(chunk, ChunkStatus.FULL) instanceof LevelChunk lc ? lc : null);
-    }
-
-    @Unique
-    private static @Nullable ChunkAccess fabrolia$fromHolder(@Nullable ChunkAccess chunk, ChunkStatus status) {
-        return fabrolia$earlyFull ? fabrolia$registeredChunk(chunk, status) : chunk;
-    }
-
-    @Unique private static final boolean fabrolia$earlyFull = OtherModOptions.modernFixPublishesFullEarly();
-
-    @Unique
-    private static @Nullable ChunkAccess fabrolia$registeredChunk(@Nullable ChunkAccess chunk, ChunkStatus status) {
-        // ModernFix completes FULL before post-load. A worker writing there would lose scheduled
-        // ticks. The fluid container is installed last; an older chunk at this position doesn't count.
-        if (status == ChunkStatus.FULL && chunk instanceof LevelChunk full
-                && Thread.currentThread() instanceof RegionWorkerThread) {
-            var fluids = (LevelTicksIslandAccess<?>) full.getLevel().getFluidTicks();
-            if (fluids.fabrolia$allContainers().get(full.getPos().pack()) != full.getFluidTicks()) return null;
-        }
-        return chunk;
+        cir.setReturnValue(WorkerChunkRegistration.fromHolder(chunk, ChunkStatus.FULL) instanceof LevelChunk lc ? lc : null);
     }
 
     @Unique
@@ -811,7 +790,7 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
         ChunkAccess chunk = status == ChunkStatus.FULL ? holder.getTickingChunk() : null;
         if (chunk == null) chunk = holder.getChunkIfPresent(status);
         if (chunk == null) chunk = holder.getChunkIfPresentUnchecked(status);
-        return chunk == null ? null : fabrolia$fromHolder(fabrolia$unwrap(chunk), status);
+        return chunk == null ? null : WorkerChunkRegistration.fromHolder(fabrolia$unwrap(chunk), status);
     }
 
     /** Awaits {@link ChunkBridgeWait} and enforces vanilla's load=true non-null / load=false soft-null contract. */
@@ -873,7 +852,7 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
             if (!future.isDone()) return null;
         }
         return future.join() instanceof ChunkResult<?> result
-                ? fabrolia$fromHolder(fabrolia$extractFromResult(result), status) : null;
+                ? WorkerChunkRegistration.fromHolder(fabrolia$extractFromResult(result), status) : null;
     }
 
     @Unique

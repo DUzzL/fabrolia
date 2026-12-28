@@ -54,12 +54,11 @@ class WorkerChunkRegistrationTest {
                 assertSame(chunk, probe.invoke(null, holder, full), "without ModernFix the holder is enough");
             }
 
-            var checked = method(ServerChunkCacheMixin.class, "fabrolia$registeredChunk", ChunkAccess.class, ChunkStatus.class);
-            assertNull(checked.invoke(null, chunk, full));
+            assertNull(WorkerChunkRegistration.registered(chunk, full));
             lane.containers.put(pos.pack(), new LevelChunkTicks<>());
-            assertNull(checked.invoke(null, chunk, full), "previous occupant at the same position");
+            assertNull(WorkerChunkRegistration.registered(chunk, full), "previous occupant at the same position");
             lane.containers.put(pos.pack(), ticks);
-            assertSame(chunk, checked.invoke(null, chunk, full));
+            assertSame(chunk, WorkerChunkRegistration.registered(chunk, full));
             return null;
         });
         new RegionWorkerThread(check, "registration").start();
