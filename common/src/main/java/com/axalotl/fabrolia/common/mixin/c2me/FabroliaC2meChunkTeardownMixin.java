@@ -1,6 +1,7 @@
 package com.axalotl.fabrolia.common.mixin.c2me;
 
 import com.axalotl.fabrolia.common.regions.AfterIslandTick;
+import com.axalotl.fabrolia.common.regions.FailStops;
 import com.axalotl.fabrolia.common.regions.IslandCommands;
 import com.axalotl.fabrolia.common.regions.LevelAccess;
 import com.axalotl.fabrolia.common.regions.OwedLight;
@@ -55,7 +56,13 @@ public abstract class FabroliaC2meChunkTeardownMixin {
         try {
             ServerLevel level = ((LevelAccess) Access.MAP.invoke(context)).fabrolia$level();
             ChunkPos pos = (ChunkPos) Access.KEY.invoke(context);
-            if (!AfterIslandTick.tryTeardown(level, pos.pack(), () -> original.call(observer))) {
+            if (!AfterIslandTick.tryTeardown(level, pos.pack(), () -> original.call(observer), failure -> {
+                try {
+                    Access.ERROR.invoke(observer, failure);
+                } catch (Throwable notification) {
+                    FailStops.<RuntimeException>rethrow(notification);
+                }
+            })) {
                 Access.CANCEL.invoke(cancellable);
                 Access.ERROR.invoke(observer, new CancellationException());
             }

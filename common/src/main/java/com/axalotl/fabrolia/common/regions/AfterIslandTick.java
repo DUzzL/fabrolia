@@ -8,6 +8,7 @@ import java.util.Queue;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Consumer;
 
 /**
  * Delays light synchronization until the current tick ends. A chunk request or timeout can wake this
@@ -60,7 +61,8 @@ public final class AfterIslandTick {
     }
 
     /** C2ME's final cancellable Main callback runs the snapshot and teardown synchronously. */
-    public static boolean tryTeardown(ServerLevel level, long chunkKey, Runnable body) {
+    public static boolean tryTeardown(ServerLevel level, long chunkKey, Runnable body,
+                                      Consumer<Throwable> onClaimFailure) {
         RegionizedServer runtime = RegionScheduler.publishedForLevel(level);
         IslandRegistry.PIsland owner = runtime == null || !runtime.asyncActive ? null : runtime.islandOwnerOfChunk(chunkKey);
         boolean take = owner != null && !runtime.currentThreadHoldsAllClaims()

@@ -208,16 +208,32 @@ final class IslandUnitContinuationTest {
             assertTrue(f.island.unitClaim.compareAndSet(false, true));
             long chunk = FIRST_CHUNK.pack();
             AfterIslandTick.at(f.level, chunk).get(5, SECONDS);
-            assertFalse(AfterIslandTick.tryTeardown(f.level, chunk, () -> fail("a timeout is not ownership")));
+            assertFalse(AfterIslandTick.tryTeardown(f.level, chunk, () -> fail("a timeout is not ownership"),
+                    failure -> fail("ordinary contention is not fatal", failure)));
             f.island.noteClaim("the server thread has the island, not a tick");
             assertNull(AfterIslandTick.at(f.level, chunk));
             f.island.clearClaim();
             f.island.unitClaim.set(false);
             var duringSave = new ArrayList<Boolean>();
             assertTrue(AfterIslandTick.tryTeardown(f.level, chunk,
-                    () -> duringSave.add(f.island.tryClaimAutonomousWork())));
+                    () -> duringSave.add(f.island.tryClaimAutonomousWork()),
+                    failure -> fail("the claim should succeed", failure)));
             assertEquals(List.of(false), duringSave);
             assertFalse(f.island.unitClaim.get());
+        }
+    }
+
+    @Test
+    void aFatalAtTeardownAdmissionSignalsTheObserverBeforeItPropagates() throws Exception {
+        try (Fixture f = new Fixture(1, false)) {
+            var failure = new AssertionError("peer tick failed");
+            assertSame(failure, f.pool.publishAndSelectFatal(failure));
+            var notified = new ArrayList<Throwable>();
+            assertSame(failure, assertThrows(AssertionError.class, () ->
+                    AfterIslandTick.tryTeardown(f.level, FIRST_CHUNK.pack(),
+                            () -> fail("the teardown must not start"), notified::add)));
+            assertEquals(List.of(failure), notified);
+            assertFalse(f.island.unitClaim.get(), "fatal admission released the claim");
         }
     }
 
