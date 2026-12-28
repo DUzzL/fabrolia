@@ -551,10 +551,12 @@ final class AsyncIslandPlayerLifecycleWiringTest {
         }
     }
 
+    private enum AdvanceAt { HEAD_GAP, EARLY, LATE }
+
     @ParameterizedTest
-    @CsvSource({"false,false,false", "true,false,false", "true,true,false", "true,false,true", "true,true,true"})
-    void routedKickWaitsForTheExactEarlyDoneTurn(boolean loopSawOpen, boolean ridden,
-                                                boolean advanceDuringEarly) throws Exception {
+    @CsvSource({"false,false,LATE", "true,false,LATE", "true,true,LATE", "true,false,EARLY", "true,true,EARLY",
+            "true,false,HEAD_GAP", "false,false,HEAD_GAP"})
+    void routedKickWaitsForTheExactEarlyDoneTurn(boolean loopSawOpen, boolean ridden, AdvanceAt advance) throws Exception {
         try (Fixture f = new Fixture()) {
             var channel = new EmbeddedChannel();
             try {
@@ -570,9 +572,26 @@ final class AsyncIslandPlayerLifecycleWiringTest {
 
                     var entered = new java.util.concurrent.CountDownLatch(1);
                     var observed = new java.util.concurrent.CountDownLatch(1);
+                    var packets = new AtomicInteger();
+                    if (advance == AdvanceAt.HEAD_GAP) {
+                        AsyncIslandPlayerTicks.classifyAsRealPlayerForTest(TestPlayer.class);
+                        f.level.rate = new net.minecraft.server.ServerTickRateManager(f.level.getServer());
+                        f.island.logicalTick = t - 1L;
+                        f.island.domain.unitGameTime = t;
+                        f.island.playerStates.add(f.player.state);
+                        assertTrue(f.player.state.session.enqueuePacket(f.owner, new InboundPacket(
+                                new NestedMainCommandTaskTest.InProcess(packets::incrementAndGet), listener)).isPresent());
+                    }
                     var worker = f.submitWorker(owner -> f.withCoordinatorClaim(owner, () -> {
+                        if (advance == AdvanceAt.HEAD_GAP) {
+                            AsyncIslandPlayerTicks.replayHeadPackets(f.runtime, f.island);
+                            assertEquals(1, packets.get());
+                            assertEquals(IslandPlayerTurnSession.Phase.ISLAND_READY, f.player.state.session.phase());
+                            entered.countDown();
+                            assertTrue(observed.await(5, TimeUnit.SECONDS));
+                        }
                         var early = f.publishEarly(t, () -> {
-                            if (advanceDuringEarly) {
+                            if (advance == AdvanceAt.EARLY) {
                                 entered.countDown();
                                 assertTrue(observed.await(5, TimeUnit.SECONDS));
                             }
@@ -589,7 +608,7 @@ final class AsyncIslandPlayerLifecycleWiringTest {
                             } else {
                                 assertTrue(IslandCommands.mainFenceOwns(f.island));
                             }
-                            if (loopSawOpen && !advanceDuringEarly) {
+                            if (loopSawOpen && advance == AdvanceAt.LATE) {
                                 MainClock.publishForTest(t + 1, 0L, 50_000_000L);
                                 assertTrue(AsyncIslandPlayerTicks.connectedForConnectionTick(wire, true, true),
                                         "a newer open check must not replace the outstanding slot's receipt");
@@ -606,7 +625,7 @@ final class AsyncIslandPlayerLifecycleWiringTest {
                         AsyncIslandPlayerTicks.runLate(f.island);
                         assertEquals(early.turnToken(), f.player.state.session.view().ledger().lastTerminalToken());
                     }));
-                    if (advanceDuringEarly) {
+                    if (advance != AdvanceAt.LATE) {
                         try {
                             assertTrue(entered.await(5, TimeUnit.SECONDS));
                             MainClock.publishForTest(t + 1, 0L, 50_000_000L);
@@ -636,6 +655,7 @@ final class AsyncIslandPlayerLifecycleWiringTest {
                     assertEquals(expected, effects, "neither callback delivery path can repeat teardown");
                 }));
             } finally {
+                AsyncIslandPlayerTicks.classifyAsRealPlayerForTest(null);
                 channel.finishAndReleaseAll();
             }
         }

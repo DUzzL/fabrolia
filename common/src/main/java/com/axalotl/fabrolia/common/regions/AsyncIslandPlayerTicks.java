@@ -267,10 +267,12 @@ public final class AsyncIslandPlayerTicks {
         int listenerTurnTick = Integer.MIN_VALUE;
         long listenerTurnL = NO_UNIT_TICK;
         ServerPlayer listenerTurnPlayer;
-        /** Tick whose connection loop saw the channel open; consumed by a later outside-loop turn of that tick. */
+        /** An outside-loop turn can still owe an earlier tick after Main has reached another connection loop. */
+        final RecentTicks earlierLoopOpens = new RecentTicks();
         int loopOpenTick = Integer.MIN_VALUE;
         long loopOpenL = NO_UNIT_TICK;
         ServerPlayer loopOpenPlayer;
+        ServerGamePacketListenerImpl loopOpenListener;
         /** Packet sequence cutoff taken at the head of unit {@link #headToken} of {@link #headOwner}. */
         IslandPlayerTurnSession.OwnerStamp headOwner;
         long headToken;
@@ -2356,19 +2358,24 @@ public final class AsyncIslandPlayerTicks {
             state.listenerTurnL = unitL;
             state.listenerTurnPlayer = player;
             boolean anchored = OrderIds.islandsOnMainClock();
-            boolean latestOpen = state.loopOpenPlayer == player
+            boolean sameConnection = state.loopOpenPlayer == player && state.loopOpenListener == listener;
+            boolean latestOpen = sameConnection
                     && (anchored ? state.loopOpenL == unitL : state.loopOpenTick == turnTick);
+            boolean earlierOpen = anchored && sameConnection && state.earlierLoopOpens.remove(unitL);
             PendingLate pending = state.pendingRealLate;
             boolean retainedOpen = pending != null && pending.player == player
                     && pending.listener == listener && pending.unitL == unitL && pending.permit.openedAtMainLoop;
             // Consume exact receipts without clearing a newer Main observation on a lagging turn.
-            if (latestOpen) state.loopOpenPlayer = null;
+            if (latestOpen) {
+                state.loopOpenL = NO_UNIT_TICK;
+                state.loopOpenTick = Integer.MIN_VALUE;
+            }
             if (retainedOpen) pending.permit.openedAtMainLoop = false;
             if (connection.isConnected()) {
                 state.connectedThroughPlayer = null;
                 return ListenerTurnAdmission.OPEN;
             }
-            if (latestOpen || retainedOpen) {
+            if (latestOpen || earlierOpen || retainedOpen) {
                 CLOSED_LISTENER_AFTER_LOOP.increment();
                 return ListenerTurnAdmission.OPEN_AT_LOOP;
             }
@@ -2511,8 +2518,12 @@ public final class AsyncIslandPlayerTicks {
                 boolean anchored = OrderIds.islandsOnMainClock();
                 if (state.listenerTurnPlayer != player
                         || (anchored ? state.listenerTurnL != l : state.listenerTurnTick != tick)) {
-                    if (anchored && state.loopOpenPlayer == player && state.loopOpenL != l) {
-                        // Main advanced during E before PendingLate existed; forward the receipt to that permit.
+                    if (state.loopOpenPlayer != player || state.loopOpenListener != game) {
+                        state.earlierLoopOpens.clear();
+                    } else if (anchored && state.loopOpenL != NO_UNIT_TICK && state.loopOpenL != l) {
+                        // A packet-only turn can already be complete, with no E permit to hold the receipt.
+                        state.earlierLoopOpens.add(state.loopOpenL);
+                        // An existing exact permit retains its receipt even if Main advances beyond the ledger.
                         PendingLate pending = state.pendingRealLate;
                         var early = pending == null ? state.session.unpublishedEarlyPermit() : pending.permit;
                         if (early != null && early.owner().playerIdentity() == player
@@ -2525,6 +2536,7 @@ public final class AsyncIslandPlayerTicks {
                     state.loopOpenTick = tick;
                     state.loopOpenL = l;
                     state.loopOpenPlayer = player;
+                    state.loopOpenListener = game;
                 }
                 return true;
             }
