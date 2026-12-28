@@ -2,11 +2,14 @@ package com.axalotl.fabrolia.common.regions;
 
 import com.google.gson.JsonElement;
 import com.mojang.brigadier.context.ContextChain;
+import net.minecraft.advancements.Advancement;
+import net.minecraft.advancements.AdvancementRewards;
 import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.commands.arguments.selector.EntitySelector;
 import net.minecraft.commands.execution.UnboundEntryAction;
 import net.minecraft.commands.functions.CommandFunction;
 import net.minecraft.commands.functions.PlainTextFunction;
+import net.minecraft.core.Holder;
 import net.minecraft.resources.Identifier;
 
 import java.util.ArrayList;
@@ -703,8 +706,13 @@ public final class FunctionPlanner {
                 selfSelector(s.arg("targets"), ctx, fx, where, "tag");
             }
             case "advancement" -> {
-                // grant/revoke @s run on the owner; global tails (chat, non-owner-local rewards, loot) route to Main.
                 FunctionIR.Node adv = s.hasLiteral("only") ? s.arg("advancement") : null;
+                // A routed reward drains after the root line, too late for a callee's next command.
+                if (s.hasLiteral("grant") && (adv == null || !(adv.value() instanceof Holder<?> holder)
+                        || !(holder.value() instanceof Advancement advancement)
+                        || !advancement.rewards().equals(AdvancementRewards.EMPTY))) {
+                    fx.global(where, "advancement grant may run a reward");
+                }
                 fx.write("adv:" + (adv != null ? adv.text() : "*"));
                 selfSelector(s.arg("targets"), ctx, fx, where, "advancement");
             }
