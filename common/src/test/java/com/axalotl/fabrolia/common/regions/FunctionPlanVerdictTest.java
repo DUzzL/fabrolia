@@ -1,8 +1,12 @@
 package com.axalotl.fabrolia.common.regions;
 
+import net.minecraft.advancements.AdvancementRewards;
+import net.minecraft.core.HolderSet;
 import org.junit.jupiter.api.Test;
 
+import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 
 import static com.axalotl.fabrolia.common.regions.FunctionPlan.LineKind.ESCALATE;
 import static com.axalotl.fabrolia.common.regions.FunctionPlan.LineKind.GLOBAL;
@@ -105,6 +109,19 @@ class FunctionPlanVerdictTest {
                 FunctionPlanFixture.kinds(root));
         assertTrue(root.lines().get(0).reason().contains("bac_eventhorizon"));
         assertTrue(root.lines().get(5).reason().contains("bac_divers_dozen_count"));
+    }
+
+    @Test
+    void aTickRewardThatGrantsOnlyExperienceRunsBeforeThePlayerFlush() {
+        FunctionPlanFixture f = new FunctionPlanFixture()
+                .advancement("p:xp", new AdvancementRewards(5, HolderSet.empty(), List.of(), Optional.empty()))
+                .function("p:reward", "advancement grant @s only p:xp")
+                .reward("p:every_tick", "p:reward")
+                .function("p:tick", "execute as @a run function p:reward")
+                .tag("minecraft:tick", "p:tick");
+        FunctionPlan plan = f.plan();
+        assertTrue(plan.ownerLocal(f.fn("p:reward")), "the repeating trigger must not queue the completion");
+        assertEquals(Map.of(1, PARTITION), FunctionPlanFixture.kinds(plan.tickRoots.getFirst()));
     }
 
     @Test
