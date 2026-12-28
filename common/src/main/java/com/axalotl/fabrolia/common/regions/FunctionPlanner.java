@@ -79,8 +79,7 @@ public final class FunctionPlanner {
             FunctionIR.Function ir = sources.ir(id);
             CommandFunction<CommandSourceStack> fn = sources.function(id);
             if (ir == null || fn == null) continue;
-            FunctionEffects fx = analyzeFunction(id, new Ctx(Self.PLAYER, true));
-            if (!fx.isGlobal() && fx.fakeReads.isEmpty()) {
+            if (ownerLocal(id)) {
                 ownerLocal.add(fn);
                 ownerLocalIds.add(id);
             }
@@ -519,6 +518,16 @@ public final class FunctionPlanner {
         return Self.ANY;
     }
 
+    private boolean ownerLocal(Identifier id) {
+        FunctionEffects fx = analyzeFunction(id, new Ctx(Self.PLAYER, true));
+        return !fx.isGlobal() && fx.fakeReads.isEmpty();
+    }
+
+    private boolean routesReward(AdvancementRewards rewards) {
+        return rewards.loot().size() != 0
+                || rewards.function().isPresent() && !ownerLocal(rewards.function().get().getId());
+    }
+
     FunctionEffects analyzeFunction(Identifier id, Ctx ctx) {
         HashMap<Ctx, FunctionEffects> byCtx = memo.computeIfAbsent(id, k -> new HashMap<>());
         FunctionEffects cached = byCtx.get(ctx);
@@ -710,8 +719,8 @@ public final class FunctionPlanner {
                 // A routed reward drains after the root line, too late for a callee's next command.
                 if (s.hasLiteral("grant") && (adv == null || !(adv.value() instanceof Holder<?> holder)
                         || !(holder.value() instanceof Advancement advancement)
-                        || !advancement.rewards().equals(AdvancementRewards.EMPTY))) {
-                    fx.global(where, "advancement grant may run a reward");
+                        || routesReward(advancement.rewards()))) {
+                    fx.global(where, "advancement grant may route a reward");
                 }
                 fx.write("adv:" + (adv != null ? adv.text() : "*"));
                 selfSelector(s.arg("targets"), ctx, fx, where, "advancement");
