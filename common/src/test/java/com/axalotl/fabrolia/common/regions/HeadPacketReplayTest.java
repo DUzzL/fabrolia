@@ -15,6 +15,8 @@ import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.ServerTickRateManager;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.entity.Entity;
+import net.minecraft.world.inventory.ChestMenu;
+import net.minecraft.world.level.ChunkPos;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
@@ -25,6 +27,7 @@ import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 
+import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.allocate;
 import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.set;
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -41,6 +44,45 @@ final class HeadPacketReplayTest {
     static void bootstrapMinecraft() {
         net.minecraft.SharedConstants.tryDetectVersion();
         net.minecraft.server.Bootstrap.bootStrap();
+    }
+
+    @Test
+    void aMainPacketBetweenLinkedUnitsDoesNotMoveTheListenerAheadOfTheBody() throws Exception {
+        var oldGrid = RegionScheduler.grid();
+        AsyncIslandPlayerTicks.classifyAsRealPlayerForTest(TestPlayer.class);
+        MainClock.publishForTest(FINISHED + 1L, 0L, 50_000_000L);
+        try (Fixture f = new Fixture()) {
+            f.withIngressMain(() -> {
+                var server = f.level.getServer();
+                set(MinecraftServer.class, server, "tickRateManager", new ServerTickRateManager(server));
+                set(ServerLevel.class, f.level, "server", server);
+                var regions = f.runtime.regionizer();
+                set(RegionScheduler.class, null, "grid", regions.grid);
+                regions.regionForGridKey(regions.grid.keyFor(0, 0)).domain = f.island.domain;
+                var other = new IslandRegistry.PIsland(2L, FINISHED);
+                long far = new ChunkPos(64, 0).pack();
+                regions.regionForGridKey(regions.grid.keyFor(far)).domain = other.domain;
+                f.a.containerMenu = allocate(ChestMenu.class);
+                f.a.anchor = new PlayerRemoteState.MenuAnchor(f.a.containerMenu, null, f.level, far, true, true, false);
+                RemoteLinks.keep(f.level, f.a.chunkPosition().pack(), f.level, far);
+                assertTrue(f.island.tryClaimAutonomousWork() && RemoteLinks.admitsUnit(f.island));
+                assertTrue(RemoteLinks.excludes(f.island, other));
+                RemoteLinks.releaseUnit(f.island, true);
+                assertFalse(RemoteLinks.excludes(f.island, other), "prediction alone is not a storage grant");
+
+                // A chat ACK has left the listener in MAIN with no work ahead of this connection tick.
+                assertEquals(Phase.MAIN, f.a.state.session.phase());
+                List<String> ran = new ArrayList<>();
+                AsyncIslandPlayerTicks.runMainListenerTick(f.a.connection, () -> ran.add("listener"));
+                assertEquals(List.of(), ran, "the listener must wait for the next island body");
+                assertEquals(FINISHED + 1L, f.a.state.connSkippedL);
+            });
+        } finally {
+            RemoteLinks.clear();
+            set(RegionScheduler.class, null, "grid", oldGrid);
+            MainClock.resetForTest();
+            AsyncIslandPlayerTicks.classifyAsRealPlayerForTest(null);
+        }
     }
 
     @Test

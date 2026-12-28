@@ -198,7 +198,8 @@ public final class PlayerRemoteState {
         IslandRegistry.PIsland owner = ownerOf(anchor.level(), anchor.chunk());
         if (island == null || owner == null || owner == island) return owner == island;
         RemoteLinks.keep((ServerLevel) player.level(), player.chunkPosition().pack(), anchor.level(), anchor.chunk());
-        return RemoteLinks.excludes(island, owner);
+        return Thread.currentThread() instanceof RegionWorkerThread
+                ? RemoteLinks.excludes(island, owner) : RemoteLinks.lastAdmissionCovered(island, owner);
     }
 
     private static boolean reachesOutsideIsland(ServerPlayer player, RegionizedServer runtime,
