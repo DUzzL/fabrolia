@@ -204,7 +204,7 @@ public final class IslandBlockEvents {
                 BlockEventData tail = through.get(owner);
                 if (tail == null) continue;
                 if (!replayed) shared.remove(event);
-                owner.stashNextUnitEvent(event);
+                owner.stashBlockEvent(event, rs.level.getGameTime());
                 if (event == tail) {
                     through.remove(owner);
                     if (through.isEmpty()) break;

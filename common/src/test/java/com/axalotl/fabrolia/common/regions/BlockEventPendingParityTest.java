@@ -254,8 +254,9 @@ class BlockEventPendingParityTest {
         }
     }
 
-    @Test
-    void aMigrationPostCannotOvertakeAnOlderSharedEvent() throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void aMigrationPostCannotOvertakeAnOlderSharedEvent(boolean partitionBeforeDrain) throws Exception {
         try (Fixture f = new Fixture(false)) {
             f.enableTopology();
             f.fullCell(0, true);
@@ -272,10 +273,12 @@ class BlockEventPendingParityTest {
             f.runtime.rebuildIslandsIfDirty();
             IslandRegistry.PIsland adopted = f.runtime.islandOwnerOfChunk(chunk);
             assertNotNull(adopted);
-            IslandBlockEvents.runIslandEvents(f.runtime, adopted, adopted.domain);
+            if (!partitionBeforeDrain) IslandBlockEvents.runIslandEvents(f.runtime, adopted, adopted.domain);
+            f.level.blockEvent(pos, f.level.block, 3, 0);
             IslandBlockEvents.runPartitioned(f.level);
             IslandBlockEvents.runIslandEvents(f.runtime, adopted, adopted.domain);
-            assertEquals(List.of(1, 2), f.level.ran, "the older shared event must run before the migration post");
+            assertEquals(List.of(1, 2, 3), f.level.ran,
+                    "the migrated event must follow the older shared event and precede a later shared post");
         }
     }
 
