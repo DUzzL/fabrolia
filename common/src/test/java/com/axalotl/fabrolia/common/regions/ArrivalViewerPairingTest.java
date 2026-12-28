@@ -25,10 +25,13 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.function.Function;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static com.axalotl.fabrolia.common.regions.TrackingPacketFixture.packet;
 import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.invoke;
 import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.field;
+import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.method;
 
 /**
  * Executes the production mixin wrapper, pending queue, token storage and MainTrackingTask.
@@ -263,6 +266,119 @@ class ArrivalViewerPairingTest {
     }
 
     @Test
+    void returnBehindAnArrivalWaitRemovesAtTheTailAndSpawnsAfterSettlement() throws Exception {
+        try (var f = new TrackingPacketFixture()) {
+            var viewer = f.viewer();
+            f.tracker.updatePlayer(viewer);
+            f.world.runtime.asyncActive = true;
+            f.tracker.removePlayer(viewer);
+
+            Arrival arrival = new Arrival(viewer, f.level);
+            try {
+                arrival.capture();
+                f.tracker.updatePlayer(viewer);
+                f.flushPairings();
+                assertEquals(List.of(packet("spawn", viewer), packet("remove", viewer)), f.wire,
+                        "the arriving viewer does not receive its new spawn before settlement");
+                f.world.runtime.asyncActive = false;
+                arrival.settle();
+                f.world.tasks.remove().run();
+                assertEquals(List.of(packet("spawn", viewer), packet("remove", viewer), packet("spawn", viewer)), f.wire);
+            } finally {
+                arrival.reservation.cancel(null);
+            }
+        }
+    }
+
+    @Test
+    void immediateUpdateRunsTheStagedRemovalFirst() throws Exception {
+        try (var f = new TrackingPacketFixture()) {
+            var returning = f.viewer();
+            var other = f.viewer();
+            f.tracker.updatePlayer(returning);
+            f.tracker.updatePlayer(other);
+            f.wire.clear();
+
+            f.world.runtime.asyncActive = true;
+            f.tracker.removePlayer(returning);
+            f.tracker.removePlayer(other);
+            f.world.runtime.asyncActive = false;
+            f.tracker.updatePlayer(returning);
+            assertEquals(List.of(packet("remove", returning), packet("spawn", returning)), f.wire,
+                    "the immediate update must remove first, then spawn, without taking another viewer's turn");
+
+            f.flushPairings();
+            assertEquals(List.of(packet("remove", returning), packet("spawn", returning), packet("remove", other)), f.wire);
+        }
+    }
+
+    @Test
+    void immediateUpdateRetainsAReturnBehindADeclinedRemoval() throws Exception {
+        try (var f = new TrackingPacketFixture()) {
+            var viewer = f.viewer();
+            f.tracker.updatePlayer(viewer);
+            f.wire.clear();
+
+            f.world.runtime.asyncActive = true;
+            f.tracker.removePlayer(viewer);
+            f.tracker.updatePlayer(viewer);
+            f.tracker.declineRemovals = 1;
+            f.world.runtime.asyncActive = false;
+            f.tracker.updatePlayer(viewer);
+            assertEquals(List.of(), f.wire, "a declined removal cannot be followed by a spawn");
+
+            f.mainTrackingPass();
+            f.mainTrackingPass();
+            assertEquals(List.of(packet("remove", viewer), packet("spawn", viewer)), f.wire,
+                    "the immediate path cannot consume a declined removal and its return");
+        }
+    }
+
+    @Test
+    void immediateUpdateCannotSpawnATrackerRetiredDuringRemoval() throws Exception {
+        try (var f = new TrackingPacketFixture()) {
+            var viewer = f.viewer();
+            f.tracker.updatePlayer(viewer);
+            f.wire.clear();
+            f.frame.onUnseen = ignored -> {
+                try {
+                    invoke(method(ChunkMapTrackedEntityMixin.class, "fabrolia$broadcastRemoved", Operation.class),
+                            f.tracker, (Operation<Void>) args -> null);
+                } catch (Exception failure) {
+                    throw new AssertionError(failure);
+                }
+            };
+            f.world.runtime.asyncActive = true;
+            f.tracker.removePlayer(viewer);
+            f.world.runtime.asyncActive = false;
+            f.tracker.updatePlayer(viewer);
+            f.mainTrackingPass();
+
+            assertEquals(List.of(packet("remove", viewer)), f.wire,
+                    "a removal callback that retires the tracker must prevent the immediate update");
+        }
+    }
+
+    @Test
+    void immediateDepartureCommitRemovesAReturnedViewerWithoutShowingItAgain() throws Exception {
+        try (var f = new TrackingPacketFixture()) {
+            var leaving = f.viewer();
+            f.tracker.updatePlayer(leaving);
+            f.wire.clear();
+            f.world.runtime.asyncActive = true;
+            f.tracker.removePlayer(leaving);
+            f.tracker.updatePlayer(leaving);
+            var runBody = method(ReconfigurationDeparture.class, "runBody", MinecraftServer.class,
+                    ServerGamePacketListenerImpl.class, ServerPlayer.class, Runnable.class, Function.class);
+            Function<MinecraftServer, List<IslandTrackedEntityAccess>> trackers = ignored -> List.of(f.tracker);
+            assertNull(invoke(runBody, null, f.world.server, leaving.connection, leaving, (Runnable) () -> {}, trackers));
+
+            f.flushPairings();
+            assertEquals(List.of(packet("remove", leaving)), f.wire);
+        }
+    }
+
+    @Test
     void unseenRemovalCannotInventStatePublicationToExistingViewers() throws Exception {
         try (Fixture f = new Fixture()) {
             f.tracker.updatePlayer(f.ready);
@@ -348,11 +464,11 @@ class ArrivalViewerPairingTest {
     }
 
     private static final class Arrival {
-        final GuardedPlayer player;
+        final ServerPlayer player;
         final Object transfer;
         final NetherPortalPlayerAccess.Reservation reservation;
 
-        Arrival(GuardedPlayer player, ServerLevel level) throws Exception {
+        Arrival(ServerPlayer player, ServerLevel level) throws Exception {
             this.player = player;
             Class<?> transferType = Class.forName(NetherPortalTransfers.class.getName() + "$Transfer");
             var transferConstructor = transferType.getDeclaredConstructor(
@@ -396,7 +512,7 @@ class ArrivalViewerPairingTest {
 
         void settle() throws Exception {
             field(NetherPortalPlayerAccess.Reservation.class, "releaseSource").set(reservation,
-                    (Runnable) () -> assertTrue(player.lease.isArrivalPending()));
+                    (Runnable) () -> assertTrue(((ParallelProcessor.TickGuard) player).fabrolia$tickLease().isArrivalPending()));
             call("completeMetadata");
         }
     }

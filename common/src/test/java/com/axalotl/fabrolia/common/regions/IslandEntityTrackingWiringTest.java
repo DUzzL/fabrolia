@@ -320,14 +320,16 @@ class IslandEntityTrackingWiringTest {
                 "the exact constructor hook, not a discarded final initializer, owns assignment");
         assertNotNull(pendingField.signature);
         assertTrue(pendingField.signature.contains("L" + PENDING_PAIRING + ";"));
+        assertTrue(pendingField.signature.contains("Lnet/minecraft/server/network/ServerGamePacketListenerImpl;"),
+                "one connection orders its predecessor removal and successor update");
         assertEquals(1, fieldCount(pending, Opcodes.GETFIELD, TRACKED_ENTITY_MIXIN, "fabrolia$pendingIslandPairings"));
         assertEquals(1, fieldCount(pending, Opcodes.GETFIELD, TRACKED_ENTITY_MIXIN, "fabrolia$pendingBulkPairingRefresh"),
                 "the one bulk token participates in pending-work lifecycle decisions");
         assertEquals(1, callCount(pending, PENDING_QUEUE, "isEmpty"));
 
         FieldNode bulkField = field(tracker, "fabrolia$pendingBulkPairingRefresh");
-        assertEquals("Z", bulkField.desc,
-                "the all-player VMP burst must collapse to one tracker-local bit");
+        assertEquals("J", bulkField.desc,
+                "the all-player burst must collapse to one ordered tracker-local obligation");
         int bulkQueueState = fieldIndex(queueBulk, Opcodes.GETFIELD, TRACKED_ENTITY_MIXIN, "fabrolia$islandTrackingState");
         int bulkQueueWrite = fieldIndex(queueBulk, Opcodes.PUTFIELD, TRACKED_ENTITY_MIXIN, "fabrolia$pendingBulkPairingRefresh");
         assertTrue(bulkQueueState >= 0 && bulkQueueWrite > bulkQueueState,
@@ -346,110 +348,48 @@ class IslandEntityTrackingWiringTest {
         assertEquals(1, callCount(queue, PENDING_PAIRING, "matchesExactly"),
                 "pending deduplication must include the exact listener session");
 
-        assertEquals(1, callCount(queueRemoval, PENDING_QUEUE, "remove"),
-                "desired-ABSENT first coalesces every obligation for the player identity");
-        assertEquals(1, callCount(queueRemoval, "java/util/Set", "contains"));
-        assertEquals(1, typeCount(queueRemoval, Opcodes.NEW, PENDING_PAIRING));
-        assertEquals(1, callCount(queueRemoval, PENDING_QUEUE, "put"));
-        assertEquals(1, fieldCount(queueRemoval, Opcodes.GETSTATIC, PAIRING_INTENT, "REMOVE"));
-
         int retiredClear = callIndex(commit, PENDING_QUEUE, "clear", "()V");
         int bulkCommit = callIndex(commit, TRACKING, "commitBulkPairingRefresh",
                 "(L" + TRACKER_ACCESS + ";Ljava/lang/Runnable;)V");
-        int bulkClearAfterSuccess = fieldIndexAfter(commit, Opcodes.PUTFIELD, TRACKED_ENTITY_MIXIN, "fabrolia$pendingBulkPairingRefresh", bulkCommit);
+        int bulkClearAfterSuccess = fieldIndexAfter(commit, Opcodes.PUTFIELD, TRACKED_ENTITY_MIXIN,
+                "fabrolia$pendingBulkPairingRefresh", bulkCommit);
         int entryAdmission = callIndexAfter(commit, REGION_SCHEDULER,
-                "callSuccessBooleanIfHealthy", null, bulkClearAfterSuccess);
-        List<MethodNode> entryBodies = tracker.methods.stream()
-                .filter(method -> method.name.startsWith(
-                        "lambda$fabrolia$commitIslandPairings$"))
-                .filter(method -> callCount(method, PENDING_QUEUE,
-                        "removeFirst") == 1)
-                .toList();
-        assertEquals(1, entryBodies.size(),
-                "one admitted helper must own pending pairing detach and body");
-        MethodNode entryBody = entryBodies.getFirst();
-        int exactSession = callIndex(entryBody, PENDING_PAIRING,
-                "matchesExactly", "(Lnet/minecraft/server/level/ServerPlayer;)Z");
-        int removalPlayer = callIndex(entryBody, PENDING_PAIRING,
-                "matchesRemovalPlayer", "(Lnet/minecraft/server/level/ServerPlayer;)Z");
-        int removePending = callIndex(entryBody, PENDING_QUEUE, "removeFirst",
-                "()Ljava/lang/Object;");
-        int commitScope = callIndex(entryBody, TRACKING,
-                "commitPairingInAdmittedBody",
-                "(L" + TRACKER_ACCESS + ";L" + PENDING_PAIRING
-                        + ";Ljava/lang/Runnable;)V");
-        int pairingScope = callIndexAfter(entryBody, TRACKING,
-                "commitPairingInAdmittedBody",
-                "(L" + TRACKER_ACCESS + ";L" + PENDING_PAIRING
-                        + ";Ljava/lang/Runnable;)V", exactSession);
-        assertTrue(retiredClear >= 0 && bulkCommit > retiredClear
-                        && bulkClearAfterSuccess > bulkCommit
-                        && entryAdmission > bulkClearAfterSuccess
-                        && removePending >= 0
-                        && removalPlayer > removePending && commitScope > removalPlayer
-                        && exactSession > commitScope && pairingScope > exactSession,
-                "retired trackers clear all work; a live bulk bit clears only after successful "
-                        + "transformed updatePlayers, then one admitted helper detaches each bounded "
-                        + "intent, and commits its removal before its pairing, each behind its own check");
-        assertEquals(2, fieldCount(commit, Opcodes.PUTFIELD, TRACKED_ENTITY_MIXIN, "fabrolia$pendingBulkPairingRefresh"),
-                "only retirement or a normally returned bulk commit may consume the bit");
-        assertEquals(2, callCount(entryBody, TRACKING,
-                        "commitPairingInAdmittedBody"),
-                "desired-PRESENT and desired-ABSENT both use the admitted commit scope");
-        assertEquals(0, callCount(entryBody, "java/util/Set", "contains"),
-                "a failed pairing body must escape without rollback publication work");
-        List<MethodNode> retryBodies = tracker.methods.stream()
-                .filter(method -> method.name.startsWith(
-                        "lambda$fabrolia$commitIslandPairings$"))
-                .filter(method -> callCount(method, TRACKED_ENTITY_MIXIN,
-                        "fabrolia$restagePairing") == 1)
-                .toList();
-        assertEquals(1, retryBodies.size(),
-                "only a still-present REMOVE decline owns one admitted bounded retry");
-        MethodNode restage = method(tracker, "fabrolia$restagePairing",
-                "(L" + PENDING_PAIRING + ";)V");
-        assertEquals(1, callCount(restage, PENDING_QUEUE, "putIfAbsent"),
-                "a retry re-arms at the tail and fails stop on a second record for its identity");
-        assertEquals(0, callCount(commit, TRACKED_ENTITY_MIXIN,
-                "fabrolia$requeueAfterFailure"),
-                "a failed transformed body must never schedule a successor retry");
-        assertFalse(commit.tryCatchBlocks.stream().anyMatch(block ->
-                        "java/lang/RuntimeException".equals(block.type)
-                                || "java/lang/Error".equals(block.type)),
-                "unchecked pairing failures must propagate directly out of the current ordinal");
-        List<MethodNode> pairingBodies = tracker.methods.stream()
-                .filter(method -> method.name.startsWith("lambda$fabrolia$commitIslandPairings$"))
-                .filter(method -> callCount(method, TRACKED_ENTITY_MIXIN,
-                        "updatePlayer") == 1)
-                .toList();
-        assertEquals(1, pairingBodies.size(),
-                "the owner-tail commit must re-enter the exact transformed updatePlayer method");
-        List<MethodNode> removalBodies = tracker.methods.stream()
-                .filter(method -> method.name.startsWith("lambda$fabrolia$commitIslandPairings$"))
-                .filter(method -> callCount(method, TRACKED_ENTITY_MIXIN,
-                        "fabrolia$removeCapturedPairing") == 1)
-                .toList();
-        assertEquals(1, removalBodies.size(),
-                "desired-ABSENT must commit through the captured-listener removal seam");
-        List<MethodNode> bulkBodies = tracker.methods.stream()
-                .filter(method -> method.name.startsWith("lambda$fabrolia$commitIslandPairings$"))
-                .filter(method -> callCount(method, TRACKED_ENTITY_MIXIN,
-                        "updatePlayers") == 1)
-                .toList();
-        assertEquals(1, bulkBodies.size(),
-                "one bulk token re-enters the exact transformed updatePlayers method");
-        int currentPlayers = callIndex(bulkBodies.getFirst(),
-                "net/minecraft/server/level/ServerLevel", "players", "()Ljava/util/List;");
-        int transformedBulk = callIndexAfter(bulkBodies.getFirst(), TRACKED_ENTITY_MIXIN,
-                "updatePlayers", "(Ljava/util/List;)V", currentPlayers);
-        assertTrue(currentPlayers >= 0 && transformedBulk > currentPlayers,
-                "bulk commit expands the current level SnapshotList, never a captured stale list");
+                "runSuccessBodyIfHealthy", "(Ljava/lang/Runnable;)V", bulkClearAfterSuccess);
+        assertTrue(retiredClear >= 0 && bulkCommit > retiredClear && bulkClearAfterSuccess > bulkCommit
+                        && entryAdmission > bulkClearAfterSuccess,
+                "retired trackers clear their work; a successful bulk pass precedes the ordinary drain");
+        MethodNode entryBody = tracker.methods.stream()
+                .filter(candidate -> candidate.name.startsWith("lambda$fabrolia$commitIslandPairings$"))
+                .filter(candidate -> callCount(candidate, PENDING_QUEUE, "removeFirst") != 0)
+                .findFirst().orElseThrow();
+        int settle = callIndex(entryBody, TRACKED_ENTITY_MIXIN, "fabrolia$settleRemoval", null);
+        int exact = callIndex(entryBody, PENDING_PAIRING, "matchesExactly",
+                "(Lnet/minecraft/server/level/ServerPlayer;)Z");
+        int pairing = callIndexAfter(entryBody, TRACKING, "commitPairingInAdmittedBody",
+                "(L" + TRACKER_ACCESS + ";L" + PENDING_PAIRING + ";Ljava/lang/Runnable;)V", exact);
+        assertTrue(settle >= 0 && exact > settle && pairing > exact,
+                "the admitted tail settles the captured removal before committing an exact viewer");
+        MethodNode settleRemoval = uniqueMethod(tracker, "fabrolia$settleRemoval");
+        int removalScope = callIndex(settleRemoval, TRACKING, "commitPairingInAdmittedBody",
+                "(L" + TRACKER_ACCESS + ";L" + PENDING_PAIRING + ";Ljava/lang/Runnable;)V");
+        int finishRemoval = callIndexAfter(settleRemoval, TRACKED_ENTITY_MIXIN,
+                "fabrolia$finishRemoval", null, removalScope);
+        assertTrue(removalScope >= 0 && finishRemoval > removalScope,
+                "the owner's captured removal must run under the exact commit scope before settling");
+        MethodNode pairBody = tracker.methods.stream()
+                .filter(candidate -> candidate.name.startsWith("lambda$fabrolia$commitIslandPairings$"))
+                .filter(candidate -> callCount(candidate, TRACKED_ENTITY_MIXIN, "updatePlayer") != 0)
+                .findFirst().orElseThrow();
+        assertEquals(1, callCount(pairBody, TRACKED_ENTITY_MIXIN, "updatePlayer"));
+        MethodNode bulkBody = tracker.methods.stream()
+                .filter(candidate -> candidate.name.startsWith("lambda$fabrolia$commitIslandPairings$"))
+                .filter(candidate -> callCount(candidate, TRACKED_ENTITY_MIXIN, "updatePlayers") != 0)
+                .findFirst().orElseThrow();
+        int roster = callIndex(bulkBody, "net/minecraft/server/level/ServerLevel", "players", "()Ljava/util/List;");
+        assertTrue(roster >= 0 && callIndexAfter(bulkBody, TRACKED_ENTITY_MIXIN, "updatePlayers",
+                        "(Ljava/util/List;)V", roster) > roster,
+                "the bulk commit evaluates the live roster through the transformed method");
 
-        MethodNode retryIntent = method(tracker, "fabrolia$mustRetry",
-                "(L" + PENDING_PAIRING + ";)Z");
-        assertEquals(1, callCount(retryIntent, "java/util/Set", "contains"),
-                "successful ADD/REVALIDATE declines are terminal; only REMOVE retries while "
-                        + "the captured listener remains");
         MethodNode capturedRemoval = method(tracker, "fabrolia$removeCapturedPairing",
                 "(L" + PENDING_PAIRING + ";)V");
         assertEquals(1, callCount(capturedRemoval, TRACKED_ENTITY_MIXIN, "removePlayer"),
@@ -509,118 +449,65 @@ class IslandEntityTrackingWiringTest {
         assertTrue(annotationValueContains(updatePlayersWrap, "method",
                 "updatePlayers(Ljava/util/List;)V"),
                 "VMP all-player staging must pass one global transformed bulk wrapper");
-        int bulkUpdateReentry = callIndex(update, TRACKING, "isBulkPairingCommit",
-                "(L" + TRACKER_ACCESS + ";)Z");
-        int commitReentry = callIndex(update, TRACKING, "isPairingCommit",
-                "(L" + TRACKER_ACCESS
-                        + ";Lnet/minecraft/server/level/ServerPlayer;)Z");
-        int updateStateGate = fieldIndex(update, Opcodes.GETFIELD, TRACKED_ENTITY_MIXIN, "fabrolia$islandTrackingState");
-        int selfViewerGate = referenceCompareIndexAfter(update, updateStateGate);
-        int disconnectGate = callIndex(update,
-                "net/minecraft/server/level/ServerPlayer", "hasDisconnected", "()Z");
-        int listenerPlayerGate = fieldIndexAfter(update, Opcodes.GETFIELD, "net/minecraft/server/network/ServerGamePacketListenerImpl", "player", disconnectGate);
-        int firstLevelGate = callIndexByNameAfter(update, "level", listenerPlayerGate);
-        int secondLevelGate = callIndexByNameAfter(update, "level", firstLevelGate);
-        int levelIdentityGate = referenceCompareIndexAfter(update, secondLevelGate);
-        assertTrue(updateStateGate > opcodeIndex(update, Opcodes.MONITORENTER)
-                        && selfViewerGate > updateStateGate
-                        && disconnectGate > selfViewerGate
-                        && listenerPlayerGate > disconnectGate
-                        && firstLevelGate > listenerPlayerGate
-                        && secondLevelGate > firstLevelGate
-                        && levelIdentityGate > secondLevelGate
-                        && bulkUpdateReentry > levelIdentityGate
-                        && commitReentry > bulkUpdateReentry,
-                "under the tracker monitor, RETIRED/self/removed/disconnected/rebound/level-stale "
-                        + "viewers must fail closed before either staged or vanilla pairing");
-        assertEquals(2, callCountByName(update, "isRemoved"));
-        assertEquals(2, fieldCount(update, Opcodes.GETFIELD, "net/minecraft/server/level/ServerPlayer", "connection"));
-        int stage = callIndex(update, TRACKING, "stagePairingIfOwned",
-                "(L" + TRACKER_ACCESS
-                        + ";Lnet/minecraft/server/level/ServerPlayer;)Z");
-        int bulkPlayerOriginal = callIndexAfter(update,
-                "com/llamalad7/mixinextras/injector/wrapoperation/Operation",
-                "call", "([Ljava/lang/Object;)Ljava/lang/Object;", bulkUpdateReentry);
-        int pairingOriginal = callIndexAfter(update,
-                "com/llamalad7/mixinextras/injector/wrapoperation/Operation",
-                "call", "([Ljava/lang/Object;)Ljava/lang/Object;", commitReentry);
-        int updateOriginal = callIndexAfter(update,
-                "com/llamalad7/mixinextras/injector/wrapoperation/Operation",
-                "call", "([Ljava/lang/Object;)Ljava/lang/Object;", stage);
-        int register = callIndex(update, TRACKING, "registerFromPairing",
-                "(L" + TRACKER_ACCESS + ";)V");
-        int updateMonitorExit = opcodeIndexAfter(update, Opcodes.MONITOREXIT,
-                updateOriginal);
-        assertTrue(bulkUpdateReentry >= 0 && bulkPlayerOriginal > bulkUpdateReentry
-                        && commitReentry > bulkPlayerOriginal && pairingOriginal > commitReentry
-                        && stage > pairingOriginal
-                        && updateOriginal > stage && hasBranchBetween(update, stage, updateOriginal)
-                        && updateMonitorExit > updateOriginal && register > updateMonitorExit,
-                "pairing commits/stages/falls through under one lock; a failed original has no "
-                        + "rollback/retry body before propagating");
-        assertEquals(3, callCount(update,
-                "com/llamalad7/mixinextras/injector/wrapoperation/Operation", "call"));
-        assertFalse(update.tryCatchBlocks.stream().anyMatch(block ->
-                        "java/lang/RuntimeException".equals(block.type)
-                                || "java/lang/Error".equals(block.type)),
-                "unchecked original failures must not enter a compensating publication body");
-        int bulkRemovalReentry = callIndex(remove, TRACKING, "isBulkPairingCommit",
-                "(L" + TRACKER_ACCESS + ";)Z");
-        int removalReentry = callIndex(remove, TRACKING, "isRemovalCommit",
-                "(L" + TRACKER_ACCESS
-                        + ";Lnet/minecraft/server/level/ServerPlayer;)Z");
-        int stageRemoval = callIndex(remove, TRACKING, "stageRemovalIfOwned",
-                "(L" + TRACKER_ACCESS
-                        + ";Lnet/minecraft/server/level/ServerPlayer;)Z");
-        int stagedUnregister = callIndex(remove, TRACKING, "unregisterIfIdle",
-                "(L" + TRACKER_ACCESS + ";)V");
-        int removeOriginal = callIndex(remove,
-                "com/llamalad7/mixinextras/injector/wrapoperation/Operation",
-                "call", "([Ljava/lang/Object;)Ljava/lang/Object;");
+        String player = "Lnet/minecraft/server/level/ServerPlayer;";
+        String checksViewer = "(" + player + ")Z";
+        String operation = "com/llamalad7/mixinextras/injector/wrapoperation/Operation";
+        String call = "([Ljava/lang/Object;)Ljava/lang/Object;";
+        int updateMonitor = opcodeIndex(update, Opcodes.MONITORENTER);
+        int initialViewer = callIndex(update, TRACKED_ENTITY_MIXIN, "fabrolia$currentViewer", checksViewer);
+        int stage = callIndexAfter(update, TRACKING, "stagePairingIfOwned",
+                "(L" + TRACKER_ACCESS + ";" + player + ")Z", initialViewer);
+        int immediateRemoval = callIndexAfter(update, REGION_SCHEDULER, "callSuccessBooleanIfHealthy",
+                null, stage);
+        int liveAfterCallbacks = callIndexAfter(update, TRACKED_ENTITY_MIXIN,
+                "fabrolia$currentViewer", checksViewer, immediateRemoval);
+        int updateOriginal = callIndexAfter(update, operation, "call", call, liveAfterCallbacks);
+        int updateMonitorExit = opcodeIndexAfter(update, Opcodes.MONITOREXIT, updateOriginal);
+        int register = callIndexAfter(update, TRACKING, "registerFromPairing",
+                "(L" + TRACKER_ACCESS + ";)V", updateMonitorExit);
+        assertTrue(updateMonitor >= 0 && initialViewer > updateMonitor && stage > initialViewer
+                        && immediateRemoval > stage && liveAfterCallbacks > immediateRemoval
+                        && updateOriginal > liveAfterCallbacks && updateMonitorExit > updateOriginal
+                        && register > updateMonitorExit,
+                "an immediate native update must revalidate the viewer after removal callbacks under one monitor");
+        MethodNode currentViewer = method(tracker, "fabrolia$currentViewer", checksViewer);
+        assertEquals(2, callCountByName(currentViewer, "isRemoved"));
+        assertEquals(1, callCountByName(currentViewer, "hasDisconnected"));
+        assertTrue(fieldCount(currentViewer, Opcodes.GETFIELD, "net/minecraft/server/network/ServerGamePacketListenerImpl",
+                "player") > 0, "only this listener's current player may enter a pairing body");
+
+        int removeMonitor = opcodeIndex(remove, Opcodes.MONITORENTER);
+        int stageRemoval = callIndexAfter(remove, TRACKING, "stageRemovalIfOwned",
+                "(L" + TRACKER_ACCESS + ";" + player + ")Z", removeMonitor);
+        int removeOriginal = callIndexAfter(remove, operation, "call", call, stageRemoval);
+        int removalCompleted = callIndexAfter(remove, TRACKED_ENTITY_MIXIN, "fabrolia$finishRemoval",
+                null, removeOriginal);
         int unregister = callIndexAfter(remove, TRACKING, "unregisterIfIdle",
-                "(L" + TRACKER_ACCESS + ";)V", removeOriginal);
-        int removeMonitorExit = opcodeIndexAfter(remove, Opcodes.MONITOREXIT,
-                unregister);
-        assertTrue(bulkRemovalReentry >= 0 && removalReentry > bulkRemovalReentry
-                        && stageRemoval > removalReentry
-                        && stagedUnregister > stageRemoval && removeOriginal > stagedUnregister
-                        && unregister > removeOriginal
+                "(L" + TRACKER_ACCESS + ";)V", removalCompleted);
+        int removeMonitorExit = opcodeIndexAfter(remove, Opcodes.MONITOREXIT, unregister);
+        assertTrue(removeMonitor >= 0 && stageRemoval > removeMonitor && removeOriginal > stageRemoval
+                        && removalCompleted > removeOriginal && unregister > removalCompleted
                         && removeMonitorExit > unregister,
-                "removePlayer stages or runs vanilla; unregister follows only a normally "
-                        + "returned original under the same lock");
+                "the native withdrawal settles only after a normally returned body under the tracker monitor");
         assertFalse(remove.tryCatchBlocks.stream().anyMatch(block ->
                         "java/lang/RuntimeException".equals(block.type)
                                 || "java/lang/Error".equals(block.type)),
                 "a failed transformed removal must not start client/debug recovery work");
-        assertEquals(0, callCount(remove, TRACKED_ENTITY_MIXIN,
-                "fabrolia$cancelIslandPairing"),
-                "a visible removal may not be collapsed into cancellation");
 
         int bulkStateGate = fieldIndex(updatePlayers, Opcodes.GETFIELD, TRACKED_ENTITY_MIXIN, "fabrolia$islandTrackingState");
         int bulkCommitReentry = callIndexAfter(updatePlayers, TRACKING,
                 "isBulkPairingCommit", "(L" + TRACKER_ACCESS + ";)Z", bulkStateGate);
-        int bulkOriginal = callIndexAfter(updatePlayers,
-                "com/llamalad7/mixinextras/injector/wrapoperation/Operation",
-                "call", "([Ljava/lang/Object;)Ljava/lang/Object;", bulkCommitReentry);
         int bulkStage = callIndexAfter(updatePlayers, TRACKING,
-                "stageBulkPairingRefreshIfOwned", "(L" + TRACKER_ACCESS + ";)Z",
-                bulkOriginal);
-        int bulkFallbackOriginal = callIndexAfter(updatePlayers,
-                "com/llamalad7/mixinextras/injector/wrapoperation/Operation",
-                "call", "([Ljava/lang/Object;)Ljava/lang/Object;", bulkStage);
-        assertTrue(bulkStateGate >= 0 && bulkCommitReentry > bulkStateGate
-                        && bulkOriginal > bulkCommitReentry && bulkStage > bulkOriginal
-                        && bulkFallbackOriginal > bulkStage,
-                "bulk re-entry runs the exact original list once; ordinary VMP bursts stage one "
-                        + "bit, while non-island fallback preserves vanilla immediately");
+                "stageBulkPairingRefreshIfOwned", "(L" + TRACKER_ACCESS + ";)Z", bulkCommitReentry);
+        assertTrue(bulkStateGate >= 0 && bulkCommitReentry > bulkStateGate && bulkStage > bulkCommitReentry
+                        && callIndexAfter(updatePlayers, operation, "call", call, bulkStage) > bulkStage,
+                "bulk re-entry and the subset fallback must reach the transformed original");
         MethodNode added = method(readClass("com/axalotl/fabrolia/common/mixin/server/ChunkMapMixin"),
                 "fabrolia$pairNewEntity",
                 "(Lnet/minecraft/world/entity/Entity;"
                         + "Lorg/spongepowered/asm/mixin/injection/callback/CallbackInfo;)V");
         assertEquals(1, callCount(added, TRACKING, "pairAtOnce"),
                 "the owner pairs a new entity before addEntity returns");
-        assertEquals(2, callCount(updatePlayers,
-                "com/llamalad7/mixinextras/injector/wrapoperation/Operation", "call"));
 
         int retire = callIndex(teardown, TRACKED_ENTITY_MIXIN,
                 "fabrolia$deactivateIslandTracking", "()V");
