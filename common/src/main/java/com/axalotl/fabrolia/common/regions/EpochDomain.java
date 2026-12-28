@@ -230,25 +230,26 @@ final class EpochDomain {
         epoch++;
     }
 
-    /** During a fenced move, compare the source phase with the first destination phase it has not run. */
+    /** Compare the source's phase with the phase immediately before the destination's next entity pass. */
     long tickMarkLagFrom(EpochDomain from) {
-        IslandRegistry.PIsland island = owner;
-        if (island == null || from.owner == null) return 0L;
-        // A unit parked in front of its entity phase, else the next unit.
-        long next = unitGameTime > entityPhaseTime ? unitGameTime : Math.max(unitGameTime, island.logicalTick) + 1L;
-        return from.entityPhaseTime - next + 1L;
+        if (owner == null || from.owner == null) return 0L;
+        return from.completedEntityPhaseTime() - completedEntityPhaseTime();
     }
 
-    /** Rebuilds preserve the remaining interval; fenced moves add the difference between the two phases. */
-    static void carryTickMark(RegionKeyed entity, long from, long to, long phaseDelta) {
-        if (from == to && phaseDelta == 0L) return;
-        long current = markThrough(to, phaseDelta);
-        if (entity.fabrolia$carryRegionTickMark(from, current)
-                || entity.fabrolia$carryRegionTickMark(from | RegionKeyed.UP_TO, current)) return;
+    private long completedEntityPhaseTime() {
+        long phase = entityPhaseTime;
+        // A new or restarted timeline may have no phase yet, or an inherited stamp from its old clock.
+        return phase > unitGameTime ? owner.logicalTick : Math.max(phase, owner.logicalTick);
+    }
+
+    /** An ordinary mark belongs to the current phase; a through-mark keeps its actual horizon. */
+    static void carryTickMark(RegionKeyed entity, long from, long to, long ordinaryLag, long horizonLag) {
+        if (from == to && ordinaryLag == 0L && horizonLag == 0L) return;
+        if (entity.fabrolia$carryRegionTickMark(from, markThrough(to, ordinaryLag))) return;
         // Only these marks are still in force at the old phase. Leave stale and never-set marks alone.
-        for (long remaining = 1; remaining < MainClock.OVERLOAD_LAG; remaining++) {
+        for (long remaining = 0; remaining < MainClock.OVERLOAD_LAG; remaining++) {
             if (entity.fabrolia$carryRegionTickMark((from + remaining) | RegionKeyed.UP_TO,
-                    markThrough(to, phaseDelta + remaining))) return;
+                    markThrough(to, horizonLag + remaining))) return;
         }
     }
 

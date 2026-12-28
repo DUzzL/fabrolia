@@ -130,6 +130,42 @@ class IslandRejoinTickMarkTest {
         }
     }
 
+    @Test
+    void returningToTheAlreadyAheadIslandDoesNotSkipItsNextPhase() throws Exception {
+        RegionizedServer server = new RegionizedServer(TickDomainsProductionPathTest.TestLevel.alloc(),
+                new RegionGrid(2));
+        EpochDomain ahead = at(1, 101);
+        region(server, 0, ahead);
+        Region behind = region(server, 4, at(2, 100));
+        Tnt moved = tnt(server, 1, 0);
+        assertTrue(moved.fabrolia$tryMarkRegionTick(ahead.tickToken()));
+        move(server, moved, 4);
+
+        RegionizedServer.carryTickMarks(behind, ahead);
+        ahead.unitGameTime = 102;
+        assertTrue(tick(moved, ahead), "the surviving island still owes this entity phase 102");
+    }
+
+    @Test
+    void aSecondMoveThroughAnIslandBeforeItsFirstPhaseKeepsTheConsumedTick() throws Exception {
+        RegionizedServer server = new RegionizedServer(TickDomainsProductionPathTest.TestLevel.alloc(),
+                new RegionGrid(2));
+        EpochDomain ahead = at(1, 101);
+        region(server, 0, ahead);
+        region(server, 4, new IslandRegistry.PIsland(2, 100).domain);
+        EpochDomain target = at(3, 100);
+        region(server, 8, target);
+        Tnt moved = tnt(server, 1, 0);
+        assertTrue(moved.fabrolia$tryMarkRegionTick(ahead.tickToken()));
+        move(server, moved, 4);
+        move(server, moved, 8);
+
+        target.unitGameTime = 101;
+        assertFalse(tick(moved, target), "crossing a newborn island must not repeat phase 101");
+        target.unitGameTime = 102;
+        assertTrue(tick(moved, target));
+    }
+
     private static EpochDomain at(long id, long logicalTick) {
         EpochDomain domain = new IslandRegistry.PIsland(id, logicalTick).domain;
         domain.unitGameTime = logicalTick;

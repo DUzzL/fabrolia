@@ -1786,10 +1786,17 @@ public final class RegionizedServer {
         EpochDomain old = r.domain;
         if (old == null || old.owner == null || d.owner == null) return;
         long from = old.tickToken(), to = d.tickToken();
-        if (from == to) return;
+        long horizonLag = d.tickMarkLagFrom(old);
+        if (from == to && horizonLag == 0L) return;
         for (Entity e : r.entities) {
-            EpochDomain.carryTickMark((RegionKeyed) e, from, to, 0L);
-            if (e instanceof ServerPlayer player) AsyncIslandPlayerTicks.state(player).session.carryTerminal(from, to);
+            if (e instanceof ServerPlayer player) {
+                if (from != to) {
+                    ((RegionKeyed) e).fabrolia$carryRegionTickMark(from, to);
+                    AsyncIslandPlayerTicks.state(player).session.carryTerminal(from, to);
+                }
+            } else {
+                EpochDomain.carryTickMark((RegionKeyed) e, from, to, 0L, horizonLag);
+            }
         }
     }
 
@@ -2015,8 +2022,14 @@ public final class RegionizedServer {
         // Carry the tick mark so the target does not repeat a consumed phase. A5 counts a player's turns.
         EpochDomain source = from.domain, target = to.domain;
         if (source != null && target != null && source != target) {
-            long lag = fenced && !(e instanceof ServerPlayer) ? target.tickMarkLagFrom(source) : 0L;
-            EpochDomain.carryTickMark((RegionKeyed) e, source.tickToken(), target.tickToken(), lag);
+            RegionKeyed keyed = (RegionKeyed) e;
+            long fromToken = source.tickToken(), toToken = target.tickToken();
+            if (fenced && !(e instanceof ServerPlayer)) {
+                long lag = target.tickMarkLagFrom(source);
+                EpochDomain.carryTickMark(keyed, fromToken, toToken, lag, lag);
+            } else {
+                keyed.fabrolia$carryRegionTickMark(fromToken, toToken);
+            }
         }
     }
 
