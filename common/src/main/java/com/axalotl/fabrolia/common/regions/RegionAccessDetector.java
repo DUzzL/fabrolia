@@ -37,6 +37,16 @@ public final class RegionAccessDetector {
             ForeignMainWork.changesBlock(level, pos);
             return false;
         }
+        return onWorkerBlockWrite(level, pos, w, true);
+    }
+
+    /** The ownership test for a mod's destruction before vanilla knows whether the block is air. */
+    public static boolean routesBlockDestruction(Level level, BlockPos pos) {
+        return Thread.currentThread() instanceof RegionWorkerThread w && RegionScheduler.asyncLive()
+                && onWorkerBlockWrite(level, pos, w, false);
+    }
+
+    private static boolean onWorkerBlockWrite(Level level, BlockPos pos, RegionWorkerThread w, boolean confirmedWrite) {
         if (w.exclusiveEntityPhase != null && w.exclusiveEntityPhase.ownsTarget(level, pos)) {
             return false;
         }
@@ -54,7 +64,7 @@ public final class RegionAccessDetector {
             long wk = rsd.regionizer().grid.keyFor(pos.getX() >> 4, pos.getZ() >> 4);
             Region target = rsd.regionizer().peekByGridKey(wk);
             return (target == null || target.domain != mine)
-                    && leavesTimeline(rsd, wk, pos, w, null, target, mine);
+                    && leavesTimeline(rsd, wk, pos, w, null, target, mine, confirmedWrite);
         }
         RegionizedServer rs = level instanceof ServerLevel sl ? RegionScheduler.forLevel(sl) : null;
         if (rs == null) {
@@ -65,28 +75,27 @@ public final class RegionAccessDetector {
             return false;
         }
         Region target = rs.regionizer().peekByGridKey(writeKey);
-        Thread holder = target != null ? target.currentWorker() : null;
-        boolean unsafeCross = holder != null && holder != t;
+        Thread holder = confirmedWrite && target != null ? target.currentWorker() : null;
         RegionizedServer home = level == r.level ? rs : RegionScheduler.forLevel(r.level);
         if (home != null && home.asyncActive) {
             EpochDomain mine = r.domain != null ? r.domain : w.currentDomain;
             if (mine != null && (target == null || target.domain != mine)
-                    && leavesTimeline(rs, writeKey, pos, w, r, target, mine)) {
+                    && leavesTimeline(rs, writeKey, pos, w, r, target, mine, confirmedWrite)) {
                 return true;
             }
         }
         // A write into an idle neighbour is legal vanilla behaviour under the color discipline.
-        if (unsafeCross && LOGGED.get() < MAX_STACK_LOGS && LOGGED.incrementAndGet() <= MAX_STACK_LOGS) {
+        if (holder != null && holder != w && LOGGED.get() < MAX_STACK_LOGS && LOGGED.incrementAndGet() <= MAX_STACK_LOGS) {
             LOGGER.warn("[region-access] UNSAFE cross-region write @ {} from region {} on {} (target running on {})",
-                    pos.toShortString(), Long.toHexString(r.gridKey), t.getName(), holder.getName(),
+                    pos.toShortString(), Long.toHexString(r.gridKey), w.getName(), holder.getName(),
                     new Throwable("write origin"));
         }
         return false;
     }
 
-    /** True hands the write to Main, false lets it go on; without a mod on the stack it stops the generation. */
+    /** Non-mod writes fail closed only at the actual write, not on a potential no-op. */
     private static boolean leavesTimeline(RegionizedServer runtime, long cell, BlockPos pos, RegionWorkerThread w,
-                                          Region claimed, Region target, EpochDomain mine) {
+                                          Region claimed, Region target, EpochDomain mine, boolean confirmedWrite) {
         ServerLevel home = claimed != null ? claimed.level : mine.owner.domainLevel();
         if (home != runtime.level) {
             return true;
@@ -100,7 +109,7 @@ public final class RegionAccessDetector {
         if (cls == CrossDomainOrigin.MOD_CROSS_DOMAIN_WRITE) {
             return true;
         }
-        if (theirs != null) {
+        if (confirmedWrite && theirs != null) {
             recordCrossDomain(pos, w, claimed, target, mine, theirs, origin, cls);
         }
         return false;
