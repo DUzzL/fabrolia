@@ -34,6 +34,7 @@ import java.util.Map;
 import java.util.function.ToLongFunction;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.set;
@@ -370,6 +371,21 @@ class FunctionPartitionedExecutionTest {
         FunctionPartition.Pass nextTick = new ListPartition(here, marks).open(-8, true);
         nextTick.rejoin(second);
         assertEquals(here, nextTick.entities);
+    }
+
+    @Test
+    void aMainOnlyLoopDoesNotInspectTheTimerQueueAtTheHead() throws Exception {
+        World world = new World(0);
+        FunctionPlan plan = new FunctionPlanFixture()
+                .function("p:loop", "scoreboard players add #clock a 1", "schedule function p:loop 1t").plan();
+        class ServerQueue extends TimerQueue<MinecraftServer> implements IslandFunctionHead.Timers {
+            @Override public boolean fabrolia$orderedFunctionDue(FunctionPlan ignored, long time) {
+                throw new AssertionError("no island work can be overtaken");
+            }
+        }
+        set(MinecraftServer.class, world.server, "levels", Map.of(net.minecraft.world.level.Level.OVERWORLD, world.level));
+        set(MinecraftServer.class, world.server, "scheduledEvents", new ServerQueue());
+        assertFalse(IslandFunctionHead.beginTickFunctions(plan, world.server));
     }
 
     @Test
