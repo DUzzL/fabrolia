@@ -73,6 +73,21 @@ class PoiChangeOrderTest {
     }
 
     @Test
+    void savingSeesThePreviousRemovalAndReplacementWithoutReplayingEitherLater() {
+        list.put(HERE, "portal");
+        order.publish(HERE, remove(HERE), false, queue::add, queue::add);
+        order.publish(HERE, add(HERE, "bed"), true, queue::add, queue::add);
+        order.drainForSave();
+        assertEquals(Map.of(HERE, "bed"), list);
+        assertEquals(List.of(), mismatches);
+
+        order.publish(HERE, remove(HERE), true, onMain, queue::add);
+        drain();
+        assertEquals(Map.of(), list);
+        assertEquals(List.of(), mismatches);
+    }
+
+    @Test
     void anIslandDoesNotRemoveABlockBeforeTheWorldGenerationHasAddedIt() {
         order.publish(HERE, add(HERE, "barrel"), false, queue::add, queue::add);
         order.publish(HERE, remove(HERE), true, queue::add, queue::add);
