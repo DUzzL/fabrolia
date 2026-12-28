@@ -6,7 +6,6 @@ import com.axalotl.fabrolia.common.config.FabroliaConfig;
 import com.axalotl.fabrolia.common.mixin.world.ServerLevelEntityManagerAccessor;
 import com.axalotl.fabrolia.common.utils.SpawnFutureTaker;
 import it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap;
-import it.unimi.dsi.fastutil.longs.Long2LongOpenHashMap;
 import it.unimi.dsi.fastutil.longs.Long2ObjectMap;
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 import it.unimi.dsi.fastutil.longs.LongArrays;
@@ -371,8 +370,6 @@ public final class RegionizedServer {
     public final IslandRegistry islandRegistry = new IslandRegistry();
     /** NeoForge fresh block entities for global-lane chunks, loaded at Main's {@code tickBlockEntities} head. */
     final ConcurrentLinkedQueue<BlockEntity> freshBlockEntities = FreshBlockEntities.newQueue();
-    /** Final-L snapshots for retired islands (tag resolution on late chunk saves). Guarded by its own monitor. */
-    public final Long2LongOpenHashMap islandLastL = new Long2LongOpenHashMap();
 
     public IslandRegistry islandRegistry() { return islandRegistry; }
 
@@ -1406,11 +1403,6 @@ public final class RegionizedServer {
             }
             applyPreparedTopologyTargets(topologyRebaseBatch, 0, cellDomains, true);
             completeTopologyDomainRebaseFixedPoint(topologyRebaseBatch, topologyRebaseMembers, cellDomains, true);
-            synchronized (islandLastL) {
-                for (IslandRegistry.PIsland p : islandRegistry.islands()) {
-                    islandLastL.put(p.id, p.logicalTick);
-                }
-            }
         } else if (domainsIslandized) {
             // ON->OFF collapse: return all regions to globalDomain and rebase scheduled ticks to wall time.
             applyPreparedTopologyTargets(topologyRebaseBatch, 0, null, false);
@@ -1797,14 +1789,6 @@ public final class RegionizedServer {
         // Pending triggers are in the old domain's clock. Shift them by (new now - old now), or they would fire
         // overdue in one burst or freeze. Each container shifts from its own tag, not from the region's old domain:
         // freshly loaded chunks may differ. Both domains are quiescent, so getGameTime() is the raw counter.
-        // Snapshot the old owner's final L first so containers tagged to a dying island stay resolvable.
-        EpochDomain old = r.domain;
-        RegionizedServer rsSelf = RegionScheduler.forLevel(r.level);
-        if (old != null && old.owner != null && rsSelf != null) {
-            synchronized (rsSelf.islandLastL) {
-                rsSelf.islandLastL.put(old.owner.id, old.owner.logicalTick);
-            }
-        }
         long newNow = d.owner != null ? d.owner.logicalTick : r.level.getGameTime();
         long targetId = d.owner != null ? d.owner.id : FabroliaTickDomain.WALL;
         long targetGen = d.owner != null ? d.owner.gen : -1;
