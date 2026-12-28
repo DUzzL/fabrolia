@@ -1939,6 +1939,14 @@ public final class IslandCommands {
         return !MAIN_HELD.isEmpty();
     }
 
+    /** Main took {@code owner}'s claim by hand: its fences and claims must not wait for it. No-op off Main. */
+    static void noteMainHeld(IslandRegistry.PIsland owner, boolean held) {
+        var server = RegionScheduler.getServer();
+        if (server == null || !RegionalPlayerEntityTicksV2.isPhysicalServerThread(server)) return;
+        if (held) MAIN_HELD.add(owner);
+        else MAIN_HELD.remove(owner);
+    }
+
     /**
      * Thread-owned capability for scheduled-function timer callbacks at {@code TimerQueue.tick ->
      * TimerCallback.handle}, where no caller monitor is held so the function may take an unbounded

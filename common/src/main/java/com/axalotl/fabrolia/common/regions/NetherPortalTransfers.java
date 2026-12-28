@@ -1197,6 +1197,7 @@ public final class NetherPortalTransfers {
                         claims.owners.add(owner);
                         claims.acquired.add(owner);
                         owner.noteClaim("nether-transfer");
+                        IslandCommands.noteMainHeld(owner, true);
                     }
                 }
                 for (NetherPortalPreparation.ChunkRef chunk : footprint) {
@@ -1272,6 +1273,7 @@ public final class NetherPortalTransfers {
             Throwable failure = null;
             for (int i = acquired.size() - 1; i >= 0; i--) {
                 IslandRegistry.PIsland owner = acquired.get(i);
+                IslandCommands.noteMainHeld(owner, false);
                 try { owner.clearClaim(); }
                 catch (Throwable cleanup) { failure = publishCleanup(failure, cleanup); }
                 try { owner.unitClaim.set(false); }
