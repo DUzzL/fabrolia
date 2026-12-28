@@ -1788,7 +1788,7 @@ public final class RegionizedServer {
         long from = old.tickToken(), to = d.tickToken();
         if (from == to) return;
         for (Entity e : r.entities) {
-            ((RegionKeyed) e).fabrolia$carryRegionTickMark(from, to);
+            EpochDomain.carryTickMark((RegionKeyed) e, from, to, 0L);
             if (e instanceof ServerPlayer player) AsyncIslandPlayerTicks.state(player).session.carryTerminal(from, to);
         }
     }
@@ -2012,11 +2012,11 @@ public final class RegionizedServer {
         removeFromIndex(from, e);
         Region to = regionizer.admitEntity(newKey, e);
         ((RegionKeyed) e).fabrolia$setRegionKey(newKey);
-        // Carry the tick mark across domains so the target does not tick it again. A CAS from the old domain's
-        // current token: an entity that has not ticked this epoch keeps the tick it is owed. A5 counts a player's.
-        if (from.domain != null && to.domain != null && from.domain != to.domain) {
-            ((RegionKeyed) e).fabrolia$carryRegionTickMark(from.domain.tickToken(),
-                    fenced && !(e instanceof ServerPlayer) ? to.domain.tokenAfter(from.domain) : to.domain.tickToken());
+        // Carry the tick mark so the target does not repeat a consumed phase. A5 counts a player's turns.
+        EpochDomain source = from.domain, target = to.domain;
+        if (source != null && target != null && source != target) {
+            long lag = fenced && !(e instanceof ServerPlayer) ? target.tickMarkLagFrom(source) : 0L;
+            EpochDomain.carryTickMark((RegionKeyed) e, source.tickToken(), target.tickToken(), lag);
         }
     }
 

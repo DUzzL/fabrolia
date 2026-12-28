@@ -230,17 +230,31 @@ final class EpochDomain {
         epoch++;
     }
 
-    /**
-     * While no island runs: mark for an entity arriving from {@code from} that already ticked at
-     * {@code from.entityPhaseTime}; an island behind that tick skips it until caught up.
-     */
-    long tokenAfter(EpochDomain from) {
+    /** During a fenced move, compare the source phase with the first destination phase it has not run. */
+    long tickMarkLagFrom(EpochDomain from) {
         IslandRegistry.PIsland island = owner;
-        if (island == null || from.owner == null) return tickToken();
+        if (island == null || from.owner == null) return 0L;
         // A unit parked in front of its entity phase, else the next unit.
         long next = unitGameTime > entityPhaseTime ? unitGameTime : Math.max(unitGameTime, island.logicalTick) + 1L;
-        long behind = from.entityPhaseTime - next + 1L;
-        return behind > 0L && behind < MainClock.OVERLOAD_LAG
-                ? tickTokenPrefix | RegionKeyed.UP_TO | (epoch + behind & TICK_TOKEN_EPOCH_MASK) : tickToken();
+        return from.entityPhaseTime - next + 1L;
+    }
+
+    /** Rebuilds preserve the remaining interval; fenced moves add the difference between the two phases. */
+    static void carryTickMark(RegionKeyed entity, long from, long to, long phaseDelta) {
+        if (from == to && phaseDelta == 0L) return;
+        long current = markThrough(to, phaseDelta);
+        if (entity.fabrolia$carryRegionTickMark(from, current)
+                || entity.fabrolia$carryRegionTickMark(from | RegionKeyed.UP_TO, current)) return;
+        // Only these marks are still in force at the old phase. Leave stale and never-set marks alone.
+        for (long remaining = 1; remaining < MainClock.OVERLOAD_LAG; remaining++) {
+            if (entity.fabrolia$carryRegionTickMark((from + remaining) | RegionKeyed.UP_TO,
+                    markThrough(to, phaseDelta + remaining))) return;
+        }
+    }
+
+    private static long markThrough(long token, long remaining) {
+        // An overloaded owner must not stall the arrival until it catches up.
+        return remaining > 0 && remaining < MainClock.OVERLOAD_LAG
+                ? (token + remaining) | RegionKeyed.UP_TO : token;
     }
 }
