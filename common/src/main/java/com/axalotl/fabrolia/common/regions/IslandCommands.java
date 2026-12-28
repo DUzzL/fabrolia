@@ -2495,6 +2495,16 @@ public final class IslandCommands {
         AdvancementBuffer.applyDeferred();
     }
 
+    /** Under a command fence, expose deferred promotions before a selector uses the visible index. */
+    public static void settleVisibilityForSelection(ServerLevel world) {
+        if (!fenceWindowHeld()) return;
+        for (RegionizedServer runtime : RegionScheduler.publishedLevels()) {
+            if ((world == null || runtime.level == world) && runtime.currentThreadHoldsAllClaims()) {
+                ((EntityVisibilityTransitions) runtime.entityManagerHandle()).fabrolia$publishPendingVisibility(runtime);
+            }
+        }
+    }
+
     /** True while a published global frame is only intent (not HELD). */
     public static boolean globalFenceTransitionInProgress() {
         GlobalFenceFrame frame = ACTIVE_FENCE;

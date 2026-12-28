@@ -1,5 +1,6 @@
 package com.axalotl.fabrolia.common.mixin.commands;
 
+import com.axalotl.fabrolia.common.regions.IslandCommands;
 import com.axalotl.fabrolia.common.regions.IslandFunctionScope;
 import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.commands.arguments.selector.EntitySelector;
@@ -19,14 +20,18 @@ import java.util.List;
 @Mixin(EntitySelector.class)
 public abstract class IslandFunctionSelectorGuardMixin {
 
-    @Shadow
-    public abstract boolean isSelfSelector();
+    @Shadow public abstract boolean isSelfSelector();
+    @Shadow public abstract boolean includesEntities();
+    @Shadow public abstract boolean isWorldLimited();
 
     @Inject(method = "findEntities", at = @At("HEAD"))
     private void fabrolia$guardEntities(CommandSourceStack sender,
                                         CallbackInfoReturnable<List<?>> cir) {
         if (!this.isSelfSelector()) {
             IslandFunctionScope.forbid("a global entity selector enumeration");
+            if (this.includesEntities()) {
+                IslandCommands.settleVisibilityForSelection(this.isWorldLimited() ? sender.getLevel() : null);
+            }
         }
     }
 

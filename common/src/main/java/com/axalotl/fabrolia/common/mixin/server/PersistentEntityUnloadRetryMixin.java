@@ -2,6 +2,7 @@ package com.axalotl.fabrolia.common.mixin.server;
 
 import com.axalotl.fabrolia.common.parallelised.utils.TickingChunksAccess;
 import com.axalotl.fabrolia.common.regions.DiskSectionAttachments;
+import com.axalotl.fabrolia.common.regions.EntityVisibilityTransitions;
 import com.axalotl.fabrolia.common.regions.FailStops;
 import com.axalotl.fabrolia.common.regions.IslandCommands;
 import com.axalotl.fabrolia.common.regions.IslandRegistry;
@@ -47,7 +48,7 @@ import java.util.function.LongFunction;
  * Priority 900 wraps C2ME's default-priority rewrite and is idempotent without C2ME.
  */
 @Mixin(value = PersistentEntitySectionManager.class, priority = 900)
-public abstract class PersistentEntityUnloadRetryMixin implements TickingChunksAccess {
+public abstract class PersistentEntityUnloadRetryMixin implements TickingChunksAccess, EntityVisibilityTransitions {
 
     @Shadow @Final @Mutable private LongSet chunksToUnload;
     @Shadow @Final private Long2ObjectMap<Visibility> chunkVisibility;
@@ -221,6 +222,13 @@ public abstract class PersistentEntityUnloadRetryMixin implements TickingChunksA
     @Inject(method = "saveAll", at = @At("HEAD"), require = 1)
     private void fabrolia$flushPendingStatusTransitions(CallbackInfo ci) {
         fabrolia$drainStatusTransitions(true);
+    }
+
+    @Override
+    public void fabrolia$publishPendingVisibility(RegionizedServer runtime) {
+        if (fabrolia$statusTransitions.isEmpty()) return;
+        fabrolia$statusTransitions.drain(fabrolia$statusRunner(runtime, false),
+                FabroliaStatusTransitions.Pass.CALLBACK);
     }
 
     @Override
