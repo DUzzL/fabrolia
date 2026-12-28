@@ -206,11 +206,18 @@ final class IslandUnitContinuationTest {
     void nobodyWaitsForeverForTheEndOfATick() throws Exception {
         try (Fixture f = new Fixture(1, false)) {
             assertTrue(f.island.unitClaim.compareAndSet(false, true));
-            AfterIslandTick.at(f.level, FIRST_CHUNK.pack()).get(5, SECONDS);
+            long chunk = FIRST_CHUNK.pack();
+            AfterIslandTick.at(f.level, chunk).get(5, SECONDS);
+            assertFalse(AfterIslandTick.tryTeardown(f.level, chunk, () -> fail("a timeout is not ownership")));
             f.island.noteClaim("the server thread has the island, not a tick");
-            assertNull(AfterIslandTick.at(f.level, FIRST_CHUNK.pack()));
+            assertNull(AfterIslandTick.at(f.level, chunk));
             f.island.clearClaim();
             f.island.unitClaim.set(false);
+            var duringSave = new ArrayList<Boolean>();
+            assertTrue(AfterIslandTick.tryTeardown(f.level, chunk,
+                    () -> duringSave.add(f.island.tryClaimAutonomousWork())));
+            assertEquals(List.of(false), duringSave);
+            assertFalse(f.island.unitClaim.get());
         }
     }
 
