@@ -98,6 +98,20 @@ class RestingEntitiesTest {
     }
 
     @Test
+    void aRestingTransferDoesNotRepeatTheSameLogicalHead() {
+        Mob mob = rest(8.5);
+        f.island.domain.unitGameTime = 41;
+        assertEquals(List.of(mob), island.open(1, false).entities);
+
+        mob.setPos(FAR, 0, 8.5);
+        RestingEntities.update(f.level, mob, true);
+        f.extra.getFirst().domain.unitGameTime = 41;
+        assertTrue(other.open(2, false).isEmpty(), "already served on the source island");
+        f.extra.getFirst().domain.unitGameTime = 42;
+        assertEquals(List.of(mob), other.open(3, false).entities);
+    }
+
+    @Test
     void theyAreFiledWhereTheyStand() {
         Mob mob = rest(8.5);
         mob.setPos(FAR, 0, 8.5);
