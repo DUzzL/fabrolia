@@ -1,10 +1,13 @@
 package com.axalotl.fabrolia.common.regions;
 
+import com.axalotl.fabrolia.common.mixin.lithium.FabroliaLithiumHopperSleepMixin;
 import com.axalotl.fabrolia.common.mixin.timer.HopperTickTimeAccessor;
 import com.axalotl.fabrolia.common.mixin.timer.PistonLastTickedAccessor;
 import com.axalotl.fabrolia.common.mixin.world.ServerLevelEntityManagerAccessor;
 import com.axalotl.fabrolia.common.parallelised.utils.TickingChunksAccess;
 import com.axalotl.fabrolia.common.testsupport.TestUnsafe;
+import net.caffeinemc.mods.lithium.common.tracking.entity.SectionedEntityMovementTracker;
+import net.caffeinemc.mods.lithium.common.tracking.entity.SectionedInventoryEntityMovementTracker;
 import net.minecraft.core.BlockPos;
 import net.minecraft.server.level.ServerChunkCache;
 import net.minecraft.world.entity.Entity;
@@ -21,9 +24,12 @@ import net.minecraft.world.level.entity.Visibility;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
+import java.util.ArrayList;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
  * Vanilla's {@code tryMoveInItem} gives an empty hopper 7 ticks of cooldown instead of 8 if it already
@@ -38,8 +44,14 @@ class HopperTickTimeRebaseTest {
         net.minecraft.server.Bootstrap.bootStrap();
     }
 
-    private static class Hopper extends HopperBlockEntity implements HopperTickTimeAccessor {
+    private static class Hopper extends HopperBlockEntity implements HopperTickTimeAccessor, HopperClockHeal {
         private long ticked = 1_300L;
+        private final FabroliaLithiumHopperSleepMixin searches = new FabroliaLithiumHopperSleepMixin() {};
+
+        @Override
+        public void fabrolia$healSearchStamps(long now) {
+            searches.fabrolia$healSearchStamps(now);
+        }
 
         private Hopper(BlockPos pos) {
             super(pos, Blocks.HOPPER.defaultBlockState());
@@ -136,22 +148,52 @@ class HopperTickTimeRebaseTest {
         }
     }
 
-    @Test
-    void aHopperHasNotTickedYetInTheFirstPassOfANewOwner() throws Exception {
+    private static Region region(Hopper hopper, Piston piston) throws Exception {
         TestLevel level = TestUnsafe.allocate(TestLevel.class);
         level.manager = TestUnsafe.allocate(Manager.class);
         level.manager.sections = new EntitySectionStorage<>(EntityAccess.class, key -> Visibility.TICKING);
         level.chunks = TestUnsafe.allocate(Chunks.class);
-        Hopper hopper = new Hopper(new BlockPos(3, 64, 5));
-        Piston piston = new Piston(new BlockPos(4, 64, 5));
         Chunk chunk = TestUnsafe.allocate(Chunk.class);
         chunk.placed = Map.of(hopper.getBlockPos(), hopper, piston.getBlockPos(), piston);
         level.chunks.chunk = chunk;
-
-        IslandRegistry.PIsland owner = new IslandRegistry.PIsland(1L, 1_300L);
-        IslandRegistry.PIsland survivor = new IslandRegistry.PIsland(2L, 1_290L);
         Region region = new Region(level, 0L);
         region.fullChunks.add(ChunkPos.pack(0, 0));
+        return region;
+    }
+
+    @Test
+    void aCartArrivingAtTheNewClockHeadDefeatsAllOldFailedSearches() throws Exception {
+        Hopper hopper = new Hopper(new BlockPos(3, 64, 5));
+        Region region = region(hopper, new Piston(new BlockPos(4, 64, 5)));
+        region.domain = new IslandRegistry.PIsland(1L, 101L).domain;
+        // Lithium registers tracker classes at mod startup, outside the unit harness.
+        var tracker = TestUnsafe.allocate(SectionedInventoryEntityMovementTracker.class);
+        TestUnsafe.set(SectionedEntityMovementTracker.class, tracker, "sectionsNotListeningTo", new ArrayList<>());
+        var fields = new String[]{"extractInventoryEntityFailedSearchTime",
+                "insertInventoryEntityFailedSearchTime", "collectItemEntityAttemptTime"};
+        for (String field : fields) {
+            TestUnsafe.set(FabroliaLithiumHopperSleepMixin.class, hopper.searches, field, 101L);
+        }
+        TimerClocks.rebaseRegion(region, region.domain);
+        assertEquals(101L, TestUnsafe.get(FabroliaLithiumHopperSleepMixin.class, hopper.searches, fields[0]));
+        TimerClocks.rebaseRegion(region, new IslandRegistry.PIsland(2L, 100L).domain);
+        // The new owner's head introduces a stationary cart before time advances to 101.
+        TestUnsafe.set(SectionedEntityMovementTracker.class, tracker, "maxChangeTime", 100L);
+        assertTrue(tracker.isUnchangedSince(101L));
+        hopper.fabrolia$healSearchStamps(101L);
+        for (String field : fields) {
+            long lastSearch = (long) TestUnsafe.get(FabroliaLithiumHopperSleepMixin.class, hopper.searches, field);
+            assertFalse(tracker.isUnchangedSince(lastSearch), field + " must allow a real search");
+        }
+    }
+
+    @Test
+    void aHopperHasNotTickedYetInTheFirstPassOfANewOwner() throws Exception {
+        Hopper hopper = new Hopper(new BlockPos(3, 64, 5));
+        Piston piston = new Piston(new BlockPos(4, 64, 5));
+        Region region = region(hopper, piston);
+        IslandRegistry.PIsland owner = new IslandRegistry.PIsland(1L, 1_300L);
+        IslandRegistry.PIsland survivor = new IslandRegistry.PIsland(2L, 1_290L);
         region.domain = owner.domain;
 
         TimerClocks.rebaseRegion(region, owner.domain);
