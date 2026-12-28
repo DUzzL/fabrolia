@@ -116,7 +116,7 @@ public final class IslandBlockEvents {
         if (island != null) island.unitCaptureOpen = true;
     }
 
-    /** Ends capture and flushes any aborted-unit leftovers back to the shared set. */
+    /** A late scheduled HOLD leaves this head behind the previous unit's tail, not in Main's prefix. */
     public static void endUnitCapture(ServerLevel level) {
         IslandRegistry.PIsland island = CAPTURING_ISLAND.get();
         CAPTURING.set(Boolean.FALSE);
@@ -124,16 +124,8 @@ public final class IslandBlockEvents {
         if (island == null) return;
         BlockEventQueueAccess acc = (BlockEventQueueAccess) level;
         synchronized (acc.fabrolia$blockEventLock()) {
-            // Closed under the lock routed enqueues hold so no routed post joins after leftovers are taken.
             island.unitCaptureOpen = false;
-            ArrayList<BlockEventData> leftovers = island.takeCapturedBlockEvents();
-            if (leftovers != null) {
-                for (BlockEventData ev : leftovers) {
-                    if (acc.fabrolia$pendingBlockEventIdentities().contains(ev)) {
-                        acc.fabrolia$blockEvents().add(ev);
-                    }
-                }
-            }
+            island.rollOverCapturedBlockEvents();
         }
     }
 

@@ -153,14 +153,13 @@ public final class IslandRegistry {
             return eventWave;
         }
 
-        ArrayList<BlockEventData> takeCapturedBlockEvents() {
+        void rollOverCapturedBlockEvents() {
             synchronized (pendingBlockEvents) {
                 waveRemaining = 0;
                 eventWave = 0;
-                if (unitBlockEvents.isEmpty()) return null;
-                var out = new ArrayList<>(unitBlockEvents);
+                if (unitBlockEvents.isEmpty()) return;
+                nextUnitEvents.addAll(unitBlockEvents);
                 unitBlockEvents.clear();
-                return out;
             }
         }
 

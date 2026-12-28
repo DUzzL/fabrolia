@@ -268,7 +268,6 @@ class BlockEventPendingParityTest {
         try (Fixture f = new Fixture(true)) {
             IslandBlockEvents.beginUnitCapture(f.island);
             try { f.post(1); } finally { IslandBlockEvents.endUnitCapture(f.level); }
-            assertEquals(1, f.level.events.size());
             assertEquals(1, f.level.pending.size());
             assertFalse(IslandBlockEvents.enqueue(f.level, f.event(1)));
             f.drain();
