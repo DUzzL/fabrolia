@@ -88,6 +88,8 @@ public final class IslandCommands {
         ModCall modCall;
         /** Immutable after queue: request a fence lease ({@link #leaseCandidate}). */
         boolean wantsLease;
+        /** Only a synchronous waiter lends its collected ticks, through either the queue or an open lease. */
+        IslandScheduledTicks.SliceExecution<?> scheduledSlice;
         /** Coordinator moved on without this body; Main only completes the receipt. */
         private boolean takenBack;
 
@@ -504,6 +506,7 @@ public final class IslandCommands {
                                        Invocation inv, BooleanSupplier body, String lane) {
         CommandState.beforeIslandPark();
         PlayerTickOrder.noteRouted(owner, inv);
+        inv.scheduledSlice = IslandScheduledTicks.CURRENT_SLICE.get();
         LockCircle.Watch locks = inv.returnable ? new LockCircle.Watch() : null;
         Lease lease = LEASE;
         if (lease != null && lease.owner == owner
@@ -1440,7 +1443,9 @@ public final class IslandCommands {
         IslandRegistry.PIsland routedOwner = rc.waiter != null ? rc.owner : null;
         IslandRegistry.PIsland outerRoutedOwner = IslandBlockEvents.enterRoutedBody(routedOwner);
         var packet = MainPacketBlockCorrections.suspend();
+        var outerSlice = IslandScheduledTicks.CURRENT_SLICE.get();
         try {
+            IslandScheduledTicks.CURRENT_SLICE.set(rc.inv.scheduledSlice);
             rc.inv.result = IslandClock.callWithRoutedOwnerTime(rc.ownerTime, rc.beforeTick, rc.body) ? 1 : 0;
         } catch (Throwable t) {
             Throwable failure = publishFatalPreserving(t);
@@ -1448,6 +1453,7 @@ public final class IslandCommands {
             RegionScheduler.throwWorkerFailureIfAny();
             FailStops.<RuntimeException>rethrow(failure);
         } finally {
+            IslandScheduledTicks.CURRENT_SLICE.set(outerSlice);
             MainPacketBlockCorrections.restore(packet);
             IslandBlockEvents.exitRoutedBody(outerRoutedOwner);
         }

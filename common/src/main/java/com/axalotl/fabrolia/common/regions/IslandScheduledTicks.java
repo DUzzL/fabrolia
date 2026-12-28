@@ -49,7 +49,7 @@ public final class IslandScheduledTicks {
     /** Consecutive same-L HOLDs before emitting SCHEDULED-HOLD-STUCK (and every multiple thereafter). */
     static final int SCHEDULED_HOLD_STUCK_STREAK = 200;
     /** Active slice on this thread so {@code willTickThisTick} stays phase-local. */
-    private static final ThreadLocal<SliceExecution<?>> CURRENT_SLICE = new ThreadLocal<>();
+    static final ThreadLocal<SliceExecution<?>> CURRENT_SLICE = new ThreadLocal<>();
 
     private IslandScheduledTicks() {}
 

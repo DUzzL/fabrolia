@@ -231,6 +231,9 @@ def _routed_comparator(s):
     s.cmd(f"clone {_at(source)} {_at(second)} {_at(target)}")
     yield 1
     trace = [_analog(s, target)]
+    if s.profile != "vanilla":
+        status = s.cmd(f"fabrolia regions ticks inspect {_at(target)}")
+        s.check("hasScheduledTick(current block)=false" in status, status)
     yield 1
     _put(s, rear, "air")
     yield 1
