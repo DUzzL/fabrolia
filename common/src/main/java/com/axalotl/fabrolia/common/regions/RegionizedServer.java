@@ -1468,6 +1468,7 @@ public final class RegionizedServer {
         }
         // To the new owner, so that a moving piston keeps vanilla's same-tick first tick.
         if (asyncActive) {
+            boolean lostOwner = false;
             for (int i = 0, n = unstashedBes.size(); i < n; i++) {
                 TickingBlockEntity tbe = unstashedBes.get(i);
                 if (tbe.isRemoved()) continue;
@@ -1479,8 +1480,12 @@ public final class RegionizedServer {
                     synchronized (owner.pendingUnitBes) {
                         owner.pendingUnitBes.add(tbe);
                     }
+                } else {
+                    lostOwner = true;
                 }
             }
+            // A second cut can adopt a global cell and start its unit before Main's regular fold.
+            if (lostOwner) IslandBlockEntityTicks.preUnitMaintenance(level, this);
         }
         // To the new owner, whose unit of this tick then runs their onLoad.
         if (asyncActive) {

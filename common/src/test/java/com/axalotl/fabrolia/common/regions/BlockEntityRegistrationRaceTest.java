@@ -1,24 +1,38 @@
 package com.axalotl.fabrolia.common.regions;
 
 import net.minecraft.core.BlockPos;
-import net.minecraft.resources.ResourceKey;
+import net.minecraft.core.Direction;
+import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.ServerTickRateManager;
+import net.minecraft.server.dedicated.DedicatedServer;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.world.entity.Entity;
+import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.Level;
+import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.entity.TickingBlockEntity;
+import net.minecraft.world.level.block.piston.PistonMovingBlockEntity;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.phys.AABB;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.parallel.Isolated;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.lang.reflect.Field;
 import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import com.axalotl.fabrolia.common.testsupport.TestUnsafe;
 
 import static org.junit.jupiter.api.Assertions.*;
 
+@Isolated
 class BlockEntityRegistrationRaceTest {
     @BeforeAll
     static void bootstrapMinecraft() {
@@ -241,6 +255,95 @@ class BlockEntityRegistrationRaceTest {
         }
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void aMovingPistonKeepsTickingAcrossTwoCutsBeforeTheNextFold(boolean ownerless) throws Exception {
+        try (Fixture f = new Fixture()) {
+            MinecraftServer server = TestUnsafe.allocate(DedicatedServer.class);
+            TestUnsafe.setUnchecked(MinecraftServer.class, server, "serverThread", Thread.currentThread());
+            TestUnsafe.setUnchecked(MinecraftServer.class, server, "tickRateManager", f.level.rate);
+            TestUnsafe.setUnchecked(MinecraftServer.class, server, "levels", Map.of(Level.OVERWORLD, f.level));
+            f.level.server = server;
+            f.level.fabricatedBlockTicks = new TickDomainsProductionPathTest.TestLevelTicks<>();
+            f.level.fabricatedFluidTicks = new TickDomainsProductionPathTest.TestLevelTicks<>();
+            var active = TestUnsafe.field(RegionScheduler.class, "active");
+            boolean wasActive = active.getBoolean(null);
+            active.setBoolean(null, true);
+            try {
+                assertPistonProgressAcrossTwoCuts(f, ownerless);
+            } finally {
+                active.setBoolean(null, wasActive);
+            }
+        }
+    }
+
+    private static void assertPistonProgressAcrossTwoCuts(Fixture f, boolean ownerless) throws Exception {
+        f.runtime.onChunkFullTransition(0L, true, null);
+        if (!ownerless) {
+            // Two increasingly large islands that can absorb the moving piston's cell in succession.
+            for (int cell : new int[]{4, 5, -4, -5, -6, -7, -8}) enterCell(f, cell);
+        }
+        f.runtime.rebuildIslandsIfDirty();
+        IslandRegistry.PIsland old = f.runtime.islandOwnerOfChunk(0L);
+        assertNotNull(old);
+        IslandBlockEntityTicks.preUnitMaintenance(f.level, f.runtime);
+
+        BlockPos pos = new BlockPos(1, 64, 1);
+        BlockState state = Blocks.MOVING_PISTON.defaultBlockState();
+        var piston = new PistonMovingBlockEntity(pos, state,
+                Blocks.QUARTZ_BLOCK.defaultBlockState(), Direction.EAST, true, false);
+        CounterTicker wrapper = new CounterTicker(pos, f.level.lock) {
+            @Override public boolean isRemoved() { return piston.isRemoved(); }
+        };
+        wrapper.body = () -> PistonMovingBlockEntity.tick(f.level, pos, state, piston);
+        FutureTask<Void> first = new FutureTask<>(() -> {
+            f.register(wrapper);
+            IslandBlockEntityTicks.tickIslandCells(f.level, f.runtime, old);
+            return null;
+        });
+        RegionWorkerThread worker = new RegionWorkerThread(first, "new-moving-piston");
+        worker.currentDomain = old.domain;
+        worker.start();
+        first.get(5, TimeUnit.SECONDS);
+        assertEquals(0.5f, piston.getProgress(1.0f));
+        assertEquals(1, wrapper.ticks);
+
+        if (ownerless) {
+            f.runtime.onChunkFullTransition(0L, false, null);
+            f.level.gameTime += 100;
+        } else {
+            enterCell(f, 2);
+        }
+        f.runtime.rebuildIslandsIfDirty();
+        IslandRegistry.PIsland intervening = f.runtime.islandOwnerOfChunk(0L);
+        if (ownerless) {
+            assertNull(intervening);
+            f.runtime.onChunkFullTransition(0L, true, null);
+        } else {
+            assertNotNull(intervening);
+            assertNotSame(old, intervening);
+            enterCell(f, -2);
+        }
+        f.runtime.rebuildIslandsIfDirty();
+        IslandRegistry.PIsland successor = f.runtime.islandOwnerOfChunk(0L);
+        assertNotNull(successor);
+        assertNotSame(intervening, successor);
+        f.level.gameTime++;
+        IslandBlockEntityTicks.tickIslandCells(f.level, f.runtime, successor);
+        assertEquals(2, wrapper.ticks, "the first re-adopted phase still owes its moving piston a tick");
+        assertEquals(1.0f, piston.getProgress(1.0f));
+        assertEquals(f.level.gameTime, piston.getLastTicked());
+
+        IslandBlockEntityTicks.preUnitMaintenance(f.level, f.runtime);
+        IslandBlockEntityTicks.tickIslandCells(f.level, f.runtime, successor);
+        assertEquals(3, wrapper.ticks, "folding the wrapper must not run it twice in one phase");
+        assertTrue(piston.isRemoved());
+    }
+
+    private static void enterCell(Fixture f, int x) {
+        f.runtime.onChunkFullTransition(ChunkPos.pack(x << 2, 0), true, null);
+    }
+
     private static final class SnapshotList extends ArrayList<TickingBlockEntity> {
         final CountDownLatch captured = new CountDownLatch(1);
         final CountDownLatch release = new CountDownLatch(1);
@@ -337,19 +440,19 @@ class BlockEntityRegistrationRaceTest {
         @Override public String getType() { return "test:registry"; }
     }
 
-    private static final class TestLevel extends ServerLevel
+    private static final class TestLevel extends TickDomainsProductionPathTest.TestLevel
             implements BlockEntityTickerAccess, BlockTickingPassAccess {
+        MinecraftServer server;
         Object lock;
         ServerTickRateManager rate;
         long gameTime;
         /** Pass snapshot answer; null = every chunk block-ticking. */
         java.util.function.LongPredicate blockTicking;
-        private TestLevel() {
-            super(null, null, null, null, null, null, null, false);
-            throw new AssertionError("constructor bypassed");
-        }
         @Override public Object fabrolia$blockEntityTickerLock() { return lock; }
-        @Override public ResourceKey<Level> dimension() { return Level.OVERWORLD; }
+        @Override public MinecraftServer getServer() { return server; }
+        @Override public List<Entity> getEntities(Entity excluded, AABB area) { return List.of(); }
+        @Override public void removeBlockEntity(BlockPos pos) {}
+        @Override public BlockState getBlockState(BlockPos pos) { return Blocks.AIR.defaultBlockState(); }
         @Override public ServerTickRateManager tickRateManager() { return rate; }
         @Override public long getGameTime() { return gameTime; }
         @Override public boolean shouldTickBlocksAt(BlockPos pos) { return true; }
