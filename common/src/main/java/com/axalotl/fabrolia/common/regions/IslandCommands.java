@@ -2493,16 +2493,8 @@ public final class IslandCommands {
         if (!fenceWindowHeld()) return;
         RegionScheduler.runSuccessBodyIfHealthy(RegionScheduler::drainMainSafeNow);
         AdvancementBuffer.applyDeferred();
-    }
-
-    /** Under a command fence, expose deferred promotions before a selector uses the visible index. */
-    public static void settleVisibilityForSelection(ServerLevel world) {
-        if (!fenceWindowHeld()) return;
-        for (RegionizedServer runtime : RegionScheduler.publishedLevels()) {
-            if ((world == null || runtime.level == world) && runtime.currentThreadHoldsAllClaims()) {
-                ((EntityVisibilityTransitions) runtime.entityManagerHandle()).fabrolia$publishPendingVisibility(runtime);
-            }
-        }
+        // A routed command can borrow a claim from a unit that precedes Main's chunk phase.
+        if (!inRoutedBatch()) RegionScheduler.settleDeferredVisibility();
     }
 
     /** True while a published global frame is only intent (not HELD). */

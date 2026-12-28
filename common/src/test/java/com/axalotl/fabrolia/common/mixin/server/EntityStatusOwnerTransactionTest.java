@@ -1,5 +1,6 @@
 package com.axalotl.fabrolia.common.mixin.server;
 
+import com.axalotl.fabrolia.common.ParallelProcessor;
 import com.axalotl.fabrolia.common.mixin.commands.IslandFunctionSelectorGuardMixin;
 import com.axalotl.fabrolia.common.mixin.server.PersistentEntityUnloadRetryMixin.FabroliaStatusTransitions.Pass;
 import com.axalotl.fabrolia.common.mixin.world.ServerLevelEntityManagerAccessor;
@@ -8,6 +9,8 @@ import com.axalotl.fabrolia.common.regions.EntityVisibilityTransitions;
 import com.axalotl.fabrolia.common.regions.IslandCommands;
 import com.axalotl.fabrolia.common.regions.IslandRegistry;
 import com.axalotl.fabrolia.common.regions.RegionGrid;
+import com.axalotl.fabrolia.common.regions.RegionWorkerPool;
+import com.axalotl.fabrolia.common.regions.RegionWorkerThread;
 import com.axalotl.fabrolia.common.regions.RegionizedServer;
 import com.axalotl.fabrolia.common.regions.TestDedicatedServer;
 import com.axalotl.fabrolia.common.testsupport.TestUnsafe;
@@ -16,10 +19,13 @@ import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.core.BlockPos;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.ServerTickRateManager;
+import net.minecraft.server.TickTask;
 import net.minecraft.server.commands.ExecuteCommand;
 import net.minecraft.server.level.FullChunkStatus;
 import net.minecraft.server.level.ServerChunkCache;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.util.thread.BlockableEventLoop;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.Level;
@@ -43,9 +49,11 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
 import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -88,6 +96,127 @@ final class EntityStatusOwnerTransactionTest {
 
     @Test
     @SuppressWarnings("unchecked")
+    void aRoutedCommandBeforeTheChunkPhaseDoesNotSeeThatPhasesDeferredDemotion() throws Exception {
+        net.minecraft.SharedConstants.tryDetectVersion();
+        net.minecraft.server.Bootstrap.bootStrap();
+        var disk = new TestEntity(18, 64);
+        var manager = new ReloadManager(disk);
+        var chunk = ChunkPos.ZERO;
+        manager.updateChunkStatus(chunk, Visibility.TICKING);
+        manager.processPendingLoads();
+        var level = TestUnsafe.allocate(ReloadLevel.class);
+        level.manager = manager;
+        var server = TestUnsafe.allocate(TestDedicatedServer.class);
+        TestUnsafe.set(MinecraftServer.class, server, "serverThread", Thread.currentThread());
+        TestUnsafe.set(MinecraftServer.class, server, "tickRateManager", new ServerTickRateManager(server));
+        TestUnsafe.set(MinecraftServer.class, server, "levels", Map.of());
+        TestUnsafe.set(ServerLevel.class, level, "server", server);
+        var ctor = RegionizedServer.class.getDeclaredConstructor(ServerLevel.class, RegionGrid.class);
+        ctor.setAccessible(true);
+        var runtime = ctor.newInstance(level, new RegionGrid(2));
+        runtime.asyncActive = true;
+        runtime.islandRegistry().applyRebuildCells(List.of(LongArrayList.of(0L)), 99L);
+        var owner = runtime.islandRegistry().byCell(0L);
+        TestUnsafe.set(IslandRegistry.PIsland.class, owner, "level", level);
+        Object domain = TestUnsafe.get(IslandRegistry.PIsland.class, owner, "domain");
+        TestUnsafe.set(domain.getClass(), domain, "unitGameTime", 100L);
+        var held = new CountDownLatch(1);
+        var demotionQueued = new CountDownLatch(1);
+        var routePublished = new CountDownLatch(1);
+        var mainTasks = new ConcurrentLinkedQueue<TickTask>() {
+            @Override public boolean add(TickTask task) {
+                boolean added = super.add(task);
+                routePublished.countDown();
+                return added;
+            }
+        };
+        TestUnsafe.set(BlockableEventLoop.class, server, "pendingRunnables", mainTasks);
+        var poolCtor = RegionWorkerPool.class.getDeclaredConstructor(int.class);
+        poolCtor.setAccessible(true);
+        var pool = poolCtor.newInstance(1);
+        var start = RegionWorkerPool.class.getDeclaredMethod("start");
+        start.setAccessible(true);
+        var stop = RegionWorkerPool.class.getDeclaredMethod("stop");
+        stop.setAccessible(true);
+        var enqueue = RegionWorkerPool.class.getDeclaredMethod("enqueueUnit", Runnable.class);
+        enqueue.setAccessible(true);
+        var route = IslandCommands.class.getDeclaredMethod("routeFencedIslandBody",
+                RegionizedServer.class, IslandRegistry.PIsland.class, String.class, BooleanSupplier.class);
+        route.setAccessible(true);
+        var entityFound = new CompletableFuture<Boolean>();
+        var levels = (Map<ServerLevel, RegionizedServer>) schedulerField("PER_LEVEL").get(null);
+        Object wasActive = schedulerField("active").get(null);
+        Object wasServer = TestUnsafe.get(ParallelProcessor.class, null, "server");
+        levels.put(level, runtime);
+        schedulerField("active").set(null, true);
+        schedulerField("server").set(null, server);
+        schedulerField("pool").set(null, pool);
+        TestUnsafe.setStatic(ParallelProcessor.class, "server", server);
+        try {
+            start.invoke(pool);
+            Runnable scheduledCommand = () -> {
+                try {
+                    assertTrue(owner.tryClaimAutonomousWork());
+                    owner.noteClaim("scheduled command");
+                    TestUnsafe.set(RegionWorkerThread.class, Thread.currentThread(), "currentDomain", domain);
+                    held.countDown();
+                    await(demotionQueued);
+                    entityFound.complete((Boolean) route.invoke(null, runtime, owner, "execute if entity", (BooleanSupplier) () -> {
+                        assertTrue(IslandCommands.inRoutedBatch() && IslandCommands.mainFenceOwns(owner));
+                        selectEntities(level);
+                        return manager.getEntityGetter().get(disk.uuid) == disk;
+                    }));
+                } catch (Throwable failure) {
+                    entityFound.completeExceptionally(failure);
+                } finally {
+                    held.countDown();
+                    owner.clearClaim();
+                    owner.unitClaim.set(false);
+                }
+            };
+            assertEquals(Boolean.TRUE, enqueue.invoke(pool, scheduledCommand));
+            await(held);
+            manager.statuses.offer(runtime, chunk.pack(), () -> manager.updateChunkStatus(chunk, Visibility.HIDDEN));
+            manager.statuses.drain((key, body) ->
+                    PersistentEntityUnloadRetryMixin.FabroliaStatusTransitions.runWithOwner(owner, false, body),
+                    Pass.CALLBACK);
+            assertTrue(manager.statuses.hasPending(chunk.pack()));
+            demotionQueued.countDown();
+            await(routePublished);
+            IslandCommands.drainRoutedBatch();
+            assertTrue(entityFound.get(5, TimeUnit.SECONDS),
+                    "the command runs in the earlier scheduled phase and still selects the resident");
+            assertTrue(manager.statuses.hasPending(chunk.pack()), "the later chunk phase still owns the demotion");
+        } finally {
+            demotionQueued.countDown();
+            stop.invoke(pool);
+            manager.statuses.cancel();
+            schedulerField("pool").set(null, null);
+            levels.remove(level);
+            schedulerField("active").set(null, wasActive);
+            TestUnsafe.setStatic(ParallelProcessor.class, "server", wasServer);
+        }
+    }
+
+    private static void selectEntities(ServerLevel level) {
+        var selector = new IslandFunctionSelectorGuardMixin() {
+            @Override public boolean isSelfSelector() { return false; }
+        };
+        try {
+            var collect = IslandFunctionSelectorGuardMixin.class.getDeclaredMethod("fabrolia$guardEntities",
+                    CommandSourceStack.class, org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable.class);
+            collect.setAccessible(true);
+            var sender = TestUnsafe.allocate(CommandSourceStack.class);
+            TestUnsafe.set(CommandSourceStack.class, sender, "level", level);
+            TestUnsafe.set(CommandSourceStack.class, sender, "server", level.getServer());
+            collect.invoke(selector, sender, null);
+        } catch (ReflectiveOperationException failure) {
+            throw new AssertionError(failure);
+        }
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
     void alreadyLoadedResidentIsSelectableAfterAPromotionDeferredUntilTheCommandFence() throws Exception {
         net.minecraft.SharedConstants.tryDetectVersion();
         net.minecraft.server.Bootstrap.bootStrap();
@@ -112,38 +241,30 @@ final class EntityStatusOwnerTransactionTest {
         runtime.asyncActive = true;
         runtime.islandRegistry().applyRebuildCells(List.of(LongArrayList.wrap(new long[]{0L})), 100L);
         var owner = runtime.islandRegistry().byCell(0L);
-        owner.unitClaim.set(true);
         var queue = manager.statuses;
-        queue.offer(chunk.pack(), () -> manager.updateChunkStatus(chunk, Visibility.TICKING));
-        queue.drain((key, body) ->
-                PersistentEntityUnloadRetryMixin.FabroliaStatusTransitions.runWithOwner(owner, false, body),
-                Pass.CALLBACK);
-        assertTrue(queue.hasPending(chunk.pack()), "the busy owner defers the promotion");
-        owner.unitClaim.set(false);
-
         Object wasActive = schedulerField("active").get(null);
         var levels = (Map<ServerLevel, RegionizedServer>) schedulerField("PER_LEVEL").get(null);
         levels.put(level, runtime);
         schedulerField("active").set(null, true);
         try {
+            owner.unitClaim.set(true);
+            try {
+                queue.offer(runtime, chunk.pack(), () -> manager.updateChunkStatus(chunk, Visibility.TICKING));
+                queue.drain((key, body) ->
+                        PersistentEntityUnloadRetryMixin.FabroliaStatusTransitions.runWithOwner(owner, false, body),
+                        Pass.CALLBACK);
+                assertTrue(queue.hasPending(chunk.pack()), "the busy owner defers the promotion");
+            } finally {
+                owner.unitClaim.set(false);
+            }
             assertTrue(runtime.quiesceAllIslands());
             try {
                 var loaded = ExecuteCommand.class.getDeclaredMethod("isChunkLoaded", ServerLevel.class, BlockPos.class);
                 loaded.setAccessible(true);
                 assertEquals(Boolean.TRUE, loaded.invoke(null, level, disk.pos),
                         "the first command already passes vanilla's loaded predicate");
-                var selector = new IslandFunctionSelectorGuardMixin() {
-                    @Override public boolean isSelfSelector() { return false; }
-                    @Override public boolean includesEntities() { return true; }
-                    @Override public boolean isWorldLimited() { return true; }
-                };
-                var collect = IslandFunctionSelectorGuardMixin.class.getDeclaredMethod("fabrolia$guardEntities",
-                        CommandSourceStack.class, org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable.class);
-                collect.setAccessible(true);
-                var sender = TestUnsafe.allocate(CommandSourceStack.class);
-                TestUnsafe.set(CommandSourceStack.class, sender, "level", level);
-                TestUnsafe.set(CommandSourceStack.class, sender, "server", server);
-                collect.invoke(selector, sender, null);
+                IslandCommands.settleHandedOver();
+                selectEntities(level);
 
                 var byBox = new ArrayList<TestEntity>();
                 manager.getEntityGetter().get(new AABB(disk.pos), byBox::add);
@@ -161,6 +282,7 @@ final class EntityStatusOwnerTransactionTest {
                 runtime.releaseAllIslands();
             }
         } finally {
+            queue.cancel();
             levels.remove(level);
             schedulerField("active").set(null, wasActive);
         }
@@ -193,6 +315,7 @@ final class EntityStatusOwnerTransactionTest {
         private ReloadLevel() { super(null, null, null, null, null, null, null, false); }
 
         @Override public ResourceKey<Level> dimension() { return Level.OVERWORLD; }
+        @Override public long getGameTime() { return 100L; }
         @Override public ServerChunkCache getChunkSource() { return chunks; }
         @Override public boolean areEntitiesLoaded(long chunk) { return manager.areEntitiesLoaded(chunk); }
         @SuppressWarnings({"rawtypes", "unchecked"})

@@ -68,6 +68,7 @@ public final class RegionScheduler {
 
     private static volatile RegionGrid grid;
     private static final Map<ServerLevel, RegionizedServer> PER_LEVEL = new ConcurrentHashMap<>();
+    private static final Set<RegionizedServer> PENDING_ENTITY_VISIBILITY = ConcurrentHashMap.newKeySet();
     private static final Set<ServerLevel> DROPPED_LEVELS =
             Collections.synchronizedSet(Collections.newSetFromMap(new WeakHashMap<>()));
     private static boolean boundaryRepeat;
@@ -879,6 +880,7 @@ public final class RegionScheduler {
     }
 
     private static void forgetIslands() {
+        PENDING_ENTITY_VISIBILITY.clear();
         RemoteLinks.clear();
         ForeignMainWork.clear();
         PlayerTickOrder.reset();
@@ -1137,6 +1139,26 @@ public final class RegionScheduler {
         return runtime;
     }
 
+    /** Published with the manager's FIFO, not by a command trying to read the visible index. */
+    public static void notePendingEntityVisibility(RegionizedServer runtime) {
+        PENDING_ENTITY_VISIBILITY.add(runtime);
+        if (publishedForLevel(runtime.level) != runtime) PENDING_ENTITY_VISIBILITY.remove(runtime);
+    }
+
+    public static void clearPendingEntityVisibility(RegionizedServer runtime) {
+        PENDING_ENTITY_VISIBILITY.remove(runtime);
+    }
+
+    /** Caller is at a clean command boundary with a fence, never a continuation of a parked body. */
+    static void settleDeferredVisibility() {
+        if (PENDING_ENTITY_VISIBILITY.isEmpty()) return;
+        for (RegionizedServer runtime : PENDING_ENTITY_VISIBILITY) {
+            if (runtime.currentThreadHoldsAllClaims()) {
+                ((EntityVisibilityTransitions) runtime.entityManagerHandle()).fabrolia$publishPendingVisibility(runtime);
+            }
+        }
+    }
+
     /** Resolve a manager against published runtime identity, including during stop quiescence. */
     public static RegionizedServer forEntityManager(Object manager) {
         for (RegionizedServer runtime : PER_LEVEL.values()) {
@@ -1191,6 +1213,7 @@ public final class RegionScheduler {
             runtime.regionizer().clear();
             DROPPED_LEVELS.add(runtime.level);
             PER_LEVEL.remove(runtime.level, runtime);
+            clearPendingEntityVisibility(runtime);
             if (mainCurrentLevel == runtime.level) mainCurrentLevel = null;
             forgetLevel(runtime.level);
         }
