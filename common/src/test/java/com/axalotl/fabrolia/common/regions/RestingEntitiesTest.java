@@ -112,6 +112,26 @@ class RestingEntitiesTest {
     }
 
     @Test
+    void wakingInTheDestinationDoesNotRepeatTheHead() {
+        Mob mob = rest(8.5);
+        f.island.domain.unitGameTime = 41;
+        assertEquals(List.of(mob), island.open(1, false).entities);
+
+        mob.setPos(FAR, 0, 8.5);
+        RestingEntities.update(f.level, mob, false);
+        Region destination = f.runtime.regionizer().regionForGridKey(20L);
+        destination.domain = f.extra.getFirst().domain;
+        destination.domain.unitGameTime = 41;
+        mob.fabrolia$setRegionKey(20L);
+        destination.entities.add(mob);
+        assertTrue(other.open(2, false).isEmpty(), "waking doesn't undo the pass");
+        assertFalse(mob.fabrolia$functionPassOwed(), "Main must not recover it either");
+        mob.fabrolia$functionPassTick();
+        destination.domain.unitGameTime = 42;
+        assertEquals(List.of(mob), other.open(3, false).entities);
+    }
+
+    @Test
     void theyAreFiledWhereTheyStand() {
         Mob mob = rest(8.5);
         mob.setPos(FAR, 0, 8.5);
@@ -181,6 +201,7 @@ class RestingEntitiesTest {
         private final AtomicLong mark = new AtomicLong();
         private final EntityTickLease lease = new EntityTickLease();
         private RestingEntities.Spot spot;
+        private long key = NO_REGION;
 
         Mob(ServerLevel level) { super(EntityTypes.MARKER, level); }
 
@@ -193,8 +214,8 @@ class RestingEntitiesTest {
         @Override public boolean fabrolia$functionPassOwed() { return mark.get() == OWED; }
         @Override public long fabrolia$visibleOrder() { return getId(); }
         @Override public void fabrolia$visibleOrder(long number) {}
-        @Override public long fabrolia$getRegionKey() { return NO_REGION; }
-        @Override public void fabrolia$setRegionKey(long key) {}
+        @Override public long fabrolia$getRegionKey() { return key; }
+        @Override public void fabrolia$setRegionKey(long key) { this.key = key; }
         @Override public boolean fabrolia$tryMarkRegionTick(long token) { return true; }
         @Override public boolean fabrolia$carryRegionTickMark(long from, long to) { return false; }
         @Override public EntityTickLease fabrolia$tickLease() { return lease; }
